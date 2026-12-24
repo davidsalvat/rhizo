@@ -1,0 +1,15 @@
+diff --git a/cells/src/bin/asker.rs b/cells/src/bin/asker.rs
+index f0b22b7..cbbf9ce 100644
+--- a/cells/src/bin/asker.rs
++++ b/cells/src/bin/asker.rs
+@@ -791,7 +791,9 @@ fn refill() -> i32 {
+         // One more is made only if the first of them is gone already.
+         let more = made > room && {
+             promote(&label(2 * round));
+-            !gone(errno_of(&reply_frame(k).1))
++            let x = errno_of(&reply_frame(k).1);
++            line(b"EXCESS probe", x);
++            true
+         };
+         if made < room || more || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
+             line(b"FAIL gone children", room as isize);

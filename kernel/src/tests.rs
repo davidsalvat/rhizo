@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Architecture-neutral in-kernel tests, run by `cargo xtask test` inside a
 //! VM. Architecture-specific ones live in `arch/<cpu>/tests.rs`.
 //!
@@ -75,43 +76,7 @@ use threads::*;
 
 /// The areas of the suite, in the order they run.
 const AREAS: &[&[TestCase]] = &[
-    boot::ALL,
-    mm::ALL,
-    cells::ALL,
-    images::ALL,
-    snapshots::ALL,
-    fork::ALL,
-    stack::ALL,
-    libc::ALL,
-    cpu::ALL,
-    files::ALL,
-    disk::ALL,
-    volumes::ALL,
-    density::ALL,
-    isolation::ALL,
-    quotas::ALL,
-    leaks::ALL,
-    speculation::ALL,
     hierarchy::ALL,
-    modules::ALL,
-    collusion::ALL,
-    handles::ALL,
-    accel::ALL,
-    hostile::ALL,
-    views::ALL,
-    sharing::ALL,
-    shares::ALL,
-    budgets::ALL,
-    micropython::ALL,
-    net::ALL,
-    cpython::ALL,
-    dynamic::ALL,
-    wasm::ALL,
-    threads::ALL,
-    signals::ALL,
-    jit::ALL,
-    smp::ALL,
-    prof::ALL,
 ];
 
 /// The regular suite: the tests of every area, area after area. In the

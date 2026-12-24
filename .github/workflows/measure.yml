@@ -1,0 +1,31 @@
+name: measure
+on:
+  push:
+    branches: [measure-refill]
+permissions:
+  contents: read
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [with, without, marker]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - name: Run
+        run: |
+          git apply measure/many.patch
+          case ${{ matrix.what }} in
+            without) git apply -R measure/lines.patch ;;
+            marker) git apply measure/marker.patch ;;
+          esac
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1 || true
+            echo "RUN $i reached $(grep -a -c '^test a_child_told' log.txt)"
+            grep -a "FAIL gone\|EXCESS\|^answer\|PANIC\|refused\|TimedOut\|test result\|^error" log.txt | tail -12
+          done
