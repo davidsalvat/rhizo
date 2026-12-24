@@ -1896,7 +1896,7 @@ fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         since,
     };
     let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
-    let vm = &mut Vm::boot(vmm, kernel, opts, Stdio::null())?;
+    let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
     // Temporary: what the wait for the record adds to a save.
     for mib in ["1", "2", "8", "16"] {
         let image = if mib == "1" { "idle" } else { "ballast" };
@@ -2428,6 +2428,8 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     host.fill(&mut vm)?;
     vm.submit(&save(transfer.host))?;
     thread::sleep(Duration::from_millis(300));
+    // Both halves of the connection: `vm` holds the one it writes to.
+    *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = Box::new(std::io::sink());
     drop(host);
     let t0 = Instant::now();
     let mut host = Slow::connect(&vm, on, &secret)?;
