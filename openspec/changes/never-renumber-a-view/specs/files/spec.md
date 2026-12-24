@@ -9,3 +9,7 @@ directory its owner's and the other views as they were.
 #### Scenario: No number left
 - **WHEN** the last number was given to a view, and the host shares another cell's directory
 - **THEN** it is refused, the directory reads as before, and a cell granted the first view reads that view's files
+
+#### Scenario: No number left for a volume
+- **WHEN** no number is left, and the host grants a volume that no cell holds
+- **THEN** it is refused and the volume detached, and its files are as they were when it is granted later
