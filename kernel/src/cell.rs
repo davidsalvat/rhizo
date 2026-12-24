@@ -23,7 +23,7 @@ use rhizo_abi::{
 };
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
-use rhizo_cell::memory::Pager;
+use rhizo_cell::memory::{Paged, Pager};
 use rhizo_cell::quota::{Meter, Metered, Quota};
 use rhizo_cell::space::{self, Frames, WxRanges};
 use rhizo_cell::threads::Wait;
