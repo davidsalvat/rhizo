@@ -925,10 +925,15 @@ fn shut_floor(host: &mut Host) -> Option<([rhizo_net::Rule; 2], alloc::string::S
 
 /// What `reach asked` cell `id` says next, woken if it has spoken.
 fn next_letter(host: &mut Host, id: u32) -> u8 {
-    let said = host.output(id).map_or(0, <[u8]>::len);
-    if said > 0 {
+    if host.output(id).is_some_and(|o| !o.is_empty()) {
         assert!(host.wake(id));
     }
+    letter(host, id)
+}
+
+/// The next letter cell `id` prints.
+fn letter(host: &mut Host, id: u32) -> u8 {
+    let said = host.output(id).map_or(0, <[u8]>::len);
     host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.len() > said));
     host.output(id).expect("live")[said]
 }
@@ -1007,7 +1012,8 @@ fn an_opening_of_the_floor_is_the_cells_own() {
     let before = host
         .resume(snapshot, Resume::Lazy, true, false)
         .unwrap_or_else(|_| panic!("not resumed"));
-    assert_eq!(next_letter(&mut host, before), b'C', "resumed");
+    assert!(host.wake(before));
+    assert_eq!(letter(&mut host, before), b'C', "resumed");
 
     // A narrowed ceiling of the parent's rule takes the opening from all.
     let (all, one) = (policy(&[any, plain]), children[0].0);
@@ -1024,7 +1030,8 @@ fn an_opening_of_the_floor_is_the_cells_own() {
     assert_eq!(next_letter(&mut host, root), b'C');
     let forks = host.fork(root, 2).expect("forked");
     for id in forks.into_iter().chain([root]) {
-        assert_eq!(next_letter(&mut host, id), b'C', "fork {id}");
+        assert!(host.wake(id));
+        assert_eq!(letter(&mut host, id), b'C', "fork {id}");
         assert!(host.kill(id));
     }
 
