@@ -1861,6 +1861,39 @@ mod tests {
         ]
     }
 
+    /// Holes left by sleepers that leave the middle never make the
+    /// sleepers need more than the room taken for as many live ones
+    /// (change `refuse-shares-without-memory`).
+    #[test]
+    fn holes_need_no_more_room_than_live_sleepers() {
+        let mut s = Scheduler::new(1);
+        let mut room = fair::Room {
+            take: true,
+            ..fair::Room::default()
+        };
+        // More room in the queue than asleep: the sleepers' is the least.
+        assert!(s.room(&mut room, 0, 1000));
+        for table in 1.. {
+            if !s.room(&mut room, table, 100) {
+                break;
+            }
+        }
+        let n = s.room_for() as u32;
+        assert!(!room.short && n >= 100);
+        // As many asleep as there is room for; then, again and again, one
+        // leaves the middle and another comes.
+        for k in 0..n {
+            s.sleep(k, u64::from(k));
+        }
+        for k in n..4 * n {
+            let gone = (k - n) * 7 % k + 1;
+            if s.remove(gone).is_some() {
+                s.sleep(k, u64::from(gone));
+            }
+            assert_eq!(s.room_for(), n as usize, "after {k}");
+        }
+    }
+
     proptest! {
         /// Whatever entries come and go, finding, changing and removing by
         /// key give what a search of every place gives.
