@@ -31,6 +31,9 @@ pub(crate) struct Slot {
     chances: u8,
 }
 
+/// Changed blocks that begin a commit, whatever the cache holds (32 MiB).
+pub(crate) const COMMIT_BLOCKS: usize = 1 << 13;
+
 /// The cache of one volume.
 #[derive(Debug, Clone)]
 pub(crate) struct Cache {
@@ -68,9 +71,10 @@ impl Cache {
     }
 
     /// Whether as many blocks wait for the next commit as one may hold.
-    /// Two commits then fit in the cache.
+    /// Two commits then fit in the cache, and beginning one, a single call,
+    /// stays short ([`COMMIT_BLOCKS`]).
     pub(crate) fn is_full_of_changes(&self) -> bool {
-        self.dirty >= self.limit / 2
+        self.dirty >= (self.limit / 2).min(COMMIT_BLOCKS)
     }
 
     /// Blocks held.

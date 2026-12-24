@@ -5,7 +5,7 @@ Phase 1 is library code tested on the host; phases 2 to 4 need it;
 phase 5 comes last. Hotspot files (`AGENTS.md`, "Working with many
 PRs") are touched only where a task says so: `kernel/src/cell/host.rs`
 in 2.4 (hook H1 of design D10), `bench/baseline.json` in 5.2,
-`docs/security.md` in 5.3. Snapshot format version 20 is reserved for
+`docs/security.md` in 5.3. Snapshot format version 22 is reserved for
 this change (task 4.1).
 
 ## 0. Design
@@ -34,7 +34,7 @@ this change (task 4.1).
 
 ## 4. Snapshots
 
-- [ ] 4.1 Snapshot format version 20: per-thread and per-cell signal state, the timer as time left, the host-held pending set of a suspended cell, the checks of decoding, the upgrade step from the version before it (19, `incremental-suspend`'s difference files) and a recorded file of that version (design D11); verify `cargo test -p rhizo-snapshot signals` and `version_19_file_upgrades`, and the in-kernel `signal_state_across_suspend` (pending signal, handlers, timer; eager and lazy resume, a snapshot file loaded) on both architectures
+- [x] 4.1 Snapshot format version 22: per-thread and per-cell signal state, the timer as time left, the host-held pending set of a suspended cell, the record of a cell handle's descriptor opened with `O_PATH`, the checks of decoding, the upgrade step from the version before it (21) and a recorded file of that version (design D11); verify `cargo test -p rhizo-snapshot signals` and `version_21_file_upgrades`, and the in-kernel `signal_state_across_suspend` (pending signal, handlers, timer; eager and lazy resume, a snapshot file loaded) on both architectures
 
 ## 5. Benchmarks and documents
 

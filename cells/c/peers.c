@@ -25,7 +25,8 @@
 //   return ESRCH, and what it received, then waits for the file `/end`;
 // - `blocker`: blocks every signal, prints `ready`, waits for the file
 //   `/end`, then takes every signal pending and prints how many standard
-//   and real-time ones it found;
+//   and real-time ones it found; `blocker hold` then waits for the file
+//   `/stop`;
 // - `storm CHILD`: prints `ready`, waits for the file `/go`, then sends
 //   CHILD 100 000 signals, every one from 1 to 64 in turn but SIGKILL and
 //   SIGSTOP, prints how many were sent, refused with EAGAIN and refused
@@ -35,6 +36,16 @@
 //   SIGUSR1 is still blocked and pending (the host placed it meanwhile).
 // - `nap`: blocks SIGUSR1, prints `ready`, sleeps 100 ms, then prints
 //   whether SIGUSR1 is pending.
+// - `state MS`: handlers for SIGUSR1 (on an alternate stack), SIGRTMIN and
+//   SIGALRM; blocks the first two and sends itself SIGUSR1 once and
+//   SIGRTMIN twice, arms a timer of MS ms, prints `ready` and waits in
+//   `pause` for its SIGALRM; then unblocks them and prints what their
+//   handlers saw (the host suspended or copied it meanwhile).
+// - `wait HOW`: a handler for SIGUSR1, SIGUSR2 blocked; prints `ready` and
+//   waits for SIGUSR1 in a `nap` (`nanosleep`), a `spin` without calls or a
+//   `futex`, or takes SIGUSR2 with `sigtimedwait` (`take`); prints what the
+//   call returned and how often the handler ran (the host saved it
+//   meanwhile and loaded a file it changed).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +54,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/futex.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -207,7 +220,7 @@ static void send(int pid) {
     printf("kill %d: %d errno %d\n", pid, r, r == 0 ? 0 : errno);
 }
 
-static int blocker(void) {
+static int blocker(int hold) {
     uint64_t all = ~0ULL;
     if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, NULL, 8) != 0) {
         printf("rt_sigprocmask: errno %d\n", errno);
@@ -230,6 +243,10 @@ static int blocker(void) {
         }
     }
     printf("standard %d realtime %d\n", standard, realtime);
+    if (hold) {
+        fflush(stdout);
+        wait_for("/stop");
+    }
     return 0;
 }
 
@@ -286,7 +303,98 @@ static int nap(void) {
     return 0;
 }
 
+static volatile sig_atomic_t usr1, rt, alarms, own, on_alt;
+static char alt[32768];
+static pid_t sender; // the cell itself: a resume may give it another number
+
+static void on_state(int sig, siginfo_t *info, void *context) {
+    char here;
+    (void)context;
+    if (sig == SIGALRM) {
+        alarms++;
+        return;
+    }
+    own += info->si_pid == sender && info->si_code == SI_USER;
+    if (sig == SIGUSR1) {
+        usr1++;
+        on_alt = &here >= alt && &here < alt + sizeof alt;
+    } else {
+        rt++;
+    }
+}
+
+static int state(int ms) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_state;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+    sigset_t held;
+    sender = getpid();
+    sigemptyset(&held);
+    sigaddset(&held, SIGUSR1);
+    sigaddset(&held, SIGRTMIN);
+    struct itimerval timer = {.it_value = {ms / 1000, ms % 1000 * 1000}};
+    if (sigaltstack(&ss, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0 ||
+        sigaction(SIGRTMIN, &sa, NULL) != 0 || sigaction(SIGALRM, &sa, NULL) != 0 ||
+        sigprocmask(SIG_BLOCK, &held, NULL) != 0 || kill(getpid(), SIGUSR1) != 0 ||
+        kill(getpid(), SIGRTMIN) != 0 || kill(getpid(), SIGRTMIN) != 0 ||
+        setitimer(ITIMER_REAL, &timer, NULL) != 0) {
+        printf("setup failed (errno %d)\n", errno);
+        return 1;
+    }
+    printf("ready\n");
+    fflush(stdout);
+    int r = pause(), error = errno, early = usr1 + rt;
+    sigprocmask(SIG_UNBLOCK, &held, NULL);
+    printf("pause %d errno %d early %d alarms %d usr1 %d rt %d own %d alt %d\n", r, error,
+           early, (int)alarms, (int)usr1, (int)rt, (int)own, (int)on_alt);
+    return 0;
+}
+
+static void on_usr1(int sig) {
+    (void)sig;
+    hits++;
+}
+
+static int wait_in(const char *how) {
+    static siginfo_t info;
+    static int word;
+    struct timespec far = {1000, 0}, left;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0 || sigprocmask(SIG_BLOCK, &usr2, NULL) != 0) {
+        printf("setup failed (errno %d)\n", errno);
+        return 1;
+    }
+    printf("ready\n");
+    fflush(stdout);
+    long r = 0;
+    if (strcmp(how, "nap") == 0) {
+        r = nanosleep(&far, &left);
+    } else if (strcmp(how, "take") == 0) {
+        r = sigtimedwait(&usr2, &info, &far);
+    } else if (strcmp(how, "futex") == 0) {
+        r = syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    } else {
+        while (hits == 0) {
+        }
+    }
+    printf("%s %ld errno %d handled %d\n", how, r, r < 0 ? errno : 0, (int)hits);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[1], "wait") == 0) {
+        return wait_in(argv[2]);
+    }
+    if (argc > 2 && strcmp(argv[1], "state") == 0) {
+        return state(atoi(argv[2]));
+    }
     if (argc > 1 && strcmp(argv[1], "nap") == 0) {
         return nap();
     }
@@ -307,7 +415,7 @@ int main(int argc, char **argv) {
         return sink(argc > 2 && strcmp(argv[2], "all") == 0);
     }
     if (argc > 1 && strcmp(argv[1], "blocker") == 0) {
-        return blocker();
+        return blocker(argc > 2);
     }
     if (argc > 2 && strcmp(argv[1], "storm") == 0) {
         return storm(atoi(argv[2]));

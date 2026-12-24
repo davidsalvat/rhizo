@@ -348,6 +348,23 @@ impl CellRequest {
         }
     }
 
+    /// Its name, in the record of its refusal.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CellRequest::Spawn(_) => "spawn",
+            CellRequest::Channel { .. } => "channel",
+            CellRequest::Derive { .. } => "derive",
+            CellRequest::Revoke { .. } => "revoke",
+            CellRequest::Narrow { .. } => "narrow",
+            CellRequest::Reparent { .. } => "reparent",
+            CellRequest::Promote { .. } => "promote",
+            CellRequest::Add(_) => "add",
+            CellRequest::Approvals => "approvals",
+            CellRequest::Answer { .. } => "answer",
+            CellRequest::Lockfile(_) => "lockfile",
+        }
+    }
+
     /// The positions among the message's handles this request names:
     /// each must be below the number of handles the message carries.
     pub fn sent(&self) -> Vec<u8> {

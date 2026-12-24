@@ -265,7 +265,18 @@ impl Host {
                         }
                         continue;
                     }
-                    Err(e) => (id, Err(e), Vec::new()),
+                    Err(e) => {
+                        // An add its policy refuses has its own record, which
+                        // names the module.
+                        let told = matches!(request, CellRequest::Add(_))
+                            && asked.rights & request.right() != 0;
+                        if e == EACCES && !told {
+                            let detail = alloc::format!("{} refused: EACCES", request.name());
+                            let kind = crate::audit::Kind::Tree;
+                            crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
+                        }
+                        (id, Err(e), Vec::new())
+                    }
                 },
             };
             let frame = match reply {
@@ -409,14 +420,10 @@ impl Host {
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
-                // The entry outlives its grant, whose number another
-                // cell's grant may have taken since.
                 let held = self.with_handles(|_, _, grants| {
-                    grants.get(g).is_some_and(|x| {
-                        matches!(x.object(), Object::Cell(_))
-                            && x.holder() == asked.cell
-                            && *x.label() == l
-                    })
+                    grants
+                        .entry(asked.cell, l.as_bytes(), g)
+                        .is_some_and(|x| matches!(x.object(), Object::Cell(_)))
                 });
                 if held { Ok(g) } else { Err(EACCES) }
             }

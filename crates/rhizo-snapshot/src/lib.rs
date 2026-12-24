@@ -43,6 +43,8 @@
 //!          sessions, after the messages, only when there is one;
 //!          version 17: the turns and answers waiting on them, after the
 //!          sessions, only when there is one)
+//! signals  (version 22) length u64, then the cell's signal state and timer
+//!          (laid out in `signals.rs`), empty for a cell without any
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
 //!          ([`TreeState`], laid out in `tree.rs`; version 14: the module
@@ -51,7 +53,7 @@
 //!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 21 and reads version 20 too, through
+//! This code writes version 22 and reads version 21 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -72,8 +74,11 @@
 //! no tracked save, version 19 to 20 no volume on disk (a version-19 file
 //! holds none, nor a call that moved a part of its bytes, and reads the
 //! same in version 20), version 20 to 21 no peer of a connected datagram
-//! socket and no refused connection (a version-20 file does not say them). The kernel reads only the current and the previous version; `rhizo
-//! snapshot upgrade` converts older files.
+//! socket and no refused connection (a version-20 file does not say them),
+//! version 21 to 22 no signal state: default actions, nothing blocked or
+//! pending, no timer (a version-21 file does not say them). The kernel
+//! reads only the current and the previous version; `rhizo snapshot
+//! upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
 //! pages it shares with its base module instead of holding them: they
@@ -100,9 +105,11 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rhizo_cell::elf::Machine;
 use rhizo_cell::quota::Quota;
+use rhizo_cell::signals::{Notice, Signals};
 use rhizo_cell::space::{Frames, WxRanges};
 use rhizo_cell::threads::{Thread, Threads, Wait};
 use rhizo_cell::words::Words;
@@ -116,6 +123,7 @@ use rhizo_net::Record;
 mod base;
 pub mod bundle;
 mod handles;
+mod signals;
 mod tree;
 pub use base::{
     Base, ChainError, Saved, delta, is_diff_save, name_base, rebuild, rebuild_chain, saved,
@@ -130,10 +138,10 @@ pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 20;
+pub const PREVIOUS: u32 = 21;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -203,6 +211,11 @@ pub enum FormatError {
     /// records than a cell holds, a message past its bounds or on an
     /// endpoint no record names, a length unlike its contents.
     BadHandles,
+    /// The signals section does not decode (version 22): a handler, number,
+    /// mask or alternate stack no system call sets, a thread the snapshot
+    /// does not have, more queued signals than a cell holds, a length
+    /// unlike its contents.
+    BadSignals,
     /// Registers the kernel cannot enter safely: a program counter (or, on
     /// x86_64, a thread pointer) outside the cell's addresses, or reserved
     /// `MXCSR` bits, any of which would fault in the kernel itself.
@@ -269,6 +282,8 @@ pub struct Snapshot {
     /// Where the files section starts (its length), after the pages'
     /// data, found once: every resume reads it.
     files: usize,
+    /// Where the signals section starts (its length), as well.
+    signals: usize,
     /// Where the tree section starts (its length), found once: every
     /// resume reads it.
     tree: usize,
@@ -512,8 +527,15 @@ impl Snapshot {
         let files_len = files.encoded_len();
         let mut records = Vec::new();
         rhizo_net::encode_records(sockets, &mut records);
-        let mut held = Vec::new();
+        // Room for the lengths of both sections, empty in most cells.
+        let mut held = Vec::with_capacity(16);
         handles::encode(handles, &mut held); // with its length
+        let signals = held.len();
+        let alarm = match cell.threads.alarm {
+            u64::MAX => u64::MAX,
+            due => due.saturating_sub(now).max(1),
+        };
+        signals::encode(cell.signals.as_deref(), alarm, &mut held);
         // Its policies are the defaults until the kernel sets its node's
         // (`set_tree`).
         let mut tree = Vec::new();
@@ -618,6 +640,7 @@ impl Snapshot {
         b[data_end..data_end + 8].copy_from_slice(&written.to_le_bytes());
         b.extend_from_slice(&(records.len() as u64).to_le_bytes());
         b.extend_from_slice(&records);
+        let signals = b.len() + signals;
         b.extend_from_slice(&held);
         let tail = b.len();
         b.extend_from_slice(&tree); // with its length
@@ -629,6 +652,7 @@ impl Snapshot {
             origin: cell.id,
             domain: cell.domain,
             files: data_end,
+            signals,
             tree: tail,
             plain_files: false,
             gives: false,
@@ -803,6 +827,7 @@ impl Snapshot {
         let old = core::mem::replace(&mut self.bytes, bytes);
         // The sections after the pages end both, unchanged.
         self.files = self.bytes.len() - (old.len() - self.files);
+        self.signals = self.bytes.len() - (old.len() - self.signals);
         self.tree = self.bytes.len() - (old.len() - self.tree);
         let records = self.records;
         let mut kept = 0;
@@ -835,9 +860,9 @@ impl Snapshot {
 
     /// The bytes decoding `file`, an exported snapshot, takes besides the
     /// file, one copy at a time (checked, then restored): its files
-    /// ([`Fs::decode_room`]), sockets, handles and tree sections, threads
-    /// and ranges; or all of it when it must be upgraded first (the upgrade
-    /// moves it) and that is more; and nothing for bytes
+    /// ([`Fs::decode_room`]), sockets, handles, signals and tree sections,
+    /// threads and ranges; or all of it when it must be upgraded first (the
+    /// upgrade moves it) and that is more; and nothing for bytes
     /// [`from_bytes`](Self::from_bytes) refuses before that.
     pub fn decode_room(file: &[u8]) -> u64 {
         if file.len() < HEADER + STATE + CHECKSUM || &file[..8] != MAGIC {
@@ -846,17 +871,23 @@ impl Snapshot {
         let bytes = &file[..file.len() - CHECKSUM];
         let sections = || {
             let mut at = section_after(bytes, 0).ok()?;
+            // A version-21 file has no signals section.
+            let signals = bytes[8..12] == VERSION.to_le_bytes();
             let threads = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as u64;
             let ranges = u16::from_le_bytes([bytes[14], bytes[15]]) as u64;
             // A number and a place for each thread, and the ranges.
             let mut room = 16 * threads + 2 * RANGE as u64 * ranges;
-            let rooms: [fn(&[u8]) -> u64; 4] = [
+            let rooms: [fn(&[u8]) -> u64; 5] = [
                 Fs::decode_room,
                 rhizo_net::records_room,
                 handles::decode_room,
+                signals::decode_room,
                 tree::decode_room,
             ];
-            for of in rooms {
+            for (i, of) in rooms.into_iter().enumerate() {
+                if i == 3 && !signals {
+                    continue;
+                }
                 let rest = bytes.get(at + 8..)?;
                 let section = rest.get(..usize::try_from(u64_at(bytes, at)).ok()?)?;
                 room += of(section);
@@ -946,6 +977,7 @@ impl Snapshot {
             origin: 0,
             domain: 0,
             files: 0,
+            signals: 0,
             tree: 0,
             plain_files: false,
             gives: false,
@@ -1021,8 +1053,14 @@ impl Snapshot {
         if len < handles_at.saturating_add(8) {
             return Err(FormatError::Truncated);
         }
-        let tree_at = u64_at(&snapshot.bytes, handles_at as usize)
+        let signals_at = u64_at(&snapshot.bytes, handles_at as usize)
             .checked_add(handles_at + 8)
+            .ok_or(FormatError::Truncated)?;
+        if len < signals_at.saturating_add(8) {
+            return Err(FormatError::Truncated);
+        }
+        let tree_at = u64_at(&snapshot.bytes, signals_at as usize)
+            .checked_add(signals_at + 8)
             .ok_or(FormatError::Truncated)?;
         if len < tree_at.saturating_add(8)
             || len - tree_at - 8 != u64_at(&snapshot.bytes, tree_at as usize)
@@ -1036,6 +1074,7 @@ impl Snapshot {
             return Err(FormatError::BadTree);
         }
         snapshot.files = files_at as usize;
+        snapshot.signals = signals_at as usize;
         snapshot.tree = tree_at as usize;
         match (tree::base(&snapshot.bytes[tree_at as usize + 8..]), based) {
             (None, None) => {}
@@ -1073,6 +1112,14 @@ impl Snapshot {
             page,
         )
         .ok_or(FormatError::BadHandles)?;
+        if snapshot.has_signals() {
+            let tid = |i: usize| u64_at(&snapshot.bytes, thread_at(i)) as u32;
+            let mut tids: Vec<u32> = (0..snapshot.thread_count()).map(tid).collect();
+            tids.sort_unstable();
+            let known = |tid: u32| tids.binary_search(&tid).is_ok();
+            signals::decode(snapshot.signals_bytes(), machine, known)
+                .ok_or(FormatError::BadSignals)?;
+        }
         Ok(snapshot)
     }
 
@@ -1364,7 +1411,112 @@ impl Snapshot {
 
     /// The encoded handles section (after its length).
     fn handles_bytes(&self) -> &[u8] {
-        &self.bytes[self.handles_at() + 8..self.tree_at()]
+        &self.bytes[self.handles_at() + 8..self.signals]
+    }
+
+    /// The encoded signals section (after its length).
+    fn signals_bytes(&self) -> &[u8] {
+        &self.bytes[self.signals + 8..self.tree]
+    }
+
+    /// Whether the cell had signal state (most have none, and then need
+    /// nothing decoded).
+    #[inline]
+    pub fn has_signals(&self) -> bool {
+        self.signals + 8 != self.tree
+    }
+
+    /// The bytes [`signal_state`](Self::signal_state) takes in memory at
+    /// most, 0 without signal state.
+    pub fn signals_room(&self) -> u64 {
+        match self.has_signals() {
+            true => {
+                // The threads read to be marked, in a table that grew.
+                let table = 2 * self.thread_count() * size_of::<Thread>();
+                signals::decode_room(self.signals_bytes())
+                    + Signals::marks_room(self.thread_count())
+                    + table as u64
+            }
+            false => 0,
+        }
+    }
+
+    /// The signal state recorded, for the cell [`cell`](Self::cell) makes at
+    /// `now`, the threads whose calls are made again marked
+    /// ([`Signals::calls_again`]). `None` without memory for the marks: the
+    /// cell is not to run. Apart from `cell`, out of the way of the cells
+    /// without any ([`has_signals`](Self::has_signals)).
+    #[cold]
+    #[inline(never)]
+    pub fn signal_state(&self, now: u64) -> Option<SignalState> {
+        let (signals, left) = self.signals();
+        let mut signals = signals.unwrap_or_else(Signals::boxed);
+        let recorded = signals.bytes();
+        signals
+            .calls_again(&self.threads(now))
+            .then(|| SignalState {
+                marks: signals.bytes() - recorded,
+                signals,
+                alarm: match left {
+                    u64::MAX => u64::MAX,
+                    left => now.saturating_add(left).min(u64::MAX - 1),
+                },
+            })
+    }
+
+    /// The cell's signal state, and its timer's time left in ns (`u64::MAX`:
+    /// not armed).
+    fn signals(&self) -> (Option<Box<Signals>>, u64) {
+        // Validated by `from_bytes` or written by `capture`.
+        signals::decode(self.signals_bytes(), self.machine(), |_| true).unwrap_or((None, u64::MAX))
+    }
+
+    fn machine(&self) -> Machine {
+        match u16::from_le_bytes([self.bytes[12], self.bytes[13]]) {
+            62 => Machine::X86_64,
+            _ => Machine::Aarch64,
+        }
+    }
+
+    /// Posts `notices`, signals the host held for the cell while it was
+    /// suspended, into the state recorded (design D11 of `add-signals`), as
+    /// they are posted into a live cell: ignored ones and those for a
+    /// thread it does not have are dropped. Whoever restores the cell wakes
+    /// the threads they interrupt. The tree section moves; no page does.
+    /// Returns the bytes the state then takes more in the memory of the cell
+    /// restored; `None`, changing nothing, without memory for the bytes
+    /// added here, asked for exactly: the snapshot may hold every page of
+    /// the cell.
+    #[must_use]
+    pub fn post_signals(&mut self, notices: &[Notice]) -> Option<u64> {
+        let (signals, left) = self.signals();
+        let was = signals.as_ref().map_or(0, |s| s.bytes());
+        let mut signals = signals.unwrap_or_else(Signals::boxed);
+        for n in notices {
+            let known = |i| u64_at(&self.bytes, thread_at(i)) as u32 == n.tid;
+            if n.tid == 0 || (0..self.thread_count()).any(known) {
+                // The host holds no real-time signal: none is refused.
+                let _ = signals.post(n.sig, n.tid, n.info);
+            }
+        }
+        if signals.is_default() {
+            return Some(0);
+        }
+        let mut section = Vec::new();
+        signals::encode(Some(&signals), left, &mut section);
+        let old = self.signals..self.tree;
+        let more = section.len().saturating_sub(old.len());
+        self.bytes.try_reserve_exact(more).ok()?;
+        self.tree = self.signals + section.len();
+        self.bytes.splice(old, section);
+        Some(signals.bytes() - was)
+    }
+
+    /// The bytes [`post_signals`](Self::post_signals) of `notices` signals
+    /// takes at most: the snapshot moved, the state decoded and written.
+    pub fn post_room(&self, notices: usize) -> u64 {
+        let state = Signals::BYTES + self.signals_room();
+        self.bytes.len() as u64 + 4 * (state + notices as u64 * Signals::THREAD_BYTES)
     }
 
     /// Whether the cell held a handle or a model session (most cells hold
@@ -1386,11 +1538,13 @@ impl Snapshot {
     /// wrote: a bundle adds the links of the channels between its members
     /// and their messages. The sections after it move; no page does.
     pub fn set_handles(&mut self, h: &Handles) {
-        let tree = self.bytes.split_off(self.tree_at());
+        let after = self.tree - self.signals;
+        let rest = self.bytes.split_off(self.signals);
         self.bytes.truncate(self.handles_at());
         handles::encode(h, &mut self.bytes);
-        self.tree = self.bytes.len();
-        self.bytes.extend_from_slice(&tree);
+        self.signals = self.bytes.len();
+        self.tree = self.signals + after;
+        self.bytes.extend_from_slice(&rest);
     }
 
     /// Records `fs` in place of the files [`capture`](Self::capture)
@@ -1399,7 +1553,7 @@ impl Snapshot {
     /// sections after it move; no page does.
     pub fn set_files(&mut self, fs: &Fs) {
         let (at, sockets) = (self.files_at(), self.sockets_at());
-        let after = self.tree - sockets;
+        let (signals, tree) = (self.signals - sockets, self.tree - sockets);
         let rest = self.bytes.split_off(sockets);
         self.bytes.truncate(at);
         // Encoded in place, with the room it takes: growing by doubling
@@ -1410,7 +1564,8 @@ impl Snapshot {
         fs.encode(&mut self.bytes);
         let written = (self.bytes.len() - at - 8) as u64;
         self.bytes[at..at + 8].copy_from_slice(&written.to_le_bytes());
-        self.tree = self.bytes.len() + after;
+        self.signals = self.bytes.len() + signals;
+        self.tree = self.bytes.len() + tree;
         self.bytes.extend_from_slice(&rest);
         self.plain_files = false;
     }
@@ -1725,13 +1880,22 @@ impl Snapshot {
             // ([`cpu`](Self::cpu)).
             cpu: rhizo_cell::cpu::Profile::HOST,
             tracked: self.tracked,
-            // Signal state is not recorded before format version 20
-            // (task 4.1 of `add-signals`).
+            // Its caller's to add ([`signal_state`](Self::signal_state)).
             signals: None,
             // A snapshot is taken of a cell that ran.
             ran: true,
         }
     }
+}
+
+/// What [`Snapshot::signal_state`] restores.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignalState {
+    pub signals: Box<Signals>,
+    /// Its timer's deadline (`u64::MAX`: not armed).
+    pub alarm: u64,
+    /// Bytes the marks added to those of the state recorded.
+    pub marks: u64,
 }
 
 /// A cell's tree limits from its quotas (no limit on descendants).
@@ -1772,7 +1936,8 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
-/// [`from_17`], [`from_18`], [`from_19`], [`from_20`]).
+/// [`from_17`], [`from_18`], [`from_19`], [`from_20`],
+/// [`from_21`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1807,7 +1972,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             17 => from_17(&mut bytes)?,
             18 => from_18(&mut bytes)?,
             19 => from_19(&bytes),
-            _ => from_20(&mut bytes)?,
+            20 => from_20(&mut bytes)?,
+            _ => from_21(&mut bytes)?,
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1864,8 +2030,8 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
 }
 
 /// Where the section after the first `skip` sections (files, sockets,
-/// handles: each a length and its bytes) starts in `bytes`, a snapshot
-/// without its checksum. Every count and length that places it is
+/// handles, and from version 22 signals: each a length and its bytes)
+/// starts in `bytes`, a snapshot without its checksum. Every count and length that places it is
 /// checked: `Truncated` if they point past the bytes, `BadPage` for a
 /// record of no size. A base page record (version 16) holds no data.
 fn section_after(bytes: &[u8], skip: usize) -> Result<usize, FormatError> {
@@ -1995,6 +2161,19 @@ fn from_20(bytes: &mut [u8]) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Version 21 to 22 (`bytes` without their checksum): an empty signals
+/// section before the tree section, which stays last. What a version-21
+/// cell caught, blocked or awaited is in no file: it resumes with default
+/// actions, as version 21 resumed it.
+fn from_21(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
+    // Files, sockets, then handles.
+    let at = section_after(bytes, 3)?;
+    // Exactly, the checksum `upgrade` appends included, as in `from_18`.
+    bytes.reserve_exact(8 + CHECKSUM);
+    bytes.splice(at..at, [0; 8]);
+    Ok(())
+}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -2059,6 +2238,8 @@ mod diff_tests;
 mod handle_tests;
 #[cfg(test)]
 mod module_tests;
+#[cfg(test)]
+mod signal_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
