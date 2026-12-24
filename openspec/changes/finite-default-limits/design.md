@@ -118,7 +118,7 @@ starts at zero. Two things follow.
   holds, whatever the copy asks for, and is asked when a shared page is
   copied. It is not reduced when the copy unmaps inherited memory, which
   errs on the side of refusing. It goes when the copy gets a memory limit,
-  or pages of its own on entering another domain.
+  as any copy does that enters another domain with pages of its own.
 
 **Shown to help (task 1.2).** Where every copy writes all it shares, this part
 changes nothing: the first cells to end give their memory back. It matters

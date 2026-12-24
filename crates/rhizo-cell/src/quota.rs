@@ -364,14 +364,14 @@ impl Meter {
     pub fn move_limit(&self, limit: u64) -> i64 {
         let was = held(self.used(), self.limit());
         self.put_limit(limit);
+        if limit < Quota::NONE.frames() {
+            self.inherited.set(0);
+        }
         held(self.used(), limit) as i64 - was as i64
     }
 
     #[inline(always)]
     fn put_limit(&self, limit: u64) {
-        if limit < Quota::NONE.frames() {
-            self.inherited.set(0);
-        }
         self.limit.set(limit);
         self.cap.set(limit.saturating_sub(self.ahead.get()));
     }
