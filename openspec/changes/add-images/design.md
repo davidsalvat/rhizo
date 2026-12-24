@@ -1,0 +1,273 @@
+# Design
+
+## Measured
+
+Images for amd64 from Docker Hub, December 2026:
+
+| | `debian:stable-slim` | `python:3.13-slim` | `node:22-slim` |
+|---|---|---|---|
+| Compressed | 29.9 MB | 43.1 MB | 80.0 MB |
+| Files / directories | 2,681 / 416 | 4,445 / 685 | 5,770 / 1,007 |
+| Symbolic / hard links | 176 / 1 | 501 / 1 | 514 / 2 |
+| File data in 4 KiB blocks | 82.2 MiB | 120.2 MiB | 227.2 MiB |
+| Names, counted for the cell | 1.3 MB | 2.1 MB | 2.5 MB |
+| Largest file | | | 118 MiB (`node`) |
+| Data if links were copies | 198.5 MiB | 250.0 MiB | 471.9 MiB |
+
+The Alpine images are smaller: `python:3.13-alpine` has 3,355 entries and
+48.3 MiB, `redis:8-alpine` 1,184 and 123.8 MiB, `node:22-alpine` 3,586 and
+166.6 MiB. The first two have 254 hard links each, all time zones of at most
+4 KiB. None of the six has a device node or an extended attribute; `redis` has
+one whiteout. All layers of thirteen images looked at are gzip. `node`,
+`redis`, `nginx` and `postgres` start through a shell script.
+
+A kernel with `INODES_MAX` raised and links replaced by second names of the
+same file (a probe, not this change), x86_64 without KVM:
+
+| | |
+|---|---|
+| Merging the layers, building the snapshot | 1.5 to 4.3 s in Python, 1.6 to 4.0 s |
+| `rhizo load --template`, 126.6 MB of `python` | 8.7 s, 14 MiB/s |
+| Kernel memory the loaded template takes | 122.8 MiB for 120.2 MiB of data |
+| A copy (`Fs`) of `debian` / `python` / `node` | 50 ns each |
+| The first change in a copy | 19 / 31 / 41 us |
+| `bash -c` with builtins only, from `debian` | works, 56 ms |
+| `python3 -c` importing `ssl`, `sqlite3`, `hashlib`, `json` | works, 1.1 ms of the kernel, 32 ms seen from the host |
+
+Those two are the programs run so far. The kernel reported two calls it does
+not have, `getpgrp` and `mremap`, and both programs went on. A longer list,
+with `pip`, `venv` and the usual tools, is still to be run.
+
+## D1. The host makes a template; the kernel runs a cell
+
+The host reads the image, builds its tree with `rhizo-fs`, starts the program
+in it with `rhizo_abi::exec` against memory of its own, captures that cell
+before its first instruction and exports it: a snapshot file as `rhizo save`
+writes. `load --template` and `fork` do the rest, as they are today. The
+kernel checks the file as any other hostile snapshot, so a mistake in this
+code is no new way into it.
+
+The host keeps the file under `<state>/images/`, named by the image's digest
+and the command: a second `rhizo run` of the same forks the template that is
+loaded, or loads the file, and reads no layer.
+
+The command line is in the snapshot's stack, so another command is another
+file and another load of the whole image. For `python -c ...` that is wrong,
+and D7 mends it. It comes later because it needs a protocol version, and
+this does not.
+
+Alternatives:
+
+- *The kernel reads layers.* gzip, tar and JSON from strangers in the kernel.
+  Never.
+- *A builder cell unpacks them.* The isolation is right, and it needs tar and
+  gzip programs in a cell, the layers sent in, and `..` and link rules decided
+  by those programs. Worth another look with `add-cell-processes`.
+- *Send the files with `run`.* A frame holds 1 MiB (`MAX_PAYLOAD`).
+
+## D2. Symbolic links are real
+
+`Node::Link(target)` in `rhizo-fs`. A path is walked as today. Only where a
+name turns out to be no directory (`step`) or is the last one of a call that
+follows links is it looked at whether it is a link, so a path without one
+pays at most the test of the last name's kind. `cell.fork_with_files_insns`
+and the file calls' counts must not rise; if they do, the phase stops there.
+
+A link in a view: an absolute one is `EXDEV`. Followed from the receiver's
+root, as Linux does with a bind mount, a cell with a writable view could
+make another open a file of its own choosing in the other's tree.
+
+Alternatives:
+
+- *The host copies what links point at.* No kernel change, and `python` goes
+  from 120 to 250 MiB, at the limit of 256.
+- *The host moves things* (`/lib/x` to `/usr/lib/x`, no `/lib`). The loader's
+  cache names `/lib/x86_64-linux-gnu/...`, so programs do not start.
+- *Second names of one file (hard links), directories included.* This is
+  the probe. `readlink`, `realpath` and `lstat` would lie, and Python and npm
+  call them.
+
+**Hard links** become copies made by the host, whose bytes count in the
+image's limit. In the six images that costs 0 to 3.8 MiB (one copy of `perl`
+in the Debian ones, 254 of a block in Alpine's). Two names of one inode wait
+for a program that needs them.
+
+`symlink(2)` is not in this change's first phases: no image needs it to
+start. `pip`, `venv` and `npm` make links, so it comes with phase 4.
+
+## D3. 16,384 entries
+
+One constant. What it costs:
+
+- A cell that uses few files pays nothing: the tables grow with use.
+- The first change in a copy copies the table of entries, 8 bytes each and one
+  count to raise each: 31 us with the files of `python` (on the host), once per
+  copy that opens a file. At 16,384 it is 131 KB and about 90 us, by the same
+  slope.
+  The memory for it is asked for and counted (`bound-file-copies`), so a fork
+  bomb is refused, not served.
+- The largest a cell can make the tables is 164 KB, 66 KB today. The names
+  and targets count against its memory (`NAME_COST` and their bytes).
+
+`DATA_MAX` stays at 256 MiB. `node` fits; the full `python:3.13` image, 414.5
+MB compressed, does not, and is refused with the number. Larger ones want their files
+on a volume's disk, which cannot start programs yet (`add-volumes`, out of
+scope).
+
+Alternatives: 8,192 (`node` leaves room for 900); 32,768, as volumes have
+(no image that fits 256 MiB needed it, and the tables would be 295 KB).
+
+## D4. One place for hostile layers
+
+`cli/src/image/layers.rs` is the only code that turns archive entries into
+paths. Its output is a tree of plain names, and nothing after it parses a
+path of an image. It never touches the host's file system, so a mistake here
+can give a wrong tree to a cell, never a written file on the host.
+
+| In a layer | Decision |
+|---|---|
+| Leading `/` or `./`, repeated `/` | removed: names are relative to the root |
+| A `..` part, a zero byte, a part over 255 bytes, a path over 4,095 | the image is refused |
+| An entry below a link or a file | refused. A link is never followed while merging: `a -> /etc` then `a/passwd` is the classic way out |
+| A directory where a directory is | kept, its entries stay |
+| Any other entry at a taken path | replaces it, and all below it |
+| The same path twice in one layer | the last one, as `tar` does |
+| `.wh.NAME` | removes `NAME` of earlier layers, not of its own; a name that is `.`, `..` or empty is refused |
+| `.wh..wh..opq` | removes what earlier layers left in the directory; any other `.wh..wh.` name is refused |
+| A symbolic link | kept as it is, wherever it points: only the cell follows it, in its own tree. Empty or over 4,095 bytes is refused |
+| A hard link | to a file already in the tree, by a path under these same rules; to anything else refused |
+| Character and block devices, FIFOs | refused, naming the entry (question 5) |
+| Owner, group, mode, times, extended attributes | dropped |
+| The size an entry states | read as many bytes and no more; ended early is refused |
+| Sparse files | refused |
+
+**Limits**, checked while reading, whatever a header says: 16,384 entries,
+256 MiB of blocks, 1 GiB decompressed per image, 128 layers, 4 MiB for a
+manifest, an index or a configuration, 1 GiB compressed on disk. What a
+later layer replaces still counts in the 1 GiB.
+
+**Digests** first: a layer is hashed as it comes and used only if the hash is
+its manifest's; so are the configuration and the manifest itself, and the
+decompressed layer against the configuration's `diff_ids`. An image from a
+file says its own digests, so for it they prove that the file is whole, not
+who made it.
+
+The reader is safe Rust. From phase 4, when anyone's image comes by name, it
+runs in a child confined as the package proxy's (`confine-package-proxy`):
+the layers in through descriptors, the snapshot out, no files, no sockets.
+
+## D5. What the operator approves
+
+`rhizo` shows an image once, before it first runs, and records it in the audit
+log. All its text goes through the same escaping as what a cell prints.
+
+```
+image    python:3.13-slim
+digest   sha256:...
+layers   4, 43.1 MB, 120.2 MiB of files in 5,632 entries
+command  python3
+env      PATH, LANG, GPG_KEY, PYTHON_VERSION, PYTHON_SHA256
+not kept user app; ports 80/tcp; volume /data
+```
+
+At a terminal it asks; `--yes` answers, and without a terminal and without
+`--yes` it stops. The answer is kept with the digest: the same image does not
+ask twice, and a tag that comes to mean another digest does.
+
+**An image gives no rights.** Network, views, handles and limits are only
+what the options of `run` say, as for any cell. The environment reaches the
+cell and nothing else on the host: it never sets a variable of `rhizo` or of a
+program it starts.
+
+**The user** is shown and not kept: a cell sees user 0 and can harm only its
+own cell. `USER` in an image protects a shared kernel, which is not how cells
+are kept apart.
+
+**Credentials** (phase 4): anonymous first. The token service named by the
+registry must be HTTPS and is asked with no secret. Private registries come
+with `rhizo registry login`, a file of the state directory with mode 0600,
+read by the parent of D4's child, never by the child. `~/.docker/config.json`
+is not read: it can name programs to run.
+
+## D6. Dependencies of `cli`
+
+- `flate2` with `miniz_oxide` (permissive licenses, checked by `cargo deny`):
+  all layers seen are gzip, and the standard library has no decoder.
+- `tar` (the same), without its default features, for its reader of
+  entries, long names and PAX records. Its `unpack` is never called, and
+  `disallowed-methods` in `clippy.toml` forbids it.
+- `serde_json`, `sha2`, `ureq` and `rustls` are there already.
+
+zstd layers are refused by name until an image needs them. No code comes from
+Docker, containerd or a copyleft project; the formats are the OCI's published
+specifications.
+
+`cli` also takes `rhizo-abi` and `rhizo-mm` (`xtask/src/deps.rs`), and a flat
+memory of its own for D1. The test double took 38 s with the 118 MiB of
+`node`.
+
+## D7. A command without another load
+
+`run` names a loaded template whose files the cell starts with, where today
+it names a set of files the kernel ships, and a program in them.
+`Host::spawn_file` does it already for the kernel's tests; the probe reached it
+with 30 lines in `control.rs`, and a `python3` started in 1.1 ms of the
+kernel's time. The template's files are shared copy on write within its
+domain, as for `fork`; for another domain it is a full copy unless
+published, by the rules that exist.
+
+## D8. What does not run
+
+- **More than one process.** `docker-entrypoint.sh` of `node` ends in `exec`;
+  `bash` runs its own commands and no others. Until `add-cell-processes`, the
+  host refuses an entrypoint that is a script of a shell and says to pass
+  `--entrypoint`: `rhizo run --image node:22-slim --entrypoint node -- -v`.
+- **More than 256 MiB of files, or 16,384 entries.** Refused with the numbers.
+- **More memory than the VM has.** A loaded template takes its data once (122.8
+  MiB for `python`), and the VM has 256 MiB unless told otherwise. What the
+  load itself needs at its peak is not measured yet; `node` will want
+  `rhizo up --memory`.
+
+## Order
+
+| Phase | Pull requests | A user can |
+|---|---|---|
+| 1 | links and the bound, in the kernel | nothing new; programs in cells follow links |
+| 2 | `run --image FILE` | run `python:3.13-slim` from a saved file, one load per command |
+| 3 | a cell from a loaded template's files (protocol) | run any command of a loaded image in milliseconds |
+| 4 | the registry and the pin; the confined reader; `symlink(2)` | run it by name |
+| 5 | after `add-cell-processes`: scripts, `bash`, `node`'s entrypoint | run most images as they are |
+
+Phase 1 comes alone because no program of an image starts without links and
+they change the snapshot format.
+
+`rhizo run ./my-program` for one static or dynamic file is the same path
+without layers: a few lines after phase 2.
+
+## Open questions
+
+1. **Real links in the kernel, or copies made by the host?** Real links. Copies
+   double an image and stop at `python`.
+2. **The snapshot format's number.** Yours to give. One version: links. The
+   bound on files needs none, but a file with more than 4,096 entries does
+   not load in an older kernel, which says it is corrupt.
+3. **A saved file first, or the registry?** The file. It has every hostile
+   layer of the other, and no network, credentials or pins. A registry alone
+   is another pull request of its size.
+4. **A command by a new load in phase 2, or wait for the protocol?** Load.
+   It shows the whole path with no protocol version, and phase 3 replaces only
+   the last step.
+5. **A device node: refuse the image, or leave the entry out?** Refuse. Images
+   of today do not have them, and a program that finds `/dev/null` missing
+   fails later and stranger. A cell has no `/dev` now: if a common image
+   fails for it, that is a change of the kernel's files, not of this one.
+6. **An absolute link in a view: `EXDEV`, or followed in the receiver's tree
+   as Linux does?** `EXDEV`. The cost: a view of `/usr` of an image has some
+   links that do not open.
+7. **Ask before a new image's first run?** Yes, once per digest, `--yes` for
+   scripts. Without a question, a tag typed wrong runs a stranger's program;
+   it runs in a cell, but with the network and views the command line gave.
+8. **Confine the reader from phase 2?** From phase 4. In phase 2 the operator
+   has the file and the reader is safe Rust that writes nothing; in phase 4
+   the child exists already in the proxy's shape.
+9. **16,384 or 32,768 entries?** 16,384 (D3).

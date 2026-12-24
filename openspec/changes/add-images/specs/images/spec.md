@@ -1,0 +1,86 @@
+# images
+
+## ADDED Requirements
+
+### Requirement: A program from an image
+`rhizo run --image IMAGE [-- command...]` SHALL start a cell whose files are
+the image's, whose program, arguments, environment and working directory are
+the image's configuration, and whose command the caller's replaces when one
+is given, as Docker does. The image's `ENTRYPOINT` SHALL stay before the
+command unless `--entrypoint` replaces it. A program that starts with `#!`
+SHALL be started through its interpreter.
+
+#### Scenario: A Python image
+- **WHEN** a user runs `rhizo run --image python.tar -- python3 -c 'import ssl, sqlite3; print(6 * 7)'` with a saved `python:3.13-slim`
+- **THEN** it prints 42 and exits 0
+
+#### Scenario: Another architecture
+- **WHEN** the image has no variant for the kernel's architecture
+- **THEN** it is refused, naming the architectures the image has
+
+### Requirement: Layers are merged in memory
+The host SHALL build the image's files from its layers in memory and SHALL
+NOT write a path of an image to its own file system. A later layer's entry
+SHALL replace an earlier one's at the same path, a whiteout SHALL remove
+what earlier layers left there and nothing of its own layer, and an opaque
+whiteout everything earlier layers left in its directory.
+
+#### Scenario: A whiteout
+- **WHEN** a layer holds `etc/.wh.motd` and an earlier one `etc/motd`
+- **THEN** the cell finds no `/etc/motd` and no name that starts with `.wh.`
+
+### Requirement: Hostile layers are refused
+The host SHALL refuse a whole image, naming the layer and the entry and
+starting nothing, when a layer has a path with a `..` part, an entry below
+something that is not a directory, a hard link to a file that does not
+exist, a device node, or an entry whose data ends early, or when a layer or
+the configuration does not have the digest its manifest gives.
+
+#### Scenario: Climbing out
+- **WHEN** a layer holds `../../root/.ssh/authorized_keys`
+- **THEN** the image is refused and no file of the host changes
+
+#### Scenario: Through a link
+- **WHEN** a layer makes `a` a link to `/etc` and a later entry is `a/passwd`
+- **THEN** the image is refused, as `a` is not a directory
+
+### Requirement: Images are bounded
+The host SHALL refuse an image that passes the limits on files, on file
+data, on the bytes read from a layer, or on the length of a path or a link.
+It SHALL stop reading at the limit, whatever sizes the archive states.
+
+#### Scenario: A decompression bomb
+- **WHEN** a layer of 1 MB decompresses to 100 GB
+- **THEN** the image is refused once the limit is passed, with the host's memory bounded by that limit
+
+### Requirement: An image is pinned by its digest
+A name with a tag SHALL be resolved to a manifest digest once and used by
+that digest from then on. A tag that names another digest later SHALL NOT
+change what runs until the operator asks for it with `rhizo image pull`,
+which SHALL show both. Every start SHALL record the digest in the audit log.
+
+#### Scenario: A tag that moved
+- **WHEN** the registry's `python:3.13-slim` changes after a first run
+- **THEN** `rhizo run --image python:3.13-slim` starts the pinned one
+
+### Requirement: The operator sees what an image asks for
+Before an image not used before starts, `rhizo` SHALL show its digest, its
+layers and their sizes, its command, its working directory, its
+environment, and what of its configuration it does not honor (user, ports,
+volumes, health check), with every character that could steer a terminal
+made visible. An image SHALL NOT give its cell any network, view, handle,
+limit or other right: only the options of `run` do.
+
+#### Scenario: An image that exposes a port
+- **WHEN** an image has `EXPOSE 80` and `USER app` and runs without `--egress`
+- **THEN** both are shown as not honored, and its cell reaches no network
+
+### Requirement: Registry credentials stay on the host
+The host SHALL reach a registry over verified TLS only, SHALL send a
+credential only to the registry it was given for and that registry's token
+service, never to a host it is redirected to, and SHALL NOT put one in a
+cell, a template, a snapshot, a log line or an error message.
+
+#### Scenario: Redirected to a file host
+- **WHEN** the registry redirects a layer's download to another host
+- **THEN** the request made there has no `Authorization` header, and the bytes are used only if they have the layer's digest
