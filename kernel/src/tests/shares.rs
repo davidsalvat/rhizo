@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
+    ktest_case!(timers_no_thread_runs_for_are_charged),
     ktest_case!(an_ended_cell_is_charged),
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
@@ -269,6 +270,46 @@ fn cpu_cap_holds_a_gang() {
         let most = periods * cpus * 20;
         assert!(looks <= most, "{looks} looks for work (at most {most})");
         for id in [gang, root] {
+            assert!(host.kill(id));
+        }
+    }
+}
+
+/// Spec `isolation`, "A timer no thread runs for": every thread in `pause`,
+/// two or many, and an ignored `SIGALRM` every microsecond. All the cell's
+/// CPU time is the kernel's, and its quota counts most of what the
+/// scheduler counts, from when a CPU takes the cell to when it files it:
+/// at least half with two threads, where taking and leaving the cell, the
+/// same for any cell, weigh most, and nine tenths with many, where the
+/// looks at each thread do.
+fn timers_no_thread_runs_for_are_charged() {
+    for (threads, tenths) in [(&b"1"[..], 5), (b"200", 9)] {
+        let mut host = Host::new();
+        let root = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 48 * MIB, // the many threads' stacks
+            cpu_ns: u64::MAX - 1,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(root, quota, 1), "limits of {root}");
+        let storm = spawn(&mut host, "signals", &[b"timer-storm", threads]);
+        let spec = child(40, 1 << 60, 0, u32::MAX);
+        host.adopt(storm, root, spec, Actor::Host).expect("placed");
+        host.run(|h| h.output(storm) == Some(b"storming\n"));
+        host.run_until(now_ns() + 50_000_000, |_| false); // all in `pause`
+        let counts = |host: &mut Host| {
+            let charged = host.charged_ns(root).expect("shared by weight");
+            (cpu_of(host, &[storm]), charged)
+        };
+        let before = counts(&mut host);
+        host.run_until(now_ns() + 300_000_000, |_| false);
+        let after = counts(&mut host);
+        let (used, charged) = (after.0 - before.0, after.1 - before.1);
+        let line = alloc::format!("({used} of {charged} ns) ");
+        crate::arch::console::BootConsole.write_bytes(line.as_bytes());
+        let least = charged / 10 * tenths;
+        assert!(used >= least, "{used} ns of {charged} ns counted");
+        for id in [storm, root] {
             assert!(host.kill(id));
         }
     }

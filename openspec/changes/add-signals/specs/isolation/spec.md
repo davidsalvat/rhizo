@@ -39,3 +39,13 @@ the room of another.
 #### Scenario: Storm
 - **WHEN** a parent sends 100000 standard and real-time signals to a child that blocks them all
 - **THEN** standard signals coalesce, real-time ones stop at 64 with `EAGAIN`, and the child's kernel memory stays within its limit
+
+### Requirement: Kernel work for a cell is its CPU time
+All the work the kernel does to run a cell SHALL count against its CPU
+time quota, from when a CPU takes the cell until it is put back, whether
+or not a thread of it runs: firing its timers, looking for a thread to
+run, waiting for its lock, and finding what it waits for next.
+
+#### Scenario: A timer no thread runs for
+- **WHEN** a cell with a CPU quota ignores `SIGALRM`, asks for it every microsecond and has every thread in `pause`, two threads or 201, on one CPU and on four
+- **THEN** its quota counts at least half of the CPU time the scheduler charges its domain with two threads, and nine tenths with 201
