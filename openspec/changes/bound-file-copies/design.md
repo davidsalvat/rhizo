@@ -37,8 +37,10 @@ files or descriptors. One list in the dispatch of system calls names them
 (`Abi::handle`); any other call pays nothing, and on tables of its own one of
 the list pays for one test of a flag. Every spawned cell starts on the tables
 of one common empty file system, so this matters to all cells, not to forks
-alone. A call missing from the list would copy tables unasked: debug builds,
-which the in-kernel tests are, stop there.
+alone. Two kinds of call are not on it and ask later: `epoll_wait`, once it
+has an event to mark as seen, and reads and writes, once they know that the
+descriptor is a file, a pipe or an event counter and not a socket. A call that
+copies tables unasked stops debug builds, which the in-kernel tests are.
 
 **Asked and held.** Several CPUs could each be told yes for the same memory.
 So what is granted is set aside in `RESERVE` in the same hold of the
