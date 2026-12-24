@@ -109,6 +109,7 @@ fn the_baseline_profile_hides_the_cpu_model() {
 fn clearing_the_history_changes_no_cell() {
     use super::speculation::{force_history, this_cpu};
     use rhizo_core::speculation::History;
+    use rhizo_hal::Console;
 
     /// On the CPU it runs on; returns its vector table.
     fn force(way: u64) -> u64 {
