@@ -1435,6 +1435,7 @@ fn refusals() {
             ..entry(b"net", b"", None)
         },
         entry(b"big", b"", None),
+        entry(b"bare", b"", None),
     ];
     let policy = Policy::new(budget, Approver::Host, &entries).expect("a policy");
     host.set_modules(agent, policy).expect("its policy");
@@ -1451,6 +1452,7 @@ fn refusals() {
         (b"dev", true, Egress::None, MIN),
         (b"net", false, Egress::Full, MIN),
         (b"big", false, Egress::None, big),
+        (b"bare", false, Egress::None, Limits::ZERO),
     ] {
         host.load_module(echo, name, b"3.13", &[0; 64], unsigned, egress, least)
             .expect("a module");
@@ -1486,7 +1488,8 @@ fn refusals() {
         ended(&host, agent),
         (
             Ending::Killed,
-            "kernel 0\nunlisted 13\nunsigned 2\nwide 13\nmemory 122\nadd 0 2\n\
+            "kernel 0\nunlisted 13\nunsigned 2\nwide 13\nmemory 122\n\
+             no memory 12\nno cpu 62\nno sockets 105\nadd 0 2\n\
              children 122\ndone\n"
                 .into()
         )

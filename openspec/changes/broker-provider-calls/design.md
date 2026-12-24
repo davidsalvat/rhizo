@@ -145,14 +145,22 @@ again. The cell would also have to know whether its text was kept.
 - **Snapshot.** A turn in flight when a save stops waiting is saved as an
   answer `EIO`. Its token ids are now cut back in the saved record too, so
   a copy loaded elsewhere may send it again. The format does not change.
-- **A lost broker session** (by reading, not reproduced yet). After
-  `DeviceLost`, `NoSession` or a lost connection, the kernel opens a new,
-  empty session at the next turn, but its own token ids still hold the old
-  context, which a snapshot then saves. It will put the context back
-  first, as a resume does (D10 of `add-accelerators`). If it no longer
-  keeps the token ids, because the memory quota could not hold them, it
-  has nothing to put back: every later turn on that session gets `EIO`,
-  and the cell opens another. This applies to local engines too.
+- **A lost broker session.** After `DeviceLost`, `NoSession` or a lost
+  connection, the kernel opened a new, empty session at the next turn, and
+  the cell read an ordinary answer computed without its context. Now it
+  puts the context back first, as a resume does (D10 of
+  `add-accelerators`). If it no longer keeps the token ids, because the
+  memory quota could not hold them, it has nothing to put back: every later
+  turn on that session gets `EIO`, and the cell opens another. This applies
+  to local engines too.
+  - It waits for a turn: a broker that is down is not asked again and again
+    for sessions nobody uses. Only a resume puts a context back at once.
+  - If the broker refuses the context, the turns that wait fail with its
+    error, and the next turn tries again. A session loaded on another model
+    whose tokens differ is such a case.
+  - A copy made while the context is not whole at the broker puts back its
+    own. A suspend does not wait for a context on its way: it saves the
+    token ids.
 
 ## Known gaps
 

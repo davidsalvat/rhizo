@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(files_count_after_a_resume),
+    ktest_case!(tables_count_once_after_a_resume),
     ktest_case!(pages_no_longer_shared_count_as_they_come_back),
     ktest_case!(memory_lowered_while_suspended_holds),
     ktest_case!(memory_raised_while_suspended_holds),
@@ -27,6 +28,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpu_time_limited_while_suspended_holds),
     ktest_case!(a_suspended_cell_keeps_what_it_holds),
     ktest_case!(a_reserved_root_copies_file_pages),
+    ktest_case!(a_copy_wipes_pages_within_its_limit),
+    ktest_case!(a_copy_never_shows_wiped_pages),
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(endless_requests_do_not_hold_the_host),
     ktest_case!(children_from_inside),
@@ -678,6 +681,40 @@ fn files_count_after_a_resume() {
     }
 }
 
+/// Spec `isolation`, "Tables counted once after a resume": a limited cell
+/// with many files, which it opens again and again, is copied, suspended and
+/// resumed several times. Each copy has it make its tables its own again; it
+/// counts them once.
+fn tables_count_once_after_a_resume() {
+    let mut files = rhizo_fs::Fs::new();
+    for i in 0..1000 {
+        let path = alloc::format!("/f{i}");
+        files.put_file(path.as_bytes(), b"").expect("file");
+    }
+    let mut host = Host::new();
+    let image = crate::cell::test_image("hog");
+    let mut id = host
+        .spawn_with_files(image, &[b"hog", b"wait"], files, true, false)
+        .expect("hog");
+    assert!(host.set_quota(id, quota(8)));
+    let mut round = |host: &mut Host| {
+        let copy = host.fork(id, 1).expect("a copy")[0];
+        for _ in 0..8 {
+            host.step(); // it looks for its file, which changes its tables
+        }
+        assert!(host.kill(copy));
+        let snapshot = host.suspend(id).expect("suspended");
+        id = host
+            .resume(snapshot, Resume::Eager, true, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        host.counted_frames(id).expect("live")
+    };
+    round(&mut host);
+    let first = round(&mut host);
+    let last = [(); 6].map(|_| round(&mut host));
+    assert!(last[5].abs_diff(first) <= 2, "{first}, then {last:?}");
+}
+
 /// Spec `cell-hierarchy`, "The other holder ends": pages a cell shares with
 /// a copy of it are not counted at its resume; once the copy is gone, those
 /// that come back are, even past its limit.
@@ -868,6 +905,101 @@ fn a_reserved_root_copies_file_pages() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
+/// The pages a copy wipes come out of its own limit (spec `cell-hierarchy`,
+/// budgets): with as little free beside the limits as the copy of a child
+/// takes, one that has a page to wipe can be copied too.
+fn a_copy_wipes_pages_within_its_limit() {
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(32), 8), "a budget");
+    let plain = idle(&mut host);
+    let wiped = spawn(&mut host, "copies", &[]);
+    for cell in [plain, wiped] {
+        host.place(cell, parent, child(4, 0), 0).expect("placed");
+    }
+    while host.output(wiped) != Some(b"ready\n") {
+        host.step();
+    }
+    crate::cell::drop_images();
+    let mut copied = |cell: u32, free: u64| {
+        let mut held = Vec::new();
+        while memory::free_for_cells() > free {
+            held.push(memory::alloc_for_cell(1).expect("free"));
+        }
+        let copy = host.fork(cell, 1);
+        for frame in held {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+        copy.map(|c| host.kill(c[0]))
+    };
+    let least = (0..64).find(|&free| copied(plain, free).is_some());
+    let least = least.expect("a copy takes few frames");
+    assert_eq!(copied(wiped, least), Some(true), "with {least} frames free");
+    assert!(host.kill(parent));
+    assert!(host.tree().is_empty());
+}
+
+/// A copy of a cell with a memory limit reads zeros in the pages it wipes,
+/// and the cell what it wrote there, whether the host or the cell makes the
+/// copy; one whose limit cannot hold them is refused and leaves nothing
+/// (design D22 of `add-cell-hierarchy`).
+fn a_copy_never_shows_wiped_pages() {
+    copies_of_a_secret();
+    let before = memory_balance();
+    copies_of_a_secret();
+    assert_eq!(memory_balance(), before, "all memory back");
+}
+
+fn copies_of_a_secret() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(40), 8), "a budget");
+    let ready = |host: &mut Host, cell: u32| {
+        while host.output(cell) != Some(b"ready\n") {
+            host.step();
+        }
+    };
+    let cell = spawn(&mut host, "asker", &[b"secret"]);
+    host.place(cell, parent, child(8, 0), 0).expect("placed");
+    ready(&mut host, cell);
+    let copies = host.fork(cell, 3).expect("the host's copies");
+    // What it holds stays, but no copy has room for as much now.
+    let held = || (memory::RESERVE.frames(), density::free_or_in_heap());
+    let less = Quota {
+        sockets: 8,
+        ..quota(1)
+    };
+    assert!(host.set_limits(cell, less, 0), "less than it holds");
+    assert_eq!(host.fork(cell, 2), None, "warms the kernel's tables");
+    let was = (held(), host.tree().len(), host.live());
+    assert_eq!(host.fork(cell, 2), None, "no room to wipe its pages");
+    assert_eq!((held(), host.tree().len(), host.live()), was, "all back");
+    host.run(|h| h.finished(cell).is_some() && copies.iter().all(|&c| h.finished(c).is_some()));
+    for copy in copies {
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "wiped\n".into()));
+    }
+    assert_eq!(
+        ended(&host, cell),
+        (Ending::Exit(0), "ready\nkept\n".into())
+    );
+    assert!(host.kill(parent));
+    host.take_finished();
+
+    let asker = spawn(&mut host, "asker", &[b"secret", b"asks"]);
+    assert!(host.set_limits(asker, quota(24), 4), "a budget");
+    host.grant_kernel(asker, kernel::SPAWN)
+        .expect("kernel endpoint");
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
+    let out = "ready\nasked 12\nasked 12\nasked 12\nasked 0\nkept\n";
+    assert_eq!(ended(&host, asker), (Ending::Exit(0), out.into()));
+    let mut all = host.take_finished();
+    all.retain(|f| f.id != asker);
+    assert_eq!(all.len(), 1, "one copy");
+    assert_eq!(all[0].output, b"wiped\n");
+}
+
 /// One round of [`a_reserved_root_copies_file_pages`].
 fn copies_beside_a_hog() {
     let mut host = Host::new();
@@ -958,8 +1090,12 @@ fn asks() {
 }
 
 /// Cells that ask the kernel without end, on every other CPU, hold neither
-/// the host, which still ends its run on time and kills them, nor a cell of
-/// another domain that asks once.
+/// the host, which ends each look with the first request done past its time
+/// and its run on time, nor a cell of another domain that asks once: each
+/// look answers one at least, each asker's in turn, so it waits for as many
+/// looks as there are askers at most (spec `cell-hierarchy`, "Requests hold
+/// the host for a bounded time"). Counted in looks, as a loaded machine
+/// takes any time for one request.
 fn endless_requests_do_not_hold_the_host() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
@@ -971,10 +1107,38 @@ fn endless_requests_do_not_hold_the_host() {
     let floods: Vec<u32> = (0..crate::smp::count().max(2) - 1)
         .map(|_| ask(&mut host, b"flood"))
         .collect();
-    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let due = crate::cell::now_ns() + 50_000_000;
+    host.run_until(due, |_| {
+        assert!(
+            crate::cell::last_look().late <= 1,
+            "a look ends with its time"
+        );
+        false
+    });
+    let late = crate::cell::now_ns() - due;
+    assert!(late < 5_000_000_000, "{late} ns late");
     let one = ask(&mut host, b"basics");
-    let limit = crate::cell::now_ns() + 5_000_000_000;
-    host.run_until(limit, |h| h.finished(one).is_some());
+    // Looks since it was first seen waiting for an answer, and what it had
+    // printed when it got its last: it prints something after each.
+    let (mut looks, mut told) = (None, None);
+    let mut answers = 0;
+    host.run(|h| {
+        let look = crate::cell::last_look();
+        assert!(look.late <= 1, "a look ends with its time");
+        if let Some(n) = &mut looks {
+            *n += usize::from(!look.cells().is_empty());
+            assert!(*n <= floods.len() + 1, "not answered in {n} looks");
+        }
+        if look.cells().contains(&one) {
+            answers += 1;
+            looks = None;
+            told = h.output(one).map(<[u8]>::len);
+        } else if looks.is_none() && h.waits(one) && h.output(one).map(<[u8]>::len) != told {
+            looks = Some(0);
+        }
+        h.finished(one).is_some()
+    });
+    assert!(answers > 1, "asked and answered among them");
     assert_eq!(
         host.finished(one).map(|f| f.ending),
         Some(Ending::Exit(0)),
@@ -1103,7 +1267,8 @@ fn spawns() {
         (
             Ending::Killed,
             "kernel 0\nfork 0 2\ngift gift\nup hi\ncontrol 0\nprogram 0 3\n\
-             again 17\nwider 13\nmissing 2\ntemplate 0 4\ntemplate 0 5\n\
+             again 17\nwider 13\nmissing 2\nno memory 12\nno cpu 62\n\
+             no sockets 105\ntemplate 0 4\ntemplate 0 5\n\
              no template 22\nnarrow 0\nnarrow wider 13\nreparent 0\nback 0\n\
              promote 0\ngone 13\n"
                 .into()

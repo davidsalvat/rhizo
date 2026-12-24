@@ -858,8 +858,8 @@ pub struct Admitted<'a> {
 ///
 /// The manifest's `egress_request` is an egress policy as `--egress`
 /// writes it, without `model` (`none` if absent); `[min_limits]` holds
-/// `memory` (bytes, or a size such as `64M`), `cpu` (nanoseconds, or a
-/// time such as `10s`), `sockets` and `cells`, each 0 if absent.
+/// `memory` (bytes, or a size such as `64M`), `cpu` (nanoseconds, a time
+/// such as `10s`, or `unlimited`), `sockets` and `cells`, each 0 if absent.
 pub fn admit<'a>(
     file: &'a [u8],
     sig: Option<&str>,
@@ -937,7 +937,10 @@ pub fn admit<'a>(
     };
     let min = rhizo_control::Limits {
         memory: part("memory", crate::tree::size)?,
-        cpu_ns: part("cpu", crate::tree::time)?,
+        cpu_ns: part("cpu", |t| match t {
+            "unlimited" => Ok(u64::MAX),
+            t => crate::tree::time(t),
+        })?,
         sockets: count("sockets")?,
         cells: count("cells")?,
     };
@@ -1332,6 +1335,13 @@ pub(crate) mod tests {
             (a.min.memory, a.min.cpu_ns, a.min.sockets, a.min.cells),
             (4 << 20, 10_000_000_000, 0, 1)
         );
+        m.doc.tables.insert(
+            "min_limits".into(),
+            Table::from([("cpu".to_string(), Value::Str("unlimited".into()))]),
+        );
+        let file = ModuleFile::build(&Contents::Snapshot(b"s"), &m);
+        let a = admit(&file, None, None, "aarch64", &[]).unwrap();
+        assert_eq!(a.min.cpu_ns, u64::MAX);
         m.doc.tables.insert(
             "min_limits".into(),
             Table::from([("sockets".to_string(), Value::Str("many".into()))]),
