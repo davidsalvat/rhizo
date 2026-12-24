@@ -16,7 +16,7 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 
 - [ ] 2.1 `cli/src/image/layers.rs`: layers to a tree of plain names, by the table and the limits of D4. Verify: a host test for each row of the table and each limit, among them a bomb, a path through a link and a lying size; a fuzz test that a tree it accepts has no name with `/`, `.` or `..` (required by decision 8).
 - [ ] 2.2 Saved images: `docker save` and OCI layouts, digests before use, one reading (D4), the architecture chosen; the help says a file is as trusted as its origin. Verify: host tests with small images made by the test, one with a wrong digest and one replaced between showing and use.
-- [ ] 2.3 The template from the tree (D1): program found through `PATH` and links, `#!`, arguments, environment and working directory. Verify: a control test runs a C program from an image made by the test and reads its output and exit status.
+- [ ] 2.3 The template from the tree (D1): program found through `PATH` and links, `#!`, arguments, environment and working directory; `/etc/resolv.conf`, `hosts` and `hostname`; refused before sending when the VM is too small, naming the memory it needs (D8). Verify: a control test runs a C program from an image made by the test and reads its output and exit status.
 - [ ] 2.4 What the operator sees and answers, the kept answer with the snapshot's hash (D1), the audit record with the options given (D5). Verify: host tests of the text with control characters, that no terminal and no `--yes` stops it, that a replaced snapshot is not sent, and the modes of the directory and its files.
 - [ ] 2.5 `python:3.13-slim` from a file, in the workflow that already downloads pinned files, by digest. Verify: it prints 42 on both architectures.
 

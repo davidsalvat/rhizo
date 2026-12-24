@@ -31,12 +31,27 @@ same file (a probe, not this change), x86_64 without KVM:
 | Kernel memory the loaded template takes | 122.8 MiB for 120.2 MiB of data |
 | A copy (`Fs`) of `debian` / `python` / `node` | 50 ns each |
 | The first change in a copy | 19 / 31 / 41 us |
-| `bash -c` with builtins only, from `debian` | works, 56 ms |
-| `python3 -c` importing `ssl`, `sqlite3`, `hashlib`, `json` | works, 1.1 ms of the kernel, 32 ms seen from the host |
+| Smallest VM that loads `python` | 288 MiB; 256 MiB, the default, is refused |
 
-Those two are the programs run so far. The kernel reported two calls it does
-not have, `getpgrp` and `mremap`, and both programs went on. A longer list,
-with `pip`, `venv` and the usual tools, is still to be run.
+**Programs run from the images' files**, 41 commands, each with an empty
+environment. A start took 1 to 60 ms of the kernel's time once, 0.8 to 4 ms
+most times.
+
+| | |
+|---|---|
+| Work, `debian` | `ls`, `cat`, `date`, `id`, `env`, `uname`, `stat`, `du`, `head`, `sha256sum`, `sort`, `mktemp`, `cp`, `chmod`, `sleep`, `whoami`, `nproc`, `grep`, `sed`, `awk`, `bash` with builtins only, `tar --version`, `apt-get --version` |
+| Work, `python` | imports of `ssl`, `sqlite3`, `ctypes`, `asyncio`, `lzma` and more; threads; temporary files; `pip --version` |
+| No processes | `sh -c 'a \| b'`, `dpkg -l`, `subprocess` |
+| No `symlink`, `utimensat`, `fchdir` | `ln -s`, `touch`, `find` (prints all, then exits 1) |
+| No `/dev/null` | `perl -e` |
+| No `/proc` | `df` |
+| No file locks | `sqlite3` on a file: `disk I/O error`. In memory, or opened with `nolock=1`, it works |
+| Links are second names in the probe | `readlink /bin` |
+| Not settled by this run | `venv` (the probe gives no `PATH`), a name looked up on the network (run without an egress policy) |
+
+Calls the kernel reported as missing and programs went on without: `statfs`,
+`fstatfs`, `getgroups`, `lgetxattr`, `llistxattr`, `copy_file_range`,
+`mincore`, `mremap`, `getpgrp`.
 
 ## D1. The host makes a template; the kernel runs a cell
 
@@ -258,10 +273,19 @@ published, by the rules that exist.
   host refuses an entrypoint that is a script of a shell and says to pass
   `--entrypoint`: `rhizo run --image node:22-slim --entrypoint node -- -v`.
 - **More than 256 MiB of files, or 16,384 entries.** Refused with the numbers.
-- **More memory than the VM has.** A loaded template takes its data once (122.8
-  MiB for `python`), and the VM has 256 MiB unless told otherwise. What the
-  load itself needs at its peak is not measured yet; `node` will want
-  `rhizo up --memory`.
+- **More memory than the VM has.** While it loads, the kernel holds the file
+  and the files decoded from it: twice the data for a moment. `python` needs
+  288 MiB and the default VM has 256. `rhizo` knows the size before it sends:
+  it refuses at once and names the `--memory` to start the VM with. Decoding
+  while the file arrives would halve it; that is the transfer's design, not
+  this one.
+- **SQLite on a file**, as the kernel has no advisory locks
+  (`add-volumes` says so). Python programs meet this soon. It is a change of
+  its own, for all cells.
+- **What needs `/dev` or `/proc`.** An image has neither. The host adds
+  `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, as Docker does; a
+  regular file as `/dev/null` would keep what is written to it, so that one
+  waits for the kernel.
 
 ## Order
 
