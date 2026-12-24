@@ -359,8 +359,8 @@ pub struct RunOptions {
     /// Virtual CPUs of the VM.
     pub cpus: u32,
     /// Whether each virtual CPU gets a host core of its own (`rhizo up
-    /// --pin`): on Cloud Hypervisor, no two are ever on hyperthreads of one
-    /// core, whatever the threads' affinity.
+    /// --pin`): QEMU names their threads, and Cloud Hypervisor never has
+    /// two on hyperthreads of one core, whatever the threads' affinity.
     pub pin: bool,
     /// Memory of the VM, in MiB.
     pub memory_mib: u32,
@@ -610,6 +610,10 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
         .args(["-smp", &opts.cpus.to_string()])
         .args(["-display", "none", "-no-reboot"])
         .args(["-accel", if kvm { "kvm" } else { "tcg" }]);
+    if opts.pin {
+        // Each vCPU's thread is named `CPU <n>/…`, as `--pin` looks for it.
+        cmd.args(["-name", "debug-threads=on"]);
+    }
     if opts.accel == Accel::Icount {
         // Time jumps over idle periods instead of following the host's
         // clock, so nothing depends on the host.
@@ -1202,15 +1206,20 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_vm_shares_no_core_between_vcpus_on_cloud_hypervisor() {
+    fn a_pinned_vm_has_threads_to_pin_and_cores_to_itself() {
         let guest = Guest::Rhizo(PathBuf::from("/k"));
+        let opts = |pin| RunOptions {
+            pin,
+            ..control_options(None)
+        };
+        for vmm in [Vmm::QemuVirt, Vmm::QemuMicrovm, Vmm::QemuQ35] {
+            let args = |pin| args_of(&qemu_command(vmm, &guest, &opts(pin), None));
+            assert!(args(true).contains("-name debug-threads=on"), "{vmm:?}");
+            assert!(!args(false).contains("debug-threads"), "{vmm:?}");
+        }
         let args = |pin| {
-            let opts = RunOptions {
-                pin,
-                ..control_options(None)
-            };
             let mut cmd = Command::new("cloud-hypervisor");
-            cloud_hypervisor_args(&mut cmd, &guest, &opts, None);
+            cloud_hypervisor_args(&mut cmd, &guest, &opts(pin), None);
             args_of(&cmd)
         };
         assert!(args(true).contains("--cpus boot=1,core_scheduling=vcpu "));

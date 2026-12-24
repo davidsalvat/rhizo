@@ -6,8 +6,8 @@
 use std::fs;
 
 /// The vCPU a VMM thread named `name` runs: QEMU names its threads
-/// `CPU <n>/KVM` (or `/TCG`), Cloud Hypervisor `vcpu<n>`, Firecracker
-/// `fc_vcpu <n>`.
+/// `CPU <n>/KVM` (or `/TCG`) when started with `debug-threads=on`, Cloud
+/// Hypervisor `vcpu<n>`, Firecracker `fc_vcpu <n>`.
 fn vcpu_of(name: &str) -> Option<usize> {
     let name = name.trim_end();
     let n = match name.strip_prefix("CPU ") {
@@ -77,8 +77,8 @@ fn pin_thread(tid: i32, cpu: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins the `vcpus` vCPU threads of the VMM process `pid` each to a host core of its own; returns the host CPUs, by
-/// vCPU.
+/// Pins the `vcpus` vCPU threads of the VMM process `pid` each to a host
+/// core of its own; returns the host CPUs, by vCPU.
 pub fn pin(pid: u32, vcpus: usize) -> Result<Vec<usize>, String> {
     let cpus = plan(vcpus, &allowed()?, |cpu| {
         let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");

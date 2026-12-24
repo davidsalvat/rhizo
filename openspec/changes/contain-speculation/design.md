@@ -296,7 +296,8 @@ An exclusive CPU set separates hardware only if each vCPU has a core of
 its own. The state `rhizo up` writes says whether vCPUs are pinned.
 `run --cpus` and `reparent --cpus` warn when they are not, and refuse
 under `--production`. `--pin` learns Firecracker's thread names
-(`fc_vcpu <n>`), and starts Cloud Hypervisor with `core_scheduling=vcpu`:
+(`fc_vcpu <n>`), has QEMU name its own (`debug-threads=on`: without it
+they have no name to find, and `--pin` failed there), and starts Cloud Hypervisor with `core_scheduling=vcpu`:
 the host's scheduler then never puts two of its vCPUs on one core, whatever
 their affinity, if its kernel has core scheduling. The check is at the one
 place where `rhizo` sends a request, so no command can miss it.
