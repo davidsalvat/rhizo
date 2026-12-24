@@ -619,6 +619,125 @@ fn rules_order_and_intersect() {
     assert_eq!(Egress::rules(&too_many), Err(Error::Invalid));
 }
 
+/// TCP to one of a few endpoints, opening the deny floor.
+fn opening(host: u8) -> Rule {
+    let r = rule(Proto::Tcp, [10, 0, host, 1], 32, 100, 100);
+    r.opening().unwrap()
+}
+
+/// Change `floor-openings-per-cell`, design D1 and D2: a rule opens the
+/// floor for one TCP endpoint or not at all; the order of policies does
+/// not see it; `full` is within every address, protocol and port, all of
+/// them, and nothing less.
+#[test]
+fn an_opening_is_one_endpoint_and_no_wider() {
+    for r in [
+        rule(Proto::Any, [10, 0, 0, 1], 32, 100, 100),
+        rule(Proto::Udp, [10, 0, 0, 1], 32, 100, 100),
+        rule(Proto::Tcp, [10, 0, 0, 0], 31, 100, 100),
+        rule(Proto::Tcp, [10, 0, 0, 1], 32, 100, 101),
+    ] {
+        assert_eq!(r.opening(), None, "{r:?}");
+    }
+    let policy = |rules: &[Rule]| Egress::rules(rules).unwrap();
+    let (open, shut) = (opening(0), rule(Proto::Tcp, [10, 0, 0, 1], 32, 100, 100));
+    let (o, s) = (policy(&[open]), policy(&[shut]));
+    assert!(o.within(&s) && s.within(&o));
+    let to = [10, 0, 0, 1];
+    assert!(o.opens(Proto::Tcp, to, 100) && o.allows(Proto::Tcp, to, 100));
+    assert!(!o.opens(Proto::Udp, to, 100) && !o.opens(Proto::Tcp, to, 101));
+    assert!(!s.opens(Proto::Tcp, to, 100));
+    assert_eq!(o.intersect(&s).unwrap(), s, "both must have it");
+    assert_eq!(Egress::Full.intersect(&o).unwrap(), s);
+    // A wider rule without the mark does not take its place.
+    let wide = rule(Proto::Any, [10, 0, 0, 0], 8, 0, u16::MAX);
+    for both in [policy(&[wide, open]), policy(&[open, wide])] {
+        assert!(both.intersect(&both).unwrap().opens(Proto::Tcp, to, 100));
+    }
+    // `full` against rules as wide, or nearly.
+    let all = rule(Proto::Any, [0; 4], 0, 0, u16::MAX);
+    assert!(Egress::Full.within(&policy(&[open, all])));
+    let half = [
+        rule(Proto::Any, [0; 4], 1, 0, u16::MAX),
+        rule(Proto::Any, [128, 0, 0, 0], 1, 0, u16::MAX),
+    ];
+    assert!(!Egress::Full.within(&policy(&half)), "refused in doubt");
+    for near in [
+        rule(Proto::Any, [0; 4], 0, 1, u16::MAX),
+        rule(Proto::Any, [0; 4], 0, 0, u16::MAX - 1),
+        rule(Proto::Tcp, [0; 4], 0, 0, u16::MAX),
+    ] {
+        assert!(!Egress::Full.within(&policy(&[near])), "{near:?}");
+    }
+}
+
+/// Design D3 and D4 of `floor-openings-per-cell`: who has an opening after
+/// each request.
+#[test]
+fn openings_follow_the_parents() {
+    let (model, to) = (opening(0), ([10, 0, 0, 1], 100));
+    let shut = rule(Proto::Tcp, to.0, 32, to.1, to.1);
+    let range = rule(Proto::Tcp, [10, 0, 0, 0], 8, 0, u16::MAX);
+    let policy = |rules: &[Rule]| Egress::rules(rules).unwrap();
+    let opens = |t: &Tree, id: u32| (t.get(id).unwrap().egress()).opens(Proto::Tcp, to.0, to.1);
+    let with = |egress: &Egress, memory: u64| Spec {
+        egress: egress.clone(),
+        ceiling: None,
+        ..spec(limits(memory, memory as u32 / MIB as u32))
+    };
+    let mut t = Tree::new();
+    let host = Actor::Host;
+    let (o, s) = (policy(&[model]), policy(&[shut]));
+    t.add_root(1, with(&policy(&[range, model]), 64 * MIB), 0)
+        .unwrap();
+    // Whoever asks and whatever it says: the parent's.
+    t.add_child(2, 1, with(&s, 8 * MIB), Actor::Cell(1), &none)
+        .unwrap();
+    t.add_child(3, 1, with(&policy(&[range]), 8 * MIB), host, &none)
+        .unwrap();
+    t.add_child(4, 3, with(&o, MIB), host, &none).unwrap();
+    assert!(opens(&t, 1) && opens(&t, 2));
+    assert!(!opens(&t, 3), "a range that holds the model");
+    assert!(!opens(&t, 4), "its parent has none");
+    assert_eq!(
+        t.add_child(5, 1, with(&Egress::Full, MIB), host, &none),
+        Err(Error::Denied)
+    );
+    // The host's `policy` of a child: refused what its parent lacks.
+    let denied = Err(Error::Denied);
+    assert_eq!(t.set_egress(4, o.clone(), o.clone(), host), denied);
+    assert_eq!(t.set_egress(2, s.clone(), s.clone(), host), Ok(()));
+    assert!(opens(&t, 2), "from its parent");
+    // Narrowed by its parent, a cell keeps what it had.
+    let by = Actor::Cell(1);
+    assert_eq!(t.set_egress(2, s.clone(), s.clone(), by), Ok(()));
+    assert!(opens(&t, 2));
+    assert_eq!(t.set_egress(3, s.clone(), s.clone(), by), Ok(()));
+    assert!(!opens(&t, 3), "it had none, though its parent does");
+    assert_eq!(t.set_egress(3, o.clone(), o.clone(), by), denied);
+    // Moved: where both have it.
+    let mut ids = 100..;
+    let mut fresh = || ids.next().unwrap();
+    t.add_root(6, with(&Egress::Full, 64 * MIB), 0).unwrap();
+    t.reparent(2, HOST, host, &none, 0, &mut fresh).unwrap();
+    assert!(opens(&t, 2), "a root as it was");
+    t.reparent(2, 1, host, &none, 0, &mut fresh).unwrap();
+    assert!(opens(&t, 2));
+    t.reparent(2, 6, host, &none, 0, &mut fresh).unwrap();
+    assert!(!opens(&t, 2), "`full` opens nothing");
+    // Given late, it does not reach the children there are.
+    t.add_root(7, with(&s, 64 * MIB), 0).unwrap();
+    t.add_child(8, 7, with(&s, MIB), host, &none).unwrap();
+    t.set_egress(7, o.clone(), o, host).unwrap();
+    assert!(opens(&t, 7) && !opens(&t, 8));
+    t.set_egress(8, s.clone(), s.clone(), host).unwrap();
+    assert!(opens(&t, 8));
+    // And taken away, it goes from the whole subtree.
+    t.set_egress(7, s.clone(), s, host).unwrap();
+    assert!(!opens(&t, 7) && !opens(&t, 8));
+    t.check().unwrap();
+}
+
 // Property tests.
 
 fn arb_rule() -> impl Strategy<Value = Rule> {
@@ -635,16 +754,18 @@ fn arb_rule() -> impl Strategy<Value = Rule> {
 }
 
 fn arb_egress() -> impl Strategy<Value = Egress> {
+    let rule = || prop_oneof![3 => arb_rule(), 1 => (0u8..2).prop_map(opening)];
     prop_oneof![
         Just(Egress::None),
         Just(Egress::Full),
-        prop::collection::vec(arb_rule(), 1..4).prop_map(|r| Egress::rules(&r).unwrap()),
+        prop::collection::vec(rule(), 1..4).prop_map(|r| Egress::rules(&r).unwrap()),
     ]
 }
 
 proptest! {
     /// Narrowing is transitive, the intersection is within both policies,
-    /// and a policy within another allows nothing the other does not.
+    /// and a policy within another allows nothing the other does not. It
+    /// opens of the floor what both do.
     #[test]
     fn narrowing_is_transitive(
         a in arb_egress(),
@@ -658,6 +779,11 @@ proptest! {
         let ab = a.intersect(&b).unwrap();
         prop_assert!(ab.within(&a) && ab.within(&b));
         prop_assert!(a.within(&a));
+        for host in 0..2 {
+            let opens = |e: &Egress| e.opens(Proto::Tcp, [10, 0, host, 1], 100);
+            prop_assert_eq!(opens(&ab), opens(&a) && opens(&b));
+            prop_assert_eq!(opens(&b.intersect(&a).unwrap()), opens(&ab));
+        }
         for (tcp, x, y, port) in probes {
             let proto = if tcp { Proto::Tcp } else { Proto::Udp };
             let addr = [10, x, y, 1];

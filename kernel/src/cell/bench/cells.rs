@@ -267,16 +267,31 @@ pub(super) fn net() -> (u64, u64, u64) {
 /// destination against a policy of 16 rules that allows it by its last,
 /// behind the deny floor, as an outside `connect` makes it.
 pub(super) fn egress_check() -> u64 {
-    use rhizo_net::{Egress, Proto, Rule};
-    const CHECKS: u64 = 10_000;
-    // A network no cell has: cells' identifiers count up from 1.
-    const NETWORK: u32 = u32::MAX;
+    use rhizo_net::{Proto, Rule};
     let rules: Vec<Rule> = (0..16u8)
         .filter_map(|i| Rule::new(Proto::Tcp, [192, 0, 2, i], 32, 443, 443))
         .collect();
-    let to = [192, 0, 2, 15];
+    egress_checks(&rules, [192, 0, 2, 15])
+}
+
+/// [`egress_check`] of a destination the floor holds, opened for this
+/// policy's one rule (design D7 of `floor-openings-per-cell`,
+/// `net.egress_opened_insns`): an agent's way to its model.
+pub(super) fn egress_opened() -> u64 {
+    use rhizo_net::{Proto, Rule};
+    let to = [192, 168, 1, 5];
+    let rule = Rule::new(Proto::Tcp, to, 32, 443, 443).and_then(Rule::opening);
+    egress_checks(&[rule.expect("one endpoint")], to)
+}
+
+/// Nanoseconds of one check of TCP to `to`:443, which `rules` allow.
+fn egress_checks(rules: &[rhizo_net::Rule], to: [u8; 4]) -> u64 {
+    use rhizo_net::{Egress, Proto};
+    const CHECKS: u64 = 10_000;
+    // A network no cell has: cells' identifiers count up from 1.
+    const NETWORK: u32 = u32::MAX;
     with_net(|net| {
-        net.set_egress(NETWORK, Egress::rules(&rules).unwrap_or_default());
+        net.set_egress(NETWORK, Egress::rules(rules).unwrap_or_default());
         let t0 = bench_clock();
         for _ in 0..CHECKS {
             let allowed = net.allows(
@@ -643,20 +658,22 @@ pub(super) fn hello_runs() -> (u64, u64, usize) {
 
 /// Median over 5 rounds of the time per switch between two cells that
 /// yield to each other 2000 times each (system call in, scheduler, system
-/// call out to the other cell).
-pub(super) fn switch_ns(host: Host) -> u64 {
-    yields_ns(host, &[b"yielder"])
+/// call out to the other cell). They are two roots, so of two domains, or
+/// with `same_domain` a root and its fork.
+pub(super) fn switch_ns(host: Host, same_domain: bool) -> u64 {
+    yields_ns(host, &[b"yielder"], same_domain)
 }
 
 /// [`switch_ns`] between cells with the same thread pointer, not 0, as
 /// copies of one template and two runs of one program have: on x86_64 it is
 /// written on every switch (design D3 of `cheaper-register-reset`).
 pub(super) fn switch_same_pointer_ns() -> u64 {
-    yields_ns(Host::new(), &[b"yielder", b"pointer"])
+    yields_ns(Host::new(), &[b"yielder", b"pointer"], false)
 }
 
-/// The time of a switch between two `yielder` cells started with `args`.
-fn yields_ns(mut host: Host, args: &[&[u8]]) -> u64 {
+/// The time of a switch between two `yielder` cells started with `args`, the
+/// second a fork of the first with `same_domain`.
+fn yields_ns(mut host: Host, args: &[&[u8]], same_domain: bool) -> u64 {
     const YIELDS: u64 = 2000;
     let image = test_image("yielder");
     let mut rounds = [0u64; 5];
@@ -664,9 +681,12 @@ fn yields_ns(mut host: Host, args: &[&[u8]]) -> u64 {
         let a = host
             .spawn(image, args, false, false)
             .expect("spawn yielder");
-        let b = host
-            .spawn(image, args, false, false)
-            .expect("spawn yielder");
+        let b = if same_domain {
+            host.fork(a, 1).expect("fork yielder")[0]
+        } else {
+            host.spawn(image, args, false, false)
+                .expect("spawn yielder")
+        };
         let t0 = bench_clock();
         host.run(|h| h.finished(a).is_some() && h.finished(b).is_some());
         let t1 = bench_clock();

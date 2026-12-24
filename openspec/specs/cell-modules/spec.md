@@ -165,11 +165,12 @@ says: no entry and no approver setting SHALL make it automatic.
 - **THEN** the request waits until the operator runs `rhizo approve`, and the audit log records the operator's answer
 
 ### Requirement: Signed module files
-A module file SHALL be a snapshot file followed by a canonical manifest
-(name, version, architecture, base digest, interface, entry, requested
-egress, minimum limits, lockfile and tree digests, builder), signed in the
-minisign format (Ed25519 over BLAKE2b-512). Only the host SHALL hold
-keys; no cell and no kernel code SHALL hold or use a secret key.
+A module file SHALL be its contents, a snapshot file or the lockfile and
+wheels of a build, followed by a canonical manifest (name, version,
+architecture, base digest, interface, entry, requested egress, minimum
+limits, lockfile and tree digests, builder), signed in the minisign format
+(Ed25519 over BLAKE2b-512). Only the host SHALL hold keys; no cell and no
+kernel code SHALL hold or use a secret key.
 
 #### Scenario: Tampered module
 - **WHEN** `rhizo module load` is given a module with one byte changed, one signed by an unknown key, and one whose digest is revoked
@@ -190,10 +191,10 @@ unsigned module SHALL match only entries that allow unsigned modules.
 New catalogue modules SHALL come only from a builder cell: a root of its
 own domain with no handle from any agent, whose egress is the host's
 package-index rule set, installing from a lockfile with pinned versions
-and hashes, recording its installed tree's digest, frozen as a template,
-and signed by the host only after the operator approves it. A builder
-SHALL install wheels only: a lockfile naming a source distribution SHALL
-fail the build, naming the project.
+and hashes. The host SHALL record its installed tree's digest and end it
+before any package is imported, and sign the module only after the operator
+approves it. A builder SHALL install wheels only: a lockfile naming a source
+distribution SHALL fail the build, naming the project.
 
 #### Scenario: Builder confined
 - **WHEN** a builder installs from a lockfile and also connects to the model endpoint and to another address
@@ -220,25 +221,24 @@ kept lockfile SHALL be dropped when its cell ends or is suspended.
 - **THEN** only the first is kept, and the others are refused with `EBUSY`, `EINVAL` and `EMSGSIZE`
 
 ### Requirement: Reproducible module trees
-Two builds from the same lockfile and base SHALL give the same installed
-tree digest, and `rhizo module build --twice` SHALL refuse to go on when
-they differ. The host SHALL compute the digest from the files of the saved
-module, never from what the builder printed. A build whose warm-up changed
-any of the builder's files SHALL fail, naming them, and write no module.
-`rhizo module review` and `approve` SHALL compute the digest again and refuse
-a module whose manifest names another.
+Two builds from the same lockfile SHALL give the same installed tree digest,
+and `rhizo module build --twice` SHALL refuse to go on when they differ. The
+host SHALL compute the digest from the builder's saved files, never from what
+the builder printed. Before it writes a module, `rhizo module build` SHALL
+load it once: a load that fails, gives another tree or whose import changes
+any file SHALL fail the build, naming the files.
 
 #### Scenario: Two builds
 - **WHEN** a module is built twice from one lockfile
 - **THEN** both tree digests are equal and the manifest records it
 
 #### Scenario: A package that changes files when imported
-- **WHEN** a module is built from a package whose import changes a file, its size the same, after the builder printed `ready`
+- **WHEN** a module is built from a package whose import changes a file, its size the same
 - **THEN** the build fails naming that file, and no module is written
 
 #### Scenario: A manifest naming another tree
-- **WHEN** a module file whose manifest names another tree digest than its files have is reviewed or approved
-- **THEN** it is refused, and nothing is signed
+- **WHEN** a module file whose manifest names another tree digest than its wheels give is loaded
+- **THEN** the load fails before any package is imported, and the module is not in the table
 
 ### Requirement: Packages installed by an agent stay private
 Packages a cell installs itself SHALL stay in its own files: copied only
@@ -342,6 +342,41 @@ build's time, or that prints a line longer than 64 KiB, and write no module.
 - **WHEN** a builder prints nothing until the build's time has passed
 - **THEN** the build fails saying so, and no builder is left
 
+### Requirement: An approval shows all it grants
+An approval request SHALL show its approver the module's name, version and
+digest, whether it is unsigned, the label, the egress, the limits the child
+will have, the module policy delegated to it, and, for a file-only module,
+the module it goes into.
+
+#### Scenario: Delegated policy
+- **WHEN** an agent asks for an unsigned module with 512 MiB of memory and a policy that lets it add `requests`
+- **THEN** `rhizo approvals` shows its digest, that it is unsigned, the 512 MiB and the policy
+
+### Requirement: The operator's answer names what was shown
+An approval by the operator SHALL carry what the operator was shown, and the
+kernel SHALL make the child only if it is the request that waits under that
+number. Otherwise it SHALL refuse the answer and leave the request waiting.
+
+#### Scenario: Another request under the number
+- **WHEN** the host approves a number with the contents of another request
+- **THEN** the kernel refuses the answer, makes no child, and the request still waits
+
+### Requirement: An approval holds once
+An approval SHALL be spent by the one add it answers, whether or not its
+child could be made, and SHALL serve no later add, of that cell or of a copy.
+
+#### Scenario: The same add again
+- **WHEN** an approved add makes no child, as the module was loaded again meanwhile, and the cell asks for the same add
+- **THEN** the add waits for a new approval, which shows the module's new digest
+
+#### Scenario: The same module again
+- **WHEN** an approved add makes its child, and the cell asks for the same module under another label
+- **THEN** the add waits for a new approval
+
+#### Scenario: The same answer again
+- **WHEN** the host sends an approval a second time
+- **THEN** the kernel refuses it, as no such request waits
+
 ### Requirement: The package proxy is confined
 The package proxy SHALL run in a process of its own that, before it reads
 from a builder or an index, gives up opening any file but its cache's, every
@@ -377,3 +412,93 @@ host, a port or an address.
 #### Scenario: A proxy that asks for more
 - **WHEN** the proxy's process asks for something other than the two hosts, or for more connections than a build may open
 - **THEN** no connection is opened and the build fails
+
+### Requirement: Module files of wheels
+A module file made by `rhizo module build` SHALL hold the lockfile, the one
+wheel of each of its pins and the manifest, and no memory or file of any
+cell. Its bytes SHALL depend only on them, so two hosts that build the same
+module get the same digest. Every command that reads one SHALL refuse it
+unless each wheel's hash is among its pin's and nothing is left over.
+
+#### Scenario: Wheel that is not the pinned one
+- **WHEN** a module file has one wheel changed, one missing or one more than its lockfile pins
+- **THEN** `rhizo module load`, `review` and `approve` refuse it, and no byte of it reaches the kernel
+
+#### Scenario: Two hosts
+- **WHEN** a module is built twice, in two VMs, from one lockfile
+- **THEN** the two files are equal
+
+### Requirement: Load makes a module's memory
+Loading a module of wheels SHALL start the VM's own interpreter in a root
+cell with no network, handle or channel, unpack and compile the wheels there,
+and import the packages its manifest names, within a deadline and the memory
+a cell without a limit may take. It SHALL freeze and enter that cell in the module table only if the
+installed tree has the digest the manifest names. A load that runs out of
+time SHALL name the option that gives it more.
+
+#### Scenario: Import that leaves memory its files do not explain
+- **WHEN** a package patches one of its functions at random when imported
+- **THEN** nothing of the build's import is in the module file, and each load runs the import again
+
+#### Scenario: Load that fails
+- **WHEN** the import at a load ends its cell, never ends, or takes more memory than it may
+- **THEN** the load fails naming the reason, the module is not in the table and no cell of it is left
+
+#### Scenario: Another interpreter
+- **WHEN** a module is loaded in a VM whose interpreter compiles its sources to other bytes
+- **THEN** the load fails naming both interpreters' versions, before any package is imported
+
+### Requirement: An install speaks for itself
+From its start to the installed tree's digest, neither a builder's install nor
+a load's SHALL print anything a wheel chose, except in the one escaped line of
+an error that ends it. A cell that ends before it is warm SHALL be a failed
+load, whatever it printed.
+
+#### Scenario: Wheel that forges a line
+- **WHEN** a wheel has a file whose name holds line breaks and a line `ready`, `warm` or `tree` with a digest, or whose source makes the compiler warn
+- **THEN** a build and a load of the first fail naming the file on one line, the second prints nothing of the source, and neither takes a line from the wheel for the script's
+
+### Requirement: Modules that hold memory say so
+A module file that holds a snapshot SHALL load as before, and `rhizo module
+review` SHALL say that its memory is taken on its signer's word.
+
+#### Scenario: Module built before
+- **WHEN** a module file built before this change is reviewed and loaded
+- **THEN** the review says that its memory is taken on trust, and it loads
+
+### Requirement: Modules that could not run
+The kernel SHALL refuse to add a module whose cell would get no memory
+(`ENOMEM`), no CPU time (`ETIME`) or no socket for its channel
+(`ENOBUFS`), its least limits counted. A module of files alone makes no
+cell and SHALL NOT be refused for that.
+
+#### Scenario: Nothing to run on
+- **WHEN** an agent adds a module without least limits and asks for no memory, no CPU time or no sockets
+- **THEN** each add is refused with the error of what is missing, and no cell is made
+
+### Requirement: Built modules can be added as they are
+`rhizo module build` SHALL write in the module's manifest least limits in
+which its cell can serve its interface, so that an agent that asks for no
+limits gets an answer. A manifest SHALL be able to say that a module needs
+CPU time without a limit.
+
+#### Scenario: No limits asked for
+- **WHEN** an agent adds a module made by `rhizo module build` and asks for no limits
+- **THEN** the module answers its first request
+
+### Requirement: Time for a review's install
+`rhizo module review --files` SHALL install a module's wheels within 60 s, or
+within the time `--deadline` gives. One that runs out of time SHALL fail
+naming that option and leave no cell.
+
+#### Scenario: Install that takes too long
+- **WHEN** an operator reviews a module of wheels with `--files` and a deadline shorter than its install
+- **THEN** the review fails naming `--deadline`, and no cell of it is left
+
+### Requirement: Packages nobody asked to import do not run
+From its start until it is frozen, the cell of a load SHALL run no code of a
+package unless the manifest's `warm_up` names packages to import.
+
+#### Scenario: Built without an import
+- **WHEN** a package whose import changes its files is built without `--import`
+- **THEN** the build writes the module with the files the wheels hold

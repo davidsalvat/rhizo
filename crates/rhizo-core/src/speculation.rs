@@ -171,20 +171,84 @@ pub struct Missing {
     pub clearing: bool,
 }
 
-impl Missing {
-    /// What an AArch64 CPU does not show. `csv2` is
+/// What an AArch64 kernel does on entry from a cell so that the branch
+/// history the cell left does not steer it (design D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum History {
+    /// Nothing: the CPU keeps it apart.
+    Apart,
+    /// The instruction `CLRBHB`.
+    Instruction,
+    /// Arm's loop, this many times, ended with `SB` or else `DSB`, `ISB`.
+    Loop { turns: u64, sb: bool },
+    /// Only firmware can clear it.
+    Firmware,
+}
+
+/// What an AArch64 CPU says of itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Aarch64 {
+    /// `MIDR_EL1`: which core it is.
+    pub midr: u64,
     /// `ID_AA64PFR0_EL1.CSV2`: from 1 on, branch targets are kept apart by
-    /// context, from 3 on (FEAT_CSV2_3) branch history too. `ecbhb` is
+    /// context, from 3 on (FEAT_CSV2_3) branch history too.
+    pub csv2: u64,
     /// `ID_AA64MMFR1_EL1.ECBHB`: from 1 on, history from before an
     /// exception does not steer the code after it.
-    pub fn aarch64(csv2: u64, ecbhb: u64) -> Self {
-        Self {
-            separation: csv2 == 0,
-            history: csv2 < 3 && ecbhb == 0,
-            ..Self::default()
+    pub ecbhb: u64,
+    /// `ID_AA64ISAR2_EL1.CLRBHB`: from 1 on, the instruction exists.
+    pub clrbhb: u64,
+    /// `ID_AA64ISAR1_EL1.SB`: from 1 on, that instruction exists.
+    pub sb: u64,
+}
+
+impl Aarch64 {
+    /// QEMU's emulated `max` CPU (`-accel tcg`; under KVM the guest sees
+    /// the host's core): implementer 0, which no hardware has, and part
+    /// `Q`. It runs nothing speculatively.
+    const EMULATED: (u64, u64) = (0, b'Q' as u64);
+
+    /// How to clear the history. The loop's length is the core's, from
+    /// table 1 of Arm's Spectre-BHB white paper; a core it does not name
+    /// gets the longest.
+    pub fn history(self) -> History {
+        // Implementer and part number.
+        let core = (self.midr >> 24 & 0xff, self.midr >> 4 & 0xfff);
+        if self.csv2 >= 3 || self.ecbhb >= 1 || core == Self::EMULATED {
+            return History::Apart;
         }
+        if self.clrbhb >= 1 {
+            return History::Instruction;
+        }
+        let turns = match core {
+            // Cortex-A73, A75; A65, A65AE, Neoverse E1.
+            (0x41, 0xd09 | 0xd0a | 0xd06 | 0xd43 | 0xd4a) => return History::Firmware,
+            // Cortex-A57, A72.
+            (0x41, 0xd07 | 0xd08) => 8,
+            // Cortex-A76, A76AE, A77, Neoverse N1.
+            (0x41, 0xd0b..=0xd0e) => 24,
+            // Cortex-A78, A78AE, A78C, X1, X1C, X2, A710, Neoverse N2, V1.
+            (0x41, 0xd41 | 0xd42 | 0xd4b | 0xd44 | 0xd4c | 0xd48 | 0xd47 | 0xd49 | 0xd40) => 32,
+            // Cortex-A715.
+            (0x41, 0xd4d) => 38,
+            // Cortex-X3 and Neoverse V2 among them.
+            _ => 132,
+        };
+        let sb = self.sb >= 1;
+        History::Loop { turns, sb }
     }
 
+    /// What it does not show.
+    pub fn missing(self) -> Missing {
+        Missing {
+            separation: self.csv2 == 0,
+            history: self.history() == History::Firmware,
+            ..Missing::default()
+        }
+    }
+}
+
+impl Missing {
     /// What the lack of a barrier means for whoever reads the boot line, to
     /// follow the names: the common case in a cloud's nested VMs.
     pub fn remedy(self) -> &'static str {
@@ -324,18 +388,48 @@ mod tests {
     }
 
     #[test]
-    fn arm_separates_by_context_or_is_reported() {
+    fn arm_keeps_history_apart_or_has_it_cleared_or_is_reported() {
+        let looped = |turns| History::Loop { turns, sb: false };
         let history = Missing {
             history: true,
             ..NONE
         };
         // The values are those of Arm's Spectre-BHB white paper, table 1.
-        assert_eq!(Missing::aarch64(1, 0), history); // Neoverse N1, V1
-        assert_eq!(Missing::aarch64(2, 0), history); // N2, V2 before r0p1
-        assert_eq!(Missing::aarch64(2, 1), NONE); // V2 from r0p1
-        assert_eq!(Missing::aarch64(3, 0), NONE); // FEAT_CSV2_3
-        let nothing = Missing::aarch64(0, 0); // Cortex-A57, A72 before r1p0
-        assert!(nothing.separation && nothing.history);
+        for (midr, csv2, ecbhb, expected, missing) in [
+            (0x414f_d0c1, 1, 0, looped(24), NONE),     // Neoverse N1 r4p1
+            (0x411f_d401, 1, 0, looped(32), NONE),     // V1 r1p1
+            (0x410f_d490, 2, 0, looped(32), NONE),     // N2 r0p0
+            (0x410f_d4f0, 2, 0, looped(132), NONE),    // V2 r0p0
+            (0x410f_d4f1, 2, 1, History::Apart, NONE), // V2 r0p1
+            (0x412f_d0a1, 1, 0, History::Firmware, history), // Cortex-A75
+            (0xc00f_ac30, 1, 0, looped(132), NONE),    // not in the table
+            (0x000f_0510, 2, 0, History::Apart, NONE), // QEMU 8.2's `max`
+            (0x410f_d0c1, 3, 0, History::Apart, NONE), // FEAT_CSV2_3
+        ] {
+            let cpu = Aarch64 {
+                midr,
+                csv2,
+                ecbhb,
+                ..Aarch64::default()
+            };
+            assert_eq!(cpu.history(), expected, "{midr:#x}");
+            assert_eq!(cpu.missing(), missing, "{midr:#x}");
+            if let History::Loop { turns, .. } = expected {
+                let with_sb = Aarch64 { sb: 1, ..cpu };
+                assert_eq!(with_sb.history(), History::Loop { turns, sb: true });
+            }
+            if expected != History::Apart {
+                let newer = Aarch64 { clrbhb: 1, ..cpu };
+                assert_eq!(newer.history(), History::Instruction, "{midr:#x}");
+            }
+        }
+        // Cortex-A72 before r1p0: the history can go, the targets cannot.
+        let old = Aarch64 {
+            midr: 0x410f_d083,
+            ..Aarch64::default()
+        };
+        assert_eq!(old.history(), looped(8));
+        assert!(old.missing().separation && !old.missing().history);
     }
 
     /// The CPUs of the CI runners, by what they show: (signature,

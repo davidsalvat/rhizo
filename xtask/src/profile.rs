@@ -38,6 +38,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-net", "loopback_rtt_ns", "cell.loopback_rtt"),
     ("rhizo-net", "tcp_resume_ns", "cell.tcp_resume"),
     ("rhizo-net", "egress_check_ns", "net.egress_check"),
+    ("rhizo-net", "egress_opened_ns", "net.egress_opened"),
     ("rhizo-net", "budget_check_ns", "net.budget_check"),
     ("rhizo-chan", "channel_rtt_ns", "cell.channel_rtt"),
     ("rhizo-chan", "handle_pass_ns", "cell.handle_pass"),
@@ -57,6 +58,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-snapshot", "import_ns", "cell.snapshot_import"),
     ("rhizo-ops", "syscall_ns", "cell.syscall"),
     ("rhizo-shares", "switch_ns", "cell.switch_domains"),
+    ("rhizo-barrier", "same_domain_ns", "cell.switch_same_domain"),
     (
         "rhizo-shares",
         "same_pointer_ns",

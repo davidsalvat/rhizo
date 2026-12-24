@@ -233,13 +233,15 @@ def wait_for(name):
 def serve(modules):
     sys.excepthook = sys.__excepthook__
     sys.dont_write_bytecode = True
+    # Before the packages can be found: with no module to import, none of their
+    # code runs before the host freezes this, whatever this one looks for.
+    import rhizo_module
+
     # `site` adds `site-packages` only when it exists at the start; the
     # frozen memory keeps the path for every copy. Last, so that no module
     # installed there stands in for one of the interpreter's.
     if SITE not in sys.path:
         sys.path.append(SITE)
-    import rhizo_module
-
     rhizo_module.serve("repl:python", modules)
 
 

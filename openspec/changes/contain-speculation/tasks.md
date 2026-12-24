@@ -21,13 +21,13 @@ without the maintainers' word, asked with the figures.
 
 - [x] 3.1 `masked` in `rhizo-hal`; verify a property test against the plain rule, and its assembly on both targets holds no branch
 - [x] 3.2 A list, in the pull request, of the tables indexed by a cell's number, each through one lookup that masks; verify the scenario "Descriptor out of range"
-- [ ] 3.3 `cell.syscall_insns` and a call that takes a descriptor, before and after, on both architectures, in the pull request
+- [x] 3.3 `cell.syscall_insns` and a call that takes a descriptor, before and after, on both architectures, in the pull request
 
 ## 4. Barrier between domains (D4, D9)
 
-- [ ] 4.1 The compare and the cold barrier; verify the four scenarios by counting barriers, on 1 and 4 CPUs, on both architectures
-- [ ] 4.2 `cell.switch_same_domain_ns` and `cell.switch_barrier_ns`; verify the scenario "Metrics present"
-- [ ] 4.3 `cell.switch_insns`, `cell.switch_domains_insns`, `cell.fork_insns` and `cell.resume_insns` within their gates; `cell.switch_ns` on each runner class CI gives, with the justification of its rise, in the pull request
+- [x] 4.1 The compare and the cold barrier; verify the four scenarios by counting barriers, on 1 and 4 CPUs, on both architectures
+- [x] 4.2 `cell.switch_same_domain_ns` and `cell.switch_barrier_ns`; verify the scenario "Metrics present"
+- [x] 4.3 `cell.switch_insns`, `cell.switch_domains_insns`, `cell.fork_insns` and `cell.resume_insns` within their gates; `cell.switch_ns` on each runner class CI gives, with the justification of its rise, in the pull request
 
 ## 5. Reports that reach whoever starts the VM, and buffers (D2, D5)
 
@@ -51,5 +51,5 @@ without the maintainers' word, asked with the figures.
 
 ## 9. Branch history (D6)
 
-- [ ] 9.1 AArch64: `CLRBHB` or Arm's loop in vectors of their own; verify the scenario, and unchanged `-icount` figures with it off; its text says that CI cannot time it
+- [x] 9.1 AArch64: `CLRBHB` or Arm's loop in vectors of their own; verify the scenario, and unchanged `-icount` figures with it off; its text says that CI cannot time it
 - [ ] 9.2 x86_64, open until somebody runs Rhizo on a machine that shows IBRS without `BHI_DIS_S` (an Ice Lake or Cascade Lake of one's own): Intel's short sequence, timed there first

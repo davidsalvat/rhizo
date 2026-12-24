@@ -18,6 +18,7 @@ reason the proposal gives; the pull request shows both results.
 - [ ] 2.1 Forks by the host and by cells, the refusal of D4, writes and unmaps through the pot (D2). Verify the in-kernel `memory_a_copy_still_holds_is_not_set_aside`, `a_cell_that_forks_itself_stays_within_its_limit`, `ended_forks_give_the_guarantee_back`, `a_limit_removed_and_set_again_adds_nothing`, `a_child_too_small_is_refused`, `a_fork_at_its_limit_splits_without_a_free_block` and `a_family_writes_its_pages_beside_a_hog` with `cargo xtask test --only ktest` on both architectures
 - [ ] 2.2 Templates' pages are the host's (D3). Verify the in-kernel `a_limited_copy_counts_what_it_writes` and `a_childs_template_gives_its_limit_back` on both architectures, and `cargo xtask test --only ktest-packages` in CI for the Python and numpy modules
 - [ ] 2.3 Suspend, resume, `Lazy::finish`, `unshare_live` and the KV index's pot (D6, D2). Verify the in-kernel `a_reserved_root_resumes_beside_a_hog`, lazily and eagerly, on both architectures
+- [ ] 2.4 A page of a resumed cell that is still shared when it comes back (`count-restored-cells`) goes to the family's pot: today it counts for nobody, also after the copy that shared it ends. Verify with an in-kernel test, on both architectures, that resumes a limited cell beside its copy, ends the copy, and sees the page counted; it fails before
 
 ## 3. File data
 

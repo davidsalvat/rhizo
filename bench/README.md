@@ -77,6 +77,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.switch_untagged_ns/rhizo/<vmm>` | timing | The same without tags (TLB flushed on every switch): the baseline the tags are measured against |
 | `cell.switch_fp_ns/rhizo/<vmm>` | timing | The same between two `fp_regs` cells (`cells/c/fp_regs.c`, glibc) that hold values in every FP/SIMD register across each yield and check them: both run to their exit with 2000 yields each, minus the same run with none, over the 4000 switches. What switching FP/SIMD state costs a cell that uses it (change `lazy-fp-switch`) |
 | `cell.switch_domains_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with the two `yielder` cells in two domains while cells share the CPUs by weight (an `idle` cell placed under the first by `adopt` makes the host pick a domain, then a cell of it, by virtual time): what sharing by weight costs a switch (design D23 of `add-cell-hierarchy`, which breaks it down). Its `-icount` count is gated; with every cell a root of the default weight and no cap the host stays round robin and `cell.switch_ns` pays nothing |
+| `cell.switch_same_domain_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with the two `yielder` cells in one domain (the second is a fork of the first): a switch without the predictor barrier between domains, which `cell.switch_ns` includes on CPUs that have one (design D9 of `contain-speculation`). The fork's one-off work, its first writes among it, is spread over the switches: 12 instructions of 847 on x86_64 |
+| `cell.switch_barrier_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with that barrier on less the same with it off: what it adds to a change of domain on this CPU; about 0, noise, where the CPU offers no barrier, as in most nested VMs and on AArch64 |
 | `cell.switch_same_pointer_ns/rhizo/<vmm>` | timing | `cell.switch_ns` between two cells with the same thread pointer, not 0, as copies of one template and two runs of one program have: on x86_64 the kernel then writes the FS base on every switch, since the other cell may have cleared it with nothing to see (change `cheaper-register-reset`). Shown, with no baseline yet |
 | `cell.crowded_fork_us/rhizo/<vmm>` | timing | Forking an `idle` cell that holds a cell handle and a channel end while 4,000 grants it has nothing to do with exist (16 `idle` cells each holding 200 handles on the next and the ends of 400 channels between them, as many grants as the server load holds at 10,000 cells), median of 21: what a host operation on a cell costs among a full grant table, its own grants found by index (change `index-grants-per-cell`). Printed after the snapshot figures and before the language runtimes, so its `-icount` count reaches the AArch64 job |
 | `cell.crowded_kill_us/rhizo/<vmm>` | timing | The same for killing that fork |
@@ -116,6 +118,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `density.returned_bytes/rhizo/<vmm>` | bytes | Memory given back to the host: the drop in the VMM process's proportional set size from 1,000 idle forks live to once they ended and every free block was reported, every free block reported before they were forked; higher is better. Last in the first pass, with a balloon device only; `xtask` says when the drop passes what the forks took (task 3.2 of `park-idle-cells`) |
 | `density.busy_backed_bytes/rhizo/<vmm>` | bytes | Memory a busy VM keeps backed after a burst: the growth of the VMM process's proportional set size from before 1,000 idle forks to 10 s after they ended, while a `ballast` cell takes and gives back 8 MiB every 50 ms throughout, so no CPU idles for a period; lower is better. With a balloon device only, last but one in the first pass (design D3 of `report-what-stays-free`) |
 | `net.egress_check_insns/rhizo/<vmm>-icount` | instructions | One egress check, as an outside `connect` makes it: the deny floor, then a policy of 16 rules allowing the destination by its last (`rhizo_net::Net::allows`, 10,000 checks), counted under `-icount` only |
+| `net.egress_opened_insns/rhizo/<vmm>-icount` | instructions | One egress check of a destination the deny floor holds and the cell's one rule opens for it (change `floor-openings-per-cell`): an agent's way to its model |
 | `net.budget_check_insns/rhizo/<vmm>-icount` | instructions | One charge of a budgeted bucket, as a write through the card makes it: the tokens left looked up, then 64 bytes taken, in a table of 16 budgeted networks (`rhizo_net::Net::tokens` and `charge`, 10,000 charges), counted under `-icount` only |
 | `volume.poll_insns/rhizo/<vmm>-icount` | instructions | One poll of the disk by the boot CPU while one of 32 attached volumes commits and the other 31 are idle, the mean of 1,000 with the disk's answers held (task 3.4b of `add-volumes`): what whatever cell that CPU runs pays for volumes |
 | `volume.revoke_copies_insns/rhizo/<vmm>-icount` | instructions | The host revoking a cell's grant on a volume when the cell has 500 suspended copies, each with two files open on it (task 3.4b of `add-volumes`): one turn with interrupts masked |
@@ -571,6 +574,12 @@ is a baseline change like any other.
 50528039230 to 50584428355: 52 gates, 28 of them at 9 % or less. Learned
 from the first 5, the later 3 passed, and a run with one metric made 10 %
 slower on every VMM failed (design of `bench-class-gates`).
+
+Four of its metrics were changed by hand when the predictor barrier
+between domains arrived (change `contain-speculation`), which this CPU
+offers: `cell.switch_ns`, `cell.switch_untagged_ns`, `cell.run_us` and
+`cell.spawn_us` hold the medians of three runs (51492762035, 51501434425
+and 51504793977), not the five of a learned class. Their gates stayed.
 
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first
