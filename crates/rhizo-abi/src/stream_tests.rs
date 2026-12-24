@@ -234,7 +234,7 @@ fn a_handler_ends_a_write_with_its_count() {
         let sent = r.0.call(TGKILL, &[pid, me.into(), SIGUSR1.into()]);
         assert_eq!(sent.0, 0);
         assert!(r.0.cell.threads.make_current(me));
-        assert_eq!(r.0.cell.threads.current().wait, Wait::Ready);
+        assert!(r.0.cell.threads.current().wait.is_ready());
         assert_eq!(r.0.deliver(), signals::Delivered::Handler);
         assert_eq!(r.0.cell.regs().pc, 0x40_2000);
         assert_eq!(r.0.call(WRITE, &[1, FROM, 5]).0, 5, "a count of its own");

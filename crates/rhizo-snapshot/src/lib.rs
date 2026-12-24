@@ -423,22 +423,43 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
     ok.then_some(f)
 }
 
+/// The result of a call on a descriptor closed under it.
+const EBADF: u64 = -9i64 as u64;
+
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again. A
 /// mount is named by its mount point in `files`.
+///
+/// One that makes its call again and has threads beside it (not `alone`),
+/// which may replace the descriptor meanwhile, waits on descriptors in the
+/// format: whoever restores it has it make the call again (design D6 of
+/// `bound-long-calls`). A call a sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
+    machine: Machine,
+    alone: bool,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
     let left = |until: u64| until.saturating_sub(now).max(1);
+    let commit = |result: u64, mount| {
+        let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
+        (4, at.into(), 0, result)
+    };
+    let over = matches!(t.wait, Wait::Closed { .. }).then_some(match t.done {
+        0 => EBADF,
+        moved => moved.into(),
+    });
     let (kind, addr, bitset, time) = match t.wait {
         // A thread waiting on descriptors is back at its system-call
         // instruction: it makes its call again with the time it had left
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
-        Wait::Ready => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Again if !alone => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Ready | Wait::Again => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Closed { mount: None } => (0, 0, 0, NO_DEADLINE),
+        Wait::Closed { mount: Some(mount) } => commit(over.unwrap_or(0), mount),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
         Wait::Futex {
@@ -447,26 +468,30 @@ fn thread_words<'t>(
             until,
         } => (2, addr, bitset as u64, until.map_or(NO_DEADLINE, left)),
         // Back at its system-call instruction, which asks the disk again.
-        Wait::Volume => (0, 0, 0, NO_DEADLINE),
+        Wait::Volume => (if alone { 0 } else { 3 }, 0, 0, NO_DEADLINE),
         // The commit is another by the time the cell runs again.
-        Wait::Commit { result, mount, .. } => {
-            let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
-            (4, at.into(), 0, result as u64)
-        }
+        Wait::Commit { result, mount, .. } => commit(result as u64, mount),
     };
     let r = &t.regs;
+    let mut gpr = r.gpr;
+    let (mut pc, mut done) = (r.pc, t.done);
+    if let Some(result) = over {
+        gpr[0] = result;
+        pc += if machine == Machine::X86_64 { 2 } else { 4 };
+        done = 0;
+    }
     [
-        t.tid as u64 | (t.done as u64) << 32,
+        t.tid as u64 | (done as u64) << 32,
         t.clear_tid,
         kind,
         addr,
         bitset,
         time,
-        r.pc,
+        pc,
         r.sp,
     ]
     .into_iter()
-    .chain(r.gpr)
+    .chain(gpr)
     .chain([r.tls, r.flags])
     .chain(r.fp.0)
 }
@@ -642,10 +667,11 @@ impl Snapshot {
             cell.quota.files as u64 | (cell.quota.sockets as u64) << 32,
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
+        let alone = cell.threads.len() == 1;
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());

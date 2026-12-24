@@ -5,6 +5,10 @@
 use super::tests::{DATA, World};
 use super::*;
 
+const CLONE: u64 = 220;
+const DUP: u64 = 23;
+const EXIT: u64 = 93;
+const DUP3: u64 = 24;
 const PIPE2: u64 = 59;
 const READ: u64 = 63;
 const WRITE: u64 = 64;
@@ -817,4 +821,291 @@ fn closing_connections_make_room_for_sockets() {
         assert_eq!(w.call(SOCKET, &[2, 1, 0]).0, -23, "ENFILE: one is open");
         assert_eq!(w.call(CLOSE, &[s as u64]).0, 0);
     }
+}
+
+/// A cell whose first thread waits in a call, and a second thread.
+struct Two {
+    w: World,
+    first: u32,
+    second: u32,
+    /// The first thread's call, and the program counter after it.
+    made: (u64, Vec<u64>, u64),
+}
+
+impl Two {
+    fn new() -> Self {
+        Self::of(World::new(Arch::Aarch64))
+    }
+
+    /// The thread `w` has, and a second.
+    fn of(mut w: World) -> Self {
+        let first = w.cell.threads.current().tid;
+        let second = w.call(CLONE, &[0x0005_0f00, 0, 0, 0, 0]).0 as u32;
+        Self {
+            w,
+            first,
+            second,
+            made: (0, Vec::new(), 0),
+        }
+    }
+
+    /// Descriptors with nothing to read and no room to write that the
+    /// first call waits on: the end it uses and the other one.
+    fn stuck_pipe(&mut self, write: bool) -> (u64, u64) {
+        assert_eq!(self.w.call(PIPE2, &[OUT, 0]).0, 0);
+        let (r, wr) = self.w.fds_at(OUT);
+        if write {
+            self.fill(wr);
+            return (wr, r);
+        }
+        (r, wr)
+    }
+
+    fn stuck_stream(&mut self, write: bool) -> (u64, u64) {
+        assert_eq!(self.w.call(SOCKETPAIR, &[1, 1, 0, OUT]).0, 0);
+        let (a, b) = self.w.fds_at(OUT);
+        if write {
+            self.fill(a);
+        }
+        (a, b)
+    }
+
+    fn fill(&mut self, fd: u64) {
+        self.w.call(FCNTL, &[fd, 4, O_NONBLOCK]);
+        while self.w.call(WRITE, &[fd, DATA, 0x800]).0 > 0 {}
+        self.w.call(FCNTL, &[fd, 4, 0]);
+    }
+
+    /// The first thread makes a call that waits, and is woken to make it
+    /// again; the second runs before it does.
+    fn waits_in(&mut self, nr: u64, args: &[u64]) {
+        self.waits_or_woken(true, nr, args);
+    }
+
+    /// [`waits_in`](Self::waits_in), woken or still waiting.
+    fn waits_or_woken(&mut self, woken: bool, nr: u64, args: &[u64]) {
+        self.made = (nr, args.to_vec(), self.w.cell.regs().pc);
+        assert_eq!(self.w.call(nr, args).1, Outcome::Block);
+        if !woken {
+            self.w
+                .cell
+                .threads
+                .block(rhizo_cell::threads::Wait::Io { until: None });
+        }
+        assert!(self.w.cell.threads.make_current(self.second));
+    }
+
+    /// The first thread runs again: what its call returns, made again if it
+    /// is still at it.
+    fn ends_with(&mut self) -> i64 {
+        assert!(self.w.cell.threads.make_current(self.first));
+        let (nr, args, after) = &self.made;
+        if self.w.cell.regs().pc == *after {
+            return self.w.cell.regs().gpr[0] as i64;
+        }
+        self.w.cell.regs_mut().pc = *after;
+        self.w.call(*nr, args).0
+    }
+}
+
+/// Woken or not, and on a stream socket or a pipe.
+const CASES: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// How another thread gives a descriptor's number to another file.
+#[derive(Debug, Clone, Copy)]
+enum Swap {
+    CloseAndOpen,
+    Dup3,
+}
+
+impl Two {
+    /// The number `fd` names an end of another socket pair from now on;
+    /// returns the pair's other end.
+    fn swap(&mut self, fd: u64, how: Swap) -> u64 {
+        if let Swap::CloseAndOpen = how {
+            assert_eq!(self.w.call(CLOSE, &[fd]).0, 0);
+        }
+        assert_eq!(self.w.call(SOCKETPAIR, &[1, 1, 0, OUT]).0, 0);
+        let (a, b) = self.w.fds_at(OUT);
+        match how {
+            Swap::CloseAndOpen => assert_eq!(a, fd, "the lowest number free"),
+            Swap::Dup3 => assert_eq!(self.w.call(DUP3, &[a, fd, 0]).0, fd as i64),
+        }
+        b
+    }
+}
+
+/// A thread waits to read, and another gives the descriptor's number to
+/// another file: the call never takes that file's bytes.
+#[test]
+fn a_waiting_read_never_takes_another_files_bytes() {
+    for how in [Swap::CloseAndOpen, Swap::Dup3] {
+        for (woken, stream) in CASES {
+            let mut t = Two::new();
+            let (fd, _) = match stream {
+                false => t.stuck_pipe(false),
+                true => t.stuck_stream(false),
+            };
+            t.waits_or_woken(woken, READ, &[fd, BUF, 10]);
+            let other = t.swap(fd, how);
+            assert_eq!(t.w.send(other, b"secret"), 6);
+            assert_eq!(t.ends_with(), -EBADF, "{how:?} {woken} {stream}");
+            // The bytes are there for who reads that file.
+            assert_eq!(t.w.recv(fd, 10), Ok(b"secret".to_vec()));
+        }
+    }
+}
+
+/// The same for a write: not a byte of it reaches the other file.
+#[test]
+fn a_waiting_write_never_reaches_another_file() {
+    for how in [Swap::CloseAndOpen, Swap::Dup3] {
+        for (woken, stream) in CASES {
+            let mut t = Two::new();
+            let (fd, _) = match stream {
+                false => t.stuck_pipe(true),
+                true => t.stuck_stream(true),
+            };
+            t.w.poke(SEND, b"secret");
+            t.waits_or_woken(woken, WRITE, &[fd, SEND, 6]);
+            let other = t.swap(fd, how);
+            let ended = t.ends_with();
+            t.w.call(FCNTL, &[other, 4, O_NONBLOCK]);
+            assert_eq!(
+                t.w.recv(other, 10),
+                Err(-EAGAIN),
+                "{how:?} {woken} {stream}"
+            );
+            assert_eq!(ended, -EBADF, "{how:?} {woken} {stream}");
+        }
+    }
+}
+
+/// The same for `accept`: the other listener keeps its connection.
+#[test]
+fn a_waiting_accept_never_takes_another_listeners_connection() {
+    for woken in [false, true] {
+        let mut t = Two::new();
+        let l = t.w.tcp_listener(80);
+        t.waits_or_woken(woken, ACCEPT4, &[l, 0, 0, 0]);
+        assert_eq!(t.w.call(CLOSE, &[l]).0, 0);
+        assert_eq!(t.w.tcp_listener(81), l);
+        t.w.tcp_connect(81);
+        assert_eq!(t.ends_with(), -EBADF);
+        assert!(t.w.call(ACCEPT4, &[l, 0, 0, 0]).0 > 0);
+    }
+}
+
+/// The same for `epoll_wait`: the other instance keeps its event, which is
+/// given once.
+#[test]
+fn a_waiting_epoll_takes_no_event_of_another_instance() {
+    let mut t = Two::new();
+    let (empty, _) = t.stuck_pipe(false);
+    let (full, wr) = t.stuck_pipe(false);
+    assert_eq!(t.w.send(wr, b"x"), 1);
+    let [ep, other] = [empty, full].map(|fd| {
+        let ep = t.w.call(EPOLL_CREATE1, &[0]).0 as u64;
+        t.w.poke(SEND, &(EPOLLIN | EPOLLONESHOT).to_le_bytes());
+        assert_eq!(t.w.call(EPOLL_CTL, &[ep, 1, fd, SEND]).0, 0);
+        ep
+    });
+    let wait = [ep, BUF, 1, u64::MAX, 0, 8];
+    t.waits_in(EPOLL_PWAIT, &wait);
+    assert_eq!(t.w.call(DUP3, &[other, ep, 0]).0, ep as i64);
+    assert_eq!(t.ends_with(), -EBADF);
+    assert_eq!(t.w.call(EPOLL_PWAIT, &wait).0, 1, "not lost");
+}
+
+/// A cell of one thread waited, and its call ended; then it makes a second
+/// thread, which replaces the descriptor: the first one's next call is
+/// another, and goes to the file that is there.
+#[test]
+fn a_call_that_ended_leaves_no_mark() {
+    let mut w = World::new(Arch::Aarch64);
+    assert_eq!(w.call(PIPE2, &[OUT, 0]).0, 0);
+    let (fd, wr) = w.fds_at(OUT);
+    assert_eq!(w.waits(READ, &[fd, BUF, 10]), Some(None));
+    assert_eq!(w.send(wr, b"mine"), 4);
+    assert_eq!(w.recv(fd, 10), Ok(b"mine".to_vec()), "woken, it ends");
+    let mut t = Two::of(w);
+    // Its registers are those of a read of `fd` from here on.
+    let next = [fd, BUF, 10];
+    t.w.cell.regs_mut().gpr[..3].copy_from_slice(&next);
+    t.w.cell.regs_mut().gpr[8] = READ;
+    assert!(t.w.cell.threads.make_current(t.second));
+    let other = t.swap(fd, Swap::Dup3);
+    assert_eq!(t.w.send(other, b"new"), 3);
+    assert!(t.w.cell.threads.make_current(t.first));
+    assert_eq!(t.w.recv(fd, 10), Ok(b"new".to_vec()));
+}
+
+/// The thread that replaced the descriptor ends, and the one in the call
+/// is alone: its call is over all the same.
+#[test]
+fn a_call_is_over_when_who_replaced_its_file_ended() {
+    let mut t = Two::new();
+    let (fd, _) = t.stuck_pipe(false);
+    t.waits_in(READ, &[fd, BUF, 10]);
+    let other = t.swap(fd, Swap::Dup3);
+    assert_eq!(t.w.send(other, b"secret"), 6);
+    t.w.call(EXIT, &[0]);
+    assert_eq!(t.w.cell.threads.len(), 1);
+    assert_eq!(t.ends_with(), -EBADF);
+    assert_eq!(t.w.recv(fd, 10), Ok(b"secret".to_vec()), "the next is made");
+}
+
+/// The cell is copied between the close and the thread's return: the call
+/// is over in the copy too.
+#[test]
+fn a_copy_keeps_that_a_call_is_over() {
+    let mut t = Two::new();
+    let (fd, _) = t.stuck_pipe(false);
+    t.waits_in(READ, &[fd, BUF, 10]);
+    let other = t.swap(fd, Swap::Dup3);
+    assert_eq!(t.w.send(other, b"secret"), 6);
+    t.w.cell = t.w.cell.clone();
+    t.w.fs = t.w.fs.clone();
+    assert_eq!(t.ends_with(), -EBADF);
+    assert_eq!(t.w.recv(fd, 10), Ok(b"secret".to_vec()), "the next is made");
+}
+
+/// Two numbers name one open file: closing one ends the calls made on it,
+/// and those made on the other go on.
+#[test]
+fn a_closed_number_ends_only_calls_made_on_it() {
+    for (on_closed, result) in [(true, -EBADF), (false, 4)] {
+        let mut t = Two::new();
+        let (fd, wr) = t.stuck_pipe(false);
+        let twin = t.w.call(DUP, &[fd]).0 as u64;
+        t.waits_in(READ, &[if on_closed { fd } else { twin }, BUF, 10]);
+        assert_eq!(t.w.call(CLOSE, &[fd]).0, 0);
+        assert_eq!(t.w.send(wr, b"mine"), 4);
+        assert_eq!(t.ends_with(), result);
+        if on_closed {
+            assert_eq!(t.w.recv(twin, 10), Ok(b"mine".to_vec()), "not lost");
+        }
+    }
+}
+
+/// A thread that computes is not in a call, whatever its registers hold,
+/// and a call on another number goes on.
+#[test]
+fn a_replaced_descriptor_ends_no_other_call() {
+    let mut t = Two::new();
+    let (kept, wr) = t.stuck_pipe(false);
+    let (fd, _) = t.stuck_pipe(false);
+    t.waits_in(READ, &[kept, BUF, 10]);
+    t.swap(fd, Swap::Dup3);
+    assert_eq!(t.w.send(wr, b"mine"), 4);
+    assert_eq!(t.ends_with(), 4);
+    // About to write to `fd`, the thread gets the file that is there then.
+    let args = [fd, SEND, 4];
+    t.w.cell.regs_mut().gpr[..3].copy_from_slice(&args);
+    t.w.cell.regs_mut().gpr[8] = WRITE;
+    assert!(t.w.cell.threads.make_current(t.second));
+    let other = t.swap(fd, Swap::Dup3);
+    assert!(t.w.cell.threads.make_current(t.first));
+    assert_eq!(t.w.call(WRITE, &args).0, 4);
+    assert_eq!(t.w.recv(other, 10).map(|b| b.len()), Ok(4));
 }

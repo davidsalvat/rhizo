@@ -98,6 +98,9 @@ pub(crate) fn clone<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
         cx.frames.credit(THREAD_BYTES);
         return -EAGAIN;
     };
+    // The cell had one thread, or its entry did this: it is at no call that
+    // it makes again.
+    cell.threads.current_mut().wait = Wait::Ready;
     // As on Linux, a bad address here does not undo the thread.
     for (flag, addr) in [
         (CLONE_PARENT_SETTID, args.parent_tid),
