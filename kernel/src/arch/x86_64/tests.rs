@@ -10,6 +10,7 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(kpti_leaves_cells_only_the_entry_pages),
     ktest_case!(user_guards_are_on),
     ktest_case!(no_cpu_has_a_local_descriptor_table),
+    ktest_case!(every_cpu_runs_on_the_kernel_s_state),
     ktest_case!(a_cell_reads_the_counter),
     ktest_case!(the_timer_is_never_periodic_with_a_short_count),
     ktest_case!(the_clock_runs_at_the_apic_timer_s_rate),
@@ -197,12 +198,42 @@ fn has_a_local_table(_: u64) -> u64 {
 
 /// Spec `isolation`, "No descriptor table in a cell's memory", on every
 /// CPU. LDTR reads 0 as a CPU starts too, so its table is asked for.
-fn no_cpu_has_a_local_descriptor_table() {
-    assert_eq!(has_a_local_table(0), 0, "CPU 0");
+/// Spec `isolation`, "CPU state is the kernel's own": on every CPU, CR0 and
+/// CR4 hold the bits the kernel sets and no other, and no entry but the
+/// kernel's is open.
+fn every_cpu_runs_on_the_kernel_s_state() {
+    every_cpu(own_state);
+}
+
+fn own_state(_: u64) -> u64 {
+    use super::cpu::{CR0, CR4, rdmsr};
+    const TS: u64 = 1 << 3;
+    const PCIDE: u64 = 1 << 17;
+    let (cr0, cr4): (u64, u64);
+    // SAFETY: reading control registers has no side effects.
+    unsafe { core::arch::asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4) };
+    assert_eq!(cr0 & !TS, u64::from(CR0), "CR0");
+    let guards = super::user::user_guards();
+    assert_eq!(cr4 & !PCIDE, u64::from(CR4) | guards, "CR4");
+    for msr in [0x174, 0xC000_0083, 0xC000_0102] {
+        // SAFETY: SYSENTER_CS, CSTAR and KERNEL_GS_BASE exist on every CPU
+        // with long mode.
+        assert_eq!(unsafe { rdmsr(msr) }, 0, "MSR {msr:#x}");
+    }
+    0
+}
+
+/// Runs `check` on every CPU; it returns 0.
+fn every_cpu(check: fn(u64) -> u64) {
+    assert_eq!(check(0), 0, "CPU 0");
     for cpu in 1..crate::smp::count() {
-        crate::smp::post(cpu, has_a_local_table, 0);
+        crate::smp::post(cpu, check, 0);
         assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
     }
+}
+
+fn no_cpu_has_a_local_descriptor_table() {
+    every_cpu(has_a_local_table);
 }
 
 fn pvh_start_info_is_valid() {

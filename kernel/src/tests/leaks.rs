@@ -332,7 +332,10 @@ fn a_cell_moves_no_segment() {
 /// Hostile: a register cell code could write and the kernel does not switch
 /// ends the cell that writes it (the list is in the cell's `closed`).
 fn registers_the_kernel_does_not_switch_trap() {
-    let count = if cfg!(target_arch = "x86_64") { 7 } else { 11 };
+    #[cfg(target_arch = "x86_64")]
+    let count = if arch::user::has_umip() { 13 } else { 8 };
+    #[cfg(target_arch = "aarch64")]
+    let count = 11;
     let mut host = Host::new();
     let ids: Vec<u32> = (0..count)
         .map(|k| {

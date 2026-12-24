@@ -6,7 +6,7 @@
 //!   with a yield between; they must be as a program starts with them.
 //!   Prints `registers clean`;
 //! - `fill N`: writes all of them and yields, `N` times;
-//! - `closed K`: writes register `K` of [`closed`], which must end the cell;
+//! - `closed K`: does `K` of [`closed`], which must end the cell;
 //! - `load S` (x86_64): loads selector `S` in FS over a thread pointer of
 //!   8, and in GS, and prints where each segment then starts; or the cell
 //!   ends, where it may not load `S`;
@@ -59,7 +59,8 @@ mod registers {
         (ds | es | fs | gs) == 0 && word == WORD && at_pointer == WORD
     }
 
-    /// Writes register `k` of those no cell may write.
+    /// Writes register `k` of those no cell may write; or, from 7, raises an
+    /// x87 error or reads what a CPU with UMIP keeps from cells.
     pub fn closed(k: usize) {
         // SAFETY: each instruction faults, or changes a register this
         // program does not use.
@@ -71,7 +72,16 @@ mod registers {
                 3 => asm!("wrfsbase {}", in(reg) 0u64),
                 4 => asm!("wrgsbase {}", in(reg) 0u64),
                 5 => asm!("mov dr0, {}", in(reg) 0u64),
-                _ => asm!("rdpmc", out("eax") _, in("ecx") 0, out("edx") _),
+                6 => asm!("rdpmc", out("eax") _, in("ecx") 0, out("edx") _),
+                // 1 / 0 with that x87 error unmasked, and a wait for it.
+                7 => asm!("fninit", "fldcw [{}]", "fld1", "fldz", "fdivp", "fwait",
+                          in(reg) &0x37bu16),
+                // Where descriptor tables are, and which CPU this is.
+                8 => asm!("sgdt [{}]", in(reg) &mut [0u64; 2]),
+                9 => asm!("sidt [{}]", in(reg) &mut [0u64; 2]),
+                10 => asm!("sldt {:e}", out(reg) _),
+                11 => asm!("str {:e}", out(reg) _),
+                _ => asm!("smsw {:e}", out(reg) _),
             }
         }
     }
