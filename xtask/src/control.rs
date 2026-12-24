@@ -4538,12 +4538,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "`rhizo module build` keeps its package proxy from the operator's files",
                 "a `proxy-build` line with `\"files_confined\":true`",
             )?;
-            let audit = ok(&["audit", "tail"])?;
-            must(
-                audit.contains("\"files_confined\":true"),
-                "`rhizo module build` keeps its package proxy from the operator's files",
-                "a `proxy-build` line with `\"files_confined\":true`",
-            )?;
             let module = files.join("demo-1.0.rzmod");
             let out = ok(&["ps"])?;
             must(
