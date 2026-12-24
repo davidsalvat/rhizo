@@ -2,6 +2,7 @@
 
 use crate::tree::Place;
 use std::path::PathBuf;
+use std::time::Duration;
 use xtask::arch::Arch;
 use xtask::vmm::Accel;
 
@@ -115,7 +116,10 @@ Commands:
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
-  stats                      Memory and cells of the VM
+  stats                      Memory and cells of the VM. The free memory is
+                             what cells may still take: not the kernel's
+                             reserve, nor what is set aside for cells with a
+                             memory limit
   fork <id> [n] [options]    Fork a running cell into n (default 1), or
                              make n cells of a template, placed as `run`'s
   suspend <id> [--tree]      Suspend a running cell (--tree: its subtree)
@@ -224,13 +228,16 @@ Commands:
                              ~/.config/rhizo/signing, the public key trusted
                              in $RHIZO_TRUST (default ~/.rhizo/trust) with
                              its purpose and validity (--days: its end)
-  module load <file> [--unsigned]
+  module load <file> [--unsigned] [--deadline <time>]
                              Verify a module file (<file>.minisig against
                              the trust directory, its revocation list, its
                              architecture and its base) and load it into
                              the kernel's module table (protocol 6);
                              --unsigned: without a signature, matched only
-                             by entries that allow unsigned modules
+                             by entries that allow unsigned modules. A
+                             module of wheels is installed in a cell with
+                             no network and its packages are imported there
+                             (--deadline: within this time, 60s by default)
   module list                The modules loaded, with their children
   module check               Loaded modules the revocation list revokes,
                              and catalogue files refused or whose key
@@ -245,8 +252,8 @@ Commands:
   module build <lock> --name <n> --version <v> [options]
                              Install a lockfile's wheels in a builder (the
                              package proxy `up --index` named, run here),
-                             freeze it and write the unsigned module file
-                             <out>/<n>-<v>.rzmod
+                             load them once and write the unsigned module
+                             file <out>/<n>-<v>.rzmod
       --twice                Two independent builders, whose installed
                              trees must be equal
       --import <m,...>       Modules imported as the warm-up
@@ -257,6 +264,12 @@ Commands:
                              5.13): a proxy that a package or the index takes
                              over could read and change your files, and so
                              run commands as you
+  module review <file> [--files]
+                             What a module file holds, checked: its
+                             manifest, lockfile and wheels, or the memory
+                             of an older one; --files: also what its wheels
+                             install, in a cell of the running VM that
+                             imports nothing
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -528,6 +541,8 @@ pub enum Module {
     Load {
         file: PathBuf,
         unsigned: bool,
+        /// How long making the memory of a module of wheels may take.
+        deadline: Duration,
     },
     List,
     Check,
@@ -547,8 +562,11 @@ pub enum Module {
     /// Builds a module from a lockfile (task 3.2).
     Build(crate::build::Options),
     /// Shows what a built module file holds.
+    /// With `files`, the files of a module of wheels too, installed in the
+    /// running VM.
     Review {
         file: PathBuf,
+        files: bool,
     },
     /// Signs a reviewed module file with `key` (default: the only module
     /// key trusted) into the catalogue.
@@ -1212,24 +1230,32 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
     }
 }
 
+/// How long a module's load may take unless `--deadline` says otherwise.
+pub const LOAD_TIME: Duration = Duration::from_secs(60);
+
 fn parse_module(args: &[String]) -> Result<Module, String> {
-    const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
+    const USAGE: &str = "usage: rhizo module load <file> [--unsigned] [--deadline <time>], module list, module check, \
                          module unload <name>[@<version>] [--kill], module resign <file> \
                          [--key <id>], module build <lock> --name <n> --version <v> \
                          [--twice] [--import <m,...>] [--out <dir>] [--offline] \
                          [--proxy-can-change-my-files], \
-                         module review <file>, module approve <file> [--key <id>], \
+                         module review <file> [--files], module approve <file> [--key <id>], \
                          or module request";
+    if args.first().is_some_and(|a| a == "load") {
+        let (rest, deadline) = valued(&args[1..], "--deadline")?;
+        let (unsigned, files): (Vec<_>, Vec<_>) = rest.iter().partition(|a| *a == "--unsigned");
+        let ([file], 0..=1) = (files.as_slice(), unsigned.len()) else {
+            return Err(USAGE.into());
+        };
+        let deadline = deadline.as_deref().map(crate::tree::time).transpose()?;
+        return Ok(Module::Load {
+            file: PathBuf::from(file),
+            unsigned: !unsigned.is_empty(),
+            deadline: deadline.map_or(LOAD_TIME, Duration::from_nanos),
+        });
+    }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
-        ["load", file] => Module::Load {
-            file: PathBuf::from(file),
-            unsigned: false,
-        },
-        ["load", file, "--unsigned"] | ["load", "--unsigned", file] => Module::Load {
-            file: PathBuf::from(file),
-            unsigned: true,
-        },
         ["list"] => Module::List,
         ["check"] => Module::Check,
         ["request"] => Module::Request,
@@ -1262,6 +1288,11 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
         },
         ["review", file] => Module::Review {
             file: PathBuf::from(file),
+            files: false,
+        },
+        ["review", file, "--files"] | ["review", "--files", file] => Module::Review {
+            file: PathBuf::from(file),
+            files: true,
         },
         ["approve", file] => Module::Approve {
             file: PathBuf::from(file),
@@ -1705,14 +1736,32 @@ mod tests {
             m("module load np.rzmod --unsigned"),
             Module::Load {
                 file: "np.rzmod".into(),
-                unsigned: true
+                unsigned: true,
+                deadline: Duration::from_secs(60)
             }
         );
+        assert_eq!(
+            m("module load --deadline 2m np.rzmod"),
+            Module::Load {
+                file: "np.rzmod".into(),
+                unsigned: false,
+                deadline: Duration::from_secs(120)
+            }
+        );
+        for bad in [
+            "a b",
+            "a --unsigned --unsigned",
+            "a --deadline",
+            "a --twice",
+        ] {
+            assert!(parse_words(&format!("module load {bad}")).is_err(), "{bad}");
+        }
         assert_eq!(
             m("module load np.rzmod"),
             Module::Load {
                 file: "np.rzmod".into(),
-                unsigned: false
+                unsigned: false,
+                deadline: Duration::from_secs(60)
             }
         );
         assert_eq!(m("module list"), Module::List);
@@ -1764,7 +1813,15 @@ mod tests {
         assert_eq!(
             m("module review demo-1.0.rzmod"),
             Module::Review {
-                file: "demo-1.0.rzmod".into()
+                file: "demo-1.0.rzmod".into(),
+                files: false
+            }
+        );
+        assert_eq!(
+            m("module review demo-1.0.rzmod --files"),
+            Module::Review {
+                file: "demo-1.0.rzmod".into(),
+                files: true
             }
         );
         assert_eq!(
