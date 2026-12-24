@@ -196,7 +196,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 12;
+const VERSION: u8 = 13;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -755,6 +755,53 @@ fn spin_for(round: u8) -> i32 {
     for _ in 0..u32::from(round % 16) * 2_000 {
         core::hint::spin_loop();
     }
+    0
+}
+
+/// Holds 2 MiB of ones marked `MADV_WIPEONFORK`, says `ready` and, if it
+/// `asks`, asks for copies of itself: three with 1 MiB, too little to wipe
+/// them, and one with 8 MiB. It, and each copy, tells what it reads there:
+/// `kept` (ones), `wiped` (zeros) or `FAIL`.
+fn secret(asks: bool) -> i32 {
+    const LEN: usize = 2 << 20;
+    let at = syscall(nr::MMAP, [0, LEN, 3, 0x22, usize::MAX, 0]);
+    check(at > 0, "mmap");
+    // SAFETY: the memory just mapped, writable, and nobody else's.
+    let page = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+    check(
+        syscall(nr::MADVISE, [at as usize, LEN, 18, 0, 0, 0]) == 0,
+        "madvise",
+    );
+    page.fill(1);
+    print(b"ready\n");
+    rhizo_cells::sleep_ns(20_000_000);
+    for n in 0..if asks { 4 } else { 0 } {
+        let k = kernel_now();
+        let mut p = Payload::new();
+        p.u8(0);
+        child(
+            &mut p,
+            &[b's', b'0' + n],
+            if n < 3 { 1 } else { 8 },
+            0,
+            false,
+            false,
+            false,
+        );
+        send(k, SPAWN, p.get(), &[]);
+        let (got, buf, _, _) = reply_frame(k);
+        if got <= 0 {
+            break; // the copy
+        }
+        line(b"asked", errno_of(&buf));
+        rhizo_cells::sleep_ns(20_000_000);
+    }
+    let all = |byte: u8| page.iter().all(|&b| core::hint::black_box(b) == byte);
+    print(match (all(1), all(0)) {
+        (true, _) => b"kept\n",
+        (_, true) => b"wiped\n",
+        _ => b"FAIL\n",
+    });
     0
 }
 
@@ -1547,6 +1594,7 @@ fn main() -> i32 {
         Some(b"promoter") => promoter(false),
         Some(b"keeper") => promoter(true),
         Some(b"refill") => refill(),
+        Some(b"secret") => secret(rhizo_cells::arg(2).is_some()),
         Some(b"kinds") => kinds(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),

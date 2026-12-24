@@ -65,11 +65,12 @@ use alloc::vec::Vec;
 /// cell, design D9 of `add-signals`; 11: the key of the accelerator
 /// broker, design D2 of `authenticate-broker-link`; 12: all that an
 /// approval grants, and its answer naming it, design D1 and D2 of
-/// `show-whole-approvals`).
-pub const VERSION: u8 = 12;
+/// `show-whole-approvals`; 13: a rule that opens the deny floor for the cells
+/// that hold it, design D6 of `floor-openings-per-cell`).
+pub const VERSION: u8 = 13;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 11;
+pub const PREVIOUS: u8 = 12;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -429,9 +430,10 @@ impl Decoder {
     }
 }
 
-/// Appends little-endian fields to a payload.
+/// Appends little-endian fields to a payload, and notes whether one is of
+/// [`VERSION`] alone.
 #[derive(Debug, Default)]
-pub struct Writer(Vec<u8>);
+pub struct Writer(Vec<u8>, bool);
 
 impl Writer {
     fn u8(&mut self, v: u8) -> &mut Self {
@@ -504,7 +506,8 @@ impl Writer {
     }
     fn rules(&mut self, rules: &[Rule]) -> &mut Self {
         self.list(rules, |w, r| {
-            w.u8(r.proto as u8);
+            w.1 |= r.opens;
+            w.u8(r.proto as u8 | if r.opens { OPENS } else { 0 });
             w.0.extend_from_slice(&r.addr);
             w.u8(r.prefix).u16(r.lo).u16(r.hi);
         })
@@ -533,8 +536,9 @@ impl Writer {
     }
 }
 
-/// Reads the fields of a payload, every read checked.
-struct Reader<'a>(&'a [u8]);
+/// Reads the fields of a payload, every read checked: of [`VERSION`], or
+/// of the version before.
+struct Reader<'a>(&'a [u8], bool);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
@@ -634,17 +638,31 @@ impl<'a> Reader<'a> {
             Ok(grant)
         })
     }
+    /// An egress policy none of whose rules opens the deny floor: a
+    /// ceiling, a module's, what a cell asks for.
     fn egress(&mut self) -> Result<Egress, Error> {
+        self.policy(false)
+    }
+    /// A cell's egress policy, which may open the deny floor (version 13).
+    fn opening(&mut self) -> Result<Egress, Error> {
+        self.policy(self.1)
+    }
+    fn policy(&mut self, may_open: bool) -> Result<Egress, Error> {
         Ok(match self.u8()? {
             0 => Egress::None,
-            1 => Egress::Rules(self.rules()?),
+            1 => Egress::Rules(self.rules(may_open)?),
             2 => Egress::Full,
             _ => return Err(Error::Malformed),
         })
     }
-    fn rules(&mut self) -> Result<Vec<Rule>, Error> {
+    fn rules(&mut self, may_open: bool) -> Result<Vec<Rule>, Error> {
         self.list(|r| {
-            let proto = match r.u8()? {
+            let byte = r.u8()?;
+            let opens = byte & OPENS != 0;
+            if opens && !may_open {
+                return Err(Error::Malformed);
+            }
+            let proto = match byte & !OPENS {
                 0 => Proto::Tcp,
                 1 => Proto::Udp,
                 2 => Proto::Any,
@@ -658,6 +676,7 @@ impl<'a> Reader<'a> {
                 prefix: r.u8()?,
                 lo: r.u16()?,
                 hi: r.u16()?,
+                opens,
             })
         })
     }
@@ -681,7 +700,7 @@ impl<'a> Reader<'a> {
             parent,
             label,
             limits: self.limits()?,
-            egress: self.egress()?,
+            egress: self.opening()?,
             ceiling: self.ceiling()?,
             on_parent_end: match self.u8()? {
                 0 => OnParentEnd::Cascade,
@@ -821,7 +840,14 @@ pub struct Rule {
     pub prefix: u8,
     pub lo: u16,
     pub hi: u16,
+    /// It opens the deny floor for the cells whose policy holds it
+    /// (version 13): the host's to say, for one TCP endpoint, in a
+    /// placement or a `policy`.
+    pub opens: bool,
 }
+
+/// [`Rule::opens`], in the byte of a rule's protocol.
+const OPENS: u8 = 0x80;
 
 /// An egress policy: nothing outside the cell, some rules, or everything
 /// the deny floor leaves. `model` is a name `rhizo` gives rules: the model
@@ -1272,7 +1298,7 @@ pub enum Request {
     Approvals,
     /// Approve or deny the waiting add `id` (version 5). An approval
     /// carries what the operator was `shown` (version 12), and holds only
-    /// if that is what waits; [`PREVIOUS`] cannot say it.
+    /// if that is what waits.
     Answer {
         id: u32,
         approve: bool,
@@ -1420,14 +1446,12 @@ impl Request {
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] for another. The one before
-    /// leaves out what an answer names.
+    /// [`PREVIOUS`]); [`Error::Version`] for another, and for a rule that
+    /// opens the deny floor in the one before, which cannot say it.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let current = match version {
-            VERSION => true,
-            PREVIOUS => false,
-            _ => return Err(Error::Version),
-        };
+        if version != VERSION && version != PREVIOUS {
+            return Err(Error::Version);
+        }
         let mut w = Writer::default();
         let kind = match self {
             Request::Run(run) => {
@@ -1636,7 +1660,7 @@ impl Request {
             Request::Approvals => kind::APPROVALS,
             Request::Answer { id, approve, shown } => {
                 w.u32(*id).u8(*approve as u8);
-                if let (true, Some(shown)) = (current, shown) {
+                if let Some(shown) = shown {
                     shown.write(&mut w);
                 }
                 kind::ANSWER
@@ -1686,19 +1710,20 @@ impl Request {
                 kind::UNWATCH
             }
         };
+        if w.1 && version != VERSION {
+            return Err(Error::Version);
+        }
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
 
     /// The request a frame carries, in its version ([`VERSION`] or
     /// [`PREVIOUS`]).
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let current = match frame.version {
-            VERSION => true,
-            PREVIOUS => false,
-            _ => return Err(Error::Version),
-        };
-        let mut r = Reader(&frame.payload);
-        let request = Self::read(frame.kind, &mut r, current, true)?;
+        if frame.version != VERSION && frame.version != PREVIOUS {
+            return Err(Error::Version);
+        }
+        let mut r = Reader(&frame.payload, frame.version == VERSION);
+        let request = Self::read(frame.kind, &mut r, true)?;
         r.end()?;
         Ok(request)
     }
@@ -1737,7 +1762,7 @@ impl Request {
     }
 
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
-    fn read(kind: u8, r: &mut Reader<'_>, current: bool, outer: bool) -> Result<Self, Error> {
+    fn read(kind: u8, r: &mut Reader<'_>, outer: bool) -> Result<Self, Error> {
         let tree = Reader::flag;
         let request = match kind {
             kind::RUN => Request::Run(Self::read_run(r)?),
@@ -1866,7 +1891,7 @@ impl Request {
             },
             kind::POLICY => Request::Policy {
                 cell: r.u32()?,
-                egress: r.egress()?,
+                egress: r.opening()?,
                 ceiling: r.ceiling()?,
             },
             kind::LIMITS => Request::Limits {
@@ -1911,8 +1936,8 @@ impl Request {
                 let root = r.u32()?;
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
-                let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, current, false)?;
+                let mut inner = Reader(&payload, r.1);
+                let request = Self::read(kind, &mut inner, false)?;
                 inner.end()?;
                 Request::Scoped {
                     root,
@@ -1927,8 +1952,8 @@ impl Request {
                     return Err(Error::Malformed);
                 }
                 let payload = r.bytes()?;
-                let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, current, false)?;
+                let mut inner = Reader(&payload, r.1);
+                let request = Self::read(kind, &mut inner, false)?;
                 inner.end()?;
                 Request::From {
                     from,
@@ -1936,10 +1961,10 @@ impl Request {
                 }
             }
             kind::FLOOR => Request::Floor {
-                deny: r.rules()?,
-                carved: r.rules()?,
+                deny: r.rules(false)?,
+                carved: r.rules(false)?,
                 index: match !r.0.is_empty() {
-                    true => match r.rules()? {
+                    true => match r.rules(false)? {
                         index if index.is_empty() => return Err(Error::Malformed),
                         index => index,
                     },
@@ -1950,9 +1975,9 @@ impl Request {
             kind::ANSWER => Request::Answer {
                 id: r.u32()?,
                 approve: r.flag()?,
-                shown: match current && !r.0.is_empty() {
-                    true => Some(Box::new(cell::Approval::read(r, true)?)),
-                    false => None,
+                shown: match r.0.is_empty() {
+                    false => Some(Box::new(cell::Approval::read(r)?)),
+                    true => None,
                 },
             },
             kind::ACCEL => Request::Accel {
@@ -2284,9 +2309,8 @@ impl Body {
         }
     }
 
-    /// The body in `r`, of the `current` version or the one before;
-    /// `outer`: it may be a part (version 8).
-    fn read(r: &mut Reader<'_>, current: bool, outer: bool) -> Result<Self, Error> {
+    /// The body in `r`; `outer`: it may be a part (version 8).
+    fn read(r: &mut Reader<'_>, outer: bool) -> Result<Self, Error> {
         Ok(match r.u8()? {
             0 => Body::None,
             1 => Body::Cell(r.u32()?),
@@ -2309,7 +2333,7 @@ impl Body {
                             root: r.u32()?,
                             label: r.bytes()?,
                             limits: r.limits()?,
-                            egress: r.egress()?,
+                            egress: r.opening()?,
                             module: tag == 8 && r.flag()?,
                             modules: match tag == 8 && r.flag()? {
                                 true => Some(alloc::boxed::Box::new(r.modules()?)),
@@ -2352,7 +2376,7 @@ impl Body {
                     parent: if r.flag()? { Some(r.u32()?) } else { None },
                 })
             })?),
-            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r, current)?)))?),
+            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
             9 => Body::Accels(r.list(|r| {
                 Ok(AccelInfo {
                     id: r.u32()?,
@@ -2393,7 +2417,7 @@ impl Body {
             })?),
             12 if outer => {
                 let (next, end, left_out) = (r.u32()?, r.u32()?, r.u32()?);
-                let body = Self::read(r, current, false)?;
+                let body = Self::read(r, false)?;
                 if !matches!(body, Body::List(_) | Body::Grants(_) | Body::Approvals(_)) {
                     return Err(Error::Malformed);
                 }
@@ -2513,12 +2537,12 @@ impl Message {
         {
             return Err(Error::Version);
         }
-        let mut r = Reader(&frame.payload);
+        let mut r = Reader(&frame.payload, frame.version == VERSION);
         let message = match frame.kind {
             kind::HELLO => Message::Hello { version: r.u8()? },
             kind::DONE => {
                 let ns = r.u64()?;
-                let body = Body::read(&mut r, frame.version == VERSION, true)?;
+                let body = Body::read(&mut r, true)?;
                 Message::Done { ns, body }
             }
             kind::FAILED => Message::Failed {

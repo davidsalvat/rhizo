@@ -1268,6 +1268,14 @@ impl Tree {
             return Err(Error::TooDeep);
         }
         let domain = p.domain;
+        // Whoever asks, it opens of the floor what its parent does (design
+        // D3 of `floor-openings-per-cell`).
+        let ceiling = spec.ceiling.unwrap_or_else(|| spec.egress.clone());
+        let spec = Spec {
+            egress: spec.egress.opened_by(p.egress())?,
+            ceiling: Some(ceiling),
+            ..spec
+        };
         let mut node = self.made(id, parent, domain, spec)?;
         node.module = module;
         let i = self.insert_at(id)?;
@@ -1332,6 +1340,7 @@ impl Tree {
             }
         }
         let ceiling = spec.ceiling.unwrap_or_else(|| spec.egress.clone());
+        let ceiling = ceiling.unopened()?;
         let policy = Policy {
             egress: spec.egress,
             ceiling,
@@ -2295,7 +2304,10 @@ impl Tree {
     /// Sets cell `id`'s egress policy and ceiling at `by`'s request (design
     /// D7): the host sets a root's freely and another cell's within its
     /// parent's; a cell may only narrow its descendants'. The descendants'
-    /// become their intersection with the new ones.
+    /// become their intersection with the new ones. The host opens the
+    /// floor for a root as it says, and for another cell where its parent
+    /// has it opened; a cell's narrowing keeps what its descendant had
+    /// opened (design D4 of `floor-openings-per-cell`).
     pub fn set_egress(
         &mut self,
         id: u32,
@@ -2320,17 +2332,23 @@ impl Tree {
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
-        let allowed = match (by, n.parent) {
-            (Actor::Host, HOST) => true,
-            (Actor::Host, p) => {
-                let p = self.node(p);
-                egress.within(p.egress()) && ceiling.within(p.ceiling())
-            }
-            (Actor::Cell(_), _) => egress.within(n.egress()) && ceiling.within(n.ceiling()),
+        let from = match (by, n.parent) {
+            (Actor::Host, HOST) => None,
+            (Actor::Host, p) => Some(self.node(p)),
+            (Actor::Cell(_), _) => Some(n),
         };
-        if !allowed {
-            return Err(Error::Denied);
-        }
+        let egress = match from {
+            None => egress,
+            Some(from)
+                if !egress.within(from.egress())
+                    || !ceiling.within(from.ceiling())
+                    || egress.opens_beyond(from.egress()) =>
+            {
+                return Err(Error::Denied);
+            }
+            Some(from) => egress.opened_by(from.egress())?,
+        };
+        let ceiling = ceiling.unopened()?;
         let sub = self.subtree(id)?;
         let mut narrowed = Vec::new();
         reserve(&mut narrowed, sub.len())?;
@@ -2484,6 +2502,9 @@ impl Tree {
                 if c.parent != n.id || c.depth != n.depth + 1 {
                     return Err("a child's parent or depth is wrong");
                 }
+                if c.egress().opens_beyond(n.egress()) {
+                    return Err("a floor opening its parent lacks");
+                }
                 if !c.egress().within(n.egress())
                     || !c.ceiling().within(n.ceiling())
                     || c.cpu_max() > n.cpu_max()
@@ -2520,6 +2541,9 @@ impl Tree {
                     return Err("a cell missing from its parent's children");
                 }
             }
+        }
+        if self.iter().any(|n| n.ceiling().opens_beyond(&Egress::None)) {
+            return Err("a ceiling that opens the floor");
         }
         let mut policed = Policed::default();
         for n in self.iter() {

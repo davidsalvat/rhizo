@@ -60,7 +60,9 @@ pub struct Look {
     /// The cells whose requests were answered, in order.
     cells: [u32; SERVED_MAX],
     served: usize,
-    /// How many of them were done past the look's time.
+    /// How many of them were done past the look's time, or more in a look
+    /// since this was last read: a run's last comes after its last stop
+    /// check.
     pub late: usize,
 }
 
@@ -227,6 +229,7 @@ pub fn wire_egress(e: &rhizo_cap::Egress) -> rhizo_control::Egress {
                         prefix,
                         lo,
                         hi,
+                        opens: r.opens(),
                     }
                 })
                 .collect(),
@@ -349,12 +352,23 @@ impl Host {
         let mut served = 0;
         let until = now_ns() + SERVE_NS;
         #[cfg(feature = "ktest")]
-        LAST.with(|l| *l = Look::NONE);
+        LAST.with(|l| {
+            *l = Look {
+                late: l.late,
+                ..Look::NONE
+            };
+        });
+        #[cfg(feature = "ktest")]
+        let mut past = 0;
         // After each request: whether the look ends with it.
-        let ends = |served: usize| {
+        #[cfg_attr(not(feature = "ktest"), allow(unused_mut))]
+        let mut ends = |served: usize| {
             let late = now_ns() >= until;
             #[cfg(feature = "ktest")]
-            LAST.with(|l| l.late += usize::from(late));
+            {
+                past += usize::from(late);
+                LAST.with(|l| l.late = l.late.max(past));
+            }
             late || served == SERVED_MAX
         };
         let mut full = false;

@@ -347,14 +347,19 @@ impl Meter {
     /// Sets the limit in frames.
     #[inline]
     pub fn set_limit(&self, limit: u64) {
-        self.set(self.used.get(), limit);
+        RESERVE.add(self.move_limit(limit));
     }
 
-    #[inline(always)]
-    fn set(&self, used: u64, limit: u64) {
-        RESERVE.shift(held(self.used.get(), self.limit.get()), held(used, limit));
-        self.used.set(used);
+    /// Sets the limit in frames, and returns by how much what is set aside
+    /// changes, for the caller to [add](Reserve::add) to the [`RESERVE`]:
+    /// where frames go from one meter's limit to another's, one change for
+    /// all of them, so no CPU sees them set aside twice, or free.
+    #[inline]
+    #[must_use]
+    pub fn move_limit(&self, limit: u64) -> i64 {
+        let was = held(self.used(), self.limit());
         self.put_limit(limit);
+        held(self.used(), limit) as i64 - was as i64
     }
 
     #[inline(always)]
@@ -467,7 +472,8 @@ impl Reserve {
         (self.0.load(Ordering::Relaxed) as i64).max(0) as u64
     }
 
-    fn add(&self, more: i64) {
+    /// Sets `more` frames aside, or as many fewer if negative.
+    pub fn add(&self, more: i64) {
         if more != 0 {
             self.0.fetch_add(more as u64, Ordering::Relaxed);
         }
@@ -739,6 +745,21 @@ mod tests {
         assert_eq!(used.used(), 1, "a shared frame of its own credits");
         m.free(own, PageSize::Small);
         assert_eq!(used.used(), 0);
+    }
+
+    /// Frames that go from one meter's limit to another's stay set aside once.
+    #[test]
+    fn moved_limits_change_the_reserve_at_once() {
+        let _serial = serial();
+        let parent = Meter::new(10, 100);
+        let child = Meter::new(1, u64::MAX);
+        assert_eq!(RESERVE.frames(), 90);
+        let given = child.move_limit(30) + parent.move_limit(70);
+        assert_eq!((given, RESERVE.frames()), (-1, 90));
+        RESERVE.add(given);
+        assert_eq!((parent.limit(), child.limit()), (70, 30));
+        RESERVE.add(child.move_limit(u64::MAX) + parent.move_limit(100));
+        assert_eq!(RESERVE.frames(), 90);
     }
 
     #[test]
