@@ -85,7 +85,8 @@ loaded before. The first version (Linux 5.13) is enough, with two things to
 mind:
 
 - it refuses every rename to another directory, and the cache downloads into
-  `cache/tmp`: the temporary file moves beside its final name;
+  `cache/tmp`: the temporary file moves beside its final name, named after
+  the build's token, since a build's files come one at a time;
 - it cannot refuse `truncate` before 6.2, so seccomp does.
 
 **seccomp**, for what Landlock does not cover:
@@ -95,20 +96,21 @@ mind:
 | `socket`, `socketpair`, `connect`, `bind`, `listen` | no connection but those it is given; the control socket is a path Landlock does not guard |
 | `sendto` with an address or `MSG_FASTOPEN`, `sendmsg`, `sendmmsg` | a socket whose connection ended could be connected again by sending; `sendmsg` also passes descriptors |
 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | they run other calls past the filter |
-| `execve`, `execveat`, `ptrace`, `process_vm_*`, `process_madvise`, `pidfd_open`, `pidfd_getfd`, `kcmp`, `move_pages`, `migrate_pages`, `perf_event_open` | other programs, and other processes' memory |
+| `execve`, `execveat`, `ptrace`, `process_vm_*`, `process_madvise`, `process_mrelease`, `pidfd_open`, `pidfd_getfd`, `kcmp`, `move_pages`, `migrate_pages`, `perf_event_open` | other programs, and other processes' memory |
 | `kill`, `tkill`, `tgkill` but to itself, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal` | signals to other processes |
 | `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`; `ioctl` with `FIOSETOWN` or `SIOCSPGRP` | the kernel would send the signal for it, once a socket becomes readable |
 | `prlimit64` but on itself, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam`, `sched_setattr`, `setpriority`, `ioprio_set` | they take another process's number: a limit on the parent's memory or CPU time could stop it |
 | `add_key`, `request_key`, `keyctl`; System V `shm*`, `msg*`, `sem*`; `mq_open`, `mq_unlink` | shared with the user's other programs, and no file rule covers them |
 | `ioctl` with `TIOCSTI`, `TIOCLINUX` or `TIOCSCTTY` | typing on a terminal for the operator, or taking one (D1) |
-| `truncate`, `chmod`, `chown`, `setxattr`, `removexattr`, `utimensat` and their variants, `inotify_add_watch`, `fanotify_*` | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others, or watch them |
-| `bpf`, `mount` and its newer calls, `setns`, `unshare`, `prctl` but for a thread's name, `syslog` | more rights, fewer rules, or the kernel's log |
+| `truncate`, `chmod`, `chown`, `setxattr`, `removexattr`, `utimensat`, `file_setattr` and their variants, `inotify_add_watch`, `fanotify_*` | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others, or watch them |
+| `bpf`, `mount` and its newer calls, `pivot_root`, `chroot`, `setns`, `unshare`, `clone` with a new namespace, `prctl` but for a thread's name, `syslog` | more rights, fewer rules, or the kernel's log |
 
 Refused calls answer `EPERM`. Where the table names an argument, the filter
 compares the 32 bits the kernel reads: comparing 64 would let a caller pass by
 setting the upper ones. `prlimit64` with process number 0 stays, because the C
 library reads its own limits with it, and so does `tgkill` to its own process,
-which is how a program aborts.
+which is how a program aborts. `clone3` answers `ENOSYS`: its flags are in
+memory, which no filter reads, and the C library then calls `clone`.
 
 Looked at and left: timers and `mq_notify` signal only the caller's own
 process; POSIX shared memory is files, which Landlock refuses; `flock` and
@@ -124,13 +126,17 @@ so that a refusal by the kernel is not taken for one by the filter. Calls of
 another architecture (`x32`, 32-bit) end the child, so the numbers cannot be
 read another way.
 
-Before both: `no_new_privs`, no core dump, not dumpable, and limits on memory
-(512 MiB) and descriptors (1024).
+With both: `no_new_privs`, no capabilities (an operator may be root), no core
+dump, not dumpable, and limits on the memory it may write (512 MiB,
+`RLIMIT_DATA`: a limit on addresses would count what the allocator only
+reserves) and descriptors (1024).
 
 ## D5. What the parent believes
 
 The child's lines are bounded in length and count, parsed as one JSON object
-with known fields, and shown with control characters escaped. What a build
+with known fields, and shown with control characters escaped. It may answer
+only what it was asked, so one answer at most waits in memory, and it has 60 s
+to take an order and as long again to answer it. What a build
 installs does not rest on them: the builder checks each file against the
 lockfile's hash, and the host computes the tree's digest. A child that lies
 can only fail a build or give the audit log false counts, which are marked as
@@ -139,7 +145,9 @@ the proxy's word.
 ## D6. Order
 
 Landlock and seccomp hold for the calling thread and those it starts later, so
-the child confines itself before its first thread and before it accepts.
+the child confines itself before its first thread and before it accepts. The
+parent asks the kernel for Landlock before it starts the child, and tells it
+the cache's directory.
 
 ## D7. A host without the file rules
 
