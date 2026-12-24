@@ -8,7 +8,7 @@ AGENT = """import sys, time
 import rhizo_module
 for i in range(int(sys.argv[2])):
     t0 = time.monotonic_ns()
-    m = rhizo_module.add(sys.argv[1], "m%d" % i, memory=8 << 20, sockets=0)
+    m = rhizo_module.add(sys.argv[1], "m%d" % i, memory=24 << 20, sockets=4)
     m.eval("None")
     print("add", time.monotonic_ns() - t0, flush=True)
 """
@@ -98,15 +98,15 @@ def one(which, package, spec, lap):
         with open(agent, "w") as f:
             f.write(AGENT)
         with open(policy, "w") as f:
-            f.write('[budget]\nchildren = 16\nmemory = "128M"\nsockets = 4\n\n[[allow]]\n'
+            f.write('[budget]\nchildren = 16\nmemory = "128M"\nsockets = 32\n\n[[allow]]\n'
                     f'module = "{package}"\nunsigned = true\n')
         for _ in range(5):
             _, _, text = run("run", "python", "--file", f"/app/agent.py={AGENT}", "--modules", policy, "--mem",
-                             "160M", "--sockets", "16", "--cells", "20", "--", "/app/agent.py", package, "8")
+                             "160M", "--sockets", "64", "--cells", "20", "--", "/app/agent.py", package, "5")
             us = [int(x) // 1000 for x in re.findall(r"add (\d+)", text)]
             say(which=which, package=package, lap=lap, step="add", us=us)
-            if len(us) < 8:
-                print("error add:", text[-1500:].replace("\n", " | "), flush=True)
+            if len(us) < 5:
+                print("error add:", (text[-900:] + run("audit", "tail")[2][-1500:] + run("ps")[2][-600:]).replace("\n", " | "), flush=True)
     finally:
         run("down", may_fail=True)
 
