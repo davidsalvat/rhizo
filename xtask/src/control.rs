@@ -5659,7 +5659,11 @@ fn failing_loads(
         std::fs::write(&*path, joined_module(contents, &text)).map_err(|e| e.to_string())?;
         let load = ["module", "load", &path, "--unsigned", "--deadline", "10s"];
         let out = refused(&load)?;
-        if !out.contains(why) || out.contains("imported odd") != imported {
+        let late = "not done in 10s (`--deadline` gives it more)";
+        if !out.contains(why)
+            || out.contains("imported odd") != imported
+            || out.contains(late) != why.starts_with("took too long")
+        {
             return Err(format!("a load that should say `{why}` said:\n{out}"));
         }
         let ((after, now), modules) = (held()?, ok(&["module", "list"])?);
