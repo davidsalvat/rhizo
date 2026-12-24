@@ -64,13 +64,6 @@ fn agent_with_a_budget(host: &mut Host) -> (u32, u32) {
     assert!(host.freeze(echo));
     host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
-    // `lua` is the same with a limit its private copy does not fit in.
-    let least = Limits {
-        memory: 4 << 10,
-        ..MIN
-    };
-    host.load_module(echo, b"lua", b"", &[0; 64], false, Egress::None, least)
-        .expect("a module");
     (agent, echo)
 }
 
@@ -117,6 +110,13 @@ fn module_budgets_are_set_aside() {
     };
     let (agent, echo) = agent_with_a_budget(host);
     whole(host, 48, &[agent], 0, "given");
+    // `lua` cannot take the 2 MiB it wipes within its limit.
+    let big = spawn(host, "asker", &[b"secret"]);
+    host.run(|h| h.output(big) == Some(b"ready\n"));
+    assert!(host.freeze(big));
+    let least = Limits { memory: MIB, ..MIN };
+    host.load_module(big, b"lua", b"", &[0; 64], false, Egress::None, least)
+        .expect("a module");
     assert!(host.write_file(agent, b"/go", b""));
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     let added: Vec<u32> = host.tree().children(agent).collect();
@@ -167,7 +167,7 @@ fn module_budgets_are_set_aside() {
     assert!(host.kill(agent));
     host.run(|h| h.tree().get(agent).is_none());
     assert_eq!(memory::RESERVE.frames(), 0, "ended");
-    assert!(host.drop_template(echo));
+    assert!(host.drop_template(echo) && host.drop_template(big));
 
     let agent = spawn(host, "idle", &[]);
     assert!(host.set_limits(agent, limit(24), 4));
