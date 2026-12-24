@@ -343,6 +343,21 @@ impl Tlb for CpuTlb {
             );
         }
     }
+
+    fn flush_some(&mut self, virt: u64, parts: u64) {
+        // SAFETY: as `flush_page`: the invalidations only drop cached
+        // entries, and one pair of barriers orders them all.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        let mut rest = parts;
+        while rest != 0 {
+            let page = ((virt >> 12) + u64::from(rest.trailing_zeros())) & 0xfff_ffff_ffff;
+            // SAFETY: as above.
+            unsafe { asm!("tlbi vaae1is, {page}", page = in(reg) page, options(nostack)) };
+            rest &= rest - 1;
+        }
+        // SAFETY: as above.
+        unsafe { asm!("dsb ish", "isb", options(nostack)) };
+    }
 }
 
 /// Drops every EL1 translation and walk-cache entry on every core (inner

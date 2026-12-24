@@ -1074,6 +1074,9 @@ fn copy_group<F: EntryFormat>(
 ) {
     let first = written & !(GROUP - 1);
     let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
+    let mut copied = [0u64; GROUP as usize];
+    let mut old = [0u64; GROUP as usize];
+    let mut flushed = 0u64;
     for i in first..first + GROUP {
         let slot = table + i * 8;
         let entry = mem.read_u64(slot);
@@ -1091,20 +1094,35 @@ fn copy_group<F: EntryFormat>(
             false,
         );
         let part = F::address(entry);
-        let new = if frames.is_shared(part, PageSize::Small) {
-            let Some(copy) = frames.alloc_copy(part, PageSize::Small) else {
-                return;
-            };
-            mem.copy(part, copy, FRAME_SIZE);
-            Some(F::with_address(writable, copy))
-        } else {
-            None
+        if !frames.is_shared(part, PageSize::Small) {
+            // Only write permission is added, at the same address: a stale
+            // read-only translation can at worst fault once more, which
+            // finds the page writable (the SDM's optional invalidation;
+            // a permission change needs no break-before-make on AArch64).
+            mem.write_u64(slot, writable);
+            continue;
+        }
+        let Some(copy) = frames.alloc_copy(part, PageSize::Small) else {
+            break;
         };
+        mem.copy(part, copy, FRAME_SIZE);
+        // The address changes: a translation of the old frame, cached by a
+        // read since the split, must go before the new entry is used, or a
+        // read could see the old frame after it is freed and reused.
         mem.write_u64(slot, 0);
-        tlb.flush_page(base + i * FRAME_SIZE);
-        mem.write_u64(slot, new.unwrap_or(writable));
-        if new.is_some() {
-            frames.free_copied(part, PageSize::Small);
+        copied[(i - first) as usize] = F::with_address(writable, copy);
+        old[(i - first) as usize] = part;
+        flushed |= 1 << (i - first);
+    }
+    if flushed == 0 {
+        return;
+    }
+    tlb.flush_some(base + first * FRAME_SIZE, flushed);
+    for k in 0..GROUP {
+        if flushed & 1 << k != 0 {
+            let slot = table + (first + k) * 8;
+            mem.write_u64(slot, copied[k as usize]);
+            frames.free_copied(old[k as usize], PageSize::Small);
         }
     }
 }
@@ -1123,7 +1141,7 @@ const COPIES_MASK: u64 = 0x7f << COPIES_SHIFT;
 const COPIES_FULL: u64 = 0x7f;
 /// The copy at which the rest of a split page is copied too and the page
 /// mapped whole again (design D5 of `cow-small-pages`).
-const PROMOTE: u64 = 8;
+const PROMOTE: u64 = 4;
 
 fn copies_in(entry: u64) -> u64 {
     (entry & COPIES_MASK) >> COPIES_SHIFT

@@ -148,6 +148,17 @@ pub trait Tlb {
             self.flush_page(virt + i * 4096);
         }
     }
+    /// Probe (#635): [`flush_page`](Self::flush_page) of each 4 KiB page
+    /// `virt + i * 4096` whose bit `i` is set in `parts`, for an
+    /// implementation to do in one go.
+    fn flush_some(&mut self, virt: u64, parts: u64) {
+        let mut rest = parts;
+        while rest != 0 {
+            let i = u64::from(rest.trailing_zeros());
+            self.flush_page(virt + i * 4096);
+            rest &= rest - 1;
+        }
+    }
 }
 
 /// The registers of a memory-mapped device: little endian, at byte offsets

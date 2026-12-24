@@ -31,6 +31,14 @@ impl Tlb for CellTlb<'_> {
         self.shrank = true;
     }
 
+    fn flush_some(&mut self, virt: u64, parts: u64) {
+        if let Some((gang, cpu)) = self.gang {
+            gang.hold_others(cpu);
+        }
+        CpuTlb.flush_some(virt, parts);
+        self.shrank = true;
+    }
+
     fn flush_pages(&mut self, virt: u64, count: u64) {
         if let Some((gang, cpu)) = self.gang {
             gang.hold_others(cpu);
