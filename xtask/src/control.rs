@@ -2279,6 +2279,100 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     Ok(())
 }
 
+/// How the background server runs while cells print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Serving {
+    /// As ever.
+    Freely,
+    /// For 5 ms of every 25.
+    Slowly,
+    /// Not at all for 3 s.
+    Stopped,
+}
+
+/// Cells print, each watched by a client that reads all it gets, while the
+/// background server of the VM in `state` runs as `serving` says: requests
+/// are answered again after. What the clients got.
+fn answers_after_output(state: &Path, cells: u32, serving: Serving) -> Result<String> {
+    let info = std::fs::read_to_string(state.join("state")).map_err(|e| e.to_string())?;
+    let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
+    let pid: i32 = pid.and_then(|p| p.parse().ok()).ok_or("no server")?;
+    let signal = |signal| {
+        // SAFETY: a signal to one process, the server this step started.
+        unsafe { libc::kill(pid, signal) };
+    };
+    let socket = socket_in(state);
+    let connect = || UnixStream::connect(&socket).map_err(|e| e.to_string());
+    let run = Request::Run(Run {
+        image: b"spill".to_vec(),
+        argv: vec![b"spill".to_vec(), b"4096".to_vec()],
+        files: vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])],
+        watch: true,
+        ..Run::default()
+    });
+    let (tx, ends) = std::sync::mpsc::channel();
+    let t0 = Instant::now();
+    for _ in 0..cells {
+        let mut client = connect()?;
+        client
+            .write_all(&run.encode(1))
+            .map_err(|e| e.to_string())?;
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let _ = client.set_read_timeout(Some(Duration::from_secs(20)));
+            let (mut decoder, mut got) = (Decoder::any_version(), 0);
+            let mut buf = vec![0; 1 << 16];
+            let end = 'read: loop {
+                let n = match client.read(&mut buf) {
+                    Ok(n @ 1..) => n,
+                    other => break format!("{other:?}"),
+                };
+                for &byte in &buf[..n] {
+                    if let Some(Item::Frame(f)) = decoder.push(byte) {
+                        match Message::decode(&f) {
+                            Ok(Message::Output { data, .. }) => got += data.len(),
+                            Ok(Message::Done { .. }) => {}
+                            other => break 'read format!("{other:?}"),
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(format!("{} KiB, then {end}", got >> 10));
+        });
+    }
+    match serving {
+        Serving::Freely => {}
+        Serving::Slowly => {
+            while t0.elapsed() < Duration::from_secs(5) {
+                signal(libc::SIGSTOP);
+                thread::sleep(Duration::from_millis(20));
+                signal(libc::SIGCONT);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Serving::Stopped => {
+            thread::sleep(Duration::from_millis(200));
+            signal(libc::SIGSTOP);
+            thread::sleep(Duration::from_secs(3));
+            signal(libc::SIGCONT);
+        }
+    }
+    drop(tx);
+    let ends: Vec<String> = ends.iter().collect();
+    let took = t0.elapsed();
+    let mut client = connect()?;
+    client
+        .write_all(&Request::List.encode(1))
+        .map_err(|e| e.to_string())?;
+    let list = match read_reply(&mut client, 1) {
+        Ok(Message::Done { .. }) => "answered".to_string(),
+        other => format!("NOT answered: {other:?}"),
+    };
+    Ok(format!(
+        "{cells} cells print, server {serving:?}: `list` {list}; clients got {ends:?} in {took:?}"
+    ))
+}
+
 /// What the background server of the VM in `state` started beside its own
 /// threads: TCP listeners of its own, children, and builds, which its log
 /// tells of.
@@ -5854,6 +5948,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         started.as_deref() == Ok("no listener, 1 child, nothing built"),
         &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
         "no listener, 1 child, nothing built",
+    )?;
+    let mut lost = Vec::new();
+    for (cells, serving) in [
+        (1, Serving::Freely),
+        (4, Serving::Freely),
+        (1, Serving::Slowly),
+        (1, Serving::Stopped),
+    ] {
+        up_with(&[])?;
+        let found = answers_after_output(&state, cells, serving)?;
+        report::text(&format!("[xtask] control: {found}"));
+        if found.contains("NOT answered") {
+            lost.push(found);
+        }
+        vmm_ends_with_its_server(&state)?;
+    }
+    must(
+        lost.is_empty(),
+        &format!("requests are answered after cells printed: {lost:?}"),
+        "`list` answered",
     )?;
     // Its server killed: no VM stays behind, and the next `up` works.
     up_with(&[])?;
