@@ -31,7 +31,7 @@ jobs:
           # Clears whatever the CPU says, for its cost on every class.
           sed -i 's/if missing.clearing && clear_buffers {/if missing.clearing || !clear_buffers {/' ../forced/kernel/src/cell.rs
           git -C ../forced diff --stat
-          ! git -C ../forced diff --quiet
+          if git -C ../forced diff --quiet; then exit 1; fi
           for r in 1 2 3; do
             for d in before after forced; do
               if [ $d = after ]; then w=.; else w=../$d; fi
