@@ -652,12 +652,15 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// reservation holds, make its file names, file data, sockets and
     /// threads fail (finding S30 in `docs/security.md`).
     fn has_counted(&mut self, bytes: u64) -> bool {
-        if self.reserved() {
-            self.services.make_room();
-            return true;
+        match self.frames.metered() {
+            Some((_, limit)) if limit < Quota::NONE.frames() => {
+                self.services.make_room();
+                true
+            }
+            open => self
+                .services
+                .can_store(bytes, open.map_or(0, |(used, _)| used)),
         }
-        let holds = self.holds();
-        self.services.can_store(bytes, holds)
     }
 
     /// Frames counted for the cell.
@@ -681,9 +684,10 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
                 let room = limit.saturating_sub(used).saturating_mul(FRAME_SIZE);
                 bytes <= room || self.services.can_store(bytes - room, 0)
             }
-            _ => {
-                let holds = self.holds() + bytes.div_ceil(FRAME_SIZE);
-                self.services.can_store(bytes, holds)
+            open => {
+                let used = open.map_or(0, |(used, _)| used);
+                self.services
+                    .can_store(bytes, used + bytes.div_ceil(FRAME_SIZE))
             }
         }
     }

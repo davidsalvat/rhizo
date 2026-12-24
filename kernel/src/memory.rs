@@ -326,41 +326,31 @@ pub fn free_for_cells() -> u64 {
     with_frames(|f| (f.free_frames() as u64).saturating_sub(kept_frames(f))).unwrap_or(0)
 }
 
-/// How many times the frames it leaves free for cells a cell without a
-/// memory limit may hold: 3 where the host asked for it, else no bound
-/// (design D2 of `finite-default-limits`).
+/// The frames free for cells from which on no cell can hold more than three
+/// times as many: a quarter of all they share, where the host asked that
+/// cells without a memory limit leave memory free, else 0 (design D2 of
+/// `finite-default-limits`).
 #[cfg(feature = "cells")]
-static TIMES_FREE: AtomicU64 = AtomicU64::new(NO_BOUND);
-
-/// More than the frames of any cell, and small enough that its product with
-/// any count of frames fits 64 bits.
-#[cfg(feature = "cells")]
-const NO_BOUND: u64 = 1 << 32;
+static PLENTY: AtomicU64 = AtomicU64::new(0);
 
 /// Turns on or off that cells without a memory limit leave memory free.
 #[cfg(feature = "cells")]
 pub fn leave_free(on: bool) {
-    TIMES_FREE.store(if on { 3 } else { NO_BOUND }, Ordering::Relaxed);
+    let plenty = if on { shared_frames().div_ceil(4) } else { 0 };
+    PLENTY.store(plenty, Ordering::Relaxed);
 }
 
 /// Whether a cell without a memory limit may hold `holds` frames and leave
-/// `left` free for cells. One more than `left`, so that without a bound a
-/// cell may take the last.
+/// `left` free for cells.
 #[cfg(feature = "cells")]
 #[inline(always)]
 fn leaves_enough(holds: u64, left: u64) -> bool {
-    holds <= (left + 1) * TIMES_FREE.load(Ordering::Relaxed)
+    left >= PLENTY.load(Ordering::Relaxed) || holds <= 3 * left
 }
 
 /// Whether cells may take `bytes` more (frames or heap) and still leave the
-/// kernel its reserve and reserved domains what is set aside for them.
-#[cfg(feature = "cells")]
-pub fn cells_may_take(bytes: u64) -> bool {
-    cell_may_hold(bytes, 0)
-}
-
-/// [`cells_may_take`], for a cell without a memory limit that would then
-/// hold `holds` frames.
+/// kernel its reserve and reserved domains what is set aside for them, a
+/// cell without a memory limit then holding `holds` frames (0 for others).
 #[cfg(feature = "cells")]
 pub fn cell_may_hold(bytes: u64, holds: u64) -> bool {
     with_frames(|f| {

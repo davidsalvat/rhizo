@@ -474,7 +474,7 @@ fn a_parked_cell_wakes_on_its_deadline() {
 fn take_all() -> u64 {
     crate::cell::drop_images();
     let mut held = u64::MAX;
-    while memory::cells_may_take(FRAME_SIZE) {
+    while memory::cell_may_hold(FRAME_SIZE, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.write_u64(frame, held);
         held = frame;
@@ -625,7 +625,7 @@ fn parking_leaves_the_tables_it_frees() {
     let id = spawn(&mut host, "sleeper", &[b"50"]);
     park_when_waiting(&mut host, id);
     let mut held = u64::MAX;
-    while memory::cells_may_take(FRAME_SIZE) {
+    while memory::cell_may_hold(FRAME_SIZE, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.zero_frame(frame);
         DirectMap.write_u64(frame, held);
@@ -871,7 +871,7 @@ fn pressure_parks_waiting_cells_before_refusing() {
     let before = memory_balance();
     // The frames held are listed in themselves: the heap stays as it is.
     let mut held = u64::MAX;
-    while memory::cells_may_take(ROOM) {
+    while memory::cell_may_hold(ROOM, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.write_u64(frame, held);
         held = frame;

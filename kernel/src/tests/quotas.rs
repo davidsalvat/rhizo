@@ -471,10 +471,14 @@ fn the_rule_waits_for_a_report() {
     if crate::smp::count() == 1 {
         return;
     }
-    let _rule = LeaveFree::on();
     let mut host = Host::new();
+    // Above a quarter of the memory free the rule asks no more: below it.
+    let mib = alloc::format!("{}", (free_for_cells() * 80 / 100) >> 20);
+    let most = spawn(&mut host, "ballast", &[b"all", mib.as_bytes(), b"hold"]);
+    host.run(|h| h.output(most) == Some(b"filled\n"));
+    let _rule = LeaveFree::on();
     for page in [true, false] {
-        let id = spawn(&mut host, "ballast", &[b"all", b"64"]);
+        let id = spawn(&mut host, "ballast", &[b"all", b"16"]);
         host.run(|h| h.finished(id).is_some()); // free blocks to hold
         let holds = 3 * memory::free_for_cells() - 64;
         HELD.store(u64::MAX, Ordering::Relaxed);

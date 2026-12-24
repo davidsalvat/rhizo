@@ -24,6 +24,11 @@
   and records it; `rhizo ps --tree` shows the default (D6). Verify with host
   tests of the options and of what is printed, and the `control` step, which
   also loads a file whose cell holds more than the rule allows in that VM.
+  The same pull request takes away the limit of three quarters of the free
+  memory that a module's load gets (#625, `install` in `cli/src/build.rs`):
+  it is set aside at once, so a cell without a limit that holds more than
+  three quarters of what was free could take no page while a load runs, and a
+  page fault would end it. Verify that such a cell goes on through a load.
 - [ ] 2.2 The audit record of a cell ended for want of memory gives the
   reason, through the screen filter and to host readers only, and `rhizo
   run` prints it with `--mem` (D6). Verify in the `control`
