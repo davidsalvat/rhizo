@@ -174,7 +174,7 @@ impl Host {
             })
         });
         if views {
-            child.fs = private_files(&child.fs);
+            child.fs = private_files(&child.fs, cells_may_take).ok_or(ENOMEM)?;
             child.disk_answered(); // a call on a volume it has not
         }
         Ok(())

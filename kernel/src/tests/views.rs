@@ -15,6 +15,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_view_number_is_never_used_twice),
     ktest_case!(a_template_loses_a_revoked_view),
     ktest_case!(a_child_has_no_view_of_its_template),
+    ktest_case!(a_child_without_views_keeps_its_limits),
+    ktest_case!(a_child_without_views_asks_for_its_files),
     ktest_case!(copies_of_an_owner_keep_their_own),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
     ktest_case!(renames_do_not_signal),
@@ -336,6 +338,80 @@ fn a_child_has_no_view_of_its_template() {
     let child = host.tree().children(asker).next().expect("the copy");
     assert!(!reaches(&mut host, child, owner), "a view it was not given");
     assert!(host.drop_template(template));
+}
+
+/// A live view on a directory of a new cell, granted to `holder` at `/w`,
+/// and an asker with a control handle on it as its template; returns the
+/// asker.
+fn asks_for_a_copy(host: &mut Host, holder: u32) -> u32 {
+    let owner = spawn(host, "idle", &[]);
+    until_printed(host, owner, "idle\n");
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    host.grant_view(v, holder, b"/w", true, b"work")
+        .expect("granted");
+    assert!(host.freeze(holder));
+    let asker = spawn(host, "asker", &[b"kinds"]);
+    let budget = rhizo_cell::quota::Quota {
+        memory: 48 << 20,
+        sockets: 64,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 3), "a budget for children");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, holder, control, b"tpl")
+        .expect("a control handle on the template");
+    asker
+}
+
+/// Spec `isolation`, quotas: a child from a template that holds a view,
+/// whose files are made anew without it, keeps its limits on descriptors
+/// and sockets.
+fn a_child_without_views_keeps_its_limits() {
+    let mut host = Host::new();
+    let holder = spawn(&mut host, "limits", &[]);
+    let quota = rhizo_cell::quota::Quota {
+        files: 16,
+        ..rhizo_cell::quota::Quota::NONE
+    };
+    assert!(host.set_quota(holder, quota));
+    until_printed(&mut host, holder, "ready\n");
+    let asker = asks_for_a_copy(&mut host, holder);
+    let mut child = None;
+    host.run(|h| {
+        let children = h.tree().children(asker);
+        child = child.or_else(|| {
+            let own = |c| (c, h.tree().own(c).expect("live").sockets);
+            children.last().map(own)
+        });
+        let said = h.output(asker).unwrap_or_default();
+        said.windows(9).any(|w| w == b"template ")
+            && child.is_none_or(|(c, _)| h.finished(c).is_some())
+    });
+    let (child, sockets) = child.expect("a child");
+    let want = alloc::format!("nofile 16 sockets {sockets} errno 23 files 13 errno 24\n");
+    let (_, out) = ended(&host, child);
+    assert!(out.ends_with(&want), "{out}, not {want}");
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
+/// files of such a child are copies, contents included: without memory for
+/// them it is refused.
+fn a_child_without_views_asks_for_its_files() {
+    let mut host = Host::new();
+    let holder = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, holder, "idle\n");
+    assert!(host.write_file(holder, b"/big", &alloc::vec![7; 8 << 20]));
+    let asker = asks_for_a_copy(&mut host, holder);
+    super::collusion::with_spare(6 << 20, || {
+        host.run(|h| {
+            let said = h.output(asker).unwrap_or_default();
+            said.windows(12).any(|w| w == b"template 12\n")
+        });
+    });
+    assert_eq!(host.tree().children(asker).count(), 0);
 }
 
 /// Design D11 of `add-cell-hierarchy`, "as built": copies of a view's owner

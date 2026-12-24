@@ -248,7 +248,7 @@ fn with_many_names(host: &mut Host) -> u32 {
 /// Runs `f` with `spare` bytes left for cells, the rest set aside, and
 /// checks that it left what is set aside alone, but for the kernel's own
 /// small needs.
-fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
+pub(super) fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
     let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
     memory::RESERVE.hold(held);
     let r = f();

@@ -477,7 +477,7 @@ impl Host {
             limited,
         } = self.copies(id, n, true)?;
         let aside = match any_handles() {
-            true => hold_for_handles(&children),
+            true => self.hold_for_handles(id, &children),
             false => Some(Aside::NONE),
         };
         if aside.is_none() || !self.enter_copies(id, &mut children) {
@@ -825,7 +825,7 @@ impl Host {
         child.expire_timers();
         let mut copies = [child];
         let aside = match any_handles() {
-            true => hold_for_handles(&copies),
+            true => self.hold_for_handles(id, &copies),
             false => Some(Aside::NONE),
         };
         if aside.is_none() || !self.enter_copies(id, &mut copies) {

@@ -176,6 +176,12 @@ its source has removed them.
   copies of the call times 66 KB of tables and the names of `/run/rhizo`:
   about 70 MB for 1,024 copies. A fork without sockets or handles asks
   nothing.
+- **Copies without the source's views** get files made anew, contents
+  included (`private_files`). A child a cell asks for is refused without the
+  memory for them. A fork by the host whose copies inherit no view (the
+  grant table refuses their grants) is not asked for it: at worst the
+  source's 256 MiB of files for each of 1,024 copies, and as much again
+  while one is made. Task 2.6.
 - **Names not counted yet** (`owed`) are kept over a suspend and resume in
   place by `Fs::uncounted` and `Fs::set_uncounted`: a snapshot does not hold
   them.

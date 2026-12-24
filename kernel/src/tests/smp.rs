@@ -106,6 +106,12 @@ fn ask(bytes: u64) -> u64 {
     memory::set_aside(bytes, 0).into()
 }
 
+/// Lets go of what this CPU set aside, if anything.
+fn let_go(_: u64) -> u64 {
+    memory::release_aside();
+    0
+}
+
 /// CPUs that ask at once for more than half of what cells may take are not
 /// told yes for the same memory: one gets it, and the others once it is
 /// released (spec `isolation`, "Copies of shared files ask for memory").
@@ -120,7 +126,13 @@ fn memory_set_aside_is_given_once() {
         let given = ask(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
         assert_eq!(given, 1, "round {round}, {cpus} CPUs");
         assert_eq!(ask(bytes), 0, "round {round}: still set aside");
-        memory::RESERVE.release(bytes.div_ceil(FRAME_SIZE));
+        for cpu in 1..cpus {
+            crate::smp::post(cpu, let_go, 0);
+        }
+        let_go(0);
+        (1..cpus).for_each(|cpu| {
+            crate::smp::join(cpu);
+        });
         assert_eq!(memory::RESERVE.frames(), before);
     }
 }

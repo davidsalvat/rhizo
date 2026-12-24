@@ -354,7 +354,8 @@ pub fn set_aside(bytes: u64, counted: u64) -> bool {
         let fits = bytes == 0 || f.free_frames() as u64 >= kept_frames(f) + bytes;
         if fits {
             RESERVE.hold(bytes + counted);
-            ASIDE[cpu::index()].store(bytes + counted, Ordering::Relaxed);
+            let held = ASIDE[cpu::index()].swap(bytes + counted, Ordering::Relaxed);
+            debug_assert_eq!(held, 0, "set aside before");
         }
         fits
     })

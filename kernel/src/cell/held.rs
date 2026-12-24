@@ -273,7 +273,8 @@ impl Host {
                     let _ = copy.fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g)));
                 }
                 if viewless {
-                    copy.fs = private_files(&copy.fs);
+                    // Not asked for (task 2.6 of `bound-file-copies`).
+                    copy.fs = private_files(&copy.fs, |_| true).expect("never refused");
                 }
                 let mut replaced = Vec::new();
                 for &c in &inner {

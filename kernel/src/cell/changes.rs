@@ -69,13 +69,6 @@ pub(super) fn hold_for_sockets(fs: &Fs, n: usize) -> Option<Aside> {
     }
 }
 
-/// As [`hold_for_sockets`], for what [`Host::copy_handles`] changes in
-/// `copies`: their tables and `/run/rhizo`, before they enter the tree.
-#[inline(never)]
-pub(super) fn hold_for_handles(copies: &[Box<Live>]) -> Option<Aside> {
-    hold(copies.iter().map(|c| c.fs.rhizo_cost()).sum())
-}
-
 fn hold(bytes: u64) -> Option<Aside> {
     image::set_aside(bytes, 0).then_some(Aside(true))
 }
@@ -98,6 +91,22 @@ impl Drop for Aside {
 }
 
 impl Host {
+    /// As [`hold_for_sockets`], for what [`Host::copy_handles`] changes in
+    /// `copies` of cell `source`, if it holds a handle: their tables and
+    /// `/run/rhizo`, before they enter the tree. Called once cells have
+    /// handles, off the path of copies without them.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hold_for_handles(&mut self, source: u32, copies: &[Box<Live>]) -> Option<Aside> {
+        let holds = self.with_handles(|net, _, grants| {
+            net.kernel_rights(source) != 0 || grants.held_by(source).next().is_some()
+        });
+        match holds {
+            false => Some(Aside::NONE),
+            true => hold(copies.iter().map(|c| c.fs.rhizo_cost()).sum()),
+        }
+    }
+
     /// Runs `op`, a change to live cell `id`'s files, as [`change`] does;
     /// `None` if it is not live. Under the host's lock only the allocator is
     /// asked; what gives memory back is waited for outside it.
