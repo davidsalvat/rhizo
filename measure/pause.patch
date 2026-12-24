@@ -6,8 +6,8 @@
          while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
 +            // Now and then a pause, in which a new child may end.
 +            let from = super::now_ns();
-+            if asked.bytes.get(3) == Some(&0x20) && (from >> 7) & 1 == 0 {
-+                while super::now_ns() < from + 1_000_000 {
++            if asked.bytes.get(3) == Some(&0x20) && (from >> 7) & 7 == 0 {
++                while super::now_ns() < from + 20_000_000 {
 +                    core::hint::spin_loop();
 +                }
 +            }
