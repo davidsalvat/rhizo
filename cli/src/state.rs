@@ -50,10 +50,6 @@ impl Dir {
     pub fn log(&self) -> PathBuf {
         self.0.join("server.log")
     }
-    /// What clients changing the deny floor lock (`crate::floor::carve`).
-    pub fn floor_lock(&self) -> PathBuf {
-        self.0.join("floor.lock")
-    }
     /// The key of the link between the kernel and its accelerator broker
     /// (`crate::accel::key`).
     pub fn broker_key(&self) -> PathBuf {
@@ -74,7 +70,6 @@ impl Dir {
             self.socket(),
             self.kernel(),
             self.log(),
-            self.floor_lock(),
             self.broker_key(),
             self.state(),
         ] {
@@ -236,7 +231,6 @@ mod tests {
             dir.console(),
             dir.log(),
             dir.kernel(),
-            dir.floor_lock(),
         ] {
             fs::write(file, b"x").unwrap();
         }

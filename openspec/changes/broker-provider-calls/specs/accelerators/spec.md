@@ -31,13 +31,22 @@ same holds for a local model's server that the broker reaches over HTTP.
 
 ### Requirement: What waits for providers is bounded
 The calls in flight SHALL be bounded, in all and for each domain, and the
-domains whose calls wait SHALL be served in turn. The memory of the
+domains whose calls wait SHALL be served in turn. A kernel that takes no
+replies SHALL hold up no other kernel's. The memory of the
 requests that wait SHALL be bounded, for each session, for each domain and
 in all; a request past a bound SHALL fail at once and end no session.
 
 #### Scenario: One domain asks for too much
 - **WHEN** one domain has more turns waiting for a provider than it may have in flight and another domain sends a turn
 - **THEN** the other domain's turn goes to its provider at once
+
+#### Scenario: One local model, many sessions
+- **WHEN** one domain has many turns waiting for a local model that takes one at a time, and another domain has one
+- **THEN** the other domain's turn is among the next two to run
+
+#### Scenario: A kernel that does not read
+- **WHEN** a kernel takes none of its replies and another kernel's turn is answered
+- **THEN** the other kernel gets its answer, and the first one's connection is ended
 
 #### Scenario: Too much waiting
 - **WHEN** one domain's waiting requests take all the memory a domain may have there, and it sends one more that has to wait

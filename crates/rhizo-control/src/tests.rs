@@ -221,10 +221,12 @@ fn every_request_round_trips() {
         Request::Withdraw(7),
         Request::Scoped {
             root: 3,
+            save: true,
             request: Box::new(Request::KillTree(9)),
         },
         Request::Scoped {
             root: 3,
+            save: true,
             request: Box::new(Request::Run(Run {
                 placement: placed(),
                 ..run_request()
@@ -291,7 +293,10 @@ fn every_request_round_trips() {
             template: false,
             host: Host::default(),
             placement: Placement::root(),
-            bind: vec![(b"tools".to_vec(), 12), (b"model".to_vec(), 3)],
+            bind: vec![
+                bound(b"tools", 12, rights::MESSAGE | rights::OBSERVE),
+                bound(b"model", 3, 0),
+            ],
             bind_accel: Vec::new(),
         },
         Request::Grant {
@@ -594,6 +599,104 @@ fn input_is_bounded_and_its_flag_checked() {
     assert_eq!(Request::decode(&frames(&load)[0]), Err(Error::Malformed));
 }
 
+/// A binding with any rights of a cell handle.
+fn bind() -> impl Strategy<Value = Bind> {
+    (bytes(), any::<u32>(), any::<u16>())
+        .prop_map(|(label, cell, bits)| bound(&label, cell, bits & rights::CELL))
+}
+
+fn bound(label: &[u8], cell: u32, rights: u16) -> Bind {
+    Bind {
+        label: label.to_vec(),
+        cell,
+        rights,
+    }
+}
+
+/// A scope says whether its client may save (design D5 of
+/// `record-saves-in-the-kernel`): one byte after its root, whose other
+/// bits are refused. The version before cannot say that it may not, and
+/// what it says there is a scope that may.
+#[test]
+fn a_scope_says_whether_it_may_save() {
+    let scoped = |save| Request::Scoped {
+        root: 3,
+        save,
+        request: Box::new(Request::List),
+    };
+    for save in [false, true] {
+        let bytes = scoped(save).encode(1);
+        assert_eq!(bytes[HEADER_LEN + 4], u8::from(save));
+        assert_eq!(Request::decode(&frames(&bytes)[0]), Ok(scoped(save)));
+        for unknown in [2, 3, 0x80] {
+            let mut bad = bytes.clone();
+            bad[HEADER_LEN + 4] = unknown;
+            assert_eq!(Request::decode(&frames(&bad)[0]), Err(Error::Malformed));
+        }
+    }
+    assert_eq!(scoped(false).encode_as(PREVIOUS, 1), Err(Error::Version));
+    in_both_versions(&scoped(true));
+}
+
+/// Each binding of a load has its rights (design D3 of
+/// `bind-states-the-rights`), those of a cell handle only. The version
+/// before had none: it is read as `observe`, and never written.
+#[test]
+fn a_binding_says_its_rights() {
+    let load = bound_load(vec![bound(b"tools", 2, rights::MESSAGE)]);
+    let bytes = load.encode(1);
+    assert_eq!(Request::decode(&frames(&bytes)[0]).as_ref(), Ok(&load));
+    assert_eq!(load.encode_as(PREVIOUS, 1), Err(Error::Version));
+    let at = bytes
+        .windows(5)
+        .position(|w| w == b"tools")
+        .expect("its label")
+        + 5
+        + 4;
+    assert_eq!(bytes[at..at + 2], rights::MESSAGE.to_le_bytes());
+    for unknown in [rights::SEND, rights::INFER, 1 << 15] {
+        let mut bad = bytes.clone();
+        bad[at..at + 2].copy_from_slice(&unknown.to_le_bytes());
+        assert_eq!(Request::decode(&frames(&bad)[0]), Err(Error::Malformed));
+    }
+    let mut old = bytes;
+    old.drain(at..at + 2);
+    old[2] = PREVIOUS;
+    old[8] -= 2; // the length
+    assert_eq!(
+        Request::decode(&host_frames(&old)[0]),
+        Ok(bound_load(vec![bound(b"tools", 2, rights::OBSERVE)]))
+    );
+}
+
+/// The cells that write frames without this crate write its version.
+#[test]
+fn cells_write_the_current_version() {
+    let cells = concat!(env!("CARGO_MANIFEST_DIR"), "/../../cells/");
+    for (file, lines) in [
+        (
+            "src/bin/asker.rs",
+            vec![format!("const VERSION: u8 = {VERSION};")],
+        ),
+        (
+            "python/rhizo_module.py",
+            vec![format!("VERSION = {VERSION}")],
+        ),
+        (
+            "c/rhizo_mod.h",
+            vec![
+                format!("memcpy(frame, \"\\x01Z\\x{VERSION:02x}\\x27\", 4);"),
+                format!("memcmp(reply, \"\\x01Z\\x{VERSION:02x}\", 3)"),
+            ],
+        ),
+    ] {
+        let text = std::fs::read_to_string(format!("{cells}{file}")).unwrap();
+        for line in lines {
+            assert!(text.contains(&line), "{file} lacks `{line}`");
+        }
+    }
+}
+
 /// Bytes from hexadecimal.
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -602,42 +705,45 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-12 code (`b3e1ee9`) wrote: a placed and watched
+/// Frames the version-13 code (`3fa5569`) wrote: a placed and watched
 /// `run` with an accelerator handle, a `fork`, a subtree `kill`, a placed
 /// `load` with a cell and an accelerator binding, a `reparent` with a CPU
-/// set, an `answer` naming what was shown, the host's grant of an accelerator handle, a `save`,
-/// its reply, a tracked diff `save`, its reply, a `list` reply with a
-/// place in the tree, a `list` from a number on, a part of a listing
-/// an `unwatch`, a signal from the host, an accelerator with its key and
-/// the adds waiting for the operator.
-const V12_RUN: &str = "015a0c0107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V12_FORK: &str = "015a0c05080000000a00000003000000020000000000";
-const V12_KILL_TREE: &str = "015a0c0609000000050000000400000001";
-const V12_LOAD: &str = "015a0c0f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V12_REPARENT: &str = "015a0c100c0000001000000005000000000000000c00000000000000";
-const V12_ANSWER: &str = "015a0c1b0d00000085000000020000000107000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
-const V12_GRANT: &str = "015a0c170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
-const V12_SAVE: &str = "015a0c0e0f00000012000000050000000202000a89130900000000000000";
-const V12_SAVED: &str = "015a0c810f000000110000000700000000000000030000100000000000";
-const V12_SAVE_DIFF: &str =
-    "015a0c0e100000001c000000050000000202000a8913090000000000000000030300000000000000";
-const V12_SAVED_DIFF: &str =
-    "015a0c8110000000190000000700000000000000030000100000000000edfe000000000000";
-const V12_LIST: &str = "015a0c810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
+/// set, an `answer` naming what was shown, the host's grant of an
+/// accelerator handle, a `save`, its reply, a tracked diff `save`, its
+/// reply, a `list` reply with a place in the tree, a `list` from a number
+/// on, a part of a listing, an `unwatch`, a signal from the host, an
+/// accelerator with its key, the adds waiting for the operator, a `policy`
+/// that opens the deny floor and a scoped `kill`.
+const V13_RUN: &str = "015a0d0107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V13_POLICY: &str = "015a0d11160000001500000003000000010100000080c0a8010520901f901f0100";
+const V13_SCOPED: &str = "015a0d13170000000e0000000900000006050000000400000000";
+const V13_FORK: &str = "015a0d05080000000a00000003000000020000000000";
+const V13_KILL_TREE: &str = "015a0d0609000000050000000400000001";
+const V13_LOAD: &str = "015a0d0f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V13_REPARENT: &str = "015a0d100c0000001000000005000000000000000c00000000000000";
+const V13_ANSWER: &str = "015a0d1b0d00000085000000020000000107000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
+const V13_GRANT: &str = "015a0d170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
+const V13_SAVE: &str = "015a0d0e0f00000012000000050000000202000a89130900000000000000";
+const V13_SAVED: &str = "015a0d810f000000110000000700000000000000030000100000000000";
+const V13_SAVE_DIFF: &str =
+    "015a0d0e100000001c000000050000000202000a8913090000000000000000030300000000000000";
+const V13_SAVED_DIFF: &str =
+    "015a0d8110000000190000000700000000000000030000100000000000edfe000000000000";
+const V13_LIST: &str = "015a0d810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-const V12_FROM: &str = "015a0c221100000009000000030000000200000000";
-const V12_UNWATCH: &str = "015a0c23120000001000000078563412020000000300000009000000";
-const V12_SIGNAL: &str = "015a0c06130000000600000007000000000f";
-const V12_ACCEL: &str = "015a0c1c14000000640000000400000066616b65010000000303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000000000000000000abababababababababababababababababababababababababababababababab";
-const V12_APPROVALS: &str = "015a0c811500000091000000090000000000000007010000000300000007000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
-const V12_PART: &str = "015a0c81110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
+const V13_FROM: &str = "015a0d221100000009000000030000000200000000";
+const V13_UNWATCH: &str = "015a0d23120000001000000078563412020000000300000009000000";
+const V13_SIGNAL: &str = "015a0d06130000000600000007000000000f";
+const V13_ACCEL: &str = "015a0d1c14000000640000000400000066616b65010000000303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000000000000000000abababababababababababababababababababababababababababababababab";
+const V13_APPROVALS: &str = "015a0d811500000091000000090000000000000007010000000300000007000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
+const V13_PART: &str = "015a0d81110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
 
-/// The host speaks version 12 as the version-12 code did (design D20 of
+/// The host speaks version 13 as the version-13 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames. Version 13 writes them alike, as none has a rule
-/// that opens the deny floor (design D6 of `floor-openings-per-cell`).
+/// that code's frames. Version 14 writes them alike, but for a binding,
+/// which has rights now, and a scope, which may save.
 #[test]
-fn the_host_speaks_version_12() {
+fn the_host_speaks_version_13() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -647,12 +753,12 @@ fn the_host_speaks_version_12() {
             token: 0x1122_3344_5566_7788,
         },
         placement: placed(),
-        bind: vec![(b"tools".to_vec(), 2)],
+        bind: vec![bound(b"tools", 2, rights::OBSERVE)],
         bind_accel: vec![accel_grant()],
     };
     let requests = [
         (
-            V12_RUN,
+            V13_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -666,11 +772,26 @@ fn the_host_speaks_version_12() {
                 ..Run::default()
             }),
         ),
-        (V12_FORK, 8, Request::fork(3, 2)),
-        (V12_KILL_TREE, 9, Request::KillTree(4)),
-        (V12_LOAD, 10, load),
+        (V13_FORK, 8, Request::fork(3, 2)),
+        (V13_KILL_TREE, 9, Request::KillTree(4)),
         (
-            V12_REPARENT,
+            V13_POLICY,
+            22,
+            Request::Policy {
+                cell: 3,
+                egress: Egress::Rules(vec![Rule {
+                    proto: Proto::Tcp,
+                    addr: [192, 168, 1, 5],
+                    prefix: 32,
+                    lo: 8080,
+                    hi: 8080,
+                    opens: true,
+                }]),
+                ceiling: Some(Egress::None),
+            },
+        ),
+        (
+            V13_REPARENT,
             12,
             Request::Reparent {
                 cell: 5,
@@ -679,7 +800,7 @@ fn the_host_speaks_version_12() {
             },
         ),
         (
-            V12_ANSWER,
+            V13_ANSWER,
             13,
             Request::Answer {
                 id: 2,
@@ -687,12 +808,12 @@ fn the_host_speaks_version_12() {
                 shown: Some(Box::new(net_add())),
             },
         ),
-        (V12_ACCEL, 20, fake_accel()),
-        (V12_GRANT, 14, accel_handle()),
-        (V12_SAVE, 15, save(false, None)),
-        (V12_SAVE_DIFF, 16, save(true, Some(3))),
+        (V13_ACCEL, 20, fake_accel()),
+        (V13_GRANT, 14, accel_handle()),
+        (V13_SAVE, 15, save(false, None)),
+        (V13_SAVE_DIFF, 16, save(true, Some(3))),
         (
-            V12_FROM,
+            V13_FROM,
             17,
             Request::From {
                 from: 3,
@@ -700,7 +821,7 @@ fn the_host_speaks_version_12() {
             },
         ),
         (
-            V12_UNWATCH,
+            V13_UNWATCH,
             18,
             Request::Unwatch {
                 id: 0x1234_5678,
@@ -708,7 +829,7 @@ fn the_host_speaks_version_12() {
             },
         ),
         (
-            V12_SIGNAL,
+            V13_SIGNAL,
             19,
             Request::Signal {
                 cell: 7,
@@ -724,7 +845,7 @@ fn the_host_speaks_version_12() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 13: the same frame.
+        // Version 14: the same frame.
         let mut same = unhex(hex);
         same[2] = VERSION;
         assert_eq!(request.encode(*id), same, "{request:?}");
@@ -740,6 +861,21 @@ fn the_host_speaks_version_12() {
             }
         );
     }
+    // A binding had no rights: read as `observe`, never written.
+    assert_eq!(
+        Request::decode(&host_frames(&unhex(V13_LOAD))[0]).as_ref(),
+        Ok(&load)
+    );
+    assert_eq!(load.encode_as(PREVIOUS, 10), Err(Error::Version));
+    // Every scope could save.
+    let scoped = Request::Scoped {
+        root: 9,
+        save: true,
+        request: Box::new(Request::Kill(4)),
+    };
+    let found = host_frames(&unhex(V13_SCOPED));
+    assert_eq!(Request::decode(&found[0]).as_ref(), Ok(&scoped));
+    assert_eq!(scoped.encode_as(PREVIOUS, 23), Ok(unhex(V13_SCOPED)));
     let ended = Message::Ended {
         cell: 4,
         state: State::Killed,
@@ -757,19 +893,19 @@ fn the_host_speaks_version_12() {
         },
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V12_SAVED_DIFF))[0]),
+        Message::decode(&host_frames(&unhex(V13_SAVED_DIFF))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V12_SAVED_DIFF));
+    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V13_SAVED_DIFF));
     let saved = Message::Done {
         ns: 7,
         body: Body::Bytes(1 << 20),
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V12_SAVED))[0]),
+        Message::decode(&host_frames(&unhex(V13_SAVED))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V12_SAVED));
+    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V13_SAVED));
     let list = Message::Done {
         ns: 1500,
         body: Body::List(vec![
@@ -795,9 +931,9 @@ fn the_host_speaks_version_12() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V12_LIST));
+    let found = host_frames(&unhex(V13_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V12_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V13_LIST));
     let part = Message::Done {
         ns: 9,
         body: Body::Part {
@@ -812,22 +948,22 @@ fn the_host_speaks_version_12() {
             }])),
         },
     };
-    let found = host_frames(&unhex(V12_PART));
+    let found = host_frames(&unhex(V13_PART));
     assert_eq!(Message::decode(&found[0]), Ok(part.clone()));
-    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V12_PART));
+    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V13_PART));
     let waiting = Message::Done {
         ns: 9,
         body: Body::Approvals(vec![(3, net_add())]),
     };
-    let found = host_frames(&unhex(V12_APPROVALS));
+    let found = host_frames(&unhex(V13_APPROVALS));
     assert_eq!(Message::decode(&found[0]), Ok(waiting.clone()));
-    assert_eq!(waiting.encode_as(PREVIOUS, 21), unhex(V12_APPROVALS));
+    assert_eq!(waiting.encode_as(PREVIOUS, 21), unhex(V13_APPROVALS));
 }
 
 /// Design D6 of `floor-openings-per-cell`: a rule that opens the deny
 /// floor is read where a cell's egress policy is, the host's to say or the
-/// kernel's to show, and malformed anywhere else, the version before
-/// among it, which cannot write one either.
+/// kernel's to show, and malformed anywhere else. The version before knows
+/// it too.
 #[test]
 fn only_a_cells_policy_opens_the_floor() {
     use crate::cell::{Approval, CellRequest};
@@ -866,6 +1002,7 @@ fn only_a_cells_policy_opens_the_floor() {
     };
     let relayed = |request| Request::Scoped {
         root: 9,
+        save: true,
         request: Box::new(request),
     };
     let (open, shut) = (|| policy(true), || policy(false));
@@ -875,11 +1012,11 @@ fn only_a_cells_policy_opens_the_floor() {
         approve(open()),
         relayed(set(open(), None)),
     ] {
-        let mut frame = frames(&request.encode(1)).remove(0);
-        assert_eq!(Request::decode(&frame), Ok(request.clone()));
-        frame.version = PREVIOUS;
-        assert_eq!(Request::decode(&frame), Err(Error::Malformed));
-        assert_eq!(request.encode_as(PREVIOUS, 1), Err(Error::Version));
+        for version in [PREVIOUS, VERSION] {
+            let bytes = request.encode_as(version, 1).unwrap();
+            let read = Request::decode(&host_frames(&bytes)[0]);
+            assert_eq!(read.as_ref(), Ok(&request), "version {version}");
+        }
     }
     let floor = |deny, carved, index| Request::Floor {
         deny: vec![rule(deny)],
@@ -935,10 +1072,10 @@ fn only_a_cells_policy_opens_the_floor() {
             }),
         }]),
     };
-    let mut frame = frames(&list.encode(1)).remove(0);
-    assert_eq!(Message::decode(&frame), Ok(list));
-    frame.version = PREVIOUS;
-    assert_eq!(Message::decode(&frame), Err(Error::Malformed));
+    for version in [PREVIOUS, VERSION] {
+        let read = Message::decode(&host_frames(&list.encode_as(version, 1))[0]);
+        assert_eq!(read.as_ref(), Ok(&list), "version {version}");
+    }
 }
 
 /// An add of `http` waiting.
@@ -1086,7 +1223,7 @@ fn accel_handle() -> Request {
 
 /// A load whose cell takes an accelerator handle under its sessions'
 /// label `chat` (`load --bind-accel`), and the cell handles `bind`.
-fn bound_load(bind: Vec<(Vec<u8>, u32)>) -> Request {
+fn bound_load(bind: Vec<Bind>) -> Request {
     Request::Load {
         size: 9,
         template: false,
@@ -1180,6 +1317,7 @@ fn kill_signal_is_a_kill_with_one_more_byte() {
     );
     let scoped = Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(tree.clone()),
     };
     for request in [signal, group, tree, scoped] {
@@ -1220,6 +1358,7 @@ fn accel_carries_its_key() {
     );
     let scoped = Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(accel.clone()),
     };
     for request in [accel, scoped] {
@@ -1349,8 +1488,10 @@ fn malformed_tree_requests_are_refused() {
     );
     let nested = Request::Scoped {
         root: 1,
+        save: true,
         request: Box::new(Request::Scoped {
             root: 2,
+            save: true,
             request: Box::new(Request::List),
         }),
     }
@@ -1358,17 +1499,19 @@ fn malformed_tree_requests_are_refused() {
     assert_eq!(Request::decode(&frame(nested)), Err(Error::Malformed));
     let mut unknown = Request::Scoped {
         root: 1,
+        save: true,
         request: Box::new(Request::List),
     }
     .encode(1);
-    unknown[HEADER_LEN + 4] = 0x7f;
+    unknown[HEADER_LEN + 5] = 0x7f;
     assert_eq!(Request::decode(&frame(unknown)), Err(Error::UnknownKind));
     let mut reply = Request::Scoped {
         root: 1,
+        save: true,
         request: Box::new(Request::List),
     }
     .encode(1);
-    reply[HEADER_LEN + 4] = 0x81; // a message kind
+    reply[HEADER_LEN + 5] = 0x81; // a message kind
     assert_eq!(Request::decode(&frame(reply)), Err(Error::UnknownKind));
 }
 
@@ -1827,21 +1970,16 @@ fn request_v4() -> impl Strategy<Value = Request> {
         any::<u32>().prop_map(Request::Withdraw),
         (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveTree { cell, host }),
         (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveViews { cell, host }),
-        (
-            any::<u64>(),
-            any::<bool>(),
-            host(),
-            placement(),
-            proptest::collection::vec((bytes(), any::<u32>()), 1..4)
-        )
-            .prop_map(|(size, template, host, placement, bind)| Request::Load {
+        (any::<u64>(), any::<bool>(), host(), placement(),).prop_map(
+            |(size, template, host, placement)| Request::Load {
                 size,
                 template,
                 host,
                 placement,
-                bind,
+                bind: Vec::new(),
                 bind_accel: Vec::new(),
-            }),
+            }
+        ),
         grant(),
         any::<u32>().prop_map(Request::Revoke),
         any::<u32>().prop_map(Request::Grants),
@@ -1850,6 +1988,7 @@ fn request_v4() -> impl Strategy<Value = Request> {
         3 => leaf.clone(),
         1 => (any::<u32>(), leaf).prop_map(|(root, r)| Request::Scoped {
             root,
+            save: true,
             request: Box::new(r)
         }),
     ]
@@ -1874,6 +2013,7 @@ fn request_v5() -> impl Strategy<Value = Request> {
         1 => v5.clone(),
         1 => (any::<u32>(), v5).prop_map(|(root, r)| Request::Scoped {
             root,
+            save: true,
             request: Box::new(r)
         }),
     ]
@@ -1975,6 +2115,7 @@ fn request_v6() -> impl Strategy<Value = Request> {
         1 => v6.clone(),
         1 => (any::<u32>(), v6).prop_map(|(root, r)| Request::Scoped {
             root,
+            save: true,
             request: Box::new(r)
         }),
         1 => (request_v5(), handles).prop_map(|(r, accel)| match r {
@@ -2099,9 +2240,39 @@ fn request_v10() -> impl Strategy<Value = Request> {
     ]
 }
 
-/// Requests of any version the host speaks: rules that open the deny
-/// floor among them (version 13).
+/// Requests of any version the host speaks: bindings with their rights and
+/// scopes with and without the save right among them (version 14).
 fn request() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        1 => (
+            any::<u64>(),
+            host(),
+            placement(),
+            proptest::collection::vec(bind(), 1..4),
+            any::<bool>(),
+        )
+            .prop_map(|(size, host, placement, bind, accel)| Request::Load {
+                size,
+                template: false,
+                host,
+                placement,
+                bind,
+                bind_accel: if accel { vec![accel_grant()] } else { Vec::new() },
+            }),
+        1 => (any::<u32>(), any::<bool>(), request_v3()).prop_map(|(root, save, r)| {
+            Request::Scoped {
+                root,
+                save,
+                request: Box::new(r),
+            }
+        }),
+        // Boxed: one more level of nesting overflows a test's stack.
+        8 => request_v13().boxed(),
+    ]
+}
+
+/// Requests of version 13: rules that open the deny floor among them.
+fn request_v13() -> impl Strategy<Value = Request> {
     prop_oneof![
         // Boxed: one more level of nesting overflows a test's stack.
         8 => request_v12().boxed(),
@@ -2445,7 +2616,7 @@ proptest! {
     }
 
     #[test]
-    fn version_12_requests_round_trip(request in request_v12(), id in any::<u32>()) {
+    fn version_13_requests_round_trip(request in request_v13(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -2453,7 +2624,7 @@ proptest! {
     }
 
     #[test]
-    fn version_12_messages_round_trip(
+    fn version_13_messages_round_trip(
         message in prop_oneof![
             3 => message(),
             1 => any::<[u64; 3]>().prop_map(|[ns, bytes, export_id]| Message::Done {
@@ -2601,7 +2772,7 @@ proptest! {
     /// cut anywhere in them is refused.
     #[test]
     fn load_bindings_round_trip_or_are_refused(
-        bind in proptest::collection::vec((bytes(), any::<u32>()), 1..5),
+        bind in proptest::collection::vec(bind(), 1..5),
         cut in any::<prop::sample::Index>(),
     ) {
         let load = Request::Load {
@@ -2706,7 +2877,7 @@ fn list_modules_keep_tag_4_without_them() {
     assert_eq!(found[0].payload[8], 8, "tag 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
     let found = host_frames(&delegated.encode_as(PREVIOUS, 12));
-    assert_eq!(found[0].payload[8], 8, "tag 8 in version 12");
+    assert_eq!(found[0].payload[8], 8, "tag 8 in version 13");
     assert_eq!(Message::decode(&found[0]), Ok(delegated));
 }
 
@@ -2715,6 +2886,11 @@ fn list_modules_keep_tag_4_without_them() {
 fn in_both_versions(request: &Request) {
     let mut old = request.encode(1);
     old[2] = PREVIOUS;
+    // The one before does not say a scope's rights.
+    if matches!(request, Request::Scoped { .. }) {
+        assert_eq!(old.remove(HEADER_LEN + 4), 1);
+        old[8] -= 1; // the length
+    }
     assert_eq!(
         request.encode_as(PREVIOUS, 1),
         Ok(old.clone()),

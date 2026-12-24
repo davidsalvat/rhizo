@@ -15,6 +15,13 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
     ktest_case!(the_meter_counts_split_and_joined_pages),
+    ktest_case!(a_cell_without_a_limit_leaves_memory_free),
+    ktest_case!(cells_without_a_limit_leave_room_together),
+    ktest_case!(kernel_memory_leaves_memory_free),
+    ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
+    ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
+    ktest_case!(the_rule_waits_for_a_report),
+    ktest_case!(memory_set_aside_counts_at_once),
 ];
 
 /// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
@@ -306,4 +313,273 @@ fn file_holes_count() {
     exhausted_within(&mut host, hog, free, QUOTA + SLACK);
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Cells without a memory limit leave memory free, as `rhizo up` has them,
+/// until this is dropped (change `finite-default-limits`).
+struct LeaveFree;
+
+impl LeaveFree {
+    fn on() -> Self {
+        memory::leave_free(true);
+        Self
+    }
+}
+
+impl Drop for LeaveFree {
+    fn drop(&mut self) {
+        memory::leave_free(false);
+    }
+}
+
+/// Bytes free for cells.
+fn free_for_cells() -> u64 {
+    memory::free_for_cells() * rhizo_mm::FRAME_SIZE
+}
+
+/// Starts a `hog` with `args` and runs it until it is refused; it keeps
+/// what it took.
+fn refused_hog(host: &mut Host, args: &[&[u8]]) -> u32 {
+    let id = spawn(host, "hog", args);
+    while !host.output(id).is_some_and(|o| o.ends_with(b"exhausted\n")) {
+        assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
+        host.step();
+    }
+    id
+}
+
+/// A new cell runs to its end.
+fn a_new_cell_runs(host: &mut Host) {
+    let id = spawn(host, "hello", &[]);
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(host, id).0, Ending::Exit(0));
+}
+
+/// Spec `cell-hierarchy`, "One cell takes all it can": refused at three
+/// times what it leaves, not much before, and without the option at the
+/// last page.
+fn a_cell_without_a_limit_leaves_memory_free() {
+    let before = memory_balance();
+    for on in [true, false] {
+        let rule = on.then(LeaveFree::on);
+        crate::cell::drop_images();
+        let mut host = Host::new();
+        let free = free_for_cells();
+        refused_hog(&mut host, &[b"hold"]);
+        let left = free_for_cells();
+        if on {
+            assert!(left >= free / 4 - SLACK, "{left} left of {free}");
+            assert!(left <= free / 4 + 4 * SLACK, "{left} left of {free}");
+            a_new_cell_runs(&mut host);
+        } else {
+            assert!(left <= SLACK, "{left} left of {free} without the rule");
+        }
+        drop(rule);
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `cell-hierarchy`, "Several do": two leave a sixteenth.
+fn cells_without_a_limit_leave_room_together() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let free = free_for_cells();
+    for n in 1..=2 {
+        refused_hog(&mut host, &[b"hold"]);
+        let left = free_for_cells();
+        // Each takes three quarters of what it finds.
+        assert!(left >= (free >> (2 * n)) - SLACK, "{left} left by {n}");
+    }
+    a_new_cell_runs(&mut host);
+}
+
+/// What the kernel holds for a cell is under the rule as its pages are:
+/// a file's data and pipes.
+fn kernel_memory_leaves_memory_free() {
+    let _rule = LeaveFree::on();
+    for args in [&[b"wait".as_slice(), b"write"][..], &[b"pipes"]] {
+        let mut host = Host::new();
+        let free = free_for_cells();
+        let id = spawn(&mut host, "hog", args);
+        host.write_file(id, b"/go", b"");
+        while !host.output(id).is_some_and(|o| o.ends_with(b"exhausted\n")) {
+            assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
+            host.step();
+        }
+        let left = free_for_cells();
+        assert!(left >= free / 4 - SLACK, "{left} left of {free}");
+        a_new_cell_runs(&mut host);
+    }
+}
+
+/// A cell with a memory limit is not under the rule: beside a cell at the
+/// most it may hold, it takes more than three times what is free, all of it
+/// set aside for it.
+fn a_limit_is_all_a_cells_own_beside_the_rule() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let quota = Quota {
+        memory: free_for_cells() / 2,
+        ..Quota::NONE
+    };
+    let reserved = spawn(&mut host, "hog", &[b"wait", b"hold"]);
+    assert!(host.set_quota(reserved, quota));
+    refused_hog(&mut host, &[b"hold"]);
+    let left = free_for_cells();
+    let free = memory::free_bytes();
+    assert!(quota.memory > 3 * left);
+    assert!(host.write_file(reserved, b"/go", b""));
+    while !host
+        .output(reserved)
+        .is_some_and(|o| o.ends_with(b"exhausted\n"))
+    {
+        assert!(host.finished(reserved).is_none());
+        host.step();
+    }
+    let took = free - memory::free_bytes();
+    assert!(took >= quota.memory - 2 * SLACK, "took {took} of its own");
+}
+
+/// Spec `cell-hierarchy`, "Back with more than the rule allows": a cell
+/// that wrote 85 % of the memory without the rule is suspended and resumed
+/// under it, forked, and reads back every page, as its copy does; it is
+/// refused more.
+fn a_cell_comes_back_with_more_than_the_rule_allows() {
+    let before = memory_balance();
+    for mode in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let mib = alloc::format!("{}", (free_for_cells() * 85 / 100) >> 20);
+        let id = spawn(&mut host, "ballast", &[b"all", mib.as_bytes(), b"more"]);
+        while host.output(id) != Some(b"filled\n") {
+            assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
+            host.step();
+        }
+        let _rule = LeaveFree::on();
+        assert!(!memory::cell_may_hold(0, 3 * memory::free_for_cells() + 4));
+        let snapshot = host.suspend(id).expect("suspended");
+        let id = host.resume(snapshot, mode, true, true).expect("resumed");
+        let copy = host.fork(id, 1).expect("forked")[0];
+        host.run(|_| false);
+        let (ending, out) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0), "{out}");
+        assert!(out.ends_with("checked\nrefused\n"), "{out}");
+        let (ending, out) = ended(&host, copy);
+        assert_eq!(ending, Ending::Exit(0), "{out}");
+        assert!(out.contains("checked\n"), "{out}");
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// However much is free, what reserved domains set aside while the kernel
+/// runs is kept from the next page and the next question: the last frame
+/// left, the parking watermark and the rule each hold to the frame.
+fn memory_set_aside_counts_at_once() {
+    use core::sync::atomic::Ordering;
+    // With all but `left` frames for cells set aside: whether a cell that
+    // then holds `holds` gets a page, and whether little is left after it.
+    let page = |left: u64, holds: u64| {
+        let aside = memory::free_for_cells() - left;
+        memory::RESERVE.hold(aside);
+        let low = memory::LOW.swap(false, Ordering::Relaxed);
+        let room = memory::cell_may_hold(rhizo_mm::FRAME_SIZE, holds);
+        assert!(!memory::LOW.load(Ordering::Relaxed), "asking parks nobody");
+        let copy = memory::set_aside(rhizo_mm::FRAME_SIZE, 0, holds);
+        memory::release_aside();
+        let frame = memory::alloc_unlimited(1, holds);
+        let noted = memory::LOW.swap(low, Ordering::Relaxed);
+        memory::RESERVE.release(aside);
+        if let Some(f) = frame {
+            memory::with_frames(|a| a.free(f));
+        }
+        assert_eq!(room, frame.is_some(), "asked and taken alike");
+        assert_eq!(room, copy, "and set aside for a copy");
+        (frame.is_some(), noted)
+    };
+    crate::balloon::paused(|| {
+        for on in [false, true] {
+            let _rule = on.then(LeaveFree::on);
+            assert_eq!(page(1, 0), (true, true), "the last frame");
+            assert_eq!(page(0, 0), (false, true), "what is set aside");
+            assert_eq!(page(memory::WATERMARK, 0), (true, true));
+            assert_eq!(page(memory::WATERMARK + 1, 0), (true, false));
+            // A quarter of what cells share left, and one frame less.
+            let quarter = memory::shared_frames().div_ceil(4);
+            assert_eq!(page(quarter + 1, u64::MAX), (true, false));
+            let most = 3 * (quarter - 1);
+            assert_eq!(page(quarter, most), (true, false));
+            assert_eq!(page(quarter, most + 1), (!on, false), "the rule");
+        }
+    });
+}
+
+/// Blocks out with the balloon device are coming back: a cell that may hold
+/// its frames once they are back is not refused a page, nor kernel memory,
+/// while they are out. With one CPU nobody else sees a report.
+fn the_rule_waits_for_a_report() {
+    if crate::smp::count() > 1 {
+        // No report of the kernel's own takes the blocks before the hold.
+        crate::balloon::paused(waits_for_a_report);
+    }
+}
+
+/// [`the_rule_waits_for_a_report`], with several CPUs.
+fn waits_for_a_report() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use rhizo_mm::cow::Frames;
+    use rhizo_mm::paging::PageSize;
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    fn hold(_: u64) -> u64 {
+        crate::balloon::hold_as_reported(1, 50_000_000, |n| HELD.store(n, Ordering::Release));
+        0
+    }
+    let fill = |host: &mut Host, bytes: u64| {
+        let mib = alloc::format!("{}", bytes >> 20);
+        let id = spawn(host, "ballast", &[b"all", mib.as_bytes(), b"hold"]);
+        host.run(|h| h.output(id) == Some(b"filled\n"));
+        id
+    };
+    for page in [true, false] {
+        // Whole blocks to hold, taken while there are some: once memory is
+        // filled, what is left is in pieces, which no report takes. Filled
+        // to 90 %, so that with the blocks out less than a quarter is left,
+        // above which the rule is not asked. Each round fills anew: blocks
+        // held once are not held again.
+        let mut host = Host::new();
+        let free = free_for_cells();
+        let blocks = fill(&mut host, 8 << 20);
+        fill(&mut host, free_for_cells() - free / 10);
+        let _rule = LeaveFree::on();
+        assert!(host.kill(blocks));
+        let whole = memory::with_frames(|f| f.free_blocks().reportable);
+        assert!(whole > Some(0), "free blocks to hold");
+        let free = memory::free_for_cells();
+        let holds = 3 * free - 64;
+        HELD.store(u64::MAX, Ordering::Relaxed);
+        crate::smp::post(1, hold, 0);
+        while HELD.load(Ordering::Acquire) == u64::MAX {
+            core::hint::spin_loop();
+        }
+        let left = memory::free_for_cells();
+        let refused = !memory::cell_may_hold(0, holds);
+        let frame = match page {
+            true => crate::cell::KernelFrames.alloc_unlimited(PageSize::Small, holds),
+            false => None,
+        };
+        let room = page || crate::cell::cell_may_hold(0, holds);
+        crate::smp::join(1);
+        if let Some(f) = frame {
+            crate::cell::KernelFrames.free(f, PageSize::Small);
+        }
+        let quarter = memory::shared_frames().div_ceil(4);
+        let out = HELD.load(Ordering::Relaxed);
+        let of = alloc::format!(
+            "page {page}: {free} frames free, {out} then out, {left} left, \
+             a quarter is {quarter}, {holds} held"
+        );
+        assert!(out > 64, "blocks were out ({of})");
+        assert!(left < quarter, "the rule is asked ({of})");
+        assert!(refused, "short while they are out ({of})");
+        assert!(room, "kernel memory once they are back ({of})");
+        assert_eq!(frame.is_some(), page, "a page once they are back ({of})");
+    }
 }

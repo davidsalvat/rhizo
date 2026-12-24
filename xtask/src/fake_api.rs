@@ -44,6 +44,8 @@ pub struct State {
     pub failing: Vec<u16>,
     /// Requests whose body contains this text wait until it is cleared.
     pub hold: Option<String>,
+    /// Requests that wait so.
+    pub held: usize,
 }
 
 /// Starts the fake on a free port of `addr` for `model`, taking API key
@@ -92,13 +94,17 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         }
     };
     let text = String::from_utf8_lossy(&body);
+    let mut waits = false;
     let mut state = loop {
-        let Ok(state) = state.lock() else {
+        let Ok(mut state) = state.lock() else {
             return;
         };
         if !state.hold.as_ref().is_some_and(|h| text.contains(h)) {
+            state.held -= usize::from(waits);
             break state;
         }
+        state.held += usize::from(!waits);
+        waits = true;
         drop(state);
         std::thread::sleep(std::time::Duration::from_millis(2));
     };

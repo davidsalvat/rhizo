@@ -368,7 +368,7 @@ impl<F: EntryFormat> Machine<F> {
         let Memory::Mapped(pt) = &cell.memory else {
             return None;
         };
-        let mut frames = Metered {
+        let mut frames = Metered::<_> {
             frames: &mut self.ram,
             meter: &cell.meter,
         };
@@ -388,7 +388,7 @@ impl<F: EntryFormat> Machine<F> {
         match *op {
             Op::Root(limit) if self.cells.len() < 6 && limit < self.unpromised() => {
                 let meter = Meter::family(limit + 1);
-                let mut frames = Metered {
+                let mut frames = Metered::<_> {
                     frames: &mut self.ram,
                     meter: &meter,
                 };
@@ -537,7 +537,7 @@ impl<F: EntryFormat> Machine<F> {
                     assert_eq!(RESERVE.frames(), reserve);
                     return;
                 };
-                let mut frames = Metered {
+                let mut frames = Metered::<_> {
                     frames: &mut self.ram,
                     meter: &meter,
                 };
@@ -557,7 +557,7 @@ impl<F: EntryFormat> Machine<F> {
                 let cell = self.cells.remove(c);
                 let memory = match cell.memory {
                     Memory::Mapped(pt) => {
-                        let mut frames = Metered {
+                        let mut frames = Metered::<_> {
                             frames: &mut self.ram,
                             meter: &cell.meter,
                         };
@@ -573,7 +573,7 @@ impl<F: EntryFormat> Machine<F> {
                 let memory = match cell.memory {
                     Memory::Parked(list) => {
                         let tables = 1 + 3 * list.entries().count() as u64;
-                        let mut frames = Metered {
+                        let mut frames = Metered::<_> {
                             frames: &mut self.ram,
                             meter: &cell.meter,
                         };
@@ -637,7 +637,7 @@ impl<F: EntryFormat> Machine<F> {
         let Memory::Mapped(pt) = &self.cells[c].memory else {
             return;
         };
-        let mut frames = Metered {
+        let mut frames = Metered::<_> {
             frames: &mut self.ram,
             meter: &meter,
         };
@@ -747,7 +747,7 @@ impl<F: EntryFormat> Machine<F> {
         }
         let at = self.cells.iter().position(|x| x.id == id).unwrap();
         let cell = self.cells.remove(at);
-        let mut frames = Metered {
+        let mut frames = Metered::<_> {
             frames: &mut self.ram,
             meter: &cell.meter,
         };
@@ -948,7 +948,7 @@ fn a_copy_for_nothing_goes_back_to_the_pot() {
     RESERVE.0.store(0, Ordering::Relaxed);
     let mut ram = Ram::default();
     let cell = Meter::family(4);
-    let mut cells = Metered {
+    let mut cells = Metered::<_> {
         frames: &mut ram,
         meter: &cell,
     };
@@ -957,12 +957,12 @@ fn a_copy_for_nothing_goes_back_to_the_pot() {
     cells.share(page, PageSize::Small);
     let promised = RESERVE.frames();
     let _copy = cells.alloc_copy(page, PageSize::Small).unwrap();
-    let mut theirs = Metered {
+    let mut theirs = Metered::<_> {
         frames: &mut *cells.frames,
         meter: &snapshot,
     };
     theirs.free(page, PageSize::Small);
-    let mut cells = Metered {
+    let mut cells = Metered::<_> {
         frames: &mut ram,
         meter: &cell,
     };

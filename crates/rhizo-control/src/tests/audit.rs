@@ -133,6 +133,28 @@ fn a_full_audit_ring_drops_and_counts() {
     assert_eq!(ring.take(200_001).unwrap().dropped, 0);
 }
 
+/// The host's record says whether it was kept, whatever was dropped or put
+/// in before it in the same step: a count of denials let in then takes the
+/// drops before it, and the record after it may still find no room.
+#[test]
+fn a_record_says_whether_it_was_kept() {
+    let mut ring = Ring::new();
+    ring.record(0, Kind::Signaled, 1, 1, b"signal 1");
+    ring.record(0, Kind::Signaled, 1, 1, b"signal 1");
+    while ring.record(1, Kind::Saved, 1, 1, &[b'x'; DETAIL_MAX]) {}
+    // What is left holds the count of the signals, and no save after it.
+    assert!(
+        !ring.record(S, Kind::Saved, 1, 1, &[b'x'; DETAIL_MAX]),
+        "full"
+    );
+    let kept = all(&mut ring, S);
+    let counted = kept
+        .iter()
+        .find(|r| r.kind == Kind::Signaled && r.dropped > 0);
+    assert!(counted.is_some(), "the count went in with the drops before");
+    assert!(ring.record(S, Kind::Saved, 1, 1, b"room"));
+}
+
 /// 10,000 egress denials of one cell in one second to 250 destinations: the
 /// first four by name at once, then, once the second is over, the repeats
 /// of each and the count of the others with the last of them (spec
@@ -316,7 +338,7 @@ proptest! {
             now += dt;
             let detail = vec![b'd'; len];
             match host {
-                true => ring.record(now, kind, cell, 0, &detail),
+                true => drop(ring.record(now, kind, cell, 0, &detail)),
                 false => ring.caused(now, kind, cell, 0, &detail),
             }
             *done.entry((kind as u8, cell)).or_default() += 1;

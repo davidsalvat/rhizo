@@ -17,6 +17,19 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 
 **The spec deltas** are written for B, the default. If A is chosen, task 1.3 rewrites the `physical-memory` delta to remove the running path, before any code.
 
+**The result (task 1.3): B, decided by the coordinator by the rule above.**
+- **The runs.** Bench run 51520332261 on the probe branches `probe-stays-free-{a,b,c}`, x86_64. One job per machine ran C, A and B in turn, 3 rounds each, so each comparison is within one machine. The machines were `intel-xeon-6975p-c` (the gated class), `intel-xeon-platinum-8573c` and `amd-epyc-9v45-96-core-processor`. The figures are medians of 3 against C on the same machine, over the four VMMs.
+- **`workload.numpy_warm_us`.** A and B within ±1.4 % on 6975P-C, inside C's spread; within +1.4 to −2.8 % (A) and −0.7 to +4.8 % (B) on 8573C; within ±2.1 % on 9V45.
+- **`workload.agent_fork_us`.** A from −8.1 to +2.3 %, B from −7.7 to +2.5 %: both are mostly faster than C, by up to 8 % on Firecracker.
+- **`cell.suspend_p90_us`.** On 6975P-C, B's median is inside C's spread on every VMM (Firecracker, µs per round: C 12.5, 12.2, 25.8; A 13.9, 13.3, 13.3; B 28.2, 14.4, 13.4).
+- **The cost B shows.** On Firecracker on the EPYC 9V45, `cell.suspend_p90_us` is +1.8 µs (+25 %) in all 3 rounds (C 7.9, 7.2, 7.2; A 7.6, 7.5, 7.7; B 9.2, 8.2, 9.0), and A's is not. The other VMMs on that machine, and the other machines, show no such pattern. It is not on the gated class, so by the rule it does not choose A.
+- **Why B could touch a suspend at all: not known.** A suspend frees frames in bulk, and `report_if_due` runs after it. In C a report then runs and starts a new period. In B, while the period is shorter than `QUIET_NS`, each later call takes the frames lock, reads the clock and returns. That is tens of nanoseconds, not 1.8 µs. A whole report, which B makes larger and less often, takes up to about 1 ms (`longest_running_report_ns`) and would move the p90 by far more than 1.8 µs. So the cause is not shown by these runs.
+- **The counters**, the same on the three machines. C: `reported_blocks` 92 to 93, `again_blocks` 32. B: 72 to 73 and 12 (on the 9V45 some VMs 51 to 52 and 0). A: 51 to 52 and 0, with `longest_running_report_ns` 0. So B cuts the blocks reported a second time from 32 to 12.
+- **`density.busy_backed_bytes`.** C: 2.1 MiB, 4.3 MiB on Firecracker. B: the same as C, but 1.3 MiB on Firecracker. A: negative, −8 to −31 MiB.
+  - With A nothing is reported while busy. The negative figure says the quiet path gave memory back inside the 10 s, so a CPU did go quiet for a period in this workload.
+  - **So the metric does not show the case D3 meant for A**, a VM that never goes quiet. That case stays unmeasured: these runs neither confirm nor rule out what A would keep backed there.
+- **`density.returned_bytes`.** The same for the three options (20.0 MiB on QEMU and Cloud Hypervisor, 19.3 MiB on Firecracker).
+
 **What is not settled by this.** The host's time per fault. The figure that stands in for it is the count of blocks taken again, multiplied by 512 first touches.
 
 ## D2. The counters

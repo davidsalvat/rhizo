@@ -97,9 +97,6 @@ impl Session {
     }
 }
 
-/// Calls in flight on one model (design D3 of `broker-provider-calls`).
-pub const CALLS_MAX: usize = 64;
-
 /// A hosted model behind an OpenAI-compatible API.
 pub struct Api {
     address: String,
@@ -213,7 +210,8 @@ impl Api {
         });
         let (address, key) = (self.address.clone(), self.key.clone());
         Ok(Box::new(move || {
-            http::post(&address, "/v1/chat/completions", Some(&key), &body)
+            let until = http::in_time();
+            http::post(&address, "/v1/chat/completions", Some(&key), &body, until)
         }))
     }
 
@@ -327,11 +325,6 @@ impl Engine for Api {
                 .is_some_and(|s| s.ends_on_user() && !self.at_fork(session, s)),
             _ => false,
         }
-    }
-
-    /// Each is a thread of the host, and paid for.
-    fn places(&self) -> usize {
-        CALLS_MAX
     }
 
     fn close(&mut self, session: u32) -> Result<(), Failure> {

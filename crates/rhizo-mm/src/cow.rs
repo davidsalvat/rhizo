@@ -23,6 +23,18 @@ pub trait Frames {
     /// 512 contiguous frames aligned to 2 MiB (contents undefined), with one
     /// reference.
     fn alloc_large(&mut self) -> Option<u64>;
+    /// A page of `size` for a cell without a memory limit, which then holds
+    /// `holds` frames: refused also where such cells must leave memory free
+    /// (design D2 of `finite-default-limits`), which only the kernel's own
+    /// frames know.
+    #[inline(always)]
+    fn alloc_unlimited(&mut self, size: PageSize, holds: u64) -> Option<u64> {
+        let _ = holds;
+        match size {
+            PageSize::Small => self.alloc(),
+            _ => self.alloc_large(),
+        }
+    }
     /// [`alloc`](Self::alloc) or [`alloc_large`](Self::alloc_large) for a
     /// cell whose memory limit set the frames aside in `aside`, which they
     /// leave as they are taken: an allocator several CPUs use does both in

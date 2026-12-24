@@ -241,6 +241,25 @@ pub(super) fn is_kept(phys: u64) -> bool {
     SHARED.with(|s| s.is_kept((phys / FRAME_SIZE) as usize))
 }
 
+/// A 4 KiB page for a cell without a memory limit that then holds `holds`
+/// frames ([`Frames::alloc_unlimited`]), as [`KernelFrames`] gives any.
+fn page_unlimited(holds: u64) -> Option<u64> {
+    let take = || {
+        let _p = cost::scope(Part::Frames);
+        memory::alloc_unlimited(1, holds)
+    };
+    take().or_else(|| {
+        drop_images();
+        memory::after_report(take)
+    })
+}
+
+/// [`page_unlimited`], of 2 MiB.
+fn large_unlimited(holds: u64) -> Option<u64> {
+    let _p = cost::scope(Part::Frames);
+    memory::alloc_unlimited((LARGE_PAGE_SIZE / FRAME_SIZE) as usize, holds)
+}
+
 impl Frames for KernelFrames {
     /// Short of frames, the images kept loaded go first (design D4 of
     /// `add-image-cache`), then the blocks under a balloon report are
@@ -250,6 +269,15 @@ impl Frames for KernelFrames {
             drop_images();
             memory::after_report(|| ImageFrames.alloc())
         })
+    }
+
+    #[inline(always)]
+    fn alloc_unlimited(&mut self, size: PageSize, holds: u64) -> Option<u64> {
+        match size {
+            PageSize::Small => page_unlimited(holds),
+            // As `alloc_large`.
+            _ => large_unlimited(holds),
+        }
     }
 
     /// Without dropping images: whoever asks for 2 MiB falls back to
