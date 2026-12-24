@@ -313,12 +313,8 @@ impl GangCell {
                 }
                 return After::Resume;
             }
-            let mut tlb = CellTlb::new(Some((gang, cpu)));
-            if live.demand.owed(addr).is_none()
-                && sharing(live.shares, || {
-                    grow_stack(&pt, &mut tlb, &mut cell_frames(&live.frames), addr)
-                })
-                || back_wx(live, &pt, &mut tlb, addr)
+            if grow_live(live, &pt, Some((gang, cpu)), addr)
+                || back_wx(live, &pt, &mut CellTlb::new(Some((gang, cpu))), addr)
             {
                 return After::Resume;
             }

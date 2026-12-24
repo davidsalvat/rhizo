@@ -139,6 +139,24 @@ pub(super) fn grow_stack(
     (room || cells_may_take(FRAME_SIZE)) && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
 }
 
+/// [`grow_stack`] of `live`, run alone or by a CPU of its gang, unless the
+/// page at `addr` is still owed by its snapshot. Out of line: in the
+/// slice's loop, its call would cost every fault registers.
+#[cold]
+#[inline(never)]
+pub(super) fn grow_live(
+    live: &Live,
+    pt: &PageTable<Format>,
+    gang: Option<(&Gang, usize)>,
+    addr: u64,
+) -> bool {
+    live.demand.owed(addr).is_none()
+        && sharing(live.shares, || {
+            let frames = &mut cell_frames(&live.frames);
+            grow_stack(pt, &mut CellTlb::new(gang), frames, addr)
+        })
+}
+
 /// The frames of a write to a shared page. A copy replaces the cell's
 /// reference to a frame or table it was charged for by its own, so the
 /// meter stays as it is (design D1 of `add-cell-quotas`), but nobody was
