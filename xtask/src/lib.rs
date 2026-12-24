@@ -353,6 +353,7 @@ impl RunArgs {
             network: false,
             pci_card: false,
             cpus: 1,
+            pin: false,
             memory_mib: vmm::DEFAULT_MEMORY_MIB,
             bench: None,
             shard: None,

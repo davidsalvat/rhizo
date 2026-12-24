@@ -104,6 +104,12 @@ fn cmd_keys(dir: &Dir, command: args::Keys) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything is read or opened: what it was given is all it has.
+    if let [command, given @ ..] = &words[..]
+        && command == proxy::COMMAND
+    {
+        proxy::serve(given);
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
@@ -461,6 +467,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--cpus", &up.cpus.to_string()])
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
+        .args(up.production.then_some("--production"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -486,6 +493,11 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    if let Some(unseen) = &info.unseen
+        && let Err(e) = report_unseen(dir, unseen, up.production)
+    {
+        screen::fail(&e);
+    }
     let reply = Client::connect(dir)?.list(&Request::List)?;
     if let Some(key) = key
         && let Err(e) = register_fake(dir, key)
@@ -522,6 +534,19 @@ fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), St
         return Err("this host is not fit for --production (see above); no VM was started".into());
     }
     Ok(())
+}
+
+/// Says what the kernel does not see (`unseen`, its words) and records it in
+/// the audit log. Never a refusal, `--production` or not: most cloud
+/// machines hide it, and their owner cannot change that (design D2 of
+/// `contain-speculation`).
+fn report_unseen(dir: &Dir, unseen: &str, production: bool) -> Result<(), String> {
+    let warnings = hostcheck::unseen_warnings(unseen);
+    for warning in &warnings {
+        eprintln!("rhizo: warning: {}", shown(warning.as_bytes()));
+    }
+    let record = hostcheck::unseen_record(unseen, &warnings, production);
+    audit::append_host(&audit::dir(&dir.0), &record)
 }
 
 /// The engine `rhizo accel serve` runs for `engine`.
@@ -1549,6 +1574,9 @@ mod tests {
                 boot_ms: 1,
                 protocol: None,
                 floor: None,
+                unseen: None,
+                pinned: false,
+                production: false,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()

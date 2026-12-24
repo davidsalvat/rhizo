@@ -16,7 +16,8 @@ fn has_pmu() -> bool {
     !matches!((dfr0 >> 8) & 0xf, 0 | 0xf)
 }
 
-/// Closes the performance counters to cells; returns what this CPU lacks.
+/// Closes the performance counters to cells; returns what this CPU does
+/// not show.
 /// Once per CPU, before it runs a cell.
 pub fn init_cpu() -> Missing {
     if has_pmu() {

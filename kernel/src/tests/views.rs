@@ -12,6 +12,7 @@ use rhizo_cap::{Actor, Error as CapError, Object};
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(views_across_suspend_and_fork),
+    ktest_case!(a_view_number_is_never_used_twice),
     ktest_case!(a_template_loses_a_revoked_view),
     ktest_case!(a_child_has_no_view_of_its_template),
     ktest_case!(copies_of_an_owner_keep_their_own),
@@ -39,6 +40,33 @@ fn loaded(bytes: Vec<u8>) -> Snapshot {
 /// (its sticky bit, design D22).
 fn exposed(snapshot: &Snapshot) -> bool {
     snapshot.tree().exposed
+}
+
+/// Spec `files`, "Live view numbers are never used twice": past the last
+/// one a directory is not shared, and stays its owner's as it was; the views
+/// there are keep their files.
+fn a_view_number_is_never_used_twice() {
+    let last = crate::cell::set_last_view(u32::MAX - 1);
+    let mut host = Host::new();
+    let ids = [(); 3].map(|()| spawn(&mut host, "idle", &[]));
+    for id in ids {
+        until_printed(&mut host, id, "idle\n");
+    }
+    let [owner, other, reader] = ids;
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    assert!(host.write_file(other, b"/work/a", b"B"));
+    let v = host.share_view(owner, b"/work", MIB).expect("the last one");
+    let second = host.share_view(other, b"/work", MIB);
+    assert_eq!(second, Err(CapError::NoMemory));
+    assert_eq!(read(&mut host, other, "/work/a"), Ok(b"B".to_vec()));
+    host.grant_view(v, reader, b"/r", false, b"work")
+        .expect("granted");
+    assert_eq!(read(&mut host, reader, "/r/a"), Ok(b"A".to_vec()));
+    for id in ids {
+        assert!(host.kill(id));
+    }
+    drop(host);
+    crate::cell::set_last_view(last);
 }
 
 /// Spec `files`, "Dataset handed over" and "Shared work directory", and

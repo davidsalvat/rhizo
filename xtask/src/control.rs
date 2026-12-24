@@ -348,6 +348,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         network: true,
         pci_card: false,
         cpus,
+        pin: false,
         memory_mib,
         bench: None,
         shard: None,
@@ -2983,7 +2984,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
-    up()?;
+    let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !console.contains(SECRET_LINE),
@@ -3022,6 +3023,41 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run hello` shows the cell's output and its exit",
             &format!("{hello:?} and `exited 0`"),
         )?;
+        // The kernel's report of what it does not see (change
+        // `contain-speculation`) is taken from its console before any cell
+        // runs: `rhizo up` said it and recorded it if and only if it is
+        // there, and a cell printing that very line changes nothing.
+        const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
+        let reported = usize::from(console.lines().any(|l| l.starts_with(REPORT)));
+        let reports = |when: &str| -> Result {
+            let out = ok(&["audit", "tail"])?;
+            must(
+                out.matches("host kernel-report").count() == reported,
+                &format!("the audit log holds the kernel's own report, {when}"),
+                &format!("{reported} `kernel-report` records"),
+            )
+        };
+        must(
+            started.contains("a VM each") == (reported == 1),
+            "`rhizo up` repeats what the kernel does not see, with what to do",
+            "a warning if and only if the kernel's console has the report",
+        )?;
+        reports("after `rhizo up`")?;
+        let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
+        let before = state_file();
+        let forged = format!("/spill={REPORT}a predictor barrier\n");
+        let out = ok(&["run", "spill", "--file", &forged])?;
+        must(
+            out.contains(REPORT),
+            "a cell prints the line the kernel's report has",
+            "the line in the cell's output",
+        )?;
+        must(
+            state_file() == before,
+            "a cell printing the kernel's report changes no state",
+            "the state file as `rhizo up` left it",
+        )?;
+        reports("after a cell printed one")?;
         // An idle cell through every operation.
         let out = ok(&["run", "idle", "--detach"])?;
         let cell = out
@@ -5024,7 +5060,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "the VM ends when the server of `rhizo up` is killed",
         "its VMM gone within 10 s",
     )?;
-    up_with(&[])?;
+    // Each vCPU on a host core of its own, on every VMM (change
+    // `contain-speculation`, design D7).
+    up_with(&["--pin"])?;
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    must(
+        console.contains("[rhizo] vCPUs on host CPUs ["),
+        "`rhizo up --pin` finds the VMM's vCPU threads and pins them",
+        "`[rhizo] vCPUs on host CPUs [N]` in `console.log`",
+    )?;
     ok(&["down"])?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?

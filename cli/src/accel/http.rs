@@ -32,15 +32,27 @@ pub enum Error {
 /// POSTs `body` as JSON to `path` on `address`, with `bearer` as its
 /// `Authorization`; the reply's JSON body.
 pub fn post(address: &str, path: &str, bearer: Option<&str>, body: &Value) -> Result<Value, Error> {
-    let body = body.to_string();
-    let mut stream = TcpStream::connect(address).map_err(|_| Error::NoAnswer)?;
-    let _ = stream.set_read_timeout(Some(TIMEOUT));
     let auth = bearer.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let body = body.to_string();
+    let head = format!(
+        "{auth}Content-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
+    exchange(address, &format!("POST {path}"), &head, &body)
+}
+
+/// The JSON at `path` on `address`.
+pub fn get(address: &str, path: &str) -> Result<Value, Error> {
+    exchange(address, &format!("GET {path}"), "", "")
+}
+
+/// Sends the request `line` with the headers `head` and `body`; the
+/// reply's JSON body.
+fn exchange(address: &str, line: &str, head: &str, body: &str) -> Result<Value, Error> {
+    let mut stream = TcpStream::connect(address).map_err(|_| Error::NoAnswer)?;
+    let _ = stream.set_read_timeout(Some(TIMEOUT));
+    let request =
+        format!("{line} HTTP/1.1\r\nHost: {address}\r\n{head}Connection: close\r\n\r\n{body}");
     stream
         .write_all(request.as_bytes())
         .map_err(|_| Error::NoAnswer)?;

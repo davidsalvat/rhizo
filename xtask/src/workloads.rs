@@ -189,6 +189,7 @@ fn laptop(
         network: true,
         pci_card: false,
         cpus: LAPTOP_CPUS,
+        pin: false,
         memory_mib: LAPTOP_MEMORY_MIB,
         bench: Some(Bench::Laptop {
             idle_secs,
@@ -319,6 +320,7 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
         network: false,
         pci_card: false,
         cpus: opts.cpus,
+        pin: false,
         memory_mib: SERVER_MEMORY_MIB,
         bench: Some(Bench::Server {
             cells: opts.cells,
