@@ -47,6 +47,16 @@ pub(super) fn table_room() -> u32 {
     rhizo_cap::limits::CELLS_MAX.saturating_sub(RESERVED_CELLS.load(Ordering::Relaxed))
 }
 
+/// Records that a cell was refused, near cell `at`, because the domain has
+/// no number left for it (change `bound-domain-numbers`): the caller hears
+/// of it as of memory, which it is not.
+fn told(e: TreeError, at: u32) {
+    if e == TreeError::NoNumber {
+        let detail = b"refused: the domain has given its last cell number";
+        crate::audit::caused(Kind::Tree, at, 0, detail);
+    }
+}
+
 impl Host {
     /// Whether the kernel can take reserved roots holding `more` than they
     /// do (design D4, roots and admission): memory that cells can take now,
@@ -80,6 +90,13 @@ impl Host {
     /// state shared between cells is keyed by (`rhizo_cap::Node::domain`).
     pub fn domain(&self, id: u32) -> Option<u32> {
         self.tree.get().domain(id)
+    }
+
+    /// Makes `next` the next number of cell `id`'s domain.
+    #[cfg(feature = "ktest")]
+    pub fn set_next_number(&mut self, id: u32, next: u32) {
+        let domain = self.domain(id).expect("a cell");
+        self.tree_mut(|t| t.set_next_number(domain, next));
     }
 
     /// Enters `cell`, new and not yet run, as the root of a new domain, its
@@ -124,7 +141,8 @@ impl Host {
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
             false => t.add_child(id, parent, spec, by, &|_| used),
-        })?;
+        })
+        .inspect_err(|e| told(*e, parent))?;
         let tree = self.tree.get();
         let (Some(n), Some(own)) = (tree.get(id), tree.own(id)) else {
             unreachable!("just entered");
@@ -196,6 +214,7 @@ impl Host {
         let used = self.usage(parent);
         let entered = self
             .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+            .inspect_err(|e| told(*e, source))
             .is_ok();
         if entered {
             self.reshare_if_by_weight();
@@ -466,7 +485,7 @@ impl Host {
             let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain)); // a new root or a copy
         } else {
             self.tree_mut(|t| {
-                if t.rekey_back(cell.id, origin).is_some() {
+                if t.rekey(cell.id, origin).is_some() {
                     signals::retarget(cell.id, origin);
                 }
             });
@@ -871,13 +890,14 @@ impl Host {
             }
         });
         if let Err(e) = placed {
-            // Back where it was, under the number it had as a root.
+            told(e, parent);
+            // Back where it was, under the number it had.
             let _ = if old == HOST {
                 self.tree_mut(|t| t.add_root(id, saved, u32::from(old_pid == 2)))
                     .map(|_| ())
             } else {
                 let used = self.usage(old);
-                self.tree_mut(|t| t.add_child(id, old, saved, Actor::Host, &|_| used))
+                self.tree_mut(|t| t.add_child_back(id, old, saved, &|_| used, old_pid))
             };
             self.sync(id);
             self.sync_networks(id);
@@ -1033,7 +1053,7 @@ impl Host {
                 crate::audit::caused(Kind::Tree, id, 0, detail.as_bytes());
             }
         }
-        let mut change = planned?;
+        let mut change = planned.inspect_err(|e| told(*e, to))?;
         if cpus != 0 {
             self.tree.get().plan_cpus(&mut change, cpus)?;
         }

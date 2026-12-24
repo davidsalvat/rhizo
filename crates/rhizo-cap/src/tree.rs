@@ -610,6 +610,15 @@ impl<'a> Shape<'a> for After<'a> {
 /// (change `bound-domain-numbers`).
 const NUMBERS_END: u32 = 1 << 31;
 
+/// The number a cell gets in the domain it joins.
+#[derive(Clone, Copy)]
+enum Number {
+    /// The next, never the one given (0: any).
+    Unlike(u32),
+    /// The one given, which it had there before.
+    Again(u32),
+}
+
 /// A domain's numbering: the number the next cell to join it gets, and
 /// how many cells it has (it goes with its last).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,7 +1188,15 @@ impl Tree {
     /// budget, its module policy is within the parent's, and a cell may not
     /// move it elsewhere.
     pub fn add_module(&mut self, id: u32, parent: u32, spec: Spec, by: Actor) -> Result<(), Error> {
-        self.insert_child(id, parent, spec, by, &|_| Limits::ZERO, 0, true)
+        self.insert_child(
+            id,
+            parent,
+            spec,
+            by,
+            &|_| Limits::ZERO,
+            Number::Unlike(0),
+            true,
+        )
     }
 
     /// [`add_child`](Self::add_child), never numbering the cell `skip` in
@@ -1194,12 +1211,27 @@ impl Tree {
         usage: Usage,
         skip: u32,
     ) -> Result<(), Error> {
-        self.insert_child(id, parent, spec, by, usage, skip, false)
+        self.insert_child(id, parent, spec, by, usage, Number::Unlike(skip), false)
+    }
+
+    /// Adds cell `id`, which just left its place under `parent`, there
+    /// again for the host, with the number `pid` it had: as
+    /// [`add_child`](Self::add_child), but not refused for want of a number.
+    pub fn add_child_back(
+        &mut self,
+        id: u32,
+        parent: u32,
+        spec: Spec,
+        usage: Usage,
+        pid: u32,
+    ) -> Result<(), Error> {
+        let number = Number::Again(pid);
+        self.insert_child(id, parent, spec, Actor::Host, usage, number, false)
     }
 
     /// [`add_child_unlike`](Self::add_child_unlike), as a module child or
     /// not.
-    #[allow(clippy::too_many_arguments, reason = "the two callers above name them")]
+    #[allow(clippy::too_many_arguments, reason = "the callers above name them")]
     fn insert_child(
         &mut self,
         id: u32,
@@ -1207,7 +1239,7 @@ impl Tree {
         spec: Spec,
         by: Actor,
         usage: Usage,
-        skip: u32,
+        number: Number,
         module: bool,
     ) -> Result<(), Error> {
         let p = self.get(parent).ok_or(Error::NotFound)?;
@@ -1239,7 +1271,13 @@ impl Tree {
         let mut node = self.made(id, parent, domain, spec)?;
         node.module = module;
         let i = self.insert_at(id)?;
-        node.pid = self.enroll(domain, skip, 1)?;
+        node.pid = match number {
+            Number::Unlike(skip) => self.enroll(domain, skip, 1)?,
+            Number::Again(pid) => {
+                self.join(domain);
+                pid
+            }
+        };
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.link(id, parent);
@@ -1402,7 +1440,7 @@ impl Tree {
 
     /// `count` cells join domain `domain` and take its next numbers, the
     /// first never `skip`: one look in the domains. Returns the first, or
-    /// [`Error::NoMemory`], with nothing changed, if it has not that many
+    /// [`Error::NoNumber`], with nothing changed, if it has not that many
     /// left.
     fn enroll(&mut self, domain: u32, skip: u32, count: u32) -> Result<u32, Error> {
         let at = self.domain_at(domain).expect("an open domain");
@@ -1419,13 +1457,18 @@ impl Tree {
         d.next_pid = first
             .checked_add(count)
             .filter(|&next| next <= NUMBERS_END)
-            .ok_or(Error::NoMemory)?;
+            .ok_or(Error::NoNumber)?;
         Ok(first)
     }
 
-    /// Makes `next` the next number of domain `id`.
-    #[cfg(test)]
-    pub(crate) fn set_next_number(&mut self, id: u32, next: u32) {
+    /// How many numbers domain `id` still has to give; 0 if it is none.
+    pub fn numbers_left(&self, id: u32) -> u32 {
+        let at = self.domain_at(id);
+        at.map_or(0, |at| NUMBERS_END - self.domains[at].next_pid)
+    }
+
+    /// Makes `next` the next number of domain `id`, for tests.
+    pub fn set_next_number(&mut self, id: u32, next: u32) {
         let at = self.domain_at(id).expect("an open domain");
         self.domains[at].next_pid = next;
     }
@@ -1517,33 +1560,15 @@ impl Tree {
     /// Gives cell `old` the identifier `new` (a resume gives the cell a new
     /// kernel identifier); its place and domain stay. A resume is a copy
     /// (design D22): the cell takes a new number in its domain, never its
-    /// old one. Returns its node, or `None`, with nothing changed, if `old`
-    /// was not in the tree, `new` was, or its domain has no number left.
+    /// old one, unless its domain has none left: then it keeps the one it
+    /// had, which no other cell got meanwhile. Returns its node, or `None`
+    /// if `old` was not in the tree or `new` was.
     pub fn rekey(&mut self, old: u32, new: u32) -> Option<&Node> {
-        self.renamed(old, new, true)
-    }
-
-    /// [`rekey`](Self::rekey) of a cell that did not run since the last one,
-    /// back to the identifier it had: it keeps its number, so a domain
-    /// without one left does not keep the cell from going back.
-    pub fn rekey_back(&mut self, new: u32, old: u32) -> Option<&Node> {
-        self.renamed(new, old, false)
-    }
-
-    #[inline(always)] // as part of `rekey`, on every resume
-    fn renamed(&mut self, old: u32, new: u32, numbered: bool) -> Option<&Node> {
         if new == HOST {
             return None;
         }
         let mut at = self.find(new).err()?;
         let i = self.index(old)?;
-        let pid = if numbered {
-            let d = self.domain_at(self.nodes[i].domain);
-            let d = d.expect("an open domain");
-            self.next_numbers(d, 0, 1).ok()?
-        } else {
-            self.nodes[i].pid
-        };
         if at.abs_diff(i) > NEAR && reserve(&mut self.nodes, 1).is_ok() {
             // The node in its new place (the end, for a fresh identifier),
             // a gone one in the old.
@@ -1579,7 +1604,10 @@ impl Tree {
             n.parent = new;
             c = n.next_sibling;
         }
-        self.nodes[at].pid = pid;
+        let d = self.domain_at(self.nodes[at].domain);
+        if let Ok(pid) = self.next_numbers(d.expect("an open domain"), 0, 1) {
+            self.nodes[at].pid = pid;
+        }
         self.rekey_extra(old, new);
         if self.gone > self.len() {
             self.tidy();
@@ -1724,11 +1752,8 @@ impl Tree {
             None
         };
         // Each cell takes a number in the domain it moves to.
-        if to != HOST
-            && let Some(d) = domain.and_then(|d| self.domain_at(d).ok())
-            && (NUMBERS_END - self.domains[d].next_pid) < sub.len() as u32
-        {
-            return Err(Error::NoMemory);
+        if to != HOST && domain.is_some_and(|d| self.numbers_left(d) < sub.len() as u32) {
+            return Err(Error::NoNumber);
         }
         let places = places(&sub, &narrowed)?;
         Ok(Change {

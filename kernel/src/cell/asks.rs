@@ -65,7 +65,7 @@ pub(super) fn cap_errno(e: CapError) -> u16 {
         CapError::TooDeep | CapError::TooManyChildren | CapError::TooComplex => EMLINK,
         CapError::Budget | CapError::Unlimited => EDQUOT,
         CapError::Cycle | CapError::Invalid => EINVAL,
-        CapError::NoMemory => ENOMEM,
+        CapError::NoMemory | CapError::NoNumber => ENOMEM,
         CapError::TooManyHandles => EMFILE,
         CapError::Full => EAGAIN,
         CapError::Pipe => EPIPE,

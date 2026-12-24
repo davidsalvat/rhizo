@@ -487,7 +487,7 @@ fn a_domain_s_numbers_stay_positive() {
         t.set_next_number(1, LAST + 1 - left);
         t
     };
-    let refused = Err(Error::NoMemory);
+    let refused = Err(Error::NoNumber);
 
     let mut a = near(1);
     a.add_child(3, 1, small(), Actor::Host, &none).unwrap();
@@ -500,20 +500,23 @@ fn a_domain_s_numbers_stay_positive() {
     for source in [1, 2] {
         assert_eq!(a.add_copies(source, &[4], &none, &mut placed), refused);
     }
-    assert!(a.rekey(2, 4).is_none(), "a resume takes a number");
     let moved = a.reparent(10, 1, Actor::Host, &none, 0, &mut fresh());
     assert_eq!(moved, refused);
     assert!(a.iter().eq(before.iter()) && a.len() == before.len());
     a.check().unwrap();
 
     // What takes no number there goes on: another domain, a move within
-    // this one or out of it, and a cell going back to what it was.
+    // this one or out of it; and a resumed cell, or one put back where it
+    // was, keeps the number it had, which is nobody else's.
     a.add_root(20, small(), 0).unwrap();
     a.reparent(3, HOST, Actor::Host, &none, 0, &mut fresh())
         .unwrap();
     assert_eq!(a.get(3).unwrap().pid(), 1);
-    assert_eq!(a.rekey_back(2, 5).map(Node::pid), Some(2));
+    assert_eq!(a.rekey(2, 5).map(Node::pid), Some(2));
+    a.check().unwrap();
     a.end(5, 0, &mut fresh()).unwrap();
+    a.add_child_back(5, 1, small(), &none, 2).unwrap();
+    assert_eq!(a.get(5).unwrap().pid(), 2);
     a.check().unwrap();
 
     // Several at once are numbered all or not at all.
