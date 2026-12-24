@@ -1968,7 +1968,7 @@ fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     done(vm, &Request::Suspend(cell))?;
     // Temporary: the same with 3 MiB of cells' output asked just before.
     let mut busy = Vec::new();
-    for _ in 0..7 {
+    for gap in [200, 500, 1000, 2000, 3000, 5000, 10_000] {
         let line = vec![b'x'; 64 << 10];
         let loud = [
             spilled(vm, &line, 16)?,
@@ -1980,23 +1980,18 @@ fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         for cell in loud {
             vm.submit(&Request::Output(cell))?;
         }
+        thread::sleep(Duration::from_micros(gap));
         saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
         done(vm, &Request::Stats)?;
         let text = String::from_utf8_lossy(&vm.console).into_owned();
-        let line = text
-            .lines()
-            .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
-        busy.push(
-            line.and_then(|(_, w)| w.split(' ').next()?.trim().parse::<u64>().ok())
-                .unwrap_or(0),
-        );
+        let line = text.lines().find_map(|l| l.split_once("save-wait "));
+        busy.push(format!("{gap} us: {}", line.map_or("", |l| l.1)));
         for cell in loud {
             done(vm, &Request::Kill(cell))?;
         }
     }
-    busy.sort_unstable();
     report::text(&format!(
-        "[xtask] SAVE-WAIT {} over {}: behind 3 MiB of output, the host reading: {busy:?} ns",
+        "[xtask] SAVE-WAIT {} over {}: behind 3 MiB of output, the host reading: {busy:?}",
         vmm.id(),
         vm.channel
     ));
@@ -2272,17 +2267,32 @@ impl Slow {
 
     /// Fills the way from the kernel to the host, which reads no more after
     /// this: the output of cells ([`loud`](Self::loud)) is asked for, and
-    /// read until the last cell's begins. The kernel queues all it has of a
-    /// cell's output at once, after the requests that came with the one for
-    /// it, so a request sent before this returns could still find nothing
-    /// queued; one sent after it finds most of a MiB.
+    /// read until the head of the last cell's frame. The kernel queues a
+    /// cell's output, 1 MiB in one frame, after the requests that came with
+    /// the one for it: a save sent before that head came could be served
+    /// with nothing queued yet.
     fn fill(&mut self, vm: &mut Vm) -> Result {
-        let mut last = 0;
+        let mut head = Vec::new();
         for cell in self.loud(vm)? {
-            last = vm.submit(&Request::Output(cell))?;
+            let data = Vec::new();
+            head = Message::Output { cell, data }.encode(vm.submit(&Request::Output(cell))?);
         }
-        while !matches!(self.next()?, (id, Message::Output { .. }) if id == last) {}
-        Ok(())
+        // Magic, version, kind and identifier, then the length.
+        let mut read = [0; 12];
+        loop {
+            for byte in &mut read {
+                self.reader
+                    .read_exact(std::slice::from_mut(byte))
+                    .map_err(|e| format!("the vsock connection is gone: {e}"))?;
+                self.decoder.push(*byte);
+            }
+            if read[..8] == head[..8] {
+                return Ok(());
+            }
+            if self.decoder.in_frame() {
+                self.next()?;
+            }
+        }
     }
 
     /// Starts three cells that print 1 MiB each, all the kernel keeps of
