@@ -1971,22 +1971,23 @@ impl Snapshot {
         .inspect_err(|_| frames.free(phys, page.size))
     }
 
+    /// Whether any record may be restored with others as one 2 MiB page
+    /// ([`joined`](Self::joined)): a snapshot saved with tracking that
+    /// gives its frames back. One test for the others.
+    #[inline(always)]
+    pub fn may_join(&self) -> bool {
+        self.tracked && self.gives
+    }
+
     /// The records restored with page `index`: those of the run it lies
     /// in if a tracked save marked that run to join (design D1 of
     /// `smaller-diffs`) and this snapshot gives its frames back, to be
     /// tried with [`restore_run`](Self::restore_run). A hint only: that
     /// call checks the run.
-    #[inline]
     pub fn joined(&self, index: usize) -> Option<core::ops::Range<usize>> {
-        if !(self.gives && self.tracked) {
+        if !self.may_join() {
             return None;
         }
-        self.joined_run(index)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn joined_run(&self, index: usize) -> Option<core::ops::Range<usize>> {
         let virt = self.page(index).virt;
         let first = index.checked_sub(((virt % LARGE) / FRAME_SIZE) as usize)?;
         let at = self.records + first * RECORD;

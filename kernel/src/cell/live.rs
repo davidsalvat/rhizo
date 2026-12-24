@@ -188,16 +188,7 @@ impl Lazy {
         let Some(i) = self.snapshot.find(addr).filter(|&i| self.pending[i]) else {
             return false;
         };
-        // A 2 MiB page a tracked save joined, whole if none of it is
-        // restored or dropped yet (design D1 of `smaller-diffs`).
-        if let Some(run) = self.snapshot.joined(i)
-            && self.pending[run.clone()].iter().all(|&p| p)
-            && self
-                .snapshot
-                .restore_run(run.clone(), pt, &mut DirectMap, frames)
-        {
-            self.left -= run.len();
-            self.pending[run].fill(false);
+        if self.snapshot.may_join() && self.restore_joined(i, pt, frames) {
             return true;
         }
         if self
@@ -219,6 +210,33 @@ impl Lazy {
         }
         self.pending[i] = false;
         self.left -= 1;
+        true
+    }
+
+    /// Restores the 2 MiB page a tracked save joined that page `i` is part
+    /// of, whole, if none of it is restored or dropped yet (design D1 of
+    /// `smaller-diffs`); returns whether it did. Out of line: a resume
+    /// that joins nothing pays one test.
+    #[cold]
+    #[inline(never)]
+    fn restore_joined(
+        &mut self,
+        i: usize,
+        pt: &PageTable<Format>,
+        frames: &mut impl Frames,
+    ) -> bool {
+        let Some(run) = self.snapshot.joined(i) else {
+            return false;
+        };
+        if !self.pending[run.clone()].iter().all(|&p| p)
+            || !self
+                .snapshot
+                .restore_run(run.clone(), pt, &mut DirectMap, frames)
+        {
+            return false;
+        }
+        self.left -= run.len();
+        self.pending[run].fill(false);
         true
     }
 
