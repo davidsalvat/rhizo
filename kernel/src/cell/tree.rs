@@ -366,33 +366,22 @@ impl Host {
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
-        let ready = match back {
-            true => self.ready(1, true, move |h| Joins {
-                to: h.joining(origin, 1),
-                own: h.aside(origin) * FRAME_SIZE,
-                ..Joins::ROOT
-            }),
-            false => Ok(None),
-        };
-        let Ok(ready) = ready else {
-            return false;
-        };
-        if back
-            && let Some(n) = self.tree_mut(|t| {
-                let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
-                if n.is_some() {
-                    signals::retarget(origin, id);
+        if back {
+            let there = match self.enters(1, true) {
+                true => Ok(self.rekey(origin, id)),
+                false => self.rekey_ready(origin, id),
+            };
+            let Ok(there) = there else {
+                return false;
+            };
+            if let Some(n) = there {
+                (cell.pid, cell.domain) = n;
+                if self.suspended.last().is_some_and(|s| s.resized) {
+                    let q = &mut cell.quota;
+                    (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
                 }
-                n
-            })
-        {
-            (cell.pid, cell.domain) = n;
-            if self.suspended.last().is_some_and(|s| s.resized) {
-                let q = &mut cell.quota;
-                (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
+                return true;
             }
-            self.reshare(ready);
-            return true;
         }
         // A snapshot of a cell this host still holds (a template's) makes a
         // copy of it: a sibling in its domain (design D13).
@@ -445,6 +434,37 @@ impl Host {
             self.refresh_reserved();
         }
         true
+    }
+
+    /// Cell `origin`, suspended, goes on as `id`: its number and domain, if
+    /// the tree still has it.
+    #[inline(always)]
+    fn rekey(&mut self, origin: u32, id: u32) -> Option<(u32, u32)> {
+        self.tree_mut(|t| {
+            let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
+            if n.is_some() {
+                signals::retarget(origin, id);
+            }
+            n
+        })
+    }
+
+    /// [`rekey`](Self::rekey) when there is something to get
+    /// [`ready`](Self::ready): out of the way of every other resume.
+    #[cold]
+    #[inline(never)]
+    fn rekey_ready(&mut self, origin: u32, id: u32) -> Result<Option<(u32, u32)>, TreeError> {
+        let joins = Joins {
+            to: self.joining(origin, 1),
+            own: self.aside(origin) * FRAME_SIZE,
+            ..Joins::ROOT
+        };
+        let ready = self.ready_for(joins)?;
+        let n = self.rekey(origin, id);
+        if n.is_some() {
+            self.reshare(ready);
+        }
+        Ok(n)
     }
 
     /// The memory, CPU time and sockets cell `id` may use itself.
