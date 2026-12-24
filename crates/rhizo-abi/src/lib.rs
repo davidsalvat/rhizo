@@ -23,13 +23,13 @@ pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
 pub use signals::frame;
 
 use core::fmt;
-use rhizo_cell::memory::{self, Pager};
+use rhizo_cell::memory::{self, Paged, Pager};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
 use rhizo_cell::threads::{Thread, Wait};
 use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END};
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
-use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageTable};
+use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_up};
 use rhizo_net::Ports;
 
@@ -1728,7 +1728,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
 
 /// [`space::unmap`] for a cell that may be lazily resumed: its pages still
 /// in the snapshot go too. One that `addr..addr + len` would split is
-/// brought in first, to be refused as any other.
+/// brought in first, to be refused as any other, or for lack of memory.
 fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -1736,11 +1736,14 @@ fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 ) -> Result<(), space::UnmapError> {
     if cx.pager.has_pending() {
         let end = addr + len;
-        if !addr.is_multiple_of(LARGE_PAGE_SIZE) {
-            cx.pager.page_in(&cx.pt, cx.mem, addr, false);
-        }
-        if !end.is_multiple_of(LARGE_PAGE_SIZE) {
-            cx.pager.page_in(&cx.pt, cx.mem, end - 1, false);
+        for at in [addr, end] {
+            let inside = if at == addr { at } else { at - 1 };
+            if !at.is_multiple_of(LARGE_PAGE_SIZE)
+                && let Paged::NoMemory(PageSize::Large) =
+                    cx.pager.page_in(&cx.pt, cx.mem, inside, false)
+            {
+                return Err(space::UnmapError::OutOfMemory);
+            }
         }
     }
     space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)?;
@@ -1768,6 +1771,7 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
             set_wx(cx.pager, ranges);
             0
         }
+        Err(space::UnmapError::OutOfMemory) => -ENOMEM,
         Err(_) => -EINVAL,
     }
 }
@@ -1800,8 +1804,7 @@ fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     while at < end {
         // Pages still in a snapshot, or of a stack still to grow, first.
         let t = cx.pt.translate(cx.mem, at).or_else(|| {
-            cx.pager
-                .page_in(&cx.pt, cx.mem, at, false)
+            (cx.pager.page_in(&cx.pt, cx.mem, at, false) == Paged::Done)
                 .then(|| cx.pt.translate(cx.mem, at))?
         });
         let Some(t) = t else {
@@ -2156,13 +2159,24 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     const BATCH: u64 = 64 * LARGE_PAGE_SIZE;
     let reserved = MMAP_BASE..cell.mmap_next;
     let present = |cx: &mut Context<'_, F, M, T, A, S>, at: u64| {
-        cx.pt.translate(cx.mem, at).is_some() || cx.pager.page_in(&cx.pt, cx.mem, at, false)
+        if cx.pt.translate(cx.mem, at).is_some() {
+            return Ok(true);
+        }
+        match cx.pager.page_in(&cx.pt, cx.mem, at, false) {
+            Paged::Done => Ok(true),
+            Paged::Nothing => Ok(false),
+            Paged::NoMemory(_) => Err(()),
+        }
     };
     let mut at = addr;
     while at < end {
-        if present(cx, at) {
-            at += FRAME_SIZE;
-            continue;
+        match present(cx, at) {
+            Ok(true) => {
+                at += FRAME_SIZE;
+                continue;
+            }
+            Ok(false) => {}
+            Err(()) => return -ENOMEM,
         }
         if !reserved.contains(&at) {
             return -ENOMEM;
@@ -2174,7 +2188,7 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
         // in one.
         let edge = cx.pager.wx().map_or(u64::MAX, |wx| wx.wiped_until(hole));
         let limit = end.min(cell.mmap_next).min(batch_end).min(edge);
-        while at < limit && !present(cx, at) {
+        while at < limit && present(cx, at) == Ok(false) {
             at += FRAME_SIZE;
         }
         if space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, hole, at - hole, flags).is_err()
@@ -2206,7 +2220,14 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     let pending = cx.pager.has_pending();
     let mut at = addr;
     while at < end {
-        if cx.pt.translate(cx.mem, at).is_none() && !cx.pager.page_in(&cx.pt, cx.mem, at, false) {
+        let found = match cx.pt.translate(cx.mem, at) {
+            Some(_) => Paged::Done,
+            None => cx.pager.page_in(&cx.pt, cx.mem, at, false),
+        };
+        if let Paged::NoMemory(_) = found {
+            return Err(-ENOMEM);
+        }
+        if found == Paged::Nothing {
             let hole_end = match pending {
                 true => at + FRAME_SIZE,
                 false => cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE),

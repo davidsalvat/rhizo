@@ -35,6 +35,15 @@ All of these requests exist, and the prototype used 1 to 3 and `freeze`. It did
 not try the second wait, nor `load module` on a cell frozen in place; the kernel's
 code takes any template there.
 
+**Between its start and the digest, the script prints nothing a wheel chose,
+except in an error that ends it** (decided by the coordinator). The host acts on
+the lines it reads, and a wheel chooses its files' names and text: a compiler's
+warning about a file with line breaks in its name printed a digest of the wheel's
+choice before the script's own, with no code of the wheel run. So the compiler's
+warnings are off, a file name that cannot be printed ends the script, and so does
+any error, in one escaped line. A builder's install keeps the same rule. On the
+host, a cell that ends before `warm` is a failed load, whatever it printed.
+
 **The digest is the cell's word here**, unlike in a build. When it is printed
 no package code has run, and the interpreter and script are the loading host's
 own. Compiling reads hostile sources, but whoever broke the compiler
