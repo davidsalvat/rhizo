@@ -1,0 +1,31 @@
+name: measure
+on:
+  push:
+    branches: [measure-522]
+permissions:
+  contents: read
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [with, without, look]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - name: Run
+        run: |
+          case ${{ matrix.what }} in
+            with) git apply measure/many.patch ;;
+            without) git apply measure/many.patch; git apply -R measure/lines.patch ;;
+            look) git apply measure/look.patch ;;
+          esac
+          for i in 1 2 3 4 5; do
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1 || true
+            echo "RUN $i ok $(grep -c '^ok$' log.txt) of $(grep -c '^test a_child_told\|^test endless' log.txt)"
+            grep -a "DBG\|FAIL gone\|^answer\|PANIC\|test result\|^error" log.txt | tail -12
+          done
