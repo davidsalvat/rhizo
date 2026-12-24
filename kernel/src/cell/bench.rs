@@ -385,6 +385,15 @@ fn benchmarks(console: &mut impl Console) {
                 rhizo_hal::ConsoleWriter(console),
                 "rhizo-wire tcp_rtt_ns={rtt} tcp_rtt_rules_ns={rules} tcp_rtt_budget_ns={budget}"
             );
+            // Timed runs have a card; those that count instructions, none.
+            if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+                && let Some(round) = fsync_busy()
+            {
+                let _ = writeln!(
+                    rhizo_hal::ConsoleWriter(console),
+                    "rhizo-volume-busy fsync_ns={round}"
+                );
+            }
         }
         Err(why) => {
             let _ = writeln!(
