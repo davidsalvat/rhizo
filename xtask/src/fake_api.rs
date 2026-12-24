@@ -42,6 +42,8 @@ pub struct State {
     log: Vec<(String, String, bool, bool)>,
     /// The next requests are answered with these statuses instead.
     pub failing: Vec<u16>,
+    /// Requests whose body contains this text wait until it is cleared.
+    pub hold: Option<String>,
 }
 
 /// Starts the fake on a free port of `addr` for `model`, taking API key
@@ -62,7 +64,8 @@ pub fn start(addr: &str, key: &str, model: &str) -> Result<(String, Arc<Mutex<St
     let shared = Arc::clone(&state);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            serve(stream, &shared);
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || serve(stream, &shared));
         }
     });
     Ok((url, state))
@@ -88,8 +91,16 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
-    let Ok(mut state) = state.lock() else {
-        return;
+    let text = String::from_utf8_lossy(&body);
+    let mut state = loop {
+        let Ok(state) = state.lock() else {
+            return;
+        };
+        if !state.hold.as_ref().is_some_and(|h| text.contains(h)) {
+            break state;
+        }
+        drop(state);
+        std::thread::sleep(std::time::Duration::from_millis(2));
     };
     let path = head.split(' ').nth(1).unwrap_or_default();
     let (status, kind, reply) = if let Some(query) = path.strip_prefix("/counts") {
