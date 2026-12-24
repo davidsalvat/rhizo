@@ -20,7 +20,7 @@ jobs:
           {
             lscpu | grep -i 'model name\|vendor'
             cat /sys/devices/system/cpu/vulnerabilities/spectre_v2
-            ls -l /dev/kvm 2>&1
+            [ -e /dev/kvm ] && echo kvm || echo "no kvm"
             gcc -O2 -Wall -o history tools-probe/history.c && ./history && ./history
           } 2>&1 | tee probe.txt
           echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"
