@@ -254,9 +254,15 @@ come first. Pending means waiting, or woken and not yet back in its call.
 - **The mark outlives the other threads.** The one that closed may end
   before the marked one enters the kernel, and leave the cell with one
   thread: that thread looks at its mark all the same.
-- **A handler that interrupts the call** clears its mark, as the call is
-  over: with `SA_RESTART` it is made afresh after the handler, on the file
-  the number names then. Linux does the same.
+- **A signal handler** never sees the mark. A signal that comes after it
+  waits for the call to end. A thread that faults before it makes its call
+  again (its code page is gone) enters its handler with the call over. A call
+  that a handler interrupted before the close is made afresh after it, with
+  `SA_RESTART`, on the file the number names then. Linux does the same.
+- **Calls with a directory's descriptor** (`openat` and its kind) end too,
+  even with an absolute path, where Linux does not use the number. They wait
+  only for a volume's disk. To tell them apart would mean reading the path in
+  another thread's call.
 - **Woken and not yet back** looks like a thread that computes: both are
   runnable. A thread that has not made its call yet must not be ended, as
   its call may rightly mean the new file. So a wake marks the thread, and

@@ -415,7 +415,6 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
 /// it.
 pub(super) fn made_again(cell: &mut Cell, arch: Arch, action: &signals::Action) {
     let t = cell.threads.current_mut();
-    t.wait = Wait::Ready;
     let Some(s) = cell.signals.as_deref_mut() else {
         return;
     };
