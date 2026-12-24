@@ -219,18 +219,6 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-shares switch_ns={}",
         switch_domains_ns()
     );
-    // The barrier between domains (design D9 of `contain-speculation`):
-    // a switch without it, within one domain, and what it adds to one.
-    let same = switch_ns(Host::new(), true);
-    crate::arch::speculation::set_barrier(false);
-    let without = switch_ns(Host::new(), false);
-    crate::arch::speculation::set_barrier(true);
-    let with = switch_ns(Host::new(), false);
-    let _ = writeln!(
-        rhizo_hal::ConsoleWriter(console),
-        "rhizo-barrier same_domain_ns={same} barrier_ns={}",
-        with.saturating_sub(without)
-    );
     let (cold, warm) = workload();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
@@ -267,6 +255,18 @@ fn benchmarks(console: &mut impl Console) {
         s[5],
         s[6],
         s[7]
+    );
+    // The barrier between domains (design D9 of `contain-speculation`):
+    // a switch without it, within one domain, and what it adds to one.
+    let same = switch_ns(Host::new(), true);
+    crate::arch::speculation::set_barrier(false);
+    let without = switch_ns(Host::new(), false);
+    crate::arch::speculation::set_barrier(true);
+    let with = switch_ns(Host::new(), false);
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-barrier same_domain_ns={same} barrier_ns={}",
+        with.saturating_sub(without)
     );
     // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
     // before the language runtimes for the AArch64 instruction counts.
