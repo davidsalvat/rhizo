@@ -378,9 +378,9 @@ fn registers_the_kernel_does_not_switch_trap() {
     assert!(open.is_empty(), "registers {open:?} are open to a cell");
 }
 
-/// Hostile: cells write a segment descriptor in memory of their own, where
-/// the local descriptor table a CPU starts with is, and load it in FS or in
-/// GS: each ends, on every CPU.
+/// Hostile: cells ask for memory where the local descriptor table a CPU
+/// starts with is, which is refused, and load a segment of that table in FS
+/// or in GS: each ends, on every CPU.
 #[cfg(target_arch = "x86_64")]
 fn a_cell_has_no_descriptor_table() {
     let mut host = Host::new();
