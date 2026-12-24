@@ -365,6 +365,10 @@ pub fn kpti() -> bool {
 /// `TTBR1_EL1`), and E0PD is set on every CPU by [`init_cpu`].
 pub fn init_kpti(_cpus: usize) {}
 
+/// Nothing to do on AArch64: no CPU says that its buffers leak
+/// (`Missing::clearing`).
+pub fn set_clearing(_on: bool) {}
+
 /// E0PD costs nothing and stays on: nothing to switch. Without it and
 /// CSV3, the kernel says that it is not protected.
 pub fn set_kpti(on: bool) {

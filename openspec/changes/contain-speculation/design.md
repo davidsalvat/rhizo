@@ -238,9 +238,11 @@ per-CPU data, which KPTI maps, right before `SWAPGS`. It changes only `ZF`,
 and both returns load the flags after it. The two idle loops run it before
 `HLT`, under the same flag.
 
-**How it is chosen.** One word of flags is read where KPTI's is today. When
-it is 0 the path is today's, to the instruction. CPUs that need more have
-entries of their own.
+**How it is chosen.** One word of flags is read where KPTI's was. When it
+is 0 the way back to a cell is the one from before, to the instruction. CPUs
+that need more have entries of their own: KPTI, clearing, or both. An idle
+CPU tests the same word before it halts: the only instructions this costs a
+CPU that needs none.
 
 **Affected, but clearing hidden.** On every AMD runner the bit that says the
 microcode clears is not shown. The kernel says
@@ -248,7 +250,9 @@ so and does not clear. `rhizo up` repeats it as in D2, in plain words: which
 problem the CPU has, that the hypervisor does not show the clearing, that a
 cell could read what another cell or the kernel left in the CPU's buffers,
 and the option. `rhizo up --clear-buffers` forces it: the host's choice, at
-boot, for the whole VM, which no cell sees or changes. Its help says that
+boot (`clear-buffers` on the kernel's command line), for the whole VM, which
+no cell sees or changes. The kernel then says that it clears, not that the
+clearing is missing. Its help says that
 its effect cannot be confirmed there, and the cost per call below.
 
 **Cost** of a bare system call, ns, forced on under nested KVM:
