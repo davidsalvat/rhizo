@@ -140,7 +140,7 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>
 /// [`read`] of a file. One that waits for a disk leaves in `thread` what it
 /// moved, and goes on from there when it is made again.
 #[inline(never)]
-fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
@@ -156,6 +156,9 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Ok(at) => at,
         Err(e) => return short(done, e),
     };
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return short(done, Error::NoMemory);
+    }
     // One copy per piece, file block to cell memory; a piece stays within
     // one cell page and one block, so a fault copies nothing of it. The page
     // is brought in after the copy, which may hold a volume's lock: taking
@@ -254,6 +257,9 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         Ok(at) => at,
         Err(e) => return short(done, e),
     };
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return short(done, Error::NoSpace); // as without memory for a block
+    }
     // One copy per piece, cell memory to file block (see `read`).
     let (mut waits, mut faults) = (false, 0);
     while done < len {

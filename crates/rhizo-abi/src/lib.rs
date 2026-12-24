@@ -206,16 +206,8 @@ impl Sys {
     /// Whether the call, one of those that [`Abi::handle`] asks about, may
     /// change the tables of the cell's files with arguments `a`: its files,
     /// its descriptors or their offsets.
-    fn changes_files(self, fs: &rhizo_fs::Fs, a: [u64; 6]) -> bool {
-        use rhizo_fs::Kind;
+    fn changes_files(self, a: [u64; 6]) -> bool {
         match self {
-            // The console and sockets are not in the tables.
-            Sys::Write | Sys::Writev | Sys::Read | Sys::Readv | Sys::Pread | Sys::Pwrite => {
-                !matches!(
-                    fs.kind(a[0] as u32),
-                    Ok(Kind::Console | Kind::Socket) | Err(_)
-                )
-            }
             Sys::Fcntl => a[1] != 3, // F_GETFL
             Sys::Ioctl => matches!(a[1], files::FIONBIO | files::FIOCLEX | files::FIONCLEX),
             _ => true,
@@ -761,13 +753,13 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     #[cold]
     #[inline(never)]
     fn without_tables(&mut self, sys: Sys, a: [u64; 6]) -> Option<i64> {
-        if !sys.changes_files(self.fs, a) || self.own_tables() {
+        if !sys.changes_files(a) || self.own_tables() {
             return None;
         }
         // As a write without memory for a block.
         let file = self.fs.kind(a[0] as u32) == Ok(rhizo_fs::Kind::File);
         Some(match sys {
-            Sys::Write | Sys::Writev | Sys::Pwrite | Sys::Ftruncate if file => -files::ENOSPC,
+            Sys::Ftruncate if file => -files::ENOSPC,
             _ => -ENOMEM,
         })
     }
@@ -1012,15 +1004,10 @@ impl Abi {
             // The first change after a copy of the cell was made. This is the
             // one list of the calls that may change the tables: others pay
             // nothing for it, and one missing here is caught below.
-            // `epoll_wait` asks once it has something to change.
+            // `epoll_wait` asks once it has something to change, and reads
+            // and writes once they know that it is no socket.
             Some(
-                sys @ (Sys::Write
-                | Sys::Writev
-                | Sys::Read
-                | Sys::Readv
-                | Sys::Pread
-                | Sys::Pwrite
-                | Sys::Openat
+                sys @ (Sys::Openat
                 | Sys::Open
                 | Sys::Close
                 | Sys::Lseek
@@ -1057,11 +1044,7 @@ impl Abi {
             ) if cx.fs.is_shared()
                 && let Some(refused) = cx.without_tables(sys, a) =>
             {
-                // One made again after it moved bytes returns their count.
-                match core::mem::take(&mut cell.threads.current_mut().done) {
-                    0 => refused,
-                    moved => moved.into(),
-                }
+                refused
             }
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {

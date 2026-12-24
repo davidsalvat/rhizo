@@ -131,6 +131,9 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Serv
     if len == 0 {
         return 0;
     }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
+    }
     let (mut done, mut faulted) = (0u64, false);
     let got = cx.copying(|cx| {
         let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
@@ -161,6 +164,9 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     if len == 0 {
         return 0;
     }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
+    }
     let n = len.min(rhizo_fs::PIPE_CAP as u64) as usize;
     // Pipe data lives in the kernel heap, and was counted with the pipe
     // (`PIPE_BYTES`).
@@ -179,7 +185,7 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     })
 }
 
-pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -187,6 +193,9 @@ pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 ) -> i64 {
     if len < 8 {
         return -EINVAL;
+    }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
     }
     match cx.fs.read_event(fd) {
         Ok(value) => match put(cx, addr, &value.to_le_bytes()) {
@@ -201,7 +210,7 @@ pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
 }
 
-pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -213,6 +222,9 @@ pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     let mut value = [0u8; 8];
     if cx.read(addr, &mut value).is_err() {
         return -EFAULT;
+    }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
     }
     match cx.fs.write_event(fd, u64::from_le_bytes(value)) {
         Ok(()) => 8,
