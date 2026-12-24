@@ -22,6 +22,8 @@
 //!   ten seconds; prints `D` if it was ever denied, then the last
 //!   attempt's letter and a newline (a cell whose egress opens once its
 //!   network budget is set, decision 5 of `add-budgets-v2`).
+//! - `asked ADDR:PORT`: connects to ADDR:PORT, prints the letter and
+//!   sleeps; again each time the host wakes it, and in each copy of it;
 //! - `silent ADDR:PORT`: connects to an address nobody answers at, without
 //!   blocking and then blocking, checks that each call says what Linux
 //!   says (numbers taken there), prints `timed out`, `blocking` and
@@ -211,6 +213,13 @@ fn main() -> i32 {
             &address(arg(3).unwrap_or_default()),
         );
         return 0;
+    }
+    if arg(1) == Some(b"asked") {
+        let addr = address(arg(2).unwrap_or_default());
+        loop {
+            print(&[try_connect(&addr)]);
+            sleep_ns(3_600_000_000_000);
+        }
     }
     if arg(1) == Some(b"until") {
         until(&address(arg(2).unwrap_or_default()));

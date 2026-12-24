@@ -921,6 +921,7 @@ impl Tables {
             rhizo,
             dropped: Vec::new(),
             kept_sockets,
+            free: None,
             views: (!views.mounts.is_empty() || !views.detached.is_empty())
                 .then(|| Box::new(views)),
 
