@@ -7,17 +7,18 @@ on:
 permissions:
   contents: read
 jobs:
-  # 5.3 and 5.4: main, the clearing off, and forced, in turns.
-  verw:
+  # 7.1 again, after main came in: `resume_us`, 6 rounds.
+  resume:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3]
+        n: [4, 5, 6]
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: generic-host-calls
           fetch-depth: 0
       - uses: ./.github/actions/setup
         with:
@@ -26,13 +27,8 @@ jobs:
       - run: |
           grep -m1 'model name' /proc/cpuinfo
           git worktree add ../before "$(git merge-base HEAD origin/main)"
-          git worktree add ../forced HEAD
-          # Clears whatever the CPU says, for its cost on every class.
-          sed -i 's/if missing.clearing && clear_buffers {/if missing.clearing || !clear_buffers {/' ../forced/kernel/src/cell.rs
-          git -C ../forced diff --stat
-          if git -C ../forced diff --quiet; then exit 1; fi
-          for r in 1 2 3; do
-            for d in before after forced; do
+          for r in 1 2 3 4 5 6; do
+            for d in before after; do
               if [ $d = after ]; then w=.; else w=../$d; fi
               (cd $w && cargo xtask --arch x86_64 bench --env ci --vmm qemu-microvm --no-reference --no-icount --output "$GITHUB_WORKSPACE/$d-$r.json") > $d-$r.log 2>&1 || tail -30 $d-$r.log
             done
@@ -41,5 +37,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: verw-${{ matrix.n }}
+          name: pair-${{ matrix.n }}
           path: "*-?.json"
