@@ -16,6 +16,7 @@ mod pages;
 mod poll;
 mod signals;
 mod sockets;
+mod streams;
 mod threads;
 
 pub use exec::{ExecError, exec};
@@ -926,27 +927,33 @@ impl Abi {
             // Sockets belong to the cell's own network (design D5 of
             // `add-cell-hierarchy`).
             Some(Sys::Socket) => {
-                self.with_ports(cell, cx, |cx| sockets::socket(cx, a[0], a[1], a[2]))
+                self.with_ports(cell, cx, |cx, _| sockets::socket(cx, a[0], a[1], a[2]))
             }
-            Some(Sys::Socketpair) => self.with_ports(cell, cx, |cx| sockets::socketpair(cx, a)),
-            Some(Sys::Bind) => self.with_ports(cell, cx, |cx| sockets::bind(cx, a[0], a[1], a[2])),
-            Some(Sys::Listen) => self.with_ports(cell, cx, |cx| sockets::listen(cx, a[0], a[1])),
+            Some(Sys::Socketpair) => self.with_ports(cell, cx, |cx, _| sockets::socketpair(cx, a)),
+            Some(Sys::Bind) => {
+                self.with_ports(cell, cx, |cx, _| sockets::bind(cx, a[0], a[1], a[2]))
+            }
+            Some(Sys::Listen) => self.with_ports(cell, cx, |cx, _| sockets::listen(cx, a[0], a[1])),
             Some(Sys::Accept) => sockets::accept(cx, a[0], a[1], a[2], 0),
             Some(Sys::Accept4) => sockets::accept(cx, a[0], a[1], a[2], a[3]),
             Some(Sys::Connect) => {
                 let id = cell.id;
-                self.with_ports(cell, cx, |cx| sockets::connect(cx, id, a[0], a[1], a[2]))
+                self.with_ports(cell, cx, |cx, _| sockets::connect(cx, id, a[0], a[1], a[2]))
             }
             Some(Sys::Getsockname) => sockets::name(cx, a[0], a[1], a[2], false),
             Some(Sys::Getpeername) => sockets::name(cx, a[0], a[1], a[2], true),
-            Some(Sys::Sendto) => match self.with_ports(cell, cx, |cx| sockets::sendto(cx, a)) {
-                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[3]),
-                r => r,
-            },
+            Some(Sys::Sendto) => {
+                match self.with_ports(cell, cx, |cx, done| sockets::sendto(cx, a, done)) {
+                    EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[3]),
+                    r => r,
+                }
+            }
             Some(Sys::Recvfrom) => sockets::recvfrom(cx, a),
             Some(Sys::Sendmsg) => {
                 let id = cell.id;
-                match self.with_ports(cell, cx, |cx| sockets::sendmsg(cx, id, a[0], a[1], a[2])) {
+                match self.with_ports(cell, cx, |cx, done| {
+                    sockets::sendmsg(cx, id, a[0], a[1], a[2], done)
+                }) {
                     EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[2]),
                     r => r,
                 }
@@ -1203,12 +1210,12 @@ impl Abi {
     /// Runs `call`, a socket call that may make a socket or bind an
     /// ephemeral port, with the cell's own network and ports entered into
     /// the sockets (design D2 of `close-cross-cell-leaks`, D5 of
-    /// `add-cell-hierarchy`).
+    /// `add-cell-hierarchy`), and the count its thread keeps.
     fn with_ports<'c, F, M, T, A: Frames, S: Services>(
         &mut self,
         cell: &mut Cell,
         cx: &mut Context<'c, F, M, T, A, S>,
-        call: impl FnOnce(&mut Context<'c, F, M, T, A, S>) -> i64,
+        call: impl FnOnce(&mut Context<'c, F, M, T, A, S>, &mut u32) -> i64,
     ) -> i64 {
         // A cell with a memory limit is in a reserved domain, whose sockets
         // were admitted (design D4 of `add-cell-hierarchy`).
@@ -1220,7 +1227,7 @@ impl Abi {
             ..Ports::new(cell.id)
         };
         cx.net.net().enter(ports);
-        let result = call(cx);
+        let result = call(cx, &mut cell.threads.current_mut().done);
         let ports = cx.net.net().leave();
         self.next_port = ports.map_or(0, |p| p.next);
         // A cell that reached the network card may hold a secret from
@@ -1243,8 +1250,8 @@ impl Abi {
     }
 }
 
-/// `writev`, or `readv` with `read`; made again after a wait for a disk, it
-/// skips the bytes `thread` already moved.
+/// `writev`, or `readv` with `read`; made again after a wait, it skips the
+/// bytes `thread` already moved.
 fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
@@ -1256,6 +1263,9 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 ) -> i64 {
     if count > 1024 {
         return -EINVAL;
+    }
+    if !read && count != 0 && streams::is_stream(cx, fd) {
+        return write_stream(cx, thread, fd, iov, count);
     }
     let mut skip = u64::from(core::mem::take(&mut thread.done));
     let mut total = skip as i64;
@@ -1293,6 +1303,22 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         }
     }
     total
+}
+
+/// [`writev`] to a pipe or a stream socket: one write of all the buffers.
+#[inline(never)]
+fn write_stream<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    fd: u64,
+    iov: u64,
+    count: u64,
+) -> i64 {
+    match sockets::read_iov(cx, iov, count) {
+        Ok(iov) => streams::go_on(cx, &mut thread.done, fd, &iov, 0, 0),
+        Err(_) if thread.done != 0 => core::mem::take(&mut thread.done).into(),
+        Err(e) => e,
+    }
 }
 
 fn user_rw() -> PageFlags {
@@ -2130,6 +2156,8 @@ mod chan_tests;
 mod hostile;
 #[cfg(test)]
 mod net_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

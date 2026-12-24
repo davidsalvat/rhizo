@@ -678,7 +678,11 @@ pub(crate) fn broken_pipe<F, M, T, A: Frames, S: Services>(
     fd: u64,
     flags: u64,
 ) -> Outcome {
-    cell.regs_mut().gpr[0] = (-EPIPE) as u64;
+    // The count, if the write moved bytes before its pipe broke.
+    cell.regs_mut().gpr[0] = match core::mem::take(&mut cell.threads.current_mut().done) {
+        0 => (-EPIPE) as u64,
+        done => done.into(),
+    };
     let fd = fd as u32;
     let stream = match cx.fs.kind(fd) {
         Ok(Kind::Pipe) => true,

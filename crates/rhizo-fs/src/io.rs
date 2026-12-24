@@ -447,7 +447,28 @@ impl Tables {
     /// Writes a pipe: as many bytes as fit (a write of at most
     /// [`PIPE_BUF`] bytes whole or not at all); `Again` if none fit, `Pipe`
     /// once every read end is closed.
+    #[inline(always)]
     pub fn write_pipe(&mut self, fd: Fd, bytes: &[u8]) -> Result<usize> {
+        let (i, room) = self.room_of(fd)?;
+        if room == 0 || (bytes.len() <= PIPE_BUF && room < bytes.len()) {
+            return Err(Error::Again);
+        }
+        let n = room.min(bytes.len());
+        if let Object::Pipe { data, .. } = self.object_mut(i) {
+            data.extend(&bytes[..n]);
+        }
+        self.changes += 1;
+        Ok(n)
+    }
+
+    /// Bytes a write to pipe `fd` has room for; `Pipe` once every read end
+    /// is closed.
+    pub fn pipe_room(&self, fd: Fd) -> Result<usize> {
+        self.room_of(fd).map(|(_, room)| room)
+    }
+
+    #[inline(always)]
+    fn room_of(&self, fd: Fd) -> Result<(u32, usize)> {
         let (i, write) = self.pipe_of(fd)?;
         if !write {
             return Err(Error::BadFd);
@@ -458,16 +479,7 @@ impl Tables {
         if *readers == 0 {
             return Err(Error::Pipe);
         }
-        let room = PIPE_CAP - data.len();
-        if room == 0 || (bytes.len() <= PIPE_BUF && room < bytes.len()) {
-            return Err(Error::Again);
-        }
-        let n = room.min(bytes.len());
-        if let Object::Pipe { data, .. } = self.object_mut(i) {
-            data.extend(&bytes[..n]);
-        }
-        self.changes += 1;
-        Ok(n)
+        Ok((i, PIPE_CAP - data.len()))
     }
 
     fn event_of(&self, fd: Fd) -> Result<u32> {

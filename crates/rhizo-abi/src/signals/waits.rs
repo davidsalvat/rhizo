@@ -361,6 +361,8 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
                 };
                 match wait {
                     _ if action.handler == SIG_DFL => None,
+                    // Its count is its result, once the handler runs.
+                    Wait::Io { .. } if t.done != 0 => None,
                     Wait::Io { .. }
                         if action.flags & SA_RESTART != 0
                             && restarts(arch, call_number(arch, &t.regs)) =>

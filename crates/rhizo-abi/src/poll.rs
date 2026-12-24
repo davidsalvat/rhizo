@@ -151,28 +151,35 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
 }
 
+#[inline(never)] // its buffer is on the stack
 pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
     len: u64,
+    done: &mut u32,
 ) -> i64 {
+    // Only a longer write can be part done.
+    if *done != 0 || len > rhizo_fs::PIPE_BUF as u64 {
+        return streams::go_on(cx, done, fd.into(), &[(addr, len)], 0, 0);
+    }
     if len == 0 {
         return 0;
     }
-    let n = len.min(rhizo_fs::PIPE_CAP as u64) as usize;
     // Pipe data lives in the kernel heap, and was counted with the pipe
     // (`PIPE_BYTES`).
-    if !cx.has_counted(n as u64) {
+    if !cx.has_counted(len) {
         return -ENOBUFS;
     }
-    with_user_bytes(cx, addr, n, |cx, bytes| match cx.fs.write_pipe(fd, bytes) {
-        Ok(n) => n as i64,
-        Err(Error::Again) => {
-            let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
-            would_wait(cx, nonblocking, None)
+    with_user_bytes(cx, addr, len as usize, |cx, bytes| {
+        match cx.fs.write_pipe(fd, bytes) {
+            Ok(n) => n as i64,
+            Err(Error::Again) => {
+                let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+                would_wait(cx, nonblocking, None)
+            }
+            Err(e) => err(e),
         }
-        Err(e) => err(e),
     })
 }
 
