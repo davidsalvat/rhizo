@@ -393,6 +393,17 @@ pub(crate) struct Views {
     pub(crate) disk: Option<Box<store::commit::Disk>>,
 }
 
+impl Views {
+    /// Bytes a copy of it takes.
+    pub(crate) fn size(&self) -> u64 {
+        (size_of::<Self>()
+            + size_of_val(&self.mounts[..])
+            + size_of_val(&self.open[..])
+            + size_of_val(&self.detached[..])
+            + size_of_val(&self.reopen[..])) as u64
+    }
+}
+
 impl Clone for Views {
     /// Shares the live views; a volume that is the cell's alone is copied,
     /// as its other files are.
@@ -490,10 +501,11 @@ impl Fs {
     /// go on sharing theirs.
     pub fn keep_own(&mut self, volume: &Volume, last: &mut Option<(Fs, Fs)>) -> Result<Parked> {
         if let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) {
-            *self = after.clone();
+            // Its names stay counted, or to count, as they were.
+            self.tables = after.tables.clone();
             return Ok(Parked(Vec::new()));
         }
-        let before = (Arc::strong_count(&self.0) > 1).then(|| self.clone());
+        let before = (Arc::strong_count(&self.tables) > 1).then(|| self.clone());
         let open = (**self).keep_own(volume)?;
         if let Some(before) = before {
             *last = Some((before, self.clone()));
@@ -1069,7 +1081,7 @@ impl Tables {
             return Err(Error::NoSpace);
         }
         if there.is_some() {
-            self.unlink(None, at, true)?;
+            self.unasked(|t| t.unlink(None, at, true))?;
         }
         // Numbers first, then the records, directories renumbered.
         let mut numbers = Vec::with_capacity(view.0.len());

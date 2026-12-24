@@ -6,6 +6,8 @@ use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "cells")]
+use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::frames::FrameAllocator;
 use rhizo_mm::paging::{MapError, PageFlags, PageSize, PageTable, Translation, UnmapError};
@@ -332,6 +334,52 @@ pub fn free_for_cells() -> u64 {
 pub fn cells_may_take(bytes: u64) -> bool {
     with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
         .unwrap_or(false)
+}
+
+/// Frames each CPU holds in [`RESERVE`] for a copy it is making
+/// ([`set_aside`]), less those the kernel heap took for it since.
+#[cfg(feature = "cells")]
+static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Sets `bytes` aside in [`RESERVE`] if cells may take them
+/// ([`cells_may_take`]), under one hold of the allocator's lock, and
+/// `counted` more, which a memory limit has set aside already for a cell
+/// that is about to count them: no other CPU sees them free, until this one
+/// takes them for its heap or calls [`release_aside`]. One at a time on a
+/// CPU.
+#[cfg(feature = "cells")]
+pub fn set_aside(bytes: u64, counted: u64) -> bool {
+    let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
+    with_frames(|f| {
+        let fits = bytes == 0 || f.free_frames() as u64 >= kept_frames(f) + bytes;
+        if fits {
+            RESERVE.hold(bytes + counted);
+            ASIDE[cpu::index()].store(bytes + counted, Ordering::Relaxed);
+        }
+        fits
+    })
+    .unwrap_or(false)
+}
+
+/// The copy this CPU [set memory aside](set_aside) for is made, or not:
+/// what it did not take goes back.
+#[cfg(feature = "cells")]
+pub fn release_aside() {
+    RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+}
+
+/// The kernel heap took `count` frames, with the allocator's lock held:
+/// those set aside for the copy this CPU is making are no longer counted
+/// twice, taken and set aside.
+#[cfg(feature = "cells")]
+pub fn heap_took(count: usize) {
+    let aside = &ASIDE[cpu::index()];
+    let held = aside.load(Ordering::Relaxed);
+    if held > 0 {
+        let taken = held.min(count as u64);
+        aside.store(held - taken, Ordering::Relaxed);
+        RESERVE.release(taken);
+    }
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a

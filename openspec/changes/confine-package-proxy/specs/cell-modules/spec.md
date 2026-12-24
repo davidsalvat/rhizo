@@ -2,13 +2,14 @@
 
 ### Requirement: The package proxy is confined
 The package proxy SHALL run in a process of its own that, before it reads
-from a builder or an index, gives up every file but its cache, every other
-program and process, its terminal, and every way to open a connection. It
-SHALL NOT hold or be able to open the control socket, the audit log or the
-operator's keys, and SHALL end when the process that started it ends.
+from a builder or an index, gives up opening any file but its cache's, every
+other program and process, its terminal, and every way to open a connection.
+It SHALL NOT hold or be able to open the control socket, the audit log or the
+operator's keys, nor be able to leave a process behind, and SHALL end when the
+process that started it ends or the build does.
 
 #### Scenario: The proxy tries what it does not need
-- **WHEN** code inside the proxy's process opens the operator's home, makes a file there readable to others, connects to the control socket or to another host, sends a datagram, signals its parent or starts a program
+- **WHEN** code inside the proxy's process opens the operator's home, makes a file there readable to others, connects to the control socket or to another host, sends a datagram, signals its parent, starts a program or copies itself into another process
 - **THEN** each is refused, and serving a pinned file still works
 
 #### Scenario: The process that started it is killed

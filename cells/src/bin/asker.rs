@@ -81,6 +81,9 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
+//!   E`), sleeps until the host wakes it, adds the same once more (`again
+//!   0 P`), prints `done` and sleeps until it is ended.
 //! - `files` (task 1.5 of `add-cell-modules`): adds the file-only module
 //!   `words` (`add 0 0`), prints `read M` of its `hello.txt` under
 //!   `/opt/modules/words`, `write E` for opening it to write and `create
@@ -195,7 +198,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 11;
+const VERSION: u8 = 12;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -776,6 +779,7 @@ fn spin_for(round: u8) -> i32 {
 /// With room for two children, which end by themselves at about the same
 /// time: asks in one go for the promotion of both and for the next two. A
 /// promotion refused, as the child is gone, leaves room for one of these.
+/// Waits for good once one was promoted, having told how many were.
 fn refill() -> i32 {
     let k = kernel_now();
     let label = |n: u8| [b'c', b'0' + n / 10, b'0' + n % 10];
@@ -794,6 +798,7 @@ fn refill() -> i32 {
     };
     let mut took = 0;
     let mut since = rhizo_cells::now_ns();
+    let mut promoted = 0;
     (0..2).for_each(spawn);
     for round in 0..24u8 {
         // The answers to the promotions and to the spawns; none in a new
@@ -817,12 +822,19 @@ fn refill() -> i32 {
             _ => e[..2].iter().filter(|&&e| gone(e)).count(),
         };
         let made = e[2..].iter().filter(|&&e| e == 0).count();
-        if made != room || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
+        // One more is made only if the first of them is gone already: it
+        // ended between two of the host's looks.
+        let more = made > room && {
+            promote(&label(2 * round));
+            !gone(errno_of(&reply_frame(k).1))
+        };
+        if made < room || more || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
             line(b"FAIL gone children", room as isize);
             e.iter().for_each(|&e| line(b"answer", e));
             return 1;
         }
         if room < 2 {
+            promoted = 2 - room;
             break; // the room of the one promoted went with it
         }
         let now = rhizo_cells::now_ns();
@@ -833,7 +845,8 @@ fn refill() -> i32 {
         (first..first + 2).for_each(|n| promote(&label(n)));
         (first + 2..first + 4).for_each(spawn);
     }
-    print(b"done\n");
+    line(b"promoted", promoted as isize);
+    reply_frame(k);
     0
 }
 
@@ -1061,7 +1074,7 @@ fn modules() -> i32 {
 /// Reads one approval request on `fd`: its number, and prints `asked M V
 /// L C`.
 fn asked(fd: usize) -> u32 {
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 512];
     let n = syscall(
         nr::READ,
         [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
@@ -1433,6 +1446,17 @@ fn root() -> i32 {
     }
 }
 
+fn twice() -> i32 {
+    let k = open_kernel();
+    done(k, b"first", ADD, add(b"net", b"", b"n").get());
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    done(k, b"again", ADD, add(b"net", b"", b"n").get());
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn child_each_wake() -> i32 {
     let k = kernel_now();
     let mut round: u32 = 0;
@@ -1535,6 +1559,7 @@ fn main() -> i32 {
         Some(b"asks") => asks(),
         Some(b"once") => once(),
         Some(b"root") => root(),
+        Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
         Some(b"files") => files(),
         Some(b"requester") => requester(),

@@ -649,8 +649,8 @@ pub(super) fn switch_ns(host: Host) -> u64 {
 }
 
 /// [`switch_ns`] between cells with the same thread pointer, not 0, as
-/// copies of one template have: on x86_64 it is written on every switch
-/// (design D3 of `cheaper-register-reset`).
+/// copies of one template and two runs of one program have: on x86_64 it is
+/// written on every switch (design D3 of `cheaper-register-reset`).
 pub(super) fn switch_same_pointer_ns() -> u64 {
     yields_ns(Host::new(), &[b"yielder", b"pointer"])
 }

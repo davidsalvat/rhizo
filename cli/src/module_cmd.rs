@@ -6,7 +6,7 @@
 use crate::args::Module;
 use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
-use crate::module::{self, Signature, Trust, Value};
+use crate::module::{self, Contents, Signature, Trust, Value};
 use crate::state::Dir;
 use rhizo_control::cell::lockfiles_left;
 use rhizo_control::{Body, ModuleInfo, Placement, Request};
@@ -202,9 +202,15 @@ fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Resu
     let loaded = table(&mut client)?;
     let arch = client.info.arch.clone();
     let a = module::admit(&bytes, sig.as_deref(), trust.as_ref(), &arch, &loaded).map_err(at)?;
+    let Contents::Snapshot(snapshot) = a.contents else {
+        // Task 1.3 of `warm-up-at-load`.
+        return Err(at(
+            "it holds wheels, which this `rhizo` cannot load yet".into()
+        ));
+    };
     let reply = crate::send_load(
         &mut client,
-        a.snapshot.to_vec(),
+        snapshot.to_vec(),
         true,
         Placement::root(),
         Vec::new(),
@@ -569,7 +575,7 @@ mod tests {
     fn module_check_names_revoked_and_expiring_modules() {
         let (sk, pk, num) = pair(7, 0x1122_3344_5566_7788);
         let (other, _, other_num) = pair(9, 42);
-        let file = ModuleFile::build(b"snapshot", &manifest(None));
+        let file = ModuleFile::build(&Contents::Snapshot(b"snapshot"), &manifest(None));
         let good = sign(&sk, num, &file, "numpy@2.1.3 timestamp:1000");
         let bad = sign(&other, other_num, &file, "numpy@2.1.3 timestamp:1000");
         let revoked = module::digest(b"a bad module");

@@ -71,6 +71,14 @@ impl Services for KernelServices<'_> {
         cells_may_take(bytes)
     }
 
+    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool {
+        set_aside(bytes, counted)
+    }
+
+    fn release(&mut self) {
+        memory::release_aside();
+    }
+
     fn make_room(&mut self) {
         closing_gives_way(0);
     }

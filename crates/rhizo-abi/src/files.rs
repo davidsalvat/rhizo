@@ -23,7 +23,7 @@ const O_DSYNC: u64 = 0x1000;
 const O_SYNC: u64 = 0x10_1000;
 const PATH_MAX: usize = 4096;
 const ERANGE: i64 = 34;
-const ENOSPC: i64 = 28;
+pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
 /// side): asked of [`Services::can_store`] before one is made, so names
 /// count against memory like file data (spec `isolation`).
@@ -113,7 +113,7 @@ fn moved(thread: &mut Thread) -> i64 {
 }
 
 /// `read`/`pread64` (with `offset`) and the reading half of `readv`.
-pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u64,
@@ -140,7 +140,7 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 /// [`read`] of a file. One that waits for a disk leaves in `thread` what it
 /// moved, and goes on from there when it is made again.
 #[inline(never)]
-fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
@@ -156,6 +156,9 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Ok(at) => at,
         Err(e) => return short(done, e),
     };
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return short(done, Error::NoMemory);
+    }
     // One copy per piece, file block to cell memory; a piece stays within
     // one cell page and one block, so a fault copies nothing of it. The page
     // is brought in after the copy, which may hold a volume's lock: taking
@@ -171,7 +174,11 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         match got {
             Ok(Some(0)) => break,
             Ok(Some(got)) => (done, faults) = (done + got as u64, 0),
-            Ok(None) if faults < FAULTS_MAX && cx.pager.page_in(pt, mem, at, true) => faults += 1,
+            Ok(None)
+                if faults < FAULTS_MAX && cx.pager.page_in(pt, mem, at, true) == Paged::Done =>
+            {
+                faults += 1
+            }
             Err(Error::Wait) => {
                 waits = true;
                 break;
@@ -254,6 +261,9 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         Ok(at) => at,
         Err(e) => return short(done, e),
     };
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return short(done, Error::NoSpace); // as without memory for a block
+    }
     // One copy per piece, cell memory to file block (see `read`).
     let (mut waits, mut faults) = (false, 0);
     while done < len {
@@ -274,14 +284,19 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
             }
             break;
         }
-        let (pt, mem) = (&cx.pt, &mut *cx.mem);
-        let wrote = cx.fs.write_with(fd, start.wrapping_add(done), n, |dst| {
-            memory::copy_from(pt, mem, at, dst).is_ok()
+        let wrote = cx.copying(|cx| {
+            let (pt, mem) = (&cx.pt, &mut *cx.mem);
+            cx.fs.write_with(fd, start.wrapping_add(done), n, |dst| {
+                memory::copy_from(pt, mem, at, dst).is_ok()
+            })
         });
         cx.settle(most, before);
         match wrote {
             Ok(Some(n)) => (done, faults) = (done + n as u64, 0),
-            Ok(None) if faults < FAULTS_MAX && cx.pager.page_in(&cx.pt, cx.mem, at, false) => {
+            Ok(None)
+                if faults < FAULTS_MAX
+                    && cx.pager.page_in(&cx.pt, cx.mem, at, false) == Paged::Done =>
+            {
                 faults += 1;
                 // Another cell may have appended to the file meanwhile.
                 if done == 0
@@ -296,6 +311,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
             }
             Ok(None) if done == 0 => return -EFAULT,
             Ok(None) => break,
+            Err(Error::NoMemory) if done == 0 => return -ENOSPC,
             Err(e) if done == 0 => return err(e),
             Err(_) => break,
         }
@@ -415,7 +431,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
             return Err(-ENOSPC);
         }
         let kept = (flags & (O_ACCMODE | O_APPEND | O_SYNC | O_PATH)) as u32;
-        let opened = cx.fs.open(dir, &name, how, kept);
+        let opened = cx.copying(|cx| cx.fs.open(dir, &name, how, kept));
         cx.settle(most, before);
         let fd = match opened {
             Ok(fd) => fd,
@@ -516,7 +532,7 @@ pub(crate) fn close<F, M, T, A: Frames, S: Services>(
     fd: u64,
 ) -> i64 {
     let before = cx.held();
-    let closed = cx.fs.close(fd as u32);
+    let closed = cx.copying(|cx| cx.fs.close(fd as u32));
     cx.settle(0, before);
     match closed {
         Ok(()) => 0,
@@ -564,10 +580,12 @@ pub(crate) fn ftruncate<F, M, T, A: Frames, S: Services>(
         Err(e) => err(e),
         Ok(Kind::File) if (len as i64) >= 0 => {
             let before = cx.held();
-            let cut = cx.fs.truncate(fd as u32, len);
+            let cut = cx.copying(|cx| cx.fs.truncate(fd as u32, len));
             cx.settle(0, before);
             match cut {
                 Ok(()) => 0,
+                // As a write without memory.
+                Err(Error::NoMemory) => -ENOSPC,
                 Err(e) => err(e),
             }
         }
@@ -606,7 +624,7 @@ pub(crate) fn dup<F, M, T, A: Frames, S: Services>(
     }
     // `dup2` may close what `min` held.
     let before = cx.held();
-    let duped = cx.fs.dup(fd as u32, min as u32, exact, cloexec);
+    let duped = cx.copying(|cx| cx.fs.dup(fd as u32, min as u32, exact, cloexec));
     cx.settle(0, before);
     match duped {
         Ok(new) => new as i64,
@@ -626,6 +644,11 @@ pub(crate) fn dup3<F, M, T, A: Frames, S: Services>(
     dup(cx, old, new, true, flags != 0)
 }
 
+/// The `ioctl` requests known, all on a descriptor's flags.
+pub(crate) const FIONBIO: u64 = 0x5421;
+pub(crate) const FIONCLEX: u64 = 0x5450;
+pub(crate) const FIOCLEX: u64 = 0x5451;
+
 /// `ioctl`: the generic descriptor requests (the same numbers on both
 /// architectures) that CPython's sockets and `os.set_inheritable` make:
 /// `FIONBIO` (non-blocking mode, as `F_SETFL` with `O_NONBLOCK`), `FIOCLEX`
@@ -637,9 +660,6 @@ pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     request: u64,
     arg: u64,
 ) -> i64 {
-    const FIONBIO: u64 = 0x5421;
-    const FIONCLEX: u64 = 0x5450;
-    const FIOCLEX: u64 = 0x5451;
     let fd32 = fd as u32;
     let done = |r: Result<(), Error>| r.map_or_else(err, |()| 0);
     if cx.fs.kind(fd32) == Ok(Kind::Handle) {
@@ -931,7 +951,7 @@ pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
         if !cx.store(NAME_BYTES) {
             return Err(-ENOSPC);
         }
-        let made = cx.fs.mkdir(dir, &name);
+        let made = cx.copying(|cx| cx.fs.mkdir(dir, &name));
         cx.settle(NAME_BYTES, before);
         made.map_err(err)?;
         Ok(0)
@@ -953,7 +973,7 @@ pub(crate) fn unlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
         let dir = dirfd(dir)?;
         let name = path(cx, addr)?;
         let before = cx.held();
-        let gone = cx.fs.unlink(dir, &name, flags & AT_REMOVEDIR != 0);
+        let gone = cx.copying(|cx| cx.fs.unlink(dir, &name, flags & AT_REMOVEDIR != 0));
         cx.settle(0, before);
         gone.map_err(err)?;
         // A cell handle unlinked from `/run/rhizo/cell/` (design D9 of
@@ -982,10 +1002,10 @@ pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
         if !cx.store(NAME_BYTES) {
             return Err(-ENOSPC);
         }
-        let moved = match flags {
+        let moved = cx.copying(|cx| match flags {
             0 => cx.fs.rename(from_dir, &from, to_dir, &to),
             _ => cx.fs.rename_new(from_dir, &from, to_dir, &to),
-        };
+        });
         cx.settle(NAME_BYTES, before);
         moved.map_err(err)?;
         Ok(0)
