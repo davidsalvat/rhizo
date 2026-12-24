@@ -104,27 +104,32 @@ ask for the CPU at any piece.
 
 ## D2. Progress, signals and snapshots
 
-`Thread::done` holds the progress: bytes, or 2 MiB units of address space
-for memory calls, which stop only at a 2 MiB boundary.
+`Thread::done` holds the progress. Two kinds of call use it:
+
+- **Calls that count bytes** (`read`, `write` and their variants,
+  `getrandom`, the console): the bytes moved, as blocking and volume writes
+  have it today.
+- **Memory calls**: 2 MiB units of address space done, as they stop only at
+  a 2 MiB boundary, with **bit 31** set. Counts end at `0x7fff_f000`, so the
+  bit is free. A memory call goes on only from a value with the bit; any
+  other it takes as 0.
 
 **Signals.** Today a signal turns `done` into the result of the call. That
 is right for a write that waits, and wrong here: Linux does not end a
 `munmap` or a `read` of a file at a signal, and a number of pages is no
-result. So bit 31 marks a call that goes on by itself; counts end at
-`0x7fff_f000`, so it is free. While it is set:
+result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
-- any other waits for the end of the call, as it does today.
+- any other leaves a thread that is *runnable* with progress to go on. When
+  the call ends, the handler runs. If the call comes to wait, for room or a
+  disk, the signal ends it there with its count, as it does today.
 
-A call that also waits for a disk keeps its present behavior while it
-waits: its count is not marked then.
-
-**Snapshots: no new format version.** The mark never leaves memory. When a
-cell is suspended between two pieces:
+**Snapshots: no new format version.** Bits 30 and 31 never leave memory.
+When a cell is suspended between two pieces:
 
 | Call | In the snapshot | Why it is right |
 |---|---|---|
-| `read`, `write` and the like | the count, unmarked | A runnable thread with a count goes on from it, as after a volume's wait. Loading marks it again: runnable and not 0 |
+| `read`, `write` and the like | the count | A runnable thread with a count goes on from it, as after a volume's wait |
 | `getrandom` | nothing: made again from its start | the bytes are random either way |
 | `munmap`, `mprotect` | the same | What is done is a hole, or has its new permission. Doing it again changes nothing, and other threads map in between only after a load, which is the order "their call, then this one" |
 | `mmap` with `MAP_FIXED` | the same | it unmaps its range first, as it does today |
@@ -135,9 +140,24 @@ where it wants to map. The suspend unmaps the part first. Nobody was told
 its address, and its pages are zero, so nothing is lost. That costs almost
 nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
 pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
-known. A copy of a running cell needs none of this: it keeps the mark.
+known (#628). A copy of a running cell needs none of this: it keeps the
+progress.
 
 An older kernel reads such a file rightly, as it holds nothing new.
+
+**A count in a file is not trusted.** A file with a `done` above
+`0x7fff_f000`, which includes every value with bit 30 or 31, is refused. So
+a forged count never makes a memory call start in the middle, past its
+checks: without bit 31 that call starts at 0. For a call that counts bytes,
+a forged count skips bytes of the cell's own buffer or list, which the cell
+could have done itself, and the calls check every address as they do now.
+
+**A list read again.** `readv` and `writev` read their list on each turn, and
+another thread can change it between two. The call finds its place by
+passing over `done` bytes of the list as it is now. If the list now holds
+`done` bytes or fewer, the call ends with its count. So it moves no more
+bytes than were left, none twice in the file, and touches no address
+outside the list it just read.
 
 ## D3. Memory calls keep their meaning
 
@@ -165,7 +185,8 @@ their calls and page faults wait. How much of that must stay depends on
 the call.
 
 **Others go on:** `getrandom`, `pread64`, `pwrite64` and the console. Their
-progress is only a count. Siblings make calls and take page faults between
+progress is only a count. (For the two on files, once a descriptor that is
+replaced ends the calls pending on it: D6.) Siblings make calls and take page faults between
 two pieces, so a thread that asks for seconds of random bytes no longer
 stops them for seconds.
 
@@ -202,6 +223,49 @@ already. A cell with one thread pays nothing.
   range, if they are sorted by address. If not, the pass is cut as above;
   task 2.2 finds out.
 
+## D6. A descriptor closed or replaced under a call
+
+**The fault, by reading, in main today.** A call that waits is made again
+from its instruction, and looks its descriptor up again. If thread A waits
+in `write(5, secret)`, and thread B closes 5 and opens a socket that gets
+number 5, A's call sends its bytes to the socket. A `read` takes another
+file's bytes the same way, and `accept` another socket's connection. Linux
+does not: the call keeps the file it started on.
+
+Cutting `pread64` and `pwrite64` would add calls to which this can happen.
+So it is fixed first, in a change of its own (task 0.1).
+
+**The rule.** When `close`, `dup2` or `dup3` frees or replaces a number, every
+other thread of the cell with a pending call on it ends that call there:
+with its count if it moved bytes, with `EBADF` if not, as if the close had
+come first. Pending means waiting, or woken and not yet back in its call.
+
+- **No byte goes elsewhere**, ever: the call never looks the number up
+  again. It can end sooner than on Linux, where it would go on with the old
+  file. A program that closes a descriptor another thread is using cannot
+  count on more.
+- **Which call it is** is read from the thread's registers, as its call
+  would be: number and first argument.
+- **Woken and not yet back** looks like a thread that computes: both are
+  runnable. A thread that has not made its call yet must not be ended, as
+  its call may rightly mean the new file. So a wake marks the thread, and
+  its next entry to the kernel clears the mark. Only cells with several
+  threads mark or clear.
+- **In a snapshot** a marked thread is saved as one that waits on descriptors,
+  with the deadline it had. The format has that wait already, and a cell new
+  to the scheduler makes all such calls again. A thread waiting for a disk
+  is saved the same way: today it is saved as one that computes. So the rule
+  holds after a load too, with no new format version.
+- **`epoll_wait`** ends too when its own number is replaced: it could take
+  events of another instance, and some events are given only once.
+- **`poll` and `select`** need nothing. They read their list again and may
+  answer for the new file, which is true of that number when they answer.
+  They move no bytes. An `epoll` list drops a file at its close.
+
+A cell with one thread cannot close under its own call, and pays nothing.
+The other calls on descriptors do not change: the work is in `close`, `dup2`
+and `dup3`, of cells with several threads.
+
 ## Alternatives
 
 - **Return short from `read`, `write` and `getrandom`** (named in #619). A
@@ -212,6 +276,9 @@ already. A cell with one thread pays nothing.
 - **Lazy anonymous memory** makes `mmap` short, and moves the work to page
   faults. It changes what a cell pays at each first touch and how memory is
   promised: a decision of its own.
+- **Pending calls keep their file**, as on Linux. The file would need a holder
+  that is not a descriptor, in snapshots and copies too: a format version,
+  and work at every wait.
 - **`munmap` made again from its start.** The part already done is a hole,
   passed quickly, but another thread may have mapped there: it would lose
   its memory.
