@@ -88,6 +88,18 @@ static EXPORT_NS: AtomicU64 = AtomicU64::new(5_000_000_000);
 /// (design D1 of `authenticate-broker-link`). A test sets it.
 static PROOF_NS: AtomicU64 = AtomicU64::new(10_000_000_000);
 
+/// How long turns wait for the card to have an address, from the first of
+/// them: what a whole call may take (design D5 of `broker-provider-calls`).
+/// A test sets it.
+static ADDRESS_NS: AtomicU64 = AtomicU64::new(120_000_000_000);
+
+/// Whether the link finds the card without an address (tests).
+#[cfg(feature = "ktest")]
+static ADDRESS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// How often the card is polled meanwhile.
+const ADDRESS_POLL_NS: u64 = 1_000_000;
+
 /// The end of requests whose reply no session waits for: a close, or one
 /// whose session ended.
 const NOBODY: SessionEnd = SessionEnd {
@@ -115,6 +127,8 @@ struct Link {
     hello: Vec<u8>,
     /// When this connection was started.
     since: u64,
+    /// Since when turns wait for the card to have an address.
+    unaddressed: Option<u64>,
     /// The last broker that answered did not hold the key, which the
     /// console was told.
     foreign: bool,
@@ -335,6 +349,7 @@ static LINK: Global<Link> = Global::new(Link {
     said: None,
     hello: Vec::new(),
     since: 0,
+    unaddressed: None,
     foreign: false,
     #[cfg(feature = "ktest")]
     told: 0,
@@ -389,6 +404,15 @@ fn errno(f: Failure) -> u32 {
         Failure::Refused => EINVAL,
         Failure::NoSession | Failure::DeviceLost | Failure::Unavailable => EIO,
     }
+}
+
+/// Whether the card waits for an address.
+fn no_address(net: &Net) -> bool {
+    #[cfg(feature = "ktest")]
+    if ADDRESS_HELD.load(Ordering::Relaxed) {
+        return true;
+    }
+    net.wire_waits()
 }
 
 impl Link {
@@ -552,6 +576,7 @@ impl Link {
     /// Ends every session's turns with `errno`: the broker is gone.
     fn lost(&mut self, net: &mut Net, errno: u32) {
         self.hang_up(net);
+        self.unaddressed = None;
         self.out.clear();
         self.waiting.clear();
         for s in &mut self.sessions {
@@ -684,6 +709,18 @@ impl Link {
 
     /// Moves bytes to and from the broker; `false` once the link is lost.
     fn io(&mut self, net: &mut Net, at: ([u8; 4], u16)) -> bool {
+        // No request left yet, so none is lost: they wait for the address.
+        if !self.proved && no_address(net) {
+            self.hang_up(net);
+            // Sessions without a turn to answer wait for nothing.
+            if self.sessions.iter().all(|s| s.turns.is_empty()) {
+                self.unaddressed = None;
+                return true;
+            }
+            let since = *self.unaddressed.get_or_insert_with(now_ns);
+            return now_ns() - since <= ADDRESS_NS.load(Ordering::Relaxed);
+        }
+        self.unaddressed = None;
         let h = match self.socket {
             Some(h) => h,
             None => match net.socket(Family::Inet, Type::Stream) {
@@ -1028,6 +1065,25 @@ impl Host {
         PROOF_NS.store(ns, Ordering::Relaxed);
     }
 
+    /// Sets how long turns wait for the card's address (tests).
+    #[cfg(feature = "ktest")]
+    pub fn set_address_deadline(ns: u64) {
+        ADDRESS_NS.store(ns, Ordering::Relaxed);
+    }
+
+    /// While `held`, the link finds the card without an address (tests).
+    #[cfg(feature = "ktest")]
+    pub fn hold_address(held: bool) {
+        ADDRESS_HELD.store(held, Ordering::Relaxed);
+    }
+
+    /// Loses the card's lease at its next poll (tests); `false` if its
+    /// address is not from a lease.
+    #[cfg(feature = "ktest")]
+    pub fn lose_lease() -> bool {
+        with_net(|net| net.lose_lease())
+    }
+
     /// Times the console was told that the broker does not hold the key
     /// (tests).
     #[cfg(feature = "ktest")]
@@ -1285,15 +1341,16 @@ impl Host {
                     l.hang_up(net);
                     ACTIVE.store(false, Ordering::Relaxed);
                 }
-                !l.waiting.is_empty() || !l.out.is_empty()
+                let owed = !l.waiting.is_empty() || !l.out.is_empty();
+                owed.then_some(match no_address(net) {
+                    true => ADDRESS_POLL_NS,
+                    false => IN_FLIGHT_POLL_NS,
+                })
             })
         });
-        if owed {
-            self.wire_delay = Some(
-                self.wire_delay
-                    .map_or(IN_FLIGHT_POLL_NS, |d| d.min(IN_FLIGHT_POLL_NS)),
-            );
-            self.wire_due = self.wire_due.min(now_ns() + IN_FLIGHT_POLL_NS);
+        if let Some(delay) = owed {
+            self.wire_delay = Some(self.wire_delay.map_or(delay, |d| d.min(delay)));
+            self.wire_due = self.wire_due.min(now_ns() + delay);
         }
     }
 }
@@ -1599,8 +1656,9 @@ impl Host {
                         sends.push((s.domain, s.end, session));
                         owed = true;
                     }
-                    // Nothing at the broker: saved with its tokens only.
-                    (None, None) if !s.opening => {}
+                    // Nothing at the broker, or no way to it: saved with its
+                    // tokens only.
+                    (None, None) if !s.opening || l.unaddressed.is_some() => {}
                     (None, _) => owed = true, // a turn or an opening first
                 }
             }

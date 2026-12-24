@@ -83,9 +83,9 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
-#[cfg(feature = "control")]
-pub use asks::wire_egress;
 use asks::{ASKED, asked};
+#[cfg(feature = "control")]
+pub use asks::{wire_egress, wire_limits, wire_modules};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 #[cfg(feature = "control")]

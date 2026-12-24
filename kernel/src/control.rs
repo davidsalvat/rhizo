@@ -592,13 +592,11 @@ impl Server {
             Request::ResumeTree(target) => self.resume_tree(target),
             Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
             Request::Approvals => self.approvals(None),
-            Request::Answer { id: n, approve } => match self.host.answer_approval(n, approve) {
-                true => Ok(Body::None),
-                false => Err((
-                    Error::Invalid,
-                    format!("no add waits for the operator as approval {n}"),
-                )),
-            },
+            Request::Answer {
+                id: n,
+                approve,
+                shown,
+            } => self.answer(n, approve, shown),
             Request::Policy {
                 cell,
                 egress,

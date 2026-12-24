@@ -331,7 +331,7 @@ impl Bench {
     }
 }
 
-/// The `selfcheck=` that runs on CPUs without SMAP and SMEP (change
+/// The `selfcheck=` that runs on CPUs without SMAP, SMEP and UMIP (change
 /// `null-local-table`): QEMU hides them.
 pub const NO_SMAP: &str = "no-smap";
 
@@ -598,7 +598,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     let cpu = if vmm == Vmm::QemuVirt && kvm {
         "host"
     } else if opts.selfcheck == Some(NO_SMAP) {
-        "max,-smap,-smep"
+        "max,-smap,-smep,-umip"
     } else {
         "max"
     };

@@ -199,6 +199,7 @@ fn a_cell_run_to_its_pause_is_charged_once() {
 fn cpu_cap_holds() {
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let mut host = Host::new();
+    host.wait_unwatched();
     let root = spawn(&mut host, "idle", &[]);
     parent(&mut host, root, 2);
     let top = spinner_under(&mut host, root, child(8, 1 << 60, 1, 250));
@@ -244,6 +245,7 @@ fn cpu_cap_holds_a_gang() {
     let cpus = crate::smp::count() as u64;
     for stint_ms in [b"0", b"3"] {
         let mut host = Host::new();
+        host.wait_unwatched();
         let root = spawn(&mut host, "idle", &[]);
         parent(&mut host, root, 1);
         let gang = spawn(&mut host, "threads", &[b"gang", stint_ms]);
@@ -547,6 +549,7 @@ fn idle_cpus_outside_a_set_wait() {
         return;
     }
     let mut host = Host::new();
+    host.wait_unwatched();
     let gang = spawn(&mut host, "threads", &[b"gang", b"0"]);
     let spec = Spec {
         cpus: 0b1100,
@@ -568,6 +571,7 @@ fn idle_cpus_outside_a_set_wait() {
 fn lateness(set: bool, outside: bool) -> u64 {
     let run = |_| {
         let mut host = Host::new();
+        host.wait_unwatched();
         let other = outside.then(|| spawn(&mut host, "threads", &[b"nap"]));
         let id = spawn(&mut host, "threads", &[b"late"]);
         if set {
@@ -696,6 +700,7 @@ fn a_set_given_while_suspended_holds() {
 fn a_run_waits_for_every_set() {
     let cpus = crate::smp::count();
     let mut host = Host::new();
+    host.wait_unwatched();
     for round in 0..100 {
         let cell = spawn(&mut host, "sleeper", &[b"1"]);
         if cpus >= 3 {
@@ -717,6 +722,7 @@ fn a_run_waits_for_every_set() {
 /// one ends, those it leaves share the cap.
 fn cells_kept_stay_within_the_cap() {
     let mut host = Host::new();
+    host.wait_unwatched();
     let root = spawn(&mut host, "spin", &[]);
     parent(&mut host, root, 4);
     let mut limits = host.tree().get(root).expect("live").limits();
