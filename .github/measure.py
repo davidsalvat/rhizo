@@ -97,9 +97,10 @@ def one(which, package, spec, lap):
         for _ in range(1):
             if os.path.exists(file):
                 os.remove(file)
-            ms, _, _ = run("module", "build", lock, "--name", package, "--version", "1.0", *imports,
+            ms, _, text = run("module", "build", lock, "--name", package, "--version", "1.0", *imports,
                            "--out", out, "--offline")
-            say(which=which, package=package, lap=lap, step="build", ms=ms)
+            say(which=which, package=package, lap=lap, step="build", ms=ms, parts=re.findall(r"LAP (.*)", text))
+            return
         say(which=which, package=package, lap=lap, step="file", bytes=os.path.getsize(file))
         n = 1
         for i in range(n):
@@ -127,14 +128,14 @@ def one(which, package, spec, lap):
 
 
 specs = wheels()
-for which in TREES:  # builds the kernels and warms the caches
+for which in ("after",):  # builds the kernels and warms the caches
     try:
         one(which, "demo", specs["demo"], "warm")
     except Exception as e:
         print("error", which, e, flush=True)
-for lap in range(4):
-    for package in ("demo", "numpy") if vmm == "firecracker" else ("demo",):
-        for which in ("before", "after") if lap % 2 == 0 else ("after", "before"):
+for lap in range(3):
+    for package in ("numpy",):
+        for which in ("after",):
             try:
                 one(which, package, specs[package], lap)
             except Exception as e:
