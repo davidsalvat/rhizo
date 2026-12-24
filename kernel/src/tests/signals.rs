@@ -259,7 +259,9 @@ fn signal_between_cells() {
 /// has none left, under the one the signal was sent to (change
 /// `bound-domain-numbers`).
 fn signal_to_suspended_cell() {
-    [false, true].map(signal_while_suspended);
+    for kept in [false, true] {
+        signal_while_suspended(kept);
+    }
 }
 
 /// One round of [`signal_to_suspended_cell`]; `kept`: the target keeps its
