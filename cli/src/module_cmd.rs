@@ -236,7 +236,13 @@ fn load(
     let template = match &a.contents {
         Contents::Snapshot(snapshot) => load_snapshot(&mut client, &cells, snapshot),
         Contents::Wheels { lock, wheels } => {
-            load_wheels(&mut client, &cells, (lock, wheels), &a.manifest, deadline)
+            let end = Instant::now() + deadline;
+            load_wheels(&mut client, &cells, (lock, wheels), &a.manifest, end).map_err(
+                |e| match end <= Instant::now() {
+                    true => format!("not done in {deadline:?} (`--deadline` gives it more): {e}"),
+                    false => e,
+                },
+            )
         }
     }
     .map_err(at)?;
@@ -282,9 +288,8 @@ fn load_wheels(
     cells: &Unfinished,
     what: (&[u8], &[&[u8]]),
     m: &Manifest,
-    deadline: Duration,
+    deadline: Instant,
 ) -> Result<u32, String> {
-    let deadline = Instant::now() + deadline;
     let imports: Vec<&str> = m
         .doc
         .str("warm_up")
