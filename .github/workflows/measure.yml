@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [a, b, c]
+        what: [a, b, c, d, e, f, g, h]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -21,10 +21,12 @@ jobs:
         run: |
           git apply measure/figures.patch
           cp kernel/src/cell/asks.rs asks.bound; git apply -R measure/bound.patch; cp kernel/src/cell/asks.rs asks.main
-          for i in 1 2 3 4; do
-            for v in main 10 4 2 1; do
+          lscpu | grep "Model name"
+          for i in 1 2 3 4 5; do
+            for v in main 10 4 2; do
               if [ $v = main ]; then cp asks.main kernel/src/cell/asks.rs; else
                 sed "s|rhizo_sched::SLICE_NS / 10;|rhizo_sched::SLICE_NS / $v;|" asks.bound > kernel/src/cell/asks.rs; fi
+              sed -i 's|^        ASKED.store(false, Ordering::Release);|&\n        let look = now_ns();|; s|^        if turns {|        crate::tests::LOOK_MOST.fetch_max(now_ns() - look, Ordering::Relaxed);\n&|' kernel/src/cell/asks.rs
               cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1 || true
               grep -a -o "LATE.*\|ONE.*\|PANIC.*\|TimedOut\|test result.*\|^error.*" log.txt | sed "s/^/V$v /"
             done

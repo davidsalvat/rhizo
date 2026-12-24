@@ -99,7 +99,7 @@ index c2a8e2d..ee86c14 100644
      host.run_until(due, |_| false);
      let late = crate::cell::now_ns() - due;
 -    assert!(late < 5_000_000_000, "{late} ns late");
-+    dbg!("LATE {} us", late / 1000);
++    dbg!("LATE {} us LOOK {} us", late / 1000, crate::tests::LOOK_MOST.swap(0, core::sync::atomic::Ordering::Relaxed) / 1000);
 +    let t1 = crate::cell::now_ns();
 +    let mut worst = 0;
      let one = ask(&mut host, b"basics");
@@ -116,7 +116,7 @@ index c2a8e2d..ee86c14 100644
          Some(Ending::Exit(0)),
          "answered among them"
      );
-+    dbg!("ONE {} us, worst answer {} us", (crate::cell::now_ns() - t1) / 1000, worst / 1000);
++    dbg!("ONE {} us, LOOK {} us", (crate::cell::now_ns() - t1) / 1000, crate::tests::LOOK_MOST.swap(0, core::sync::atomic::Ordering::Relaxed) / 1000);
      for id in floods {
          assert!(host.kill(id));
      }
