@@ -4,8 +4,8 @@
 //! indexes send.
 
 use super::{
-    Config, Line, Lock, MAX_TEXT, NewBuild, Order, Say, Start, Summary, date, hex, is_filename,
-    is_sha256, origin,
+    Config, Line, Lock, MAX_TEXT, NewBuild, OPEN_FILES, Order, Say, Start, Summary, Terms, date,
+    hex, is_filename, is_sha256, origin,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -61,15 +61,12 @@ impl State {
 
     fn failure(&self) -> String {
         let why = lock(&self.failed).clone();
-        format!(
-            "the package proxy failed: {}",
-            why.unwrap_or_else(|| "it does not answer".into())
-        )
+        format!("the package proxy failed: {}", why.unwrap_or_default())
     }
 
     /// Reads what the child says until it says something it should not, or
     /// ends.
-    fn listen(&self, said: UnixStream, answers: &Sender<Say>) -> Result<(), String> {
+    fn listen(&self, said: UnixStream, answers: &SyncSender<Say>) -> Result<(), String> {
         let mut said = BufReader::new(said);
         loop {
             let mut line = Vec::new();
@@ -94,10 +91,13 @@ impl State {
             match serde_json::from_slice(&line).map_err(|_| "it said what is no message")? {
                 Say::Log(line) => log(&self.dir, &checked(line)?),
                 Say::Failed(why) => return Err(crate::shown(super::clipped(&why).as_bytes())),
-                answer => {
-                    // Nobody waits any more only when the proxy is dropped.
-                    let _ = answers.send(answer);
-                }
+                // Nobody waits any more only when the proxy is dropped.
+                answer => match answers.try_send(answer) {
+                    Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+                    Err(TrySendError::Full(_)) => {
+                        return Err("it answered what it was not asked".into());
+                    }
+                },
             }
         }
     }
@@ -245,6 +245,17 @@ fn answer(asked: &UnixStream, opened: Result<&TcpStream, &String>) -> io::Result
     }
 }
 
+/// What [`Proxy::start`] finds on the host, given in tests.
+#[derive(Debug, Clone, Copy)]
+pub struct Host {
+    /// What the process runs.
+    pub command: &'static str,
+    /// How long it has to take and answer an order.
+    pub answer: Duration,
+    /// Whether the kernel can keep it from the operator's files.
+    pub keeps_files: bool,
+}
+
 /// A running proxy: a process that serves, and ends with this.
 #[derive(Debug)]
 pub struct Proxy {
@@ -255,6 +266,9 @@ pub struct Proxy {
     audit: PathBuf,
     config: Config,
     addr: SocketAddr,
+    answer: Duration,
+    terms: Terms,
+    keeps_files: bool,
 }
 
 impl Proxy {
@@ -269,27 +283,42 @@ impl Proxy {
         listen: SocketAddr,
         dir: &Path,
         audit: &Path,
-        offline: bool,
+        terms: Terms,
     ) -> Result<Proxy, String> {
-        Self::launch(config, listen, dir, audit, offline, super::COMMAND)
+        let host = Host {
+            command: super::COMMAND,
+            answer: ANSWER,
+            keeps_files: crate::confine::keeps_files(),
+        };
+        Self::launch(config, listen, dir, audit, terms, host)
     }
 
-    /// [`start`](Self::start), its process running `command`.
+    /// [`start`](Self::start) on `host`.
     pub(super) fn launch(
         config: Config,
         listen: SocketAddr,
         dir: &Path,
         audit: &Path,
-        offline: bool,
-        command: &str,
+        terms: Terms,
+        host: Host,
     ) -> Result<Proxy, String> {
+        if !host.keeps_files && !terms.open_files {
+            return Err(format!(
+                "this kernel cannot keep it from your files: Landlock (Linux 5.13) is missing or \
+                 off; {OPEN_FILES} accepts that"
+            ));
+        }
+        let Host {
+            command,
+            answer,
+            keeps_files,
+        } = host;
         if listen.ip().is_unspecified() {
             return Err(format!(
                 "{listen}: the proxy listens only where the guest reaches the host, never on all interfaces"
             ));
         }
         std::fs::create_dir_all(dir.join("cache/sha256"))
-            .and_then(|()| std::fs::create_dir_all(dir.join("cache/tmp")))
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let host = |url: &str| origin(url).ok_or_else(|| format!("`{url}` is no https:// URL"));
         let hosts = [
@@ -300,7 +329,8 @@ impl Proxy {
             roots: super::roots(&config)?,
             config: config.clone(),
             dir: dir.to_path_buf(),
-            offline,
+            offline: terms.offline,
+            confine_files: keeps_files,
         };
         let listener =
             TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -346,7 +376,12 @@ impl Proxy {
             }),
         });
         let said = orders.try_clone().map_err(|e| e.to_string())?;
-        let (answers, answered) = channel();
+        // An order may be longer than the socket holds.
+        orders
+            .set_write_timeout(Some(answer))
+            .map_err(|e| e.to_string())?;
+        // It answers an order at a time: more would wait here in memory.
+        let (answers, answered) = sync_channel(1);
         let (at, opens) = (Arc::clone(&state), Arc::clone(&state));
         std::thread::spawn(move || {
             if let Err(why) = at.listen(said, &answers) {
@@ -366,6 +401,9 @@ impl Proxy {
             audit: audit.to_path_buf(),
             config,
             addr,
+            answer,
+            terms,
+            keeps_files,
         };
         match proxy.order(&Order::Start(start))? {
             Say::Ready => Ok(proxy),
@@ -377,19 +415,32 @@ impl Proxy {
     fn order(&self, order: &Order) -> Result<Say, String> {
         let mut orders = lock(&self.orders);
         let line = serde_json::to_string(order).map_err(|e| e.to_string())?;
-        // One that cannot be told has ended: there is no answer, and by then
-        // the reason is known.
-        let _ = orders.0.write_all(format!("{line}\n").as_bytes());
-        orders
-            .1
-            .recv_timeout(ANSWER)
-            .map_err(|_| self.state.failure())
+        let told = orders.0.write_all(format!("{line}\n").as_bytes());
+        // One that ended cannot be told, and the reason comes in place of
+        // the answer; one that does not read leaves the order half said.
+        let deaf = told.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
+        let answered = match deaf {
+            true => None,
+            false => orders.1.recv_timeout(self.answer).ok(),
+        };
+        answered.ok_or_else(|| {
+            self.state.fail("it does not answer".into());
+            self.state.failure()
+        })
     }
 
     /// The child answered something else than it was asked.
     fn misled(&self) -> String {
         self.state.fail("it gave the wrong answer".into());
         self.state.failure()
+    }
+
+    /// What to tell the operator who gave [`OPEN_FILES`].
+    pub fn accepted(&self) -> Option<&'static str> {
+        self.terms.open_files.then_some(match self.keeps_files {
+            true => "--proxy-can-change-my-files: not needed, this kernel keeps the package proxy from your files",
+            false => "--proxy-can-change-my-files: the package proxy can read and change your files",
+        })
     }
 
     /// Where it listens.
@@ -454,6 +505,8 @@ impl Proxy {
                 // The counts are what the proxy's process says: nothing is
                 // decided on them.
                 "said_by": "proxy",
+                "proxy_can_change_my_files": self.terms.open_files,
+                "files_confined": self.keeps_files,
                 "served": summary.served,
                 "denied": summary.denied,
                 "hash_mismatches": summary.mismatches,
@@ -482,8 +535,7 @@ impl Drop for Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::tests::{ask, cached, get, temp};
-    use std::collections::BTreeSet;
+    use crate::proxy::tests::{OFFLINE, ask, cached, get, host, temp};
 
     fn listen() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
@@ -550,40 +602,78 @@ mod tests {
     /// The process that serves holds what it was given and no terminal.
     #[test]
     fn proxy_process_holds_only_what_it_is_given() {
-        let (proxy, path, dir) = cached("held", Config::default(), 1);
         // One the parent forgot to close at `exec`.
         let forgotten = std::fs::File::open("/dev/zero").unwrap();
         // SAFETY: the descriptor is open, and only its flag changes.
         unsafe { libc::fcntl(forgotten.as_raw_fd(), libc::F_SETFD, 0) };
-        let second = Proxy::start(
-            Config::default(),
-            listen(),
-            &dir.join("proxy"),
-            &dir.join("audit"),
-            true,
-        )
-        .unwrap();
-        assert_eq!(get(&proxy, &path, "*/*").0, 200);
-        for proxy in [&proxy, &second] {
-            let pid = lock(&proxy.state.child).id() as i32;
-            let [_, _, session, terminal] =
-                *processes().iter().find(|p| p[0] == pid).expect("it runs");
-            assert_eq!((session, terminal), (pid, 0));
-            // A client's socket closes a moment after its reply.
-            within(Duration::from_secs(20), "it holds something else", || {
-                let held: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-                    .unwrap()
-                    .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
-                    .map(|to| to.to_string_lossy().into_owned())
-                    .collect();
-                let sockets = held.iter().filter(|h| h.starts_with("socket:"));
-                let sockets: BTreeSet<&String> = sockets.collect();
-                let nulls = held.iter().filter(|h| *h == "/dev/null").count();
-                // Orders, connections and clients; orders are read and
-                // answered through two descriptors.
-                sockets.len() == 3 && nulls == 3 && held.len() == 7
-            });
+        let dir = temp("held");
+        let config = Config::default();
+        let said = Proxy::launch(config, listen(), &dir, &dir, OFFLINE, host("__test-held"));
+        let said = said.unwrap_err();
+        let held: Vec<&str> = said.rsplit(": ").next().unwrap().split(' ').collect();
+        let of = |what: &str| held.iter().filter(|h| h.starts_with(what)).count();
+        // The last is the listing itself.
+        assert_eq!(
+            (of("socket:"), of("/dev/null"), of("/proc/"), held.len()),
+            (3, 3, 1, 7),
+            "{said}"
+        );
+        let (proxy, _, kept) = cached("terminal", Config::default(), 1);
+        let pid = lock(&proxy.state.child).id() as i32;
+        let [_, _, session, terminal] = *processes().iter().find(|p| p[0] == pid).expect("it runs");
+        assert_eq!((session, terminal), (pid, 0));
+        for dir in [dir, kept] {
+            let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Without the kernel's file rules it starts only if the operator
+    /// accepts that, which the output and the audit log say.
+    #[test]
+    fn proxy_without_file_rules_needs_the_option() {
+        let dir = temp("rules");
+        let start = |open_files, keeps_files| {
+            let terms = Terms {
+                offline: true,
+                open_files,
+            };
+            let host = Host {
+                keeps_files,
+                ..host(super::super::COMMAND)
+            };
+            let audit = dir.join("audit");
+            Proxy::launch(Config::default(), listen(), &dir, &audit, terms, host)
+        };
+        let refused = start(false, false).unwrap_err();
+        assert!(
+            refused.contains("Landlock") && refused.contains(OPEN_FILES),
+            "{refused}"
+        );
+        assert_eq!(start(false, true).unwrap().accepted(), None);
+        let pins = Lock::parse(&format!("demo==1.0 --hash=sha256:{}", "a".repeat(64))).unwrap();
+        for keeps_files in [true, false] {
+            let proxy = start(true, keeps_files).unwrap();
+            let said = proxy.accepted().unwrap();
+            assert_eq!(said.contains("can read and change"), !keeps_files);
+            // The rest holds even then.
+            let pid = lock(&proxy.state.child).id();
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            assert!(status.contains("Seccomp:\t2"), "{status}");
+            assert!(status.contains("CapEff:\t0000000000000000"), "{status}");
+            let token = proxy.register("demo", pins.clone()).unwrap();
+            proxy.end(&token).unwrap();
+        }
+        let log: String = std::fs::read_dir(dir.join("audit"))
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+            .collect();
+        for confined in [true, false] {
+            assert!(
+                log.contains(&format!("\"files_confined\":{confined}")),
+                "{log}"
+            );
+        }
+        assert_eq!(log.matches("\"proxy_can_change_my_files\":true").count(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -650,6 +740,8 @@ mod tests {
             ("long", "longer than the log keeps"),
             ("much", "more than its builds can ask"),
             ("answer", "the wrong answer"),
+            ("unasked", "what it was not asked"),
+            ("unread", "does not answer"),
             ("file", "the wrong answer"),
             ("host", "to no host"),
             ("connections", "more than 1000 connections"),
@@ -662,20 +754,34 @@ mod tests {
                 max_requests: 5,
                 ..Config::default()
             };
-            let command = format!("__test-{fault}");
+            let command: &'static str = Box::leak(format!("__test-{fault}").into_boxed_str());
+            let mut host = host(command);
+            // More than a socket holds, to one that does not read it.
+            let mut pins = Lock::parse(&format!("demo==1.0 --hash=sha256:{}", "a".repeat(64)));
+            if fault == "unread" {
+                host.answer = Duration::from_secs(10);
+                let line = |n| format!("demo{n}==1.0 --hash=sha256:{}\n", "a".repeat(64));
+                pins = Lock::parse(&(0..20_000).map(line).collect::<String>());
+            }
             let proxy = Proxy::launch(
                 config,
                 listen(),
                 &dir.join("proxy"),
                 &dir.join("audit"),
-                false,
-                &command,
+                Terms::default(),
+                host,
             )
             .unwrap();
-            let pins = Lock::parse(&format!("demo==1.0 --hash=sha256:{}", "a".repeat(64)));
             let failed = proxy
                 .register("demo", pins.unwrap())
-                .and_then(|token| proxy.end(&token))
+                .and_then(|token| {
+                    if fault == "unasked" {
+                        within(Duration::from_secs(20), "it is believed", || {
+                            lock(&proxy.state.failed).is_some()
+                        });
+                    }
+                    proxy.end(&token)
+                })
                 .expect_err(fault);
             assert!(failed.contains(why), "{fault}: {failed}");
             let mut child = lock(&proxy.state.child);
