@@ -58,14 +58,16 @@ pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>)
     change_with(live, image::set_aside, op)
 }
 
-/// Sets memory aside for the tables `n` copies of `fs` take as they are
-/// made, each naming its own sockets; let go of when dropped. `None`
-/// without the memory.
+/// Sets memory aside for what `n` copies of `fs` take of their own as they
+/// are made, if its cell holds sockets, which each copy names its own, or
+/// with `handles` ([`Host::holds_handles`]): their tables and `/run/rhizo`,
+/// and their records, which the heap takes meanwhile. Let go of when
+/// dropped; `None` without the memory.
 #[inline]
-pub(super) fn hold_for_sockets(fs: &Fs, n: usize) -> Option<Aside> {
-    match fs.has_sockets() {
+pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside> {
+    match handles || fs.has_sockets() {
         false => Some(Aside::NONE),
-        true => hold(n as u64 * fs.rhizo_cost()),
+        true => hold(n as u64 * (fs.rhizo_cost() + size_of::<Live>() as u64)),
     }
 }
 
@@ -91,20 +93,13 @@ impl Drop for Aside {
 }
 
 impl Host {
-    /// As [`hold_for_sockets`], for what [`Host::copy_handles`] changes in
-    /// `copies` of cell `source`, if it holds a handle: their tables and
-    /// `/run/rhizo`, before they enter the tree. Called once cells have
+    /// Whether cell `id` holds a handle, whose entry changes in its copies
+    /// ([`copy_handles`](Self::copy_handles)). Called once cells have
     /// handles, off the path of copies without them.
     #[cold]
     #[inline(never)]
-    pub(super) fn hold_for_handles(&mut self, source: u32, copies: &[Box<Live>]) -> Option<Aside> {
-        let holds = self.with_handles(|net, _, grants| {
-            net.kernel_rights(source) != 0 || grants.held_by(source).next().is_some()
-        });
-        match holds {
-            false => Some(Aside::NONE),
-            true => hold(copies.iter().map(|c| c.fs.rhizo_cost()).sum()),
-        }
+    pub(super) fn holds_handles(&mut self, id: u32) -> bool {
+        self.with_handles(|_, _, grants| grants.held_by(id).next().is_some())
     }
 
     /// Runs `op`, a change to live cell `id`'s files, as [`change`] does;

@@ -475,12 +475,9 @@ impl Host {
             ends,
             wake,
             limited,
+            aside,
         } = self.copies(id, n, true)?;
-        let aside = match any_handles() {
-            true => self.hold_for_handles(id, &children),
-            false => Some(Aside::NONE),
-        };
-        if aside.is_none() || !self.enter_copies(id, &mut children) {
+        if !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
             for child in &children {
                 self.discard(child);
@@ -533,9 +530,9 @@ impl Host {
             true => parent.fs.sockets().collect(),
             false => Vec::new(),
         };
-        // Each copy names its own sockets in tables of its own (design D3 of
-        // `bound-file-copies`).
-        let aside = hold_for_sockets(&parent.fs, n);
+        // Design D3 of `bound-file-copies`.
+        let handles = any_handles() && self.holds_handles(id);
+        let aside = hold_for_copies(&parent.fs, handles, n);
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             if aside.is_none() || !may_copy(&parent.cell) {
@@ -552,7 +549,6 @@ impl Host {
             };
             children.push(child);
         }
-        drop(aside);
         // The parent lost write access to everything it shares: drop what its
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
@@ -570,6 +566,7 @@ impl Host {
             ends,
             wake,
             limited,
+            aside: aside?,
         })
     }
 
@@ -810,27 +807,23 @@ impl Host {
         if limited && !self.admits_copies(id, 1) {
             return None;
         }
+        let handles = any_handles() && self.holds_handles(id);
         let (cell, fs, wx) = &self.templates[index];
         if !may_copy(cell) {
             return None;
         }
         // Before the copies below: a cell held across a way out is copied
         // twice more on its way to `child_of`.
-        let aside = hold_for_sockets(fs, 1)?;
+        let aside = hold_for_copies(fs, handles, 1)?;
         let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let ends: Vec<u32> = match any_handles() {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
         let mut child = self.child_of(cell, fs, wx, capture, echo)?;
-        drop(aside);
         child.expire_timers();
         let mut copies = [child];
-        let aside = match any_handles() {
-            true => self.hold_for_handles(id, &copies),
-            false => Some(Aside::NONE),
-        };
-        if aside.is_none() || !self.enter_copies(id, &mut copies) {
+        if !self.enter_copies(id, &mut copies) {
             self.discard(&copies[0]);
             return None;
         }
@@ -861,6 +854,8 @@ pub(super) struct Copies {
     pub wake: Option<u64>,
     /// Whether the cell has a memory limit.
     pub limited: bool,
+    /// Memory for what the kernel changes in the copies before they run.
+    pub aside: Aside,
 }
 
 impl Host {

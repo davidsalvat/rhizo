@@ -169,13 +169,12 @@ its source has removed them.
   leaves its name, as before this change.
 - **Forks that copy tables at once.** Each copy of a cell with sockets names
   its own in its tables, and so does one with handles in its `/run/rhizo`,
-  before it runs. The memory for all copies of the call is set aside first:
-  once for the sockets, before the first copy is made, and once for the
-  handles, before the copies enter the tree. Without it the whole fork
-  fails, as it does without memory for page tables. Each ask is at most the
-  copies of the call times 66 KB of tables and the names of `/run/rhizo`:
-  about 70 MB for 1,024 copies. A fork without sockets or handles asks
-  nothing.
+  before it runs. The memory for all copies of the call is set aside once,
+  before the first is made. Without it the whole fork fails, as it does
+  without memory for page tables. The ask is at most the copies of the call
+  times their records, 66 KB of tables and the names of `/run/rhizo`: about
+  70 MB for 1,024 copies. A fork of a cell without sockets or handles asks
+  nothing, whatever other cells hold.
 - **Copies without the source's views** get files made anew, contents
   included (`private_files`). A child a cell asks for is refused without the
   memory for them. A fork by the host whose copies inherit no view (the

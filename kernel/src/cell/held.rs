@@ -200,7 +200,7 @@ impl Host {
     /// as a session under the same handle and forked at the broker; past
     /// the handle's `accel.sessions` it stays reset in the copy. Called
     /// only once cells have handles, off the path of copies without them,
-    /// with the memory for the copies' own tables held ([`hold_for_handles`]).
+    /// with the memory for the copies' own tables held ([`hold_for_copies`]).
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();

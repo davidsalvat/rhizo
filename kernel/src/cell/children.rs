@@ -196,7 +196,7 @@ impl Host {
         let (output, echo) = self
             .with_live(by, |l| (l.output.is_some(), l.echo))
             .ok_or(ENOENT)?;
-        let aside = hold_for_sockets(&fs, 1).ok_or(ENOMEM)?;
+        let aside = hold_for_copies(&fs, false, 1).ok_or(ENOMEM)?;
         let mut child = self.child_of(cell, fs, wx, output, echo).ok_or(ENOMEM)?;
         drop(aside);
         child.expire_timers();
@@ -230,8 +230,8 @@ impl Host {
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
             // Without memory for its files it gets none, and ends below.
-            let files =
-                hold_for_sockets(&parent.fs, 1).map(|_held| fork_files(parent.fs.clone(), id));
+            let files = hold_for_copies(&parent.fs, false, 1)
+                .map(|_held| fork_files(parent.fs.clone(), id));
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
