@@ -8,7 +8,7 @@
 //! `host-computes-tree-digest`).
 
 use crate::client::Client;
-use crate::module::{self, Manifest, ModuleFile, Toml, Value};
+use crate::module::{self, Contents, Manifest, ModuleFile, Toml, Value};
 use crate::proxy::{Config, Lock, Proxy};
 use crate::review;
 use crate::screen;
@@ -272,7 +272,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let (snapshot, tree) = module.expect("one build at least");
     let manifest = manifest(o, &arch, &lock, &tree)?;
     let file = file_name(&o.out, &o.name, &o.version);
-    let bytes = ModuleFile::build(&snapshot, &manifest);
+    let bytes = ModuleFile::build(&Contents::Snapshot(&snapshot), &manifest);
     crate::private::write(&file, &bytes)?;
     println!(
         "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
@@ -302,7 +302,7 @@ mod tests {
         let tree = "ab".repeat(32);
         let m = manifest(&o, "x86_64", b"demo==1.0 --hash=sha256:00\n", &tree).unwrap();
         let text = m.doc.encode();
-        let back = ModuleFile::parse(&ModuleFile::build(b"snapshot", &m))
+        let back = ModuleFile::parse(&ModuleFile::build(&Contents::Snapshot(b"snapshot"), &m))
             .unwrap()
             .manifest;
         assert_eq!(back, m);
