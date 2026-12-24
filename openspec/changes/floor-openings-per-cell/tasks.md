@@ -15,8 +15,8 @@
   a neighbour with `full` that keeps trying while the cell with the mark
   connects and ends, and never connects; and the `control` test step with a
   model on the gateway and a second cell with `full`.
-- [ ] 1.5 `net.egress_check_insns` no higher than before the change. Verify with
+- [x] 1.5 `net.egress_check_insns` no higher than before the change. Verify with
   the instruction counts of CI, before and after, on both architectures.
-- [ ] 1.6 `net.egress_opened_insns`, new: the model reached through a carved
+- [x] 1.6 `net.egress_opened_insns`, new: the model reached through a carved
   opening before the change and through a mark after it. Verify with the same
   counts, both figures in the pull request.
