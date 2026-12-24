@@ -1,37 +1,55 @@
-# Run a module's warm-up when it is loaded
+# Ship a module's wheels and make its memory at load
 
 ## Why
 
 A module is frozen after its warm-up: the memory that package code left is
 part of the signed file. `host-computes-tree-digest` makes the host show that
-the module's *files* are the pinned ones. Nobody can show that its *memory* is
-what those files give. Package code may leave a function patched, or a choice
-made on a random number, and a review of the files does not see it.
+the module's *files* are the ones the builder installed. Nobody can show that
+its *memory* is what those files give. Package code may leave a function
+patched, and a file made by hand can hold any memory at all.
+
+Its compiled files are not safe either. Python runs a `.pyc` in
+`unchecked-hash` mode whatever its source says, so a file made by hand can
+show harmless sources and run others. The review lists both and cannot tell.
 
 ## What changes
 
-- **`rhizo module build` saves the module before its warm-up:** suspended at
-  `ready`, when only the builder's script has run. The host has that save
-  already. It still runs the warm-up once, to refuse a package whose import
-  fails or changes files, and throws that cell away.
-- **The manifest says so** (`warm_up_at = "load"`), beside the packages to
-  import, which it lists today.
-- **`rhizo module load` runs the warm-up:** it loads the file as a suspended
-  cell with no network, resumes it, waits for `warm`, checks that no file
-  changed, freezes it and enters it in the table.
-- **Files built before load as they do now**, shown as "memory not
-  reproduced" by `module review` and `module list`.
+- **`rhizo module build` writes wheels:** the lockfile, the pinned wheels and
+  the manifest. No memory, no installed files, nothing of the builder.
+- **`rhizo module load` makes the module on its own interpreter:** it starts
+  one in a cell with no network, writes the wheels into it, has them unpacked
+  and compiled there, checks the tree's digest, imports the packages, freezes
+  the cell and enters it in the table.
+- **The host checks each wheel against the lockfile**, so a file made by hand
+  cannot name one package and carry another.
+- **Files built before load as they do now**, and the review says that their
+  memory is taken on trust.
 
 ## Cost
 
-One warm-up per `module load`: the time of the package's imports. `add` and
-fork copy the frozen template as before, so no path they use changes.
+Measured on a prototype, KVM on CI's runners:
+
+| | Module file | `module load` |
+|---|---|---|
+| Small package, today | 17.6 MB | 0.39 to 0.44 s |
+| Small package, wheels | about 1 KB | 0.03 s |
+| numpy, today | 153.3 MB | 4.1 to 4.7 s |
+| numpy, wheels | 16.7 MB | 2.5 to 2.9 s |
+
+`add` and fork copy the frozen template as before: no path they use changes.
+The design says what these figures leave out.
 
 ## Out of scope
 
-The memory at `ready` itself: see D4 of the design.
+- Modules of another kind: a cell saved as a module still holds memory.
+- One file for every architecture.
+
+## Depends on
+
+`finite-default-limits`, for the memory of a load.
 
 ## Impact
 
-`cell-modules`; `cli/src/{build,review,module,module_cmd}.rs`. No kernel
-change, no protocol or snapshot format change.
+`cell-modules`; `cli/src/{build,review,module,module_cmd}.rs`,
+`cells/python/rhizo_build.py`. No kernel change, no protocol or snapshot
+format change.
