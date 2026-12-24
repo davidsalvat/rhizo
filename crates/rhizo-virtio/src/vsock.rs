@@ -235,6 +235,11 @@ impl Stream {
         !self.control.is_empty() || (self.peer.is_some() && !self.tx.is_empty())
     }
 
+    /// Bytes written that wait to be sent, [`TX_MAX`] at most.
+    pub fn queued(&self) -> usize {
+        self.tx.len()
+    }
+
     /// Whether bytes received wait to be read.
     pub fn has_input(&self) -> bool {
         !self.rx.is_empty()
@@ -513,6 +518,11 @@ impl Gate {
     /// As [`Stream::next_packet`].
     pub fn next_packet(&mut self, max: usize, out: &mut Vec<u8>) -> Option<Header> {
         self.stream.next_packet(max, out)
+    }
+
+    /// As [`Stream::queued`].
+    pub fn queued(&self) -> usize {
+        self.stream.queued()
     }
 
     /// As [`Stream::sending`].

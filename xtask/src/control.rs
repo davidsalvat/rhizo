@@ -2286,14 +2286,17 @@ enum Serving {
     Freely,
     /// For 5 ms of every 25.
     Slowly,
-    /// Not at all for 3 s.
+    /// Not at all for 2 s.
     Stopped,
 }
 
-/// Cells print, each watched by a client that reads all it gets, while the
-/// background server of the VM in `state` runs as `serving` says: requests
-/// are answered again after. What the clients got.
-fn answers_after_output(state: &Path, cells: u32, serving: Serving) -> Result<String> {
+/// Spec `control-plane`, "Cells cannot fill the way to the host": `cells`
+/// cells print without pause for a second, each watched by a client, while
+/// the background server of the VM in `state` runs as `serving` says. Every
+/// client gets its cell's end, another cell's output comes meanwhile, and
+/// `list` is answered after. It bites on Firecracker: an emulated CPU prints
+/// too slowly to fill the kernel's queue before the host has read it.
+fn answers_past_output(state: &Path, cells: usize, serving: Serving) -> Result<String> {
     let info = std::fs::read_to_string(state.join("state")).map_err(|e| e.to_string())?;
     let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
     let pid: i32 = pid.and_then(|p| p.parse().ok()).ok_or("no server")?;
@@ -2301,49 +2304,48 @@ fn answers_after_output(state: &Path, cells: u32, serving: Serving) -> Result<St
         // SAFETY: a signal to one process, the server this step started.
         unsafe { libc::kill(pid, signal) };
     };
-    let socket = socket_in(state);
-    let connect = || UnixStream::connect(&socket).map_err(|e| e.to_string());
-    let run = Request::Run(Run {
-        image: b"spill".to_vec(),
-        argv: vec![b"spill".to_vec(), b"4096".to_vec()],
-        files: vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])],
-        watch: true,
-        ..Run::default()
-    });
-    let (tx, ends) = std::sync::mpsc::channel();
-    let t0 = Instant::now();
-    for _ in 0..cells {
-        let mut client = connect()?;
-        client
-            .write_all(&run.encode(1))
-            .map_err(|e| e.to_string())?;
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let _ = client.set_read_timeout(Some(Duration::from_secs(20)));
-            let (mut decoder, mut got) = (Decoder::any_version(), 0);
-            let mut buf = vec![0; 1 << 16];
-            let end = 'read: loop {
-                let n = match client.read(&mut buf) {
-                    Ok(n @ 1..) => n,
-                    other => break format!("{other:?}"),
-                };
-                for &byte in &buf[..n] {
-                    if let Some(Item::Frame(f)) = decoder.push(byte) {
-                        match Message::decode(&f) {
-                            Ok(Message::Output { data, .. }) => got += data.len(),
-                            Ok(Message::Done { .. }) => {}
-                            other => break 'read format!("{other:?}"),
-                        }
+    // Watches the cell it starts: its output, once it ended.
+    let watch = |image: &str, args: &[&str]| {
+        let run = Request::Run(Run {
+            image: image.into(),
+            argv: args.iter().map(|a| Vec::from(*a)).collect(),
+            files: vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])],
+            watch: true,
+            ..Run::default()
+        });
+        let client = UnixStream::connect(socket_in(state));
+        thread::spawn(move || -> Result<(usize, Duration)> {
+            let t0 = Instant::now();
+            let mut client = client.map_err(|e| e.to_string())?;
+            client
+                .write_all(&run.encode(1))
+                .map_err(|e| e.to_string())?;
+            let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut client = stdio::BufReader::new(client);
+            let (mut decoder, mut byte, mut got) = (Decoder::any_version(), [0], 0);
+            loop {
+                let read = client.read_exact(&mut byte);
+                read.map_err(|e| format!("{got} bytes, then {e}"))?;
+                if let Some(Item::Frame(f)) = decoder.push(byte[0]) {
+                    match Message::decode(&f) {
+                        Ok(Message::Done { .. }) => {}
+                        Ok(Message::Output { data, .. }) => got += data.len(),
+                        Ok(Message::Ended { .. }) => return Ok((got, t0.elapsed())),
+                        other => return Err(format!("{got} bytes, then {other:?}")),
                     }
                 }
-            };
-            let _ = tx.send(format!("{} KiB, then {end}", got >> 10));
-        });
-    }
+            }
+        })
+    };
+    let loud: Vec<_> = (0..cells)
+        .map(|_| watch("spill", &["spill", "1", "second"]))
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let quiet = watch("hello", &["hello"]);
     match serving {
         Serving::Freely => {}
         Serving::Slowly => {
-            while t0.elapsed() < Duration::from_secs(5) {
+            for _ in 0..80 {
                 signal(libc::SIGSTOP);
                 thread::sleep(Duration::from_millis(20));
                 signal(libc::SIGCONT);
@@ -2351,26 +2353,31 @@ fn answers_after_output(state: &Path, cells: u32, serving: Serving) -> Result<St
             }
         }
         Serving::Stopped => {
-            thread::sleep(Duration::from_millis(200));
             signal(libc::SIGSTOP);
-            thread::sleep(Duration::from_secs(3));
+            thread::sleep(Duration::from_secs(2));
             signal(libc::SIGCONT);
         }
     }
-    drop(tx);
-    let ends: Vec<String> = ends.iter().collect();
-    let took = t0.elapsed();
-    let mut client = connect()?;
+    let end = |client: thread::JoinHandle<Result<(usize, Duration)>>| {
+        client.join().map_err(|_| "a client panicked")?
+    };
+    let quiet = end(quiet);
+    let loud: Vec<_> = loud.into_iter().map(end).collect();
+    let t0 = Instant::now();
+    let mut client = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
     client
         .write_all(&Request::List.encode(1))
         .map_err(|e| e.to_string())?;
-    let list = match read_reply(&mut client, 1) {
-        Ok(Message::Done { .. }) => "answered".to_string(),
-        other => format!("NOT answered: {other:?}"),
-    };
-    Ok(format!(
-        "{cells} cells print, server {serving:?}: `list` {list}; clients got {ends:?} in {took:?}"
-    ))
+    let list = read_reply(&mut client, 1).map(|_| t0.elapsed());
+    let said = format!(
+        "{cells} cells print, server {serving:?}: (bytes, end) of each {loud:?}, of a quiet cell \
+         {quiet:?}; `list` answered in {list:?}"
+    );
+    let heard = quiet.as_ref().is_ok_and(|&(bytes, _)| bytes > 0);
+    match heard && list.is_ok() && loud.iter().all(|l| l.is_ok()) {
+        true => Ok(said),
+        false => Err(said),
+    }
 }
 
 /// What the background server of the VM in `state` started beside its own
@@ -5949,26 +5956,24 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
         "no listener, 1 child, nothing built",
     )?;
-    let mut lost = Vec::new();
+    // Cells that print, and what is left for the operator (issue #669).
+    up_with(&[])?;
     for (cells, serving) in [
         (1, Serving::Freely),
         (4, Serving::Freely),
         (1, Serving::Slowly),
         (1, Serving::Stopped),
     ] {
-        up_with(&[])?;
-        let found = answers_after_output(&state, cells, serving)?;
-        report::text(&format!("[xtask] control: {found}"));
-        if found.contains("NOT answered") {
-            lost.push(found);
-        }
-        vmm_ends_with_its_server(&state)?;
+        let answered = answers_past_output(&state, cells, serving);
+        let (Ok(said) | Err(said)) = &answered;
+        report::text(&format!("[xtask] control: {said}"));
+        must(
+            answered.is_ok(),
+            &format!("cells that print leave room for others and the operator: {said}"),
+            "the end of every cell, and a reply to `list`",
+        )?;
     }
-    must(
-        lost.is_empty(),
-        &format!("requests are answered after cells printed: {lost:?}"),
-        "`list` answered",
-    )?;
+    ok(&["down"])?;
     // Its server killed: no VM stays behind, and the next `up` works.
     up_with(&[])?;
     let ended = vmm_ends_with_its_server(&state)?;

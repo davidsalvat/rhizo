@@ -53,6 +53,7 @@ use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
 use rhizo_snapshot::bundle::BundleError;
 use rhizo_snapshot::{FormatError, Snapshot};
+use rhizo_virtio::vsock::TX_MAX;
 
 /// How often the boot CPU looks at the control channel while it has
 /// nothing to run: often right after a request, less when the host is quiet
@@ -67,6 +68,12 @@ const OUTPUT_EVERY_NS: u64 = 10_000_000;
 const FRAME_GAP_NS: u64 = 1_000_000_000;
 /// Most output kept for a cell nobody watches (as a cell's own capture).
 const KEPT_OUTPUT: usize = 1 << 20;
+/// Most bytes that wait for the host in its queue while more output of cells
+/// goes in, and while more audit records do. The rest of the 4 MiB that end
+/// the connection is for replies: what cells cause never ends it (design D1
+/// of `keep-room-for-the-operator`).
+const OUTPUT_QUEUED: usize = TX_MAX / 2;
+const RECORDS_QUEUED: usize = TX_MAX / 8 * 5;
 /// Longest the kernel waits for its frames to leave (`link::finish`): its
 /// last ones before the power off, and a save's record before the save.
 const FINISH_NS: u64 = 1_000_000_000;
@@ -171,8 +178,11 @@ struct Server {
     stuck: bool,
 }
 
-/// The control channel: the vsock stream while the host is connected to
-/// it, the serial line otherwise (design D2 of `control-over-vsock`).
+/// The control channel: the serial line until the host connects to the
+/// vsock stream, and that stream from then on (design D2 of
+/// `control-over-vsock`). While the host has no connection to it, records
+/// and output wait where they are, and replies are lost with the connection
+/// that asked (design D2 of `keep-room-for-the-operator`).
 mod link {
     use crate::arch::console::control as serial;
     use crate::vsock;
@@ -208,7 +218,9 @@ mod link {
     /// whether all of it left on the channel `on` (a vsock connection, else
     /// the serial line, which holds nothing back).
     pub fn finish(on: Option<u32>, ns: u64) -> bool {
-        vsock::finish(crate::cell::now_ns() + ns) && vsock::connection() == on
+        vsock::finish(crate::cell::now_ns() + ns)
+            && vsock::connection() == on
+            && vsock::queued().is_some()
     }
 }
 
@@ -267,8 +279,10 @@ pub fn serve() {
         server.reap();
         server.expire();
         server.flush();
-        server.audit();
-        server.forget();
+        // A record that waits still needs its cell's row.
+        if server.audit() {
+            server.forget();
+        }
         let now = now_ns();
         if busy {
             fast_until = now + FAST_FOR_NS;
@@ -290,6 +304,9 @@ pub fn serve() {
                 _ => None,
             })
             .collect();
+        let watchers = server.watchers();
+        // Output that waited for room in the queue.
+        let left = (server.cells.iter()).any(|e| !e.watchers.is_empty() && !e.out.is_empty());
         let flush_at = now + OUTPUT_EVERY_NS;
         let Server {
             host,
@@ -310,9 +327,10 @@ pub fn serve() {
                 || decoder.in_frame()
                 || crate::vsock::connection() != on
                 || h.has_finished()
-                || (!watched.is_empty() && now_ns() >= flush_at)
-                || watched.iter().any(|&cell| h.has_output(cell))
-                || audit::pending()
+                || (share(watchers) > 0
+                    && (((left || !watched.is_empty()) && now_ns() >= flush_at)
+                        || watched.iter().any(|&cell| h.has_output(cell))))
+                || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
         });
     }
@@ -482,9 +500,16 @@ impl Server {
 
     /// Sends the host the audit records waiting, its identifiers in place
     /// of the kernel's, with the root of each cell's domain where the
-    /// record did not name it.
-    fn audit(&self) {
-        while let Some(mut r) = audit::take() {
+    /// record did not name it, while the queue has room for them. Returns
+    /// whether none waits any more.
+    fn audit(&self) -> bool {
+        loop {
+            if room(RECORDS_QUEUED) == 0 {
+                return !audit::pending();
+            }
+            let Some(mut r) = audit::take() else {
+                return true;
+            };
             if r.domain == 0 {
                 r.domain = self.host.tree().root_of(r.cell).unwrap_or(0);
             }
@@ -668,6 +693,8 @@ impl Server {
                     Place::Ended(state) => {
                         entry.place = Place::Ended(state);
                         self.flush();
+                        // No room for the rest of its output.
+                        self.tell_end(target);
                         self.cells.retain(|e| e.id != target);
                         self.ended.retain(|&id| id != target);
                     }
@@ -1151,11 +1178,11 @@ impl Server {
             "{how} of cell {target}, {n} bytes, crc {crc:08x}, to {a}.{b}.{c}.{d}:{}{scope}",
             to.port
         );
-        self.audit(); // makes room for it
+        let _ = self.audit(); // makes room for it
         let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
-        self.audit();
         let wait = if self.stuck { STUCK_NS } else { FINISH_NS };
-        self.stuck = !link::finish(self.vsock, wait);
+        let sent = self.audit() || (link::finish(self.vsock, wait) && self.audit());
+        self.stuck = !(sent && link::finish(self.vsock, wait));
         if !kept || self.stuck {
             return Err((
                 Error::Failed,
@@ -1772,24 +1799,41 @@ impl Server {
             *row = self.ended[*row] as usize;
         }
         gone.sort_unstable();
+        for &id in &gone {
+            self.tell_end(id as u32);
+        }
         let kept = |id: &u32| gone.binary_search(&(*id as usize)).is_err();
         self.cells.retain(|e| kept(&e.id));
         self.ended.retain(kept);
     }
 
-    /// Sends watched cells' new output, and tells their watchers when they
-    /// ended.
+    /// The watchers of every cell.
+    fn watchers(&self) -> usize {
+        self.cells.iter().map(|e| e.watchers.len()).sum()
+    }
+
+    /// Sends watched cells' new output, as much for each watcher as the
+    /// queue has room for, and tells them when their cell ended.
     fn flush(&mut self) {
+        let share = share(self.watchers());
+        if share == 0 {
+            return;
+        }
+        let mut ended = Vec::new();
         for entry in &mut self.cells {
             if entry.watchers.is_empty() {
                 continue;
             }
-            if let Place::Live(cell) = entry.place
+            // What waits here goes first; the rest waits in the cell's own
+            // capture, which is bounded.
+            if entry.out.is_empty()
+                && let Place::Live(cell) = entry.place
                 && let Some(new) = self.host.take_output(cell)
             {
-                keep(&mut entry.out, &new);
+                entry.out = new;
             }
-            for data in core::mem::take(&mut entry.out).chunks(MAX_OUTPUT) {
+            let rest = entry.out.split_off(share.min(entry.out.len()));
+            for data in core::mem::replace(&mut entry.out, rest).chunks(MAX_OUTPUT) {
                 let message = Message::Output {
                     cell: entry.id,
                     data: data.to_vec(),
@@ -1798,20 +1842,43 @@ impl Server {
                     send(w, &message);
                 }
             }
-            if let Place::Ended(state) = entry.place {
-                for w in entry.watchers.drain(..) {
-                    send(
-                        w,
-                        &Message::Ended {
-                            cell: entry.id,
-                            state,
-                            signal: entry.signal,
-                        },
-                    );
-                }
+            if entry.out.is_empty() && matches!(entry.place, Place::Ended(_)) {
+                ended.push(entry.id);
+            }
+        }
+        for id in ended {
+            self.tell_end(id);
+        }
+    }
+
+    /// Tells the watchers of host cell `id` how it ended, if it did.
+    fn tell_end(&mut self, id: u32) {
+        if let Ok(entry) = self.entry(id)
+            && let Place::Ended(state) = entry.place
+        {
+            for w in entry.watchers.drain(..) {
+                send(
+                    w,
+                    &Message::Ended {
+                        cell: entry.id,
+                        state,
+                        signal: entry.signal,
+                    },
+                );
             }
         }
     }
+}
+
+/// How many bytes of output each of `watchers` may be sent now.
+fn share(watchers: usize) -> usize {
+    room(OUTPUT_QUEUED) / watchers.max(1)
+}
+
+/// How many bytes may go into the queue to the host before `most` wait
+/// there: none while the host's connection is lost.
+fn room(most: usize) -> usize {
+    crate::vsock::queued().map_or(0, |n| most.saturating_sub(n))
 }
 
 /// Audits the end of kernel cell `cell` with `record`.

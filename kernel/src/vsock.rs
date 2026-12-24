@@ -32,6 +32,9 @@ struct Channel {
     out: Vec<u8>,
     /// Refused connections already reported on the console.
     reported: u32,
+    /// The host was connected: its frames wait for its next connection, and
+    /// take the serial line no more.
+    served: bool,
 }
 
 const _: () = assert!(SECRET_LEN == vsock::SECRET_LEN);
@@ -71,6 +74,7 @@ pub fn init() {
             stream: Gate::new(Stream::new(cid, VSOCK_PORT), secret),
             out: Vec::new(),
             reported: 0,
+            served: false,
         });
     });
 }
@@ -152,10 +156,12 @@ fn pump(c: &mut Channel) {
         stream,
         out,
         reported,
+        served,
     } = c;
     while dev.recv(&mut |h, data| {
         stream.take(h, data);
     }) {}
+    *served |= stream.connection().is_some();
     stream.expire(crate::cell::now_ns());
     if stream.refused() != *reported {
         // Each refused connection is audited; repeats fold per second.
@@ -225,14 +231,25 @@ pub fn finish(deadline: u64) -> bool {
     }
 }
 
-/// Sends `bytes` (a frame) to the host; `false` if it is not connected.
+/// Bytes of frames that wait for the host to read; `None` once its
+/// connection ended, until it makes another.
+pub fn queued() -> Option<usize> {
+    CHANNEL.with(|c| match c {
+        Some(c) if c.stream.connection().is_some() => Some(c.stream.queued()),
+        Some(c) if c.served => None,
+        _ => Some(0),
+    })
+}
+
+/// Sends `bytes` (a frame) to the host, or drops them if its connection
+/// ended; `false` if it never made one.
 pub fn write(bytes: &[u8]) -> bool {
     CHANNEL.with(|c| {
         let Some(c) = c.as_mut() else {
             return false;
         };
-        let sent = c.stream.write(bytes);
+        c.stream.write(bytes);
         pump(c);
-        sent
+        c.served
     })
 }
