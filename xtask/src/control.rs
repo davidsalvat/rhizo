@@ -2279,6 +2279,22 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     Ok(())
 }
 
+/// The median time of 200 `list`s to the server of the VM in `state`.
+fn list_time(state: &Path) -> Result<Duration> {
+    let mut client = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let mut times = Vec::new();
+    for id in 1..=200 {
+        let t0 = Instant::now();
+        client
+            .write_all(&Request::List.encode(id))
+            .map_err(|e| e.to_string())?;
+        read_reply(&mut client, id)?;
+        times.push(t0.elapsed());
+    }
+    times.sort_unstable();
+    Ok(times[times.len() / 2])
+}
+
 /// How the background server runs while cells print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Serving {
@@ -5958,6 +5974,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     )?;
     // Cells that print, and what is left for the operator (issue #669).
     up_with(&[])?;
+    report::text(&format!(
+        "[xtask] control: `list` with nothing printed: {:?}",
+        list_time(&state)?
+    ));
     for (cells, serving) in [
         (1, Serving::Freely),
         (4, Serving::Freely),
