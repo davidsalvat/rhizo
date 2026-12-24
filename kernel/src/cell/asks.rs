@@ -420,14 +420,10 @@ impl Host {
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
-                // The entry outlives its grant, whose number another
-                // cell's grant may have taken since.
                 let held = self.with_handles(|_, _, grants| {
-                    grants.get(g).is_some_and(|x| {
-                        matches!(x.object(), Object::Cell(_))
-                            && x.holder() == asked.cell
-                            && *x.label() == l
-                    })
+                    grants
+                        .entry(asked.cell, l.as_bytes(), g)
+                        .is_some_and(|x| matches!(x.object(), Object::Cell(_)))
                 });
                 if held { Ok(g) } else { Err(EACCES) }
             }
