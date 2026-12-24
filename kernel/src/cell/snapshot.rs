@@ -821,8 +821,8 @@ impl Host {
         if !may_copy(cell) {
             return None;
         }
-        // One check for most copies: of a cell without a memory limit, in
-        // which the kernel changes nothing before they run.
+        // One check for most copies. It names all that a copy may hold and
+        // memory is asked for: a memory limit, handles and sockets.
         match cell.quota.memory == u64::MAX && !any_handles() && !fs.has_sockets() {
             true => self.copy_template(id, index, true, (capture, echo)),
             false => self.copy_held(id, index, (capture, echo)),
