@@ -1,5 +1,6 @@
-# Measurement branch, never merged: what each part of the barrier between
-# domains costs (change `contain-speculation`, task 4.3).
+# Measurement branch, never merged: which metrics move with the barrier
+# between domains, and which with something else (change
+# `contain-speculation`, task 4.3). `base` is main's own kernel.
 name: bench
 on:
   push:
@@ -9,19 +10,31 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup
-      - run: cargo xtask --arch x86_64 build --release
+        with:
+          sources: "true"
+      - name: Build the kernels
+        run: |
+          k=target/x86_64-unknown-none/release/rhizo-kernel
+          cargo xtask --arch x86_64 build --release && cp $k k-probe
+          PROBE_PACKAGES=1 cargo xtask --arch x86_64 build --release && cp $k k-numpy
+          git checkout -q -f d086ddf
+          sed -i 's/build_kernel(Profile::from_args(rest), &\[\])/build_kernel(Profile::from_args(rest), \&["bench-cell"])/' xtask/src/lib.rs
+          grep -c 'from_args(rest), &\["bench-cell"\]' xtask/src/lib.rs
+          cargo xtask --arch x86_64 build --release && cp $k k-base
       - uses: actions/upload-artifact@v4
         with:
           name: kernel
-          path: target/x86_64-unknown-none/release/rhizo-kernel
+          path: k-*
   probe:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -36,13 +49,21 @@ jobs:
           name: kernel
       - name: Measure
         run: |
+          vm() { # kernel, CPUs, MiB, last line
+            timeout 400 sudo qemu-system-x86_64 -M microvm,rtc=off,pit=off,pic=off,isa-serial=on -cpu max -smp $2 -m $3M \
+              -nodefaults -no-user-config -display none -no-reboot -accel kvm \
+              -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none \
+              -kernel $1 -append "console=e9 exit=debug-exit" </dev/null | sed "/$4/q" | grep -a 'PROBE\|PANIC\|panic\|rhizo-smp ' || true
+          }
           {
             grep -m1 'model name' /proc/cpuinfo
-            for cpus in 1 1; do
-              timeout 300 sudo qemu-system-x86_64 -M microvm,rtc=off,pit=off,pic=off,isa-serial=on -cpu max -smp $cpus -m 512M \
-                -nodefaults -no-user-config -display none -no-reboot -accel kvm \
-                -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none \
-                -kernel rhizo-kernel -append "console=e9 exit=debug-exit" </dev/null | sed '/PROBE end/q' | grep -a 'PROBE\|PANIC\|panic' || true
-            done
-          } 2>&1 | tee probe.txt
+            if grep -q 6975P /proc/cpuinfo; then
+              for round in 1 2 3 4 5 6; do
+                echo "SMP base"; vm k-base 4 1024 'rhizo-smp '
+                echo "SMP probe"; vm k-probe 4 1024 'PROBE end'
+              done
+              vm k-probe 1 1024 'PROBE end'
+              vm k-numpy 1 2048 'PROBE end'
+            fi
+          } 2>&1 | cut -c1-330 | tee probe.txt
           echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"

@@ -16,6 +16,8 @@ pub(super) fn multi_core() -> (u64, u64, u64, u64, u64) {
         let ids: Vec<u32> = (0..4 * crate::smp::count())
             .map(|_| host.spawn(image, argv, false, false).expect("spawn"))
             .collect();
+        #[cfg(target_arch = "x86_64")]
+        let n = crate::arch::speculation::COUNT.load(Ordering::Relaxed);
         let t0 = bench_clock();
         if parallel {
             host.run(|_| false);
@@ -23,6 +25,11 @@ pub(super) fn multi_core() -> (u64, u64, u64, u64, u64) {
             while host.step() {}
         }
         let t1 = bench_clock();
+        #[cfg(target_arch = "x86_64")]
+        BATCH[usize::from(argv[0] == b"piper") * 2 + usize::from(parallel)].fetch_add(
+            crate::arch::speculation::COUNT.load(Ordering::Relaxed) - n,
+            Ordering::Relaxed,
+        );
         for id in ids {
             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
         }
@@ -280,49 +287,8 @@ pub(super) fn covert() -> (u64, u64, u64, u64) {
     (COVERT_PERIOD_NS, COVERT_BITS, shared, sets)
 }
 
-/// Measurement only: a round trip between two roots on a channel, each on a
-/// CPU of its own (`sets`: CPUs 2 and 3) or where the scheduler puts them.
+/// Measurement only: barriers in the timed batches of [`multi_core`]:
+/// `spin` on one CPU and on all, `piper` on one CPU and on all.
 #[cfg(target_arch = "x86_64")]
-pub(super) fn rtt_apart(sets: bool) -> (u64, u64) {
-    use crate::arch::speculation::COUNT;
-    const TRIPS: u64 = 200;
-    const RUNS: usize = 9;
-    let image = test_image("handles");
-    let mut host = Host::new();
-    let mut ns = Vec::new();
-    let mut barriers = Vec::new();
-    for _ in 0..RUNS {
-        host.finished.clear();
-        let a = host
-            .spawn(image, &[b"handles", b"rtt", b"peer", b"200"], true, false)
-            .expect("spawn");
-        let b = host
-            .spawn(image, &[b"handles", b"echoes", b"peer"], true, false)
-            .expect("spawn");
-        if sets {
-            for (id, cpu) in [(a, 2), (b, 3)] {
-                let set = rhizo_cap::Spec {
-                    cpus: 1 << cpu,
-                    ..rhizo_cap::Spec::default()
-                };
-                host.place(id, rhizo_cap::HOST, set, 0).expect("its set");
-            }
-        }
-        host.grant_channel(a, b, super::cells::TALK, b"peer")
-            .expect("a channel");
-        // Until the waiter waits and the waker sleeps.
-        host.run_until(now_ns() + 20_000_000, |_| false);
-        let n = COUNT.load(Ordering::Relaxed);
-        let t0 = bench_clock();
-        assert!(host.wake(a));
-        host.run(|h| h.finished(b).is_some());
-        ns.push(bench_ns(bench_clock() - t0).unwrap_or(0) / TRIPS);
-        barriers.push(u64::from(COUNT.load(Ordering::Relaxed) - n) * 100 / TRIPS);
-        for id in [a, b] {
-            assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
-        }
-    }
-    ns.sort_unstable();
-    barriers.sort_unstable();
-    (ns[RUNS / 2], barriers[RUNS / 2])
-}
+pub(super) static BATCH: [core::sync::atomic::AtomicU32; 4] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 4];

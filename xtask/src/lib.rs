@@ -173,9 +173,15 @@ pub fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or_default();
     let result = match args.first().map(String::as_str) {
         Some("check") => cmd_check(),
-        Some("build") => {
-            build_kernel(Profile::from_args(rest), &["bench-cell"]).map(|path| println!("{}", path.display()))
-        }
+        Some("build") => build_kernel(
+            Profile::from_args(rest),
+            &if env::var_os("PROBE_PACKAGES").is_some() {
+                vec!["bench-cell", "packages"]
+            } else {
+                vec!["bench-cell"]
+            },
+        )
+        .map(|path| println!("{}", path.display())),
         Some("run") => RunArgs::parse(rest).and_then(|a| cmd_run(&a)),
         Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a)),
         Some("bench") => bench::Options::parse(rest).and_then(|o| bench::cmd(&o)),
