@@ -2,7 +2,6 @@
 //! `snapshots` and `fork`).
 
 use super::*;
-use rhizo_cap::Error as CapError;
 use rhizo_snapshot::UNKNOWN_GENERATION;
 
 /// How [`Host::resume`] restores memory.
@@ -95,6 +94,8 @@ impl Host {
             return None;
         }
         let on_disk = live.fs.on_disk();
+        // Counted while it is suspended only.
+        let parked = if on_disk { live.fs.parked_cost() } else { 0 };
         if on_disk && !volumes::may_park(&live) {
             self.requeue(live, wake);
             return None;
@@ -120,7 +121,7 @@ impl Host {
                 });
             }
         }
-        let (files, sockets) = export_sockets(&live.fs);
+        let (files, sockets) = export_sockets(&live.fs, id);
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -164,6 +165,7 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
+            heap: live.frames.heap().saturating_sub(parked),
             sockets: live.fs.sockets_held(),
             resized: false,
         });
@@ -186,29 +188,48 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Result<u32, Snapshot> {
-        self.resume_bound(snapshot, mode, capture, echo, &[], &mut None)
+        self.resume_with(snapshot, mode, (capture, echo), None)
     }
 
-    /// [`resume`](Self::resume) of a snapshot loaded from bytes whose model
-    /// sessions take the accelerator handles `binds` gives it under their
-    /// labels (design D10 of `add-accelerators`), before it first runs;
-    /// `refused` is a handle refused, if one is: then it holds none of
-    /// them, and its sessions read as closed.
+    /// [`resume`](Self::resume) of a snapshot loaded from bytes with what
+    /// `binds` gives it under its labels, before it first runs: accelerator
+    /// handles for its model sessions (design D10 of `add-accelerators`) and
+    /// volumes, attached by now, for those it recorded (design D8 of
+    /// `add-volumes`). A volume refused gives the snapshot back; those that
+    /// no cell holds then are detached.
     pub fn resume_bound(
         &mut self,
         snapshot: Snapshot,
         mode: Resume,
         capture: bool,
         echo: bool,
-        binds: &[accel::AccelBind],
-        refused: &mut Option<CapError>,
+        binds: &mut Binds<'_>,
+    ) -> Result<u32, Snapshot> {
+        let recorded =
+            binds.volumes.is_empty() || Self::volumes_recorded(&[snapshot.handles()], binds);
+        let resumed = match recorded {
+            true => self.resume_with(snapshot, mode, (capture, echo), Some(binds)),
+            false => Err(snapshot),
+        };
+        if resumed.is_err() {
+            self.unbind_volumes(binds);
+        }
+        resumed
+    }
+
+    fn resume_with(
+        &mut self,
+        snapshot: Snapshot,
+        mode: Resume,
+        output: (bool, bool),
+        binds: Option<&mut Binds<'_>>,
     ) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
         // A cell suspended here keeps its node, and its network's policy
         // (design D7); a loaded one starts with none, unless placed.
         let origin = snapshot.origin();
         let policy = has_policies() && self.is_suspended(origin);
-        let mut live = self.restore(snapshot, mode, (capture, echo), binds, refused)?;
+        let mut live = self.restore(snapshot, mode, output, binds)?;
         if !self.held_signals.is_empty() {
             self.post_held(origin, &mut live);
         }
@@ -232,7 +253,7 @@ impl Host {
     )]
     pub fn load_template(&mut self, snapshot: Snapshot) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
-        let live = self.restore(snapshot, Resume::Eager, (false, false), &[], &mut None)?;
+        let live = self.restore(snapshot, Resume::Eager, (false, false), None)?;
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
         }
@@ -245,15 +266,14 @@ impl Host {
     }
 
     /// The live cell `snapshot` holds, not yet scheduled; loaded from
-    /// bytes, with the accelerator handles `binds` gives its sessions
+    /// bytes, with what `binds` gives it
     /// ([`resume_bound`](Self::resume_bound)).
     pub(super) fn restore(
         &mut self,
         snapshot: Snapshot,
         mode: Resume,
         (capture, echo): (bool, bool),
-        binds: &[accel::AccelBind],
-        refused: &mut Option<CapError>,
+        mut binds: Option<&mut Binds<'_>>,
     ) -> Result<Box<Live>, Snapshot> {
         // Suspended here: it takes back what it held (design D13). Its record
         // goes last, where it stays unless the cell is made: until then
@@ -284,10 +304,12 @@ impl Host {
                 return Err(snapshot);
             }
         }
+        let Some(id) = new_id() else {
+            return Err(snapshot);
+        };
         let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut || KernelFrames.alloc()) else {
             return Err(snapshot);
         };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if user::CELL_ROOT_HAS_KERNEL_HALF {
             pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
         }
@@ -330,9 +352,14 @@ impl Host {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(lazy.into_snapshot());
         }
+        let mut heap = 0;
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
-            debug_assert!(held.is_some_and(|s| s.id == origin), "another's record");
+            debug_assert!(
+                held.as_ref().is_some_and(|s| s.id == origin),
+                "another's record"
+            );
+            heap = held.map_or(0, |s| s.heap);
             if !self.held_aside.is_empty() {
                 self.drop_aside(origin);
             }
@@ -343,24 +370,40 @@ impl Host {
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
         let mut fs = files_of(snapshot);
+        // Before its memory: refused, the snapshot is still whole.
+        if let Some(binds) = binds.as_deref_mut()
+            && !binds.volumes.is_empty()
+            && origin == 0
+        {
+            if !self.bind_volumes(id, &mut fs, &snapshot.handles().handles, binds) {
+                self.cell_left(id, Ending::Killed);
+                self.leave_restored(&cell, origin);
+                space::destroy(pt, &mut DirectMap, &mut KernelFrames);
+                return Err(lazy.into_snapshot());
+            }
+            cell.exposed |= fs.on_disk();
+        }
         if snapshot.has_sockets() {
-            import_sockets(&mut fs, &snapshot.sockets(), id, back);
+            import_sockets(&mut fs, &snapshot.sockets(), id, back.then_some(origin));
         }
         let wx = snapshot.wx();
-        let used = Meter::new(1, u64::MAX); // the root
         // Lazily, each page comes back on its first touch: a frame given
         // back is mapped then, without a copy (design D3 of
         // `incremental-suspend`).
+        let mut used = 1; // the root
         if mode == Resume::Eager {
+            let meter = Meter::new(used, u64::MAX);
             // Short of frames, what is left stays pending, restored lazily.
-            let _ = lazy.finish(&pt, &used);
+            let _ = lazy.finish(&pt, &meter);
+            used = meter.used();
         }
-        let mut live = self.new_live(cell, capture, echo, fs, used.used());
+        let mut live = self.new_live(cell, capture, echo, fs, used);
+        if heap != 0 {
+            live.frames.bring(heap);
+            accel::credits_follow(origin, id);
+        }
         if back && any_handles() {
-            let owned = self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
-            // The room of the channels it made is its memory's again; past
-            // its limit, it gives it back as they end.
-            let _ = live.frames.charge(u64::from(owned) * rhizo_cap::ROOM);
+            self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
             if accel::any_session() {
                 self.resume_sessions(id, &live, lazy.snapshot());
             }
@@ -368,8 +411,11 @@ impl Host {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
             self.copy_views(&mut live, origin, lazy.snapshot());
-        } else if !binds.is_empty() && origin == 0 {
-            *refused = self.load_sessions(&mut live, lazy.snapshot(), binds);
+        } else if let Some(binds) = binds
+            && !binds.accels.is_empty()
+            && origin == 0
+        {
+            binds.accel_refused = self.load_sessions(&mut live, lazy.snapshot(), binds.accels);
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it
@@ -378,7 +424,18 @@ impl Host {
             live.wait_again();
             live.fs.forget_detached();
         }
-        live.demand.lazy = (lazy.left > 0).then_some(lazy);
+        // Loaded from bytes, its files are its own (a template's copies
+        // share the template's).
+        if !back && self.tree.get().get(origin).is_none() {
+            live.frames.bring(rhizo_abi::files_hold(&live.fs));
+        }
+        if live.frames.limit() < Quota::NONE.frames() {
+            live.frames.expect(lazy.needs());
+        }
+        // Not `then_some`, which copies it once more.
+        if lazy.left > 0 {
+            live.demand.lazy = Some(lazy);
+        }
         live.demand.wx = wx;
         live.deadlines = deadlines;
         Ok(live)
@@ -520,11 +577,11 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Option<Box<Live>> {
+        let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
         let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let cell = Cell {
             id,
             root: child.root(),
@@ -618,7 +675,7 @@ impl Host {
         if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
             return None;
         }
-        let (files, sockets) = export_sockets(fs);
+        let (files, sockets) = export_sockets(fs, id);
         let mut snapshot = sharing(true, || {
             Snapshot::capture::<Format>(
                 user::MACHINE,
@@ -664,7 +721,7 @@ impl Host {
                       network card",
                 );
             } else {
-                crate::audit::deny(
+                crate::audit::caused(
                     crate::audit::Kind::Publish,
                     id,
                     domain,

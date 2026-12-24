@@ -35,11 +35,14 @@ pub(super) const ALL: &[TestCase] = &[
 /// Memory that is not leaked: frames free in the allocator plus frames the
 /// kernel heap holds (it keeps some small-object pages for reuse), and
 /// the heap's live allocations; measured with no image kept loaded (spec
-/// `cells`, image cache: those frames are the kernel's until dropped) and
-/// no connection through the card still closing ([`settle_wire`]).
+/// `cells`, image cache: those frames are the kernel's until dropped), the
+/// file system cells without files share already built (once, on first
+/// use: its allocations are the kernel's from then on) and no connection
+/// through the card still closing ([`settle_wire`]).
 pub(super) fn memory_balance() -> (u64, usize) {
     settle_wire();
     crate::cell::drop_images();
+    drop(crate::cell::no_files());
     (free_or_in_heap(), crate::heap::stats().live)
 }
 
@@ -131,10 +134,12 @@ fn a_thousand_idle_cells() {
                     .expect("fork")
             })
             .collect();
-        // Each child runs once, into its sleep (one more step would wait an
-        // hour for the first to wake).
-        for _ in 0..N {
-            host.step();
+        // Each child runs into its sleep, even if preempted on the way (a
+        // loaded host; once all sleep, a step would wait an hour).
+        for &id in &ids {
+            while !host.asleep(id) {
+                host.step();
+            }
         }
         assert_eq!(host.live(), N);
         let per_cell = (before - memory::free_bytes()) / N as u64;
@@ -255,12 +260,8 @@ fn a_wake_before_the_sleep_is_kept() {
     }
     // Before or at its yield: runnable, not asleep.
     assert!(host.wake(id));
-    // At most its yield, then its sleep of an hour, which ends at once.
-    for _ in 0..2 {
-        if host.finished(id).is_none() {
-            host.step();
-        }
-    }
+    // Its yield, then its sleep of an hour, which ends at once.
+    run_to_end(&mut host, &[id]);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "ready\nwoken\n".into()));
 }
 
@@ -319,12 +320,8 @@ fn a_wait_on_descriptors_keeps_no_time() {
         .expect("fork");
     let woken = waiting(&mut host);
     assert!(host.wake(woken));
-    // A slice each: the call made again, `timed out`, the exit.
-    for _ in 0..4 {
-        if host.finished(child).is_none() || host.finished(woken).is_none() {
-            host.step();
-        }
-    }
+    // The call made again, `timed out`, the exit.
+    run_to_end(&mut host, &[child, woken]);
     // The fork's output starts after the template's `ready`.
     assert_eq!(ended(&host, child), (Ending::Exit(0), "timed out\n".into()));
     assert_eq!(
@@ -396,11 +393,7 @@ fn a_template_travels_as_bytes() {
     let copies: Vec<u32> = (0..2)
         .map(|_| host.spawn_from_template(loaded, true, false).expect("copy"))
         .collect();
-    for _ in 0..6 {
-        if copies.iter().any(|&c| host.finished(c).is_none()) {
-            host.step();
-        }
-    }
+    run_to_end(&mut host, &copies);
     for c in copies {
         assert_eq!(ended(&host, c), (Ending::Exit(0), "timed out\n".into()));
     }
@@ -409,17 +402,39 @@ fn a_template_travels_as_bytes() {
     assert_eq!(memory_balance(), before, "every frame back");
 }
 
+/// Runs the host until every cell of `ids` has ended, 10 s at most: steps
+/// end with their slice, which can come before a cell's wait on a loaded
+/// host, so no count of them is enough; a cell left asleep for an hour
+/// fails the test instead of hanging it.
+fn run_to_end(host: &mut Host, ids: &[u32]) {
+    let by = crate::cell::now_ns() + 10_000_000_000;
+    host.run_until(by, |h| ids.iter().all(|&id| h.finished(id).is_some()));
+    for &id in ids {
+        assert!(host.finished(id).is_some(), "cell {id} did not end in 10 s");
+    }
+}
+
 /// Parks cell `id` as soon as it waits (change `park-idle-cells`),
-/// stepping the host until then.
-fn park_when_waiting(host: &mut Host, id: u32) {
+/// stepping the host until then: a step ends with its slice, which can
+/// come before the wait on a loaded host. Returns the free memory right
+/// before and right after the `park` that took it.
+fn park_when_waiting(host: &mut Host, id: u32) -> (u64, u64) {
     for _ in 0..100 {
+        let live = memory::free_bytes();
         if host.park(id) {
+            let parked = memory::free_bytes();
             assert!(host.is_parked(id));
-            return;
+            return (live, parked);
         }
         host.step();
     }
-    panic!("cell {id} never waited");
+    panic!(
+        "cell {id} never waited: waits {}, asleep {}, parked {}, ended {:?}",
+        host.waits(id),
+        host.asleep(id),
+        host.is_parked(id),
+        host.finished(id).map(|f| f.ending)
+    );
 }
 
 /// Spec `snapshots`, "A running cell is not parked": neither a cell with a
@@ -686,14 +701,9 @@ fn parked_cells_give_their_memory_back() {
                     .expect("fork")
             })
             .collect();
-        // Each runs once, into its sleep.
-        for _ in &ids {
-            host.step();
-        }
         for &id in &ids {
-            let live = memory::free_bytes();
-            assert!(host.park(id), "an idle copy waits");
-            assert!(memory::free_bytes() > live, "parking frees its tables");
+            let (live, parked) = park_when_waiting(&mut host, id);
+            assert!(parked > live, "parking frees its tables");
         }
         assert!(host.kill(ids[0]), "a parked cell killed");
         // The others end with the host, still parked.

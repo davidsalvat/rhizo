@@ -54,6 +54,11 @@ impl Dir {
     pub fn floor_lock(&self) -> PathBuf {
         self.0.join("floor.lock")
     }
+    /// The key of the link between the kernel and its accelerator broker
+    /// (`crate::accel::key`).
+    pub fn broker_key(&self) -> PathBuf {
+        self.0.join("broker.key")
+    }
     /// The kernel image the VM booted (a copy: later builds replace the
     /// original).
     pub fn kernel(&self) -> PathBuf {
@@ -70,6 +75,7 @@ impl Dir {
             self.kernel(),
             self.log(),
             self.floor_lock(),
+            self.broker_key(),
             self.state(),
         ] {
             let _ = fs::remove_file(file);

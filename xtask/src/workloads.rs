@@ -197,7 +197,7 @@ fn laptop(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let mut samples: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
@@ -326,7 +326,7 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let runs = if opts.soak { 1 } else { opts.runs.clamp(1, 3) };

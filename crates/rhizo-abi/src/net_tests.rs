@@ -116,6 +116,12 @@ impl World {
     }
 }
 
+/// 10.0.0.0/24, private: opened as the host opens a range, for the tests
+/// whose cell goes there.
+fn lan() -> rhizo_net::Rule {
+    rhizo_net::Rule::new(rhizo_net::Proto::Any, [10, 0, 0, 0], 24, 0, u16::MAX).unwrap()
+}
+
 #[test]
 fn pipes_carry_bytes_and_block_when_empty() {
     let mut w = World::new(Arch::Aarch64);
@@ -490,7 +496,8 @@ fn socket_errors_follow_linux() {
         [(w.cell.id, rhizo_net::Proto::Tcp, [10, 0, 0, 1], 9)],
         "reported for the audit log"
     );
-    // Egress `full`, and the kernel has no card.
+    // Egress `full`, the host opened the address, and the kernel has no card.
+    w.net.set_floor(&[], &[lan()]).unwrap();
     w.net.set_egress(w.cell.id, rhizo_net::Egress::Full);
     assert_eq!(w.call(CONNECT, &[c, ADDR, 16]).0, -101, "ENETUNREACH");
     assert_eq!(w.call(BIND, &[c, ADDR, 16]).0, -99, "EADDRNOTAVAIL");
@@ -764,6 +771,7 @@ fn the_card_takes_memory_the_kernel_has() {
             gateway: None,
         };
         w.net.attach(&mut link, config, 0, 7);
+        w.net.set_floor(&[], &[lan()]).unwrap();
         w.net.set_egress(w.cell.id, rhizo_cap::Egress::Full);
         if limited {
             w.frames.metered = Some((0, 1024));
@@ -795,6 +803,7 @@ fn closing_connections_make_room_for_sockets() {
         gateway: None,
     };
     w.net.attach(&mut link, config, 0, 7);
+    w.net.set_floor(&[], &[lan()]).unwrap();
     w.net.set_egress(w.cell.id, rhizo_cap::Egress::Full);
     w.fs.set_limits(64, 1);
     w.poke(ADDR, &sin([10, 0, 0, 1], 80));

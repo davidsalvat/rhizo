@@ -180,6 +180,12 @@ fn console_is_open_and_lowest_fd_is_reused() {
     fs.close(3).unwrap();
     assert_eq!(fs.open(None, b"a", RW, 2), Ok(3));
     assert_eq!(fs.close(9), Err(Error::BadFd));
+    for past in [Fd::MAX, 1 << 31, FD_MAX as Fd] {
+        assert_eq!(fs.kind(past), Err(Error::BadFd));
+        assert_eq!(fs.close(past), Err(Error::BadFd));
+        assert_eq!(fs.dup(past, 0, false, false), Err(Error::BadFd));
+        assert_eq!(fs.cloexec(past, None), Err(Error::BadFd));
+    }
 }
 
 #[test]

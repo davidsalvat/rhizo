@@ -21,8 +21,8 @@
 //! reach outside the loopback network only where its network's egress
 //! policy allows ([`Net::set_egress`]; `None`, the default, allows
 //! nothing), and never where the host's deny floor forbids
-//! ([`Net::set_floor`]; by default the card's gateway and name servers,
-//! the host as the guest sees it). Connections and datagrams out are
+//! ([`Net::set_floor`]; by default the card's gateway, name servers and
+//! network, and the private, reserved, loopback and link-local ranges). Connections and datagrams out are
 //! checked, datagrams in are dropped unless their source is allowed, and
 //! narrowing a policy resets the connections it no longer allows. A socket
 //! through the card keeps its network's port for its cell, while the port
@@ -440,6 +440,16 @@ impl Ports {
     }
 }
 
+/// A socket of a suspended cell, held with one reference.
+#[derive(Debug)]
+struct Parked {
+    key: u64,
+    /// The cell that parked it: only its resume takes it back, only its
+    /// end closes it.
+    owner: u32,
+    socket: Handle,
+}
+
 /// Every socket of the kernel.
 #[derive(Debug)]
 pub struct Net {
@@ -463,9 +473,8 @@ pub struct Net {
     /// S15 of `docs/security.md`): a forged snapshot cannot name another
     /// cell's parked connection by guessing it.
     secret: [u64; 2],
-    /// Listeners and connections of suspended cells, by key, each holding
-    /// one reference.
-    parked: Vec<(u64, Handle)>,
+    /// Listeners, connections and channel endpoints of suspended cells.
+    parked: Vec<Parked>,
     /// Waiters taken off the wait queues of sockets that changed, for the
     /// caller to wake ([`drain_woken`](Self::drain_woken)).
     woken: Vec<u32>,
@@ -473,8 +482,8 @@ pub struct Net {
     policies: Vec<(u32, Egress)>,
     /// The network budgets on the card (module `budget`).
     budgets: Budgets,
-    /// The host's deny floor beyond the card's gateway and name servers,
-    /// and the destinations carved out of it.
+    /// The host's deny floor beyond what is always in it, and the
+    /// destinations carved out of it.
     floor: Vec<Rule>,
     carved: Vec<Rule>,
     /// The destinations carved out of the floor for builder networks only
@@ -599,6 +608,20 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Whether `ip` is in a range no public host has: "this" network, private
+/// networks (RFC 1918 and 6598), loopback, link-local, where clouds serve
+/// credentials, or the reserved 240.0.0.0/4, which some networks use inside.
+fn is_private(ip: [u8; 4]) -> bool {
+    matches!(
+        ip,
+        [0 | 10 | 127 | 240.., ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+    )
+}
+
 fn is_loopback(ip: [u8; 4]) -> bool {
     ip[0] == 127
 }
@@ -704,9 +727,11 @@ impl Net {
 
     /// Sets the host's deny floor (design D7): `deny` holds at most
     /// [`FLOOR_MAX`](rhizo_cap::limits::FLOOR_MAX) rules no policy reaches,
-    /// beyond the card's gateway and name servers (always in the floor);
-    /// `carved` the exact destinations allowed through it all the same (the
-    /// model endpoints). Connections the floor now forbids are reset.
+    /// beyond what is always in it (the card's gateway, name servers and
+    /// network, and every private range); `carved` the destinations allowed
+    /// through it all the same: exact addresses (the model endpoints), and
+    /// ranges, which open neither the card's own hosts nor what `deny`
+    /// holds. Connections the floor now forbids are reset.
     pub fn set_floor(&mut self, deny: &[Rule], carved: &[Rule]) -> Result<()> {
         let max = rhizo_cap::limits::FLOOR_MAX;
         if deny.len() > max || carved.len() > max {
@@ -757,11 +782,16 @@ impl Net {
     /// Whether the floor keeps network `net` from `ip`:`port`, whatever its
     /// policy.
     fn floored(&self, net: u32, proto: Proto, ip: [u8; 4], port: u16) -> bool {
-        let host = self.wire.as_ref().is_some_and(|w| w.is_host(ip));
         let holds = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
+        let card =
+            |on: fn(&wire::Wire, [u8; 4]) -> bool| self.wire.as_ref().is_some_and(|w| on(w, ip));
+        // The host's own addresses and what it denies by name: a range
+        // opened around them does not open them too.
+        let named = card(wire::Wire::is_host) || holds(&self.floor);
+        let opens = |r: &Rule| (!named || r.net().1 == 32) && r.allows(proto, ip, port);
         net != 0
-            && (host || holds(&self.floor))
-            && !holds(&self.carved)
+            && (named || is_private(ip) || card(wire::Wire::on_lan))
+            && !self.carved.iter().any(opens)
             && !(self.builders.contains(&net) && holds(&self.index))
     }
 
@@ -778,14 +808,21 @@ impl Net {
             if net.is_some_and(|n| n != s.net) {
                 continue;
             }
-            let net = s.net;
-            if let (&State::Wire { handle, domain, .. }, Some(Addr::Inet { ip, port })) =
-                (&s.state, s.remote.clone())
-                && !self.allows(net, Proto::Tcp, ip, port)
-            {
-                self.wire_reset(h, handle, net, domain);
-            }
+            self.reset_denied(h);
             self.drop_denied(h);
+        }
+    }
+
+    /// Resets `h` if it is a connection through the card its network's
+    /// policy does not allow.
+    fn reset_denied(&mut self, h: Handle) {
+        let Ok(s) = self.get(h) else { return };
+        let net = s.net;
+        if let (&State::Wire { handle, domain, .. }, Some(Addr::Inet { ip, port })) =
+            (&s.state, s.remote.clone())
+            && !self.allows(net, Proto::Tcp, ip, port)
+        {
+            self.wire_reset(h, handle, net, domain);
         }
     }
 
@@ -1999,26 +2036,13 @@ impl Net {
         }
     }
 
-    /// Moves parked socket `h` and the connections waiting on it (if it
-    /// listens) into network `net`.
-    fn move_to(&mut self, h: Handle, net: u32) {
-        let Ok(s) = self.get_mut(h) else { return };
-        s.net = net;
-        if let State::Listening { queue, .. } = &s.state {
-            for q in queue.clone() {
-                if let Ok(q) = self.get_mut(q) {
-                    q.net = net;
-                }
-            }
-        }
-    }
-
-    /// What a snapshot keeps of `h` (design D4 of `add-sockets-and-poll`):
-    /// a listener, a connection or a channel endpoint (which comes back as
-    /// reset unless taken back) is also parked, with one more reference,
-    /// until [`import`](Self::import) or [`unpark`](Self::unpark) takes it
-    /// back (design D1 of `keep-tcp-across-suspend`).
-    pub fn export(&mut self, h: Handle) -> Result<Record> {
+    /// What a snapshot of cell `owner` keeps of `h` (design D4 of
+    /// `add-sockets-and-poll`): a listener, a connection or a channel
+    /// endpoint (which comes back as reset unless taken back) is also parked
+    /// as `owner`'s, with one more reference, until [`adopt`](Self::adopt)
+    /// or [`unpark`](Self::unpark) takes it back (design D1 of
+    /// `keep-tcp-across-suspend`).
+    pub fn export(&mut self, h: Handle, owner: u32) -> Result<Record> {
         let mut s = self.get(h)?;
         if s.is_connecting() {
             self.settle_refused(h);
@@ -2066,11 +2090,15 @@ impl Net {
             let key = loop {
                 let key = siphash24(self.secret, self.next_key);
                 self.next_key += 1;
-                if self.parked.iter().all(|p| p.0 != key) {
+                if self.parked.iter().all(|p| p.key != key) {
                     break key;
                 }
             };
-            self.parked.push((key, h));
+            self.parked.push(Parked {
+                key,
+                owner,
+                socket: h,
+            });
             self.retain(h);
             record.parked = Some(Park {
                 boot: self.boot,
@@ -2080,42 +2108,66 @@ impl Net {
         Ok(record)
     }
 
-    /// The endpoint the socket parked under record `r` in this boot holds,
-    /// its grant and rights, if it is one (a subtree's bundle names the
-    /// channels between its members by them, design D13 of
+    /// The endpoint the socket suspended cell `owner` parked under record
+    /// `r` holds, its grant and rights, if it is one (a subtree's bundle
+    /// names the channels between its members by them, design D13 of
     /// `add-cell-hierarchy`). The socket stays parked.
-    pub fn parked_endpoint(&self, r: &Record) -> Option<(u32, u32, Rights)> {
+    pub fn parked_endpoint(&self, r: &Record, owner: u32) -> Option<(u32, u32, Rights)> {
+        self.endpoint_of(self.parked[self.parked_as(r, owner)?].socket)
+    }
+
+    /// Where in `parked` the socket `owner` parked under `r` in this boot
+    /// is.
+    fn parked_as(&self, r: &Record, owner: u32) -> Option<usize> {
         let park = r.parked.filter(|p| p.boot == self.boot)?;
-        let &(_, h) = self.parked.iter().find(|p| p.0 == park.key)?;
-        self.endpoint_of(h)
+        let ours = |p: &Parked| (p.key, p.owner) == (park.key, owner);
+        self.parked.iter().position(ours)
     }
 
-    /// The socket parked under `r` in this boot, taken out of the parked
-    /// ones with its reference.
-    fn take_parked(&mut self, r: &Record) -> Option<Handle> {
-        let park = r.parked?;
-        let i = self.parked.iter().position(|p| p.0 == park.key)?;
-        (park.boot == self.boot).then(|| self.parked.swap_remove(i).1)
-    }
-
-    /// A socket made from snapshot record `r` in network `net`, the
-    /// resumed cell's: one parked in this boot comes back as it is now
-    /// (once), moved into `net`; otherwise a connection is reset and others
-    /// are bound and listening again where they were (reset if their
-    /// address is taken; a datagram socket is open without one), a datagram
-    /// socket connected to its peer. A Unix name gets a new number:
-    /// returned as `(old, new)` so the cell's files can follow (the same
-    /// number for a listener that came back).
-    pub fn import(&mut self, r: &Record, net: u32) -> Result<(Handle, Option<(u64, u64)>)> {
-        if let Some(h) = self.take_parked(r) {
-            self.move_to(h, net);
-            let s = self.get(h)?;
-            let name = match (&s.state, &s.local) {
-                (State::Listening { .. }, Some(Addr::Unix { name, .. })) => Some((*name, *name)),
-                _ => None,
-            };
-            return Ok((h, name));
+    /// The socket of snapshot record `r` for suspended cell `owner`,
+    /// resumed in network `net`: the one it parked, as it is now (once),
+    /// moved into `net` with the connections waiting on it; as
+    /// [`import`](Self::import) makes it if it parked none. The one way a
+    /// parked socket changes hands (design D1 of `loaded-cells-own-nothing`):
+    /// a connection `owner`'s policy does not allow comes back reset, and
+    /// its policy and budget follow with
+    /// [`rename_network`](Self::rename_network).
+    pub fn adopt(
+        &mut self,
+        r: &Record,
+        owner: u32,
+        net: u32,
+    ) -> Result<(Handle, Option<(u64, u64)>)> {
+        let Some(i) = self.parked_as(r, owner) else {
+            return self.import(r, net);
+        };
+        let h = self.parked.swap_remove(i).socket;
+        self.reset_denied(h);
+        let s = self.get_mut(h)?;
+        s.net = net;
+        let State::Listening { queue, .. } = &s.state else {
+            return Ok((h, None));
+        };
+        let name = match s.local {
+            Some(Addr::Unix { name, .. }) => Some((name, name)),
+            _ => None,
+        };
+        for q in queue.clone() {
+            if let Ok(q) = self.get_mut(q) {
+                q.net = net;
+            }
         }
+        Ok((h, name))
+    }
+
+    /// A socket made from snapshot record `r` in network `net`, the new
+    /// cell's, whatever is parked: a connection is reset and others are
+    /// bound and listening again where they were (reset if their address is
+    /// taken; a datagram socket is open without one), a datagram socket
+    /// connected to its peer. A Unix name gets a new number: returned as
+    /// `(old, new)` so the cell's files can follow (the same number for a
+    /// listener [`adopt`](Self::adopt) took back).
+    pub fn import(&mut self, r: &Record, net: u32) -> Result<(Handle, Option<(u64, u64)>)> {
         let mut s = Socket::new(r.family, r.ty, r.opts, net);
         if r.state == Saved::Reset && r.ty != Type::Dgram {
             s.state = State::Reset {
@@ -2160,11 +2212,18 @@ impl Net {
         Ok((h, renamed))
     }
 
-    /// A snapshot holding record `r` is dropped: a socket parked under it
-    /// closes.
-    pub fn unpark(&mut self, r: &Record) {
-        if let Some(h) = self.take_parked(r) {
-            self.release(h);
+    /// The snapshot of suspended cell `owner` is dropped: the sockets it
+    /// parked close, and no other's.
+    pub fn unpark(&mut self, owner: u32) {
+        let mut i = 0;
+        while let Some(p) = self.parked.get(i) {
+            if p.owner == owner {
+                // One not looked at yet takes its place.
+                let h = self.parked.swap_remove(i).socket;
+                self.release(h);
+            } else {
+                i += 1;
+            }
         }
     }
 }

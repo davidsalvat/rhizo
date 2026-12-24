@@ -151,7 +151,8 @@ static USER_CR3: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS]
 static KPTI_ENTRY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 static PCID: AtomicBool = AtomicBool::new(false);
 /// FS base last written on each CPU (skipping the write when it does not
-/// change).
+/// change). What the register holds may differ while one cell keeps the
+/// CPU: ring 3 changes the base by loading FS.
 static LAST_FS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 /// CR3 bit 63 with PCIDs on: keep the translations of the new PCID.
 const NO_FLUSH: u64 = 1 << 63;
@@ -421,7 +422,8 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
     let vector = if KPTI.load(Ordering::Relaxed) {
         enter_with_kpti(cpu, cr3, tag, flush, regs)
     } else {
-        if USER_CR3[cpu].swap(cr3, Ordering::Relaxed) != cr3 || flush {
+        let other = USER_CR3[cpu].swap(cr3, Ordering::Relaxed) != cr3 || flush;
+        if other {
             // `set_kpti` puts every CPU on the kernel's tables: the first
             // entry after it comes here and points `SYSCALL` at the entry
             // without KPTI.
@@ -431,7 +433,7 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
             let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
             load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
         }
-        let sysret = prepare_entry(cpu, regs);
+        let sysret = prepare_entry(cpu, other, regs);
         // SAFETY: `regs` lives across the call; the entry code returns to
         // ring 3 with user selectors and only the user flags, and comes back
         // through the SYSCALL entry or a ring-3 exception, which restore the
@@ -483,17 +485,22 @@ fn enter_with_kpti(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &mut Regis
     // An untagged cell shares PCID 0 with the kernel: its CR3 always
     // flushes it, so no kernel translation stays cached while it runs.
     let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
-    super::cpu::PERCPU.0[cpu].set_user_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
-    let sysret = prepare_entry(cpu, regs);
+    let cr3 = if keep { cr3 | NO_FLUSH } else { cr3 };
+    let other = super::cpu::PERCPU.0[cpu].replace_user_cr3(cr3) || flush;
+    let sysret = prepare_entry(cpu, other, regs);
     // SAFETY: as in `enter_user`, through the entry pages and the cell's
     // tables, which map them.
     unsafe { rhizo_enter_cell_kpti(regs, sysret as u64) }
 }
 
 /// Loads the cell's thread pointer and says whether `SYSRETQ` can return
-/// to it.
+/// to it. `other`: this CPU may have run another cell since it last ran
+/// this one, whose segment registers go first (change
+/// `reset-user-registers`). Another cell on this CPU means another CR3
+/// value, or a new holder of the same one, which flushes at its first
+/// entry on each CPU: so the callers' tests miss none.
 #[inline(always)]
-fn prepare_entry(cpu: usize, regs: &Registers) -> bool {
+fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
     // SYSRETQ loads RIP from RCX and RFLAGS from R11, so it restores exactly
     // what IRETQ would when they already hold those values, as after a
     // system call. Threads of a cell share CR3, so this is a property of
@@ -503,12 +510,44 @@ fn prepare_entry(cpu: usize, regs: &Registers) -> bool {
     let user_flags = (regs.flags & 0xdd5) | 0x202;
     let sysret =
         regs.pc < 0x0000_8000_0000_0000 && regs.gpr[2] == regs.pc && regs.gpr[10] == user_flags;
-    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls {
+    if other {
+        clear_segments();
+    }
+    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls || other {
         // SAFETY: the FS base is the cell's thread pointer; the kernel does
         // not use FS.
         unsafe { wrmsr(FS_BASE, regs.tls) };
     }
     sysret
+}
+
+/// Loads null in DS, ES, FS and GS, which ring 3 can load and the entry
+/// code neither saves nor restores: the next cell on this CPU would read
+/// them, and run on the FS base they set. The FS base must be written after
+/// this. The user GS base is 0 already: ring 3 can only load it from the
+/// GDT, whose data segments all start at 0.
+#[inline(always)]
+fn clear_segments() {
+    // SAFETY: null is valid in these registers at any privilege, and the
+    // kernel uses none but GS, for its base: `SWAPGS` puts that aside while
+    // the selector loads (which may clear the base in use) and back.
+    // Interrupts are masked, so nothing that returns runs in between. A
+    // non-maskable interrupt or a machine check there stops the machine, as
+    // anywhere in the kernel, though its report may be lost: it runs on the
+    // cell's GS base. A handler that returned to the kernel would have to
+    // tell which GS base is in use here first (design D3).
+    unsafe {
+        asm!(
+            "mov ds, {z:x}",
+            "mov es, {z:x}",
+            "mov fs, {z:x}",
+            "swapgs",
+            "mov gs, {z:x}",
+            "swapgs",
+            z = in(reg) 0u32,
+            options(nostack, preserves_flags)
+        );
+    }
 }
 
 /// Switches CR3 back to the kernel's tables: call before freeing the tables

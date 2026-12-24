@@ -468,7 +468,7 @@ As built (task 3.2b):
   soon as an answer is taken; the cell then waits its turn too. Measured
   (x86_64, one CPU, emulated): a write, an `fsync`, a read and a short sleep
   take 72 ms, 3.5 slices of the other cell, against 4 ms alone. At worst
-  they are 5 slices: three requests and two wake-ups. Task 3.4 takes it up.
+  they are 5 slices: three requests and two wake-ups. Task 3.4c takes it up.
 - When a volume fails, the console says so once. It detaches with its last
   grant, without its last commit. The host keeps what attaching it again
   needs.
@@ -547,6 +547,26 @@ In a bundle a binding applies to every member that holds the label.
 - To let one copy write, the host revokes its grant and grants the volume
   again: a cell holds one grant on a volume.
 
+**As built (task 3.3c).**
+
+- The host attaches the volumes first, then loads. A refused volume refuses
+  the load: nothing of the cell is left, its file can be loaded again, and
+  the volumes no cell holds are detached. Refused: another identity, a last
+  durable commit before the one recorded, a label no cell recorded, a volume
+  not attached, and a grant the exposure check denies.
+- A volume is newer if it holds a change made after the commit recorded,
+  durable or not; its name is given with the loaded cell.
+- The cell writes only if the record's rights and the host both say so. The
+  files section also says whether the mount was writable, and for what each
+  descriptor was open; neither gives a right.
+- Nobody owns a volume on disk. A file that says its cell does is refused
+  where the volume would be mounted: a revoked owner keeps its files.
+- A file removed while open has no name in the volume: once the volume was
+  detached, its descriptor fails with `EIO`, alone.
+- A bundle is loaded whole or not at all. A volume goes to every member that
+  recorded its label.
+- A template loaded from bytes takes no volume.
+
 **Why copies only read.** Two copies of one agent believe they are the
 same process: same buffers, same open database, same position. Both
 writing one volume would corrupt what a single process would not, without
@@ -600,6 +620,7 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.fsync_us` | A 4 KiB `write` and `fsync` |
 | `volume.read_mib_s`, `volume.write_mib_s` | 64 MiB in order, `fsync` at the end |
 | `volume.attach_ms` | Attach of a volume with 8,192 files and 1 GiB |
+| `volume.load_ms` | A cell loaded from bytes with its volume bound, attached already |
 
 ## D11. Hostile inputs
 
@@ -630,6 +651,41 @@ log and tree, as for snapshots.
 - A removed file's blocks, or a removed volume's, are never readable
   again: a block never written reads as zeros without touching the disk.
   The bytes stay in the host's file until overwritten.
+
+As built (task 3.4a), what a volume's requests cost others:
+
+- **Whoever asks a volume for its requests pays for them**, in one call with
+  interrupts masked. The longest is the one that begins a commit: it takes
+  every changed block. A blocked call used to ask every attached volume, so
+  a cell could pay for another domain's commit. Now it asks only the volumes
+  its cell mounts, and the boot CPU's poll asks the rest.
+- **A commit begins once 8,192 blocks changed** (32 MiB), or half the cache
+  if that is less. While one is written, writers wait once as many blocks
+  again changed, so the next is bounded too. Each commit is one whole state
+  of the volume, never a
+  larger one cut in two, so what a crash can show does not change. A large
+  `write` changes one block after another and spans several commits, as it
+  did before past half a cache; `truncate` changes one block at most, and
+  the rest of its work is one record. `fsync` still ends only once the commit
+  with all it covers is durable.
+- **No `fsync` waits longer for this**: its own call sends its volume's
+  requests as before, and those after an answer always left with the boot
+  CPU's poll. A volume whose cells sleep or ended is committed by that poll.
+
+Longest `Volume::next`, on the host (release build, thread CPU time, four
+runs on a machine at load 20 to 27):
+
+| | Cache 4 MiB | 64 MiB | 1 GiB |
+|---|---|---|---|
+| Begins a commit of half the cache | 0.04 to 0.07 ms | 0.7 to 1.2 ms | 10.8 to 15.7 ms |
+| Any other | up to 0.05 ms | up to 0.3 ms | up to 0.15 ms |
+
+The bound makes the last column's first figure that of the second. In the
+kernel (x86_64, `-icount`, cache of 512 MiB filled to its limit), the longest
+masked send went from 9.2 to 2.5 million instructions, and writing 254 MiB
+and committing it all from 782 to 804 ms of virtual time (3 %). That counts
+instructions: the time a real disk takes for its flush, one more every
+32 MiB, is not in it (`volume.write_mib_s`, task 5.1, will show it).
 
 **Between domains.** With separate regions, caches and memory, nothing a
 domain can read depends on another's use of its volumes, except time: the

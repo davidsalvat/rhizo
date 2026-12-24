@@ -9,7 +9,7 @@
 //! the suite evenly (change `shard-kernel-tests`).
 
 use crate::arch;
-use crate::cell::{Ending, Host, Pause, Resume};
+use crate::cell::{Binds, Ending, Host, Pause, Resume};
 use crate::memory::{self, DirectMap};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -194,6 +194,12 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
     ("user-read", self_check!(kernel_reads_a_user_page)),
     // The kernel executing a user page must fault (SMEP, PXN).
     ("user-exec", self_check!(kernel_executes_a_user_page)),
+    // Not a failure: a hostile test that needs CPUs without SMAP.
+    #[cfg(target_arch = "x86_64")]
+    (
+        "no-smap",
+        self_check!(leaks::a_cell_has_no_descriptor_table_without_smap),
+    ),
 ];
 
 /// The test cases this boot runs: the self-check `selfcheck=NAME` of the

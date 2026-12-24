@@ -13,6 +13,7 @@ use super::*;
 use rhizo_cap::{AccelBudget, Actor, Ask, Error as CapError, Label, Limits, Object, Rights};
 use rhizo_control::cell::{CellReply, CellRequest, Ref, kernel};
 use rhizo_fs::{Kept, Place};
+use rhizo_hal::index;
 
 pub(super) const ENOENT: u16 = 2;
 pub(super) const EBADF: u16 = 9;
@@ -264,7 +265,18 @@ impl Host {
                         }
                         continue;
                     }
-                    Err(e) => (id, Err(e), Vec::new()),
+                    Err(e) => {
+                        // An add its policy refuses has its own record, which
+                        // names the module.
+                        let told = matches!(request, CellRequest::Add(_))
+                            && asked.rights & request.right() != 0;
+                        if e == EACCES && !told {
+                            let detail = alloc::format!("{} refused: EACCES", request.name());
+                            let kind = crate::audit::Kind::Tree;
+                            crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
+                        }
+                        (id, Err(e), Vec::new())
+                    }
                 },
             };
             let frame = match reply {
@@ -394,7 +406,7 @@ impl Host {
     pub(super) fn named(&mut self, asked: &rhizo_net::Request, r: &Ref) -> Result<u32, u16> {
         match r {
             Ref::Sent(i) => {
-                let h = asked.handles[usize::from(*i)];
+                let h = *index::get(&asked.handles, usize::from(*i)).ok_or(EBADF)?;
                 self.with_handles(|net, _, _| net.endpoint_of(h).map(|(_, g, _)| g))
                     .ok_or(EBADF)
             }

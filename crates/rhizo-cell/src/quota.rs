@@ -94,6 +94,13 @@ pub struct Meter {
     /// Bytes of kernel memory counted besides frames (their whole frames
     /// are in `used`).
     heap: Counter<u64>,
+    /// Frames the pages still in its snapshot take as they are restored,
+    /// for a cell with a limit: counted from its resume on.
+    ahead: Counter<u64>,
+    /// What `used` may reach: the limit less `ahead`.
+    cap: Counter<u64>,
+    /// Whether frames are taken for a page that is being restored.
+    restoring: Counter<bool>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
 }
@@ -140,6 +147,9 @@ impl Meter {
             used: Counter::new(used),
             limit: Counter::new(limit),
             heap: Counter::new(0),
+            ahead: Counter::new(0),
+            cap: Counter::new(limit),
+            restoring: Counter::new(false),
             pot: None,
         }
     }
@@ -185,11 +195,14 @@ impl Meter {
             - held(self.used(), self.limit()) as i64;
         pot.0.fetch_add(shared as i64, Ordering::Relaxed);
         RESERVE.add(more + shared as i64);
-        self.limit.set(own);
+        self.put_limit(own);
         Some(Self {
             used: Counter::new(shared),
             limit: Counter::new(limit),
             heap: Counter::new(0),
+            ahead: Counter::new(0),
+            cap: Counter::new(limit),
+            restoring: Counter::new(false),
             pot: Some(pot.clone()),
         })
     }
@@ -202,7 +215,7 @@ impl Meter {
             none => none,
         };
         let more = held(parent.used(), limit) as i64 - held(parent.used(), parent.limit()) as i64;
-        parent.limit.set(limit);
+        parent.put_limit(limit);
         RESERVE.add(self.leave() + more);
     }
 
@@ -284,7 +297,8 @@ impl Meter {
         }
         self.used.set(0);
         self.heap.set(0);
-        self.limit.set(0);
+        self.ahead.set(0);
+        self.put_limit(0);
         -(less as i64)
     }
 
@@ -340,7 +354,63 @@ impl Meter {
     fn set(&self, used: u64, limit: u64) {
         RESERVE.shift(held(self.used.get(), self.limit.get()), held(used, limit));
         self.used.set(used);
+        self.put_limit(limit);
+    }
+
+    #[inline(always)]
+    fn put_limit(&self, limit: u64) {
         self.limit.set(limit);
+        self.cap.set(limit.saturating_sub(self.ahead.get()));
+    }
+
+    /// Frames counted, those of the pages not restored yet included.
+    pub fn counted(&self) -> u64 {
+        self.used() + self.ahead.get()
+    }
+
+    /// Whether the cell may take nothing more.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.used() >= self.cap.get()
+    }
+
+    /// Counts `frames` for the pages not restored yet, whatever the limit:
+    /// they are the cell's already.
+    pub fn expect(&self, frames: u64) {
+        self.ahead.set(frames);
+        self.put_limit(self.limit());
+    }
+
+    /// Restores a page with `restore`, which takes its frames from those
+    /// [expected](Self::expect), and the limit refuses none: the count stays
+    /// as it is, or grows once none is expected (a page others shared then
+    /// and no longer do).
+    pub fn restoring<R>(&self, restore: impl FnOnce() -> R) -> R {
+        let was = self.used();
+        self.restoring.set(true);
+        let r = restore();
+        self.restoring.set(false);
+        let taken = self.used().saturating_sub(was);
+        self.expect(self.ahead.get().saturating_sub(taken));
+        r
+    }
+
+    /// Bytes of kernel memory counted besides frames.
+    pub fn heap(&self) -> u64 {
+        self.heap.get()
+    }
+
+    /// Counts `bytes` of kernel memory the cell holds already, whatever the
+    /// limit: past it, the cell keeps them and takes nothing more.
+    pub fn bring(&self, bytes: u64) {
+        let pages = self.pages();
+        self.heap.set(self.heap.get().saturating_add(bytes));
+        self.set_pages(pages);
+    }
+
+    /// Sets the frames counted that are pages and page tables.
+    pub fn set_pages(&self, pages: u64) {
+        self.set_used(pages + self.heap.get().div_ceil(FRAME_SIZE));
     }
 
     /// Counts `bytes` of kernel memory besides frames; `false`, counting
@@ -352,7 +422,7 @@ impl Meter {
         };
         let frames = more.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
         match self.used().checked_add(frames) {
-            Some(used) if used <= self.limit() => {
+            Some(used) if used <= self.cap.get() => {
                 self.heap.set(more);
                 self.set_used(used);
                 true
@@ -446,16 +516,39 @@ impl<A: Frames> Metered<'_, A> {
     #[inline(always)]
     fn take(&mut self, size: PageSize, count: u64) -> Option<u64> {
         let used = self.meter.used().checked_add(count)?;
-        let limit = self.meter.limit();
-        if used > limit {
-            return None;
+        if used > self.meter.cap.get() {
+            return self.take_expected(size, used);
         }
+        let limit = self.meter.limit();
         let phys = match size {
             _ if limit < Quota::NONE.frames() => self.frames.alloc_set_aside(size, &RESERVE.0),
             PageSize::Small => self.frames.alloc(),
             _ => self.frames.alloc_large(),
         }?;
         self.meter.used.set(used);
+        Some(phys)
+    }
+
+    /// [`take`](Self::take) past what the cell may take, up to `used`
+    /// frames: only for a page being restored, out of what its limit set
+    /// aside or, past it, as a cell without a limit.
+    #[cold]
+    #[inline(never)]
+    fn take_expected(&mut self, size: PageSize, used: u64) -> Option<u64> {
+        let meter = self.meter;
+        if !meter.restoring.get() {
+            return None;
+        }
+        if used <= meter.limit() {
+            let phys = self.frames.alloc_set_aside(size, &RESERVE.0)?;
+            meter.used.set(used);
+            return Some(phys);
+        }
+        let phys = match size {
+            PageSize::Small => self.frames.alloc(),
+            _ => self.frames.alloc_large(),
+        }?;
+        meter.set_used(used);
         Some(phys)
     }
 
@@ -583,8 +676,10 @@ impl<A: Frames> Frames for Metered<'_, A> {
     }
 
     fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
-        let used = self.meter.used() + size.bytes() / FRAME_SIZE;
-        let fits = used <= self.meter.limit();
+        let count = size.bytes() / FRAME_SIZE;
+        let used = self.meter.used() + count;
+        // One being restored is the cell's already, whatever the limit.
+        let fits = used <= self.meter.cap.get() || self.meter.restoring.get();
         if fits {
             self.meter.set_used(used);
         }
@@ -592,7 +687,7 @@ impl<A: Frames> Frames for Metered<'_, A> {
     }
 
     fn metered(&self) -> Option<(u64, u64)> {
-        Some((self.meter.used(), self.meter.limit()))
+        Some((self.meter.counted(), self.meter.limit()))
     }
 
     fn charge(&mut self, bytes: u64) -> bool {
@@ -785,6 +880,42 @@ mod tests {
         assert_eq!(RESERVE.frames(), 7);
         RESERVE.release(7);
         assert_eq!(RESERVE.frames(), 0);
+    }
+
+    /// A cell of 8 frames restored lazily: its 5 pending ones leave no room
+    /// for others, their restore changes neither the count nor, up to the
+    /// limit, takes a frame that was not set aside, and is never refused.
+    #[test]
+    fn pages_to_restore_count_before_they_are_back() {
+        let _serial = serial();
+        let used = Meter::new(1, 8);
+        used.bring(FRAME_SIZE + 1);
+        used.expect(5);
+        assert_eq!((used.counted(), RESERVE.frames()), (8, 5));
+        let mut m = Metered {
+            frames: CountingFrames::new(64),
+            meter: &used,
+        };
+        assert!(m.alloc().is_none() && !m.charge(FRAME_SIZE), "no room");
+        assert_eq!(m.metered(), Some((8, 8)));
+        for left in (0..5).rev() {
+            used.restoring(|| m.alloc()).expect("its own");
+            assert_eq!((used.counted(), RESERVE.frames()), (8, left));
+        }
+        assert!(m.alloc().is_none(), "still full");
+        // Past its limit it gets its page back, and nothing else.
+        used.bring(FRAME_SIZE);
+        used.expect(1);
+        let page = used.restoring(|| m.alloc()).expect("its own");
+        assert_eq!((used.counted(), RESERVE.frames()), (10, 0));
+        m.free(page, PageSize::Small);
+        used.credit(2 * FRAME_SIZE);
+        assert_eq!((used.counted(), RESERVE.frames()), (7, 1));
+        let page = m.alloc().expect("room again");
+        // A page given back is the cell's too, expected or not.
+        assert!(!m.adopt(page, PageSize::Small), "full");
+        assert!(used.restoring(|| m.adopt(page, PageSize::Small)));
+        assert_eq!((used.counted(), RESERVE.frames()), (9, 0));
     }
 
     #[test]

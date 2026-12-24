@@ -483,7 +483,7 @@ impl Server {
         let cell = self.node_of(target)?;
         self.host.kill_tree(cell, Actor::Host).map_err(tree_error)?;
         self.news.0 = true; // a template may be all that ended
-        self.reap();
+        self.reap_as(audit::record);
         Ok(Body::None)
     }
 
@@ -687,7 +687,7 @@ impl Server {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    audit::deny(
+                    audit::caused(
                         kind,
                         top,
                         0,

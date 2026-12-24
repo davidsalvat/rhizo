@@ -396,7 +396,7 @@ impl Server {
                 if matches!(error, Error::Denied | Error::Invalid)
                     || (*error == Error::Failed && why.starts_with(tree::TOO_COMPLEX)) =>
             {
-                audit::deny(
+                audit::caused(
                     Kind::Tree,
                     self.kernel_of(target),
                     0,
@@ -418,7 +418,13 @@ impl Server {
                         Body::Cells(c) => (c.first().copied().unwrap_or(0), detail),
                         _ => (target, detail),
                     };
-                    audit::record(kind, self.kernel_of(cell), 0, detail.as_bytes());
+                    let (cell, detail) = (self.kernel_of(cell), detail.as_bytes());
+                    let record = |text| audit::record(kind, cell, 0, text);
+                    match kind {
+                        // Every rule of the floor shows.
+                        Kind::Floor => rhizo_control::audit::pieces(detail).for_each(record),
+                        _ => record(detail),
+                    }
                 }
             }
             Err(_) => {}
@@ -623,14 +629,14 @@ impl Server {
                 match core::mem::replace(&mut entry.place, Place::Ended(State::Killed)) {
                     Place::Live(cell) => {
                         self.host.kill(cell);
-                        self.reap();
+                        self.reap_as(audit::record);
                     }
                     Place::Suspended(snapshot) => {
                         self.end_suspended(target, &snapshot);
                     }
                     Place::Template(template) => {
                         self.host.drop_template(template);
-                        ended(template, State::Killed);
+                        ended(audit::record, template, State::Killed);
                         self.end(target, State::Killed);
                     }
                     // Killing a cell that ended forgets it, once those who
@@ -749,7 +755,8 @@ impl Server {
                 name,
                 models,
                 budget,
-            } => self.register_accel(name, &models, budget),
+                key,
+            } => self.register_accel(name, &models, budget, key),
             Request::Accels => self.accels(),
             Request::LoadModule {
                 template,
@@ -856,12 +863,12 @@ impl Server {
                 gone.push(self.host_id(cell));
                 self.host.kill(cell);
             }
-            self.reap();
+            self.reap_as(audit::record);
         }
         let id = self.host_id(template);
         if template != 0 && id != 0 {
             self.host.drop_template(template);
-            ended(template, State::Killed);
+            ended(audit::record, template, State::Killed);
             self.end(id, State::Killed);
         }
         Ok(Body::Cells(gone))
@@ -894,13 +901,15 @@ impl Server {
             .as_ref()
             .filter(|p| !p.bind.is_empty())
             .map(|_| snapshot.handles());
-        let mut refused = None;
+        let mut bound = cell::Binds {
+            accels: &binds,
+            ..cell::Binds::default()
+        };
         let resumed = match binds.is_empty() {
             true => self.host.resume(snapshot, Resume::Lazy, true, false),
-            false => {
-                self.host
-                    .resume_bound(snapshot, Resume::Lazy, true, false, &binds, &mut refused)
-            }
+            false => self
+                .host
+                .resume_bound(snapshot, Resume::Lazy, true, false, &mut bound),
         };
         let cell = match resumed {
             Ok(cell) => cell,
@@ -914,7 +923,9 @@ impl Server {
         let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
-        if let Err((error, why)) = self.accel_bound(target, cell, &pending.bind_accel, refused) {
+        if let Err((error, why)) =
+            self.accel_bound(target, cell, &pending.bind_accel, bound.accel_refused)
+        {
             let left = self.suspend_unplaced(target, cell, pending)?;
             return Err((error, format!("{why}; the cell is {left}")));
         }
@@ -1261,7 +1272,7 @@ impl Server {
             signal: None,
         });
         if narrowed {
-            audit::deny(
+            audit::caused(
                 Kind::Narrowed,
                 cell,
                 0,
@@ -1341,23 +1352,26 @@ impl Server {
                 ),
             ));
         }
-        let cells = self.host.load_bundle(bytes).map_err(|e| {
-            let why = match e {
-                BundleError::Bundle(FormatError::NoMemory) => {
-                    return refused(FormatError::NoMemory);
-                }
-                BundleError::Bundle(FormatError::BadTree) => {
-                    String::from("its tree is malformed, or a member does not fit under its parent")
-                }
-                BundleError::Bundle(FormatError::Version(v)) => format!(
-                    "bundle format version {v}; this kernel reads version {}",
-                    rhizo_snapshot::bundle::VERSION
-                ),
-                BundleError::Bundle(e) => describe(e),
-                BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
-            };
-            (Error::BadSnapshot, why)
-        })?;
+        let cells = self
+            .host
+            .load_bundle(bytes, &mut cell::Binds::default())
+            .map_err(|e| {
+                let why = match e {
+                    BundleError::Bundle(FormatError::NoMemory) => {
+                        return refused(FormatError::NoMemory);
+                    }
+                    BundleError::Bundle(FormatError::BadTree) => String::from(
+                        "its tree is malformed, or a member does not fit under its parent",
+                    ),
+                    BundleError::Bundle(FormatError::Version(v)) => format!(
+                        "bundle format version {v}; this kernel reads version {}",
+                        rhizo_snapshot::bundle::VERSION
+                    ),
+                    BundleError::Bundle(e) => describe(e),
+                    BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
+                };
+                (Error::BadSnapshot, why)
+            })?;
         let top = self.next;
         let ids = cells
             .into_iter()
@@ -1542,6 +1556,12 @@ impl Server {
     /// Takes the cells that ended (or were suspended) from the kernel: their
     /// last output, and how they ended.
     fn reap(&mut self) {
+        self.reap_as(audit::caused);
+    }
+
+    /// [`reap`](Self::reap), their ends recorded with `record`: as the
+    /// host's doing when it just killed them.
+    fn reap_as(&mut self, record: audit::Recorder) {
         for finished in self.host.take_finished() {
             let Some(entry) = self.cells.iter_mut().find(|e| e.cell == finished.id) else {
                 continue;
@@ -1563,7 +1583,7 @@ impl Server {
                     entry.signal = u8::try_from(sig).ok();
                 }
                 let id = entry.id;
-                ended(finished.id, state);
+                ended(record, finished.id, state);
                 self.end(id, state);
             }
         }
@@ -1598,7 +1618,7 @@ impl Server {
                 let detail = format!("Killed: loaded cell {id}");
                 audit::record(Kind::Ended, 0, 0, detail.as_bytes());
             }
-            cell => ended(cell, State::Killed),
+            cell => ended(audit::record, cell, State::Killed),
         }
         self.end(id, State::Killed);
     }
@@ -1700,9 +1720,9 @@ impl Server {
     }
 }
 
-/// Audits the end of kernel cell `cell`.
-fn ended(cell: u32, state: State) {
-    audit::record(Kind::Ended, cell, 0, format!("{state:?}").as_bytes());
+/// Audits the end of kernel cell `cell` with `record`.
+fn ended(record: audit::Recorder, cell: u32, state: State) {
+    record(Kind::Ended, cell, 0, format!("{state:?}").as_bytes());
 }
 
 /// The list `request` asks for, from which number on if in parts, whether
@@ -1887,10 +1907,10 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
         } => Some((
             Kind::Floor,
             format!(
-                "deny {}, carved out {}, for builders {}",
-                rules_text(deny),
+                "carved out {}, for builders {}, deny {}",
                 rules_text(carved),
-                rules_text(index)
+                rules_text(index),
+                rules_text(deny)
             ),
         )),
         _ => None,

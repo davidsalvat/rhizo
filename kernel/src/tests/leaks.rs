@@ -6,10 +6,16 @@ use super::*;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sysinfo_shows_a_cell_only_itself),
     ktest_case!(ephemeral_ports_do_not_show_other_cells_binds),
+    ktest_case!(socket_numbers_do_not_show_other_cells_sockets),
     ktest_case!(memory_pressure_keeps_the_pages_other_cells_map),
     ktest_case!(cells_run_alike_with_and_without_kpti),
     ktest_case!(threads_racing_on_several_cpus_cannot_hurt_the_kernel, 42),
     ktest_case!(flags_a_cell_sets_stay_in_the_cell),
+    ktest_case!(registers_a_cell_writes_do_not_reach_the_next),
+    ktest_case!(a_copy_changing_its_thread_pointer_leaves_its_siblings),
+    ktest_case!(registers_the_kernel_does_not_switch_trap),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_cell_has_no_descriptor_table),
     ktest_case!(one_page_mapped_without_end_cannot_stop_the_kernel, 41),
     ktest_case!(hardware_entropy_works_where_present),
     ktest_case!(no_two_cells_draw_the_same_random_bytes),
@@ -106,6 +112,40 @@ fn ephemeral_ports_do_not_show_other_cells_binds() {
     assert_eq!(crate::cell::open_sockets(), 0);
 }
 
+/// Hostile (change `socket-numbers-per-cell`): the inode numbers a cell
+/// reads for its sockets, from `fstat` and `statx`, are the same whatever
+/// sockets a cell of another domain opened before its first or between its
+/// two (they were places in the kernel's one table of sockets).
+fn socket_numbers_do_not_show_other_cells_sockets() {
+    let seen = |before: bool, between: bool| {
+        let mut host = Host::new();
+        let others = |host: &mut Host| {
+            let id = super::handles::handles_in(host, &[b"sockets", b"5"]);
+            super::handles::until_printed(host, id, "open\n");
+            id
+        };
+        let first = before.then(|| others(&mut host));
+        let observer = spawn(&mut host, "observer", &[b"sockets"]);
+        host.run_to_pause(observer, b"ready", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+        let second = between.then(|| others(&mut host));
+        assert!(host.wake(observer));
+        host.run(|h| h.finished(observer).is_some());
+        for id in [first, second].into_iter().flatten() {
+            assert_ne!(host.domain(id), host.domain(observer));
+            assert!(host.kill(id));
+        }
+        ended(&host, observer)
+    };
+    let alone = seen(false, false);
+    assert_eq!(alone.0, Ending::Exit(0), "{}", alone.1);
+    for (before, between) in [(true, false), (false, true), (true, true)] {
+        let beside = seen(before, between);
+        assert_eq!(alone, beside, "before {before}, between {between}");
+    }
+    assert_eq!(crate::cell::open_sockets(), 0);
+}
+
 /// Hostile (finding S26): a cell that takes memory until refused makes the
 /// kernel drop the kept file pages no cell maps, but not the page another
 /// cell maps (it emptied the whole page cache before: a flush any cell
@@ -191,6 +231,118 @@ fn flags_a_cell_sets_stay_in_the_cell() {
         );
     }
     assert!(memory::free_bytes() >= before);
+}
+
+/// Hostile: cells that write every register the kernel does not save per
+/// thread share the CPUs with cells that only read them, which find them as
+/// a program starts; with and without KPTI, whose entries differ.
+fn registers_a_cell_writes_do_not_reach_the_next() {
+    for kpti in [false, true] {
+        arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let ids: Vec<(u32, &str)> = (0..12)
+            // One in three, so that each of 4 CPUs gets both kinds.
+            .map(|i| match i % 3 {
+                0 => (spawn(&mut host, "registers", &[b"fill", b"300"]), ""),
+                _ => {
+                    let id = spawn(&mut host, "registers", &[b"look", b"300"]);
+                    (id, "registers clean\n")
+                }
+            })
+            .collect();
+        host.run(|_| false);
+        for (id, out) in ids {
+            assert_eq!(
+                ended(&host, id),
+                (Ending::Exit(0), out.into()),
+                "kpti {kpti}"
+            );
+        }
+    }
+}
+
+/// Hostile: a copy of a template changes its thread pointer without a
+/// system call, next to copies that hold the same one: each of them keeps
+/// it (on x86_64 the kernel took it for loaded already, and they ran on the
+/// other's).
+fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
+    for kpti in [false, true] {
+        arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let template = spawn(&mut host, "registers", &[b"copies", b"300"]);
+        while host.output(template) != Some(b"ready\n") {
+            host.step();
+        }
+        assert!(host.freeze(template));
+        let copy = host
+            .spawn_from_template(template, true, false)
+            .expect("a copy");
+        while host.output(copy) != Some(b"copy\n") {
+            host.step();
+        }
+        // More than the CPUs, so that they share one with it.
+        let siblings = host.fork(copy, 6).expect("fork");
+        host.run(|_| false);
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "copy\n".into()));
+        for id in siblings {
+            assert_eq!(
+                ended(&host, id),
+                (Ending::Exit(0), "pointer kept\n".into()),
+                "kpti {kpti}"
+            );
+        }
+    }
+}
+
+/// Hostile: a register cell code could write and the kernel does not switch
+/// ends the cell that writes it (the list is in the cell's `closed`).
+fn registers_the_kernel_does_not_switch_trap() {
+    let count = if cfg!(target_arch = "x86_64") { 7 } else { 11 };
+    let mut host = Host::new();
+    let ids: Vec<u32> = (0..count)
+        .map(|k| {
+            let k = alloc::format!("{k}");
+            spawn(&mut host, "registers", &[b"closed", k.as_bytes()])
+        })
+        .collect();
+    host.run(|_| false);
+    let open: Vec<usize> = (0..count)
+        .filter(|&k| ended(&host, ids[k]).0 != Ending::Fault)
+        .collect();
+    assert!(open.is_empty(), "registers {open:?} are open to a cell");
+}
+
+/// Hostile: cells write a segment descriptor in memory of their own, where
+/// the local descriptor table a CPU starts with is, and load it in FS or in
+/// GS: each ends, on every CPU.
+#[cfg(target_arch = "x86_64")]
+fn a_cell_has_no_descriptor_table() {
+    let mut host = Host::new();
+    let (mut seen, mut rounds) = (0, 0);
+    while seen != u32::MAX >> (32 - crate::smp::count()) {
+        rounds += 1;
+        assert!(rounds <= 100, "only CPUs {seen:#b} ran such a cell");
+        let ids: Vec<u32> = (0..4 * crate::smp::count())
+            .map(|i| {
+                let register: &[u8] = if i % 2 == 0 { b"fs" } else { b"gs" };
+                spawn(&mut host, "registers", &[b"table", register])
+            })
+            .collect();
+        host.run(|_| false);
+        for id in ids {
+            let (ending, out) = ended(&host, id);
+            assert_eq!(ending, Ending::Fault, "a cell loaded its own: {out}");
+            seen |= host.finished(id).expect("ended").cpus;
+        }
+    }
+}
+
+/// [`a_cell_has_no_descriptor_table`] on CPUs without SMAP and SMEP, as the
+/// `ktest-no-smap` step's are: SMAP alone would end those cells too.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn a_cell_has_no_descriptor_table_without_smap() {
+    assert_eq!(arch::user::user_guards_on(), 0, "this CPU has SMAP or SMEP");
+    a_cell_has_no_descriptor_table();
 }
 
 /// Finding S14 (spec `isolation`): a cell maps one page of a file of its

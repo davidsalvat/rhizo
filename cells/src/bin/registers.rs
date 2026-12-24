@@ -1,0 +1,241 @@
+//! The registers cell code can write that the kernel does not save per
+//! thread (change `reset-user-registers`): x86_64's segment selectors, and
+//! on both architectures what a cell finds where its thread pointer is.
+//!
+//! - no argument, or `look N`: only reads them, `N` times (default 100)
+//!   with a yield between; they must be as a program starts with them.
+//!   Prints `registers clean`;
+//! - `fill N`: writes all of them and yields, `N` times;
+//! - `closed K`: writes register `K` of [`closed`], which must end the cell;
+//! - `table fs` or `table gs` (x86_64): writes a segment descriptor in its
+//!   own memory and loads it, which must end the cell;
+//! - `copies N`: sets its thread pointer, prints `ready` and sleeps 20 ms
+//!   (where a host freezes it), then prints `copy` and sleeps 20 ms again
+//!   (where a host forks the copy). The copy that was forked then changes
+//!   its thread pointer without a system call, `N` times; its fork, with
+//!   the same thread pointer, must keep it, and prints `pointer kept`.
+#![no_std]
+#![no_main]
+
+use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall, yield_now};
+
+/// Where the thread pointer of `copies` points.
+static BLOCK: u64 = 0x5afe_c0de;
+
+#[cfg(target_arch = "x86_64")]
+mod registers {
+    use core::arch::asm;
+
+    /// The user data selector: a segment at 0, on Linux too.
+    const DATA: u16 = 0x2b;
+
+    pub fn fill() {
+        // SAFETY: in 64-bit mode only the bases of FS and GS matter, and
+        // this program uses neither.
+        unsafe {
+            asm!("mov ds, {s:x}", "mov es, {s:x}", "mov fs, {s:x}", "mov gs, {s:x}",
+                 s = in(reg) DATA as u32, options(nostack));
+        }
+    }
+
+    pub fn clean() -> bool {
+        static WORD: u64 = 0x1234_5678_9abc;
+        let (ds, es, fs, gs): (u32, u32, u32, u32);
+        let word: u64;
+        // SAFETY: reads the selectors, and `WORD` through GS, whose base
+        // must be 0.
+        unsafe {
+            asm!("mov {:e}, ds", "mov {:e}, es", "mov {:e}, fs", "mov {:e}, gs",
+                 "mov {}, gs:[{}]",
+                 out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs,
+                 lateout(reg) word, in(reg) &WORD, options(nostack, readonly));
+        }
+        (ds | es | fs | gs) == 0 && word == WORD
+    }
+
+    /// Writes register `k` of those no cell may write.
+    pub fn closed(k: usize) {
+        // SAFETY: each instruction faults, or changes a register this
+        // program does not use.
+        unsafe {
+            match k {
+                0 => asm!("wrpkru", in("eax") 0, in("ecx") 0, in("edx") 0), // PKRU
+                1 => asm!("xsetbv", in("eax") 1, in("ecx") 0, in("edx") 0), // XCR0
+                2 => asm!("xgetbv", out("eax") _, in("ecx") 0, out("edx") _), // XSAVE state
+                3 => asm!("wrfsbase {}", in(reg) 0u64),
+                4 => asm!("wrgsbase {}", in(reg) 0u64),
+                5 => asm!("mov dr0, {}", in(reg) 0u64),
+                _ => asm!("rdpmc", out("eax") _, in("ecx") 0, out("edx") _),
+            }
+        }
+    }
+
+    /// Loads, in GS or FS, a segment described in this cell's memory: at
+    /// 0x1000, in the 64 KiB from 0 a CPU starts with as its local
+    /// descriptor table (no cell can map 0 itself).
+    pub fn table(gs: bool) {
+        const AT: usize = 0x1000;
+        let fixed = 0x32; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+        let page = super::syscall(super::nr::MMAP, [AT, 4096, 3, fixed, usize::MAX, 0]);
+        super::check(page == AT as isize, "map the table");
+        let selector = AT as u32 | 7;
+        // SAFETY: the page was just mapped; this program uses no
+        // thread-local storage.
+        unsafe {
+            // User data that starts at 1 MiB.
+            (AT as *mut u64).write_volatile(0x00cf_f210_0000_ffff);
+            if gs {
+                asm!("mov gs, {:x}", in(reg) selector, options(nostack));
+            } else {
+                asm!("mov fs, {:x}", in(reg) selector, options(nostack));
+            }
+        }
+        super::print(b"loaded\n");
+    }
+
+    pub fn set_pointer(to: *const u64) {
+        let r = super::syscall(158, [0x1002, to as usize, 0, 0, 0, 0]); // ARCH_SET_FS
+        super::check(r == 0, "arch_prctl");
+    }
+
+    pub fn change_pointer() {
+        // SAFETY: this program uses no thread-local storage.
+        unsafe { asm!("mov fs, {:x}", in(reg) DATA as u32, options(nostack)) };
+    }
+
+    pub fn at_pointer() -> u64 {
+        let word: u64;
+        // SAFETY: the thread pointer is `BLOCK`'s address; were it not, the
+        // cell would fault or read another word, which is the test.
+        unsafe { asm!("mov {}, fs:[0]", out(reg) word, options(nostack, readonly)) };
+        word
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod registers {
+    use core::arch::asm;
+
+    pub fn fill() {
+        // SAFETY: this program uses no thread-local storage.
+        unsafe { asm!("msr tpidr_el0, {}", in(reg) 0x5afe_u64, options(nostack)) };
+    }
+
+    pub fn clean() -> bool {
+        let (own, ro): (u64, u64);
+        // SAFETY: reading the thread pointers has no side effects.
+        unsafe {
+            asm!("mrs {}, tpidr_el0", "mrs {}, tpidrro_el0", out(reg) own, out(reg) ro,
+                 options(nostack));
+        }
+        own | ro == 0
+    }
+
+    /// Writes register `k` of those no cell may write.
+    pub fn closed(k: usize) {
+        let v = 1u64;
+        // SAFETY: each instruction faults, or changes a register this
+        // program does not use.
+        unsafe {
+            match k {
+                0 => asm!("msr s3_3_c13_c0_7, {}", in(reg) v), // SCXTNUM_EL0
+                1 => asm!("msr s2_3_c0_c4_0, {}", in(reg) v),  // DBGDTR_EL0
+                2 => asm!("msr s3_3_c13_c0_5, {}", in(reg) v), // TPIDR2_EL0
+                3 => asm!("msr s3_3_c9_c13_0, {}", in(reg) v), // PMCCNTR_EL0
+                4 => asm!("msr s3_3_c14_c3_2, {}", in(reg) v), // CNTV_CVAL_EL0
+                5 => asm!(".inst 0x2518e3e0"),                 // SVE: ptrue p0.b
+                6 => asm!("msr s3_3_c4_c4_2, {}", in(reg) v),  // FPMR
+                7 => asm!("msr s3_3_c10_c2_4, {}", in(reg) v), // POR_EL0
+                8 => asm!("msr s3_3_c2_c5_1, {}", in(reg) v),  // GCSPR_EL0
+                9 => asm!("msr daifset, #2"),
+                _ => asm!("msr tpidrro_el0, {}", in(reg) v),
+            }
+        }
+    }
+
+    pub fn set_pointer(to: *const u64) {
+        // SAFETY: this program uses no thread-local storage.
+        unsafe { asm!("msr tpidr_el0, {}", in(reg) to, options(nostack)) };
+    }
+
+    pub fn change_pointer() {
+        set_pointer(core::ptr::null());
+    }
+
+    pub fn at_pointer() -> u64 {
+        let at: *const u64;
+        // SAFETY: reading the thread pointer has no side effects.
+        unsafe { asm!("mrs {}, tpidr_el0", out(reg) at, options(nostack)) };
+        // Compared, not read: a wrong one may be anything.
+        if core::ptr::eq(at, &super::BLOCK) {
+            super::BLOCK
+        } else {
+            0
+        }
+    }
+}
+
+/// The cell's copy generation (design D22 of `add-cell-hierarchy`).
+fn generation() -> u64 {
+    let path = b"/run/rhizo/generation\0";
+    let fd = syscall(
+        nr::OPENAT,
+        [-100isize as usize, path.as_ptr() as usize, 0, 0, 0, 0],
+    );
+    check(fd >= 0, "open the generation");
+    let mut word = [0u8; 8];
+    let n = syscall(
+        nr::READ,
+        [fd as usize, word.as_mut_ptr() as usize, 8, 0, 0, 0],
+    );
+    check(n == 8, "read the generation");
+    syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+    u64::from_le_bytes(word)
+}
+
+fn copies(rounds: usize) {
+    registers::set_pointer(&BLOCK);
+    print(b"ready\n");
+    sleep_ns(20_000_000);
+    let before = generation();
+    print(b"copy\n");
+    sleep_ns(20_000_000);
+    if generation() == before {
+        for _ in 0..rounds {
+            registers::change_pointer();
+            yield_now();
+        }
+        return;
+    }
+    for _ in 0..rounds {
+        check(registers::at_pointer() == BLOCK, "thread pointer changed");
+        yield_now();
+    }
+    print(b"pointer kept\n");
+}
+
+fn main() -> i32 {
+    let n = arg(2).map_or(100, number);
+    match arg(1) {
+        Some(b"fill") => {
+            for _ in 0..n {
+                registers::fill();
+                yield_now();
+            }
+        }
+        Some(b"closed") => registers::closed(n),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"table") => registers::table(arg(2) == Some(b"gs")),
+        Some(b"copies") => copies(n),
+        _ => {
+            for _ in 0..n {
+                check(registers::clean(), "another cell's register");
+                yield_now();
+            }
+            print(b"registers clean\n");
+        }
+    }
+    0
+}
+
+rhizo_cells::entry!(main);

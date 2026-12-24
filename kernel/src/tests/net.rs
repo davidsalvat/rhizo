@@ -12,6 +12,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(only_the_cells_waiting_on_a_socket_wake),
     ktest_case!(latencies_count_from_the_first_idle_moment),
     ktest_case!(sockets_across_suspend_and_resume),
+    ktest_case!(loaded_copies_take_no_connection),
+    ktest_case!(a_loaded_copy_takes_no_connection_through_the_card),
     ktest_case!(a_discarded_snapshot_closes_its_connections),
     ktest_case!(loopback_connection_across_suspend_of_one_end),
     ktest_case!(a_connection_to_the_host_survives_suspend),
@@ -479,10 +481,21 @@ fn netstate_ready(host: &mut Host) -> u32 {
     id
 }
 
-/// Suspended at `ready` and resumed from its snapshot's bytes, `netstate`
-/// finds its pipe's bytes, its listener and its connection (parked in the
-/// kernel meanwhile); a copy of the same snapshot resumed after it finds
-/// the connection reset (spec `networking`).
+/// What `netstate` prints after `ready` with its own sockets back, and in
+/// a copy, whose connection is reset and whose listener is its own.
+const WHOLE: &str = "pipe kept\nconnection open\nlistener ok\n";
+const COPIED: &str = "pipe kept\nconnection reset\nlistener ok\n";
+
+/// The snapshot `bytes` hold.
+fn loaded(bytes: &[u8]) -> Snapshot {
+    let crc = crate::arch::mem::crc32c;
+    Snapshot::from_bytes(bytes.to_vec(), crate::arch::user::MACHINE, crc).expect("valid")
+}
+
+/// Suspended at `ready` and resumed in place, `netstate` finds its pipe's
+/// bytes, its listener and its connection (parked in the kernel
+/// meanwhile); a copy loaded from its snapshot's bytes after it finds the
+/// connection reset (spec `networking`).
 fn sockets_across_suspend_and_resume() {
     let mut host = Host::new();
     let id = netstate_ready(&mut host);
@@ -492,40 +505,136 @@ fn sockets_across_suspend_and_resume() {
         3,
         "a suspended cell's listener and connection's two ends, parked"
     );
-    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
-    let copy = Snapshot::from_bytes(
-        bytes.clone(),
-        crate::arch::user::MACHINE,
-        crate::arch::mem::crc32c,
-    )
-    .expect("valid");
-    let snapshot =
-        Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crate::arch::mem::crc32c)
-            .expect("valid");
-    let id = host
-        .resume(snapshot, Resume::Lazy, true, true)
-        .expect("resume");
-    host.run(|_| false);
-    assert_eq!(
-        ended(&host, id),
-        (
-            Ending::Exit(0),
-            "pipe kept\nconnection open\nlistener ok\n".into()
-        )
+    let copy = loaded(&snapshot.export(&DirectMap, crate::arch::mem::crc32c));
+    let resumes = [
+        (snapshot, Resume::Lazy, WHOLE),
+        (copy, Resume::Eager, COPIED),
+    ];
+    for (snapshot, mode, expected) in resumes {
+        let id = host.resume(snapshot, mode, true, true).expect("resume");
+        host.run(|_| false);
+        assert_eq!(ended(&host, id), (Ending::Exit(0), expected.into()));
+        assert_eq!(crate::cell::open_sockets(), 0);
+    }
+}
+
+/// Spec `networking`, "Loaded cells take no parked socket" and "Discarded
+/// copy": while `netstate` is suspended, copies of it are made from its
+/// bytes every way a file is loaded, and ended. Each finds the connection
+/// reset, and the original, resumed after it, finds everything whole.
+fn loaded_copies_take_no_connection() {
+    for way in [
+        "file",
+        "parent",
+        "template",
+        "subtree",
+        "killed",
+        "never resumed",
+    ] {
+        let mut host = Host::new();
+        let id = netstate_ready(&mut host);
+        let mut members = [(id, host.suspend(id).expect("live"))];
+        let bytes = match way {
+            "subtree" => host.bundle(&mut members).expect("a bundle"),
+            _ => members[0].1.export(&DirectMap, crate::arch::mem::crc32c),
+        };
+        let [(_, original)] = members;
+        let resume = |host: &mut Host| {
+            host.resume(loaded(&bytes), Resume::Lazy, true, true)
+                .expect("resume")
+        };
+        let copy = match way {
+            "never resumed" => {
+                crate::cell::close_parked(&loaded(&bytes));
+                None
+            }
+            "killed" => {
+                let copy = resume(&mut host);
+                assert!(host.kill(copy));
+                None
+            }
+            "file" => Some(resume(&mut host)),
+            "parent" => {
+                let parent = spawn(&mut host, "idle", &[]);
+                assert!(host.set_limits(parent, mib(16), 1));
+                let mut placed = loaded(&bytes);
+                crate::cell::to_place(&mut placed); // as the control kernel does
+                let copy = host
+                    .resume(placed, Resume::Lazy, true, true)
+                    .expect("resume");
+                let mut spec = rhizo_cap::Spec::default();
+                (spec.limits.memory, spec.limits.sockets) = (8 * MIB, 16);
+                spec.limits.cells = 0;
+                host.place(copy, parent, spec, 0).expect("placed");
+                Some(copy)
+            }
+            "template" => {
+                let template = host.load_template(loaded(&bytes)).expect("a template");
+                Some(
+                    host.spawn_from_template(template, true, true)
+                        .expect("a copy"),
+                )
+            }
+            _ => Some(
+                host.load_bundle(&bytes, &mut Binds::default())
+                    .expect("loaded")[0],
+            ),
+        };
+        if let Some(copy) = copy {
+            host.run(|h| h.finished(copy).is_some());
+            let end = ended(&host, copy);
+            assert_eq!(end, (Ending::Exit(0), COPIED.into()), "{way}");
+        }
+        let id = host
+            .resume(original, Resume::Lazy, true, true)
+            .expect("resume");
+        host.run(|h| h.finished(id).is_some());
+        let end = ended(&host, id);
+        assert_eq!(end, (Ending::Exit(0), WHOLE.into()), "after {way}");
+    }
+}
+
+/// Spec `networking`, "Copy with no network": a cell in the middle of an
+/// exchange with the host's echo server is suspended and saved; the copy
+/// loaded from its bytes, with no egress, gets nothing of the connection,
+/// and the original then ends its exchange. Not run without a card.
+fn a_loaded_copy_takes_no_connection_through_the_card() {
+    let Some((ip, port)) = crate::wire::options().echo else {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return;
+    };
+    let mut host = Host::new();
+    assert!(
+        host.wire_address(10_000_000_000).is_some(),
+        "the card gets an address"
     );
-    assert_eq!(crate::cell::open_sockets(), 0);
-    let id = host
-        .resume(copy, Resume::Eager, true, true)
-        .expect("resume");
-    host.run(|_| false);
-    assert_eq!(
-        ended(&host, id),
-        (
-            Ending::Exit(0),
-            "pipe kept\nconnection reset\nlistener ok\n".into()
-        )
+    let ip = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let port = alloc::format!("{port}");
+    let args: [&[u8]; 4] = [b"ping", port.as_bytes(), b"200", ip.as_bytes()];
+    let id = spawn(&mut host, "loopback", &args);
+    assert!(host.set_egress(id, crate::wire::echo_egress()));
+    // Far enough for the connection to be open.
+    let before = crate::cell::wire_sockets();
+    while crate::cell::wire_sockets() == before {
+        host.step();
+    }
+    for _ in 0..20 {
+        host.step();
+    }
+    let original = host.suspend(id).expect("in the middle");
+    let copy = loaded(&original.export(&DirectMap, crate::arch::mem::crc32c));
+    let copy = host.resume(copy, Resume::Lazy, true, true).expect("resume");
+    host.run(|h| h.finished(copy).is_some());
+    let (ending, output) = ended(&host, copy);
+    assert!(
+        ending != Ending::Exit(0) && !output.contains("pinged"),
+        "the copy used the connection: {ending:?} {output:?}"
     );
-    assert_eq!(crate::cell::open_sockets(), 0);
+    let id = host
+        .resume(original, Resume::Lazy, true, true)
+        .expect("resume");
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "pinged\n".into()));
 }
 
 /// A snapshot dropped without a resume closes its parked connections.
@@ -770,7 +879,10 @@ fn a_connection_nobody_answers_times_out() {
         "the card gets an address"
     );
     crate::cell::set_wire_timeout(500_000_000);
-    let nobody = endpoint(([ip[0], ip[1], ip[2], 77], port));
+    // On the card's own network, which the deny floor holds.
+    let nobody = [ip[0], ip[1], ip[2], 77];
+    open_in_floor(Some(nobody));
+    let nobody = endpoint((nobody, port));
     let start = |host: &mut Host| {
         let id = spawn(host, "reach", &[b"silent", nobody.as_bytes()]);
         assert!(host.set_egress(id, rhizo_net::Egress::Full));
@@ -781,12 +893,21 @@ fn a_connection_nobody_answers_times_out() {
     assert!(host.kill(blocked));
     let told = start(&mut host);
     host.run(|h| h.finished(told).is_some());
+    open_in_floor(None);
     crate::cell::set_wire_timeout(20_000_000_000);
     assert_eq!(
         ended(&host, told),
         (Ending::Exit(0), "timed out\nblocking\ntimed out\n".into())
     );
     assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// Opens `ip` in the deny floor beside what boot carved out of it, as
+/// `rhizo up --allow` does; `None` puts the floor of boot back.
+pub(super) fn open_in_floor(ip: Option<[u8; 4]>) {
+    let mut carved = crate::wire::carved();
+    carved.extend(ip.and_then(|ip| rhizo_net::Rule::new(rhizo_net::Proto::Any, ip, 32, 0, 65535)));
+    assert!(crate::cell::set_floor(&[], &carved));
 }
 
 /// A connection through the network card that stays silent for three

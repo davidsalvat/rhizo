@@ -15,7 +15,7 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
     ("rhizo-core", &["rhizo-hal"]),
     ("rhizo-mm", &["rhizo-hal"]),
     ("rhizo-cell", &["rhizo-hal", "rhizo-mm"]),
-    ("rhizo-fs", &[]),
+    ("rhizo-fs", &["rhizo-hal"]),
     ("rhizo-net", &["rhizo-hal", "rhizo-cap"]),
     ("rhizo-virtio", &["rhizo-hal"]),
     (
@@ -32,7 +32,7 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("rhizo-sched", &[]),
     ("rhizo-cap", &[]),
-    ("rhizo-accel", &[]),
+    ("rhizo-accel", &["rhizo-core"]),
     ("rhizo-prof", &[]),
     ("rhizo-control", &[]),
     (
