@@ -159,12 +159,15 @@ pub(super) fn view_key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
 
 /// Files `fs` with no live mount: each volume's files the cell owns become
 /// its own, as they are now, and the mount points of the views it receives
-/// empty directories (a copy that inherits no grant).
+/// empty directories (a copy that inherits no grant). They keep the limits
+/// of `fs`, which its encoding does not hold.
 pub(super) fn private_files(fs: &Fs) -> Fs {
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     let mut out = Fs::decode(&bytes).unwrap_or_default();
     out.forget_detached();
+    let (files, sockets) = fs.limits();
+    out.set_limits(files, sockets);
     out
 }
 

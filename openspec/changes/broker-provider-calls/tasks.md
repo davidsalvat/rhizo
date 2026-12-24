@@ -9,15 +9,16 @@
   architectures, which fails before the change.
 - [x] 1.2 A provider's error fails its request only (D4). Verify: the host
   test of "A provider's error", which fails on main.
-- [ ] 1.3 No lock and no reader waits for a call; queues and closes (D1,
+- [x] 1.3 No lock and no reader waits for a call; queues and closes (D1,
   D2). Verify: the host test of "A provider that takes its time", which
   fails on main; "Closed while its provider thinks"; "Too much waiting"; a
   call that panics fails its turn only; "Ten forks on a hosted model"
   still records one cache write; `accel.token_rtt_us` before and after.
-- [ ] 1.4 Calls in flight bounded and served by domain, with 120 s for a
+- [x] 1.4 Calls in flight bounded and served by domain, with 120 s for a
   whole call (D3). Verify: the host test of "One domain asks for too
   much", and a provider that sends a byte at a time is cut off (the test
-  sets a short limit).
+  sets a short limit); places go to the domains in turn, `llama`'s too;
+  and a kernel that never reads holds up no other one's replies.
 - [x] 1.5 The kernel puts a lost session's context back before the next
   turn (D5). Verify: the in-kernel tests on both architectures of "A lost
   device's context", for a broken connection and for a broker that lost the

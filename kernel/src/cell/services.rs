@@ -11,17 +11,34 @@ const CAPTURE_MAX: usize = 1 << 20;
 const CAPTURE_SMALL: usize = 4 << 10;
 
 /// Makes room for `n` more bytes in `capture`, if the kernel has memory to
-/// spare for it.
+/// spare for it. Blocks under a balloon report are waited for, as for a
+/// cell's frames: that shortage passes.
 #[cold]
 fn grow(capture: &mut Vec<u8>, n: usize) -> bool {
     let size = (capture.len() + n).max(2 * capture.capacity());
     let parts = if size <= CAPTURE_SMALL { 4 } else { 2 };
-    if !memory::spare(size as u64, parts) {
+    let spare = || memory::spare(size as u64, parts).then_some(());
+    if spare().or_else(|| memory::after_report(spare)).is_none() {
         return false;
     }
     let grown = capture.try_reserve(n).is_ok();
     memory::spared(size as u64);
     grown
+}
+
+/// What is captured of `bytes` that a cell prints now, for the in-kernel
+/// tests.
+#[cfg(feature = "ktest")]
+pub fn captured(bytes: &[u8]) -> Vec<u8> {
+    let mut capture = Vec::new();
+    KernelServices {
+        capture: Some(&mut capture),
+        echo: false,
+        random: &mut None,
+        fp_in_cpu: false,
+    }
+    .write_bytes(bytes);
+    capture
 }
 
 /// Console output of a cell: echoed to the console and/or copied into

@@ -561,8 +561,9 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// holds. Waiters take frames for cells and their tables (`KernelFrames`,
 /// under `SHARING`, a cell's lock or the scheduler's, a parked cell's
 /// tables built again in `Host::take`), fill the page cache (`KeptFrames`,
-/// under its lock) or check room for the host (`cell::cells_may_take`, in
-/// the host's requests): the reporting CPU takes none of these locks, between
+/// under its lock), check room for the host (`cell::cells_may_take`, in
+/// the host's requests) or grow a cell's captured output ([`spare`], under
+/// the cell's lock): the reporting CPU takes none of these locks, between
 /// taking the blocks out and giving them back; the kernel heap takes its
 /// frames without waiting. A CPU never waits for its own report: it
 /// reports at the end of a cell's run (`sched::end`), outside every lock,
