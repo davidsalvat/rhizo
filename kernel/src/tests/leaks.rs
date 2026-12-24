@@ -13,6 +13,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(flags_a_cell_sets_stay_in_the_cell),
     ktest_case!(registers_a_cell_writes_do_not_reach_the_next),
     ktest_case!(a_copy_changing_its_thread_pointer_leaves_its_siblings),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_cell_moves_no_segment),
     ktest_case!(registers_the_kernel_does_not_switch_trap),
     #[cfg(target_arch = "x86_64")]
     ktest_case!(a_cell_has_no_descriptor_table),
@@ -266,10 +268,14 @@ fn registers_a_cell_writes_do_not_reach_the_next() {
 /// it (on x86_64 the kernel took it for loaded already, and they ran on the
 /// other's).
 fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
-    for kpti in [false, true] {
+    let ways: [&[&[u8]]; 2] = [&[b"copies", b"300"], &[b"copies", b"300", b"unseen"]];
+    for (kpti, way) in [false, true]
+        .into_iter()
+        .flat_map(|kpti| ways.map(|way| (kpti, way)))
+    {
         arch::user::set_kpti(kpti);
         let mut host = Host::new();
-        let template = spawn(&mut host, "registers", &[b"copies", b"300"]);
+        let template = spawn(&mut host, "registers", way);
         while host.output(template) != Some(b"ready\n") {
             host.step();
         }
@@ -288,8 +294,37 @@ fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
             assert_eq!(
                 ended(&host, id),
                 (Ending::Exit(0), "pointer kept\n".into()),
-                "kpti {kpti}"
+                "kpti {kpti}, {} arguments",
+                way.len()
             );
+        }
+    }
+}
+
+/// Hostile: whatever selector a cell loads in FS, the base is then as the
+/// kernel wrote it or 0, and in GS 0: what lets the kernel see from the
+/// selectors, and from a thread pointer of 0, that nothing is to be reset
+/// (design D1 of `cheaper-register-reset`). It can load null (0 to 3) and
+/// the user data and code segments; any other ends it: of the kernel, past
+/// the GDT.
+#[cfg(target_arch = "x86_64")]
+fn a_cell_moves_no_segment() {
+    let mut host = Host::new();
+    let ids: Vec<u32> = (0..0x48)
+        .map(|s| {
+            let s = alloc::format!("{s}");
+            spawn(&mut host, "registers", &[b"load", s.as_bytes()])
+        })
+        .collect();
+    host.run(|_| false);
+    for (selector, &id) in ids.iter().enumerate() {
+        let (ending, out) = ended(&host, id);
+        match selector {
+            0..=3 | 0x28..=0x2b | 0x30..=0x33 => assert!(
+                ending == Ending::Exit(0) && ["fs 0 gs 0\n", "fs 8 gs 0\n"].contains(&&*out),
+                "selector {selector:#x}: {ending:?} {out}"
+            ),
+            _ => assert_eq!(ending, Ending::Fault, "selector {selector:#x}: {out}"),
         }
     }
 }
