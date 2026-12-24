@@ -4688,6 +4688,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
                 )?;
             }
+            // Built without `--import`, the first one runs nothing and is
+            // written.
+            let sneaky = files.join("sneaky.txt");
+            let out = ok(&[
+                "module",
+                "build",
+                &sneaky.to_string_lossy(),
+                "--name",
+                "sneaky",
+                "--version",
+                "1.0",
+                "--out",
+                &out_arg,
+                "--offline",
+            ])?;
+            must(
+                out.contains("built ") && files.join("sneaky-1.0.rzmod").exists(),
+                "a package that changes its files when imported builds if nothing imports it",
+                "`built .../sneaky-1.0.rzmod`",
+            )?;
             older_module(&module, &frozen, &files, &ok, &refused_with)
                 .map_err(|e| fail(&e, "a module built before is reviewed and loads"))?;
             let refused = |words: &[&str]| match rhizo_run(words)? {
@@ -4728,6 +4748,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     && shown.contains("/site-packages/rhizo_demo/__init__.py"),
                 "`rhizo module review --files` lists the installed files after the same review",
                 "the same review, then `installed (N files):` and those of `rhizo_demo`",
+            )?;
+            refused_with(
+                &[
+                    "module",
+                    "review",
+                    &module_arg,
+                    "--files",
+                    "--deadline",
+                    "1ms",
+                ],
+                "not done in 1ms (`--deadline` gives it more)",
             )?;
             let pass = "control step passphrase\n";
             let (made, out) = rhizo_with(
