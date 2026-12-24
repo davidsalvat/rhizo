@@ -822,7 +822,8 @@ impl Host {
             }
             false => (Vec::new(), Aside::NONE),
         };
-        let (cell, fs, wx) = self.templates[index].clone();
+        let (cell, fs, wx) = &self.templates[index];
+        let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let mut child = self.child_of(cell, fs, wx, capture, echo)?;
         child.expire_timers();
         let mut copies = [child];
