@@ -179,8 +179,8 @@ pub enum History {
     Apart,
     /// The instruction `CLRBHB`.
     Instruction,
-    /// Arm's loop, this many times.
-    Loop(u64),
+    /// Arm's loop, this many times, ended with `SB` or else `DSB`, `ISB`.
+    Loop { turns: u64, sb: bool },
     /// Only firmware can clear it.
     Firmware,
 }
@@ -198,6 +198,8 @@ pub struct Aarch64 {
     pub ecbhb: u64,
     /// `ID_AA64ISAR2_EL1.CLRBHB`: from 1 on, the instruction exists.
     pub clrbhb: u64,
+    /// `ID_AA64ISAR1_EL1.SB`: from 1 on, that instruction exists.
+    pub sb: u64,
 }
 
 impl Aarch64 {
@@ -218,22 +220,22 @@ impl Aarch64 {
         if self.clrbhb >= 1 {
             return History::Instruction;
         }
-        match core {
+        let turns = match core {
             // Cortex-A73, A75; A65, A65AE, Neoverse E1.
-            (0x41, 0xd09 | 0xd0a | 0xd06 | 0xd43 | 0xd4a) => History::Firmware,
+            (0x41, 0xd09 | 0xd0a | 0xd06 | 0xd43 | 0xd4a) => return History::Firmware,
             // Cortex-A57, A72.
-            (0x41, 0xd07 | 0xd08) => History::Loop(8),
+            (0x41, 0xd07 | 0xd08) => 8,
             // Cortex-A76, A76AE, A77, Neoverse N1.
-            (0x41, 0xd0b..=0xd0e) => History::Loop(24),
+            (0x41, 0xd0b..=0xd0e) => 24,
             // Cortex-A78, A78AE, A78C, X1, X1C, X2, A710, Neoverse N2, V1.
-            (0x41, 0xd41 | 0xd42 | 0xd4b | 0xd44 | 0xd4c | 0xd48 | 0xd47 | 0xd49 | 0xd40) => {
-                History::Loop(32)
-            }
+            (0x41, 0xd41 | 0xd42 | 0xd4b | 0xd44 | 0xd4c | 0xd48 | 0xd47 | 0xd49 | 0xd40) => 32,
             // Cortex-A715.
-            (0x41, 0xd4d) => History::Loop(38),
+            (0x41, 0xd4d) => 38,
             // Cortex-X3 and Neoverse V2 among them.
-            _ => History::Loop(132),
-        }
+            _ => 132,
+        };
+        let sb = self.sb >= 1;
+        History::Loop { turns, sb }
     }
 
     /// What it does not show.
@@ -387,30 +389,35 @@ mod tests {
 
     #[test]
     fn arm_keeps_history_apart_or_has_it_cleared_or_is_reported() {
+        let looped = |turns| History::Loop { turns, sb: false };
         let history = Missing {
             history: true,
             ..NONE
         };
         // The values are those of Arm's Spectre-BHB white paper, table 1.
         for (midr, csv2, ecbhb, expected, missing) in [
-            (0x414f_d0c1, 1, 0, History::Loop(24), NONE), // Neoverse N1 r4p1
-            (0x411f_d401, 1, 0, History::Loop(32), NONE), // V1 r1p1
-            (0x410f_d490, 2, 0, History::Loop(32), NONE), // N2 r0p0
-            (0x410f_d4f0, 2, 0, History::Loop(132), NONE), // V2 r0p0
-            (0x410f_d4f1, 2, 1, History::Apart, NONE),    // V2 r0p1
+            (0x414f_d0c1, 1, 0, looped(24), NONE),     // Neoverse N1 r4p1
+            (0x411f_d401, 1, 0, looped(32), NONE),     // V1 r1p1
+            (0x410f_d490, 2, 0, looped(32), NONE),     // N2 r0p0
+            (0x410f_d4f0, 2, 0, looped(132), NONE),    // V2 r0p0
+            (0x410f_d4f1, 2, 1, History::Apart, NONE), // V2 r0p1
             (0x412f_d0a1, 1, 0, History::Firmware, history), // Cortex-A75
-            (0xc00f_ac30, 1, 0, History::Loop(132), NONE), // not in the table
-            (0x000f_0510, 2, 0, History::Apart, NONE),    // QEMU 8.2's `max`
-            (0x410f_d0c1, 3, 0, History::Apart, NONE),    // FEAT_CSV2_3
+            (0xc00f_ac30, 1, 0, looped(132), NONE),    // not in the table
+            (0x000f_0510, 2, 0, History::Apart, NONE), // QEMU 8.2's `max`
+            (0x410f_d0c1, 3, 0, History::Apart, NONE), // FEAT_CSV2_3
         ] {
             let cpu = Aarch64 {
                 midr,
                 csv2,
                 ecbhb,
-                clrbhb: 0,
+                ..Aarch64::default()
             };
             assert_eq!(cpu.history(), expected, "{midr:#x}");
             assert_eq!(cpu.missing(), missing, "{midr:#x}");
+            if let History::Loop { turns, .. } = expected {
+                let with_sb = Aarch64 { sb: 1, ..cpu };
+                assert_eq!(with_sb.history(), History::Loop { turns, sb: true });
+            }
             if expected != History::Apart {
                 let newer = Aarch64 { clrbhb: 1, ..cpu };
                 assert_eq!(newer.history(), History::Instruction, "{midr:#x}");
@@ -421,7 +428,7 @@ mod tests {
             midr: 0x410f_d083,
             ..Aarch64::default()
         };
-        assert_eq!(old.history(), History::Loop(8));
+        assert_eq!(old.history(), looped(8));
         assert!(old.missing().separation && !old.missing().history);
     }
 

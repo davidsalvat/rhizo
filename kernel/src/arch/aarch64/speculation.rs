@@ -60,7 +60,7 @@ pub fn init_cpu() -> Missing {
 
 /// What this CPU says of itself.
 fn this_cpu() -> Aarch64 {
-    let (midr, pfr0, mmfr1, isar2): (u64, u64, u64, u64);
+    let (midr, pfr0, mmfr1, isar1, isar2): (u64, u64, u64, u64, u64);
     // SAFETY: reading ID registers has no side effects; the last is
     // `ID_AA64ISAR2_EL1`, 0 on CPUs from before it.
     unsafe {
@@ -68,10 +68,12 @@ fn this_cpu() -> Aarch64 {
             "mrs {}, midr_el1",
             "mrs {}, id_aa64pfr0_el1",
             "mrs {}, id_aa64mmfr1_el1",
+            "mrs {}, id_aa64isar1_el1",
             "mrs {}, s3_0_c0_c6_2",
             out(reg) midr,
             out(reg) pfr0,
             out(reg) mmfr1,
+            out(reg) isar1,
             out(reg) isar2,
             options(nomem, nostack)
         );
@@ -81,6 +83,7 @@ fn this_cpu() -> Aarch64 {
         csv2: (pfr0 >> 56) & 0xf,
         ecbhb: mmfr1 >> 60,
         clrbhb: (isar2 >> 28) & 0xf,
+        sb: (isar1 >> 36) & 0xf,
     }
 }
 

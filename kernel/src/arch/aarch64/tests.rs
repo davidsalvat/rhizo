@@ -111,24 +111,26 @@ fn clearing_the_history_changes_no_cell() {
     use rhizo_core::speculation::History;
 
     /// On the CPU it runs on; returns its vector table.
-    fn force(loops: u64) -> u64 {
-        force_history(match loops {
-            NEEDED => None,
-            0 => Some(History::Instruction),
-            n => Some(History::Loop(n)),
+    fn force(way: u64) -> u64 {
+        force_history(match way {
+            0 => None,
+            1 => Some(History::Instruction),
+            _ => Some(History::Loop {
+                turns: 132,
+                sb: way == 3,
+            }),
         });
         let table: u64;
         // SAFETY: reading VBAR_EL1 has no side effects.
         unsafe { core::arch::asm!("mrs {}, vbar_el1", out(reg) table, options(nomem, nostack)) };
         table
     }
-    const NEEDED: u64 = u64::MAX;
 
     let mut tables = alloc::vec::Vec::new();
-    for loops in [132, 0, NEEDED] {
-        let table = force(loops);
+    for way in [3, 2, 1, 0] {
+        let table = force(way);
         for cpu in 1..crate::smp::count() {
-            crate::smp::post(cpu, force, loops);
+            crate::smp::post(cpu, force, way);
             assert_eq!(crate::smp::join(cpu), table, "CPU {cpu}");
         }
         assert!(!tables.contains(&table), "each way has its own vectors");
