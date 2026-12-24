@@ -71,10 +71,13 @@ A call with a long range works in pieces. After each piece that is not the
 last it looks once:
 
 - **the host wants the cell:** `CLAIM` holds its number (one load), or
-- **the slice is over:** the clock has passed the end of the slice.
+- **its time is up:** the call has run for a time slice (10 ms) since the
+  first look of this turn. The slice itself has no end written down: a cell
+  gives up its CPU at the second timer tick. So a call keeps its own time,
+  and a switch of cells pays nothing for it.
 
-The second is needed as much as the first. On a VM with one CPU the host
-runs on that CPU, so it claims nothing: it waits for the slice to end.
+The second is needed as much as the first. The CPU the host runs on runs
+cells too, and there it claims nothing: it waits for the slice to end.
 
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
@@ -106,13 +109,14 @@ ask for the CPU at any piece.
 
 `Thread::done` holds the progress. Two kinds of call use it:
 
-- **Calls that count bytes** (`read`, `write` and their variants,
-  `getrandom`, the console): the bytes moved, as blocking and volume writes
+- **Calls that count bytes** (`read`, `write` and their variants, the
+  console): the bytes moved, as blocking and volume writes
   have it today.
-- **Memory calls**: 2 MiB units of address space done, as they stop only at
-  a 2 MiB boundary, with **bit 31** set. Counts end at `0x7fff_f000`, so the
-  bit is free. A memory call goes on only from a value with the bit; any
-  other it takes as 0.
+- **Calls with no count to end with**: the pieces done, with **bit 31** set
+  (`Thread::CUT`): 2 MiB units of address space for memory calls, as they
+  stop only at a 2 MiB boundary, and pieces of 16 KiB for `getrandom`.
+  Counts end at `0x7fff_f000`, so the bit is free. Such a call goes on only
+  from a value with the bit; any other it takes as 0.
 
 **Signals.** Today a signal turns `done` into the result of the call. That
 is right for a write that waits, and wrong here: Linux does not end a
@@ -120,6 +124,8 @@ is right for a write that waits, and wrong here: Linux does not end a
 result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
+- a thread that faults between two pieces (its code page is gone) enters its
+  handler with the call not made: it is made from its start after it;
 - any other leaves a thread that is *runnable* with progress to go on. When
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
@@ -209,7 +215,8 @@ While such a call is cut:
   It is not looked into first, as the hole it met may be the call's.
 
 This is looked at only where a cell has several threads and takes its lock
-already. A cell with one thread pays nothing.
+already. A cell with one thread pays nothing. It comes with the memory calls
+(task 2.1), the first to need it.
 
 ## D5. What is not cut by a piece of the range
 
