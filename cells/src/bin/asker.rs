@@ -27,7 +27,8 @@
 //!   after which the parent lets the child end; `program E P` for
 //!   `/hello` in its files; `again E` for a label it used, `wider E` for
 //!   egress wider than its own, `missing E` for a program not in its
-//!   files; `template E P` twice for copies `copy` (8 MiB, room for one
+//!   files; `no memory E`, `no cpu E` and `no sockets E` for children asked
+//!   for with none of each, the last with a channel; `template E P` twice for copies `copy` (8 MiB, room for one
 //!   descendant) and `copy2` (2 MiB) of the template its handle `cell/tpl` controls, `no template E` for a copy
 //!   of a live child; `narrow E` for narrowing `copy`'s egress to `none`
 //!   and `narrow wider E` for widening it to `full`; `reparent E` for
@@ -120,7 +121,9 @@
 //! - `refusals` (task 1.7): is refused `unlisted E` for a module its
 //!   policy does not name, `unsigned E` for one loaded unsigned, `wide E`
 //!   for `net`, which asks for egress wider than its own, and `memory E`
-//!   for `big`, past its budget's memory; adds `python` as `py` (`add 0
+//!   for `big`, past its budget's memory, and `no memory E`, `no cpu E` and
+//!   `no sockets E` for `bare`, which has no least limits, asked for with
+//!   none of each; adds `python` as `py` (`add 0
 //!   P`) and is refused `children E` for a second, past its budget's
 //!   children; prints `done` and sleeps until it is ended.
 //! - `subset` (task 1.7): is refused `approver E` for an add of `mid`
@@ -382,6 +385,11 @@ impl Payload {
     fn get(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
+    /// With the `len` bytes at `at` zero.
+    fn without(mut self, at: usize, len: usize) -> Self {
+        self.bytes[at..at + len].fill(0);
+        self
+    }
 }
 
 /// A `spawn` payload after its source: child `label` with `mib` MiB and
@@ -570,6 +578,11 @@ fn spawn() -> i32 {
     line(b"wider", ask(k, SPAWN, wider.get(), &[]).0);
     let missing = program(b"/none", b"none");
     line(b"missing", ask(k, SPAWN, missing.get(), &[]).0);
+    // After the source and the label.
+    for (what, at, len) in lacking(1 + 4 + 4) {
+        let poor = fork(b"poor", false, false, true).without(at, len);
+        line(what, ask(k, SPAWN, poor.get(), &[]).0);
+    }
     done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
     done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
     // A live child is no template.
@@ -892,6 +905,16 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
         .u32(1)
         .u32(0);
     p
+}
+
+/// The memory, the CPU time and the sockets of limits that start at `at`:
+/// what a line says of a request without each, where it is and its length.
+fn lacking(at: usize) -> [(&'static [u8], usize, usize); 3] {
+    [
+        (b"no memory", at, 8),
+        (b"no cpu", at + 8, 8),
+        (b"no sockets", at + 16, 4),
+    ]
 }
 
 /// An entry of a delegated policy: module, version prefix, memory cap in
@@ -1230,6 +1253,11 @@ fn refusals() -> i32 {
     ];
     for (what, p) in &refused {
         line(what, ask(k, ADD, p.get(), &[]).0);
+    }
+    // After the module, no version and the label.
+    for (what, at, len) in lacking(4 + 4 + 4 + 4 + 2) {
+        let poor = add(b"bare", b"", b"br").without(at, len);
+        line(what, ask(k, ADD, poor.get(), &[]).0);
     }
     done(k, b"add", ADD, add(b"python", b"", b"py").get());
     line(
