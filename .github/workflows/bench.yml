@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -21,6 +21,6 @@ jobs:
             lscpu | grep -i 'model name\|vendor'
             cat /sys/devices/system/cpu/vulnerabilities/spectre_v2
             [ -e /dev/kvm ] && echo kvm || echo "no kvm"
-            gcc -O2 -Wall -o history tools-probe/history.c && ./history && ./history
+            gcc -O2 -Wall -o stores tools-probe/stores.c && ./stores
           } 2>&1 | tee probe.txt
           echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"
