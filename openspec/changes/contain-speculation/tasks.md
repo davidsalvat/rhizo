@@ -31,8 +31,8 @@ without the maintainers' word, asked with the figures.
 
 ## 5. Reports that reach whoever starts the VM, and buffers (D2, D5)
 
-- [ ] 5.1 The boot line says what is not visible to this kernel; `rhizo up` repeats it with what to do and records it, and a cell printing that very line changes nothing; verify the scenarios of "What the kernel misses reaches the host" (`--clear-buffers` is named from 5.4 on)
-- [ ] 5.2 Which CPUs leak buffers and whether they show the clearing, in `rhizo-core`; verify host tests with the values of the runners' CPUs, the EPYC 9V45 affected among them
+- [x] 5.1 The boot line says what is not visible to this kernel; `rhizo up` repeats it with what to do and records it, and a cell printing that very line changes nothing; verify the scenarios of "What the kernel misses reaches the host" (`--clear-buffers` is named from 5.4 on)
+- [x] 5.2 Which CPUs leak buffers and whether they show the clearing, in `rhizo-core`; verify host tests with the values of the runners' CPUs, the EPYC 9V45 affected among them
 - [ ] 5.3 `VERW` before both returns and `HLT`, behind the flags word; verify, with the word forced, clearings counted on each kind of return on 1 and 4 CPUs, and unchanged `-icount` figures with it off
 - [ ] 5.4 `rhizo up --clear-buffers`, named by the report of a hidden clearing; verify its scenario, and `cell.syscall_ns` with it on each runner class CI gives, in the pull request and `docs/security.md`
 
