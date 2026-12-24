@@ -1,6 +1,7 @@
-//! One system call over 8 MiB (`getrandom`: 16, `writev`: 1,024 entries), of the kind its
-//! argument names (change `bound-long-calls`): makes it three times, each on
-//! memory or a file made in short calls, and prints `<kind> <first> <shortest>`, in nanoseconds.
+//! One system call over 8 MiB, of the kind its argument names (change
+//! `bound-long-calls`; `getrandom`: 16 MiB, `writev`: 1,024 entries). Makes
+//! it three times, each on memory or a file made in short calls, and prints
+//! `<kind> <first> <shortest>`, in nanoseconds.
 //! `under-a-slice` prints how long 100 shorter calls took.
 #![no_std]
 #![no_main]
