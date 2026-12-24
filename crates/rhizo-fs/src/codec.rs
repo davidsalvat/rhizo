@@ -192,9 +192,11 @@ impl Base {
         Self { fs, bytes, slots }
     }
 
-    /// The files.
-    pub fn fs(&self) -> &Fs {
-        &self.fs
+    /// A copy of the files, which the base itself never changes: it needs no
+    /// mark that copies were made.
+    #[inline]
+    pub fn files(&self) -> Fs {
+        Fs::copy_of(&self.fs.tables)
     }
 
     /// Their encoding.

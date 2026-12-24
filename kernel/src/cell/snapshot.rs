@@ -368,7 +368,8 @@ impl Host {
         lazy.snapshot_mut().give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
-        let mut fs = files_of(snapshot);
+        let (mut fs, tables) = files_of(snapshot);
+        heap += tables;
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()
             && !binds.volumes.is_empty()
@@ -397,7 +398,9 @@ impl Host {
         let mut live = self.new_live(cell, capture, echo, fs, used.used());
         if heap != 0 {
             live.frames.bring(heap);
-            accel::credits_follow(origin, id);
+            if back {
+                accel::credits_follow(origin, id);
+            }
         }
         if back && any_handles() {
             self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
@@ -425,10 +428,6 @@ impl Host {
         // share the template's).
         if !back && self.tree.get().get(origin).is_none() {
             live.frames.bring(rhizo_abi::files_hold(&live.fs));
-        }
-        // So are its tables, unless it shares them (`bound-file-copies`).
-        if !live.fs.is_shared() {
-            live.frames.bring(live.fs.count_tables());
         }
         if live.frames.limit() < Quota::NONE.frames() {
             live.frames.expect(lazy.needs());

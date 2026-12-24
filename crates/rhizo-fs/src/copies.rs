@@ -15,16 +15,17 @@ use core::cell::Cell;
 pub struct Fs {
     pub(crate) tables: Arc<Tables>,
     /// Whether the tables may be shared: [`OWN`], [`SOURCE`] or [`COPY`].
-    shared: Cell<u8>,
+    /// A word, moved together with the pointer beside it.
+    shared: Cell<usize>,
 }
 
 /// Its tables are its own.
-const OWN: u8 = 0;
+const OWN: usize = 0;
 /// Copies were made of it since.
-const SOURCE: u8 = 1;
+const SOURCE: usize = 1;
 /// It is a copy that has not asked for tables of its own yet. Holds
 /// [`SOURCE`]'s bit: a copy of it leaves it one.
-const COPY: u8 = 3;
+const COPY: usize = 3;
 
 /// Memory an operation needs to change what other cells share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,10 +44,7 @@ impl Clone for Fs {
     fn clone(&self) -> Self {
         // A copy not changed yet still has its inherited names to count.
         self.shared.set(self.shared.get() | SOURCE);
-        Self {
-            tables: self.tables.clone(),
-            shared: Cell::new(COPY),
-        }
+        Self::copy_of(&self.tables)
     }
 }
 
@@ -54,6 +52,13 @@ impl Fs {
     /// An empty tree (`/`) with descriptors 0–2 on the console.
     pub fn new() -> Self {
         Self::of(Tables::new())
+    }
+
+    pub(crate) fn copy_of(tables: &Arc<Tables>) -> Self {
+        Self {
+            tables: tables.clone(),
+            shared: Cell::new(COPY),
+        }
     }
 
     pub(crate) fn of(tables: Tables) -> Self {
