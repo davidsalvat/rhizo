@@ -116,6 +116,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `density.busy_backed_bytes/rhizo/<vmm>` | bytes | Memory a busy VM keeps backed after a burst: the growth of the VMM process's proportional set size from before 1,000 idle forks to 10 s after they ended, while a `ballast` cell takes and gives back 8 MiB every 50 ms throughout, so no CPU idles for a period; lower is better. With a balloon device only, last but one in the first pass (design D3 of `report-what-stays-free`) |
 | `net.egress_check_insns/rhizo/<vmm>-icount` | instructions | One egress check, as an outside `connect` makes it: the deny floor, then a policy of 16 rules allowing the destination by its last (`rhizo_net::Net::allows`, 10,000 checks), counted under `-icount` only |
 | `net.budget_check_insns/rhizo/<vmm>-icount` | instructions | One charge of a budgeted bucket, as a write through the card makes it: the tokens left looked up, then 64 bytes taken, in a table of 16 budgeted networks (`rhizo_net::Net::tokens` and `charge`, 10,000 charges), counted under `-icount` only |
+| `volume.poll_insns/rhizo/<vmm>-icount` | instructions | One poll of the disk by the boot CPU while one of 32 attached volumes commits and the other 31 are idle, the mean of 1,000 with the disk's answers held (task 3.4b of `add-volumes`): what whatever cell that CPU runs pays for volumes |
+| `volume.revoke_copies_insns/rhizo/<vmm>-icount` | instructions | The host revoking a cell's grant on a volume when the cell has 500 suspended copies, each with two files open on it (task 3.4b of `add-volumes`): one turn with interrupts masked |
 | `cell.idle_bytes` | deterministic | Memory each of 1000 idle cells costs (forks of a template of `idle`, each run into its sleep): what "thousands of mostly idle cells per node" costs |
 | `cell.suspended_bytes` | deterministic | Snapshot size of one idle cell |
 | `cell.thread_create_us/rhizo/<vmm>` | timing | A thread of the `threads` cell creating a thread (raw `clone`, as `pthread_create` does) that exits at once, and joining it (futex wait on its clear-tid word); measured by the cell with `clock_gettime`, robust figure over 105 runs |
@@ -373,7 +375,8 @@ as skipped (`pmu/<vmm>`).
 `-icount shift=0,sleep=off` (`--accel icount`): the guest's clock advances
 one nanosecond per instruction, so every figure the kernel times is a count
 of retired instructions, the same on every run and every host (without the
-network card, the only input from outside). These are the
+network card; the disk answers when the host does, so no figure may depend on
+when). These are the
 `<metric>_insns/rhizo/<vmm>-icount` metrics, gated at +2 %
 (`thresholds_pct.instructions`). `--no-icount` skips them; `--icount-only`
 measures nothing else (the instruction-count CI jobs, below). Where the guest has a
@@ -650,7 +653,8 @@ operations among 4,000 grants (`cell.crowded_*`; change
 `cell.handle_pass_policed_insns`; `park-idle-cells` D10) and the view counts
 (`cell.view_grant_insns`, `cell.view_read_insns`, `cell.own_read_insns`;
 `add-cell-hierarchy` 3.5; `cell.view_end_insns`) and the child count (`cell.child_spawn_insns`;
-`add-cell-hierarchy` 4.4). The figures
+`add-cell-hierarchy` 4.4) and what volumes cost others (`volume.*`;
+`add-volumes` 3.4b), not gated yet. The figures
 printed after the runtimes (threads, files, `cell.syscall_insns`, the
 dynamic program) and the counter passes are not measured there, and
 `ci-arm` has no baseline for them. A new figure that AArch64 should gate
