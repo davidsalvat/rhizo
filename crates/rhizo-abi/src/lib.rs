@@ -27,7 +27,7 @@ use rhizo_cell::memory::{self, Paged, Pager};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
 use rhizo_cell::threads::{Thread, Wait};
-use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END};
+use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END, USER_START};
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_up};
@@ -1476,7 +1476,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
         {
             return -EINVAL;
         }
-        if hint < FRAME_SIZE {
+        if hint < USER_START {
             return -EPERM;
         }
         hint

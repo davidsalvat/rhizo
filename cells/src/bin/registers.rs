@@ -144,20 +144,17 @@ mod registers {
         });
     }
 
-    /// Loads, in GS or FS, a segment described in this cell's memory: at
-    /// 0x1000, in the 64 KiB from 0 a CPU starts with as its local
-    /// descriptor table (no cell can map 0 itself).
+    /// Asks for memory at 0x1000, in the 64 KiB from 0 a CPU starts with as
+    /// its local descriptor table, which no cell gets, and loads in GS or FS
+    /// the segment that would be described there.
     pub fn table(gs: bool) {
         const AT: usize = 0x1000;
         let fixed = 0x32; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
         let page = super::syscall(super::nr::MMAP, [AT, 4096, 3, fixed, usize::MAX, 0]);
-        super::check(page == AT as isize, "map the table");
+        super::check(page == -1, "the table is mapped or another error"); // EPERM
         let selector = AT as u32 | 7;
-        // SAFETY: the page was just mapped; this program uses no
-        // thread-local storage.
+        // SAFETY: this program uses no thread-local storage.
         unsafe {
-            // User data that starts at 1 MiB.
-            (AT as *mut u64).write_volatile(0x00cf_f210_0000_ffff);
             if gs {
                 asm!("mov gs, {:x}", in(reg) selector, options(nostack));
             } else {
