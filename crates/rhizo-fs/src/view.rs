@@ -337,11 +337,14 @@ pub struct Parked(Vec<Option<ViewFd>>);
 
 /// Kernel memory a file held open on a volume for a suspended cell takes,
 /// counted against the cell's memory: its entry here, and its descriptor and
-/// description in the volume's tables, twice, as lists that grew may have
-/// room for as many again.
+/// description in the volume's tables, with room for both among the free
+/// ones, twice, as lists that grew may have room for as many again.
 const OPEN_COST: u64 = 2
-    * (size_of::<Option<ViewFd>>() + size_of::<Option<(u32, bool)>>() + size_of::<Option<Desc>>())
-        as u64;
+    * (size_of::<Option<ViewFd>>()
+        + size_of::<Option<(u32, bool)>>()
+        + size_of::<Option<Desc>>()
+        + size_of::<Fd>()
+        + size_of::<u32>()) as u64;
 
 impl Parked {
     /// Closes what is open on `volume`.
@@ -1190,6 +1193,7 @@ impl Tables {
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
         tree.fd_limit = usize::MAX;
+        tree.free = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
         for &ino in &moved {

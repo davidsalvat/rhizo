@@ -11,10 +11,13 @@ const TRIES: usize = 4;
 /// Counts `counted` bytes against the cell's memory and has `aside` set
 /// memory aside for a copy of `bytes`, as a cell's call does (`rhizo_abi`'s
 /// `take_copy`).
-fn take(live: &Live, (bytes, counted): (u64, u64), aside: impl Fn(u64, u64) -> bool) -> bool {
+fn take(live: &Live, (bytes, counted): (u64, u64), aside: impl Fn(u64, u64, u64) -> bool) -> bool {
     let limited = live.frames.limit() < Quota::NONE.frames();
-    let own = if limited { counted.min(bytes) } else { 0 };
-    let held = bytes == 0 || aside(bytes - own, own);
+    let (own, holds) = match limited {
+        true => (counted.min(bytes), 0),
+        false => (0, live.frames.used() + counted.div_ceil(FRAME_SIZE)),
+    };
+    let held = bytes == 0 || aside(bytes - own, own, holds);
     let taken = held && live.frames.charge(counted);
     if held && !taken {
         memory::release_aside();
@@ -27,7 +30,7 @@ fn take(live: &Live, (bytes, counted): (u64, u64), aside: impl Fn(u64, u64) -> b
 /// memory `aside` was asked for, and nothing changed.
 fn change_with<R>(
     live: &mut Live,
-    aside: impl Fn(u64, u64) -> bool,
+    aside: impl Fn(u64, u64, u64) -> bool,
     mut op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
@@ -73,7 +76,7 @@ pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside>
 }
 
 fn hold(bytes: u64) -> Option<Aside> {
-    image::set_aside(bytes, 0).then_some(Aside(true))
+    image::set_aside(bytes, 0, 0).then_some(Aside(true))
 }
 
 /// Memory this CPU holds for copies, if any ([`memory::set_aside`]).
@@ -113,16 +116,18 @@ impl Host {
     ) -> Option<Result<R>> {
         for _ in 0..TRIES {
             let lacked = core::cell::Cell::new(None);
-            let aside = |bytes, own| {
-                let held = memory::set_aside(bytes, own);
+            let aside = |bytes, own, holds| {
+                let held = memory::set_aside(bytes, own, holds);
                 if !held {
-                    lacked.set(Some((bytes, own)));
+                    lacked.set(Some((bytes, own, holds)));
                 }
                 held
             };
             let done = self.with_live(id, |l| change_with(l, aside, &mut op))?;
             match lacked.get() {
-                Some((bytes, own)) if image::set_aside(bytes, own) => memory::release_aside(),
+                Some((bytes, own, holds)) if image::set_aside(bytes, own, holds) => {
+                    memory::release_aside()
+                }
                 _ => return Some(done),
             }
         }

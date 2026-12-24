@@ -827,6 +827,7 @@ fn measure_cells(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
@@ -879,6 +880,7 @@ fn measure_cells(
         let mut switch_fp = Vec::new();
         let mut same_pointer = Vec::new();
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
+        let (mut switch_same_domain, mut switch_barrier) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
         let mut viewed: [Vec<f64>; 4] = Default::default();
@@ -1065,6 +1067,12 @@ fn measure_cells(
                     if let Some(ns) = field("rhizo-shares", "switch_ns") {
                         switch_domains.push(ns as f64);
                     }
+                    if let Some(ns) = field("rhizo-barrier", "same_domain_ns") {
+                        switch_same_domain.push(ns as f64);
+                    }
+                    if let Some(ns) = field("rhizo-barrier", "barrier_ns") {
+                        switch_barrier.push(ns as f64);
+                    }
                     if let Some(ns) = field("rhizo-shares", "same_pointer_ns") {
                         same_pointer.push(ns as f64);
                     }
@@ -1189,6 +1197,8 @@ fn measure_cells(
             ("cell.switch_untagged_ns", "ns", &mut untagged),
             ("cell.switch_fp_ns", "ns", &mut switch_fp),
             ("cell.switch_domains_ns", "ns", &mut switch_domains),
+            ("cell.switch_same_domain_ns", "ns", &mut switch_same_domain),
+            ("cell.switch_barrier_ns", "ns", &mut switch_barrier),
             ("cell.switch_same_pointer_ns", "ns", &mut same_pointer),
             ("cell.crowded_fork_us", "us", crowd_fork),
             ("cell.crowded_kill_us", "us", crowd_kill),
@@ -1504,6 +1514,7 @@ fn measure_runtime(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
@@ -2122,6 +2133,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples = Samples {
         ready_ms: Vec::new(),

@@ -289,9 +289,7 @@ pub struct Approval {
     pub module: Vec<u8>,
     pub version: Vec<u8>,
     pub egress: Egress,
-    /// `None` only from a kernel of the version before, which does not
-    /// say it.
-    pub grants: Option<Box<Grants>>,
+    pub grants: Grants,
 }
 
 /// What an [`Approval`] grants besides (design D1 of
@@ -327,7 +325,7 @@ impl Approval {
             .bytes(&self.module)
             .bytes(&self.version)
             .egress(&self.egress);
-        let Some(g) = &self.grants else { return };
+        let g = &self.grants;
         w.0.extend_from_slice(&g.digest);
         w.u8(g.unsigned as u8).limits(&g.limits);
         w.u8(g.files.is_some() as u8);
@@ -340,26 +338,23 @@ impl Approval {
         }
     }
 
-    /// The fields in `r`, of the `current` version or the one before.
-    pub(crate) fn read(r: &mut Reader<'_>, current: bool) -> Result<Self, Error> {
+    /// The fields in `r`.
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
         Ok(Approval {
             cell: r.u32()?,
             label: r.bytes()?,
             module: r.bytes()?,
             version: r.bytes()?,
-            egress: r.egress()?,
-            grants: match current {
-                true => Some(Box::new(Grants {
-                    digest: r.take(64)?.try_into().expect("64 bytes"),
-                    unsigned: r.flag()?,
-                    limits: r.limits()?,
-                    files: r.flag()?.then(|| r.bytes()).transpose()?,
-                    delegate: match r.flag()? {
-                        true => Some(Box::new(r.modules()?)),
-                        false => None,
-                    },
-                })),
-                false => None,
+            egress: r.opening()?,
+            grants: Grants {
+                digest: r.take(64)?.try_into().expect("64 bytes"),
+                unsigned: r.flag()?,
+                limits: r.limits()?,
+                files: r.flag()?.then(|| r.bytes()).transpose()?,
+                delegate: match r.flag()? {
+                    true => Some(Box::new(r.modules()?)),
+                    false => None,
+                },
             },
         })
     }
@@ -371,8 +366,8 @@ impl Approval {
         if kind != kind::APPROVAL {
             return Err(Error::UnknownKind);
         }
-        let mut r = Reader(payload);
-        let a = Approval::read(&mut r, true)?;
+        let mut r = Reader(payload, true);
+        let a = Approval::read(&mut r)?;
         r.end()?;
         Ok((id, a))
     }
@@ -523,7 +518,7 @@ impl CellRequest {
     /// [`MESSAGE_HANDLES`] and rights outside their kind's included.
     pub fn decode(message: &[u8]) -> Result<(u32, Self), (u32, Error)> {
         let (kind, id, payload) = frame(message)?;
-        let mut r = Reader(payload);
+        let mut r = Reader(payload, true);
         let request = read(kind, &mut r)
             .and_then(|q| r.end().map(|()| q))
             .map_err(|e| (id, e))?;
@@ -736,7 +731,7 @@ impl CellReply {
     /// The reply in `message`, one whole frame, with its identifier.
     pub fn decode(message: &[u8]) -> Result<(u32, Self), Error> {
         let (kind, id, payload) = frame(message).map_err(|(_, e)| e)?;
-        let mut r = Reader(payload);
+        let mut r = Reader(payload, true);
         let reply = match kind {
             kind::DONE => CellReply::Done(r.u32()?),
             kind::FAILED => CellReply::Failed(r.u16()?),

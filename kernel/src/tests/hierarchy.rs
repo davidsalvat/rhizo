@@ -28,9 +28,12 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpu_time_limited_while_suspended_holds),
     ktest_case!(a_suspended_cell_keeps_what_it_holds),
     ktest_case!(a_reserved_root_copies_file_pages),
+    ktest_case!(a_copy_wipes_pages_within_its_limit),
+    ktest_case!(a_copy_never_shows_wiped_pages),
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(endless_requests_do_not_hold_the_host),
     ktest_case!(children_from_inside),
+    ktest_case!(a_cell_without_a_memory_limit_cannot_multiply),
     ktest_case!(a_revoked_handle_reaches_no_other_cell),
     ktest_case!(fork_bomb_from_inside),
     ktest_case!(child_cannot_escape),
@@ -903,6 +906,101 @@ fn a_reserved_root_copies_file_pages() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
+/// The pages a copy wipes come out of its own limit (spec `cell-hierarchy`,
+/// budgets): with as little free beside the limits as the copy of a child
+/// takes, one that has a page to wipe can be copied too.
+fn a_copy_wipes_pages_within_its_limit() {
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(32), 8), "a budget");
+    let plain = idle(&mut host);
+    let wiped = spawn(&mut host, "copies", &[]);
+    for cell in [plain, wiped] {
+        host.place(cell, parent, child(4, 0), 0).expect("placed");
+    }
+    while host.output(wiped) != Some(b"ready\n") {
+        host.step();
+    }
+    crate::cell::drop_images();
+    let mut copied = |cell: u32, free: u64| {
+        let mut held = Vec::new();
+        while memory::free_for_cells() > free {
+            held.push(memory::alloc_for_cell(1).expect("free"));
+        }
+        let copy = host.fork(cell, 1);
+        for frame in held {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+        copy.map(|c| host.kill(c[0]))
+    };
+    let least = (0..64).find(|&free| copied(plain, free).is_some());
+    let least = least.expect("a copy takes few frames");
+    assert_eq!(copied(wiped, least), Some(true), "with {least} frames free");
+    assert!(host.kill(parent));
+    assert!(host.tree().is_empty());
+}
+
+/// A copy of a cell with a memory limit reads zeros in the pages it wipes,
+/// and the cell what it wrote there, whether the host or the cell makes the
+/// copy; one whose limit cannot hold them is refused and leaves nothing
+/// (design D22 of `add-cell-hierarchy`).
+fn a_copy_never_shows_wiped_pages() {
+    copies_of_a_secret();
+    let before = memory_balance();
+    copies_of_a_secret();
+    assert_eq!(memory_balance(), before, "all memory back");
+}
+
+fn copies_of_a_secret() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(40), 8), "a budget");
+    let ready = |host: &mut Host, cell: u32| {
+        while host.output(cell) != Some(b"ready\n") {
+            host.step();
+        }
+    };
+    let cell = spawn(&mut host, "asker", &[b"secret"]);
+    host.place(cell, parent, child(8, 0), 0).expect("placed");
+    ready(&mut host, cell);
+    let copies = host.fork(cell, 3).expect("the host's copies");
+    // What it holds stays, but no copy has room for as much now.
+    let held = || (memory::RESERVE.frames(), density::free_or_in_heap());
+    let less = Quota {
+        sockets: 8,
+        ..quota(1)
+    };
+    assert!(host.set_limits(cell, less, 0), "less than it holds");
+    assert_eq!(host.fork(cell, 2), None, "warms the kernel's tables");
+    let was = (held(), host.tree().len(), host.live());
+    assert_eq!(host.fork(cell, 2), None, "no room to wipe its pages");
+    assert_eq!((held(), host.tree().len(), host.live()), was, "all back");
+    host.run(|h| h.finished(cell).is_some() && copies.iter().all(|&c| h.finished(c).is_some()));
+    for copy in copies {
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "wiped\n".into()));
+    }
+    assert_eq!(
+        ended(&host, cell),
+        (Ending::Exit(0), "ready\nkept\n".into())
+    );
+    assert!(host.kill(parent));
+    host.take_finished();
+
+    let asker = spawn(&mut host, "asker", &[b"secret", b"asks"]);
+    assert!(host.set_limits(asker, quota(24), 4), "a budget");
+    host.grant_kernel(asker, kernel::SPAWN)
+        .expect("kernel endpoint");
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
+    let out = "ready\nasked 12\nasked 12\nasked 12\nasked 0\nkept\n";
+    assert_eq!(ended(&host, asker), (Ending::Exit(0), out.into()));
+    let mut all = host.take_finished();
+    all.retain(|f| f.id != asker);
+    assert_eq!(all.len(), 1, "one copy");
+    assert_eq!(all[0].output, b"wiped\n");
+}
+
 /// One round of [`a_reserved_root_copies_file_pages`].
 fn copies_beside_a_hog() {
     let mut host = Host::new();
@@ -1073,6 +1171,42 @@ fn children_from_inside() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
+/// A cell without a memory limit that may ask for children, and a host copy
+/// of it, are refused each kind (`EDQUOT`): a fork of itself, a program and
+/// a copy of a template (design D2 of `finite-default-limits`: only the host
+/// makes more of them).
+fn a_cell_without_a_memory_limit_cannot_multiply() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/hello", crate::cell::test_image("hello"))
+        .expect("a program in its files");
+    let image = crate::cell::test_image("asker");
+    let asker = host
+        .spawn_with_files(image, &[b"asker", b"kinds"], files, true, false)
+        .expect("spawn asker");
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let template = idle(&mut host);
+    assert!(host.freeze(template));
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    let copy = host.fork(asker, 1).expect("a host copy")[0];
+    for id in [asker, copy] {
+        host.run(|h| {
+            h.output(id)
+                .is_some_and(|o| o.iter().filter(|&&b| b == b'\n').count() == 3)
+        });
+        assert_eq!(
+            host.output(id),
+            Some(&b"fork 122\nprogram 122\ntemplate 122\n"[..])
+        );
+        assert_eq!(host.tree().children(id).count(), 0);
+    }
+}
+
 /// One round of [`children_from_inside`].
 fn spawns() {
     use rhizo_control::cell::kernel;
@@ -1170,7 +1304,8 @@ fn spawns() {
         (
             Ending::Killed,
             "kernel 0\nfork 0 2\ngift gift\nup hi\ncontrol 0\nprogram 0 3\n\
-             again 17\nwider 13\nmissing 2\ntemplate 0 4\ntemplate 0 5\n\
+             again 17\nwider 13\nmissing 2\nno memory 12\nno cpu 62\n\
+             no sockets 105\ntemplate 0 4\ntemplate 0 5\n\
              no template 22\nnarrow 0\nnarrow wider 13\nreparent 0\nback 0\n\
              promote 0\ngone 13\n"
                 .into()
