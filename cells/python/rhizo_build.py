@@ -80,6 +80,9 @@ def read_lock(text):
 def status(host, port, path, accept):
     """The status and body of `path`."""
     with socket.create_connection((host, port), timeout=60) as s:
+        # The proxy sends nothing of a file before it has all of it, however
+        # long that takes: the host ends a build that takes too long.
+        s.settimeout(None)
         s.sendall(
             f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\n"
             "Connection: close\r\n\r\n".encode()

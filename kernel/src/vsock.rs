@@ -160,7 +160,7 @@ fn pump(c: &mut Channel) {
     if stream.refused() != *reported {
         // Each refused connection is audited; repeats fold per second.
         for _ in 0..stream.refused().wrapping_sub(*reported) {
-            crate::audit::deny(
+            crate::audit::caused(
                 crate::audit::Kind::Auth,
                 0,
                 0,

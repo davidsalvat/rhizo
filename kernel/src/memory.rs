@@ -132,6 +132,10 @@ static BITMAP: Global<[u64; BITMAP_WORDS]> = Global::new([0; BITMAP_WORDS]);
 /// (`FrameAllocator::track_touched`, design D8 of `park-idle-cells`).
 const TOUCHED_WORDS: usize = 2 * BITMAP_WORDS.div_ceil(rhizo_mm::frames::BLOCK_FRAMES);
 static TOUCHED: Global<[u64; TOUCHED_WORDS]> = Global::new([0; TOUCHED_WORDS]);
+/// One bit per 2 MiB block: the host used a report of it
+/// (`FrameAllocator::track_reported`, design D2 of `report-what-stays-free`).
+const REPORTED_WORDS: usize = TOUCHED_WORDS / 2;
+static REPORTED: Global<[u64; REPORTED_WORDS]> = Global::new([0; REPORTED_WORDS]);
 static BITMAP_TAKEN: AtomicBool = AtomicBool::new(false);
 static FRAMES: Global<Option<FrameAllocator<'static>>> = Global::new(None);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -147,20 +151,23 @@ pub struct Summary {
     pub page_table_frames: u64,
 }
 
-/// The frame allocator's bitmap and its bitmap of touched blocks.
-fn take_bitmap() -> (&'static mut [u64], &'static mut [u64]) {
+/// The frame allocator's bitmap, and its bitmaps of touched and of
+/// reported blocks.
+fn take_bitmap() -> (&'static mut [u64], &'static mut [u64], &'static mut [u64]) {
     assert!(
         !BITMAP_TAKEN.swap(true, Ordering::AcqRel),
         "memory already initialized"
     );
     let ptr = BITMAP.with(|b| b.as_mut_ptr());
     let touched = TOUCHED.with(|b| b.as_mut_ptr());
+    let reported = REPORTED.with(|b| b.as_mut_ptr());
     // SAFETY: handed out exactly once (checked above) and never accessed
-    // through `BITMAP` or `TOUCHED` again.
+    // through `BITMAP`, `TOUCHED` or `REPORTED` again.
     unsafe {
         (
             core::slice::from_raw_parts_mut(ptr, BITMAP_WORDS),
             core::slice::from_raw_parts_mut(touched, TOUCHED_WORDS),
+            core::slice::from_raw_parts_mut(reported, REPORTED_WORDS),
         )
     }
 }
@@ -173,9 +180,10 @@ pub fn init() -> Summary {
     let mut mem = DirectMap;
 
     // The bitmap is a zeroed static (all frames in use), so no clearing pass.
-    let (bitmap, touched) = take_bitmap();
+    let (bitmap, touched, reported) = take_bitmap();
     let mut frames = FrameAllocator::from_zeroed(bitmap, (MAX_PHYS / FRAME_SIZE) as usize);
     frames.track_touched(touched);
+    frames.track_reported(reported);
     let mut ram = [(0u64, 0u64); MAX_RAM_REGIONS];
     let mut ram_count = 0;
     platform::for_each_ram(|start, end| {

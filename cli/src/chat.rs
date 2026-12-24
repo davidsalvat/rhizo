@@ -265,7 +265,7 @@ fn python_module(client: &mut Client) -> Result<(), String> {
         } => Ok((id, watch)),
         other => Err(format!("unexpected reply {:?}", other.body)),
     })?;
-    crate::build::until(client, id, watch, None, "warm")
+    crate::build::until(client, id, watch, None, "warm", None)
         .and_then(|_| client.call(&Request::Freeze(id)))
         .and_then(|_| {
             client.call(&Request::LoadModule {
@@ -567,7 +567,17 @@ impl<'a> Session<'a> {
     }
 
     fn fork(&mut self, k: u32) -> Result<Option<String>, String> {
-        let reply = self.client.call(&Request::fork(self.current, k))?;
+        let reply = self
+            .client
+            .call(&Request::fork(self.current, k))
+            .map_err(
+                |e| match e.starts_with(rhizo_control::Error::NoMemory.as_str()) {
+                    true => {
+                        format!("{e}: make fewer branches, or a larger VM (`rhizo up --memory`)")
+                    }
+                    false => e,
+                },
+            )?;
         let Body::Cells(children) = &reply.body else {
             return Err(format!("unexpected reply {:?}", reply.body));
         };

@@ -7,6 +7,8 @@
 //!   Prints `registers clean`;
 //! - `fill N`: writes all of them and yields, `N` times;
 //! - `closed K`: writes register `K` of [`closed`], which must end the cell;
+//! - `table fs` or `table gs` (x86_64): writes a segment descriptor in its
+//!   own memory and loads it, which must end the cell;
 //! - `copies N`: sets its thread pointer, prints `ready` and sleeps 20 ms
 //!   (where a host freezes it), then prints `copy` and sleeps 20 ms again
 //!   (where a host forks the copy). The copy that was forked then changes
@@ -66,6 +68,29 @@ mod registers {
                 _ => asm!("rdpmc", out("eax") _, in("ecx") 0, out("edx") _),
             }
         }
+    }
+
+    /// Loads, in GS or FS, a segment described in this cell's memory: at
+    /// 0x1000, in the 64 KiB from 0 a CPU starts with as its local
+    /// descriptor table (no cell can map 0 itself).
+    pub fn table(gs: bool) {
+        const AT: usize = 0x1000;
+        let fixed = 0x32; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+        let page = super::syscall(super::nr::MMAP, [AT, 4096, 3, fixed, usize::MAX, 0]);
+        super::check(page == AT as isize, "map the table");
+        let selector = AT as u32 | 7;
+        // SAFETY: the page was just mapped; this program uses no
+        // thread-local storage.
+        unsafe {
+            // User data that starts at 1 MiB.
+            (AT as *mut u64).write_volatile(0x00cf_f210_0000_ffff);
+            if gs {
+                asm!("mov gs, {:x}", in(reg) selector, options(nostack));
+            } else {
+                asm!("mov fs, {:x}", in(reg) selector, options(nostack));
+            }
+        }
+        super::print(b"loaded\n");
     }
 
     pub fn set_pointer(to: *const u64) {
@@ -199,6 +224,8 @@ fn main() -> i32 {
             }
         }
         Some(b"closed") => registers::closed(n),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"table") => registers::table(arg(2) == Some(b"gs")),
         Some(b"copies") => copies(n),
         _ => {
             for _ in 0..n {

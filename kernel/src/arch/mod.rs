@@ -18,7 +18,7 @@
 //! - `user` (cell builds only): `enter_user`, `Trap`, `release_user`,
 //!   `sync_code`; `platform::{MACHINE, ABI, CELL_ROOT_HAS_KERNEL_HALF}`
 //! - `speculation` (cell builds only): `init_cpu`, which says what the CPU
-//!   lacks (`rhizo_core::speculation::Missing`)
+//!   does not show (`rhizo_core::speculation::Missing`)
 //! - `random` (cell builds only): `HardwareEntropy` (`rhizo_hal::Entropy`)
 //! - `pmu` (cell builds only): `init`, `read`, `Counts` (retired
 //!   instructions and core cycles, where the CPU or hypervisor has counters)

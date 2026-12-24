@@ -182,7 +182,7 @@ fn check(digest: &str, expected: &str) {
 }
 
 /// A mark for the host, then [`MARK_WINDOW_NS`] holding still.
-fn mark(out: &mut impl core::fmt::Write, name: &str) {
+pub(super) fn mark(out: &mut impl core::fmt::Write, name: &str) {
     let _ = writeln!(out, "rhizo-mark {name}");
     let end = timer::cycles_to_ns(Counter.cycles()).unwrap_or(0) + MARK_WINDOW_NS;
     while timer::cycles_to_ns(Counter.cycles()).unwrap_or(u64::MAX) < end {

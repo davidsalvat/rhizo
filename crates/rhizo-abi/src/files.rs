@@ -468,12 +468,8 @@ fn handle_fd<F, M, T, A: Frames, S: Services>(
     let on_cell = cx
         .net
         .handles()
-        .and_then(|hs| hs.grants.get(g))
-        .is_some_and(|x| {
-            matches!(x.object(), rhizo_cap::Object::Cell(_))
-                && x.holder() == cell.id
-                && x.label().as_bytes() == label
-        });
+        .and_then(|hs| hs.grants.entry(cell.id, label, g))
+        .is_some_and(|x| matches!(x.object(), rhizo_cap::Object::Cell(_)));
     if !on_cell {
         return Err(-ENXIO);
     }

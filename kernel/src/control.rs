@@ -396,7 +396,7 @@ impl Server {
                 if matches!(error, Error::Denied | Error::Invalid)
                     || (*error == Error::Failed && why.starts_with(tree::TOO_COMPLEX)) =>
             {
-                audit::deny(
+                audit::caused(
                     Kind::Tree,
                     self.kernel_of(target),
                     0,
@@ -513,9 +513,6 @@ impl Server {
             },
             Request::Suspend(target) => {
                 let cell = self.live(target)?;
-                if self.host.holds_handle_fds(cell) {
-                    return Err(handle_fds());
-                }
                 let snapshot = self
                     .host
                     .suspend(cell)
@@ -559,7 +556,7 @@ impl Server {
                         self.host.fork(cell, n as usize)
                     }
                 }
-                .ok_or((Error::NoMemory, String::from("the children do not fit")))?;
+                .ok_or_else(|| (Error::NoMemory, self.no_room(target, n)))?;
                 if let (Some((parent, spec)), Some(template)) = (to, template) {
                     // Each copy keeps a number unlike its template's.
                     let skip = self.host.tree().get(template).map_or(0, |n| n.pid());
@@ -629,14 +626,14 @@ impl Server {
                 match core::mem::replace(&mut entry.place, Place::Ended(State::Killed)) {
                     Place::Live(cell) => {
                         self.host.kill(cell);
-                        self.reap();
+                        self.reap_as(audit::record);
                     }
                     Place::Suspended(snapshot) => {
                         self.end_suspended(target, &snapshot);
                     }
                     Place::Template(template) => {
                         self.host.drop_template(template);
-                        ended(template, State::Killed);
+                        ended(audit::record, template, State::Killed);
                         self.end(target, State::Killed);
                     }
                     // Killing a cell that ended forgets it, once those who
@@ -755,7 +752,8 @@ impl Server {
                 name,
                 models,
                 budget,
-            } => self.register_accel(name, &models, budget),
+                key,
+            } => self.register_accel(name, &models, budget, key),
             Request::Accels => self.accels(),
             Request::LoadModule {
                 template,
@@ -862,12 +860,12 @@ impl Server {
                 gone.push(self.host_id(cell));
                 self.host.kill(cell);
             }
-            self.reap();
+            self.reap_as(audit::record);
         }
         let id = self.host_id(template);
         if template != 0 && id != 0 {
             self.host.drop_template(template);
-            ended(template, State::Killed);
+            ended(audit::record, template, State::Killed);
             self.end(id, State::Killed);
         }
         Ok(Body::Cells(gone))
@@ -1018,6 +1016,27 @@ impl Server {
         }
     }
 
+    /// Why `n` copies of `target` were refused: the memory their limits
+    /// reserve and what is left, if that is what they do not fit in.
+    fn no_room(&self, target: u32, n: u32) -> String {
+        let one = self
+            .at(target)
+            .and_then(|e| self.host.tree().get(e.cell))
+            .filter(|cell| cell.is_root())
+            .map_or(0, |cell| cell.limits().reservation().memory);
+        let left = memory::free_for_cells() * FRAME_SIZE;
+        let all = one.saturating_mul(n.into());
+        match all > left {
+            true => format!(
+                "{n} children need {} MiB, {} each, and {} are left",
+                all.div_ceil(1 << 20),
+                one.div_ceil(1 << 20),
+                left >> 20
+            ),
+            false => String::from("the children do not fit"),
+        }
+    }
+
     /// Cells made from template `template`, all or none.
     fn copies_of(&mut self, template: u32, n: u32) -> Option<Vec<u32>> {
         let mut children = Vec::new();
@@ -1051,6 +1070,9 @@ impl Server {
         let bytes = match &mut self.cells[at].place {
             Place::Suspended(snapshot) => {
                 self.host.record_suspended(snapshot, cell);
+                if !self.host.record_signals(snapshot, cell) {
+                    return Err(full());
+                }
                 let size = snapshot.held_bytes();
                 if !cell::cells_may_take(size) {
                     return Err(full());
@@ -1061,9 +1083,6 @@ impl Server {
                 }
             }
             &mut Place::Template(template) => {
-                if self.host.holds_handle_fds(template) {
-                    return Err(handle_fds());
-                }
                 let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
                 match views {
                     true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
@@ -1120,6 +1139,9 @@ impl Server {
             ));
         }
         self.host.record_suspended(snapshot, *cell);
+        if !self.host.record_signals(snapshot, *cell) {
+            return Err(full());
+        }
         if !cell::cells_may_take(snapshot.held_bytes()) {
             return Err(full());
         }
@@ -1271,7 +1293,7 @@ impl Server {
             signal: None,
         });
         if narrowed {
-            audit::deny(
+            audit::caused(
                 Kind::Narrowed,
                 cell,
                 0,
@@ -1555,6 +1577,12 @@ impl Server {
     /// Takes the cells that ended (or were suspended) from the kernel: their
     /// last output, and how they ended.
     fn reap(&mut self) {
+        self.reap_as(audit::caused);
+    }
+
+    /// [`reap`](Self::reap), their ends recorded with `record`: as the
+    /// host's doing when it just killed them.
+    fn reap_as(&mut self, record: audit::Recorder) {
         for finished in self.host.take_finished() {
             let Some(entry) = self.cells.iter_mut().find(|e| e.cell == finished.id) else {
                 continue;
@@ -1576,7 +1604,7 @@ impl Server {
                     entry.signal = u8::try_from(sig).ok();
                 }
                 let id = entry.id;
-                ended(finished.id, state);
+                ended(record, finished.id, state);
                 self.end(id, state);
             }
         }
@@ -1611,7 +1639,7 @@ impl Server {
                 let detail = format!("Killed: loaded cell {id}");
                 audit::record(Kind::Ended, 0, 0, detail.as_bytes());
             }
-            cell => ended(cell, State::Killed),
+            cell => ended(audit::record, cell, State::Killed),
         }
         self.end(id, State::Killed);
     }
@@ -1713,9 +1741,9 @@ impl Server {
     }
 }
 
-/// Audits the end of kernel cell `cell`.
-fn ended(cell: u32, state: State) {
-    audit::record(Kind::Ended, cell, 0, format!("{state:?}").as_bytes());
+/// Audits the end of kernel cell `cell` with `record`.
+fn ended(record: audit::Recorder, cell: u32, state: State) {
+    record(Kind::Ended, cell, 0, format!("{state:?}").as_bytes());
 }
 
 /// The list `request` asks for, from which number on if in parts, whether
@@ -2024,17 +2052,4 @@ fn keep(out: &mut Vec<u8>, new: &[u8]) {
     if out.len() > KEPT_OUTPUT {
         out.drain(..out.len() - KEPT_OUTPUT);
     }
-}
-
-/// Why a cell holding a cell handle's descriptor opened with `O_PATH` is
-/// not suspended or saved (change `add-signals`): no snapshot records one
-/// before format version 20.
-fn handle_fds() -> (Error, String) {
-    (
-        Error::Invalid,
-        String::from(
-            "it holds a descriptor of a /run/rhizo/cell entry opened with O_PATH, which no \
-             snapshot records yet: close it first",
-        ),
-    )
 }

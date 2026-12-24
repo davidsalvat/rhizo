@@ -262,14 +262,6 @@ impl Tables {
         }
     }
 
-    /// Whether a descriptor of a cell handle entry, opened with `O_PATH`,
-    /// is open: no snapshot records one until format version 20.
-    pub fn holds_handle_fds(&self) -> bool {
-        self.objects
-            .iter()
-            .any(|o| matches!(o.as_deref(), Some(Object::Handle(_))))
-    }
-
     /// Sockets the cell may still open.
     pub fn sockets_left(&self) -> usize {
         self.socket_limit.saturating_sub(self.socket_descs as usize)
