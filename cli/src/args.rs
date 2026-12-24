@@ -1232,7 +1232,8 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
     }
 }
 
-/// How long a module's load, or the install of `review --files`, may take unless `--deadline` says otherwise.
+/// How long a module's load, or the install of `review --files`, may take
+/// unless `--deadline` says otherwise.
 pub const LOAD_TIME: Duration = Duration::from_secs(60);
 
 fn parse_module(args: &[String]) -> Result<Module, String> {
