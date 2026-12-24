@@ -404,7 +404,10 @@ by 8 KiB on each.
   `call *f@GOTPCREL(%rip)` into a direct call only for the relocation
   `R_X86_64_GOTPCRELX`; stable `rustc` emits the older
   `R_X86_64_GOTPCREL`, and the switch, `-Z relax-elf-relocations`, is
-  nightly only. `-C relro-level=off` changes nothing under fat LTO, where
+  nightly only. LLVM's own switch, `-C llvm-args=-x86-relax-relocations`, is
+  accepted and changes nothing. The prebuilt `core`, `alloc` and
+  `compiler_builtins` carry only the older form too (749, 264 and 1,619
+  relocations). `-C relro-level=off` changes nothing under fat LTO, where
   the prebuilt `core` decides. Rewriting the linked binary works and was
   timed at no gain; lost, a patched kernel is not what the compiler checked.
 
