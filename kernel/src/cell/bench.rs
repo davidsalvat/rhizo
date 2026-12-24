@@ -223,6 +223,31 @@ fn benchmarks(console: &mut impl Console) {
         switch_domains_ns(),
         switch_same_pointer_ns()
     );
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::speculation::{COUNT, PARTS, has_barrier, raw};
+        let mut c = rhizo_hal::ConsoleWriter(console);
+        let _ = writeln!(c, "PROBE has_barrier={}", has_barrier());
+        for round in 0..3 {
+            for (parts, name) in ["none", "ibpb", "calls", "both"].into_iter().enumerate() {
+                PARTS.store(parts as u32, Ordering::Relaxed);
+                let raw = bench_ns(raw() * 100).unwrap_or(0);
+                let two = switch_ns(Host::new(), false);
+                let one = switch_ns(Host::new(), true);
+                let n = COUNT.load(Ordering::Relaxed);
+                let rtt = cells::channel_rtt();
+                // 3 * ROUNDS runs of 200 round trips each.
+                let n = (COUNT.load(Ordering::Relaxed) - n) as usize * 100 / (3 * ROUNDS * 200);
+                let _ = writeln!(
+                    c,
+                    "PROBE round={round} {name}: raw_x100={raw} switch={two} same={one} \
+                     channel_rtt={rtt} barriers_x100={n}"
+                );
+            }
+        }
+        PARTS.store(3, Ordering::Relaxed);
+        let _ = writeln!(c, "PROBE end");
+    }
     let (cold, warm) = workload();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),

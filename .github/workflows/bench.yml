@@ -1,154 +1,48 @@
+# Measurement branch, never merged: what each part of the barrier between
+# domains costs (change `contain-speculation`, task 4.3).
 name: bench
-
-# Timing benchmarks and their gate (change `faster-ci`, spec `benchmarks`):
-# every metric in full, the timing ones gated at the wide `ci` thresholds,
-# on each push to main and every night. Pull requests are gated on
-# instruction counts only (ci.yml). A failing gate opens or updates an issue
-# naming the metrics, the run and the commits since the last green run. The
-# README's tables come from this workflow's `bench-results` artifact.
 on:
   push:
-    branches: [main]
-  schedule:
-    - cron: "41 2 * * *"
-  workflow_dispatch:
-
+    branches: [probe-barrier-parts]
 permissions:
   contents: read
-
-concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  bench:
-    name: Benchmarks and timing gate
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    outputs:
-      failed: ${{ steps.failed.outputs.metrics }}
-      runner: ${{ steps.failed.outputs.runner }}
-    env:
-      # Downloads and packs the pinned Node.js build (xtask/src/tools.rs)
-      # and runs its tests and benchmarks (change `add-node-workload`).
-      RHIZO_NODE: "1"
     steps:
       - uses: actions/checkout@v4
-      - id: setup
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup
+      - run: cargo xtask --arch x86_64 build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: target/x86_64-unknown-none/release/rhizo-kernel
+  probe:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
-          sources: "true"
-      - name: Check KVM
-        run: ls -l /dev/kvm
-
-      - name: Install CRIU for the comparison
-        # CRIU from Ubuntu's archive, else the CRIU project's PPA; when both
-        # fail the CRIU comparison is skipped with the reason.
-        run: |
-          sudo apt-get install -y criu || {
-            sudo add-apt-repository -y ppa:criu/ppa && sudo apt-get update && sudo apt-get install -y criu
-          } || echo "CRIU not installed"
-          criu --version || true
-      - name: Install gVisor (runsc) for the comparison
-        # A fixed gVisor release, checked against its published SHA-512
-        # (Ubuntu's runsc is a 2023 build that fails on this runner).
-        run: |
-          base=https://storage.googleapis.com/gvisor/releases/release/20240603.0/x86_64
-          curl --fail --silent --show-error --location -O "$base/runsc" -O "$base/runsc.sha512"
-          sha512sum -c runsc.sha512
-          sudo install -m 755 runsc /usr/local/bin/runsc
-          runsc --version
-
-      - name: Benchmarks and regression gate
-        run: cargo xtask --arch x86_64 bench --env ci --check --output bench-results.json 2>&1 | tee bench.log; exit "${PIPESTATUS[0]}"
-
-      - name: Name the failing metrics
-        id: failed
-        if: failure()
-        run: |
-          metrics=$(grep -oE 'benchmark (regression|not measured): [^ ]+' bench.log 2>/dev/null | sed 's/^benchmark //' | sort -u | head -40 | tr '\n' ';' || true)
-          echo "metrics=${metrics:-the job failed before the gate (see the run)}" >> "$GITHUB_OUTPUT"
-          # The runner class (changes `bench-runner-class` and
-          # `bench-class-gates`): what the gate compared the timings with
-          # (an unknown class's are not gated), and the machine's identity.
-          # shellcheck disable=SC2016 # backticks in the pattern are literal
-          compared=$(grep -m1 -oE '(unknown runner class: .*|runner class `[^`]*`: .*)' bench.log 2>/dev/null || true)
-          machine=$(jq -r '.runner // empty | "class `\(.class)` (\(.model_name); family \(.cpu_family) model \(.model) stepping \(.stepping) microcode \(.microcode); \(.cores) CPUs; KVM: \(.kvm); guest PMU: \(if .guest_pmu == null then "unknown" else .guest_pmu end); TSC: \(if .tsc_mhz then "\(.tsc_mhz) MHz" else "unknown" end); memory latency: \(if .mem_latency_ns then "\(.mem_latency_ns) ns" else "unknown" end))"' bench-results.json 2>/dev/null || true)
-          echo "runner=${machine:-not recorded}${compared:+; $compared}" >> "$GITHUB_OUTPUT"
-
-      - name: Save the CPython build
-        # Also when a later check failed: the build itself is done once its
-        # recipe stamp exists.
-        if: always() && steps.setup.outputs.cpython-hit != 'true' && hashFiles('target/cpython/*/recipe') != ''
-        uses: actions/cache/save@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: target/cpython
-          key: cpython-${{ runner.arch }}-${{ hashFiles('xtask/src/cpython.rs', 'xtask/src/packages.rs') }}
-
-      - name: Publish the medians
-        # One line on the run's page; the full results are the artifact.
-        if: always()
+          name: kernel
+      - name: Measure
         run: |
-          if [ -f bench-results.json ]; then
-            echo "::notice title=bench-medians::$(jq -r '.metrics[] | "\(.name)/\(.guest)/\(.vmm // "-")=\(.median)"' bench-results.json | tr '\n' ' ')"
-          fi
-      - name: Keep the results
-        # The whole file, whatever its size (change
-        # `bench-results-artifact`): as annotations in pieces of 3000
-        # bytes it reached GitHub's 50 per job and lost its end.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-results
-          path: bench-results.json
-          if-no-files-found: ignore
-      - name: Publish the runner
-        if: always()
-        run: |
-          if [ -f bench-results.json ]; then
-            echo "::notice title=bench-runner::$(jq -c '.runner' bench-results.json)"
-          fi
-
-  report:
-    # The only job with write access, and only to issues: it runs no code
-    # from the repository, only `gh api` on the failed run's metadata.
-    name: Open or update the timing-gate issue
-    needs: bench
-    if: failure() && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      issues: write
-      actions: read
-    steps:
-      - name: Open or update the issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-          METRICS: ${{ needs.bench.outputs.failed }}
-          RUNNER: ${{ needs.bench.outputs.runner }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          title="bench: timing gate failing on main"
-          good=$(gh api "repos/$REPO/actions/workflows/bench.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
-          if [ -n "$good" ]; then
-            commits=$(gh api "repos/$REPO/compare/$good...$SHA" --jq '.commits[] | "- \(.sha[0:7]) \(.commit.message | split("\n")[0])"' | tail -n 50)
-            since="Commits since the last green timing run ($good):"
-          else
-            commits="" since="No green timing run of this workflow yet."
-          fi
-          # shellcheck disable=SC2016 # backticks in printf formats are Markdown
-          body=$(printf 'The timing gate failed on `%s` (%s, %s).\n\nRunner: %s\n\nMetrics:\n%s\n\n%s\n%s\n\nReproduce: `cargo xtask --arch x86_64 bench --env ci --check`. A real regression is fixed or justified with a baseline update (rule 8); runner noise is noted here and the gate rerun.\n' \
-            "${SHA:0:7}" "$EVENT" "$RUN" "${RUNNER:-not recorded}" "$(tr ';' '\n' <<< "$METRICS" | sed '/^$/d; s/^/- /')" "$since" "$commits")
-          number=$(gh api "repos/$REPO/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number" | head -n 1)
-          if [ -n "$number" ]; then
-            gh api "repos/$REPO/issues/$number/comments" -f body="$body" --jq .html_url
-          else
-            gh api "repos/$REPO/issues" -f title="$title" -f body="$body" --jq .html_url
-          fi
+          {
+            grep -m1 'model name' /proc/cpuinfo
+            for vm in 1 2; do
+              timeout 300 sudo qemu-system-x86_64 -M microvm,rtc=off,pit=off,pic=off,isa-serial=on -cpu max -smp 1 -m 512M \
+                -nodefaults -no-user-config -display none -no-reboot -accel kvm \
+                -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none \
+                -kernel rhizo-kernel -append "console=e9 exit=debug-exit" </dev/null | sed '/PROBE end/q' | grep -a 'PROBE\|PANIC\|panic' || true
+            done
+          } 2>&1 | tee probe.txt
+          echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"

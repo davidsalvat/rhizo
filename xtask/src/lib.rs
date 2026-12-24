@@ -174,7 +174,7 @@ pub fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("check") => cmd_check(),
         Some("build") => {
-            build_kernel(Profile::from_args(rest), &[]).map(|path| println!("{}", path.display()))
+            build_kernel(Profile::from_args(rest), &["bench-cell"]).map(|path| println!("{}", path.display()))
         }
         Some("run") => RunArgs::parse(rest).and_then(|a| cmd_run(&a)),
         Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a)),

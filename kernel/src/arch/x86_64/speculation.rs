@@ -31,12 +31,46 @@ pub fn barrier() {
     if !has_barrier() {
         return;
     }
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    let parts = PARTS.load(Ordering::Relaxed);
+    if parts & 1 != 0 {
+        // SAFETY: as below.
+        unsafe { wrmsr(IA32_PRED_CMD, IBPB) };
+    }
+    if parts & 2 != 0 {
+        fill();
+    }
+}
+
+/// Measurement only: which parts of the barrier run (1 IBPB, 2 the calls),
+/// and how many barriers ran.
+pub static PARTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
+pub static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Measurement only: median TSC ticks of the barrier as `PARTS` has it.
+pub fn raw() -> u64 {
+    let mut t = [0u64; 201];
+    for s in &mut t {
+        // SAFETY: reading the TSC between two fences.
+        unsafe {
+            asm!("lfence");
+            let a = core::arch::x86_64::_rdtsc();
+            barrier();
+            asm!("lfence");
+            *s = core::arch::x86_64::_rdtsc() - a;
+        }
+    }
+    t.sort_unstable();
+    t[100]
+}
+
+#[inline(always)]
+fn fill() {
     // SAFETY: `BARRIER` is set only where CPUID offers IBPB, which changes
     // predictions alone. Each call goes to the next `3:` and never returns
     // (a guess that it does waits at `4:`); its return address goes on the
     // stack, which `add` gives back: 256 bytes, no red zone on this target.
     unsafe {
-        wrmsr(IA32_PRED_CMD, IBPB);
         asm!(
             "mov {left:e}, 32",
             "2: call 3f",

@@ -929,7 +929,7 @@ const TRIPS: u64 = 200;
 
 /// `cell.channel_rtt_us`: two cells exchanging a 64-byte message over a
 /// channel the host made between them.
-fn channel_rtt() -> u64 {
+pub(super) fn channel_rtt() -> u64 {
     round_trips(
         &[b"handles", b"rtt", b"peer", b"200"],
         &[b"handles", b"echoes", b"peer"],
