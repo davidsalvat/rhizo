@@ -1993,38 +1993,54 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         _ => return Err(format!("a save cut halfway, then one refused: {found:?}")),
     }
 
-    // Without the save right: a suspended cell, then a template.
-    records_of(vm, Kind::Scope)?;
-    let refused = |vm: &mut Vm, cell: u32, (name, request): (&str, Save)| -> Result {
-        let got = saved_by(vm, vmm, |host| scoped(false, request(cell, host, 1)))?;
-        match (got, &records_of(vm, Kind::Scope)?[..]) {
-            (Err(why), [record])
-                if why.contains("may not save")
-                    && record.starts_with(&format!("{name} cell {cell}, scoped to cell {top}")) =>
-            {
-                Ok(())
-            }
-            (got, records) => {
+    // Without the save right: a suspended cell, then a template. Like
+    // refusals of a second share a record, whose count says how many.
+    let refused = |vm: &mut Vm, (_, request): (&str, Save)| -> Result {
+        match saved_by(vm, vmm, |host| scoped(false, request(cell, host, 1)))? {
+            Err(why) if why.contains("may not save") => Ok(()),
+            got => {
                 let got = got.map(|(bytes, ..)| bytes.len());
-                Err(format!(
-                    "{name} of cell {cell} by a scope without the save right: {got:?}, {records:?}"
-                ))
+                Err(format!("a save by a scope without the save right: {got:?}"))
             }
         }
     };
-    for (name, request) in kinds {
-        // The scope's record names the request, whatever its options.
-        let name = match name {
-            "save --with-views" | "save --tree" => name,
-            _ => "save",
-        };
-        refused(vm, cell, (name, request))?;
+    let audited = |vm: &mut Vm, expected: [(&str, u32); 3]| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            done(vm, &Request::Stats)?;
+            let found = expected.map(|(name, _)| {
+                let start = format!("{name} cell {cell}, scoped to cell {top}: ");
+                let of = |r: &&rhizo_control::audit::Record| {
+                    r.kind == Kind::Scope && r.detail.starts_with(start.as_bytes())
+                };
+                (name, vm.audit.iter().filter(of).map(|r| r.count).sum())
+            });
+            if found == expected {
+                vm.audit.clear();
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("expected refusals {expected:?}, found {found:?}"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    vm.audit.clear();
+    for kind in kinds {
+        refused(vm, kind)?;
     }
+    audited(
+        vm,
+        [("save", 4), ("save --with-views", 1), ("save --tree", 1)],
+    )?;
     done(vm, &scoped(false, Request::Resume(cell)))?;
     done(vm, &scoped(false, Request::Output(cell)))?;
     done(vm, &scoped(false, Request::Freeze(cell)))?;
-    records_of(vm, Kind::Scope)?;
-    refused(vm, cell, kinds[0])?;
+    refused(vm, kinds[0])?;
+    audited(
+        vm,
+        [("save", 1), ("save --with-views", 0), ("save --tree", 0)],
+    )?;
     // With it, the template too.
     let (bytes, ..) = saved_by(vm, vmm, |host| scoped(true, kinds[0].1(cell, host, 0)))??;
     let found = records_of(vm, Kind::Saved)?;
