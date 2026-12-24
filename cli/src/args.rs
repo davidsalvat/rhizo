@@ -36,7 +36,8 @@ Commands:
                              whole VM. Nothing there can confirm that it has
                              an effect, and it makes a bare system call 4 to
                              5 times slower on the AMD CPUs measured (about
-                             0.2 us more). Without effect on other CPUs
+                             0.2 us more), a CPython program 7 to 12%.
+                             Without effect on other CPUs
 
       The deny floor no egress policy reaches holds the host's own addresses,
       private networks (10/8, 172.16/12, 192.168/16, 100.64/10), loopback,
