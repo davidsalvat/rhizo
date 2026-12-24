@@ -428,13 +428,14 @@ fn a_limit_is_all_a_cells_own_beside_the_rule() {
 
 /// Spec `cell-hierarchy`, "Back with more than the rule allows": a cell
 /// that wrote 85 % of the memory without the rule is suspended and resumed
-/// under it, forked, and reads back every page, as its copy does.
+/// under it, forked, and reads back every page, as its copy does; it is
+/// refused more.
 fn a_cell_comes_back_with_more_than_the_rule_allows() {
     let before = memory_balance();
     for mode in [Resume::Eager, Resume::Lazy] {
         let mut host = Host::new();
         let mib = alloc::format!("{}", (free_for_cells() * 85 / 100) >> 20);
-        let id = spawn(&mut host, "ballast", &[b"all", mib.as_bytes()]);
+        let id = spawn(&mut host, "ballast", &[b"all", mib.as_bytes(), b"more"]);
         while host.output(id) != Some(b"filled\n") {
             assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
             host.step();
@@ -445,11 +446,12 @@ fn a_cell_comes_back_with_more_than_the_rule_allows() {
         let id = host.resume(snapshot, mode, true, true).expect("resumed");
         let copy = host.fork(id, 1).expect("forked")[0];
         host.run(|_| false);
-        for id in [id, copy] {
-            let (ending, out) = ended(&host, id);
-            assert_eq!(ending, Ending::Exit(0), "{out}");
-            assert!(out.ends_with("checked\n"), "{out}");
-        }
+        let (ending, out) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0), "{out}");
+        assert!(out.ends_with("checked\nrefused\n"), "{out}");
+        let (ending, out) = ended(&host, copy);
+        assert_eq!(ending, Ending::Exit(0), "{out}");
+        assert!(out.contains("checked\n"), "{out}");
     }
     assert_eq!(memory_balance(), before, "every frame came back");
 }
