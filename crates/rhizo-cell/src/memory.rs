@@ -164,6 +164,7 @@ impl<F: EntryFormat, M: PhysicalMemory> Pager<F, M> for NoPager {
 }
 
 /// Like [`copy_from`], paging in what is missing through `pager`.
+#[inline(always)]
 pub fn read<F: EntryFormat, M: PhysicalMemory>(
     pt: &PageTable<F>,
     mem: &mut M,
@@ -171,15 +172,36 @@ pub fn read<F: EntryFormat, M: PhysicalMemory>(
     addr: u64,
     out: &mut [u8],
 ) -> Result<(), Fault> {
+    match copy_from(pt, mem, addr, out) {
+        Err(at) => read_paging(pt, mem, pager, addr, out, at),
+        done => done,
+    }
+}
+
+/// [`read`] once an address is missing. Out of line: callers, which read a
+/// few bytes that are there, keep only the first attempt.
+#[cold]
+#[inline(never)]
+fn read_paging<F: EntryFormat, M: PhysicalMemory>(
+    pt: &PageTable<F>,
+    mem: &mut M,
+    pager: &mut impl Pager<F, M>,
+    addr: u64,
+    out: &mut [u8],
+    mut missing: Fault,
+) -> Result<(), Fault> {
     // Each successful page-in makes progress; a pager that claims success
     // without mapping anything cannot loop forever.
     for _ in 0..=out.len() / 4096 + 2 {
+        if pager.page_in(pt, mem, missing.0, false) != Paged::Done {
+            break;
+        }
         match copy_from(pt, mem, addr, out) {
-            Err(Fault(at)) if pager.page_in(pt, mem, at, false) == Paged::Done => {}
+            Err(at) => missing = at,
             done => return done,
         }
     }
-    copy_from(pt, mem, addr, out)
+    Err(missing)
 }
 
 /// Like [`copy_to`], paging in what is missing through `pager`.
