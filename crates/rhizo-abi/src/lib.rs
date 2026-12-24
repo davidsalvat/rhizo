@@ -1057,7 +1057,11 @@ impl Abi {
             ) if cx.fs.is_shared()
                 && let Some(refused) = cx.without_tables(sys, a) =>
             {
-                refused
+                // One made again after it moved bytes returns their count.
+                match core::mem::take(&mut cell.threads.current_mut().done) {
+                    0 => refused,
+                    moved => moved.into(),
+                }
             }
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {
