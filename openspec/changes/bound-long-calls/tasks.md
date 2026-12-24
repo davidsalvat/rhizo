@@ -19,7 +19,7 @@ Each task is one pull request. No metric may get worse; `syscall`,
   long call of each kind, and the longest request of the host meanwhile
   (the asker shared with the test of #549, agreed with its owner). Verify:
   the times of the design's table on KVM replace the estimates.
-- [ ] 1.2 The look, the mark in `done`, signals that wait (D1, D2), and
+- [x] 1.2 The look, the mark in `done`, signals that wait (D1, D2), and
   `getrandom`, which other threads of its cell run beside (D4). Verify: host
   tests with the CPU asked for after every piece: the whole count, a handler runs after the call, a fatal signal ends the cell
   before it, another thread's call is served between two pieces; a cell

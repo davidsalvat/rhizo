@@ -92,14 +92,22 @@ last it looks once:
 The second is needed as much as the first. The CPU the host runs on runs
 cells too, and there it claims nothing: it waits for the slice to end.
 
-**The bound.** One call holds its CPU for one budget (10 ms) and one piece
-after its first look, or for one piece once the host claims the cell. Calls
-that each end before their budget do not add up: a tick that comes during a
-call is pending, and taken on the way back to the cell, before the next call.
-Each of the two ticks that end a slice comes late by at most one such call.
-So a cell keeps its CPU for at most two ticks, two budgets and two pieces, 41
-ms, where one that computes keeps it for two ticks, 20 ms. Its domain is
-charged for all of it.
+**The bound** depends on where the cell runs:
+
+- **On another CPU, claimed by the host: one piece.** The 5 ms of #619 is
+  for this case.
+- **On the host's own CPU: a slice.** No cut can make it 5 ms, as the host
+  has no way to ask. A call gives the CPU up one budget (10 ms) and one piece
+  after its first look. Two long calls in a row make it what was left of the
+  first, plus that. Measured: 6.7 + 10.1 ms, where main made the host wait
+  105 ms.
+
+Calls that each end before their budget do not add up. A tick that comes
+during a call is pending, and taken on the way back to the cell, before its
+next call. Each of the two ticks that end a slice comes late by at most one
+such call. So a cell keeps its CPU for at most two ticks, two budgets and two
+pieces, about 41 ms, where one that only computes keeps it for two ticks,
+20 ms. All of it is charged to its domain.
 
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
@@ -117,8 +125,8 @@ the host asks.
 | freeing a file's blocks (D5) | 512 blocks | 0.1 M |
 
 The bound: **1.5 M instructions between two looks, 0.3 to 0.6 ms** on KVM,
-a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console steps
-also write to a device, whose time is the VMM's.
+a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console
+steps also write to a device, whose time is the VMM's.
 
 **Nothing is added to a short call.** Both questions, the clock's included,
 sit between two pieces, so a call of one piece asks neither. `syscall`,
