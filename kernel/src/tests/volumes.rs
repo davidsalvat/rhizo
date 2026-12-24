@@ -30,6 +30,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_wakes_an_idle_boot_cpu),
     ktest_case!(volume_revoked),
     ktest_case!(volume_refused_changes_nothing),
+    ktest_case!(volume_refused_without_a_view_number),
     ktest_case!(volume_flows_between_its_cells),
     ktest_case!(volume_across_suspend),
     ktest_case!(volume_gone_while_suspended),
@@ -537,6 +538,35 @@ fn volume_refused_changes_nothing() {
     assert_eq!(taken(), in_use);
     assert!(host.kill(other));
     detached(&mut host, before.0);
+}
+
+/// Spec `files`, "Live view numbers are never used twice": with none left, a
+/// volume attached for a grant is refused and detached, its files as they
+/// were.
+fn volume_refused_without_a_view_number() {
+    have(b"kept", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let writer = spawn(&mut host, "volume", &[b"keep"]);
+    grant(&mut host, b"kept", writer, true).expect("granted");
+    run_until(&mut host, |h| h.finished(writer).is_some());
+    assert_eq!(ended(&host, writer), (Ending::Exit(0), "kept\n".into()));
+    detached(&mut host, before);
+
+    let reader = spawn(&mut host, "volume", &[b"find"]);
+    let last = crate::cell::set_last_view(u32::MAX);
+    assert_eq!(
+        grant(&mut host, b"kept", reader, false),
+        Err(VolumeError::Grant(CapError::NoMemory))
+    );
+    detached(&mut host, before);
+    assert!(host.held(reader).is_empty());
+
+    crate::cell::set_last_view(last);
+    grant(&mut host, b"kept", reader, false).expect("granted again");
+    run_until(&mut host, |h| h.finished(reader).is_some());
+    assert_eq!(ended(&host, reader), (Ending::Exit(0), "found\n".into()));
+    detached(&mut host, before);
 }
 
 /// A volume that one cell writes and another reads is a flow between them,
