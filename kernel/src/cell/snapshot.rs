@@ -158,7 +158,8 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
-            heap: live.frames.heap().saturating_sub(parked),
+            // Its tables are counted as they come back.
+            heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
             sockets: live.fs.sockets_held(),
             resized: false,
         });
@@ -382,7 +383,8 @@ impl Host {
         lazy.snapshot_mut().give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
-        let mut fs = files_of(snapshot);
+        let (mut fs, tables) = files_of(snapshot);
+        heap += tables;
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()
             && !binds.volumes.is_empty()
@@ -413,7 +415,9 @@ impl Host {
         let mut live = self.new_live(cell, capture, echo, fs, used);
         if heap != 0 {
             live.frames.bring(heap);
-            accel::credits_follow(origin, id);
+            if back {
+                accel::credits_follow(origin, id);
+            }
         }
         if back && any_handles() {
             self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);

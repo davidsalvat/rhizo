@@ -18,9 +18,16 @@ struct FramePages;
 
 impl PageSource for FramePages {
     fn alloc_pages(&mut self, count: usize) -> Option<NonNull<u8>> {
-        let phys = with_frames(|f| match count {
-            1 => f.alloc_high(),
-            _ => f.alloc_contiguous_high(count),
+        let phys = with_frames(|f| {
+            let phys = match count {
+                1 => f.alloc_high(),
+                _ => f.alloc_contiguous_high(count),
+            };
+            #[cfg(feature = "cells")]
+            if phys.is_some() {
+                crate::memory::heap_took(count);
+            }
+            phys
         })
         .flatten();
         #[cfg(feature = "cells")]
