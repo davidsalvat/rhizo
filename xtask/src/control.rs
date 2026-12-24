@@ -5647,7 +5647,7 @@ fn failing_loads(
         .until("tick")
         .map_err(|e| format!("a cell beside the loads stopped: {e}"))?;
     left_behind(&other, "running", ok)?;
-    let (cells, _) = held()?;
+    let (cells, before) = held()?;
     // `rhizo` killed while the packages are imported ends no cell itself: the
     // kernel does, soon after the deadline the load had.
     let text = manifest.replace(warm_up, "warm_up = \"rhizo_odd.hangs\"");
@@ -5657,8 +5657,16 @@ fn failing_loads(
     let mut client = Chat::start(rhizo, state, &load, &log)?;
     client.until("[load] imported odd")?;
     client.child.kill().map_err(|e| e.to_string())?;
-    if held()?.0 == cells {
+    let (during, left) = held()?;
+    if during == cells {
         return Err("a load killed at its import had no cell".into());
+    }
+    // Its limit is set aside, and what is free says so: other cells, and a
+    // second load, have a quarter of what was free.
+    if (left - before / 4.0).abs() > 8.0 {
+        return Err(format!(
+            "a load leaves {left} MiB of the {before} that were free"
+        ));
     }
     let end = Instant::now() + Duration::from_secs(30);
     while held()?.0 != cells {

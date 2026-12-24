@@ -70,15 +70,23 @@ loading host, so:
   in the kernel 10 s later, which kills it if `rhizo` is gone. Two short moments
   remain in which a `rhizo` killed with `SIGKILL` leaves a cell: one frozen and
   not yet in the table, and one a build or a review has suspended to save it.
-  Neither runs code, `rhizo ps` lists both and `rhizo kill` ends them. The script gives up after an hour without the host, which
-  covers a cell started and not yet given its deadline;
+  Neither runs code, `rhizo ps` lists both and `rhizo kill` ends them. The
+  script gives up after an hour without the host, which covers a cell started
+  and not yet given its deadline;
 - its memory is bounded: until the rule of `finite-default-limits` for cells
   without a limit replaces it, `rhizo` gives the cell a limit of three quarters
   of the memory free when it starts, and takes it away once the cell is frozen.
   Wheels larger than that start no cell. The kernel sets the limit aside at
   once, used or not, so while a load runs the other cells have a quarter of what
   was free, besides what they hold. A second load started meanwhile gets three
-  quarters of that quarter, and leaves a sixteenth;
+  quarters of that quarter, and leaves a sixteenth. For that, the free memory
+  the control kernel reports is what cells may still take, without what is set
+  aside. Counted with it, a second load, or one beside a cell with a large
+  limit it does not use, would ask for more than there is and be refused.
+  The limit and that rule must not both hold: the rule measures what is left
+  after the limit is set aside, so while a load runs, a cell without a limit
+  that holds more than three quarters of what was free could take no page, and
+  a page fault would end it. What turns the rule on takes the limit away;
 - a cell that ends, runs out of time or gives another tree is killed, and
   nothing is entered in the table;
 - its output is shown escaped and bounded, as a builder's is;
