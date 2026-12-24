@@ -570,9 +570,9 @@ fn long_calls_and_the_host_that_waits() {
     }
 }
 
-/// Calls that each end before their time is up do not add up: the tick that
-/// came during one is taken before the next. A cell beside them on the same
-/// CPU gets its turns (spec `scheduling`, "Other cells on one CPU").
+/// Calls that each end within a time slice do not add up: past the end of
+/// the slice each gives up the CPU after a piece. A cell beside them on the
+/// same CPU gets its turns (spec `scheduling`, "Other cells on one CPU").
 fn calls_under_a_slice_do_not_add_up() {
     let mut host = Host::new();
     let (other, watched) = watched_progress(&mut host);

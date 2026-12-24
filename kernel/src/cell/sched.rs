@@ -55,9 +55,11 @@ pub(super) struct Shared {
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
-/// When each CPU took the cell it runs: the start of the slice, charged to
-/// the cell while cells share by weight, and what its long calls measure
-/// their time from (design D1 of `bound-long-calls`). Written by its CPU.
+/// When each CPU took the cell it runs: the start of its slice, charged to
+/// the cell while cells share by weight, and past which the cell's long
+/// calls give up the CPU (design D1 of `bound-long-calls`). Only CPU `n`
+/// writes and reads entry `n` (those that run a gang each have their own),
+/// so relaxed accesses are enough.
 pub(super) static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Whether a host operation waits for cell `id`.
