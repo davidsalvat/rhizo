@@ -1,8 +1,9 @@
 //! Several CPUs (spec `multi-core`).
 
 use super::*;
-use crate::cell::cell_frames;
+use crate::cell::{cell_frames, now_ns};
 use core::sync::atomic::{AtomicU64, Ordering};
+use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::{Meter, Quota};
 use rhizo_mm::LARGE_PAGE_SIZE;
 use rhizo_mm::cow::Frames;
@@ -506,8 +507,10 @@ fn host_operations_leave_other_cells_running() {
 
 /// A cell makes one long system call of each kind while the host asks for
 /// the cell every millisecond: prints how long the call took, the first time
-/// and the shortest, and the longest time between two answers to the host
-/// (change `bound-long-calls`, task 1.1).
+/// and the shortest, the host's longest request, and the longest time
+/// between two (change `bound-long-calls`, task 1.1). With several CPUs the
+/// cell runs on CPU 1 only, and a request waits for it there; with one, the
+/// host waits for its own CPU.
 fn long_calls_and_the_host_that_waits() {
     let kinds = [
         "getrandom",
@@ -526,21 +529,31 @@ fn long_calls_and_the_host_that_waits() {
         "close",
         "writev",
     ];
+    let others = crate::smp::count() > 1;
     for kind in kinds {
         let mut host = Host::new();
         host.look_every(Some(1_000_000));
         let id = spawn(&mut host, "longcall", &[kind.as_bytes()]);
-        let (mut last, mut longest) = (None, 0);
+        let spec = Spec {
+            cpus: u64::from(others) << 1,
+            ..Spec::default()
+        };
+        host.place(id, HOST, spec, 0).expect("its CPU");
+        let (mut last, mut request, mut between) = (None, 0, 0);
         host.run(|h| {
+            let asked = now_ns();
             h.pending_pages(id);
-            let now = crate::cell::now_ns();
-            longest = longest.max(now - last.replace(now).unwrap_or(now));
+            let now = now_ns();
+            request = request.max(now - asked);
+            between = between.max(now - last.replace(now).unwrap_or(now));
             h.finished(id).is_some()
         });
+        let cpus = host.finished(id).expect("ended").cpus;
+        assert_eq!(cpus, 1 << u32::from(others), "where it ran");
         let (ending, output) = ended(&host, id);
         assert_eq!(ending, Ending::Exit(0), "{output}");
         let line = alloc::format!(
-            "long call over 8 MiB: {} ns, host waited {longest} ns\n",
+            "long call: {} ns, longest request {request} ns, between two {between} ns\n",
             output.trim_end()
         );
         arch::console::BootConsole.write_bytes(line.as_bytes());
