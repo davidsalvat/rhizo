@@ -10,6 +10,9 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use rhizo_hal::index;
+
+use crate::threads::{Thread, Threads, Wait};
 
 /// Number of signals.
 pub const NSIG: u8 = 64;
@@ -46,6 +49,24 @@ pub const SIGWINCH: u8 = 28;
 pub const SIG_DFL: u64 = 0;
 /// `SIG_IGN`, ignore the signal.
 pub const SIG_IGN: u64 = 1;
+
+pub const SA_NOCLDSTOP: u64 = 1;
+pub const SA_NOCLDWAIT: u64 = 2;
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+/// `sa_flags` bits kept (design D3); others are dropped.
+pub const SA_KEPT: u64 = SA_NOCLDSTOP
+    | SA_NOCLDWAIT
+    | SA_SIGINFO
+    | SA_RESTORER
+    | SA_ONSTACK
+    | SA_RESTART
+    | SA_NODEFER
+    | SA_RESETHAND;
 
 /// The set holding signal `sig` alone.
 pub const fn bit(sig: u8) -> u64 {
@@ -143,6 +164,9 @@ pub enum Blocking {
     Suspend,
     /// `rt_sigtimedwait` for `set`, its `siginfo_t` at `info` (0: none).
     TimedWait { set: u64, info: u64 },
+    /// A call on descriptors that a restored cell's or a copy's thread has
+    /// not made again yet: a handler that runs first ends it.
+    Again,
 }
 
 /// One thread's signal entry.
@@ -189,7 +213,8 @@ pub enum Full {
 /// none (`Cell::signals` is `None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signals {
-    actions: [Action; NSIG as usize],
+    /// The action of each signal, changed by [`set_action`](Self::set_action).
+    pub actions: [Action; NSIG as usize],
     /// Standard signals sent to the cell.
     pub pending: u64,
     /// The information of each pending standard signal, sent to the cell
@@ -236,6 +261,88 @@ impl Signals {
         Box::new(Self::new())
     }
 
+    /// Leaves in the record, a copy of a cell's for a copy of the cell, what
+    /// the copy keeps (design D11): the signals sent and not yet delivered
+    /// went to one cell and stay with it, their senders' information too.
+    pub fn keep_for_copy(&mut self) {
+        // Every field named: a new one is decided here.
+        let Self {
+            actions: _,
+            pending,
+            infos,
+            queued,
+            threads,
+            interval: _,
+        } = self;
+        *pending = 0;
+        *infos = [Info::default(); SIGRTMIN as usize - 1];
+        *queued = Vec::new();
+        for t in threads {
+            let ThreadSignals {
+                tid: _,
+                mask: _,
+                pending,
+                stack: _,
+                saved: _,
+                blocking: _,
+            } = t;
+            *pending = 0;
+        }
+    }
+
+    /// Marks those of `threads` that wait on descriptors, in a cell new to
+    /// the scheduler (restored, or a copy): it makes them runnable, to make
+    /// their calls again, and a signal that comes before they do must end
+    /// those calls all the same. `false`, marking none, without memory for
+    /// the marks ([`marks_room`](Self::marks_room)): the cell would wait for
+    /// a signal that already came, so the caller makes none.
+    #[must_use]
+    pub fn calls_again(&mut self, threads: &Threads) -> bool {
+        let waits = |t: &&Thread| matches!(t.wait, Wait::Io { .. });
+        let mut waiting = Vec::new();
+        let count = threads.iter().filter(waits).count();
+        if waiting.try_reserve_exact(count).is_err()
+            || self.threads.try_reserve_exact(count).is_err()
+        {
+            return false;
+        }
+        // Sorted, not each looked up in the other: that would be quadratic.
+        waiting.extend(threads.iter().filter(waits).map(|t| (t.tid, true)));
+        waiting.sort_unstable();
+        for t in &mut self.threads {
+            if let Ok(i) = waiting.binary_search_by_key(&t.tid, |w| w.0) {
+                t.blocking = Blocking::Again;
+                waiting[i].1 = false; // it has an entry
+            }
+        }
+        for &(tid, _) in waiting.iter().filter(|w| w.1) {
+            self.threads.push(ThreadSignals {
+                blocking: Blocking::Again,
+                ..ThreadSignals::new(tid)
+            });
+        }
+        true
+    }
+
+    /// The bytes [`calls_again`](Self::calls_again) asks for at most, in a
+    /// cell of `threads`: their entries, moved to where all fit, and a list
+    /// of them.
+    pub fn marks_room(threads: usize) -> u64 {
+        threads as u64 * (2 * Self::THREAD_BYTES + 8)
+    }
+
+    /// Forgets the senders `keeps` does not name, as those of another domain
+    /// are not shown (0): a sender's number means a cell only in the domain
+    /// it was sent in, and in another it may be some other cell's.
+    pub fn forget_senders(&mut self, keeps: impl Fn(u32) -> bool) {
+        let queued = self.queued.iter_mut().map(|q| &mut q.info);
+        for info in self.infos.iter_mut().chain(queued) {
+            if !keeps(info.pid) {
+                info.pid = 0;
+            }
+        }
+    }
+
     /// Kernel memory the record takes now.
     pub fn bytes(&self) -> u64 {
         Self::BYTES
@@ -245,7 +352,7 @@ impl Signals {
 
     /// The action of `sig` (a valid number).
     pub fn action(&self, sig: u8) -> Action {
-        self.actions[usize::from(sig - 1)]
+        *index::get(&self.actions, usize::from(sig - 1)).expect("a valid number")
     }
 
     /// Sets the action of `sig`; returns the old one. `None` for `SIGKILL`,
@@ -254,7 +361,7 @@ impl Signals {
         if !valid(sig) || bit(sig) & UNBLOCKABLE != 0 {
             return None;
         }
-        let slot = &mut self.actions[usize::from(sig - 1)];
+        let slot = index::get_mut(&mut self.actions, usize::from(sig - 1))?;
         let old = *slot;
         *slot = Action {
             mask: action.mask & !UNBLOCKABLE,
@@ -626,6 +733,11 @@ impl Held {
         true
     }
 
+    /// The signals held for `target`, oldest first.
+    pub fn of(&self, target: u32) -> &[Notice] {
+        self.0.get(&target).map_or(&[], Vec::as_slice)
+    }
+
     /// The signals held for `target`, oldest first; none are held after.
     pub fn take(&mut self, target: u32) -> Vec<Notice> {
         self.0.remove(&target).unwrap_or_default()
@@ -660,6 +772,27 @@ mod tests {
         assert_eq!(s.post(SIGUSR1, 0, from(5)), Ok(false));
         assert_eq!(s.take(1, SIGUSR1), Some(from(5)), "the newest information");
         assert_eq!(s.take(1, SIGUSR1), None, "once");
+    }
+
+    /// Senders of another domain have no number in this one.
+    #[test]
+    fn signals_forget_senders_of_another_domain() {
+        let mut s = Signals::new();
+        for (sig, pid) in [
+            (SIGUSR1, 3),
+            (SIGTERM, 4),
+            (SIGRTMIN, 3),
+            (SIGRTMIN, 5),
+            (SIGRTMIN, 6),
+        ] {
+            assert_eq!(s.post(sig, 0, from(pid)), Ok(true));
+        }
+        s.forget_senders(|pid| pid == 3 || pid == 5);
+        assert_eq!(s.take(1, SIGUSR1), Some(from(3)));
+        assert_eq!(s.take(1, SIGTERM), Some(from(0)));
+        for pid in [3, 5, 0] {
+            assert_eq!(s.take(1, SIGRTMIN), Some(from(pid)));
+        }
     }
 
     #[test]
@@ -793,6 +926,24 @@ mod tests {
         assert_eq!(s.choose(SIGUSR2, 1, [2, 3].into_iter()), Some(1));
         assert_eq!(s.choose(SIGUSR1, 1, [2].into_iter()), None);
         assert_eq!(s.choose(SIGKILL, 1, [2].into_iter()), Some(1));
+    }
+
+    #[test]
+    fn signals_sent_to_a_cell_are_not_its_copys() {
+        let mut s = Signals::new();
+        let handled = Action {
+            handler: 0x40_0000,
+            ..Action::default()
+        };
+        s.set_action(SIGUSR1, handled).unwrap();
+        s.interval = 7;
+        s.thread_mut(4).mask = bit(SIGUSR2);
+        let kept = s.clone();
+        s.post(SIGUSR1, 0, from(1)).unwrap();
+        s.post(SIGUSR2, 4, from(2)).unwrap();
+        s.post(SIGRTMIN, 4, from(3)).unwrap();
+        s.keep_for_copy();
+        assert_eq!(s, kept, "actions, masks and the interval only");
     }
 
     #[test]

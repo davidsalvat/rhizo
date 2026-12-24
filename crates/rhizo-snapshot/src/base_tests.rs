@@ -378,8 +378,8 @@ fn version_15_file_upgrades() {
 }
 
 /// Spec `snapshots`, "A version-17 file" (design D4 of `add-cpu-profile`):
-/// a delta file of version 17, a version-18 delta without its `cpu` part
-/// (version 17 had none), upgrades to that delta exactly: the `cpu` part
+/// a delta file of version 17, today's without its `cpu` part, ids and
+/// signals section (version 17 had none), upgrades to that delta exactly: the `cpu` part
 /// goes after the base digest, which stays where it was, and the file
 /// loads against its base.
 #[test]
@@ -393,6 +393,7 @@ fn version_17_delta_upgrades() {
     let mut v17 = delta[..delta.len() - CHECKSUM - tree::IDS - tree::CPU].to_vec();
     let len = u64_at(&v17, tree_at) - (tree::IDS + tree::CPU) as u64;
     v17[tree_at..tree_at + 8].copy_from_slice(&len.to_le_bytes());
+    v17.drain(tree_at - 8..tree_at); // the empty signals section
     v17[8..12].copy_from_slice(&17u32.to_le_bytes());
     v17.extend_from_slice(&[0; CHECKSUM]);
     let v17 = sealed(v17);

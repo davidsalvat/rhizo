@@ -493,6 +493,7 @@ fn handles_across_suspend_and_fork() {
     channel_to_a_tool_cell();
     a_copy_without_room_for_a_channel();
     a_bundle_keeps_its_channels();
+    an_edited_file_names_no_endpoint();
 }
 
 /// Spec `snapshots`, "Revoked while suspended": a cell holding two
@@ -728,7 +729,9 @@ fn a_bundle_keeps_its_channels() {
     }
     drop(members);
     assert!(host.tree().is_empty(), "nothing left of them");
-    let ids = host.load_bundle(&bytes).expect("loaded whole");
+    let ids = host
+        .load_bundle(&bytes, &mut Binds::default())
+        .expect("loaded whole");
     let [p, c] = ids[..] else {
         panic!("two members: {ids:?}")
     };
@@ -755,13 +758,83 @@ fn a_bundle_keeps_its_channels() {
     let mut forged = bytes.clone();
     let at = forged.len() - 5;
     forged[at] ^= 1;
-    assert!(host.load_bundle(&forged).is_err(), "a damaged bundle");
+    assert!(
+        host.load_bundle(&forged, &mut Binds::default()).is_err(),
+        "a damaged bundle"
+    );
     assert!(host.tree().is_empty());
     assert!(
-        host.load_bundle(&too_big).is_err(),
+        host.load_bundle(&too_big, &mut Binds::default()).is_err(),
         "a child that does not fit"
     );
     assert!(host.tree().is_empty(), "loaded whole or not at all");
+}
+
+/// Spec `networking`, "Edited socket type": the file of a suspended cell
+/// holding a channel endpoint, changed to call the endpoint's socket a
+/// stream and to record no handle, gives the cell loaded from it nothing
+/// of the channel; the original then reads the message sent to it.
+fn an_edited_file_names_no_endpoint() {
+    let mut host = Host::new();
+    let holder = handles_in(&mut host, &[b"after", b"link"]);
+    let peer = handles_in(&mut host, &[b"after", b"link"]);
+    host.grant_channel(
+        holder,
+        peer,
+        Rights::SEND | Rights::RECEIVE | Rights::CARRY,
+        b"link",
+    )
+    .expect("a channel");
+    // Both open their end and wait for a line.
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    let mut original = host.suspend(holder).expect("suspended");
+    let crc = crate::arch::mem::crc32c;
+    let kept = original.handles();
+    original.set_handles(&Default::default());
+    let mut bytes = original.export(&crate::memory::DirectMap, crc);
+    original.set_handles(&kept);
+    let mut records = original.sockets();
+    let encode = |records: &[rhizo_net::Record]| {
+        let mut b = Vec::new();
+        rhizo_net::encode_records(records, &mut b);
+        b
+    };
+    let real = encode(&records);
+    let mut edited = 0;
+    for r in records.iter_mut().filter(|r| r.parked.is_some()) {
+        r.ty = rhizo_net::Type::Stream;
+        edited += 1;
+    }
+    assert!(edited > 0, "its endpoint is parked");
+    let at = bytes
+        .windows(real.len())
+        .position(|w| w == real)
+        .expect("its socket records");
+    bytes[at..at + real.len()].copy_from_slice(&encode(&records));
+    let body = bytes.len() - 4;
+    let sum = crc(&bytes[..body]).to_le_bytes();
+    bytes[body..].copy_from_slice(&sum);
+    let forged = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("decoded");
+    let mut ends = Vec::new();
+    for snapshot in [forged, original] {
+        let id = host
+            .resume(snapshot, crate::cell::Resume::Eager, true, false)
+            .expect("resumed");
+        go(&mut host, id);
+        host.run(|h| h.finished(id).is_some());
+        ends.push(output(&host, id));
+    }
+    // The copy's is a stream that was reset: its write raises SIGPIPE. The
+    // original's is whole: empty, open, and its peer there to write to.
+    assert_eq!(
+        ends,
+        ["after read -104", "after read -11 write 1\n"],
+        "the edited file's cell, then the original"
+    );
+    go(&mut host, peer);
+    host.run(|h| h.finished(peer).is_some());
+    assert_eq!(output(&host, peer), "after read 0 write -32\n");
+    assert!(host.tree().is_empty());
 }
 
 /// A `relay` cell with `args`.

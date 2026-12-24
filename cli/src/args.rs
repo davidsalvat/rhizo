@@ -22,14 +22,28 @@ Commands:
       --accelerator <spec>   Register an accelerator the VM's broker serves,
                              which `run --accel` gives cells handles on
                              (protocol 6): fake (the deterministic engine)
-      --pin                  Each vCPU on a host core of its own (QEMU,
-                             Cloud Hypervisor), for exclusive CPU sets
+      --pin                  Each vCPU on a host core of its own, for
+                             exclusive CPU sets
+      --production           Refuse a host unfit for tenants that do not
+                             trust each other (open CPU vulnerabilities,
+                             shared hyperthreads, merged pages, swap)
+                             instead of warning, and exclusive CPU sets
+                             without --pin
                              The deny floor no egress policy reaches holds
-                             the host's own addresses as the guest sees them:
+                             the host's own addresses, private networks
+                             (10/8, 172.16/12, 192.168/16, 100.64/10),
+                             loopback, link-local 169.254/16, 0/8 and
+                             240/4 (behind NAT, a host does not know its
+                             public address: add it with --deny):
       --model <host:port>    The model endpoint, carved out of the floor
                              (and what `--egress model` names); `rhizo chat`
-                             and `--egress model --llm` carve theirs too
+                             and `--egress model --llm` carve theirs too,
+                             for every cell whose policy allows it
       --deny <cidr>          More addresses in the floor (A.B.C.D/N)
+      --allow <rule>         Carve an endpoint or a range out of the floor:
+                             PROTO:CIDR:PORTS (tcp:192.168.1.5:5432,
+                             any:10.8.0.0/16:0-65535); a range opens neither
+                             the host's own addresses nor what --deny holds
       --allow-host-port <p>  One more host port carved out of the floor
       --index <host:port>    The package proxy (`rhizo proxy --listen`),
                              carved out of the floor for builders only
@@ -162,9 +176,17 @@ Commands:
                              it (default: every grant)
   attach <id>                Show a cell's output until it ends (as `run`:
                              a reader over 16 MiB behind loses output, and a
-                             line says how much)
+                             line says how much); from a terminal, Ctrl-C
+                             sends SIGINT and Ctrl-\\ SIGQUIT to the cell,
+                             and Ctrl-] detaches, leaving it running; on a
+                             terminal, control characters are written out and
+                             only rhizo's own words are in reverse video: for
+                             the exact bytes, `rhizo attach <id> | cat`
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
+  kill --signal <sig> <id> [--tree]
+                             Send a cell a signal (TERM, SIGTERM or 1 to 64;
+                             --tree: every cell of its subtree; protocol 10)
   reparent <id> --to <id|root> [--cpus <set>]
                              Move a cell under another, or make it a root
                              (--cpus: with an exclusive CPU set, protocol 5)
@@ -262,7 +284,11 @@ Commands:
       --listen <addr>        Where the kernel reaches it (default
                              127.0.0.1:7070)
       --mem <size>           The fake engine's device memory (default 1G)
-      --server <url>         The llama-server (http://host:port)
+      --server <url>         The llama-server (http://host:port), up, started
+                             with --cache-ram 0, and with a slot (-np) for
+                             each domain that works at the same time. Close
+                             its port to all but this broker, which alone
+                             keeps the domains apart
       --model <file|name>    The GGUF file llama serves, for the
                              fingerprint; the hosted model's name for api
       --api-key-env <var>    The variable holding the API key, which stays
@@ -288,6 +314,9 @@ pub struct Up {
     /// Each vCPU pinned to a host core of its own (design D17 of
     /// `add-cell-hierarchy`).
     pub pin: bool,
+    /// Refuse a host unfit for tenants that do not trust each other
+    /// (design D2 of `contain-speculation`).
+    pub production: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -422,6 +451,12 @@ pub enum Command {
     Attach(u32),
     Kill(u32),
     KillTree(u32),
+    /// Sends signal `sig` to a cell, or with `tree` to its subtree.
+    Signal {
+        id: u32,
+        sig: u8,
+        tree: bool,
+    },
     /// Moves a cell under `to` (0: makes it a root, with the exclusive
     /// CPU set `cpus`, 0 for none).
     Reparent {
@@ -535,6 +570,8 @@ pub enum Keys {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccelServe {
     pub listen: String,
+    /// The file with the key of the VM it serves.
+    pub key_file: PathBuf,
     /// One at least; each serves models the others do not.
     pub engines: Vec<Engine>,
 }
@@ -577,6 +614,30 @@ fn number<T: std::str::FromStr>(what: &str, value: &str) -> Result<T, String> {
     value
         .parse()
         .map_err(|_| format!("{what}: `{value}` is not a number"))
+}
+
+/// Names of the standard signals, from 1 (Linux's numbers, as in a cell).
+const SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
+/// The name of signal `sig` (`SIGINT`), for a standard one.
+pub fn signal_name(sig: u8) -> Option<String> {
+    let name = SIGNALS.get(usize::from(sig).checked_sub(1)?)?;
+    Some(format!("SIG{name}"))
+}
+
+/// A signal by name (`TERM`, `SIGTERM`, any case) or number (1 to 64).
+fn signal(value: &str) -> Result<u8, String> {
+    let upper = value.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let found = match SIGNALS.iter().position(|&s| s == name) {
+        Some(i) => Some(i as u8 + 1),
+        None => value.parse().ok().filter(|n| (1..=64).contains(n)),
+    };
+    found.ok_or_else(|| format!("signal: `{value}` is neither a signal's name nor 1 to 64"))
 }
 
 fn id(args: &[String], command: &str) -> Result<u32, String> {
@@ -758,9 +819,18 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("usage: rhizo grants [<id>]".into()),
         }),
         "attach" => Command::Attach(id(args, "attach")?),
-        "kill" => match id_tree(args, "kill")? {
-            (id, false) => Command::Kill(id),
-            (id, true) => Command::KillTree(id),
+        "kill" => match args.iter().position(|a| a == "--signal") {
+            Some(at) => {
+                let usage = "usage: rhizo kill --signal <sig> <id> [--tree]";
+                let sig = signal(args.get(at + 1).ok_or(usage)?)?;
+                let rest: Vec<String> = [&args[..at], &args[at + 2..]].concat();
+                let (id, tree) = id_tree(&rest, "kill --signal <sig>")?;
+                Command::Signal { id, sig, tree }
+            }
+            None => match id_tree(args, "kill")? {
+                (id, false) => Command::Kill(id),
+                (id, true) => Command::KillTree(id),
+            },
         },
         "reparent" => {
             let usage = "usage: rhizo reparent <id> --to <id|root> [--cpus <set>]";
@@ -1256,7 +1326,7 @@ fn parse_proxy(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_accel(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: rhizo accel serve [--listen <addr>] \
+    const USAGE: &str = "usage: rhizo accel serve --key-file <file> [--listen <addr>] \
                          [--engine fake|llama|api [--mem <size>] [--server <url> \
                          --model <file|name>] [--api-key-env <var>] \
                          [--lifetime short|long]]...";
@@ -1268,6 +1338,7 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
     // Each `--engine` starts the options of an engine of its own; options
     // before the first are the first engine's.
     let mut listen = "127.0.0.1:7070".to_string();
+    let mut key_file = None;
     let mut groups: Vec<(String, Vec<(String, String)>)> = vec![("fake".into(), Vec::new())];
     let mut named = false;
     let mut it = rest.iter();
@@ -1275,6 +1346,7 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--listen" => listen.clone_from(value),
+            "--key-file" => key_file = Some(PathBuf::from(value)),
             "--engine" if named => groups.push((value.clone(), Vec::new())),
             "--engine" => {
                 groups[0].0.clone_from(value);
@@ -1291,7 +1363,11 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
         .into_iter()
         .map(|(name, options)| engine(&name, &options).map_err(|e| format!("{e}; {USAGE}")))
         .collect::<Result<_, _>>()?;
-    Ok(Command::AccelServe(AccelServe { listen, engines }))
+    Ok(Command::AccelServe(AccelServe {
+        listen,
+        key_file: key_file.ok_or(USAGE)?,
+        engines,
+    }))
 }
 
 /// Engine `name` with its `options`.
@@ -1339,6 +1415,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         accel: Accel::Auto,
         kernel: None,
         pin: false,
+        production: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1346,6 +1423,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
     while let Some(flag) = it.next() {
         if flag == "--pin" {
             up.pin = true;
+            continue;
+        }
+        if flag == "--production" {
+            up.production = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1575,7 +1656,11 @@ mod tests {
         let Command::Up(pinned) = command("up --pin --cpus 4") else {
             panic!("not up");
         };
-        assert!(pinned.pin && pinned.cpus == 4);
+        assert!(pinned.pin && pinned.cpus == 4 && !pinned.production);
+        let Command::Up(strict) = command("up --production") else {
+            panic!("not up");
+        };
+        assert!(strict.production);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };
@@ -2013,36 +2098,42 @@ mod tests {
     #[test]
     fn accel_serve_parses_its_engines() {
         assert_eq!(
-            command("accel serve"),
+            command("accel serve --key-file k"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Fake { mem: 1 << 30 }],
             })
         );
         assert_eq!(
-            command("accel serve --engine fake --mem 64M --listen 0.0.0.0:9"),
+            command("accel serve --key-file k --engine fake --mem 64M --listen 0.0.0.0:9"),
             Command::AccelServe(AccelServe {
                 listen: "0.0.0.0:9".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Fake { mem: 64 << 20 }],
             })
         );
         assert_eq!(
-            command("accel serve --engine llama --server http://h:8 --model m.gguf"),
+            command("accel serve --key-file k --engine llama --server http://h:8 --model m.gguf"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Llama {
                     server: "http://h:8".into(),
                     model: "m.gguf".into(),
                 }],
             })
         );
-        assert!(parse_words("accel serve --engine llama --model m.gguf").is_err());
-        assert!(parse_words("accel serve --engine fake --server http://h:8").is_err());
-        assert!(parse_words("accel serve --engine gpu").is_err());
+        assert!(parse_words("accel serve --key-file k --engine llama --model m.gguf").is_err());
+        assert!(parse_words("accel serve --key-file k --engine fake --server http://h:8").is_err());
+        assert!(parse_words("accel serve --key-file k --engine gpu").is_err());
         assert_eq!(
-            command("accel serve --engine api --server http://h:8 --model m --api-key-env K"),
+            command(
+                "accel serve --key-file k --engine api --server http://h:8 --model m --api-key-env K"
+            ),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Api {
                     server: "http://h:8".into(),
                     model: "m".into(),
@@ -2053,7 +2144,7 @@ mod tests {
         );
         assert!(matches!(
             command(
-                "accel serve --engine api --server s --model m --api-key-env K --lifetime long"
+                "accel serve --key-file k --engine api --server s --model m --api-key-env K --lifetime long"
             ),
             Command::AccelServe(AccelServe {
                 ref engines,
@@ -2063,11 +2154,12 @@ mod tests {
         // Several engines, each with the options after its `--engine`.
         assert_eq!(
             command(
-                "accel serve --engine fake --mem 1M --engine api --server s --model m \
+                "accel serve --key-file k --engine fake --mem 1M --engine api --server s --model m \
                      --api-key-env K --listen 0.0.0.0:9"
             ),
             Command::AccelServe(AccelServe {
                 listen: "0.0.0.0:9".into(),
+                key_file: "k".into(),
                 engines: vec![
                     Engine::Fake { mem: 1 << 20 },
                     Engine::Api {
@@ -2081,25 +2173,30 @@ mod tests {
         );
         assert!(
             parse_words(
-                "accel serve --engine api --server s --model m --engine fake \
+                "accel serve --key-file k --engine api --server s --model m --engine fake \
                              --api-key-env K"
             )
             .is_err(),
             "options belong to their engine"
         );
-        assert!(parse_words("accel serve --engine api --server s --model m").is_err());
-        assert!(
-            parse_words("accel serve --engine llama --server s --model m --lifetime long").is_err()
-        );
+        assert!(parse_words("accel serve --key-file k --engine api --server s --model m").is_err());
         assert!(
             parse_words(
-                "accel serve --engine api --server s --model m --api-key-env K --lifetime 1h"
+                "accel serve --key-file k --engine llama --server s --model m --lifetime long"
             )
             .is_err()
         );
-        assert!(parse_words("accel serve --mem").is_err());
+        assert!(
+            parse_words(
+                "accel serve --key-file k --engine api --server s --model m --api-key-env K --lifetime 1h"
+            )
+            .is_err()
+        );
+        assert!(parse_words("accel serve --key-file k --mem").is_err());
         assert_eq!(command("accel ls"), Command::AccelLs);
         assert!(parse_words("accel ls -l").is_err());
+        // Whose VM it serves is never left out.
+        assert!(parse_words("accel serve --engine fake").is_err());
     }
 
     /// `publish` and `withdraw` name a template; only `--attest` follows.
@@ -2229,6 +2326,20 @@ mod tests {
         assert_eq!(command("ps --tree"), Command::PsTree);
         assert!(parse_words("ps --forest").is_err());
         assert_eq!(command("kill 3 --tree"), Command::KillTree(3));
+        let signal = |id, sig, tree| Command::Signal { id, sig, tree };
+        assert_eq!(command("kill --signal TERM 3"), signal(3, 15, false));
+        assert_eq!(command("kill 3 --signal sigint --tree"), signal(3, 2, true));
+        assert_eq!(command("kill --tree --signal 64 3"), signal(3, 64, true));
+        assert_eq!(command("kill --signal KILL 3"), signal(3, 9, false));
+        for bad in [
+            "kill --signal 0 3",
+            "kill --signal 65 3",
+            "kill --signal TEA 3",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
+        assert!(parse_words("kill 3 --signal").is_err());
+        assert!(parse_words("kill --signal TERM").is_err());
         assert_eq!(command("suspend --tree 3"), Command::SuspendTree(3));
         assert_eq!(command("resume 3 --tree"), Command::ResumeTree(3));
         assert!(parse_words("kill 3 --all").is_err());

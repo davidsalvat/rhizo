@@ -15,7 +15,9 @@
 //! - `kernel`: the kernel asked to write into page 3 (`read` from a pipe
 //!   into it): `EFAULT`, the page unchanged;
 //! - `wx`: the write-or-execute page written and run again;
-//! - `file`: the file written where its page is mapped.
+//! - `file`: the file written where its page is mapped;
+//! - `wipe`: page 0 marked `MADV_WIPEONFORK`, not written: zeros in every
+//!   copy and after a resume, its contents where nothing copies the cell.
 //!
 //! Each copy writes its own identifier, so a fork's copies differ.
 #![no_std]
@@ -42,6 +44,7 @@ const FACCESSAT: usize = 48;
 #[cfg(target_arch = "x86_64")]
 const FACCESSAT: usize = 269;
 const EFAULT: isize = -14;
+const MADV_WIPEONFORK: usize = 18;
 
 fn protect(at: usize, prot: usize) {
     check(
@@ -193,6 +196,14 @@ fn main() -> i32 {
                 syscall(nr::PWRITE64, [fd as usize, w.as_ptr() as usize, 8, 0, 0, 0]) == 8,
                 "pwrite",
             );
+        }
+        b"wipe" => {
+            let r = syscall(nr::MADVISE, [page(0), PAGE, MADV_WIPEONFORK, 0, 0, 0]);
+            check(r == 0, "madvise");
+            check(read(page(0)) == 1, "kept in the cell that marks it");
+            if arg(2) == Some(b"await") {
+                expect[0] = 0;
+            }
         }
         _ => {}
     }

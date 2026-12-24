@@ -11,6 +11,10 @@
 //! never reaches the broker itself: its address is in the host's deny
 //! floor like every host address, and not carved out of it.
 //!
+//! On each connection the broker proves that it holds the VM's key before
+//! the kernel sends it any request, then the kernel does (change
+//! `authenticate-broker-link`, design D1).
+//!
 //! A copy of a cell holding sessions holds forks of them (design D6,
 //! [`Host::fork_sessions`]): each forked at the broker with one `Fork`
 //! frame, sent after what the source sent before, its unsent turns its
@@ -23,12 +27,13 @@
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
+use rhizo_accel::greet::{Greeting, Key, NONCE_LEN, Side};
 use rhizo_accel::kv::{BlockId, KvBlock, KvIndex};
 use rhizo_accel::turn::{Answer, Turn};
 use rhizo_accel::{Budget, Fingerprint};
 use rhizo_cap::{AccelTerms, Actor, Ask, Error as CapError, Label, Object, Rights};
 use rhizo_hal::PhysicalMemory;
-use rhizo_net::{Addr, Error as NetError, Family, Type};
+use rhizo_net::{Addr, Error as NetError, Family, SessionEnd, Type};
 
 const EACCES: u32 = 13;
 const EAGAIN: u32 = 11;
@@ -79,9 +84,16 @@ const IN_FLIGHT_POLL_NS: u64 = 100_000;
 /// token ids only. A test sets it.
 static EXPORT_NS: AtomicU64 = AtomicU64::new(5_000_000_000);
 
+/// How long a broker has to prove itself, from the start of a connection
+/// (design D1 of `authenticate-broker-link`). A test sets it.
+static PROOF_NS: AtomicU64 = AtomicU64::new(10_000_000_000);
+
 /// The end of requests whose reply no session waits for: a close, or one
 /// whose session ended.
-const NOBODY: u32 = u32::MAX;
+const NOBODY: SessionEnd = SessionEnd {
+    number: u32::MAX,
+    serial: 0,
+};
 
 /// Bytes of kernel memory a token id takes in a [`Session`].
 const TOKEN_BYTES: u64 = 4;
@@ -91,8 +103,27 @@ const TOKEN_BYTES: u64 = 4;
 struct Link {
     /// The broker's address (`accel=`), once read.
     at: Option<Option<([u8; 4], u16)>>,
+    /// The key the broker must hold and the kernel proves it holds.
+    key: Option<Key>,
+    /// The number of this boot, made at its first connection.
+    boot: Option<[u8; NONCE_LEN]>,
     socket: Option<rhizo_net::Handle>,
     connected: bool,
+    /// What the kernel said on this connection, until the broker proved
+    /// itself, and the `Hello` still to send.
+    said: Option<Greeting>,
+    hello: Vec<u8>,
+    /// When this connection was started.
+    since: u64,
+    /// The last broker that answered did not hold the key, which the
+    /// console was told.
+    foreign: bool,
+    /// Times the console was told so.
+    #[cfg(feature = "ktest")]
+    told: u32,
+    /// The broker proved itself on this connection: `out` may go.
+    proved: bool,
+    /// Requests, sent once the broker proved itself.
     out: Vec<u8>,
     inbound: Vec<u8>,
     next: u32,
@@ -102,7 +133,7 @@ struct Link {
     /// Requests the broker has not finished answering: identifier and the
     /// kernel's end of their session (a request in flight when its
     /// session was forked, once per copy too).
-    waiting: Vec<(u32, u32)>,
+    waiting: Vec<(u32, SessionEnd)>,
     /// Tokens the broker computed again to make forks (`Forked`).
     #[cfg_attr(
         not(feature = "ktest"),
@@ -120,6 +151,9 @@ struct Link {
     /// this connection.
     #[cfg(feature = "ktest")]
     made: u32,
+    /// Bytes of requests sent to any broker, since boot.
+    #[cfg(feature = "ktest")]
+    sent: u64,
     /// Bytes of token ids the cells of ended sessions counted, by cell, to
     /// give back to the cells still live.
     credits: Vec<(u32, u64)>,
@@ -135,7 +169,7 @@ struct Export {
 
 /// What a session is saved as.
 struct Saved {
-    end: u32,
+    end: SessionEnd,
     grant: u32,
     model: Fingerprint,
     tokens: Vec<u32>,
@@ -158,14 +192,14 @@ fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         q.len() < QUEUE_MESSAGES_MAX as usize
             && q.iter().map(Vec::len).sum::<usize>() + m.len() <= QUEUE_BYTES_MAX as usize
     };
-    let mut answers = net.channels().messages(s.end ^ 1);
+    let mut answers = net.channels().messages(s.end.number ^ 1);
     let failed = Answer::Failed(EIO).encode();
     if s.busy && s.restoring.is_none() && fits(&answers, &failed) {
         answers.push(failed.clone());
     }
     let mut turns = Vec::new();
     let taken = s.turns.iter().map(Turn::encode);
-    for t in taken.chain(net.channels().messages(s.end)) {
+    for t in taken.chain(net.channels().messages(s.end.number)) {
         if fits(&turns, &t) {
             turns.push(t);
         } else if fits(&answers, &failed) {
@@ -178,7 +212,7 @@ fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// One session, from its first turn.
 struct Session {
     /// The kernel's end of its channel.
-    end: u32,
+    end: SessionEnd,
     domain: u32,
     model: Fingerprint,
     /// What it may hold on the device: its handle's `accel.mem` less what
@@ -228,7 +262,7 @@ struct Session {
 
 impl Session {
     /// A session of `cell` at `end`, from its first turn.
-    fn new(end: u32, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
+    fn new(end: SessionEnd, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
         Self {
             end,
             domain,
@@ -289,8 +323,22 @@ fn block_tokens(bytes: &[u8]) -> usize {
 
 static LINK: Global<Link> = Global::new(Link {
     at: None,
+    // The kernels that run tests and benchmarks have no control channel to
+    // get a key by (design D2 of `authenticate-broker-link`).
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    key: Some(rhizo_accel::greet::TEST_KEY),
+    #[cfg(not(any(feature = "ktest", feature = "bench-cell")))]
+    key: None,
+    boot: None,
     socket: None,
     connected: false,
+    said: None,
+    hello: Vec::new(),
+    since: 0,
+    foreign: false,
+    #[cfg(feature = "ktest")]
+    told: 0,
+    proved: false,
     out: Vec::new(),
     inbound: Vec::new(),
     next: 1,
@@ -301,6 +349,8 @@ static LINK: Global<Link> = Global::new(Link {
     reprefilled: 0,
     #[cfg(feature = "ktest")]
     made: 0,
+    #[cfg(feature = "ktest")]
+    sent: 0,
     credits: Vec::new(),
 });
 
@@ -314,6 +364,10 @@ static TURNS_HELD: AtomicBool = AtomicBool::new(false);
 /// The broker's replies are left unread (tests).
 #[cfg(feature = "ktest")]
 static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The link does nothing when the card is polled (tests).
+#[cfg(feature = "ktest")]
+static LINK_HELD: AtomicBool = AtomicBool::new(false);
 
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
@@ -338,7 +392,7 @@ fn errno(f: Failure) -> u32 {
 }
 
 impl Link {
-    fn send(&mut self, domain: u32, end: u32, request: &Request) -> u32 {
+    fn send(&mut self, domain: u32, end: SessionEnd, request: &Request) -> u32 {
         let id = self.next;
         self.next = self.next.wrapping_add(1).max(1);
         request.encode(Header { id, domain }, &mut self.out);
@@ -351,7 +405,7 @@ impl Link {
     /// before), with `from`'s unsent turns, and its turn in flight
     /// answered at `to` too. A session with nothing at the broker yet has
     /// its copy open one of its own. `false` if no frame was queued.
-    fn fork(&mut self, from: u32, to: u32) -> bool {
+    fn fork(&mut self, from: SessionEnd, to: SessionEnd) -> bool {
         let Some(s) = self.sessions.iter().find(|s| s.end == from) else {
             return false; // no turn taken yet: the copy's first opens one
         };
@@ -481,19 +535,25 @@ impl Link {
         }
     }
 
-    /// Ends every session's turns with `errno`: the broker is gone.
-    fn lost(&mut self, net: &mut Net, errno: u32) {
+    /// Closes the connection; the next one starts with a new proof.
+    fn hang_up(&mut self, net: &mut Net) {
         if let Some(h) = self.socket.take() {
             net.release(h);
         }
-        self.connected = false;
-        self.out.clear();
-        self.inbound.clear();
-        self.waiting.clear();
+        (self.connected, self.proved, self.said) = (false, false, None);
+        self.hello.clear();
+        self.inbound = Vec::new();
         #[cfg(feature = "ktest")]
         {
             self.made = 0;
         }
+    }
+
+    /// Ends every session's turns with `errno`: the broker is gone.
+    fn lost(&mut self, net: &mut Net, errno: u32) {
+        self.hang_up(net);
+        self.out.clear();
+        self.waiting.clear();
         for s in &mut self.sessions {
             // An opening session's turn is still queued.
             if s.busy {
@@ -524,7 +584,7 @@ impl Link {
             Reply::Closed { .. } => self.made = self.made.saturating_sub(1),
             _ => {}
         }
-        let ends: Vec<u32> = self
+        let ends: Vec<SessionEnd> = self
             .waiting
             .iter()
             .filter(|w| w.0 == id)
@@ -548,7 +608,7 @@ impl Link {
     }
 
     /// Reply `reply` to request `id` of the session at `end`.
-    fn answer(&mut self, net: &mut Net, id: u32, end: u32, reply: &Reply) {
+    fn answer(&mut self, net: &mut Net, id: u32, end: SessionEnd, reply: &Reply) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
             return; // it ended meanwhile, or the reply is a close's
         };
@@ -587,7 +647,7 @@ impl Link {
                     x.done = done;
                 }
             }
-            Reply::Closed { .. } => {}
+            Reply::Closed { .. } | Reply::Challenge { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
                 if let Some((r, import, _)) = s.restoring
@@ -636,12 +696,15 @@ impl Link {
                         ..net.options(h).unwrap_or_default()
                     };
                     let _ = net.set_options(h, opts);
-                    self.socket = Some(h);
+                    (self.socket, self.since) = (Some(h), now_ns());
                     h
                 }
                 Err(_) => return false,
             },
         };
+        if !self.proved && now_ns() - self.since > PROOF_NS.load(Ordering::Relaxed) {
+            return false;
+        }
         if !self.connected {
             let to = Addr::Inet {
                 ip: at.0,
@@ -655,10 +718,22 @@ impl Link {
                 Err(_) => return false,
             }
         }
-        while !self.out.is_empty() {
-            match net.send(h, &self.out, None) {
+        if !self.proved && self.said.is_none() && !self.greet(at.1) {
+            return false;
+        }
+        // Until the broker proved itself, the hello only.
+        let out = match self.proved {
+            true => &mut self.out,
+            false => &mut self.hello,
+        };
+        while !out.is_empty() {
+            match net.send(h, out, None) {
                 Ok(n) => {
-                    self.out.drain(..n);
+                    out.drain(..n);
+                    #[cfg(feature = "ktest")]
+                    if self.proved {
+                        self.sent += n as u64;
+                    }
                 }
                 Err(NetError::Again) => break,
                 Err(_) => return false,
@@ -669,8 +744,16 @@ impl Link {
             return true;
         }
         loop {
+            // Of a broker that has not proved itself, its proof only.
+            let room = match self.proved {
+                true => 64 << 10,
+                false => frame::CHALLENGE_LEN - self.inbound.len(),
+            };
+            if room == 0 {
+                break;
+            }
             let inbound = &mut self.inbound;
-            match net.recv(h, 64 << 10, false, &mut |b| {
+            match net.recv(h, room, false, &mut |b| {
                 inbound.extend_from_slice(b);
                 true
             }) {
@@ -684,27 +767,91 @@ impl Link {
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
                     self.inbound.drain(..used);
-                    self.reply(net, header, &reply);
+                    if self.proved {
+                        self.reply(net, header, &reply);
+                    } else if !self.challenged(&reply) {
+                        return false;
+                    }
                 }
-                Err(frame::Error::Short) => return true,
+                Err(frame::Error::Short) => {
+                    return self.proved || self.inbound.len() < frame::CHALLENGE_LEN;
+                }
                 // Spec `accelerators`, "A broker sends garbage".
                 Err(_) => return false,
             }
         }
     }
 
-    /// Closes at the broker the session that was at `end` before.
-    fn forget(&mut self, end: u32) {
-        let Some(i) = self.sessions.iter().position(|s| s.end == end) else {
-            return;
+    /// Starts the proof on a new connection to `port` (design D1 of
+    /// `authenticate-broker-link`); `false` without a key, or without a
+    /// hardware random source: a number that can be guessed lets a false
+    /// broker replay an old proof.
+    fn greet(&mut self, port: u16) -> bool {
+        let mut fresh = [[0; NONCE_LEN]; 2];
+        if self.key.is_none() || !random_bytes(fresh.as_flattened_mut()) {
+            return false;
+        }
+        let [boot, kernel] = fresh;
+        let boot = *self.boot.get_or_insert(boot);
+        let hello = Request::Hello {
+            boot,
+            nonce: kernel,
         };
-        let s = self.sessions.swap_remove(i);
-        self.ended(&s);
+        hello.encode(Header { id: 0, domain: 0 }, &mut self.hello);
+        self.said = Some(Greeting {
+            boot,
+            kernel,
+            broker: [0; NONCE_LEN],
+            port,
+        });
+        true
+    }
+
+    /// Checks the broker's proof `reply`: right, the kernel's own goes
+    /// before the requests that wait.
+    fn challenged(&mut self, reply: &Reply) -> bool {
+        let (
+            Reply::Challenge {
+                nonce: broker,
+                proof,
+            },
+            Some(said),
+            Some(key),
+        ) = (reply, self.said, &self.key)
+        else {
+            return false;
+        };
+        let said = Greeting {
+            broker: *broker,
+            ..said
+        };
+        let foreign = !said.proves(key, Side::Broker, proof);
+        if foreign && !self.foreign {
+            use core::fmt::Write;
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(&mut BootConsole),
+                "accel: the accelerator broker does not hold this VM's key"
+            );
+            #[cfg(feature = "ktest")]
+            {
+                self.told += 1;
+            }
+        }
+        self.foreign = foreign;
+        if foreign {
+            return false;
+        }
+        let proof = said.proof(key, Side::Kernel);
+        let mut out = Vec::with_capacity(frame::GREETING_LEN + self.out.len());
+        Request::Prove { proof }.encode(Header { id: 0, domain: 0 }, &mut out);
+        out.append(&mut self.out);
+        (self.out, self.proved) = (out, true);
+        true
     }
 
     /// Session `s` ended: closed at the broker, now or once the broker made
     /// it ([`reply`](Self::reply)). What the broker still owes it goes to
-    /// nobody, and so never to the session that takes its end next.
+    /// nobody.
     fn ended(&mut self, s: &Session) {
         if s.counted > 0 {
             self.credits.push((s.cell, s.counted));
@@ -722,13 +869,30 @@ impl Link {
     fn sweep(&mut self, net: &Net) {
         let mut i = 0;
         while let Some(s) = self.sessions.get(i) {
-            if net.session(s.end).is_some() {
+            if let Some((_, grant)) = net.session(s.end) {
+                // None once the handle was dropped: its number may name
+                // another one now.
+                self.sessions[i].grant = grant;
                 i += 1;
                 continue;
             }
             let s = self.sessions.swap_remove(i);
             self.ended(&s);
         }
+    }
+}
+
+/// What sessions of suspended cell `was`, ended meanwhile, are still to give
+/// back goes to `id`, the cell it came back as.
+#[cold]
+#[inline(never)]
+pub(super) fn credits_follow(was: u32, id: u32) {
+    if ACTIVE.load(Ordering::Relaxed) {
+        LINK.with(|l| {
+            for c in l.credits.iter_mut().filter(|c| c.0 == was) {
+                c.0 = id;
+            }
+        });
     }
 }
 
@@ -760,6 +924,12 @@ impl Host {
             l.accels.push((id, models.to_vec()));
         });
         Ok(())
+    }
+
+    /// The key of the link to the broker, for its next connection.
+    #[cfg(any(feature = "ktest", feature = "control"))]
+    pub fn set_accel_key(key: Key) {
+        LINK.with(|l| l.key = Some(key));
     }
 
     /// Grants cell `holder` a handle on accelerator `id` with `rights` and
@@ -818,7 +988,7 @@ impl Host {
     /// next poll, and their queued turns taken.
     #[cold]
     #[inline(never)]
-    pub(super) fn fork_sessions(&mut self, forked: &[(u32, u32)]) {
+    pub(super) fn fork_sessions(&mut self, forked: &[(SessionEnd, SessionEnd)]) {
         let sent = LINK.with(|l| {
             forked
                 .iter()
@@ -852,6 +1022,19 @@ impl Host {
         EXPORT_NS.store(ns, Ordering::Relaxed);
     }
 
+    /// Sets how long a broker has to prove itself (tests).
+    #[cfg(feature = "ktest")]
+    pub fn set_proof_deadline(ns: u64) {
+        PROOF_NS.store(ns, Ordering::Relaxed);
+    }
+
+    /// Times the console was told that the broker does not hold the key
+    /// (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_told() -> u32 {
+        LINK.with(|l| l.told)
+    }
+
     /// Leaves the turns cells send unsent to the broker while `hold`, as a
     /// kernel that has not answered them yet (tests).
     #[cfg(feature = "ktest")]
@@ -864,6 +1047,13 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn hold_accel_replies(hold: bool) {
         REPLIES_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Leaves the link alone while `hold`, as when no poll of the card
+    /// comes in between (tests).
+    #[cfg(feature = "ktest")]
+    pub fn hold_accel_link(hold: bool) {
+        LINK_HELD.store(hold, Ordering::Relaxed);
     }
 
     /// Sessions open at the broker, as its replies tell (tests).
@@ -883,6 +1073,12 @@ impl Host {
                     .all(|s| s.turns.is_empty() && !s.busy && !s.opening)
         });
         quiet && !with_net(|net| net.has_turns())
+    }
+
+    /// Bytes of requests sent to any broker, since boot (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_sent() -> u64 {
+        LINK.with(|l| l.sent)
     }
 
     /// Closes every open session at the broker, as a broker evicting them
@@ -959,12 +1155,7 @@ impl Host {
 
     /// Files turn `bytes` of the session at `end`, opening the session at
     /// its `first` turn; the error number that refuses it.
-    fn take_turn(&mut self, end: u32, bytes: &[u8], first: bool) -> Result<(), u32> {
-        if first {
-            // An ended session whose end number this one took: closed at
-            // the broker before this one opens.
-            LINK.with(|l| l.forget(end));
-        }
+    fn take_turn(&mut self, end: SessionEnd, bytes: &[u8], first: bool) -> Result<(), u32> {
         let turn = Turn::decode(bytes).ok_or(EINVAL)?;
         let (cell, grant) = self.with_handles(|net, _, _| net.session(end)).ok_or(EIO)?;
         if !first {
@@ -989,6 +1180,9 @@ impl Host {
                 }
             })
             .ok_or(EACCES)?;
+        // What ended closes at the broker before this one opens, and counts
+        // no more against its handle.
+        with_net(|net| LINK.with(|l| l.sweep(net)));
         LINK.with(|l| {
             let models = &l.accels.iter().find(|a| a.0 == accel).ok_or(ENOENT)?.1;
             let bit = terms.models.trailing_zeros() as usize;
@@ -1012,7 +1206,7 @@ impl Host {
     /// memory of its cell `cell`, a frame at a time (design D10, decided
     /// by the coordinator); past the cell's memory quota, the session
     /// keeps none and gives back what was counted.
-    fn count_tokens(&mut self, end: u32, cell: u32) {
+    fn count_tokens(&mut self, end: SessionEnd, cell: u32) {
         let found = LINK.with(|l| {
             let s = l.sessions.iter_mut().find(|s| s.end == end)?;
             let want = s
@@ -1068,11 +1262,15 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn poll_link(&mut self) {
+        #[cfg(feature = "ktest")]
+        if LINK_HELD.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(at) = LINK.with(|l| l.at.flatten()) else {
             return;
         };
         for (cell, bytes) in LINK.with(|l| core::mem::take(&mut l.credits)) {
-            self.with_live(cell, |l| l.frames.credit(bytes));
+            self.credit(cell, bytes);
         }
         let owed = with_net(|net| {
             LINK.with(|l| {
@@ -1084,14 +1282,7 @@ impl Host {
                 if l.sessions.is_empty() && l.waiting.is_empty() && l.out.is_empty() {
                     // Nothing open, nothing owed: the connection closes, and
                     // the next session opens another.
-                    if let Some(h) = l.socket.take() {
-                        net.release(h);
-                    }
-                    (l.connected, l.inbound) = (false, Vec::new());
-                    #[cfg(feature = "ktest")]
-                    {
-                        l.made = 0;
-                    }
+                    l.hang_up(net);
                     ACTIVE.store(false, Ordering::Relaxed);
                 }
                 !l.waiting.is_empty() || !l.out.is_empty()
@@ -1343,6 +1534,7 @@ impl Host {
         let mine = with_net(|net| {
             LINK.with(|l| {
                 let mut any = false;
+                l.sweep(net);
                 for s in &mut l.sessions {
                     s.hold = net.session(s.end).is_some_and(|x| x.0 == id);
                     any |= s.hold;
@@ -1449,7 +1641,7 @@ impl Host {
                 let x = grants.get(s.grant)?;
                 let socket = sockets
                     .iter()
-                    .position(|&h| net.endpoint_of(h).is_some_and(|e| e.0 == s.end ^ 1))?;
+                    .position(|&h| net.endpoint_of(h).is_some_and(|e| e.0 == s.end.number ^ 1))?;
                 Some((x.label().clone(), x.accel().budget.kv_host, socket as u32))
             });
             let Some((label, kv_host, socket)) = found else {
@@ -1501,13 +1693,13 @@ impl Host {
     pub(super) fn resume_sessions(&mut self, id: u32, live: &Live, snapshot: &Snapshot) {
         let records = snapshot.handles().sessions;
         let sockets: Vec<u32> = live.fs.sockets().collect();
-        let ends: Vec<(u32, usize)> = self.with_handles(|net, _, _| {
+        let ends: Vec<(SessionEnd, usize)> = self.with_handles(|net, _, _| {
             records
                 .iter()
                 .enumerate()
                 .filter_map(|(i, r)| {
                     let h = *sockets.get(r.socket as usize)?;
-                    Some((net.endpoint_of(h)?.0 ^ 1, i))
+                    Some((net.session_at(net.endpoint_of(h)?.0 ^ 1)?, i))
                 })
                 .collect()
         });
@@ -1526,15 +1718,16 @@ impl Host {
                     (s.refill, s.imported) = (true, 0);
                     put_back = true;
                 }
-                // Its new memory meter counts nothing yet.
                 s.cell = id;
+                let was = s.counted;
                 s.counted = s.tokens.as_ref().map_or(0, |t| {
                     (t.len() as u64 * TOKEN_BYTES).div_ceil(FRAME_SIZE) * FRAME_SIZE
                 });
-                count += s.counted;
+                // It never has fewer than it was suspended with.
+                count += s.counted.saturating_sub(was);
             }
         });
-        let _ = live.frames.charge(count);
+        live.frames.bring(count);
         if put_back {
             ACTIVE.store(true, Ordering::Relaxed);
             self.wire_due = 0;
@@ -1628,8 +1821,8 @@ impl Host {
                     return None;
                 };
                 let held = net.endpoint(e0, mine, rights);
-                match held.and_then(|s| net.restore_session(e1, id, g).map(|()| s)) {
-                    Ok(s) => Some((e1, s)),
+                match held.and_then(|s| Ok((net.restore_session(e1, id, g)?, s))) {
+                    Ok(made) => Some(made),
                     Err(_) => {
                         if let Ok(s) = held {
                             net.grant_gone(mine);
@@ -1652,7 +1845,6 @@ impl Host {
                 false => VecDeque::new(),
             };
             LINK.with(|l| {
-                l.forget(end);
                 l.sessions.push(Session {
                     mem: b.terms.budget.mem,
                     tokens: Some(r.tokens.clone()),
@@ -1664,7 +1856,7 @@ impl Host {
             });
         }
         with_net(|net| super::held::replace_sockets(net, &mut live.fs, &replaced));
-        let _ = live.frames.charge(count);
+        live.frames.bring(count);
         if !replaced.is_empty() {
             ACTIVE.store(true, Ordering::Relaxed);
             self.wire_due = 0;

@@ -634,6 +634,7 @@ name = "rhizo-accel"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rhizo-core",
 ]
 
 [[package]]
@@ -671,12 +672,14 @@ dependencies = [
  "rhizo-accel",
  "rhizo-cell",
  "rhizo-control",
+ "rhizo-core",
  "rhizo-fs",
  "rhizo-hal",
  "rhizo-snapshot",
  "rustls",
  "rustls-native-certs",
  "scrypt",
+ "serde",
  "serde_json",
  "sha2",
  "ureq",
@@ -703,11 +706,15 @@ name = "rhizo-fs"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rhizo-hal",
 ]
 
 [[package]]
 name = "rhizo-hal"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "rhizo-kernel"

@@ -251,6 +251,11 @@ impl WxRanges {
         Self((!wx.is_empty() || !wipe.is_empty()).then(|| Box::new(Marks { wx, wipe })))
     }
 
+    /// Whether there are neither write-or-execute nor wipe ranges.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// The write-or-execute ranges, in address order.
     pub fn ranges(&self) -> &[(u64, u64)] {
         self.0.as_deref().map_or(&[], |m| m.wx.as_slice())
@@ -259,6 +264,13 @@ impl WxRanges {
     /// The wipe ranges, in address order.
     pub fn wiped(&self) -> &[(u64, u64)] {
         self.0.as_deref().map_or(&[], |m| m.wipe.as_slice())
+    }
+
+    /// The first address after `addr` where a wipe range starts or ends,
+    /// or `u64::MAX`: up to it, all is wiped or nothing is.
+    pub fn wiped_until(&self, addr: u64) -> u64 {
+        let edges = self.wiped().iter().flat_map(|&(s, e)| [s, e]);
+        edges.into_iter().find(|&at| at > addr).unwrap_or(u64::MAX)
     }
 
     /// Whether `addr` lies in a write-or-execute range.

@@ -419,6 +419,15 @@ impl Grants {
         }
     }
 
+    /// Grant `id` if it is still the one an entry `label` of cell
+    /// `holder`'s `/run/rhizo` names. An entry outlives its grant, whose
+    /// number another may have taken since.
+    #[inline]
+    pub fn entry(&self, holder: u32, label: &[u8], id: u32) -> Option<&Grant> {
+        self.get(id)
+            .filter(|g| g.holder == holder && g.label.as_bytes() == label)
+    }
+
     pub(crate) fn used(&self, id: u32) -> &Grant {
         self.get(id).expect("a grant of the table")
     }

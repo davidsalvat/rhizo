@@ -10,6 +10,7 @@ use super::*;
 use rhizo_abi::Delivered;
 use rhizo_cell::signals::{Notice, Notices, SIGKILL};
 use rhizo_hal::PhysicalMemory;
+use rhizo_snapshot::SignalState;
 
 /// Whether notices between cells wait for the host to post them (design
 /// D8): set by the sender, who also raises the flag of requests on kernel
@@ -106,6 +107,20 @@ pub(super) fn retarget(old: u32, new: u32) {
     }
 }
 
+/// Where a signal from the host went ([`Host::signal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Posted {
+    /// Into a live cell's records.
+    Live,
+    /// Held for a suspended cell's resume.
+    Held,
+    /// Past the bounds of a suspended cell's held signals (a real-time
+    /// one, or one more for a thread), as a cell's notice would be.
+    Dropped,
+    /// To a cell that is neither live nor suspended.
+    Gone,
+}
+
 impl Host {
     /// How many notices kept for parked cells were dropped past their
     /// bounds (tests).
@@ -157,35 +172,68 @@ impl Host {
     /// [`Held`](rhizo_cell::signals::Held); any other target is gone, and
     /// the notice with it.
     ///
-    /// A parked one whose tables do not fit (change `park-idle-cells`)
-    /// stays parked: a notice that wakes none of its threads is posted
-    /// into its records, which needs no tables, and ends it if it is
-    /// `SIGKILL`; one that wakes a thread is kept, and the cell runs next,
+    /// `SIGKILL` ends a live one at once. A parked one whose tables do not
+    /// fit (change `park-idle-cells`) stays parked: a notice that wakes
+    /// none of its threads is posted into its records, which needs no
+    /// tables; one that wakes a thread is kept, and the cell runs next,
     /// to get it with its tables ([`post_kept`]), or end as a fault if
     /// they still do not fit, as it would at its deadline.
-    fn post_notice(&mut self, notice: Notice) {
+    fn post_notice(&mut self, notice: Notice) -> Posted {
         if self.is_suspended(notice.target) {
-            self.held_signals.hold(notice);
-        } else if let Some((mut live, wake)) = self.take_to_end(notice.target) {
+            return match self.held_signals.hold(notice) {
+                true => Posted::Held,
+                false => Posted::Dropped,
+            };
+        }
+        if let Some((mut live, wake)) = self.take_to_end(notice.target) {
+            // `SIGKILL` can be neither caught nor blocked: it ends the cell
+            // here, needing no record nor memory the cell may not have.
+            if notice.sig == SIGKILL {
+                self.end(live, Ending::Signal(SIGKILL.into()));
+                return Posted::Live;
+            }
             let mut runs = false;
             match park::unpark(&mut live) {
-                park::Unparked::Refused if notice.sig == SIGKILL => {
-                    self.end(live, Ending::Signal(SIGKILL.into()));
-                    return;
-                }
                 park::Unparked::Refused
                     if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
                 {
                     keep_notice(notice);
                     self.requeue(live, None);
-                    return;
+                    return Posted::Live;
                 }
                 park::Unparked::Refused | park::Unparked::Back => {}
                 park::Unparked::Kept => runs = post_kept(&mut live),
             }
             runs |= post(&mut live, notice);
             self.requeue(live, if runs { None } else { wake });
+            return Posted::Live;
         }
+        Posted::Gone
+    }
+
+    /// Sends signal `sig` from the host to cell `target` (design D9): as
+    /// a notice between cells, within the same bounds, with `si_code`
+    /// `SI_KERNEL` and `si_pid` 0.
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn signal(&mut self, target: u32, sig: u8) -> Posted {
+        // `SI_KERNEL`, as for the kernel's own signals.
+        let info = rhizo_cell::signals::Info {
+            code: 0x80,
+            pid: 0,
+            addr: 0,
+        };
+        // The host's domain, 0: it shares no room with a cell's.
+        let domain = 0;
+        self.post_notice(Notice {
+            target,
+            tid: 0,
+            sig,
+            domain,
+            info,
+        })
     }
 
     /// Posts the signals held for suspended cell `origin` into `live`,
@@ -194,23 +242,38 @@ impl Host {
     #[inline(never)]
     pub(super) fn post_held(&mut self, origin: u32, live: &mut Live) {
         for notice in self.held_signals.take(origin) {
-            post(live, notice);
+            post(live, seen_in(live.cell.domain, notice));
         }
     }
 
-    /// Whether live cell or template `id` holds a cell handle's descriptor
-    /// opened with `O_PATH`, which no snapshot records before format
-    /// version 20: [`suspend`](Self::suspend) and
-    /// [`template_snapshot`](Self::template_snapshot) refuse it.
+    /// Moves the signals held for suspended cell `id` into its `snapshot`,
+    /// so that a save holds them (design D11): its resume finds them there.
+    /// `false` without memory for it: the snapshot is as it was, and they
+    /// are still held.
     #[cfg_attr(
         not(any(feature = "control", feature = "ktest")),
         allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
-    pub fn holds_handle_fds(&mut self, id: u32) -> bool {
-        match self.templates.iter().find(|(c, ..)| c.id == id) {
-            Some((_, fs, _)) => fs.holds_handle_fds(),
-            None => self.with_live(id, |l| l.fs.holds_handle_fds()) == Some(true),
+    #[must_use]
+    pub fn record_signals(&mut self, snapshot: &mut Snapshot, id: u32) -> bool {
+        let held = self.held_signals.of(id);
+        if held.is_empty() {
+            return true;
         }
+        if !cells_may_take(snapshot.post_room(held.len())) {
+            return false;
+        }
+        let domain = snapshot.domain();
+        let held: Vec<Notice> = held.iter().map(|&n| seen_in(domain, n)).collect();
+        let Some(more) = snapshot.post_signals(&held) else {
+            return false;
+        };
+        self.held_signals.take(id);
+        // Its resume takes over what is counted for it.
+        if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
+            self.recount(at, self.suspended[at].heap + more);
+        }
+        true
     }
 
     /// Suspended cell `id` is gone: so are the signals held for it.
@@ -219,6 +282,68 @@ impl Host {
             self.held_signals.take(id);
         }
     }
+}
+
+/// `notice` as a cell of `domain` gets it: a sender's number means nothing
+/// in another domain, and is not shown there (the cell was moved while the
+/// signal was held).
+fn seen_in(domain: u32, mut notice: Notice) -> Notice {
+    if notice.domain != domain {
+        notice.info.pid = 0;
+    }
+    notice
+}
+
+/// `live`, just made of another cell and in no scheduler, keeps what a copy
+/// keeps of its signal state, counted against its memory. `false` without
+/// memory for the marks of its calls: there is no such copy.
+#[cold]
+#[inline(never)]
+pub(super) fn copied(live: &mut Live) -> bool {
+    let Some(s) = live.cell.signals.as_deref_mut() else {
+        return true;
+    };
+    s.keep_for_copy();
+    if !s.calls_again(&live.cell.threads) {
+        return false;
+    }
+    live.frames.bring(s.bytes());
+    true
+}
+
+/// The signal state of `snapshot` for the cell restored from it at `now`,
+/// before anything changes. `None` without memory
+/// for it: there is no such cell.
+#[cold]
+#[inline(never)]
+pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<SignalState> {
+    cells_may_take(snapshot.signals_room())
+        .then(|| snapshot.signal_state(now))
+        .flatten()
+}
+
+/// Gives `live`, just restored and in no scheduler, its signal state and
+/// its timer's deadline ([`recorded`]), and has its pending signals
+/// interrupt its threads: one held while the cell was suspended reached
+/// none yet. Its state counts whatever the limit (change
+/// `count-restored-cells`): all of it, or, for a cell that is `back` from its
+/// suspension with what it was counted for, what its marks added.
+#[cold]
+#[inline(never)]
+pub(super) fn restored(live: &mut Live, state: SignalState, back: bool) {
+    let SignalState {
+        signals,
+        alarm,
+        marks,
+    } = state;
+    live.frames.bring(match back {
+        true => marks,
+        false => signals.bytes(),
+    });
+    live.cell.signals = Some(signals);
+    live.cell.threads.alarm = alarm;
+    let key = fp_key(live.cell.id, live.cell.threads.current().tid);
+    with_cell(live, None, key, |abi, cell, cx| abi.wake(cell, cx));
 }
 
 /// Posts `notice` into `live`, out of every CPU: whether a thread of it

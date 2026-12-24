@@ -9,19 +9,23 @@
 mod accel;
 mod agent;
 mod args;
+mod attach;
 mod audit;
 mod build;
 mod chat;
 mod client;
 mod floor;
+mod hostcheck;
 mod keys;
 mod module;
 mod module_cmd;
 mod peer;
 mod pin;
+mod private;
 mod proxy;
 mod review;
 mod scope;
+mod screen;
 mod serve;
 mod state;
 mod tree;
@@ -34,7 +38,7 @@ use client::{Client, Reply, duration};
 use rhizo_control::{Body, Message, Placement, Request, Rule, Run, State};
 use rhizo_snapshot::ChainError;
 use state::{Dir, Info};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use xtask::vmm::Vmm;
@@ -100,6 +104,12 @@ fn cmd_keys(dir: &Dir, command: args::Keys) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything is read or opened: what it was given is all it has.
+    if let [command, given @ ..] = &words[..]
+        && command == proxy::COMMAND
+    {
+        proxy::serve(given);
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
@@ -128,7 +138,7 @@ fn main() -> ExitCode {
                     .into_iter()
                     .map(accel_engine)
                     .collect::<Result<_, _>>()?;
-                accel::serve(&serve.listen, engines)
+                accel::serve(&serve.listen, accel::key::read(&serve.key_file)?, engines)
             }
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
@@ -179,6 +189,20 @@ fn main() -> ExitCode {
             Command::KillTree(id) => {
                 let reply = Client::connect(&dir)?.call(&Request::KillTree(id))?;
                 println!("killed {id} and its subtree in {}", reply.timing());
+                Ok(())
+            }
+            Command::Signal { id, sig, tree } => {
+                let request = Request::Signal {
+                    cell: id,
+                    sig,
+                    group: false,
+                    tree,
+                };
+                let reply = Client::connect(&dir)?.call(&request)?;
+                let Body::Signaled { sent, pending } = &reply.body else {
+                    return Err(format!("unexpected reply {:?}", reply.body));
+                };
+                println!("{} in {}", signaled(sig, sent, pending), reply.timing());
                 Ok(())
             }
             Command::Reparent { id, to, cpus } => {
@@ -259,10 +283,10 @@ fn main() -> ExitCode {
                 bind_accel,
             } => {
                 // A diff is made whole before anything is sent.
-                let bytes = whole(&file, base.as_deref())?;
+                let (digest, bytes) = whole(&file, base.as_deref())?;
                 load(
                     &mut Client::connect(&dir)?,
-                    (&file, bytes),
+                    (&file, &digest, bytes),
                     template,
                     &place,
                     (bind, bind_accel),
@@ -330,13 +354,21 @@ fn main() -> ExitCode {
                 println!("killed {id} in {}", reply.timing());
                 Ok(())
             }
-            Command::Attach(id) => attach(&mut Client::connect(&dir)?, id),
+            Command::Attach(id) => {
+                let mut client = Client::connect(&dir)?;
+                // Put back as it was when `attach` returns, however it ends.
+                let terminal = attach::Terminal::take();
+                if let Some(t) = &terminal {
+                    attach::start(t, dir, id);
+                }
+                attach(&mut client, id)
+            }
         }
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
+            screen::fail(&e);
             ExitCode::FAILURE
         }
     }
@@ -406,6 +438,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     // What a server that did not end cleanly left.
     dir.clean();
     dir.create()?;
+    check_host(dir, up, std::path::Path::new("/"))?;
     xtask::arch::select(up.arch);
     let vmm = serve::vmm_of(up)?;
     if let Some(reason) = vmm.unavailable_reason(up.accel) {
@@ -417,6 +450,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     };
     std::fs::copy(&kernel, dir.kernel())
         .map_err(|e| format!("cannot copy {}: {e}", kernel.display()))?;
+    let key = match up.accelerator {
+        Some(_) => Some(accel::key::create(&dir.broker_key())?),
+        None => None,
+    };
     let log = std::fs::File::create(dir.log())
         .map_err(|e| format!("cannot create {}: {e}", dir.log().display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -430,6 +467,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--cpus", &up.cpus.to_string()])
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
+        .args(up.production.then_some("--production"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -455,11 +493,16 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let reply = Client::connect(dir)?.list(&Request::List)?;
-    if up.accelerator.is_some()
-        && let Err(e) = register_fake(dir)
+    if let Some(unseen) = &info.unseen
+        && let Err(e) = report_unseen(dir, unseen, up.production)
     {
-        eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
+        screen::fail(&e);
+    }
+    let reply = Client::connect(dir)?.list(&Request::List)?;
+    if let Some(key) = key
+        && let Err(e) = register_fake(dir, key)
+    {
+        screen::fail(&e);
     }
     println!(
         "rhizo is up: {} ({}), {} MiB, {} CPU{}, kernel answering {} ms after launch; \
@@ -474,6 +517,36 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         dir.0.display()
     );
     Ok(())
+}
+
+/// Checks the host whose `/sys` and `/proc` are under `root`, records what
+/// it found in the audit log, and says it: an error under `--production`,
+/// for a host unfit for it (design D2 of `contain-speculation`).
+fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), String> {
+    let found = hostcheck::check(root, up.pin);
+    let record = hostcheck::record(&found, up.production);
+    let log = audit::dir(&dir.0);
+    audit::append_host(&log, &record)?;
+    for warning in hostcheck::warnings(&found, up.production, &log) {
+        eprintln!("rhizo: warning: {warning}");
+    }
+    if hostcheck::refuses(&found, up.production) {
+        return Err("this host is not fit for --production (see above); no VM was started".into());
+    }
+    Ok(())
+}
+
+/// Says what the kernel does not see (`unseen`, its words) and records it in
+/// the audit log. Never a refusal, `--production` or not: most cloud
+/// machines hide it, and their owner cannot change that (design D2 of
+/// `contain-speculation`).
+fn report_unseen(dir: &Dir, unseen: &str, production: bool) -> Result<(), String> {
+    let warnings = hostcheck::unseen_warnings(unseen);
+    for warning in &warnings {
+        eprintln!("rhizo: warning: {}", shown(warning.as_bytes()));
+    }
+    let record = hostcheck::unseen_record(unseen, &warnings, production);
+    audit::append_host(&audit::dir(&dir.0), &record)
 }
 
 /// The engine `rhizo accel serve` runs for `engine`.
@@ -512,7 +585,7 @@ fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> 
 /// (`up --accelerator fake`): its one model, the device memory the broker
 /// starts with, as much of cells' memory for its sessions' KV in
 /// snapshots, all of its time and 64 sessions.
-fn register_fake(dir: &Dir) -> Result<(), String> {
+fn register_fake(dir: &Dir, key: rhizo_accel::greet::Key) -> Result<(), String> {
     let request = Request::Accel {
         name: b"fake".to_vec(),
         models: vec![accel::fake_model()],
@@ -522,6 +595,7 @@ fn register_fake(dir: &Dir) -> Result<(), String> {
             time: 1000,
             sessions: 64,
         },
+        key: rhizo_control::AccelKey(key.0),
     };
     let reply = Client::connect(dir)?
         .call(&request)
@@ -598,8 +672,7 @@ fn snapshot_upgrade(input: &std::path::Path, output: &std::path::Path) -> Result
             rhizo_snapshot::VERSION
         )
     })?;
-    std::fs::write(output, &upgraded)
-        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    private::write(output, &upgraded)?;
     println!(
         "upgraded {} (format version {}) to {} (version {})",
         input.display(),
@@ -781,11 +854,37 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
     give_budgets(&mut client, id, &place, asked)?;
-    println!("[rhizo] cell {id} started in {}", reply.timing());
+    screen::say(&format!("cell {id} started in {}", reply.timing()));
     if run.detach {
         return Ok(());
     }
     attach_to(&mut client, id, watch.then_some(reply.id))
+}
+
+/// What `kill --signal` reached, for people: the cells it was sent to and
+/// the suspended ones that hold it until they are resumed.
+fn signaled(sig: u8, sent: &[u32], pending: &[u32]) -> String {
+    let cells = |ids: &[u32]| {
+        ids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (sent, pending) {
+        ([], []) => {
+            format!("signal {sig} reached no cell (a suspended cell holds no real-time signal)")
+        }
+        (sent, []) => format!("sent signal {sig} to {}", cells(sent)),
+        ([], pending) => format!(
+            "signal {sig} pending in suspended {} until resumed",
+            cells(pending)
+        ),
+        (sent, pending) => format!(
+            "sent signal {sig} to {}; pending in suspended {} until resumed",
+            cells(sent),
+            cells(pending)
+        ),
+    }
 }
 
 /// Shows cell `id`'s output until it ends.
@@ -800,15 +899,19 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
         Some(w) => w,
         None => client.send(&Request::Output(id))?,
     };
-    let mut out = std::io::stdout();
+    let mut out = screen::Screen::new(std::io::stdout(), screen::stdout());
     loop {
         match client.next()? {
-            (w, Message::Output { data, .. }) if w == watch => {
-                let _ = out.write_all(&data);
-                let _ = out.flush();
-            }
-            (w, Message::Ended { state, .. }) if w == watch => {
-                println!("[rhizo] cell {id} {}", describe(state));
+            (w, Message::Output { data, .. }) if w == watch => out.show(&data),
+            (w, Message::Ended { state, signal, .. }) if w == watch => {
+                let end = match signal {
+                    Some(sig) => match args::signal_name(sig) {
+                        Some(name) => format!("killed by signal {sig} ({name})"),
+                        None => format!("killed by signal {sig}"),
+                    },
+                    None => describe(state),
+                };
+                out.end(&format!("cell {id} {end}"));
                 return Ok(());
             }
             (w, Message::Failed { error, .. }) if w == watch => {
@@ -878,10 +981,18 @@ fn save(
         ),
         None => (bytes, String::new()),
     };
-    let tmp = file.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, file))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    // Recorded before any of it is on disk: no save is there unrecorded.
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "saved",
+            "cell": id,
+            "tree": tree,
+            "digest": module::digest(&bytes),
+        }),
+    )?;
+    private::write(file, &bytes)?;
     println!(
         "saved {id} to {} ({}{diff}) in {}, {}",
         file.display(),
@@ -890,6 +1001,19 @@ fn save(
         rate(bytes.len(), reply.round_trip)
     );
     Ok(())
+}
+
+/// Appends `record`, of a cell saved to `file` or loaded from it, to the
+/// audit log. The bytes never pass the control channel, so the kernel
+/// cannot tell which file it was.
+fn audit_file(
+    client: &Client,
+    file: &std::path::Path,
+    mut record: serde_json::Value,
+) -> Result<(), String> {
+    let at = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    record["file"] = at.to_string_lossy().into();
+    audit::append_host(&audit::dir(&client.dir.0), &record)
 }
 
 /// The bytes request `request` (made for the host's end of a transfer)
@@ -901,7 +1025,8 @@ pub(crate) fn receive(
 ) -> Result<(Vec<u8>, Reply), String> {
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    // A snapshot is made whole in the VM's memory before it is sent.
+    let received = transfer.receive(u64::from(client.info.memory_mib) << 20);
     let reply = client.call(&request(host))?;
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     let sent = match reply.body {
@@ -955,18 +1080,22 @@ fn send_bound_load(
     Ok(reply)
 }
 
-/// The bytes `rhizo load` sends for `file`: a diff naming its base by
-/// digest is rebuilt whole against the files of `base` or of its own
-/// directory that have the digests it and its bases name, following the
-/// chain (design D3 of `diff-save`); any other file as it is.
-fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+/// The digest of `file`, and the bytes `rhizo load` sends for it: a diff
+/// naming its base by digest is rebuilt whole against the files of `base`
+/// or of its own directory that have the digests it and its bases name,
+/// following the chain (design D3 of `diff-save`); any other file as it is.
+fn whole(
+    file: &std::path::Path,
+    base: Option<&std::path::Path>,
+) -> Result<(String, Vec<u8>), String> {
     let crc = rhizo_snapshot::crc32c;
     let read = |p: &std::path::Path| {
         std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
     };
     let bytes = read(file)?;
+    let digest = module::digest(&bytes);
     if !rhizo_snapshot::is_diff_save(&bytes, crc) {
-        return Ok(bytes);
+        return Ok((digest, bytes));
     }
     let dirs: Vec<&std::path::Path> = base
         .into_iter()
@@ -1000,6 +1129,7 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         |b| Blake2b512::digest(b).into(),
         crc,
     )
+    .map(|whole| (digest, whole))
     .map_err(|e| {
         let why = match e {
             ChainError::Missing(d) => {
@@ -1061,7 +1191,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// `rhizo load`: the file goes over TCP through the VM's network card.
 fn load(
     client: &mut Client,
-    (file, bytes): (&std::path::Path, Vec<u8>),
+    (file, digest, bytes): (&std::path::Path, &str, Vec<u8>),
     template: bool,
     place: &tree::Place,
     (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
@@ -1073,8 +1203,28 @@ fn load(
         .map(|(label, cell)| (label.into_bytes(), cell))
         .collect();
     let n = bytes.len();
+    let over = match (place.memory, template) {
+        (Some(limit), false) => past_limit(&bytes, limit),
+        _ => None,
+    };
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let made: &[u32] = match &reply.body {
+        Body::Cell(cell) => std::slice::from_ref(cell),
+        Body::Cells(cells) => cells,
+        _ => &[],
+    };
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "loaded",
+            "cells": made,
+            "template": template,
+            "digest": digest,
+        }),
+    )
+    .map_err(|e| format!("{} is loaded as {made:?}, unrecorded: {e}", file.display()))?;
     let what = match (&reply.body, template) {
         (Body::Cell(cell), true) => format!("template {cell}"),
         (Body::Cell(cell), false) => format!("suspended cell {cell}"),
@@ -1093,7 +1243,35 @@ fn load(
         reply.timing(),
         rate(n, reply.round_trip)
     );
+    if let Some(over) = over {
+        println!("{over}");
+    }
     Ok(())
+}
+
+/// What to say of a cell whose snapshot `bytes` hold more pages and files
+/// than its memory limit of `limit` bytes: resumed, it keeps them (spec
+/// `cell-hierarchy`, "What a restored cell counts").
+fn past_limit(bytes: &[u8], limit: u64) -> Option<String> {
+    use rhizo_cell::elf::Machine;
+    // A subtree's file is none of these: the kernel places it.
+    let snapshot = [Machine::Aarch64, Machine::X86_64]
+        .into_iter()
+        .find_map(|m| {
+            rhizo_snapshot::Snapshot::from_bytes(bytes.to_vec(), m, rhizo_snapshot::crc32c).ok()
+        })?;
+    let pages: u64 = (0..snapshot.pages())
+        .map(|i| snapshot.page(i).size.bytes())
+        .sum();
+    let held = pages + snapshot.files().charged();
+    (held > limit).then(|| {
+        format!(
+            "its pages and files take {}, past its memory limit of {}: it keeps them and gets \
+             no more memory until it frees some or the limit is raised",
+            size(held as usize),
+            size(limit as usize)
+        )
+    })
 }
 
 /// What a grant is on, its rights and its label, for people.
@@ -1357,6 +1535,22 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// What `kill --signal` prints of its reply.
+    #[test]
+    fn kill_signal_names_what_it_reached() {
+        use super::signaled;
+        assert_eq!(signaled(15, &[3, 4], &[]), "sent signal 15 to 3, 4");
+        assert_eq!(
+            signaled(2, &[3], &[5]),
+            "sent signal 2 to 3; pending in suspended 5 until resumed"
+        );
+        assert_eq!(
+            signaled(15, &[], &[5]),
+            "signal 15 pending in suspended 5 until resumed"
+        );
+        assert!(signaled(40, &[], &[]).starts_with("signal 40 reached no cell"));
+    }
+
     /// The state a host left when it went down names a process: another has
     /// its number after the reboot, and nobody listens on the socket.
     #[test]
@@ -1380,6 +1574,9 @@ mod tests {
                 boot_ms: 1,
                 protocol: None,
                 floor: None,
+                unseen: None,
+                pinned: false,
+                production: false,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()
@@ -1391,6 +1588,36 @@ mod tests {
         // It goes on, to a kernel that is not there (or a VMM).
         let e = up_again();
         assert!(!e.contains("already up"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// A host that cannot be read is unfit: `--production` starts nothing,
+    /// without it `up` goes on, and the log holds both checks.
+    #[test]
+    fn production_refuses_an_unfit_host() {
+        use super::*;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-unfit-{}", std::process::id())));
+        dir.create().unwrap();
+        let nothing = std::path::Path::new("/nonexistent");
+        let mut results = Vec::new();
+        for words in [&["up"][..], &["up", "--production"]] {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let Command::Up(up) = args::parse(&words).unwrap().command else {
+                panic!("not `up`");
+            };
+            results.push(check_host(&dir, &up, nothing));
+        }
+        assert_eq!(results[0], Ok(()));
+        assert!(
+            results[1]
+                .as_ref()
+                .is_err_and(|e| e.contains("--production"))
+        );
+        let log = audit::dir(&dir.0);
+        audit::verify(&log).expect("chained");
+        let filter = audit::Filter::default();
+        let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
+        assert_eq!(lines.iter().filter(|l| l.contains("host-check")).count(), 2);
         let _ = std::fs::remove_dir_all(&dir.0);
     }
 
@@ -1452,6 +1679,18 @@ mod tests {
         assert!(super::same_file(&old, &link));
         assert!(!super::same_file(&old, &text) && !super::same_file(&old, &dir.join("none")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `rhizo load --memory` says when the cell's pages and files are more
+    /// than the limit, and nothing otherwise.
+    #[test]
+    fn a_load_past_its_limit_is_told() {
+        let v10 = include_bytes!("../../crates/rhizo-snapshot/tests/data/version-10.rhz");
+        let bytes = rhizo_snapshot::upgrade_file(v10.to_vec(), rhizo_snapshot::crc32c).unwrap();
+        let said = super::past_limit(&bytes, 4096).expect("past one page");
+        assert!(said.contains("past its memory limit of 0.0 MiB"), "{said}");
+        assert_eq!(super::past_limit(&bytes, 1 << 30), None);
+        assert_eq!(super::past_limit(b"a subtree's file", 0), None);
     }
 
     /// `rhizo snapshot upgrade` converts a file a version-10 kernel saved

@@ -189,6 +189,9 @@ mod tests {
             boot_ms: 1,
             protocol: Some(rhizo_control::VERSION),
             floor: None,
+            unseen: None,
+            pinned: false,
+            production: false,
         };
         info.write(&dir).unwrap();
         Some(dir)

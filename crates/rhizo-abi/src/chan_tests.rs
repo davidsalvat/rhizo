@@ -871,6 +871,34 @@ fn message_right_opens_a_channel_to_the_inbox() {
     k.grants.check(&k.tree, k.net.channels()).unwrap();
 }
 
+/// Change `one-check-of-an-entry`: a revoked handle's entry stays, and its
+/// grant's number goes to another cell's handle, or to one of the same cell
+/// under another label. The entry opens neither, and removing it drops
+/// neither.
+#[test]
+fn a_revoked_entry_reaches_no_other_grant() {
+    const O_PATH: u64 = 0o10_000_000;
+    let rights = Rights::MESSAGE | Rights::OBSERVE;
+    for (taker, label) in [(2, "server"), (0, "other")] {
+        let mut c = Cells::roots(&[Egress::None, Egress::None, Egress::None]);
+        c.inboxes();
+        let old = c.grant_cell(0, 1, rights, "server");
+        let w = c.on(0);
+        let p = w.path("/run/rhizo/cell/server");
+        assert!(w.call(OPENAT, &[AT_FDCWD, p, O_PATH]).0 >= 0);
+        c.revoke(Actor::Host, old).unwrap();
+        let new = c.grant_cell(taker, 1, rights, label);
+        assert_eq!(new, old, "the number is given again");
+        assert_eq!(c.on(0).connect_cell("server"), -EACCES);
+        assert_eq!(c.on(0).open_cell("server", 0), -EACCES);
+        let w = c.on(0);
+        let p = w.path("/run/rhizo/cell/server");
+        assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, O_PATH]).0, -6, "ENXIO");
+        assert_eq!(w.call(UNLINKAT, &[AT_FDCWD, p, 0]).0, 0);
+        assert!(c.on(taker).connect_cell(label) >= 0, "still {label}'s");
+    }
+}
+
 /// A cell handle opened for reading streams its cell's output from then
 /// on, for writing gives the cell's standard input, each with its right;
 /// unlinking the handle ends what was opened through it, revoking it too,
@@ -1112,7 +1140,7 @@ fn accel_sessions_open_on_an_accelerator_handle() {
     assert_eq!(c.on(0).open_accel("stats"), -EACCES, "no infer right");
     let s = c.on(0).open_accel("chat");
     assert!(s >= 0);
-    let ends: Vec<u32> = c.kernel().net.sessions_of(g).collect();
+    let ends: Vec<_> = c.kernel().net.sessions_of(g).collect();
     assert_eq!(ends.len(), 1);
     assert_eq!(c.on(0).write_msg(s, b"turn"), 4);
     let k = c.kernel();

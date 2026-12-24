@@ -19,8 +19,9 @@
 //!   into the other and prints `moved`;
 //! - `across`: reads half of `/v/across`, removes `/v/gone` while it is open,
 //!   works in `/v`, prints `ready` and waits for `/go`; then reads the rest,
-//!   the removed file and its directory, and prints `across`, or `lost` if
-//!   nothing of the volume is left (`EIO`, an empty directory);
+//!   the removed file and its directory, and prints `across`, or `loaded`
+//!   if the removed file alone fails with `EIO`, or `lost` if nothing of the
+//!   volume is left (`EIO`, an empty directory);
 //! - `share`: writes the first half of `/v/shared`, prints `ready` and waits
 //!   for `/go`; then writes the second half, makes `/v/written` and prints
 //!   `wrote`; or, a copy, whose changes all fail with `EROFS`, reads that
@@ -284,18 +285,21 @@ fn across() {
     check(n == BLOCK as isize, "the rest of the file");
     check(filled(&back, BLOCK), "its second half");
     check(read(file, &mut back) == 0, "the end of the file");
-    check(
-        pread(gone, &mut back, 0) == BLOCK as isize,
-        "the file removed",
-    );
-    check(filled(&back, BLOCK), "what it held");
+    let removed = pread(gone, &mut back, 0);
+    if removed != EIO {
+        check(removed == BLOCK as isize, "the file removed");
+        check(filled(&back, BLOCK), "what it held");
+    }
     check(
         open(c"across", 0) >= 0,
         "a name in the directory it works in",
     );
     check(open(c"gone", 0) == ENOENT, "no name of the file removed");
     check(fsync(file) == 0, "fsync");
-    print(b"across\n");
+    print(match removed {
+        EIO => b"loaded\n",
+        _ => b"across\n",
+    });
 }
 
 fn main() -> i32 {

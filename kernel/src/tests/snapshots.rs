@@ -29,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(names_with_no_room_to_decode_are_refused),
     ktest_case!(forged_socket_counts_are_refused_first),
     ktest_case!(forged_message_counts_are_refused_first),
+    ktest_case!(a_file_puts_no_page_in_the_kv_range),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -645,7 +646,8 @@ fn keeper_done(host: &mut Host, id: u32, base: &[u8]) -> (Snapshot, Vec<u64>) {
 /// saved with tracking, changes its read-only pages each way it can, and
 /// the diff rebuilt against the first save is the cell's memory, page for
 /// page. A page changed is not kept, and nothing else is: with nothing
-/// changed, a diff holds no read-only page.
+/// changed, a diff holds no read-only page. A page marked to be wiped
+/// (change `wiped-pages-are-never-clean`) is changed too.
 fn read_only_pages_changed_between_saves() {
     let cases: &[(&[u8], Resume, bool)] = &[
         (b"none", Resume::Eager, false),
@@ -657,6 +659,8 @@ fn read_only_pages_changed_between_saves() {
         (b"kernel", Resume::Eager, false),
         (b"wx", Resume::Eager, false),
         (b"file", Resume::Eager, false),
+        (b"wipe", Resume::Eager, true),
+        (b"wipe", Resume::Lazy, true),
     ];
     for &(mode, how, one) in cases {
         let mut host = Host::new();
@@ -815,12 +819,16 @@ fn a_file_of_holes_with_no_room_to_decode_is_refused() {
     let copy = bytes.clone();
     let read = short_of_frames(room(4), || host.read_snapshot(copy).err());
     assert_eq!(read, Some(FormatError::NoMemory));
-    let loaded = short_of_frames(room(6), || host.load_bundle(&bundle).is_ok());
+    let loaded = short_of_frames(room(6), || {
+        host.load_bundle(&bundle, &mut Binds::default()).is_ok()
+    });
     assert!(!loaded, "a bundle of it");
     assert_eq!(host.live(), 0, "nothing made");
     let read = short_of_frames(room(32), || host.read_snapshot(bytes).is_ok());
     assert!(read, "with room");
-    let ids = short_of_frames(room(40), || host.load_bundle(&bundle).ok());
+    let ids = short_of_frames(room(40), || {
+        host.load_bundle(&bundle, &mut Binds::default()).ok()
+    });
     assert!(host.kill(ids.expect("a bundle, with room")[0]));
     drop((host, bundle));
     assert_eq!(memory_balance(), before, "every frame back");
@@ -921,4 +929,82 @@ fn names_with_no_room_to_decode_are_refused() {
         inodes.extend_from_slice(&[0; 12]); // size, blocks
     }
     refused_with_no_room_for_inodes(1 + n as usize, &inodes);
+}
+
+/// `file` with a page of ones at the start of the KV range, sealed again.
+fn with_kv_page(file: &[u8]) -> Vec<u8> {
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
+    let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().expect("8 bytes"));
+    let ranges = usize::from(u16::from_le_bytes([file[14], file[15]]));
+    let (pages, threads) = (u32_at(16) as usize, u32_at(20) as usize);
+    // Its header, state, threads (107 words each) and ranges come first.
+    let records = 24 + 64 + threads * 107 * 8 + ranges * 16;
+    let data = records + pages * 24;
+    let virt = |i: usize| u64_at(records + i * 24);
+    let offset = |i: usize| u64_at(records + i * 24 + 8);
+    // The stack is above the range: some page follows it.
+    let next = (0..pages)
+        .find(|&i| virt(i) > rhizo_cell::KV_BASE)
+        .expect("a stack");
+    let at = data + offset(next) as usize;
+    let mut out = file[..records + next * 24].to_vec();
+    out[16..20].copy_from_slice(&(pages as u32 + 1).to_le_bytes());
+    // The stack's record, with its permissions, at the range's start.
+    let mut record = file[records + next * 24..][..24].to_vec();
+    record[..8].copy_from_slice(&rhizo_cell::KV_BASE.to_le_bytes());
+    record[16] = 0; // 4 KiB
+    out.extend_from_slice(&record);
+    for i in next..pages {
+        let mut record = file[records + i * 24..][..24].to_vec();
+        record[8..16].copy_from_slice(&(offset(i) + 4096).to_le_bytes());
+        out.extend_from_slice(&record);
+    }
+    out.extend_from_slice(&file[data..at]);
+    out.extend_from_slice(&[1; 4096]);
+    out.extend_from_slice(&file[at..file.len() - 4]);
+    let sum = crate::arch::mem::crc32c(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// Hostile (spec `snapshots`, "Pages in the KV range of a file"): a file
+/// without handles that holds a page in the range kept for a suspended
+/// cell's model KV. The cell does not have it, loaded eagerly, lazily or
+/// from a template, and takes the memory it takes without it.
+fn a_file_puts_no_page_in_the_kv_range() {
+    let crc = crate::arch::mem::crc32c;
+    let mut host = Host::new();
+    let id = spawn(&mut host, "peek", &[b"kv"]);
+    let snapshot = host.suspend(id).expect("suspend");
+    let plain = snapshot.export(&DirectMap, crc);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let forged = with_kv_page(&plain);
+    let load = |file: &[u8]| {
+        let mut s =
+            Snapshot::from_bytes(file.to_vec(), crate::arch::user::MACHINE, crc).expect("valid");
+        s.cap_quota(rhizo_cell::quota::Quota::DEFAULT); // as the control kernel does
+        s
+    };
+    assert_eq!(load(&forged).pages(), load(&plain).pages() + 1);
+    // Frames counted, and pages still in the file.
+    let mut taken = Vec::new();
+    for file in [&plain, &forged] {
+        for mode in [Resume::Eager, Resume::Lazy] {
+            let id = host.resume(load(file), mode, true, false).expect("resume");
+            taken.push((host.counted_frames(id), host.pending_pages(id)));
+            host.run(|_| false);
+            assert_eq!(ended(&host, id).0, Ending::Fault, "{mode:?}");
+        }
+        let template = host
+            .load_template(load(file))
+            .unwrap_or_else(|_| panic!("not loaded"));
+        let id = host
+            .spawn_from_template(template, true, false)
+            .expect("a copy");
+        host.run(|_| false);
+        assert_eq!(ended(&host, id).0, Ending::Fault, "a template's copy");
+        assert!(host.drop_template(template));
+    }
+    assert_eq!(taken[..2], taken[2..], "the page is counted");
 }

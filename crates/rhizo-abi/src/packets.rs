@@ -22,7 +22,7 @@ use crate::poll::{with_user_bytes, would_wait};
 use crate::sockets::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, Scatter, net_err};
 use alloc::vec::Vec;
 use rhizo_cap::limits::{MESSAGE_HANDLES_MAX, MESSAGE_MAX};
-use rhizo_cap::{Actor, Ask, Object, Recv, Rights};
+use rhizo_cap::{Actor, Ask, Grant, Object, Recv, Rights};
 use rhizo_fs::Kept;
 use rhizo_net::{Error as NetError, Family, Handle, Type};
 
@@ -211,7 +211,7 @@ enum Sent {
 /// `add-cell-hierarchy`: it acts for the cell that holds it).
 fn movable(net: &rhizo_net::Net, s: Handle) -> Option<(u32, u32, Rights)> {
     net.endpoint_of(s)
-        .filter(|&(e, _, _)| !net.serves(e ^ 1) && net.session(e ^ 1).is_none())
+        .filter(|&(e, _, _)| !net.serves(e ^ 1) && net.session_at(e ^ 1).is_none())
 }
 
 /// `sendmsg` with handles (`fds`, from [`read_rights`]) of the cell `cell`
@@ -559,13 +559,9 @@ fn target(
     label: &[u8],
     want: Rights,
 ) -> Result<u32, i64> {
-    let x = grants.get(g).ok_or(-EACCES)?;
+    let x = grants.entry(cell, label, g).ok_or(-EACCES)?;
     match x.object() {
-        Object::Cell(t)
-            if x.holder() == cell && x.label().as_bytes() == label && x.rights().contains(want) =>
-        {
-            Ok(t)
-        }
+        Object::Cell(t) if x.rights().contains(want) => Ok(t),
         _ => Err(-EACCES),
     }
 }
@@ -738,11 +734,8 @@ fn open_session<F, M, T, A: Frames, S: Services>(
     let mut created = false;
     let made = (|| {
         let hs = cx.net.handles().ok_or(-EACCES)?;
-        let x = hs.grants.get(g).ok_or(-EACCES)?;
-        if x.holder() != cell
-            || x.label().as_bytes() != label
-            || !x.rights().contains(Rights::INFER)
-        {
+        let x = hs.grants.entry(cell, label, g).ok_or(-EACCES)?;
+        if !x.rights().contains(Rights::INFER) {
             return Err(-EACCES);
         }
         let open = hs.net.sessions_of(g).count() as u64;
@@ -857,12 +850,8 @@ pub(crate) fn drop_entries<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, c
         return;
     };
     for (g, label) in dropped {
-        let accel = hs.grants.get(g).is_some_and(|x| {
-            matches!(x.object(), Object::Accel(_))
-                && x.holder() == cell
-                && x.label().as_bytes() == &label[..]
-        });
-        if accel || target(hs.grants, cell, g, &label, Rights::NONE).is_ok() {
+        let handle = |x: &Grant| matches!(x.object(), Object::Accel(_) | Object::Cell(_));
+        if hs.grants.entry(cell, &label, g).is_some_and(handle) {
             hs.net.forget_grant(g);
             let _ = hs.grants.unlink(cell, g);
         }

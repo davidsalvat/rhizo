@@ -60,14 +60,13 @@ use alloc::vec::Vec;
 /// the same byte at the end of `run`, design D6 of `add-cpu-profile`; 7:
 /// tracked and diff saves, design D5 of `diff-save`; 8: lists in parts,
 /// design D1 of `list-in-parts`; 9: `unwatch`, design D1 of
-/// `end-watches`).
-pub const VERSION: u8 = 9;
+/// `end-watches`; 10: signals from the host, the signal that ended a
+/// cell, design D9 of `add-signals`; 11: the key of the accelerator
+/// broker, design D2 of `authenticate-broker-link`).
+pub const VERSION: u8 = 11;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 8;
-/// The version that brought `unwatch` (change `end-watches`): a kernel
-/// of an older one keeps a watch until its cell ends.
-pub const UNWATCH_VERSION: u8 = 9;
+pub const PREVIOUS: u8 = 10;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -914,6 +913,18 @@ pub mod rights {
     pub const ACCEL: u16 = INFER | COMPUTE | STATS;
 }
 
+/// The key of the link between the kernel and its accelerator broker
+/// (version 11, design D2 of `authenticate-broker-link`). It prints no
+/// bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccelKey(pub [u8; 32]);
+
+impl core::fmt::Debug for AccelKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AccelKey")
+    }
+}
+
 /// What an accelerator handle may use, carved from what its accelerator
 /// was registered with (version 6, design D5 of `add-accelerators`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1142,6 +1153,17 @@ pub enum Request {
     /// End a cell and its whole subtree, whatever their policy for when a
     /// parent ends (version 4).
     KillTree(u32),
+    /// Send signal `sig` (1 to 64) to a cell, its process group (`group`,
+    /// what `attach` sends), or every live cell of its subtree (`tree`);
+    /// replies [`Body::Signaled`] (version 10, design D9 of
+    /// `add-signals`). A `kill` frame with one more byte: the signal in
+    /// its low seven bits, the group in bit 7.
+    Signal {
+        cell: u32,
+        sig: u8,
+        group: bool,
+        tree: bool,
+    },
     /// Suspend every running cell of a subtree (version 4); replies
     /// [`Body::Cells`], those suspended.
     SuspendTree(u32),
@@ -1288,12 +1310,14 @@ pub enum Request {
         index: Vec<Rule>,
     },
     /// Register accelerator `name`, served by the broker at the kernel's
-    /// `accel=`: the models it serves and the budget its handles are
-    /// carved from (version 6). Replies [`Body::None`].
+    /// `accel=`: the models it serves, the budget its handles are carved
+    /// from and the key the kernel and the broker prove to each other
+    /// (version 11). Replies [`Body::None`].
     Accel {
         name: Vec<u8>,
         models: Vec<[u8; 32]>,
         budget: AccelBudget,
+        key: AccelKey,
     },
     /// The accelerators and the handles on them; replies
     /// [`Body::Accels`] (version 6).
@@ -1327,8 +1351,7 @@ pub enum Request {
     /// and each asker may ask again. Replies [`Body::ModuleRequests`].
     ModuleRequests,
     /// End the watch of request `id` (an `output`, or a watching `run` or
-    /// `fork`) on `cells` (the current version only, design D1 of
-    /// `end-watches`): sent by the host's relay when its client is gone.
+    /// `fork`) on `cells` (version 9, design D1 of `end-watches`): sent by the host's relay when its client is gone.
     /// Cells that are gone, or outside a scoped request's subtree, are
     /// skipped. Replies `Done` with no body, listed or not.
     Unwatch { id: u32, cells: Vec<u32> },
@@ -1389,7 +1412,7 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (a listing in parts).
+    /// (an accelerator, which has a key since the current one).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         let current = match version {
             VERSION => true,
@@ -1445,6 +1468,17 @@ impl Request {
             }
             Request::Kill(cell) | Request::KillTree(cell) => {
                 w.u32(*cell).u8(matches!(self, Request::KillTree(_)) as u8);
+                kind::KILL
+            }
+            Request::Signal {
+                cell,
+                sig,
+                group,
+                tree,
+            } => {
+                w.u32(*cell)
+                    .u8(*tree as u8)
+                    .u8(sig & 0x7f | (*group as u8) << 7);
                 kind::KILL
             }
             Request::Output(cell) => {
@@ -1599,11 +1633,16 @@ impl Request {
                 name,
                 models,
                 budget,
+                key,
             } => {
+                if !current {
+                    return Err(Error::Version);
+                }
                 w.bytes(name).list(models, |w, m| {
                     w.0.extend_from_slice(m);
                 });
                 w.accel_budget(budget);
+                w.0.extend_from_slice(&key.0);
                 kind::ACCEL
             }
             Request::Accels => kind::ACCELS,
@@ -1632,9 +1671,6 @@ impl Request {
             }
             Request::ModuleRequests => kind::MODULE_REQUESTS,
             Request::Unwatch { id, cells } => {
-                if !current {
-                    return Err(Error::Version);
-                }
                 w.u32(*id).list(cells, |w, c| {
                     w.u32(*c);
                 });
@@ -1720,11 +1756,19 @@ impl Request {
                 watch: r.flag()?,
             },
             kind::KILL => {
-                let cell = r.u32()?;
-                if tree(r)? {
-                    Request::KillTree(cell)
-                } else {
-                    Request::Kill(cell)
+                let (cell, tree) = (r.u32()?, tree(r)?);
+                match r.0.first() {
+                    Some(&byte) => {
+                        r.u8()?;
+                        Request::Signal {
+                            cell,
+                            sig: byte & 0x7f,
+                            group: byte & 0x80 != 0,
+                            tree,
+                        }
+                    }
+                    _ if tree => Request::KillTree(cell),
+                    _ => Request::Kill(cell),
                 }
             }
             kind::OUTPUT => Request::Output(r.u32()?),
@@ -1898,6 +1942,7 @@ impl Request {
                 id: r.u32()?,
                 approve: r.flag()?,
             },
+            kind::ACCEL if !current => return Err(Error::Version),
             kind::ACCEL => Request::Accel {
                 name: r.bytes()?,
                 models: r.list(|r| {
@@ -1906,6 +1951,11 @@ impl Request {
                     Ok(m)
                 })?,
                 budget: r.accel_budget()?,
+                key: {
+                    let mut k = [0; 32];
+                    k.copy_from_slice(r.take(32)?);
+                    AccelKey(k)
+                },
             },
             kind::ACCELS => Request::Accels,
             kind::LOAD_MODULE => Request::LoadModule {
@@ -1928,7 +1978,7 @@ impl Request {
                 kill: r.flag()?,
             },
             kind::MODULE_REQUESTS => Request::ModuleRequests,
-            kind::UNWATCH if current => Request::Unwatch {
+            kind::UNWATCH => Request::Unwatch {
                 id: r.u32()?,
                 cells: r.list(Reader::u32)?,
             },
@@ -2066,6 +2116,13 @@ pub enum Body {
     Modules(Vec<ModuleInfo>),
     /// Lockfiles cells asked for modules with (version 6).
     ModuleRequests(Vec<ModuleRequest>),
+    /// What a signal from the host reached (version 10, design D9 of
+    /// `add-signals`): the cells it was posted to, and the suspended ones
+    /// that hold it until they are resumed.
+    Signaled {
+        sent: Vec<u32>,
+        pending: Vec<u32>,
+    },
     /// Part of a listing, the rows from a number on (version 8, design D1
     /// of `list-in-parts`): `body` has them.
     Part {
@@ -2202,6 +2259,14 @@ impl Body {
                 w.u8(12).u32(*next).u32(*end).u32(*left_out);
                 body.write(w);
             }
+            Body::Signaled { sent, pending } => {
+                w.u8(13);
+                for ids in [sent, pending] {
+                    w.list(ids, |w, id| {
+                        w.u32(*id);
+                    });
+                }
+            }
         }
     }
 
@@ -2324,6 +2389,10 @@ impl Body {
                     body: alloc::boxed::Box::new(body),
                 }
             }
+            13 => Body::Signaled {
+                sent: r.list(Reader::u32)?,
+                pending: r.list(Reader::u32)?,
+            },
             _ => return Err(Error::Malformed),
         })
     }
@@ -2344,8 +2413,13 @@ pub enum Message {
     },
     /// Output of a cell, for an `output` request.
     Output { cell: u32, data: Vec<u8> },
-    /// The cell of an `output` request ended.
-    Ended { cell: u32, state: State },
+    /// The cell of an `output` request ended; `signal`, the signal that
+    /// ended it, if one did (version 10: one more byte, never in 9).
+    Ended {
+        cell: u32,
+        state: State,
+        signal: Option<u8>,
+    },
     /// An audit record (version 4, identifier 0), sent unasked.
     Audit(audit::Record),
 }
@@ -2381,9 +2455,16 @@ impl Message {
                 w.u32(*cell).bytes(data);
                 kind::OUTPUT_DATA
             }
-            Message::Ended { cell, state } => {
+            Message::Ended {
+                cell,
+                state,
+                signal,
+            } => {
                 w.u32(*cell);
                 state.write(&mut w);
+                if let Some(sig) = *signal {
+                    w.u8(sig);
+                }
                 kind::ENDED
             }
             Message::Audit(record) => {
@@ -2437,6 +2518,10 @@ impl Message {
             kind::ENDED => Message::Ended {
                 cell: r.u32()?,
                 state: State::read(&mut r)?,
+                signal: match r.0.is_empty() {
+                    true => None,
+                    false => Some(r.u8()?),
+                },
             },
             kind::AUDIT => Message::Audit(audit::Record::read(&mut r)?),
             _ => return Err(Error::UnknownKind),

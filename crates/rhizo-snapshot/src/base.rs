@@ -128,6 +128,7 @@ impl Snapshot {
         }
         b.extend_from_slice(&self.bytes[data_start + data_len as usize..]);
         self.files = b.len() - (self.bytes.len() - self.files);
+        self.signals = b.len() - (self.bytes.len() - self.signals);
         self.tree = b.len() - (self.bytes.len() - self.tree);
         self.bytes = b;
         Ok(())
@@ -227,7 +228,7 @@ fn tree_section(file: &[u8], crc: Crc32c) -> Result<&[u8], FormatError> {
     if crc(b).to_le_bytes() != sum {
         return Err(FormatError::Checksum);
     }
-    let at = section_after(b, 3)?;
+    let at = section_after(b, 4)?;
     if b.len() < at + 8 || u64_at(b, at) != (b.len() - at - 8) as u64 {
         return Err(FormatError::Truncated);
     }
@@ -254,7 +255,7 @@ pub fn name_base(diff: &[u8], digest: &[u8; 64], crc: Crc32c) -> Result<Vec<u8>,
         return Err(FormatError::BadTree);
     }
     let mut b = diff[..diff.len() - CHECKSUM].to_vec();
-    let at = section_after(&b, 3)?;
+    let at = section_after(&b, 4)?;
     let mut tree = b.split_off(at);
     tree::add_base(&mut tree, digest);
     b.extend_from_slice(&tree);

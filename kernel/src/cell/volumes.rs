@@ -8,11 +8,11 @@
 //! back when it is dropped, wherever it had come to.
 //!
 //! An attached volume lists the requests it wants ([`Volume::next`]). The
-//! CPU of a cell whose call waits sends them at once, the boot CPU's poll
-//! the rest: it takes the answers, wakes the cells that hold the volume,
-//! and commits changes nobody waits for. A volume is attached by its first
-//! grant and detached after its last, once its changes are durable or its
-//! disk failed.
+//! CPU of a cell whose call waits sends those of its volumes at once, the
+//! boot CPU's poll the rest: it takes the answers, wakes the cells that
+//! hold the volume, and commits changes nobody waits for. A volume is
+//! attached by its first grant and detached after its last, once its
+//! changes are durable or its disk failed.
 //!
 //! Lock order: a cell's or the host's lock, the disk's, [`STORE`], a
 //! volume's. Nothing is sent to the disk with [`STORE`] taken. [`PARKED`]
@@ -21,11 +21,13 @@
 use super::*;
 use crate::disk;
 use alloc::string::String;
+use alloc::sync::Arc;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
 use rhizo_fs::store::{Op, Request};
 use rhizo_fs::{Fs, Lock, Parked, Tables, Volume};
+use rhizo_snapshot::{HandleKind, Handles};
 use rhizo_virtio::blk::{self, BLOCK, Done};
 
 /// Why a request on volumes failed. The store is then as it was, unless
@@ -51,6 +53,43 @@ pub enum VolumeError {
     },
     /// The grant was refused.
     Grant(rhizo_cap::Error),
+    /// A loaded cell recorded no volume under the label.
+    Unrecorded,
+    /// It is not the volume recorded.
+    Other,
+    /// Its last durable commit is `last`, before the one recorded.
+    Older {
+        recorded: u64,
+        last: u64,
+    },
+}
+
+/// The volume attached as `name`, for the cells loaded from bytes that
+/// recorded one under `label` (`rhizo load --bind-volume`, design D8 of
+/// `add-volumes`), with the rights recorded, or `read` alone without
+/// `write`.
+pub struct VolumeBind {
+    pub label: Vec<u8>,
+    pub name: Vec<u8>,
+    pub write: bool,
+}
+
+/// What the host binds to the labels that cells loaded from bytes recorded,
+/// and what came of it.
+#[derive(Default)]
+pub struct Binds<'a> {
+    pub accels: &'a [super::accel::AccelBind],
+    /// An accelerator handle refused, if one is: the cell has none of them,
+    /// and its sessions read as closed.
+    pub accel_refused: Option<rhizo_cap::Error>,
+    pub volumes: &'a [VolumeBind],
+    /// The label of a volume refused, if one is, and why: nothing is loaded.
+    pub volume_refused: Option<(Vec<u8>, VolumeError)>,
+    /// The names of the volumes that changed after the commit recorded.
+    pub newer: Vec<Vec<u8>>,
+    /// The numbers the members of the bundle being loaded had: signals keep
+    /// these senders (design D11 of `add-signals`).
+    pub members: Vec<u32>,
 }
 
 /// Frames set aside for a volume, less those it holds by now, until this is
@@ -94,8 +133,9 @@ impl Drop for Aside {
 
 /// The lock of a volume on disk. After each call on the volume it takes
 /// what the volume holds now out of what is set aside for it: its cache
-/// grows as cells read and write, on any CPU, and no byte counts twice.
-struct Spin(Global<(Tables, Aside)>);
+/// grows as cells read and write, on any CPU, and no byte counts twice. It
+/// also says whether the volume wants the disk ([`Attached::wants`]).
+struct Spin(Global<(Tables, Aside)>, Arc<AtomicBool>);
 
 impl Lock for Spin {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
@@ -103,6 +143,7 @@ impl Lock for Spin {
             f(t);
             aside.used(t.held());
             if t.wants_disk() {
+                self.1.store(true, Ordering::Relaxed);
                 disk::look();
             }
         });
@@ -120,6 +161,14 @@ struct Attached {
     frames: u64,
     /// Its live view, while cells hold it.
     view: Option<u32>,
+    /// Whether a call on it left something to ask for since the boot CPU
+    /// last asked: its poll passes over the rest.
+    wants: Arc<AtomicBool>,
+    /// When it is to be asked whatever its cells do, in ms.
+    due: Option<u64>,
+    /// How often the boot CPU asked it (tests).
+    #[cfg(feature = "ktest")]
+    asked: u64,
     /// Requests it gave that the disk has not answered, or that are being
     /// asked for or sent. It stays until there are none.
     out: usize,
@@ -319,7 +368,9 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                 say(&name, format_args!("last commit dropped ({commit})"));
             }
             let frames = aside.frames;
-            let lock = |t| -> Box<dyn Lock> { Box::new(Spin(Global::new((t, aside)))) };
+            let wants = Arc::new(AtomicBool::new(true));
+            let told = wants.clone();
+            let lock = |t| -> Box<dyn Lock> { Box::new(Spin(Global::new((t, aside)), told)) };
             let volume = attach.finish(lock).expect("all of it was read");
             volume.held(); // the first call: what it read comes out
             STORE.with(|s| {
@@ -331,6 +382,10 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                     volume,
                     frames,
                     view: None,
+                    wants,
+                    due: None,
+                    #[cfg(feature = "ktest")]
+                    asked: 0,
                     out: 0,
                     unsent: Vec::new(),
                     answered: false,
@@ -434,9 +489,12 @@ fn volume_answered(done: &Done<'_, DirectMap>, at: u64) {
 }
 
 /// Sends the disk what the attached volumes ask for at `now`, until it has
-/// no room or they ask for nothing more. Any CPU may: a volume gives a
-/// request that must come after others only once those are answered.
-pub(super) fn send(now: u64) {
+/// no room or they ask for nothing more: all of them, or those mounted in
+/// `held`, as what a volume asks for costs whoever asks it. Any CPU may: a
+/// volume gives a request that must come after others only once those are
+/// answered.
+pub(super) fn send(now: u64, held: Option<&Fs>) {
+    let now = now / 1_000_000;
     let mut asked = 0;
     loop {
         let next = STORE.with(|s| {
@@ -444,18 +502,39 @@ pub(super) fn send(now: u64) {
             if asked >= n {
                 return None;
             }
+            let mine = |a: &Attached| match held {
+                Some(fs) => fs.live_mount(&a.volume).is_some(),
+                None => {
+                    let due = a.due.is_some_and(|at| at <= now);
+                    due || !a.unsent.is_empty() || a.wants.load(Ordering::Relaxed)
+                }
+            };
+            while !mine(&s.attached[(s.first + asked) % n]) {
+                asked += 1;
+                if asked == n {
+                    return None;
+                }
+            }
             let a = &mut s.attached[(s.first + asked) % n];
             let unsent = a.unsent.pop();
             a.out += usize::from(unsent.is_none());
-            Some((a.number, a.volume.clone(), unsent))
+            if held.is_none() {
+                // Before it is asked: a call after that says so again.
+                a.wants.store(false, Ordering::Relaxed);
+                #[cfg(feature = "ktest")]
+                (a.asked += 1);
+            }
+            Some((a.number, a.volume.clone(), a.wants.clone(), unsent))
         });
-        let Some((number, volume, unsent)) = next else {
+        let Some((number, volume, wants, unsent)) = next else {
             return;
         };
-        let Some(request) = unsent.or_else(|| volume.next(now / 1_000_000)) else {
+        let Some(request) = unsent.or_else(|| volume.next(now)) else {
+            let due = held.is_none().then(|| volume.due(now).map(|ms| now + ms));
             drop(volume);
             let leaving = change(number, |a| {
                 a.out -= 1;
+                a.due = due.unwrap_or(a.due);
                 a.leaving.is_some()
             });
             if leaving == Some(true) {
@@ -468,7 +547,7 @@ pub(super) fn send(now: u64) {
         };
         let at = u64::from(number) << 32 | u64::from(request.tag);
         match submit(&request.op, volume_answered, at) {
-            Ok(_) => {}
+            Ok(_) => wants.store(true, Ordering::Relaxed), // it may have more
             Err(blk::Refused::Busy) => {
                 drop(volume);
                 STORE.with(|s| {
@@ -561,8 +640,18 @@ pub(super) fn disk_looked(live: &mut Live) {
 
 /// What suspended cells have open on volumes: their files stay whatever
 /// their names do (design D8). A cell's go as it is resumed, as it ends, and
-/// those on a volume with its grant.
-static PARKED: Global<Vec<(u32, Parked)>> = Global::new(Vec::new());
+/// those on a volume with its grant. In the order of the cells' identifiers,
+/// so that a grant that goes with thousands of copies finds each at once; an
+/// entry taken stays, empty, until half of them are.
+static PARKED: Global<Entries> = Global::new(Entries {
+    cells: Vec::new(),
+    empty: 0,
+});
+
+struct Entries {
+    cells: Vec<(u32, Option<Parked>)>,
+    empty: usize,
+}
 
 /// Before `live`, which has volumes, is suspended: counts what it has open
 /// on them against its memory and makes room for it in [`PARKED`]. `false`,
@@ -572,7 +661,7 @@ pub(super) fn may_park(live: &Live) -> bool {
     if !live.frames.charge(cost) {
         return false;
     }
-    let room = PARKED.with(|p| p.try_reserve(1).is_ok());
+    let room = PARKED.with(|p| p.cells.try_reserve(1).is_ok());
     if !room {
         live.frames.credit(cost);
     }
@@ -584,14 +673,31 @@ pub(super) fn may_park(live: &Live) -> bool {
 pub(super) fn park(id: u32, fs: &mut Fs) {
     let parked = fs.park();
     if !parked.is_empty() {
-        PARKED.with(|p| p.push((id, parked)));
+        put_parked(id, parked);
     }
+}
+
+/// In its place, which may still be there: there is room for one more.
+fn put_parked(id: u32, parked: Parked) {
+    PARKED.with(|p| match p.cells.binary_search_by_key(&id, |x| x.0) {
+        Ok(at) => {
+            p.cells[at].1 = Some(parked);
+            p.empty -= 1;
+        }
+        Err(at) => p.cells.insert(at, (id, Some(parked))),
+    });
 }
 
 fn take_parked(id: u32) -> Option<Parked> {
     PARKED.with(|p| {
-        let at = p.iter().position(|x| x.0 == id)?;
-        Some(p.swap_remove(at).1)
+        let at = p.cells.binary_search_by_key(&id, |x| x.0).ok()?;
+        let parked = p.cells[at].1.take()?;
+        p.empty += 1;
+        if p.empty * 2 > p.cells.len() {
+            p.cells.retain(|x| x.1.is_some());
+            p.empty = 0;
+        }
+        Some(parked)
     })
 }
 
@@ -607,7 +713,7 @@ pub(super) fn close_parked(id: u32, volume: &Volume) {
     if let Some(mut parked) = take_parked(id) {
         parked.close(volume);
         if !parked.is_empty() {
-            PARKED.with(|p| p.push((id, parked))); // where it was: room for it
+            put_parked(id, parked); // where it was: room for it
         }
     }
 }
@@ -763,7 +869,13 @@ impl Host {
             STORE.with(|s| s.result = Some(over));
             news = true;
         }
-        send(now);
+        #[cfg(feature = "ktest")]
+        let held = SENDS_HELD.load(Ordering::Relaxed);
+        #[cfg(not(feature = "ktest"))]
+        let held = false;
+        if !held {
+            send(now, None);
+        }
         while let Some((number, view)) = STORE.with(|s| {
             let a = s.attached.iter_mut().find(|a| a.answered)?;
             a.answered = false;
@@ -793,11 +905,26 @@ impl Host {
     /// Grants attached volume `to.name` as [`grant_volume`](Self::grant_volume)
     /// says.
     fn grant_attached(&mut self, to: &Receiver) -> Result<u32, VolumeError> {
+        let (v, _) = Self::view_on(&to.name).inspect_err(|e| {
+            if matches!(e, VolumeError::Grant(_)) {
+                self.leave_unheld(&to.name); // no number for its view
+            }
+        })?;
+        let granted = self.grant_view(v, to.cell, &to.at, to.write, &to.label);
+        granted.map_err(|e| {
+            self.leave_unheld(&to.name);
+            VolumeError::Grant(e)
+        })
+    }
+
+    /// The live view of attached volume `name`, numbered if it has none, and
+    /// the volume, which is no longer about to go.
+    fn view_on(name: &[u8]) -> Result<(u32, Volume), VolumeError> {
         let (volume, view, leaving) = STORE.with(|s| {
-            let a = s.attached.iter().find(|a| a.name == to.name);
-            let a = a.expect("attached, by this CPU alone");
-            (a.volume.clone(), a.view, a.leaving.is_some())
-        });
+            let a = s.attached.iter().find(|a| a.name == name);
+            let a = a.ok_or(VolumeError::Attached(false))?;
+            Ok((a.volume.clone(), a.view, a.leaving.is_some()))
+        })?;
         if volume.durable().is_err() {
             // It goes with its last grant; attached again it works.
             return Err(match leaving {
@@ -805,20 +932,121 @@ impl Host {
                 false => VolumeError::Disk,
             });
         }
-        let v = view.unwrap_or_else(|| number_view(volume.clone(), 0, true));
+        let v = match view {
+            Some(v) => v,
+            None => {
+                let v = view_number().ok_or(VolumeError::Grant(rhizo_cap::Error::NoMemory))?;
+                enter_view(v, volume.clone(), 0, true);
+                v
+            }
+        };
         STORE.with(|s| {
             let a = s.attached.iter_mut().find(|a| a.volume.same(&volume));
             let a = a.expect("still attached");
             (a.view, a.leaving) = (Some(v), None);
         });
-        let granted = self.grant_view(v, to.cell, &to.at, to.write, &to.label);
-        granted.map_err(|e| {
-            let object = rhizo_cap::Object::View(v);
-            if !self.with_handles(|_, _, grants| grants.on(object).next().is_some()) {
-                self.end_view(v, None);
+        Ok((v, volume))
+    }
+
+    /// Detaches volume `name`, if it is attached and no cell holds it.
+    fn leave_unheld(&mut self, name: &[u8]) {
+        let attached = STORE.with(|s| {
+            let a = s.attached.iter().find(|a| a.name == name)?;
+            a.leaving.is_none().then(|| (a.volume.clone(), a.view))
+        });
+        match attached {
+            Some((_, Some(v))) => {
+                let object = rhizo_cap::Object::View(v);
+                if !self.with_handles(|_, _, grants| grants.on(object).next().is_some()) {
+                    self.end_view(v, None);
+                }
             }
-            VolumeError::Grant(e)
-        })
+            Some((volume, None)) => leave(&volume),
+            None => {}
+        }
+    }
+
+    /// Whether each label that `binds` gives a volume is recorded in one of
+    /// `loaded`, the handles of the cells to load; else says which is not.
+    pub(super) fn volumes_recorded(loaded: &[Handles], binds: &mut Binds<'_>) -> bool {
+        let records = loaded.iter().flat_map(|h| &h.handles);
+        let missing = binds.volumes.iter().find(|b| {
+            !records.clone().any(|r| {
+                matches!(r.kind, HandleKind::Volume { .. }) && r.label.as_bytes() == b.label
+            })
+        });
+        binds.volume_refused = missing.map(|b| (b.label.clone(), VolumeError::Unrecorded));
+        missing.is_none()
+    }
+
+    /// Grants cell `id`, loaded from bytes and not yet run, the volumes that
+    /// `binds` give the labels among `records`, mounted in its files `fs`
+    /// where they were and what was open there open again. `false`, saying
+    /// why in `binds`, once one is refused: the cell is then to go.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn bind_volumes(
+        &mut self,
+        id: u32,
+        fs: &mut Fs,
+        records: &[rhizo_snapshot::Handle],
+        binds: &mut Binds<'_>,
+    ) -> bool {
+        for r in records {
+            let HandleKind::Volume { id: of, commit } = r.kind else {
+                continue;
+            };
+            let bind = binds.volumes.iter().find(|b| b.label == r.label.as_bytes());
+            let Some(b) = bind else { continue };
+            match self.bind_volume(id, fs, r, (of, commit), b) {
+                Ok(true) if !binds.newer.contains(&b.name) => binds.newer.push(b.name.clone()),
+                Ok(_) => {}
+                Err(e) => {
+                    binds.volume_refused = Some((b.label.clone(), e));
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Grants cell `id` with files `fs` the volume `b` gives for `record`,
+    /// of volume `of` at `commit`; whether it changed after that commit.
+    fn bind_volume(
+        &mut self,
+        id: u32,
+        fs: &mut Fs,
+        record: &rhizo_snapshot::Handle,
+        (of, commit): ([u8; 16], u64),
+        b: &VolumeBind,
+    ) -> Result<bool, VolumeError> {
+        let (v, volume) = Self::view_on(&b.name)?;
+        let last = volume.durable().map_err(|_| VolumeError::Disk)?;
+        let (now, made) = volume.stored().expect("a volume on disk");
+        if now != of {
+            return Err(VolumeError::Other);
+        }
+        if last < commit {
+            return Err(VolumeError::Older {
+                recorded: commit,
+                last,
+            });
+        }
+        let write = b.write && record.rights.contains(rhizo_cap::Rights::WRITE);
+        self.view_grant(v, id, write, &b.label)
+            .map_err(VolumeError::Grant)?;
+        let at = record.socket.expect("a view's record has one") as usize;
+        fs.attach(at, &volume, write)
+            .map_err(|e| VolumeError::Grant(super::views::refused(e)))?;
+        Ok(made > commit)
+    }
+
+    /// Cells were not loaded: detaches the volumes of `binds` that no cell
+    /// holds.
+    pub(super) fn unbind_volumes(&mut self, binds: &Binds<'_>) {
+        for b in binds.volumes {
+            self.leave_unheld(&b.name);
+        }
     }
 
     /// The disk answered live view `v`'s volume: the threads of the cells
@@ -865,9 +1093,44 @@ impl Host {
 
 /// In how many milliseconds from `now` a volume is to be asked again.
 fn due(now: u64) -> Option<u64> {
-    let volume = |i: usize| STORE.with(|s| Some(s.attached.get(i)?.volume.clone()));
-    let due = (0..).map_while(volume);
-    due.filter_map(|v| v.due(now / 1_000_000)).min()
+    let now = now / 1_000_000;
+    STORE.with(|s| {
+        let due = |a: &Attached| match a.wants.load(Ordering::Relaxed) {
+            true => Some(0),
+            false => a.due.map(|at| at.saturating_sub(now)),
+        };
+        s.attached.iter().filter_map(due).min()
+    })
+}
+
+/// The boot CPU's poll sends nothing for volumes (tests).
+#[cfg(feature = "ktest")]
+static SENDS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Leaves what volumes ask for to the calls that wait for it, while `hold`
+/// (tests).
+#[cfg(feature = "ktest")]
+pub fn hold_volume_sends(hold: bool) {
+    SENDS_HELD.store(hold, Ordering::Relaxed);
+}
+
+/// Whether a commit of attached volume `name` is under way (tests).
+#[cfg(feature = "ktest")]
+pub fn volume_commits(name: &[u8]) -> bool {
+    let volume = STORE.with(|s| {
+        let a = s.attached.iter().find(|a| a.name == name);
+        a.expect("attached").volume.clone()
+    });
+    volume.is_committing()
+}
+
+/// How often the boot CPU asked attached volume `name` for requests (tests).
+#[cfg(feature = "ktest")]
+pub fn volume_asked(name: &[u8]) -> u64 {
+    STORE.with(|s| {
+        let a = s.attached.iter().find(|a| a.name == name);
+        a.expect("attached").asked
+    })
 }
 
 /// Whether an attached volume has changes that are not durable yet.

@@ -13,6 +13,7 @@ use super::*;
 use rhizo_cap::{AccelBudget, Actor, Ask, Error as CapError, Label, Limits, Object, Rights};
 use rhizo_control::cell::{CellReply, CellRequest, Ref, kernel};
 use rhizo_fs::{Kept, Place};
+use rhizo_hal::index;
 
 pub(super) const ENOENT: u16 = 2;
 pub(super) const EBADF: u16 = 9;
@@ -234,6 +235,10 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
+        // Ends found in the middle of another change of the tree come first
+        // (`Host::gather`), here and before each request: a cell that knows
+        // of an end asks with the budget it gave back.
+        self.settle();
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
         if signals::NOTICES.load(Ordering::Relaxed) {
@@ -249,6 +254,7 @@ impl Host {
         };
         let mut served = 0;
         while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            self.settle();
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
@@ -264,7 +270,18 @@ impl Host {
                         }
                         continue;
                     }
-                    Err(e) => (id, Err(e), Vec::new()),
+                    Err(e) => {
+                        // An add its policy refuses has its own record, which
+                        // names the module.
+                        let told = matches!(request, CellRequest::Add(_))
+                            && asked.rights & request.right() != 0;
+                        if e == EACCES && !told {
+                            let detail = alloc::format!("{} refused: EACCES", request.name());
+                            let kind = crate::audit::Kind::Tree;
+                            crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
+                        }
+                        (id, Err(e), Vec::new())
+                    }
                 },
             };
             let frame = match reply {
@@ -394,7 +411,7 @@ impl Host {
     pub(super) fn named(&mut self, asked: &rhizo_net::Request, r: &Ref) -> Result<u32, u16> {
         match r {
             Ref::Sent(i) => {
-                let h = asked.handles[usize::from(*i)];
+                let h = *index::get(&asked.handles, usize::from(*i)).ok_or(EBADF)?;
                 self.with_handles(|net, _, _| net.endpoint_of(h).map(|(_, g, _)| g))
                     .ok_or(EBADF)
             }
@@ -408,14 +425,10 @@ impl Host {
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
-                // The entry outlives its grant, whose number another
-                // cell's grant may have taken since.
                 let held = self.with_handles(|_, _, grants| {
-                    grants.get(g).is_some_and(|x| {
-                        matches!(x.object(), Object::Cell(_))
-                            && x.holder() == asked.cell
-                            && *x.label() == l
-                    })
+                    grants
+                        .entry(asked.cell, l.as_bytes(), g)
+                        .is_some_and(|x| matches!(x.object(), Object::Cell(_)))
                 });
                 if held { Ok(g) } else { Err(EACCES) }
             }

@@ -50,7 +50,12 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     xtask::arch::select(up.arch);
     let vmm = vmm_of(up)?;
     let opts = xtask::vmm::RunOptions {
-        broker: up.accelerator.is_some(),
+        // For as long as this process, which serves one VM.
+        broker: up
+            .accelerator
+            .as_ref()
+            .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
+        pin: up.pin,
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())
@@ -61,10 +66,13 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     if vm.protocol != VERSION && vm.protocol != PREVIOUS {
         return Err(crate::client::upgrade(vm.protocol)); // dropping the VM ends it
     }
+    // Before the kernel's hello no cell exists: all of this text is the
+    // kernel's own. What comes after is never looked at for this.
+    let unseen = crate::hostcheck::unseen(&vm.console);
     let _ = console.write_all(&std::mem::take(&mut vm.console));
     // The deny floor, before any client can start a cell (design D7 of
     // `add-cell-hierarchy`).
-    let floor = up.floor.floor(vmm)?;
+    let floor = up.floor.floor(vmm, &crate::floor::own_addresses()?)?;
     let floor = match vm.call(&floor.request())?.0 {
         Message::Done { .. } => Some(floor),
         other => return Err(format!("the kernel refused the deny floor: {other:?}")),
@@ -96,10 +104,13 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         boot_ms,
         protocol: Some(vm.protocol),
         floor,
+        unseen,
+        pinned: up.pin,
+        production: up.production,
     }
     .write(dir)?;
     let relay = Arc::new(Relay {
-        watches: Mutex::new(Watches::new(vm.protocol)),
+        watches: Mutex::new(Watches::new()),
         clients: Mutex::new(HashMap::new()),
         next: AtomicU64::new(1),
         kernel: vm.writer(),
@@ -280,7 +291,7 @@ mod tests {
     fn relay() -> (Arc<Relay>, Receiver<Frame>) {
         let (tx, requests) = channel();
         let relay = Relay {
-            watches: Mutex::new(Watches::new(VERSION)),
+            watches: Mutex::new(Watches::new()),
             clients: Mutex::default(),
             next: AtomicU64::new(1),
             kernel: Writer::new(Box::new(Kernel(tx, Decoder::new()))),
@@ -378,6 +389,7 @@ mod tests {
         let ended = Message::Ended {
             cell: CELL,
             state: State::Exited(0),
+            signal: None,
         };
         let mut frames = pieces(PIECES, watch);
         frames.push(frame(&ended, watch));

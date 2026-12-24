@@ -77,6 +77,15 @@ const GDT: [u64; 7] = [
     0x00af_fa00_0000_ffff,
 ];
 
+// Every segment a cell can load starts at 0: `prepare_entry` relies on it.
+const _: () = {
+    let mut i = 0;
+    while i < GDT.len() {
+        assert!(GDT[i] & 0xff00_00ff_ffff_0000 == 0, "a segment with a base");
+        i += 1;
+    }
+};
+
 /// A CPU's GDT and TSS: each CPU needs its own TSS (its stacks, and the
 /// busy bit of its descriptor). Zero until the CPU loads them (so they
 /// cost no image space).
@@ -177,6 +186,16 @@ impl PerCpu {
         self.user_cr3
             .store(cr3, core::sync::atomic::Ordering::Relaxed);
     }
+
+    /// [`set_user_cr3`](Self::set_user_cr3), and whether it was another.
+    #[cfg(feature = "cells")]
+    pub(super) fn replace_user_cr3(&self, cr3: u64) -> bool {
+        let other = self.user_cr3.load(core::sync::atomic::Ordering::Relaxed) != cr3;
+        if other {
+            self.set_user_cr3(cr3);
+        }
+        other
+    }
 }
 
 /// The number of the CPU running this code.
@@ -243,7 +262,7 @@ fn load_gdt_and_tss(stack_top: u64, trap_top: u64) {
     // SAFETY: the GDT is static and well-formed (same code/data selectors as
     // the boot GDT), so reloading CS through a far return and the data
     // segments keeps executing the same code; the TSS descriptor points to a
-    // static TSS.
+    // static TSS; a null LDT is always valid, and nothing uses one.
     unsafe {
         asm!(
             "lgdt [{ptr}]",
@@ -260,6 +279,10 @@ fn load_gdt_and_tss(stack_top: u64, trap_top: u64) {
             "mov ds, {tmp:x}",
             "mov es, {tmp:x}",
             "ltr {tss:x}",
+            // No local descriptor table: a CPU starts with one of 64 KiB at
+            // address 0, where a cell can map memory and write descriptors
+            // of its own (change `null-local-table`).
+            "lldt {tmp:x}",
             ptr = in(reg) &pointer,
             code = const KERNEL_CODE as u64,
             tmp = out(reg) _,
@@ -510,18 +533,23 @@ pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
     load_idt();
     // SAFETY: enabling SYSCALL and pointing it at the entry stub below; the
     // selectors match the GDT, and SFMASK clears IF, DF, TF and AC on entry.
+    // The kernel's own GS base is in the other register.
     unsafe {
         wrmsr(EFER, rdmsr(EFER) | 1);
         wrmsr(STAR, (SYSRET_BASE << 48) | ((KERNEL_CODE as u64) << 32));
         wrmsr(LSTAR, rhizo_syscall_entry as *const () as u64);
         wrmsr(SFMASK, 0x4_7700);
+        // The GS base cells run with (`SWAPGS` puts it in place): 0, as a
+        // CPU starts, so that a cell never runs on one left by the VMM.
+        wrmsr(KERNEL_GS_BASE, 0);
     }
 }
 
-const EFER: u32 = 0xC000_0080;
+pub(super) const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
 const SFMASK: u32 = 0xC000_0084;
+const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// # Safety
 /// `msr` must exist on this CPU.

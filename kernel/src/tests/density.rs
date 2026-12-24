@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(parked_cells_give_their_memory_back),
     ktest_case!(freed_blocks_are_reported_once),
     ktest_case!(a_reported_block_is_allocated_again),
+    ktest_case!(blocks_freed_before_quiet_are_reported),
     ktest_case!(allocations_wait_for_a_report),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
@@ -34,11 +35,14 @@ pub(super) const ALL: &[TestCase] = &[
 /// Memory that is not leaked: frames free in the allocator plus frames the
 /// kernel heap holds (it keeps some small-object pages for reuse), and
 /// the heap's live allocations; measured with no image kept loaded (spec
-/// `cells`, image cache: those frames are the kernel's until dropped) and
-/// no connection through the card still closing ([`settle_wire`]).
+/// `cells`, image cache: those frames are the kernel's until dropped), the
+/// file system cells without files share already built (once, on first
+/// use: its allocations are the kernel's from then on) and no connection
+/// through the card still closing ([`settle_wire`]).
 pub(super) fn memory_balance() -> (u64, usize) {
     settle_wire();
     crate::cell::drop_images();
+    drop(crate::cell::no_files());
     (free_or_in_heap(), crate::heap::stats().live)
 }
 
@@ -130,10 +134,12 @@ fn a_thousand_idle_cells() {
                     .expect("fork")
             })
             .collect();
-        // Each child runs once, into its sleep (one more step would wait an
-        // hour for the first to wake).
-        for _ in 0..N {
-            host.step();
+        // Each child runs into its sleep, even if preempted on the way (a
+        // loaded host; once all sleep, a step would wait an hour).
+        for &id in &ids {
+            while !host.asleep(id) {
+                host.step();
+            }
         }
         assert_eq!(host.live(), N);
         let per_cell = (before - memory::free_bytes()) / N as u64;
@@ -254,12 +260,8 @@ fn a_wake_before_the_sleep_is_kept() {
     }
     // Before or at its yield: runnable, not asleep.
     assert!(host.wake(id));
-    // At most its yield, then its sleep of an hour, which ends at once.
-    for _ in 0..2 {
-        if host.finished(id).is_none() {
-            host.step();
-        }
-    }
+    // Its yield, then its sleep of an hour, which ends at once.
+    run_to_end(&mut host, &[id]);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "ready\nwoken\n".into()));
 }
 
@@ -318,12 +320,8 @@ fn a_wait_on_descriptors_keeps_no_time() {
         .expect("fork");
     let woken = waiting(&mut host);
     assert!(host.wake(woken));
-    // A slice each: the call made again, `timed out`, the exit.
-    for _ in 0..4 {
-        if host.finished(child).is_none() || host.finished(woken).is_none() {
-            host.step();
-        }
-    }
+    // The call made again, `timed out`, the exit.
+    run_to_end(&mut host, &[child, woken]);
     // The fork's output starts after the template's `ready`.
     assert_eq!(ended(&host, child), (Ending::Exit(0), "timed out\n".into()));
     assert_eq!(
@@ -395,11 +393,7 @@ fn a_template_travels_as_bytes() {
     let copies: Vec<u32> = (0..2)
         .map(|_| host.spawn_from_template(loaded, true, false).expect("copy"))
         .collect();
-    for _ in 0..6 {
-        if copies.iter().any(|&c| host.finished(c).is_none()) {
-            host.step();
-        }
-    }
+    run_to_end(&mut host, &copies);
     for c in copies {
         assert_eq!(ended(&host, c), (Ending::Exit(0), "timed out\n".into()));
     }
@@ -408,17 +402,39 @@ fn a_template_travels_as_bytes() {
     assert_eq!(memory_balance(), before, "every frame back");
 }
 
+/// Runs the host until every cell of `ids` has ended, 10 s at most: steps
+/// end with their slice, which can come before a cell's wait on a loaded
+/// host, so no count of them is enough; a cell left asleep for an hour
+/// fails the test instead of hanging it.
+fn run_to_end(host: &mut Host, ids: &[u32]) {
+    let by = crate::cell::now_ns() + 10_000_000_000;
+    host.run_until(by, |h| ids.iter().all(|&id| h.finished(id).is_some()));
+    for &id in ids {
+        assert!(host.finished(id).is_some(), "cell {id} did not end in 10 s");
+    }
+}
+
 /// Parks cell `id` as soon as it waits (change `park-idle-cells`),
-/// stepping the host until then.
-fn park_when_waiting(host: &mut Host, id: u32) {
+/// stepping the host until then: a step ends with its slice, which can
+/// come before the wait on a loaded host. Returns the free memory right
+/// before and right after the `park` that took it.
+fn park_when_waiting(host: &mut Host, id: u32) -> (u64, u64) {
     for _ in 0..100 {
+        let live = memory::free_bytes();
         if host.park(id) {
+            let parked = memory::free_bytes();
             assert!(host.is_parked(id));
-            return;
+            return (live, parked);
         }
         host.step();
     }
-    panic!("cell {id} never waited");
+    panic!(
+        "cell {id} never waited: waits {}, asleep {}, parked {}, ended {:?}",
+        host.waits(id),
+        host.asleep(id),
+        host.is_parked(id),
+        host.finished(id).map(|f| f.ending)
+    );
 }
 
 /// Spec `snapshots`, "A running cell is not parked": neither a cell with a
@@ -685,14 +701,9 @@ fn parked_cells_give_their_memory_back() {
                     .expect("fork")
             })
             .collect();
-        // Each runs once, into its sleep.
-        for _ in &ids {
-            host.step();
-        }
         for &id in &ids {
-            let live = memory::free_bytes();
-            assert!(host.park(id), "an idle copy waits");
-            assert!(memory::free_bytes() > live, "parking frees its tables");
+            let (live, parked) = park_when_waiting(&mut host, id);
+            assert!(parked > live, "parking frees its tables");
         }
         assert!(host.kill(ids[0]), "a parked cell killed");
         // The others end with the host, still parked.
@@ -720,24 +731,56 @@ fn freed_blocks_are_reported_once() {
         crate::balloon::present(),
         "xtask gives every VM a balloon device with page reporting"
     );
-    crate::balloon::report(); // what earlier tests freed
-    let before = memory_balance();
-    ballast_runs(b"8");
-    let first = crate::balloon::report();
-    assert!(first >= 4, "{first} blocks reported, its 4 at least");
-    assert_eq!(crate::balloon::report(), 0, "each reported once");
-    assert_eq!(memory_balance(), before, "reported blocks are free again");
+    // No report of the kernel's own takes the blocks first.
+    crate::balloon::paused(|| {
+        crate::balloon::report(); // what earlier tests freed
+        let before = memory_balance();
+        ballast_runs(b"8");
+        let first = crate::balloon::report();
+        assert!(first >= 4, "{first} blocks reported, its 4 at least");
+        assert_eq!(crate::balloon::report(), 0, "each reported once");
+        assert_eq!(memory_balance(), before, "reported blocks are free again");
+    });
 }
 
 /// Frames of reported blocks are handed out again: a cell writes and
 /// reads back 8 MiB in them, and they are reportable again once it ends.
 fn a_reported_block_is_allocated_again() {
+    // No report of the kernel's own takes the blocks first.
+    crate::balloon::paused(|| {
+        ballast_runs(b"8");
+        assert!(crate::balloon::report() >= 4);
+        // The lowest free frames go first: the blocks just reported.
+        ballast_runs(b"8");
+        let again = crate::balloon::report();
+        assert!(again >= 4, "{again} blocks reportable again");
+    });
+}
+
+/// Spec `physical-memory`, free blocks reported to the host: the 8 MiB a
+/// cell wrote, below what starts a report as frames are freed, are
+/// reported with no explicit call once the VM goes quiet but for a cell
+/// that frees a page every 200 ms, within a few seconds (task 2.7 of
+/// `park-idle-cells`).
+fn blocks_freed_before_quiet_are_reported() {
+    crate::balloon::report(); // what earlier tests freed
     ballast_runs(b"8");
-    assert!(crate::balloon::report() >= 4);
-    // The lowest free frames go first: the blocks just reported.
-    ballast_runs(b"8");
-    let again = crate::balloon::report();
-    assert!(again >= 4, "{again} blocks reportable again");
+    let before = crate::balloon::reported();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[b"beat"]);
+    let start = crate::cell::now_ns();
+    host.run_until(start + 10_000_000_000, |_| {
+        crate::balloon::reported() >= before + 4
+    });
+    let (reported, took) = (
+        crate::balloon::reported() - before,
+        crate::cell::now_ns() - start,
+    );
+    assert!(
+        reported >= 4,
+        "{reported} blocks reported in {took} ns, its 4 at least"
+    );
+    assert!(host.kill(id));
 }
 
 /// Spec `physical-memory`, "Frames under report count as coming back":
@@ -764,22 +807,25 @@ fn allocations_wait_for_a_report() {
     if crate::smp::count() == 1 {
         return;
     }
-    // What one report of 64 MiB of blocks takes, rounds of 32 at most:
-    // the longest a waiter can wait while the device answers.
-    crate::balloon::report();
-    ballast_runs(b"64");
-    let start = crate::cell::now_ns();
-    let blocks = crate::balloon::report();
-    let us = (crate::cell::now_ns() - start) / 1000;
-    let line = alloc::format!("{blocks} blocks reported in {us} us\n");
-    arch::console::BootConsole.write_bytes(line.as_bytes());
-    ballast_runs(b"64"); // free blocks to hold
-    HELD.store(u64::MAX, Ordering::Relaxed);
-    crate::smp::post(1, hold, 0);
-    while HELD.load(Ordering::Acquire) == u64::MAX {
-        core::hint::spin_loop();
-    }
-    let held = HELD.load(Ordering::Relaxed);
+    // No report of the kernel's own takes the blocks before the hold.
+    let held = crate::balloon::paused(|| {
+        // What one report of 64 MiB of blocks takes, rounds of 32 at most:
+        // the longest a waiter can wait while the device answers.
+        crate::balloon::report();
+        ballast_runs(b"64");
+        let start = crate::cell::now_ns();
+        let blocks = crate::balloon::report();
+        let us = (crate::cell::now_ns() - start) / 1000;
+        let line = alloc::format!("{blocks} blocks reported in {us} us\n");
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+        ballast_runs(b"64"); // free blocks to hold
+        HELD.store(u64::MAX, Ordering::Relaxed);
+        crate::smp::post(1, hold, 0);
+        while HELD.load(Ordering::Acquire) == u64::MAX {
+            core::hint::spin_loop();
+        }
+        HELD.load(Ordering::Relaxed)
+    });
     // Everything free set aside, and a little more: short of frames until
     // a round is back, even for what is set aside.
     let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);

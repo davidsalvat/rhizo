@@ -38,11 +38,20 @@ fn capture<F: EntryFormat>(
     mem: &mut FakePhysicalMemory,
     frames: &mut CountingFrames,
 ) -> Snapshot {
+    capture_with::<F>(c, &WxRanges::default(), mem, frames)
+}
+
+fn capture_with<F: EntryFormat>(
+    c: &Cell,
+    wx: &WxRanges,
+    mem: &mut FakePhysicalMemory,
+    frames: &mut CountingFrames,
+) -> Snapshot {
     Snapshot::capture::<F>(
         Machine::Aarch64,
         c,
         &[],
-        &WxRanges::default(),
+        wx,
         &Fs::new(),
         &[],
         &Handles::default(),
@@ -87,7 +96,7 @@ fn clean(snap: &Snapshot) -> Vec<bool> {
 /// the host makes it before a load (design D2 of `diff-save`).
 fn named(diff: &[u8]) -> Vec<u8> {
     let mut b = diff[..diff.len() - CHECKSUM].to_vec();
-    let at = section_after(&b, 3).unwrap();
+    let at = section_after(&b, 4).unwrap();
     let mut tree = b.split_off(at);
     tree::add_base(&mut tree, &DIGEST);
     b.extend_from_slice(&tree);
@@ -351,6 +360,55 @@ fn tracked_saves_diff_x86_64() {
     tracked_saves_diff::<X86_64>();
 }
 
+/// Spec `snapshots`, "A saved page marked to be wiped" (change
+/// `wiped-pages-are-never-clean`), on both encodings and page sizes: a
+/// page saved with tracking, then marked `MADV_WIPEONFORK` and not
+/// written, reads zeros from the diff rebuilt against that save, as from a
+/// whole save of the same snapshot; the pages not marked are still the
+/// base's.
+fn a_page_wiped_after_a_tracked_save_reads_zeros<F: EntryFormat>(at: u64, size: u64) {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let c = cell::<F>(&mut mem, &mut frames);
+    let pt = PageTable::<F>::from_root(c.root);
+    rhizo_cell::memory::copy_to(&pt, &mut mem, at, b"secret").unwrap();
+    let mut snap = capture::<F>(&c, &mut mem, &mut frames);
+    let first = snap.export_tracked(&mem, crc32c, Some(7), None);
+    let r = restored::<F>(&mut snap, &mut mem, &mut frames);
+    let mut wx = WxRanges::default();
+    wx.wipe(at, at + size).unwrap();
+    let mut snap = capture_with::<F>(&r, &wx, &mut mem, &mut frames);
+    let whole = snap.export(&mem, crc32c);
+    let diff = snap.export_tracked(&mem, crc32c, Some(8), Some(7));
+    let left_out = whole.len() - diff.len();
+    let diff = name_base(&diff, &DIGEST, crc32c).unwrap();
+    for file in [whole, rebuild(&diff, &first, crc32c).unwrap()] {
+        let mut loaded = Snapshot::from_bytes(file, Machine::Aarch64, crc32c).unwrap();
+        let l = restored::<F>(&mut loaded, &mut mem, &mut frames);
+        let mut seen = alloc::vec![1; size as usize];
+        let pt = PageTable::<F>::from_root(l.root);
+        rhizo_cell::memory::copy_from(&pt, &mem, at, &mut seen).unwrap();
+        assert!(
+            seen.iter().all(|&b| b == 0),
+            "{at:#x} holds {:?}",
+            &seen[..6]
+        );
+    }
+    let others = (2 << 20) + 5 * 0x1000 - size as usize;
+    assert_eq!(left_out, others, "every other page is the base's");
+}
+
+#[test]
+fn a_small_page_wiped_after_a_tracked_save_reads_zeros() {
+    a_page_wiped_after_a_tracked_save_reads_zeros::<Aarch64>(DATA, 0x1000);
+    a_page_wiped_after_a_tracked_save_reads_zeros::<X86_64>(DATA, 0x1000);
+}
+
+#[test]
+fn a_large_page_wiped_after_a_tracked_save_reads_zeros() {
+    a_page_wiped_after_a_tracked_save_reads_zeros::<Aarch64>(BIG, 2 << 20);
+    a_page_wiped_after_a_tracked_save_reads_zeros::<X86_64>(BIG, 2 << 20);
+}
+
 /// Spec `snapshots`, "Untracked cells": a cell never saved with tracking
 /// has no clean page and no id, before and after a resume.
 #[test]
@@ -404,20 +462,23 @@ fn ids_are_written_in_place() {
 
 /// Spec `snapshots`, "Upgrade from 18" (design D4 of `diff-save`): a file
 /// a version-18 kernel wrote, recorded in `tests/data`, upgrades to bytes
-/// that differ only in the version and the `ids` part, zeros, before the
-/// `cpu` part; upgraded it reads with no export id and no base. Read
+/// that differ only in the version, the `ids` part, zeros, before the
+/// `cpu` part, and the empty signals section of version 22; upgraded it reads with no export id and no base. Read
 /// directly it is refused, being older than the previous version (D20).
 #[test]
 fn version_18_file_upgrades() {
     let v18 = include_bytes!("../tests/data/version-18.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v18[8..12].try_into().unwrap()), 18);
     let up = upgrade(v18.clone(), crc32c).unwrap();
-    let (old, new) = (&v18[..v18.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
+    let (old, new) = (
+        &v18[..v18.len() - CHECKSUM],
+        super::cpu_tests::without_signals(&up),
+    );
     assert_eq!(new.len(), old.len() + tree::IDS);
     assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), VERSION);
     let at = section_after(old, 3).unwrap();
     assert_eq!(new[12..at], old[12..at]);
-    assert_eq!(u64_at(new, at), u64_at(old, at) + tree::IDS as u64);
+    assert_eq!(u64_at(&new, at), u64_at(old, at) + tree::IDS as u64);
     let cpu = old.len() - tree::CPU;
     assert_eq!(new[at + 8..cpu], old[at + 8..cpu]);
     assert_eq!(new[cpu..cpu + tree::IDS], [0; tree::IDS]);
@@ -433,4 +494,41 @@ fn version_18_file_upgrades() {
     let mut bad = v18;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
+}
+
+/// Should a cell have a 2 MiB page that wipe ranges cover in part, which
+/// nothing makes (change `wiped-parts-stay-split`), its snapshot holds
+/// zeros in them and the page's bytes around them.
+fn a_large_page_wiped_in_part_keeps_the_rest<F: EntryFormat>() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let c = cell::<F>(&mut mem, &mut frames);
+    let pt = PageTable::<F>::from_root(c.root);
+    let parts: Vec<u64> = (0..512).map(|i| BIG + i * 0x1000).collect();
+    for &at in &parts {
+        rhizo_cell::memory::copy_to(&pt, &mut mem, at, b"mine").unwrap();
+    }
+    let mut wx = WxRanges::default();
+    // its start, two inside, and its last part.
+    let wiped = [(0, 1), (3, 4), (6, 9), (511, 512)];
+    for (s, e) in wiped {
+        wx.wipe(BIG + s * 0x1000, BIG + e * 0x1000).unwrap();
+    }
+    let mut snap = capture_with::<F>(&c, &wx, &mut mem, &mut frames);
+    let copy = PageTable::<F>::from_root(restored::<F>(&mut snap, &mut mem, &mut frames).root);
+    for (i, &at) in (0u64..).zip(&parts) {
+        let mut seen = [9; 4];
+        rhizo_cell::memory::copy_from(&copy, &mem, at, &mut seen).unwrap();
+        let zero = wiped.iter().any(|&(s, e)| (s..e).contains(&i));
+        assert_eq!(seen, if zero { [0; 4] } else { *b"mine" }, "part {i}");
+    }
+}
+
+#[test]
+fn a_large_page_wiped_in_part_keeps_the_rest_aarch64() {
+    a_large_page_wiped_in_part_keeps_the_rest::<Aarch64>();
+}
+
+#[test]
+fn a_large_page_wiped_in_part_keeps_the_rest_x86_64() {
+    a_large_page_wiped_in_part_keeps_the_rest::<X86_64>();
 }

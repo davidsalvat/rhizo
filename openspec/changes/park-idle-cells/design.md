@@ -308,19 +308,40 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   is one pass over the bitmap per report. The explicit report
   (`balloon::report`, which `density.returned_bytes` and the tests call)
   still takes every touched block.
-- Limit: memory that stays free is given back one period later only
-  while cells keep freeing. Outside tests only `report_if_due` runs, so
-  memory freed as the last thing before the VM goes quiet stays backed
-  by the host, not returned, until another 16 MiB is freed, perhaps
-  never; first built,
-  it was reported at that same teardown. That is the case parking and
-  ending cells on a quiet machine is for, and `density.returned_bytes`
-  cannot show it. Task 2.7 closes it before 3.2: a CPU about to idle
-  ends the period, and a later idle look after about a second with
-  nothing freed since reports, the time coming in through the idle
-  loop's deadlines (rule 2), so that a benchmark's pause between rounds
-  is not enough. It waits apart because the idle loop is in
-  `kernel/src/cell/sched.rs`, held by another change.
+- Limit, as first written: memory that stays free is given back one
+  period later only while cells keep freeing, so memory freed as the
+  last thing before the VM goes quiet would stay backed by the host
+  until another 16 MiB is freed, perhaps never. Task 2.7 closes it:
+  - a CPU about to idle with a block freed since the last period starts
+    a period and takes a deadline one second later (`balloon::idle`,
+    from the idle loop's `wait`, with the time passed in, rule 2);
+  - when it ends, the blocks free over the whole period are reported,
+    whatever was freed meanwhile: `take_aged` already leaves out a block
+    freed again, which is the case of a benchmark's rounds. A cell that
+    frees a page now and then (a heartbeat) holds back only its blocks;
+  - one report of at most `REPORT_MAX` blocks per look, the CPU looking
+    for work between two: after a large cell ends, a cell that becomes
+    ready waits for one report, not for all. The state stays "due"
+    while blocks are left, another CPU reports, or `ROOM` stops it;
+  - the next period starts once none is left;
+  - the report is not punctual. A CPU woken for something else within
+    4 s of the period's end (`SLACK_NS`) looks then. Only one that
+    nothing wakes so soon sets its timer, for the end of that slack.
+    With the period's own timer, `laptop.idle_wakeups_per_s` went from
+    1.0 to 2.0 to 2.5 (bench run 51299563238), since its agents free at
+    each beat. Now a heartbeat costs no wake-up, and a machine with
+    nothing to do gets one more in all, after the last frame freed. A
+    report comes at most about 5 s after the frames were freed;
+  - one CPU answers for a period: the first to ask arms its timer, and
+    the others keep their own wakes, so CPUs that nothing wakes do not
+    each wake for a report already made. Limit: if that CPU stays busy,
+    the report waits until any CPU looks;
+  - the decision is plain data in `rhizo_mm::quiet` (`Quiet::look`,
+    `start`, `reported`), the time and the CPU passed in, tested on the
+    host in every order. The kernel keeps it under one lock, so the end
+    of a period, the next start and which CPU answers never interleave;
+  - a VM with nothing freed never wakes for it (no timer), and one
+    without the device pays one load.
 
 **Short of frames during a report.** The blocks under report are out
 of the allocator for as long as the device takes to use them. Another
@@ -376,15 +397,29 @@ reports nothing and behaves as today.
 - `density.returned_bytes` per VMM, with KVM: the VMM's proportional set
   size (PSS) read from `/proc/PID/smaps_rollup`, as `add-vm-comparison`
   D10 reads it, in two states:
-  - after 1,000 idle forks have run and ended, before the report;
-  - after `balloon::report` and the device's answer.
+  - with 1,000 idle forks live, each run into its sleep, after a report
+    of every free block made before they were forked;
+  - after they ended, `balloon::report` and the device's answer.
 - The metric is the drop. Target: at least 90 % of the memory those
   forks touched.
+- Why live, not "after they ended, before the report", as first
+  written: the reports made as frames are freed and when the VM goes
+  quiet run during the kills, and would hide part of what is given back.
+  Why the report before the forks: what earlier benchmarks freed would
+  otherwise go out in the same report and count, so the drop could pass
+  what the forks took. `xtask` says so when it does.
+- It runs last in the benchmarks' first pass: after its full report, a
+  later benchmark would make the host back its memory again within its
+  timings.
 - Under QEMU TCG it is measured too, but not gated: emulation backs
   memory the same way, but the host is noisier.
 - The cost of a report, `cell.report_insns` (icount), is gated so that
   reporting stays off the hot paths: nothing is reported while the
-  threshold is not reached.
+  threshold is not reached. The icount runs have no balloon device, so
+  it counts the report's own work without it (decided by the
+  coordinator): 8 large pages freed, then 8 blocks taken out of the
+  allocator and given back (`balloon::report_work`). It leaves out the
+  queue and the device's exit.
 
 **As implemented in task 2.3.**
 - Queues. The statistics queue is negotiated when offered, as Linux

@@ -284,9 +284,9 @@ CPUs.
 - **Resume.** The new meter takes over the record. The root table comes
   from the cell's own limit. Every page mapped again counts, shared or not:
   today a shared one does not.
-- **`Lazy::finish`** lifts the limit while it restores the rest, which
-  drops what is set aside and promises it again unchecked. It will restore
-  past the limit without touching the limit.
+- **Pages still in the snapshot** count from the resume on (change
+  `count-restored-cells`): `Lazy::finish` no longer lifts the limit while it
+  restores the rest.
 - **`unshare_live`** (a move into another domain) makes private copies with
   the pot's frames and the cell's own limit, and leaves the pot.
 

@@ -3,20 +3,27 @@
 //! independent ones with `--twice`, install a lockfile through the package
 //! proxy this command runs; the first is frozen and saved as an unsigned
 //! module file whose manifest records the lockfile's and the installed
-//! tree's digests.
+//! tree's digests. The host computes the tree's from the saved files, and
+//! refuses a build whose warm-up changed any (change
+//! `host-computes-tree-digest`).
 
 use crate::client::Client;
 use crate::module::{self, Manifest, ModuleFile, Toml, Value};
 use crate::proxy::{Config, Lock, Proxy};
+use crate::review;
+use crate::screen;
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use xtask::vmm::Vmm;
 
 /// Where the lockfile is in a builder's files.
 const LOCK: &str = "/build/lock.txt";
+/// Most bytes of a line a builder prints.
+const LINE_MAX: usize = 64 << 10;
 /// The time `SOURCE_DATE_EPOCH` fixes: 1980-01-01, the first a wheel's zip
 /// entries can hold.
 const EPOCH: &str = "315532800";
@@ -44,6 +51,17 @@ fn listen_address(rule: &rhizo_control::Rule, vmm: Vmm) -> SocketAddr {
         Vmm::Firecracker | Vmm::CloudHypervisor => Ipv4Addr::from(rule.addr),
     };
     SocketAddr::from((ip, rule.lo))
+}
+
+/// The snapshot of `cell`, suspended or a template, kept in memory.
+fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
+    let (bytes, _) = crate::receive(client, |host| Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    })?;
+    Ok(bytes)
 }
 
 /// The manifest of a module built from `lock` (its bytes) into a tree of
@@ -111,33 +129,50 @@ fn start(
 }
 
 /// Reads builder `id`'s output (watched as `watch`), shown with `tag`
-/// unless it is `None`, until it prints `end`: the digest its `tree` line
-/// gave, if any.
+/// unless it is `None`, until it prints `end`: an error once `deadline`
+/// passed, or if it prints a line longer than [`LINE_MAX`].
 pub fn until(
     client: &mut Client,
     id: u32,
     watch: u32,
     tag: Option<&str>,
     end: &str,
-) -> Result<Option<String>, String> {
-    let (mut partial, mut tree, mut last) = (Vec::new(), None, String::new());
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    let (mut partial, mut last) = (Vec::new(), String::new());
     loop {
-        match client.next()? {
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("builder {id} took too long before `{end}`: {last}"));
+            }
+            client.wait_at_most(Some(left))?;
+        }
+        let next = match client.next() {
+            // The deadline passed: the next turn says so.
+            Err(_) if deadline.is_some_and(|d| d <= Instant::now()) => continue,
+            next => next?,
+        };
+        match next {
             (w, Message::Output { data, .. }) if w == watch => {
                 partial.extend_from_slice(&data);
                 while let Some(at) = partial.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = partial.drain(..=at).collect();
                     let line = String::from_utf8_lossy(&line).trim_end().to_string();
                     if let Some(tag) = tag {
-                        println!("[{tag}] {}", crate::shown(line.as_bytes()));
-                    }
-                    if let Some(d) = line.strip_prefix("tree ") {
-                        tree = Some(d.to_string());
+                        let line = crate::shown(line.as_bytes());
+                        println!(
+                            "{}",
+                            screen::line(Some(&format!("[{tag}]")), &line, screen::stdout())
+                        );
                     }
                     if line == end {
-                        return Ok(tree);
+                        return client.wait_at_most(None);
                     }
                     last = line;
+                }
+                if partial.len() > LINE_MAX {
+                    return Err(format!("builder {id} prints a line over {LINE_MAX} bytes"));
                 }
             }
             (w, Message::Ended { .. }) if w == watch => {
@@ -168,71 +203,80 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let vmm = Vmm::parse(&client.info.vmm)?;
     // Every builder's domain goes, whatever happens.
     let builders = Unfinished::new(dir);
+    let config = Config::load()?;
+    let build_time = config.build_time;
     let proxy = Proxy::start(
-        Config::load()?,
+        config,
         listen_address(&index[0], vmm),
         &dir.0.join("proxy"),
         &crate::audit::dir(&dir.0),
         o.offline,
     )
     .map_err(|e| format!("module build: the package proxy: {e}"))?;
+    let arch = client.info.arch.clone();
     let guest = &index[0];
     let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
     let egress = Egress::Rules(index.clone());
-    let (mut template, mut trees) = (0, Vec::new());
+    let mut module: Option<(Vec<u8>, String)> = None;
     for n in 1..=if o.twice { 2 } else { 1 } {
         let tag = format!("builder {n}");
+        let deadline = Some(Instant::now() + build_time);
         let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
         let url = format!("http://{at}/{token}/simple/");
         let started = builders.start(|| start(&mut client, &egress, o, &lock, &url));
+        // Its files once it installed, before any code of the packages
+        // runs: it waits for its token to die, so it is suspended first
+        // (`end` below fails if the token died before, of old age).
+        // This save holds the token: it is never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
-            Ok((
-                id,
-                watch,
-                until(&mut client, id, watch, Some(&tag), "ready")?,
-            ))
+            until(&mut client, id, watch, Some(&tag), "ready", deadline)?;
+            client.call(&Request::Suspend(id))?;
+            let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
+            Ok((id, watch, review::contents(&mut files)?))
         });
         // Its token dies once it is ready, or failed (design D5).
         let ended = proxy.end(&token);
-        let (id, watch, tree) = ready?;
+        let (id, watch, installed) = match (ready, &ended) {
+            // A builder whose proxy failed says only that nobody answers.
+            (Err(e), Err(why)) => return Err(format!("{e}; {why}")),
+            (ready, _) => ready?,
+        };
         ended?;
-        let tree = tree.ok_or_else(|| format!("builder {id} printed no tree digest"))?;
-        println!("[rhizo] {tag}: cell {id}, tree {tree}");
-        // Frozen where it prints `warm`: its token is dead and its
-        // warm-up done (design D5).
-        until(&mut client, id, watch, Some(&tag), "warm")?;
-        if n == 1 {
-            client.call(&Request::Freeze(id))?;
-            template = id;
+        // Resumed it is no builder: its warm-up has no network.
+        client.call(&Request::Resume(id))?;
+        until(&mut client, id, watch, Some(&tag), "warm", deadline)?;
+        client.call(&Request::Freeze(id))?;
+        let snapshot = save(&mut client, id)?;
+        let mut files = review::snapshot_files(&snapshot, &arch)?;
+        let changed = review::changed(&installed, &review::contents(&mut files)?);
+        if !changed.is_empty() {
+            return Err(format!(
+                "{tag}: its warm-up changed files: {}; nothing written",
+                changed.join(", ")
+            ));
         }
-        trees.push(tree);
+        let tree = review::tree_digest(&mut files)?;
+        screen::say(&format!("{tag}: cell {id}, tree {tree}"));
+        match &module {
+            None => module = Some((snapshot, tree)),
+            Some((_, first)) if *first != tree => {
+                return Err(format!(
+                    "the two builds differ: tree {first} and tree {tree}; nothing written"
+                ));
+            }
+            Some(_) => {}
+        }
     }
-    if trees.iter().any(|t| *t != trees[0]) {
-        return Err(format!(
-            "the two builds differ: tree {} and tree {}; nothing written",
-            trees[0], trees[1]
-        ));
-    }
-    let (snapshot, _) = crate::receive(&mut client, |host| Request::Save {
-        cell: template,
-        host,
-        track: false,
-        since: None,
-    })?;
-    let manifest = manifest(o, &client.info.arch, &lock, &trees[0])?;
+    let (snapshot, tree) = module.expect("one build at least");
+    let manifest = manifest(o, &arch, &lock, &tree)?;
     let file = file_name(&o.out, &o.name, &o.version);
     let bytes = ModuleFile::build(&snapshot, &manifest);
-    let tmp = file.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &file))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    crate::private::write(&file, &bytes)?;
     println!(
-        "built {} ({} bytes, tree {}, {} build{}), unsigned: review it with `rhizo module review`",
+        "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
         file.display(),
         bytes.len(),
-        trees[0],
-        trees.len(),
-        if trees.len() == 2 { "s equal" } else { "" }
+        if o.twice { "2 builds equal" } else { "1 build" }
     );
     Ok(())
 }
@@ -240,6 +284,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn built_manifests_record_the_build() {
@@ -289,6 +334,54 @@ mod tests {
         .doc
         .encode();
         assert!(one.contains("builds = 1") && !one.contains("warm_up"));
+    }
+
+    /// A builder that prints a line without end, or nothing at all, ends the
+    /// wait.
+    #[test]
+    fn a_builder_is_not_waited_for_without_bound() {
+        use std::io::{Read, Write};
+        let wait = |line: Option<usize>, time: Duration| {
+            let dir = Dir(std::env::temp_dir().join(format!(
+                "rhizo-until-{}-{}",
+                line.is_some(),
+                std::process::id()
+            )));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
+            let info = format!("{info}protocol={}\n", rhizo_control::VERSION);
+            crate::state::Info::decode(&info)
+                .unwrap()
+                .write(&dir)
+                .unwrap();
+            let vm = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+            let mut client = Client::connect(&dir).unwrap();
+            let (mut kernel, _) = vm.accept().unwrap();
+            let printing = std::thread::spawn(move || {
+                let output = Message::Output {
+                    cell: 7,
+                    data: vec![b'x'; 1000],
+                };
+                let output = output.encode(3);
+                for _ in 0..line.unwrap_or(0) / 1000 {
+                    if kernel.write_all(&output).is_err() {
+                        return;
+                    }
+                }
+                let _ = kernel.read(&mut [0]);
+            });
+            let deadline = Some(Instant::now() + time);
+            let e = until(&mut client, 7, 3, None, "ready", deadline).unwrap_err();
+            drop(client);
+            printing.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir.0);
+            e
+        };
+        let e = wait(Some(4 * LINE_MAX), Duration::from_secs(60));
+        assert!(e.contains("a line over"), "{e}");
+        let e = wait(None, Duration::from_millis(100));
+        assert!(e.contains("took too long before `ready`"), "{e}");
     }
 
     #[test]

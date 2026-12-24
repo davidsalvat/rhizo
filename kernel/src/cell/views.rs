@@ -61,14 +61,14 @@ struct View {
     stored: bool,
 }
 
-/// The live views with grants on them, and the number the next takes.
+/// The live views with grants on them, and the last number given.
 struct Views {
-    next: u32,
+    last: u32,
     live: Vec<View>,
 }
 
 static VIEWS: Global<Views> = Global::new(Views {
-    next: 0,
+    last: 0,
     live: Vec::new(),
 });
 
@@ -82,19 +82,33 @@ pub(super) fn stored(v: u32) -> bool {
     VIEWS.with(|t| t.live.iter().any(|x| x.id == v && x.stored))
 }
 
-/// Numbers a live view of `volume`, with `room` bytes set aside by its
+/// A number no live view had in this boot; `None` once they run out. Grants
+/// name a view by it, so one used twice would give the holder of a view the
+/// files of another (change `never-renumber-a-view`).
+pub(super) fn view_number() -> Option<u32> {
+    VIEWS.with(|t| {
+        t.last = t.last.checked_add(1)?;
+        Some(t.last)
+    })
+}
+
+/// Makes `last` the last number given; returns what it was.
+#[cfg(feature = "ktest")]
+pub fn set_last_view(last: u32) -> u32 {
+    VIEWS.with(|t| core::mem::replace(&mut t.last, last))
+}
+
+/// Enters live view `id` of `volume`, with `room` bytes set aside by its
 /// owner, or on disk (`stored`).
-pub(super) fn number_view(volume: Volume, room: u64, stored: bool) -> u32 {
+pub(super) fn enter_view(id: u32, volume: Volume, room: u64, stored: bool) {
     VIEWS.with(|t| {
         SHARED.store(true, Ordering::Relaxed);
-        t.next += 1;
         t.live.push(View {
-            id: t.next,
+            id,
             volume,
             room,
             stored,
         });
-        t.next
     })
 }
 
@@ -128,7 +142,7 @@ fn is_owner(x: &rhizo_cap::Grant) -> bool {
 }
 
 /// The grant table's answer for a refusal of the files.
-fn refused(e: rhizo_fs::Error) -> CapError {
+pub(super) fn refused(e: rhizo_fs::Error) -> CapError {
     match e {
         rhizo_fs::Error::NotFound => CapError::NotFound,
         rhizo_fs::Error::Exists => CapError::Exists,
@@ -202,6 +216,9 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn share_view(&mut self, owner: u32, path: &[u8], room: u64) -> Result<u32, CapError> {
+        // Taken first, and left unused if the view has one: past here
+        // nothing is undone for lack of it.
+        let v = view_number().ok_or(CapError::NoMemory)?;
         let volume = self
             .with_live(owner, |l| {
                 if !l.frames.charge(room) {
@@ -219,7 +236,7 @@ impl Host {
             return Ok(v);
         }
         volume.set_limit(volume.charged().saturating_add(room));
-        let v = number_view(volume, room, false);
+        enter_view(v, volume, room, false);
         let ask = Ask {
             rights: Rights::READ.union(Rights::WRITE),
             holder: owner,
@@ -254,34 +271,8 @@ impl Host {
         write: bool,
         label: &[u8],
     ) -> Result<u32, CapError> {
-        let label = Label::new(label)?;
-        if label.as_bytes().is_empty() {
-            return Err(CapError::Invalid);
-        }
         let volume = volume(view).ok_or(CapError::NotFound)?;
-        let rights = match write {
-            true => Rights::READ.union(Rights::WRITE),
-            false => Rights::READ,
-        };
-        let object = Object::View(view);
-        let (g, owners) = self.with_handles(|net, tree, grants| {
-            if grants.held_by(receiver).any(|(_, x)| x.object() == object) {
-                return Err(CapError::Exists);
-            }
-            let ask = Ask {
-                rights,
-                holder: receiver,
-                label,
-                ..Ask::default()
-            };
-            let g = grants.grant(tree, net.channels(), Actor::Host, object, ask)?;
-            let owners: Vec<u32> = grants
-                .on(object)
-                .filter(|(_, x)| is_owner(x))
-                .map(|(_, x)| x.holder())
-                .collect();
-            Ok((g, owners))
-        })?;
+        let (g, owners) = self.view_grant(view, receiver, write, label)?;
         let mounted = self.with_live(receiver, |l| {
             l.fs.mount_live(at, &volume, write)?;
             l.cell.exposed = true;
@@ -300,6 +291,44 @@ impl Host {
             }
         }
         Ok(g)
+    }
+
+    /// The grant of [`grant_view`](Self::grant_view), nothing mounted, and
+    /// the owners of `view`.
+    pub(super) fn view_grant(
+        &mut self,
+        view: u32,
+        receiver: u32,
+        write: bool,
+        label: &[u8],
+    ) -> Result<(u32, Vec<u32>), CapError> {
+        let label = Label::new(label)?;
+        if label.as_bytes().is_empty() {
+            return Err(CapError::Invalid);
+        }
+        let rights = match write {
+            true => Rights::READ.union(Rights::WRITE),
+            false => Rights::READ,
+        };
+        let object = Object::View(view);
+        self.with_handles(|net, tree, grants| {
+            if grants.held_by(receiver).any(|(_, x)| x.object() == object) {
+                return Err(CapError::Exists);
+            }
+            let ask = Ask {
+                rights,
+                holder: receiver,
+                label,
+                ..Ask::default()
+            };
+            let g = grants.grant(tree, net.channels(), Actor::Host, object, ask)?;
+            let owners: Vec<u32> = grants
+                .on(object)
+                .filter(|(_, x)| is_owner(x))
+                .map(|(_, x)| x.holder())
+                .collect();
+            Ok((g, owners))
+        })
     }
 
     /// Grants on live views went (revoked, or their holder left): each
@@ -411,7 +440,7 @@ impl Host {
             volumes::leave(&volume);
         }
         if let Some(owner) = owner {
-            self.with_live(owner, |l| l.frames.credit(room));
+            self.credit(owner, room);
         }
     }
 
@@ -472,13 +501,13 @@ impl Host {
             .collect();
         let boot = net.boot();
         let mut dropped = Vec::new();
-        for (g, v, rights, label) in held {
+        for (g, v, own, label) in held {
             // Its own grant, or the template's it derives from: a cell
             // holds one on a view at most.
             let (of, rights) = grants
                 .held_by(origin)
                 .find(|(_, x)| x.object() == Object::View(v))
-                .map_or((g, rights), |(of, x)| (of, x.rights()));
+                .map_or((g, own), |(of, x)| (of, x.rights()));
             let at = records.iter().find(|r| {
                 r.kind.is_view()
                     && r.rights == rights
@@ -487,7 +516,10 @@ impl Host {
             });
             let volume = volumes.iter().find(|w| w.0 == v).map(|w| &w.1);
             let back = match (at.and_then(|r| r.socket), volume) {
-                (Some(at), Some(volume)) => fs.attach(at as usize, volume).is_ok(),
+                (Some(at), Some(volume)) => {
+                    let write = own.contains(Rights::WRITE);
+                    fs.attach(at as usize, volume, write).is_ok()
+                }
                 _ => false,
             };
             if !back && grants.unlink(id, g).is_ok() {
@@ -513,7 +545,6 @@ impl Host {
         let dropped = self.with_handles(|net, _, grants| {
             Self::views_back(net, grants, &volumes, of, &records, &mut live.fs)
         });
-        live.fs.only_read_volumes();
         if !dropped.is_empty() {
             self.views_gone(&dropped);
         }

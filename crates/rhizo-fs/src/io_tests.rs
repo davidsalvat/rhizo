@@ -106,7 +106,11 @@ fn event_counters_add_and_drain() {
 #[test]
 fn handle_descriptors_name_a_label_and_hold_nothing_else() {
     let mut fs = Fs::new();
-    assert!(!fs.holds_handle_fds());
+    let encoded = |fs: &Fs| {
+        let mut b = Vec::new();
+        fs.encode(&mut b);
+        b
+    };
     let h = fs.handle_fd(b"peer", true).unwrap();
     assert_eq!(fs.kind(h), Ok(Kind::Handle));
     assert_eq!(fs.handle_label(h), Ok(&b"peer"[..]));
@@ -114,12 +118,12 @@ fn handle_descriptors_name_a_label_and_hold_nothing_else() {
     assert_eq!(fs.cloexec(h, None), Ok(true));
     assert_eq!(fs.poll(h, &no_socket), Ok(0));
     assert_eq!(fs.handle_label(1), Err(Error::BadFd), "not a handle's");
-    assert!(fs.holds_handle_fds());
     let d = fs.dup(h, 0, false, false).unwrap();
+    assert!(encoded(&fs).windows(4).any(|w| w == b"peer"));
     fs.close(h).unwrap();
     assert_eq!(fs.handle_label(d), Ok(&b"peer"[..]), "its duplicate");
     fs.close(d).unwrap();
-    assert!(!fs.holds_handle_fds(), "gone with its last descriptor");
+    assert!(!encoded(&fs).windows(4).any(|w| w == b"peer"), "gone");
 }
 
 #[test]
@@ -192,6 +196,31 @@ fn socket_descriptors_hand_back_released_handles() {
     assert!(!fs.has_released());
     let other = fs.socket_fd(1, false, false).unwrap();
     assert_eq!(fs.fstat(other).unwrap().unwrap().kind, Kind::Socket);
+}
+
+/// Change `socket-numbers-per-cell`: a socket's inode number does not say
+/// which socket of the kernel it is; it is the same through every
+/// descriptor of it, another socket's is not, and it stays when the
+/// kernel's number changes (a resume, a fork).
+#[test]
+fn socket_numbers_are_the_cells_own() {
+    let ino = |fs: &Fs, fd| fs.fstat(fd).unwrap().unwrap().ino;
+    let cell = |first: u32| {
+        let mut fs = Fs::new();
+        let a = fs.socket_fd(first, false, false).unwrap();
+        let b = fs.socket_fd(first + 7, false, false).unwrap();
+        let copy = fs.dup(a, 0, false, false).unwrap();
+        assert_eq!(ino(&fs, a), ino(&fs, copy));
+        assert_ne!(ino(&fs, a), ino(&fs, b));
+        let before = (ino(&fs, a), ino(&fs, b));
+        fs.map_sockets(|h| h + 100);
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let back = Fs::decode(&bytes).unwrap();
+        assert_eq!((ino(&back, a), ino(&back, b)), before);
+        before
+    };
+    assert_eq!(cell(0), cell(3000), "whatever the kernel's numbers are");
 }
 
 #[test]
