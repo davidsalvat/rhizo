@@ -672,6 +672,7 @@ dependencies = [
  "rhizo-accel",
  "rhizo-cell",
  "rhizo-control",
+ "rhizo-core",
  "rhizo-fs",
  "rhizo-hal",
  "rhizo-snapshot",
