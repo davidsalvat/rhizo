@@ -55,6 +55,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
             .accelerator
             .as_ref()
             .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
+        pin: up.pin,
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())
@@ -104,6 +105,8 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         protocol: Some(vm.protocol),
         floor,
         unseen,
+        pinned: up.pin,
+        production: up.production,
     }
     .write(dir)?;
     let relay = Arc::new(Relay {
