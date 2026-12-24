@@ -258,7 +258,7 @@ fn under_a_slice() -> u64 {
 fn main() -> i32 {
     let kind = arg(1).unwrap_or_default();
     for (name, len) in [
-        (&b"in-1"[..], 1u64),
+        (&b"in-1"[..], 1usize),
         (b"in-2", 2),
         (b"in-8", 8),
         (b"in-1024", 1024),
