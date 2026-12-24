@@ -483,8 +483,8 @@ impl Host {
         } = self.copies(id, n, true)?;
         if !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
-            if limited {
-                let own = children[0].cell.quota.memory;
+            if limited && let Some(child) = children.first() {
+                let own = child.cell.quota.memory;
                 memory::RESERVE.add(-self.copy_holds(id, own) * n as i64);
             }
             for child in &children {
