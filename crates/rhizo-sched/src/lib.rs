@@ -292,7 +292,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// more memory.
     pub fn room_for(&self) -> usize {
         let queues = self.queues.iter().map(VecDeque::capacity);
-        let least = queues.chain([self.sleeping.capacity(), self.hints.slots.len()]);
+        let asleep = self.sleeping.capacity() / 2;
+        let least = queues.chain([asleep, self.hints.slots.len()]);
         least.min().unwrap_or(0)
     }
 
@@ -305,7 +306,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             return true;
         }
         match table - self.queues.len() {
-            0 => room.deque(&mut self.sleeping, n),
+            // Twice: as many holes as live sleepers before a compaction.
+            0 => room.deque(&mut self.sleeping, 2 * n),
             1 if n > self.hints.slots.len() => {
                 let most = (2 * n).next_power_of_two();
                 let mut slots = Vec::new();
