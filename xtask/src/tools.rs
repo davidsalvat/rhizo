@@ -375,21 +375,29 @@ impl Tools {
     }
 
     /// `program` of the archive `artifact`, extracted into the directory
-    /// `name` unless already there.
+    /// `name` unless all its files are already there.
     fn unpacked(&self, artifact: &Artifact, name: &str, program: &str) -> Result<PathBuf> {
         let dir = self.dir.join(name);
-        if !dir.exists() {
+        // The archive's list of files, written once they are all out. CI's
+        // cache of `target/` keeps directories and links without the files.
+        let whole = fs::read_to_string(dir.join(".files"))
+            .is_ok_and(|files| files.lines().all(|f| dir.join(f).exists()));
+        if !whole {
             let archive = self.fetch(artifact)?;
             // Aside, then renamed: a run that is killed leaves no half of it.
             let partial = self.dir.join(format!("{name}.partial"));
             let _ = fs::remove_dir_all(&partial);
+            let _ = fs::remove_dir_all(&dir);
             fs::create_dir(&partial)
                 .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
+            let files = fs::File::create(partial.join(".files"))
+                .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
             run(Command::new("tar")
-                .arg("-xzf")
+                .arg("-xzvf")
                 .arg(&archive)
                 .arg("-C")
-                .arg(&partial))?;
+                .arg(&partial)
+                .stdout(files))?;
             fs::rename(&partial, &dir)
                 .map_err(|e| format!("cannot store {}: {e}", dir.display()))?;
         }
@@ -457,40 +465,50 @@ fn run(cmd: &mut Command) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+
+    /// An archive of a program, a library and a link to it, under `root`,
+    /// and the empty tools directory it is for.
+    fn packed(root: &Path) -> (Artifact, PathBuf) {
+        let _ = fs::remove_dir_all(root);
+        let dir = root.join("tools");
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join("app/program"), vec![1; 4 << 20]).unwrap();
+        fs::write(root.join("app/lib.so.1"), vec![2; 4 << 20]).unwrap();
+        std::os::unix::fs::symlink("lib.so.1", root.join("app/lib.so")).unwrap();
+        let archive = root.join("app.tar.gz");
+        let mut tar = Command::new("tar");
+        run(tar.arg("-czf").arg(&archive).arg("-C").arg(root).arg("app")).unwrap();
+        let artifact = Artifact {
+            file: "stored.tar.gz",
+            url: format!("file://{}", archive.display()).leak(),
+            sha256: sha256(&archive).unwrap().leak(),
+        };
+        (artifact, dir)
+    }
+
+    /// The sizes of the program and of the library its link leads to.
+    fn sizes(dir: &Path, artifact: &Artifact) -> Result<(usize, usize)> {
+        let tools = Tools::lock(dir.to_path_buf())?;
+        let program = tools.unpacked(artifact, "app-1", "app/program")?;
+        drop(tools);
+        let size = |p: &Path| fs::read(p).map_or(0, |b| b.len());
+        Ok((size(&program), size(&program.with_file_name("lib.so"))))
+    }
+
+    const WHOLE: Result<(usize, usize)> = Ok((4 << 20, 4 << 20));
 
     /// Many threads that need the same archive at once, none of it there:
     /// each finds the program with what it needs next to it, whole.
     #[test]
     fn tools_are_downloaded_once_for_many() {
         let root = env::temp_dir().join(format!("rhizo-tools-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let dir = root.join("tools");
-        fs::create_dir_all(root.join("app")).unwrap();
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(root.join("app/program"), vec![1; 4 << 20]).unwrap();
-        fs::write(root.join("app/zlib"), vec![2; 4 << 20]).unwrap();
-        let archive = root.join("app.tar.gz");
-        let mut tar = Command::new("tar");
-        run(tar
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&root)
-            .args(["app/program", "app/zlib"]))
-        .unwrap();
-        let artifact = Artifact {
-            file: "stored.tar.gz",
-            url: format!("file://{}", archive.display()).leak(),
-            sha256: sha256(&archive).unwrap().leak(),
-        };
+        let (artifact, dir) = packed(&root);
         let start = std::sync::Barrier::new(16);
-        let one = || -> Result<(usize, usize)> {
+        let one = || {
             start.wait();
-            let tools = Tools::lock(dir.clone())?;
-            let program = tools.unpacked(&artifact, "app-1", "app/program")?;
-            drop(tools);
-            let size = |p: &Path| fs::read(p).map_or(0, |b| b.len());
-            Ok((size(&program), size(&program.with_file_name("zlib"))))
+            sizes(&dir, &artifact)
         };
         let got: Vec<_> = std::thread::scope(|s| {
             let threads: Vec<_> = (0..16).map(|_| s.spawn(one)).collect();
@@ -498,10 +516,32 @@ mod tests {
         });
         fs::remove_dir_all(&root).unwrap();
         for g in got {
-            assert_eq!(g, Ok((4 << 20, 4 << 20)));
+            assert_eq!(g, WHOLE);
         }
     }
-    use std::io::{Read, Write};
+
+    /// What is left of an extracted archive is not taken for all of it: CI's
+    /// cache of `target/` keeps its directories and links without the files.
+    #[test]
+    fn tools_with_files_missing_are_unpacked_again() {
+        let root = env::temp_dir().join(format!("rhizo-left-{}", std::process::id()));
+        let (artifact, dir) = packed(&root);
+        let unpacked = dir.join("app-1");
+        let first = sizes(&dir, &artifact);
+        // The archive goes too, as it does in CI.
+        for path in [&dir, &unpacked, &unpacked.join("app")] {
+            for entry in fs::read_dir(path).unwrap().map(|e| e.unwrap()) {
+                if entry.file_type().unwrap().is_file() {
+                    fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+        let emptied = sizes(&dir, &artifact);
+        let _ = fs::remove_file(unpacked.join("app/lib.so.1"));
+        let without_library = sizes(&dir, &artifact);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!((first, emptied, without_library), (WHOLE, WHOLE, WHOLE));
+    }
 
     /// A server that answers 504 once costs a second try, not the download.
     #[test]
