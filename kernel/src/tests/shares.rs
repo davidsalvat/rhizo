@@ -199,6 +199,7 @@ fn a_cell_run_to_its_pause_is_charged_once() {
 fn cpu_cap_holds() {
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let mut host = Host::new();
+    host.wait_unwatched();
     let root = spawn(&mut host, "idle", &[]);
     parent(&mut host, root, 2);
     let top = spinner_under(&mut host, root, child(8, 1 << 60, 1, 250));
@@ -721,6 +722,7 @@ fn a_run_waits_for_every_set() {
 /// one ends, those it leaves share the cap.
 fn cells_kept_stay_within_the_cap() {
     let mut host = Host::new();
+    host.wait_unwatched();
     let root = spawn(&mut host, "spin", &[]);
     parent(&mut host, root, 4);
     let mut limits = host.tree().get(root).expect("live").limits();

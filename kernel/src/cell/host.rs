@@ -41,8 +41,9 @@ pub(super) struct Suspended {
 pub(super) const WATCH_NS: u64 = 10_000_000;
 
 /// How many of those looks found something to do that nothing announced,
-/// since last asked. On a busy machine a wake-up may be on its way for
-/// longer than a look waits for it: one now and then is no fault.
+/// since last asked. A line to read, never a reason to pass or fail a test:
+/// on a busy machine a wake-up may be on its way for longer than a look
+/// waits for it.
 #[cfg(feature = "ktest")]
 static UNANNOUNCED: AtomicU32 = AtomicU32::new(0);
 
@@ -208,8 +209,8 @@ impl Host {
     }
 
     /// In-kernel tests: the boot CPU, idle in a run on several CPUs, waits
-    /// until something wakes it, as outside tests. For tests of wake-ups, or
-    /// of how often idle CPUs look: in every other test it looks each
+    /// until something wakes it, as outside tests. For tests of wake-ups, of
+    /// how often idle CPUs look or of the CPU time cells get: in every other test it looks each
     /// [`WATCH_NS`], since a condition that comes true while other CPUs run
     /// every cell wakes nobody.
     #[cfg(feature = "ktest")]
