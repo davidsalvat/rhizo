@@ -8,12 +8,14 @@
 
 mod accel;
 mod agent;
+mod approvals;
 mod args;
 mod attach;
 mod audit;
 mod build;
 mod chat;
 mod client;
+mod confine;
 mod floor;
 mod hostcheck;
 mod keys;
@@ -130,8 +132,8 @@ fn main() -> ExitCode {
                 lock,
                 listen,
                 build,
-                offline,
-            } => proxy::run(&dir.0, &lock, listen, &build, offline),
+                terms,
+            } => proxy::run(&dir.0, &lock, listen, &build, terms),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines
@@ -217,31 +219,9 @@ fn main() -> ExitCode {
                 }
                 Ok(())
             }
-            Command::Approvals => {
-                let reply = Client::connect(&dir)?.list(&Request::Approvals)?;
-                let Body::Approvals(rows) = &reply.body else {
-                    return Err(format!("unexpected reply {:?}", reply.body));
-                };
-                println!("{:>6} {:>6}  ADD", "N", "CELL");
-                for (n, a) in rows {
-                    println!(
-                        "{n:>6} {:>6}  {} {} as `{}`, egress {}",
-                        a.cell,
-                        shown(&a.module),
-                        shown(&a.version),
-                        shown(&a.label),
-                        tree::show_egress(&a.egress)
-                    );
-                }
-                println!("{} waiting in {}", rows.len(), reply.timing());
-                Ok(())
-            }
-            Command::Answer { id, approve } => {
-                let reply = Client::connect(&dir)?.call(&Request::Answer { id, approve })?;
-                let said = if approve { "approved" } else { "denied" };
-                println!("{said} {id} in {}", reply.timing());
-                Ok(())
-            }
+            Command::Approvals => approvals::list(&dir),
+            Command::Approve { id, code } => approvals::approve(&dir, id, code.as_deref()),
+            Command::Deny(id) => approvals::deny(&dir, id),
             Command::Policy { id, place } => policy(&mut Client::connect(&dir)?, id, &place),
             Command::Scope { id, socket } => scope::serve(&dir, id, &socket),
             Command::Freeze(id) => {

@@ -45,6 +45,7 @@ pub mod audit;
 pub mod cell;
 pub mod part;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// The protocol's version, in every frame (2: standard input, design D2 of
@@ -62,11 +63,13 @@ use alloc::vec::Vec;
 /// design D1 of `list-in-parts`; 9: `unwatch`, design D1 of
 /// `end-watches`; 10: signals from the host, the signal that ended a
 /// cell, design D9 of `add-signals`; 11: the key of the accelerator
-/// broker, design D2 of `authenticate-broker-link`).
-pub const VERSION: u8 = 11;
+/// broker, design D2 of `authenticate-broker-link`; 12: all that an
+/// approval grants, and its answer naming it, design D1 and D2 of
+/// `show-whole-approvals`).
+pub const VERSION: u8 = 12;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 10;
+pub const PREVIOUS: u8 = 11;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -1267,8 +1270,14 @@ pub enum Request {
     /// The adds of modules waiting for the operator (version 5, design D2
     /// of `add-cell-modules`); replies [`Body::Approvals`].
     Approvals,
-    /// Approve or deny the waiting add `id` (version 5).
-    Answer { id: u32, approve: bool },
+    /// Approve or deny the waiting add `id` (version 5). An approval
+    /// carries what the operator was `shown` (version 12), and holds only
+    /// if that is what waits; [`PREVIOUS`] cannot say it.
+    Answer {
+        id: u32,
+        approve: bool,
+        shown: Option<Box<cell::Approval>>,
+    },
     /// The grants a cell holds or that are on it, every grant for 0
     /// (version 4); replies [`Body::Grants`].
     Grants(u32),
@@ -1411,8 +1420,8 @@ impl Request {
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (an accelerator, which has a key since the current one).
+    /// [`PREVIOUS`]); [`Error::Version`] for another. The one before
+    /// leaves out what an answer names.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         let current = match version {
             VERSION => true,
@@ -1625,8 +1634,11 @@ impl Request {
                 kind::FROM
             }
             Request::Approvals => kind::APPROVALS,
-            Request::Answer { id, approve } => {
+            Request::Answer { id, approve, shown } => {
                 w.u32(*id).u8(*approve as u8);
+                if let (true, Some(shown)) = (current, shown) {
+                    shown.write(&mut w);
+                }
                 kind::ANSWER
             }
             Request::Accel {
@@ -1635,9 +1647,6 @@ impl Request {
                 budget,
                 key,
             } => {
-                if !current {
-                    return Err(Error::Version);
-                }
                 w.bytes(name).list(models, |w, m| {
                     w.0.extend_from_slice(m);
                 });
@@ -1941,8 +1950,11 @@ impl Request {
             kind::ANSWER => Request::Answer {
                 id: r.u32()?,
                 approve: r.flag()?,
+                shown: match current && !r.0.is_empty() {
+                    true => Some(Box::new(cell::Approval::read(r, true)?)),
+                    false => None,
+                },
             },
-            kind::ACCEL if !current => return Err(Error::Version),
             kind::ACCEL => Request::Accel {
                 name: r.bytes()?,
                 models: r.list(|r| {
@@ -2270,8 +2282,9 @@ impl Body {
         }
     }
 
-    /// The body in `r`; `outer`: it may be a part (version 8).
-    fn read(r: &mut Reader<'_>, outer: bool) -> Result<Self, Error> {
+    /// The body in `r`, of the `current` version or the one before;
+    /// `outer`: it may be a part (version 8).
+    fn read(r: &mut Reader<'_>, current: bool, outer: bool) -> Result<Self, Error> {
         Ok(match r.u8()? {
             0 => Body::None,
             1 => Body::Cell(r.u32()?),
@@ -2337,7 +2350,7 @@ impl Body {
                     parent: if r.flag()? { Some(r.u32()?) } else { None },
                 })
             })?),
-            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
+            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r, current)?)))?),
             9 => Body::Accels(r.list(|r| {
                 Ok(AccelInfo {
                     id: r.u32()?,
@@ -2378,7 +2391,7 @@ impl Body {
             })?),
             12 if outer => {
                 let (next, end, left_out) = (r.u32()?, r.u32()?, r.u32()?);
-                let body = Self::read(r, false)?;
+                let body = Self::read(r, current, false)?;
                 if !matches!(body, Body::List(_) | Body::Grants(_) | Body::Approvals(_)) {
                     return Err(Error::Malformed);
                 }
@@ -2503,7 +2516,7 @@ impl Message {
             kind::HELLO => Message::Hello { version: r.u8()? },
             kind::DONE => {
                 let ns = r.u64()?;
-                let body = Body::read(&mut r, true)?;
+                let body = Body::read(&mut r, frame.version == VERSION, true)?;
                 Message::Done { ns, body }
             }
             kind::FAILED => Message::Failed {
