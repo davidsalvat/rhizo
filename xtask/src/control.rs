@@ -102,7 +102,7 @@ pub enum Event {
 
 /// Most events read and not yet taken, each a frame of 1 MiB at most. Past
 /// them nothing more is read: the kernel, whose own queue then fills, knows
-/// that its frames wait (design D3 of `reconnect-the-server`).
+/// that its frames wait (design D2 of `reconnect-the-server`).
 const EVENTS: usize = 16;
 
 /// Where frames go: the serial line, or the vsock stream once connected.

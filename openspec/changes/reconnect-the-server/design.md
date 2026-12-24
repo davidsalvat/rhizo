@@ -26,22 +26,7 @@ names its cell, and the first output of a `run` or `fork` tells it. Output
 that still comes for such a watch goes to the next client that attaches, as
 that of any client that went.
 
-## D2: The kernel waits for the host
-
-Until now, with the connection gone, the kernel's frames took the serial line.
-That was wrong twice. A frame of output is up to 1 MiB, and every byte of it
-stops the CPU on its way through the serial port. And the serial line has
-another reader in the server, so a record sent there could be logged before
-an older one still being read from the connection.
-
-Once the host has been connected, the kernel sends frames over vsock only.
-Between two connections the audit records stay in their 64 KiB ring, which
-counts what it drops, and the output of cells stays under its 1 MiB bound.
-Replies are dropped: the server has answered those requests. A save is
-refused, as its record cannot leave. Before the first connection, and with no
-socket device, frames take the serial line as before.
-
-## D3: A bound without a deadlock
+## D2: A bound without a deadlock
 
 The queue between the threads that read and the one that writes the log holds
 16 messages of at most 1 MiB. When it is full the reader stops, the sockets
@@ -61,7 +46,7 @@ On the serial line the kernel has no queue, so a full one stops the VM's CPU
 until the disk goes on. That is what a serial line does with any reader, and
 it is used only where there is no vsock.
 
-## D4: What the log says
+## D3: What the log says
 
 At each new connection the server appends
 `{"kind": "reconnected", "after": N}`, a record of the host's own: records

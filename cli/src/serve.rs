@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,7 +37,7 @@ struct Relay {
     next: AtomicU64,
     kernel: Writer,
     /// The relay's own frames for the kernel, which a thread sends: who
-    /// reads what the kernel sends never waits for it to read (design D3 of
+    /// reads what the kernel sends never waits for it to read (design D2 of
     /// `reconnect-the-server`).
     own: Sender<Vec<u8>>,
 }
@@ -594,12 +594,15 @@ mod tests {
     /// other clients.
     #[test]
     fn a_kernel_that_reads_nothing_holds_up_no_reply() {
-        /// Takes frames until it is told to stop, then waits.
-        struct Stuck(Kernel, Arc<Mutex<()>>);
+        /// Takes frames; a write begun once the flag is up waits for the lock.
+        struct Stuck(Kernel, Arc<(AtomicBool, Mutex<()>)>);
         impl Write for Stuck {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let stuck = self.1.0.load(Ordering::SeqCst);
                 let n = self.0.write(bytes);
-                drop(lock(&self.1));
+                if stuck {
+                    drop(lock(&self.1.1));
+                }
                 n
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -607,12 +610,13 @@ mod tests {
             }
         }
         let (tx, requests) = channel();
-        let gate = Arc::new(Mutex::new(()));
+        let gate = Arc::new((AtomicBool::new(false), Mutex::new(())));
         let link = Stuck(Kernel(tx, Decoder::new()), Arc::clone(&gate));
         let relay = Relay::new(Writer::new(Box::new(link)));
         let (_watcher, watch) = attach(&relay, &requests);
         let (mut waits, list) = ask(&relay, &requests, &Request::List);
-        let stop = lock(&gate);
+        let stop = lock(&gate.1);
+        gate.0.store(true, Ordering::SeqCst);
         let (_stuck, _) = ask(&relay, &requests, &Request::Stats);
         let reads = Arc::clone(&relay);
         thread::spawn(move || {

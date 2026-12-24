@@ -1,24 +1,5 @@
 # control-plane
 
-## MODIFIED Requirements
-
-### Requirement: Control over vsock
-A control kernel SHALL say hello on its serial line once booted, listen on
-vsock port 1024 of its socket device, and say hello again on each
-connection the host makes there. From the first on, its frames SHALL take
-that connection only: between two, audit records and the output of cells
-SHALL wait. A connection that replaces another between two looks of the
-kernel SHALL be greeted in the same way, and no byte of one connection
-SHALL be read as part of another's frames.
-
-#### Scenario: Second hello
-- **WHEN** the host connects to port 1024 of a booted control kernel's socket device
-- **THEN** it receives a hello on the connection, and its requests sent there are answered there
-
-#### Scenario: A reconnect between two looks
-- **WHEN** the host resets its connection in the middle of a frame and connects again, and the kernel receives the reset, the new connection and its first bytes together
-- **THEN** the new connection has a new number, the old connection's partial frame is dropped, and the new connection's bytes are read only as its own
-
 ## ADDED Requirements
 
 ### Requirement: The server connects again
@@ -28,9 +9,9 @@ request in flight, a watch too, with an error. It SHALL never send a request
 again by itself. The audit log SHALL then say after which record some may be
 lost, and between which two some are.
 
-#### Scenario: A cell prints and the server reads nothing
-- **WHEN** a client watches a cell that prints without pause and the server stands still until the kernel ends the connection, then goes on
-- **THEN** the client gets an error or the cell's end, `rhizo ps` answers, and the audit log has a `reconnected` record
+#### Scenario: The audit log cannot be written for a while
+- **WHEN** the server waits to write the audit log while replies to a client fill the kernel's queue until the kernel ends the connection, and the log can then be written
+- **THEN** each of the client's requests gets one reply or error, `rhizo ps` answers, and the audit log has a `reconnected` record
 
 #### Scenario: A request while there is no connection
 - **WHEN** a client asks for something before the server is connected again
