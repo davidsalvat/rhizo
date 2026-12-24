@@ -71,8 +71,9 @@ pub fn duration(ns: u64) -> String {
 /// How to move cells to a kernel of the current protocol (design D20 of
 /// `add-cell-hierarchy`).
 pub const UPGRADE: &str = "To upgrade: suspend each cell (`rhizo suspend`) and `rhizo save` \
-     it, both with the rhizo that started the VM, `rhizo down`, `rhizo up` with the new kernel, `rhizo snapshot upgrade` the files two \
-     format versions old, then `rhizo load` them.";
+     it, both with the rhizo that started the VM, `rhizo down`, `rhizo up` with the new \
+     kernel, `rhizo snapshot upgrade` the files two format versions old, then `rhizo load` \
+     them.";
 
 /// The refusal of a kernel of protocol `found`, which this `rhizo` does
 /// not speak.

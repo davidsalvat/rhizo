@@ -54,6 +54,10 @@ given to, not for the VM.
 - **WHEN** `rhizo run --egress model --llm URL` starts a cell
 - **THEN** no `floor` audit record is written, and the cell's `policy` in `rhizo ps --tree` shows the opening
 
+#### Scenario: A kernel of the version before
+- **WHEN** `rhizo run --egress model --llm URL` starts a cell on a kernel of the previous protocol version
+- **THEN** the endpoint is opened for that cell alone, as on a kernel of the current one
+
 #### Scenario: A parent without the opening
 - **WHEN** `rhizo run --parent N --egress model --llm URL` names a parent whose policy does not open the endpoint
 - **THEN** it is refused, and no cell is made
