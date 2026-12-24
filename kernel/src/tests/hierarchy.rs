@@ -958,8 +958,12 @@ fn asks() {
 }
 
 /// Cells that ask the kernel without end, on every other CPU, hold neither
-/// the host, which still ends its run on time and kills them, nor a cell of
-/// another domain that asks once.
+/// the host, which ends each look with the first request done past its time
+/// and its run on time, nor a cell of another domain that asks once: each
+/// look answers one at least, each asker's in turn, so it waits for as many
+/// looks as there are askers at most (spec `cell-hierarchy`, "Requests hold
+/// the host for a bounded time"). Counted in looks, as a loaded machine
+/// takes any time for one request.
 fn endless_requests_do_not_hold_the_host() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
@@ -971,10 +975,38 @@ fn endless_requests_do_not_hold_the_host() {
     let floods: Vec<u32> = (0..crate::smp::count().max(2) - 1)
         .map(|_| ask(&mut host, b"flood"))
         .collect();
-    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let due = crate::cell::now_ns() + 50_000_000;
+    host.run_until(due, |_| {
+        assert!(
+            crate::cell::last_look().late <= 1,
+            "a look ends with its time"
+        );
+        false
+    });
+    let late = crate::cell::now_ns() - due;
+    assert!(late < 5_000_000_000, "{late} ns late");
     let one = ask(&mut host, b"basics");
-    let limit = crate::cell::now_ns() + 5_000_000_000;
-    host.run_until(limit, |h| h.finished(one).is_some());
+    // Looks since it was first seen waiting for an answer, and what it had
+    // printed when it got its last: it prints something after each.
+    let (mut looks, mut told) = (None, None);
+    let mut answers = 0;
+    host.run(|h| {
+        let look = crate::cell::last_look();
+        assert!(look.late <= 1, "a look ends with its time");
+        if let Some(n) = &mut looks {
+            *n += usize::from(!look.cells().is_empty());
+            assert!(*n <= floods.len() + 1, "not answered in {n} looks");
+        }
+        if look.cells().contains(&one) {
+            answers += 1;
+            looks = None;
+            told = h.output(one).map(<[u8]>::len);
+        } else if looks.is_none() && h.waits(one) && h.output(one).map(<[u8]>::len) != told {
+            looks = Some(0);
+        }
+        h.finished(one).is_some()
+    });
+    assert!(answers > 1, "asked and answered among them");
     assert_eq!(
         host.finished(one).map(|f| f.ending),
         Some(Ending::Exit(0)),

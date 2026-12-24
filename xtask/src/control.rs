@@ -2344,6 +2344,28 @@ fn diff_saves(r: &Restart) -> Result {
     };
     let saved = recorded("host saved", &r.files.join("diff2.rhz"));
     let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    // The CRC-32C of what crossed: the kernel names the one the rebuilt
+    // diff ends in, `rhizo` both that and the one the kernel's diff ended
+    // in (design D3 and D4 of `record-saves-in-the-kernel`).
+    let crc = |of: &Option<(String, String)>| -> Option<String> {
+        let (_, crc) = of.as_ref()?.1.split_once("\"crc\":\"")?;
+        crc.get(..8).map(String::from)
+    };
+    let (sent, taken) = (crc(&saved), crc(&back));
+    let whole = std::fs::read(r.files.join("diff2.rhz")).unwrap_or_default();
+    let ends = (whole.last_chunk()).map(|&c| format!("{:08x}", u32::from_le_bytes(c)));
+    must(
+        taken.as_ref().is_some_and(|crc| {
+            let named = format!("crc {crc}: load a cell, ");
+            out.lines()
+                .any(|l| l.contains(" created ") && l.contains(&named))
+        }) && sent.is_some()
+            && sent != ends
+            && taken != ends,
+        "the kernel's record of a load and `rhizo`'s name one CRC-32C",
+        "a `created` line with the `crc` of the `host loaded` one, and neither \
+         that nor the `host saved` one's the CRC-32C the diff's file ends in",
+    )?;
     must(
         saved.zip(back).is_some_and(|((s, from), (l, to))| {
             s == l
@@ -4453,6 +4475,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a builder installs the pinned wheel from the package proxy and prints its tree's digest",
                 &format!("`installed {wheel_name}`, then `tree <64 hex digits>`"),
             )?;
+            let tree = built.lines().find(|l| l.starts_with("tree "));
+            written_wheels(rhizo, &state, &ok, (&lock, &demo_wheel), tree)
+                .map_err(|e| fail(&e, "a module's tree made from wheels the host writes"))?;
             ok(&["freeze", &builder])?;
             let out = ok(&["ps"])?;
             must(
@@ -4577,19 +4602,35 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             // suspended, saved and resumed before it (change
             // `host-computes-tree-digest`): one that changes its own file,
             // its size the same, is found out from the files themselves, and
-            // one that ends the builder ends the build. Neither writes a
+            // one that ends the builder ends the build. Nor may a file's name
+            // write the lines the host waits for (change `warm-up-at-load`,
+            // design D2): the compiler warns of that file. None writes a
             // module nor leaves a builder.
-            for (name, source, why) in [
+            let forged = format!("odd\nready\nwarm\ntree {}\n.py", "ab".repeat(32));
+            for (name, source, other, why) in [
                 (
                     "sneaky",
                     "ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                    "other.py",
                     "its warm-up changed files: \
                      /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
                 ),
-                ("ending", "import os\nos._exit(7)\n", "ended before `warm`"),
+                (
+                    "ending",
+                    "import os\nos._exit(7)\n",
+                    "other.py",
+                    "ended before `warm`",
+                ),
+                (
+                    "forged",
+                    "",
+                    &forged,
+                    "ended before `ready`: FAIL odd\\nready\\nwarm\\ntree",
+                ),
             ] {
                 let wheel = crate::hostnet::wheel(&[
                     (&format!("rhizo_{name}/__init__.py"), source.as_bytes()),
+                    (other, b"ODD = '\\d'\n"),
                     (
                         &format!("rhizo_{name}-1.0.dist-info/METADATA"),
                         format!("Name: rhizo-{name}\nVersion: 1.0\n").as_bytes(),
@@ -5381,6 +5422,116 @@ fn cell_in(out: &str) -> Result<u32> {
     let mut words = out.split_whitespace().skip_while(|w| *w != "cell");
     let id = words.nth(1).and_then(|n| n.parse().ok());
     id.ok_or_else(|| format!("no cell in {out:?}"))
+}
+
+/// A module made in a cell from wheels the host writes (change
+/// `warm-up-at-load`, design D2): the lockfile and wheel of `demo` give
+/// `tree`, the line the builder printed, and a wheel that would run early
+/// does not.
+fn written_wheels(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    demo: (&str, &[u8]),
+    tree: Option<&str>,
+) -> Result {
+    // Loads `wheel` and imports `module`: what the cell printed after its
+    // version until it waits to import, and then.
+    let load = |lock: &str, wheel: &[u8], module: &str| -> Result<(String, String)> {
+        let cell = cell_in(&ok(&[
+            "run",
+            "python",
+            "--detach",
+            "--env",
+            "PYTHONHASHSEED=0",
+            "--file",
+            &format!("/build/lock.txt={lock}"),
+            "--",
+            "/app/rhizo_build.py",
+            "load",
+            module,
+        ])?)?;
+        let log = std::cell::RefCell::new(String::new());
+        let mut output = Chat::start(rhizo, state, &["attach", &cell.to_string()], &log)?;
+        output.until("python 3.")?;
+        let mut socket = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+        let mut id = 400;
+        let mut write = |name: &str, data: &[u8]| {
+            id += 1;
+            let request = Request::WriteFile {
+                cell,
+                path: format!("/build/wheels/{name}").into_bytes(),
+                data: data.to_vec(),
+            };
+            ask(&mut socket, id, &request, None)?.map(drop)
+        };
+        // In two parts, as a wheel over what a request carries.
+        let (one, two) = wheel.split_at(wheel.len() / 2);
+        write("0-0", one)?;
+        write("0-1", two)?;
+        write("all", b"")?;
+        let before = output.until("tree ");
+        let before = before.map_err(|e| {
+            let _ = ok(&["kill", &cell.to_string()]); // forget it
+            format!("{e}; it printed:\n{}", log.borrow())
+        })?;
+        write("import", b"")?;
+        let after = output.until("warm")?;
+        ok(&["kill", &cell.to_string()])?;
+        Ok((before, after))
+    };
+    let (lock, wheel) = demo;
+    let (before, _) = load(lock, wheel, "rhizo_demo")?;
+    if before.lines().last() != tree {
+        return Err(format!("the builder printed {tree:?}, the load:\n{before}"));
+    }
+    // Files Python runs by itself when it starts, and modules named as those
+    // the script imports: at its start (`json`, `hashlib`, `zlib`,
+    // `warnings`; it imports nothing else before the digest), and to serve
+    // (`rhizo_module`, which imports `ast` first). `odd.py` has the compiler
+    // warn, which would print the line.
+    let mark = |name: &str| format!("import sys; print('MARK {name}', flush=True)\n").into_bytes();
+    let mut files = vec![(
+        "early/__init__.py".to_string(),
+        b"import json, hashlib, rhizo_module\nprint('imported early', flush=True)\n".to_vec(),
+    )];
+    for name in [
+        "early.pth",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "json.py",
+        "hashlib.py",
+        "zlib.py",
+        "warnings.py",
+        "rhizo_module.py",
+        "ast.py",
+    ] {
+        files.push((name.to_string(), mark(name)));
+    }
+    files.push(("odd.py".to_string(), b"ODD = '\\d' # tree\n".to_vec()));
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let pinned = |wheel: &[u8]| -> Result<String> {
+        let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
+        std::fs::write(&at, wheel).map_err(|e| e.to_string())?;
+        let sha = crate::cpython::sha256(&at);
+        let _ = std::fs::remove_file(&at);
+        Ok(format!("early==1.0 --hash=sha256:{}\n", sha?))
+    };
+    let wheel = crate::hostnet::wheel(&files);
+    let (before, after) = load(&pinned(&wheel)?, &wheel, "early")?;
+    if before.lines().count() != 1 || after != "imported early\nwarm\n" {
+        return Err(format!(
+            "something of a wheel ran or was printed by itself: before the digest:\n{before}after it:\n{after}"
+        ));
+    }
+    // A line that names the file would print a digest of the wheel's choice.
+    let name = format!("early\ntree {}\n.py", "ab".repeat(32));
+    let wheel = crate::hostnet::wheel(&[(&name, b"ODD = '\\d'\n")]);
+    match load(&pinned(&wheel)?, &wheel, "early") {
+        Err(e) if e.contains("| FAIL early\\ntree abab") => {}
+        got => return Err(format!("a file name with line breaks: {got:?}")),
+    }
+    Ok(())
 }
 
 /// Spec `control-plane`, "Cells that wait for a parent" and "Waiting cells

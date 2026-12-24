@@ -953,6 +953,7 @@ fn save(
             since: base.map(|b| b.0),
         },
     })?;
+    let crossed = crc_of(&bytes);
     let (bytes, diff) = match base {
         Some((_, digest, path)) => (
             rhizo_snapshot::name_base(&bytes, &digest, crc)
@@ -970,6 +971,7 @@ fn save(
             "cell": id,
             "tree": tree,
             "digest": module::digest(&bytes),
+            "crc": crossed,
         }),
     )?;
     private::write(file, &bytes)?;
@@ -981,6 +983,14 @@ fn save(
         rate(bytes.len(), reply.round_trip)
     );
     Ok(())
+}
+
+/// The CRC-32C that `bytes`, a snapshot or a bundle, end in, as the kernel's
+/// audit records write it. Of the bytes that cross to or from the kernel it
+/// joins its record to `rhizo`'s: a diff's file ends in another.
+fn crc_of(bytes: &[u8]) -> String {
+    let crc = bytes.last_chunk().copied().unwrap_or_default();
+    format!("{:08x}", u32::from_le_bytes(crc))
 }
 
 /// Appends `record`, of a cell saved to `file` or loaded from it, to the
@@ -1182,7 +1192,7 @@ fn load(
         .into_iter()
         .map(|(label, cell)| (label.into_bytes(), cell))
         .collect();
-    let n = bytes.len();
+    let (n, crossed) = (bytes.len(), crc_of(&bytes));
     let over = match (place.memory, template) {
         (Some(limit), false) => past_limit(&bytes, limit),
         _ => None,
@@ -1202,6 +1212,7 @@ fn load(
             "cells": made,
             "template": template,
             "digest": digest,
+            "crc": crossed,
         }),
     )
     .map_err(|e| format!("{} is loaded as {made:?}, unrecorded: {e}", file.display()))?;

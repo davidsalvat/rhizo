@@ -6,7 +6,7 @@
 use crate::memory::write_bytes;
 use crate::space::{self, Frames};
 use crate::words::Words;
-use crate::{STACK_ARGS_PAGES, STACK_TOP, USER_END};
+use crate::{STACK_ARGS_PAGES, STACK_TOP, USER_END, USER_START};
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_down, align_up};
@@ -210,7 +210,7 @@ impl<'a> Image<'a> {
                         .ok_or(ElfError::Truncated)?;
                     // A relocatable image's addresses are checked once its
                     // bias is known (`map_file`).
-                    let low = !relocatable && vaddr < FRAME_SIZE;
+                    let low = !relocatable && vaddr < USER_START;
                     if end > USER_END
                         || low
                         || file_size > mem_size
@@ -396,7 +396,7 @@ impl<'a> Image<'a> {
             .checked_add(bias)
             .zip(span.end.checked_add(bias))
             .is_some_and(|(lo, hi)| {
-                lo >= FRAME_SIZE && hi <= USER_END && !crate::reaches_kv(lo, hi)
+                lo >= USER_START && hi <= USER_END && !crate::reaches_kv(lo, hi)
             });
         let moved = bias != 0 && (!self.relocatable || !bias.is_multiple_of(FRAME_SIZE));
         if !fits || moved {
@@ -811,6 +811,24 @@ pub(crate) mod tests {
         );
         let below = elf(62, 2, &[(USER_END - 0x1000, R_X, &[0x0f, 0x05], 0x1000)]);
         assert!(Image::parse(&below, Machine::X86_64).is_ok());
+    }
+
+    /// No segment lies below the lowest address of a cell, in a static
+    /// executable or in one mapped from its file.
+    #[test]
+    fn the_lowest_addresses_hold_no_segment() {
+        for (vaddr, ok) in [
+            (0, false),
+            (0x1000, false),
+            (USER_START - 0x1000, false),
+            (USER_START, true),
+        ] {
+            let image = elf(62, 2, &[(vaddr, R_X, &[0x0f, 0x05], 0x1000)]);
+            let refused = (!ok).then_some(ElfError::BadSegment { vaddr });
+            assert_eq!(Image::parse(&image, Machine::X86_64).err(), refused);
+            let mapped = Image::parse_file(&image, image.len() as u64, Machine::X86_64);
+            assert_eq!(mapped.err(), refused);
+        }
     }
 
     /// No segment lies in the range the kernel keeps for model state.
