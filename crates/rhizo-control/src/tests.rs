@@ -217,10 +217,12 @@ fn every_request_round_trips() {
         Request::Withdraw(7),
         Request::Scoped {
             root: 3,
+            save: true,
             request: Box::new(Request::KillTree(9)),
         },
         Request::Scoped {
             root: 3,
+            save: true,
             request: Box::new(Request::Run(Run {
                 placement: placed(),
                 ..run_request()
@@ -287,7 +289,10 @@ fn every_request_round_trips() {
             template: false,
             host: Host::default(),
             placement: Placement::root(),
-            bind: vec![(b"tools".to_vec(), 12), (b"model".to_vec(), 3)],
+            bind: vec![
+                bound(b"tools", 12, rights::MESSAGE | rights::OBSERVE),
+                bound(b"model", 3, 0),
+            ],
             bind_accel: Vec::new(),
         },
         Request::Grant {
@@ -590,6 +595,76 @@ fn input_is_bounded_and_its_flag_checked() {
     assert_eq!(Request::decode(&frames(&load)[0]), Err(Error::Malformed));
 }
 
+/// A binding with any rights of a cell handle.
+fn bind() -> impl Strategy<Value = Bind> {
+    (bytes(), any::<u32>(), any::<u16>())
+        .prop_map(|(label, cell, bits)| bound(&label, cell, bits & rights::CELL))
+}
+
+fn bound(label: &[u8], cell: u32, rights: u16) -> Bind {
+    Bind {
+        label: label.to_vec(),
+        cell,
+        rights,
+    }
+}
+
+/// A scope says whether its client may save (design D5 of
+/// `record-saves-in-the-kernel`): one byte after its root, whose other
+/// bits are refused. The version before cannot say that it may not, and
+/// what it says there is a scope that may.
+#[test]
+fn a_scope_says_whether_it_may_save() {
+    let scoped = |save| Request::Scoped {
+        root: 3,
+        save,
+        request: Box::new(Request::List),
+    };
+    for save in [false, true] {
+        let bytes = scoped(save).encode(1);
+        assert_eq!(bytes[HEADER_LEN + 4], u8::from(save));
+        assert_eq!(Request::decode(&frames(&bytes)[0]), Ok(scoped(save)));
+        for unknown in [2, 3, 0x80] {
+            let mut bad = bytes.clone();
+            bad[HEADER_LEN + 4] = unknown;
+            assert_eq!(Request::decode(&frames(&bad)[0]), Err(Error::Malformed));
+        }
+    }
+    assert_eq!(scoped(false).encode_as(PREVIOUS, 1), Err(Error::Version));
+    in_both_versions(&scoped(true));
+}
+
+/// Each binding of a load has its rights (design D3 of
+/// `bind-states-the-rights`), those of a cell handle only. The version
+/// before had none: it is read as `observe`, and never written.
+#[test]
+fn a_binding_says_its_rights() {
+    let load = bound_load(vec![bound(b"tools", 2, rights::MESSAGE)]);
+    let bytes = load.encode(1);
+    assert_eq!(Request::decode(&frames(&bytes)[0]).as_ref(), Ok(&load));
+    assert_eq!(load.encode_as(PREVIOUS, 1), Err(Error::Version));
+    let at = bytes
+        .windows(5)
+        .position(|w| w == b"tools")
+        .expect("its label")
+        + 5
+        + 4;
+    assert_eq!(bytes[at..at + 2], rights::MESSAGE.to_le_bytes());
+    for unknown in [rights::SEND, rights::INFER, 1 << 15] {
+        let mut bad = bytes.clone();
+        bad[at..at + 2].copy_from_slice(&unknown.to_le_bytes());
+        assert_eq!(Request::decode(&frames(&bad)[0]), Err(Error::Malformed));
+    }
+    let mut old = bytes;
+    old.drain(at..at + 2);
+    old[2] = PREVIOUS;
+    old[8] -= 2; // the length
+    assert_eq!(
+        Request::decode(&host_frames(&old)[0]),
+        Ok(bound_load(vec![bound(b"tools", 2, rights::OBSERVE)]))
+    );
+}
+
 /// Bytes from hexadecimal.
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -644,7 +719,7 @@ fn the_host_speaks_version_11() {
             token: 0x1122_3344_5566_7788,
         },
         placement: placed(),
-        bind: vec![(b"tools".to_vec(), 2)],
+        bind: vec![bound(b"tools", 2, rights::OBSERVE)],
         bind_accel: vec![accel_grant()],
     };
     let requests = [
@@ -665,7 +740,6 @@ fn the_host_speaks_version_11() {
         ),
         (V11_FORK, 8, Request::fork(3, 2)),
         (V11_KILL_TREE, 9, Request::KillTree(4)),
-        (V11_LOAD, 10, load),
         (
             V11_REPARENT,
             12,
@@ -737,6 +811,12 @@ fn the_host_speaks_version_11() {
             }
         );
     }
+    // A binding had no rights: read as `observe`, never written.
+    assert_eq!(
+        Request::decode(&host_frames(&unhex(V11_LOAD))[0]).as_ref(),
+        Ok(&load)
+    );
+    assert_eq!(load.encode_as(PREVIOUS, 10), Err(Error::Version));
     let ended = Message::Ended {
         cell: 4,
         state: State::Killed,
@@ -978,7 +1058,7 @@ fn accel_handle() -> Request {
 
 /// A load whose cell takes an accelerator handle under its sessions'
 /// label `chat` (`load --bind-accel`), and the cell handles `bind`.
-fn bound_load(bind: Vec<(Vec<u8>, u32)>) -> Request {
+fn bound_load(bind: Vec<Bind>) -> Request {
     Request::Load {
         size: 9,
         template: false,
@@ -1072,6 +1152,7 @@ fn kill_signal_is_a_kill_with_one_more_byte() {
     );
     let scoped = Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(tree.clone()),
     };
     for request in [signal, group, tree, scoped] {
@@ -1112,6 +1193,7 @@ fn accel_carries_its_key() {
     );
     let scoped = Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(accel.clone()),
     };
     for request in [accel, scoped] {
@@ -1241,8 +1323,10 @@ fn malformed_tree_requests_are_refused() {
     );
     let nested = Request::Scoped {
         root: 1,
+        save: true,
         request: Box::new(Request::Scoped {
             root: 2,
+            save: true,
             request: Box::new(Request::List),
         }),
     }
@@ -1250,17 +1334,19 @@ fn malformed_tree_requests_are_refused() {
     assert_eq!(Request::decode(&frame(nested)), Err(Error::Malformed));
     let mut unknown = Request::Scoped {
         root: 1,
+        save: true,
         request: Box::new(Request::List),
     }
     .encode(1);
-    unknown[HEADER_LEN + 4] = 0x7f;
+    unknown[HEADER_LEN + 5] = 0x7f;
     assert_eq!(Request::decode(&frame(unknown)), Err(Error::UnknownKind));
     let mut reply = Request::Scoped {
         root: 1,
+        save: true,
         request: Box::new(Request::List),
     }
     .encode(1);
-    reply[HEADER_LEN + 4] = 0x81; // a message kind
+    reply[HEADER_LEN + 5] = 0x81; // a message kind
     assert_eq!(Request::decode(&frame(reply)), Err(Error::UnknownKind));
 }
 
@@ -1706,21 +1792,16 @@ fn request_v4() -> impl Strategy<Value = Request> {
         any::<u32>().prop_map(Request::Withdraw),
         (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveTree { cell, host }),
         (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveViews { cell, host }),
-        (
-            any::<u64>(),
-            any::<bool>(),
-            host(),
-            placement(),
-            proptest::collection::vec((bytes(), any::<u32>()), 1..4)
-        )
-            .prop_map(|(size, template, host, placement, bind)| Request::Load {
+        (any::<u64>(), any::<bool>(), host(), placement(),).prop_map(
+            |(size, template, host, placement)| Request::Load {
                 size,
                 template,
                 host,
                 placement,
-                bind,
+                bind: Vec::new(),
                 bind_accel: Vec::new(),
-            }),
+            }
+        ),
         grant(),
         any::<u32>().prop_map(Request::Revoke),
         any::<u32>().prop_map(Request::Grants),
@@ -1729,6 +1810,7 @@ fn request_v4() -> impl Strategy<Value = Request> {
         3 => leaf.clone(),
         1 => (any::<u32>(), leaf).prop_map(|(root, r)| Request::Scoped {
             root,
+            save: true,
             request: Box::new(r)
         }),
     ]
@@ -1753,6 +1835,7 @@ fn request_v5() -> impl Strategy<Value = Request> {
         1 => v5.clone(),
         1 => (any::<u32>(), v5).prop_map(|(root, r)| Request::Scoped {
             root,
+            save: true,
             request: Box::new(r)
         }),
     ]
@@ -1854,6 +1937,7 @@ fn request_v6() -> impl Strategy<Value = Request> {
         1 => v6.clone(),
         1 => (any::<u32>(), v6).prop_map(|(root, r)| Request::Scoped {
             root,
+            save: true,
             request: Box::new(r)
         }),
         1 => (request_v5(), handles).prop_map(|(r, accel)| match r {
@@ -1978,9 +2062,32 @@ fn request_v10() -> impl Strategy<Value = Request> {
 }
 
 /// Requests of any version the host speaks: answers that name what was
-/// shown among them (version 12).
+/// shown, bindings with their rights and scopes with and without the save
+/// right among them.
 fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
+        1 => (
+            any::<u64>(),
+            host(),
+            placement(),
+            proptest::collection::vec(bind(), 1..4),
+            any::<bool>(),
+        )
+            .prop_map(|(size, host, placement, bind, accel)| Request::Load {
+                size,
+                template: false,
+                host,
+                placement,
+                bind,
+                bind_accel: if accel { vec![accel_grant()] } else { Vec::new() },
+            }),
+        1 => (any::<u32>(), any::<bool>(), request_v3()).prop_map(|(root, save, r)| {
+            Request::Scoped {
+                root,
+                save,
+                request: Box::new(r),
+            }
+        }),
         // Boxed: one more level of nesting overflows a test's stack.
         8 => request_v11().boxed(),
         1 => (any::<u32>(), crate::cell::cell_requests::approval()).prop_map(|(id, a)| {
@@ -2470,7 +2577,7 @@ proptest! {
     /// cut anywhere in them is refused.
     #[test]
     fn load_bindings_round_trip_or_are_refused(
-        bind in proptest::collection::vec((bytes(), any::<u32>()), 1..5),
+        bind in proptest::collection::vec(bind(), 1..5),
         cut in any::<prop::sample::Index>(),
     ) {
         let load = Request::Load {
@@ -2584,6 +2691,11 @@ fn list_modules_keep_tag_4_without_them() {
 fn in_both_versions(request: &Request) {
     let mut old = request.encode(1);
     old[2] = PREVIOUS;
+    // The one before does not say a scope's rights.
+    if matches!(request, Request::Scoped { .. }) {
+        assert_eq!(old.remove(HEADER_LEN + 4), 1);
+        old[8] -= 1; // the length
+    }
     assert_eq!(
         request.encode_as(PREVIOUS, 1),
         Ok(old.clone()),

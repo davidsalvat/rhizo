@@ -584,11 +584,11 @@ fn cell_handles_across_suspend_and_load() {
     let server = handles(&mut host, no_files(), &[b"serve"]);
     let (bound, recorded) = load(&mut host);
     assert_eq!(
-        host.bind(bound, &recorded, b"elsewhere", server),
+        host.bind(bound, &recorded, b"elsewhere", server, Rights::MESSAGE),
         Err(CapError::NotFound),
         "only a recorded label"
     );
-    host.bind(bound, &recorded, b"server", server)
+    host.bind(bound, &recorded, b"server", server, Rights::MESSAGE)
         .expect("bound by the host");
     go(&mut host, bound);
     host.run(|h| h.finished(bound).is_some() && h.finished(server).is_some());

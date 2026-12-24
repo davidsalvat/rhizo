@@ -206,8 +206,10 @@ pub fn read_byte(connection: u32) -> Option<u8> {
 
 /// Sends what is still queued for the host, polling the device, until the
 /// device took every packet or `deadline` (monotonic nanoseconds) passes:
-/// before the power off, so the last reply reaches the host.
-pub fn finish(deadline: u64) {
+/// before the power off, so the last reply reaches the host, and before a
+/// save, so its record does. Returns whether the device took it all, or
+/// the connection is gone with what it held.
+pub fn finish(deadline: u64) -> bool {
     loop {
         let done = CHANNEL.with(|c| {
             let Some(c) = c.as_mut() else {
@@ -217,7 +219,7 @@ pub fn finish(deadline: u64) {
             !c.stream.sending() && c.dev.sent_all()
         });
         if done || crate::cell::now_ns() >= deadline {
-            return;
+            return done;
         }
         core::hint::spin_loop();
     }
