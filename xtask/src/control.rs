@@ -3598,9 +3598,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         // against its memory, with the agent).
         let domain = || detached(&["--mem", "32M", "--sockets", "2", "--cells", "4"]);
         let (a, b, c) = (domain()?, domain()?, domain()?);
-        // Memory one copy placed under `parent` takes, in MiB.
+        // Memory one copy placed under `parent` takes, in MiB. A copy takes
+        // its frames out of what its parent's limit sets aside, which is not
+        // free already. So both limits are brought down to about what the
+        // cells hold whenever the free memory is read, and at most 2 MiB are
+        // set aside: a limit below what the copy holds is refused.
+        let limit = |cell: &str, mem: &str| ok(&["policy", cell, "--mem", mem]).map(drop);
         let copy_under = |parent: &str| -> Result<(String, f64)> {
+            limit(parent, "64K")?;
             let before = free_mib()?;
+            limit(parent, "32M")?;
             let out = ok(&[
                 "fork",
                 &held,
@@ -3614,6 +3621,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "0",
             ])?;
             let copy = out.split(['[', ']']).nth(1).unwrap_or_default().to_string();
+            if rhizo_run(&["policy", &copy, "--mem", "2M"])?.0 {
+                limit(parent, "2112K")?;
+            } else {
+                limit(&copy, "18M")?;
+                limit(parent, "18496K")?;
+            }
             Ok((copy, before - free_mib()?))
         };
         let before = free_mib()?;
@@ -5072,7 +5085,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         must(
             out.contains("memory:") && out.contains("MiB free"),
             "`rhizo stats` reports memory",
-            "`memory: ... MiB free of ... MiB`",
+            "`memory: ... MiB free for cells of ... MiB`",
         )
     };
     let result = scenario();

@@ -1500,7 +1500,7 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     println!(
         "cells: {} running, {} suspended ({:.1} MiB of snapshots), {} templates, {} ended\n\
-         memory: {:.1} MiB free of {:.1} MiB\n(in {})",
+         memory: {:.1} MiB free for cells of {:.1} MiB\n(in {})",
         s.running,
         s.suspended,
         mib(s.snapshot_bytes),

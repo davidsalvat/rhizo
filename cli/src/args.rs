@@ -116,7 +116,10 @@ Commands:
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
-  stats                      Memory and cells of the VM
+  stats                      Memory and cells of the VM. The free memory is
+                             what cells may still take: not the kernel's
+                             reserve, nor what is set aside for cells with a
+                             memory limit
   fork <id> [n] [options]    Fork a running cell into n (default 1), or
                              make n cells of a template, placed as `run`'s
   suspend <id> [--tree]      Suspend a running cell (--tree: its subtree)
