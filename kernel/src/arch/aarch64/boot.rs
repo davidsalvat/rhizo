@@ -20,6 +20,30 @@ pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 /// Size of the exception stack (`SP_EL1`).
 pub const EXCEPTION_STACK_SIZE: usize = 16 * 1024;
 
+/// `SCTLR_EL1` as every CPU starts with it, written whole: most of its bits
+/// are UNKNOWN out of reset (design D2 of `own-cpu-state` says what each is
+/// for). `user::init_cpu` clears SPAN where the CPU has PAN.
+pub(super) const SCTLR: u64 = 1 << 0 // M: the MMU
+    | 1 << 2 // C: data caches
+    | 1 << 3 // SA: a misaligned stack pointer faults at EL1
+    | 1 << 4 // SA0: and at EL0
+    | 1 << 6 // nAA: unaligned atomics within reach of FEAT_LSE2 work
+    | 1 << 7 // ITD, SED: RES1 without 32-bit code, which no cell has
+    | 1 << 8
+    | 1 << 11 // EOS: an exception return synchronizes (RES1)
+    | 1 << 12 // I: instruction caches
+    | 1 << 15 // UCT and UCI (26): cells read `CTR_EL0`, and clean and
+    // invalidate caches by address on memory they can read, as on Linux: a
+    // JIT makes its code visible this way (design D8 of `node-jit`)
+    | 1 << 16 // nTWI: `WFI` in a cell does not trap
+    | 1 << 18 // nTWE: nor does `WFE`
+    | 1 << 20 // TSCXT: `SCXTNUM_EL0` traps (RES1)
+    | 1 << 22 // EIS: an exception entry synchronizes (RES1)
+    | 1 << 23 // SPAN: `PSTATE.PAN` is left alone (RES1 without PAN)
+    | 1 << 26
+    | 1 << 28 // nTLSMD, LSMAOE: 32-bit load multiple (RES1)
+    | 1 << 29;
+
 core::arch::global_asm!(
     r#"
     .section .text.head, "ax"
@@ -182,11 +206,8 @@ _start:
     tlbi    vmalle1
     dsb     nsh
     isb
-    // SCTLR: MMU, data and instruction caches on; no alignment checks.
-    mrs     x0, sctlr_el1
-    mov     x1, #((1 << 0) | (1 << 2) | (1 << 12))
-    orr     x0, x0, x1
-    bic     x0, x0, #(1 << 1)
+    // SCTLR, whole: MMU and caches on (`SCTLR`).
+    ldr     x0, ={sctlr}
     msr     sctlr_el1, x0
     isb
 
@@ -256,6 +277,7 @@ rhizo_image_phys:
     "#,
     kernel_stack = const KERNEL_STACK_SIZE,
     exception_stack = const EXCEPTION_STACK_SIZE,
+    sctlr = const SCTLR,
 );
 
 /// Boundaries of the kernel image, from the linker script.
