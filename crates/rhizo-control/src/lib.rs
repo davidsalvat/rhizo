@@ -432,10 +432,9 @@ impl Decoder {
     }
 }
 
-/// Appends little-endian fields to a payload, and notes whether one is of
-/// [`VERSION`] alone.
+/// Appends little-endian fields to a payload.
 #[derive(Debug, Default)]
-pub struct Writer(Vec<u8>, bool);
+pub struct Writer(Vec<u8>);
 
 impl Writer {
     fn u8(&mut self, v: u8) -> &mut Self {
@@ -1509,9 +1508,11 @@ impl Request {
     /// without the save right or a binding in the one before, which cannot
     /// say them.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        if version != VERSION && version != PREVIOUS {
-            return Err(Error::Version);
-        }
+        let current = match version {
+            VERSION => true,
+            PREVIOUS => false,
+            _ => return Err(Error::Version),
+        };
         let mut w = Writer::default();
         let kind = match self {
             Request::Run(run) => {
@@ -1783,9 +1784,6 @@ impl Request {
                 kind::UNWATCH
             }
         };
-        if w.1 && version != VERSION {
-            return Err(Error::Version);
-        }
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
 
