@@ -128,17 +128,6 @@ impl Services for KernelServices<'_> {
         volumes::send(now_ns(), Some(fs));
     }
 
-    fn wanted(&mut self, cell: u32, began: &mut u64) -> bool {
-        if claimed(cell) {
-            return true;
-        }
-        let now = now_ns();
-        if *began == 0 {
-            *began = now;
-        }
-        now - *began >= rhizo_sched::SLICE_NS
-    }
-
     fn random(&mut self, out: &mut [u8]) {
         self.random
             .get_or_insert_with(|| RANDOM.with(Batched::split))
