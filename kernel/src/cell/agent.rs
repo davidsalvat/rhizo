@@ -18,6 +18,31 @@ pub struct AgentRun {
 /// Branches the agent forks into at its decision point.
 const AGENT_BRANCHES: u8 = 3;
 
+/// Probe only (#635): sums and counts of the bytes a fork took.
+pub(super) struct ProbeSum(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64);
+
+impl ProbeSum {
+    pub(super) const fn new() -> Self {
+        Self(
+            core::sync::atomic::AtomicU64::new(0),
+            core::sync::atomic::AtomicU64::new(0),
+        )
+    }
+    pub(super) fn push(&self, bytes: u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.0.fetch_add(bytes, Relaxed);
+        self.1.fetch_add(1, Relaxed);
+    }
+    pub(super) fn mean(&self) -> u64 {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.0.load(Relaxed) / self.1.load(Relaxed).max(1)
+    }
+}
+
+pub(super) static PROBE_AGENT: ProbeSum = ProbeSum::new();
+pub(super) static PROBE_PYTHON: ProbeSum = ProbeSum::new();
+pub(super) static PROBE_NODE: ProbeSum = ProbeSum::new();
+
 /// How the agent reports ([`agent`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code, reason = "each build uses its own: tests or benchmarks")]
@@ -142,6 +167,7 @@ pub fn agent(
     if !host.freeze(id) {
         return Err("cannot freeze the agent".into());
     }
+    let probe = super::sched::probe_start();
     let mut branches = Vec::new();
     for b in 0..AGENT_BRANCHES {
         let child = host
@@ -167,6 +193,7 @@ pub fn agent(
     }
     run.fork_ns = ns(t0, Counter.cycles());
     host.run_until(end, |h| branches.iter().all(|&c| h.finished(c).is_some()));
+    PROBE_AGENT.push(super::sched::probe_bytes(probe) / u64::from(AGENT_BRANCHES));
     for &child in &branches {
         match host.finished(child) {
             Some(f) if f.ending == Ending::Exit(0) => {
