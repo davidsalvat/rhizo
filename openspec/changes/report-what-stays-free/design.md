@@ -40,6 +40,16 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 - **This is one workload.** It shows the case where A looks worst: a burst that ended, beside work that never stops. It does not show a VM whose peak is its steady state.
 - Lower is better. Its baseline comes with the pull request that adds it, in the next baseline pull request.
 
+## D4. The kernel heap's runs at the top of memory
+
+- **What broke the blocks.** A diagnostic branch tagged each frame with the caller that took it. After the forks were killed and reported, the frames in use inside 2 MiB blocks that had been whole before the forks were the kernel heap's runs of several pages: 28 frames in 2 blocks, which left 3.9 MiB unreportable. A run is taken by `alloc_contiguous`, which starts at the lowest free frame, inside the blocks the forks had just freed. The heap's single pages already came from the top (`alloc_high`).
+- **The change.** The heap takes its runs with `alloc_contiguous_high`: the highest free run within the 128 bitmap words (32 MiB) below the highest free frame, otherwise the low search as before. A run inside a word is found with a few shifts (`run_of`), not a pass over its bits. The cost is bounded whatever the memory's size: at most 128 word reads, about 0.35 µs at 256 MiB, 8 GiB and 64 GiB (host, worst cases measured), against 15 ns for the low search with its hint; 13 ns when the top has room.
+- **Who calls it.** Only the heap's page source, for allocations above its size classes. A cell can make it run often through system calls that allocate large kernel buffers, so the bound matters, under the frames lock.
+- **Runs that stay low.** The virtio queues (`disk`, `wire`, `vsock`, `balloon`) take `alloc_contiguous` once at boot, before any cell, so they sit below the memory cells use and break no block a cell frees. Kernel stacks and page tables take single frames.
+- **Where the window falls short.** With the top 32 MiB held full of scattered pages (every other frame in use), every run goes low again and a round reports what main does: 81 % and then 71 %. The window keeps the cost bounded; memory fragmented at the top that long is not what the heap's own pages leave.
+- **Not done.** Taking the heap's single pages first in blocks partly in use (`alloc_high`) was measured too and left out: the runs alone reach the target.
+- **Figures** (x86_64 microvm, TCG, four rounds of 1,000 forks killed and reported in one boot). Free memory after each round against before the first: 240,468 KiB before; 240,276, 240,220, 240,108 and 240,108 after. So at least 98 % of the 20 MiB each round's forks took came back. On main, from the second round on, 71 % was reported (14.0 of 19.5 MiB), with 5.5 MiB freed into blocks partly in use. The whole free blocks stay as they were (116 → 115), against 115 → 112 on main.
+
 ## Alternatives
 
 - **Report on the running path only past a fraction of free memory.** That needs a threshold to size per VM, and it still reports the gap between two rounds.
