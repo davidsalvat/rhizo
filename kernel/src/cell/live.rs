@@ -123,17 +123,29 @@ impl OnDemand {
     #[inline(never)]
     pub(super) fn owed(&self, addr: u64) -> Option<PageSize> {
         let lazy = self.lazy.as_ref()?;
-        let i = lazy.snapshot.find(addr).filter(|&i| lazy.pending[i])?;
+        let i = lazy
+            .snapshot
+            .find(addr)
+            .filter(|&i| lazy.pending[i] != DONE)?;
         Some(lazy.snapshot.page(i).size)
     }
 }
+
+/// A page of a [`Lazy`] restored or dropped.
+const DONE: u8 = 0;
+/// A page of a [`Lazy`] still only in the snapshot.
+const PENDING: u8 = 1;
+/// A page of a [`Lazy`] still only in the snapshot, in a run a tracked save
+/// joined (design D1 of `smaller-diffs`): told apart where a pending page
+/// is told from a done one, so a resume that joins nothing pays no test.
+const JOINS: u8 = 2;
 
 /// The snapshot of a lazily resumed cell and which of its pages are still
 /// only in the snapshot.
 #[derive(Debug)]
 pub(super) struct Lazy {
     snapshot: Snapshot,
-    pending: Vec<bool>,
+    pending: Vec<u8>,
     pub(super) left: usize,
 }
 
@@ -142,7 +154,7 @@ impl Lazy {
         let pages = snapshot.pages();
         Self {
             snapshot,
-            pending: alloc::vec![true; pages],
+            pending: alloc::vec![PENDING; pages],
             left: pages,
         }
     }
@@ -156,6 +168,15 @@ impl Lazy {
     /// is restored yet.
     pub(super) fn snapshot_mut(&mut self) -> &mut Snapshot {
         &mut self.snapshot
+    }
+
+    /// Lets the snapshot give its frames back ([`Snapshot::give_back`]),
+    /// and marks the runs it may restore whole.
+    pub(super) fn give_back(&mut self) {
+        self.snapshot.give_back();
+        for run in self.snapshot.joined_runs() {
+            self.pending[run].fill(JOINS);
+        }
     }
 
     /// The snapshot back, nothing restored.
@@ -185,11 +206,17 @@ impl Lazy {
     }
 
     fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
-        let Some(i) = self.snapshot.find(addr).filter(|&i| self.pending[i]) else {
+        let Some(i) = self.snapshot.find(addr) else {
             return false;
         };
-        if self.snapshot.may_join() && self.restore_joined(i, pt, frames) {
-            return true;
+        match self.pending[i] {
+            PENDING => {}
+            DONE => return false,
+            _ => {
+                if self.restore_joined(i, pt, frames) {
+                    return true;
+                }
+            }
         }
         if self
             .snapshot
@@ -208,15 +235,15 @@ impl Lazy {
             user::sync_code(DirectMap::virt(t.phys), t.size.bytes());
             at += t.size.bytes();
         }
-        self.pending[i] = false;
+        self.pending[i] = DONE;
         self.left -= 1;
         true
     }
 
     /// Restores the 2 MiB page a tracked save joined that page `i` is part
     /// of, whole, if none of it is restored or dropped yet (design D1 of
-    /// `smaller-diffs`); returns whether it did. Out of line: a resume
-    /// that joins nothing pays one test.
+    /// `smaller-diffs`); returns whether it did. Otherwise its pages are
+    /// restored one by one from now on.
     #[cold]
     #[inline(never)]
     fn restore_joined(
@@ -225,19 +252,22 @@ impl Lazy {
         pt: &PageTable<Format>,
         frames: &mut impl Frames,
     ) -> bool {
-        let Some(run) = self.snapshot.joined(i) else {
-            return false;
-        };
-        if !self.pending[run.clone()].iter().all(|&p| p)
-            || !self
+        let run = self.snapshot.joined(i).unwrap_or(i..i + 1);
+        if self.pending[run.clone()].iter().all(|&p| p == JOINS)
+            && self
                 .snapshot
                 .restore_run(run.clone(), pt, &mut DirectMap, frames)
         {
-            return false;
+            self.left -= run.len();
+            self.pending[run].fill(DONE);
+            return true;
         }
-        self.left -= run.len();
-        self.pending[run].fill(false);
-        true
+        for p in &mut self.pending[run] {
+            if *p == JOINS {
+                *p = PENDING;
+            }
+        }
+        false
     }
 
     /// Frames the pages still pending take as they are restored: theirs,
@@ -245,7 +275,7 @@ impl Lazy {
     pub(super) fn needs(&self) -> u64 {
         let mut frames = 0;
         let mut last = [u64::MAX; 3];
-        for i in (0..self.pending.len()).filter(|&i| self.pending[i]) {
+        for i in (0..self.pending.len()).filter(|&i| self.pending[i] != DONE) {
             let page = self.snapshot.page(i);
             let shared = match page.data {
                 Data::Frame(phys) => KernelFrames.is_shared(phys, page.size),
@@ -270,7 +300,7 @@ impl Lazy {
     /// those it shares).
     pub(super) fn pending_bytes(&self) -> u64 {
         (0..self.pending.len())
-            .filter(|&i| self.pending[i])
+            .filter(|&i| self.pending[i] != DONE)
             .map(|i| self.snapshot.page(i))
             .filter(|p| matches!(p.data, Data::Bytes(_)))
             .map(|p| p.size.bytes())
@@ -291,8 +321,11 @@ impl Lazy {
     pub(super) fn discard(&mut self, addr: u64, len: u64) {
         for i in 0..self.pending.len() {
             let page = self.snapshot.page(i);
-            if self.pending[i] && page.virt >= addr && page.virt + page.size.bytes() <= addr + len {
-                self.pending[i] = false;
+            if self.pending[i] != DONE
+                && page.virt >= addr
+                && page.virt + page.size.bytes() <= addr + len
+            {
+                self.pending[i] = DONE;
                 self.left -= 1;
             }
         }
@@ -303,7 +336,7 @@ impl Lazy {
     /// they would read as zeros.
     pub(super) fn finish(&mut self, pt: &PageTable<Format>, meter: &Meter) -> bool {
         for i in 0..self.pending.len() {
-            if self.pending[i] {
+            if self.pending[i] != DONE {
                 let virt = self.snapshot.page(i).virt;
                 self.page_in(pt, meter, virt);
             }

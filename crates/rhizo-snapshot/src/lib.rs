@@ -1973,9 +1973,8 @@ impl Snapshot {
 
     /// Whether any record may be restored with others as one 2 MiB page
     /// ([`joined`](Self::joined)): a snapshot saved with tracking that
-    /// gives its frames back. One test for the others.
-    #[inline(always)]
-    pub fn may_join(&self) -> bool {
+    /// gives its frames back.
+    fn may_join(&self) -> bool {
         self.tracked && self.gives
     }
 
@@ -1993,6 +1992,19 @@ impl Snapshot {
         let at = self.records + first * RECORD;
         let run = first..first + ENTRIES;
         (self.bytes[at + CLEAN_AT] & JOINED != 0 && run.end <= self.page_count()).then_some(run)
+    }
+
+    /// Every run [`joined`](Self::joined) gives, in order: none unless the
+    /// snapshot was saved with tracking and gives its frames back.
+    pub fn joined_runs(&self) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+        let pages = if self.may_join() {
+            self.page_count()
+        } else {
+            0
+        };
+        (0..pages)
+            .filter(|&i| self.bytes[self.records + i * RECORD + CLEAN_AT] & JOINED != 0)
+            .filter_map(|i| self.joined(i).filter(|run| run.start == i))
     }
 
     /// Maps the records `run` as one 2 MiB page, writable and unmarked, on

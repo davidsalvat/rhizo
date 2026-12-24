@@ -10,7 +10,7 @@ nothing SHALL be copied by the write.
 - **THEN** the diff holds one 4 KiB page of that 2 MiB page, not the whole page
 
 #### Scenario: A large page written densely
-- **WHEN** a cell saved with tracking is resumed, writes at least 32 of the 4 KiB pages of a clean 2 MiB page, is saved with tracking again and resumed
+- **WHEN** a cell saved with tracking is resumed, writes at least 256 of the 4 KiB pages of a clean 2 MiB page, is saved with tracking again and resumed
 - **THEN** that 2 MiB page is mapped whole again, writable, and the next diff holds it whole
 
 #### Scenario: A large page written in one place per save
