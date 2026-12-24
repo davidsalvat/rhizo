@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
+    ktest_case!(calls_under_a_slice_do_not_add_up),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -555,6 +556,23 @@ fn long_calls_and_the_host_that_waits() {
         );
         arch::console::BootConsole.write_bytes(line.as_bytes());
     }
+}
+
+/// Calls that each end before their time is up do not add up: the tick that
+/// came during one is taken before the next. A cell beside them on the same
+/// CPU gets its turns (spec `scheduling`, "Other cells on one CPU").
+fn calls_under_a_slice_do_not_add_up() {
+    let mut host = Host::new();
+    let (other, watched) = watched_progress(&mut host);
+    let id = spawn(&mut host, "longcall", &[b"under-a-slice"]);
+    host.run(|h| h.finished(id).is_some());
+    let gap = watched.word(1).load(Ordering::Relaxed);
+    let gap = arch::timer::cycles_to_ns(gap).expect("calibrated");
+    let (ending, output) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(0), "{output}");
+    let all: u64 = output.trim().parse().expect("a time");
+    assert!(gap < all / 2, "off its CPU for {gap} ns of {all} ns");
+    assert!(host.kill(other));
 }
 
 /// Host operations mixed from the run's stop condition while cells run on

@@ -1,6 +1,7 @@
 //! One system call over 8 MiB (`getrandom`: 16, `writev`: 1,024 entries), of the kind its
 //! argument names (change `bound-long-calls`): makes it three times, each on
 //! memory or a file made in short calls, and prints `<kind> <first> <shortest>`, in nanoseconds.
+//! `under-a-slice` prints how long 100 shorter calls took.
 #![no_std]
 #![no_main]
 
@@ -237,8 +238,28 @@ fn number(mut n: u64) {
     print(&digits[i..]);
 }
 
+/// 100 calls one after another, each long but under a time slice: returns
+/// how long they all took.
+fn under_a_slice() -> u64 {
+    let at = map(0, 2 * LEN, READ_WRITE, 0);
+    let fill = |len| timed(nr::GETRANDOM, [at, len, 0, 0, 0, 0]).1;
+    let mut len = 16 << 10;
+    while len < 2 * LEN && fill(len) < 4_000_000 {
+        len *= 2;
+    }
+    let t0 = now_ns();
+    for _ in 0..100 {
+        fill(len);
+    }
+    now_ns() - t0
+}
+
 fn main() -> i32 {
     let kind = arg(1).unwrap_or_default();
+    if kind == b"under-a-slice" {
+        number(under_a_slice());
+        return 0;
+    }
     let first = once(kind);
     let shortest = once(kind).min(once(kind));
     print(kind);

@@ -79,6 +79,15 @@ last it looks once:
 The second is needed as much as the first. The CPU the host runs on runs
 cells too, and there it claims nothing: it waits for the slice to end.
 
+**The bound.** One call holds its CPU for one budget (10 ms) and one piece
+after its first look, or for one piece once the host claims the cell. Calls
+that each end before their budget do not add up: a tick that comes during a
+call is pending, and taken on the way back to the cell, before the next call.
+Each of the two ticks that end a slice comes late by at most one such call.
+So a cell keeps its CPU for at most two ticks, two budgets and two pieces, 41
+ms, where one that computes keeps it for two ticks, 20 ms. Its domain is
+charged for all of it.
+
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
 Otherwise it goes on with the next piece. So a call that nobody waits for
@@ -194,7 +203,10 @@ the call.
 progress is only a count. (For the two on files, once a descriptor that is
 replaced ends the calls pending on it: D6.) Siblings make calls and take page faults between
 two pieces, so a thread that asks for seconds of random bytes no longer
-stops them for seconds.
+stops them for seconds. The thread gives up the CPU with the cell's lock
+free, its progress in its own record: other threads change anything they
+like, the buffer included. If they unmap it, the call ends with the bytes
+given so far.
 
 **Others wait:**
 
