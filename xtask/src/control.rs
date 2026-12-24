@@ -2982,7 +2982,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
-    up()?;
+    let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !console.contains(SECRET_LINE),
@@ -3021,6 +3021,41 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run hello` shows the cell's output and its exit",
             &format!("{hello:?} and `exited 0`"),
         )?;
+        // The kernel's report of what it does not see (change
+        // `contain-speculation`) is taken from its console before any cell
+        // runs: `rhizo up` said it and recorded it if and only if it is
+        // there, and a cell printing that very line changes nothing.
+        const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
+        let reported = usize::from(console.lines().any(|l| l.starts_with(REPORT)));
+        let reports = |when: &str| -> Result {
+            let out = ok(&["audit", "tail"])?;
+            must(
+                out.matches("host kernel-report").count() == reported,
+                &format!("the audit log holds the kernel's own report, {when}"),
+                &format!("{reported} `kernel-report` records"),
+            )
+        };
+        must(
+            started.contains("a VM each") == (reported == 1),
+            "`rhizo up` repeats what the kernel does not see, with what to do",
+            "a warning if and only if the kernel's console has the report",
+        )?;
+        reports("after `rhizo up`")?;
+        let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
+        let before = state_file();
+        let forged = format!("/spill={REPORT}a predictor barrier\n");
+        let out = ok(&["run", "spill", "--file", &forged])?;
+        must(
+            out.contains(REPORT),
+            "a cell prints the line the kernel's report has",
+            "the line in the cell's output",
+        )?;
+        must(
+            state_file() == before,
+            "a cell printing the kernel's report changes no state",
+            "the state file as `rhizo up` left it",
+        )?;
+        reports("after a cell printed one")?;
         // An idle cell through every operation.
         let out = ok(&["run", "idle", "--detach"])?;
         let cell = out
