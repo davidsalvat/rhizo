@@ -171,7 +171,11 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         match got {
             Ok(Some(0)) => break,
             Ok(Some(got)) => (done, faults) = (done + got as u64, 0),
-            Ok(None) if faults < FAULTS_MAX && cx.pager.page_in(pt, mem, at, true) => faults += 1,
+            Ok(None)
+                if faults < FAULTS_MAX && cx.pager.page_in(pt, mem, at, true) == Paged::Done =>
+            {
+                faults += 1
+            }
             Err(Error::Wait) => {
                 waits = true;
                 break;
@@ -281,7 +285,10 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         cx.settle(most, before);
         match wrote {
             Ok(Some(n)) => (done, faults) = (done + n as u64, 0),
-            Ok(None) if faults < FAULTS_MAX && cx.pager.page_in(&cx.pt, cx.mem, at, false) => {
+            Ok(None)
+                if faults < FAULTS_MAX
+                    && cx.pager.page_in(&cx.pt, cx.mem, at, false) == Paged::Done =>
+            {
                 faults += 1;
                 // Another cell may have appended to the file meanwhile.
                 if done == 0
@@ -465,12 +472,8 @@ fn handle_fd<F, M, T, A: Frames, S: Services>(
     let on_cell = cx
         .net
         .handles()
-        .and_then(|hs| hs.grants.get(g))
-        .is_some_and(|x| {
-            matches!(x.object(), rhizo_cap::Object::Cell(_))
-                && x.holder() == cell.id
-                && x.label().as_bytes() == label
-        });
+        .and_then(|hs| hs.grants.entry(cell.id, label, g))
+        .is_some_and(|x| matches!(x.object(), rhizo_cap::Object::Cell(_)));
     if !on_cell {
         return Err(-ENXIO);
     }

@@ -402,6 +402,7 @@ fn a_waiting_cell_uses_no_cpu() {
     let pair = spawn(&mut host, "loopback", &[b"pair", b"7301", b"1", b"wait"]);
     step_until_waiting(&mut host); // in `accept`, its client asleep
     let chatter = spawn(&mut host, "chatter", &[]);
+    host.wait_unwatched();
     host.run(|h| h.finished(chatter).is_some());
     assert!(host.finished(pair).is_none(), "the server still waits");
     assert_eq!(host.waiting(), 1, "and it is not runnable");
@@ -417,6 +418,7 @@ fn a_waiting_cell_uses_no_cpu() {
 fn only_the_cells_waiting_on_a_socket_wake() {
     use crate::prof::{self, Count};
     let mut host = Host::new();
+    host.wait_unwatched();
     let idle = spawn(&mut host, "loopback", &[b"serve", b"7310", b"1"]);
     step_until_waiting(&mut host); // it reaches `accept` and waits
     prof::start();
@@ -442,6 +444,7 @@ fn latencies_count_from_the_first_idle_moment() {
     const SLEEPERS: u64 = 4;
     for settle in [false, true] {
         let mut host = Host::new();
+        host.wait_unwatched();
         prof::start();
         if settle {
             prof::settle();
@@ -611,16 +614,14 @@ fn a_loaded_copy_takes_no_connection_through_the_card() {
     let ip = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
     let port = alloc::format!("{port}");
     let args: [&[u8]; 4] = [b"ping", port.as_bytes(), b"200", ip.as_bytes()];
+    step_until(&mut host, "earlier connections to close", |_| {
+        crate::cell::wire_connected() == 0
+    });
     let id = spawn(&mut host, "loopback", &args);
     assert!(host.set_egress(id, crate::wire::echo_egress()));
-    // Far enough for the connection to be open.
-    let before = crate::cell::wire_sockets();
-    while crate::cell::wire_sockets() == before {
-        host.step();
-    }
-    for _ in 0..20 {
-        host.step();
-    }
+    step_until(&mut host, "the connection to open", |_| {
+        crate::cell::wire_connected() == 1
+    });
     let original = host.suspend(id).expect("in the middle");
     let copy = loaded(&original.export(&DirectMap, crate::arch::mem::crc32c));
     let copy = host.resume(copy, Resume::Lazy, true, true).expect("resume");

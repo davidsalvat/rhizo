@@ -348,6 +348,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         network: true,
         pci_card: false,
         cpus,
+        pin: false,
         memory_mib,
         bench: None,
         shard: None,
@@ -2592,25 +2593,59 @@ fn modules_part(p: &ModulesPart) -> Result {
         "--",
         "root",
     ])?);
-    let asked = |out: &str| -> Option<String> {
-        out.lines()
-            .find(|l| l.contains(&format!(" {root}  net 1 as `")))
-            .and_then(|l| l.split_whitespace().next())
-            .map(String::from)
+    // The number of the root agent's waiting add, and its code.
+    let asked = |out: &str| -> Option<(String, String)> {
+        let mut lines = out.lines();
+        let n = lines.find_map(|l| {
+            l.strip_prefix("add ")?
+                .strip_suffix(&format!(", of cell {root}"))
+        })?;
+        let code = lines.next()?.trim().strip_prefix("code:")?.trim();
+        Some((n.into(), code.into()))
     };
     let out = wait(
         "`rhizo approvals` lists the root agent's add of `net`",
-        "`N  CELL  net 1 as `n`, egress full` and `1 waiting`",
+        "`add N, of cell CELL`, its code and `1 waiting`",
         &["approvals"],
         &|out| asked(out).is_some() && out.contains("1 waiting"),
     )?;
+    // All it grants (change `show-whole-approvals`).
+    let shows = |name: &str, text: &str| {
+        let row = format!("  {:13}{text}", format!("{name}:"));
+        must(
+            out.lines().any(|l| l.starts_with(&row)),
+            "the approval shows what it grants",
+            &format!("`{}`", row.trim()),
+        )
+    };
+    for (name, text) in [
+        ("module", "net"),
+        ("version", "1"),
+        ("label", "n"),
+        ("egress", "full"),
+        ("signature", "NONE"),
+        ("memory", "4 MiB"),
+        ("may add", "no modules"),
+    ] {
+        shows(name, text)?;
+    }
+    let (first, code) = asked(&out).unwrap_or_default();
+    // Not at a terminal: by the code of what was shown only.
+    refused_with(&["approve", &first], "needs the code")?;
+    let other: String = code.chars().rev().collect();
+    refused_with(&["approve", &first, &other], "not the code of what waits")?;
+    let still = ok(&["approvals"])?;
     must(
-        out.contains("net 1 as `n`, egress full"),
-        "the approval shows the module, its label and its egress",
-        "`net 1 as `n`, egress full`",
+        asked(&still) == Some((first.clone(), code.clone())),
+        "an approval refused leaves the add waiting",
+        "the same number and code in `rhizo approvals`",
     )?;
-    let first = asked(&out).unwrap_or_default();
-    ok(&["approve", &first])?;
+    let out = ok(&["approve", &first, &code])?;
+    must(
+        out.contains(&format!("approved {first} (code {code})")),
+        "`rhizo approve` prints the code it approved",
+        "`approved N (code CODE)`",
+    )?;
     // Its child, then the second add waiting.
     // The module child's row: indented, its module as its image.
     let row_of = |out: &str| {
@@ -2621,9 +2656,10 @@ fn modules_part(p: &ModulesPart) -> Result {
         "`rhizo approve` makes the module child, and the second add waits",
         "a child under the agent in `ps --tree`, then another approval",
         &["approvals"],
-        &|out| asked(out).is_some_and(|n| n != first),
+        &|out| asked(out).is_some_and(|(n, _)| n != first),
     )?;
-    let second = asked(&out).unwrap_or_default();
+    let (second, _) = asked(&out).unwrap_or_default();
+    refused_with(&["approve", &second, &code], "not the code of what waits")?;
     let tree = ok(&["ps", "--tree"])?;
     must(
         row_of(&tree),
@@ -2982,7 +3018,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
-    up()?;
+    let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !console.contains(SECRET_LINE),
@@ -3021,6 +3057,41 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run hello` shows the cell's output and its exit",
             &format!("{hello:?} and `exited 0`"),
         )?;
+        // The kernel's report of what it does not see (change
+        // `contain-speculation`) is taken from its console before any cell
+        // runs: `rhizo up` said it and recorded it if and only if it is
+        // there, and a cell printing that very line changes nothing.
+        const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
+        let reported = usize::from(console.lines().any(|l| l.starts_with(REPORT)));
+        let reports = |when: &str| -> Result {
+            let out = ok(&["audit", "tail"])?;
+            must(
+                out.matches("host kernel-report").count() == reported,
+                &format!("the audit log holds the kernel's own report, {when}"),
+                &format!("{reported} `kernel-report` records"),
+            )
+        };
+        must(
+            started.contains("a VM each") == (reported == 1),
+            "`rhizo up` repeats what the kernel does not see, with what to do",
+            "a warning if and only if the kernel's console has the report",
+        )?;
+        reports("after `rhizo up`")?;
+        let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
+        let before = state_file();
+        let forged = format!("/spill={REPORT}a predictor barrier\n");
+        let out = ok(&["run", "spill", "--file", &forged])?;
+        must(
+            out.contains(REPORT),
+            "a cell prints the line the kernel's report has",
+            "the line in the cell's output",
+        )?;
+        must(
+            state_file() == before,
+            "a cell printing the kernel's report changes no state",
+            "the state file as `rhizo up` left it",
+        )?;
+        reports("after a cell printed one")?;
         // An idle cell through every operation.
         let out = ok(&["run", "idle", "--detach"])?;
         let cell = out
@@ -3156,11 +3227,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a suspended cell holds the host's signal, and the reply says so",
             "`signal 15 pending in suspended N until resumed`",
         )?;
+        let file = files.join("held.rhz").to_string_lossy().into_owned();
+        ok(&["save", &held, &file])?;
         ok(&["resume", &held])?;
         let out = ok(&["attach", &held])?;
         must(
             out.contains(&format!("cell {held} killed by signal 15")),
             "a held signal is delivered at the resume",
+            "`cell N killed by signal 15`",
+        )?;
+        let out = ok(&["load", &file])?;
+        let saved = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &saved])?;
+        let out = ok(&["attach", &saved])?;
+        must(
+            out.contains(&format!("cell {saved} killed by signal 15")),
+            "a held signal is in the file `rhizo save` writes",
             "`cell N killed by signal 15`",
         )?;
         let parent = detached(&[
@@ -3200,7 +3286,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "the suspended parent and its running child are killed",
             "a `killed` line for each",
         )?;
-        for c in [&handler, &plain, &held, &parent, &child] {
+        for c in [&handler, &plain, &held, &saved, &parent, &child] {
             ok(&["kill", c])?; // forget it
         }
         // A subtree of more cells than the audit ring holds records of
@@ -4432,6 +4518,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "`rhizo module build --twice` builds the lockfile twice into equal trees",
                 "two `builder N: cell ID, tree D` lines with one digest, and `2 builds equal`",
             )?;
+            let audit = ok(&["audit", "tail"])?;
+            must(
+                audit.contains("\"files_confined\":true"),
+                "`rhizo module build` keeps its package proxy from the operator's files",
+                "a `proxy-build` line with `\"files_confined\":true`",
+            )?;
             let module = files.join("demo-1.0.rzmod");
             let out = ok(&["ps"])?;
             must(
@@ -4711,6 +4803,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 children.len() == 2,
                 "`/fork 2` makes two branches",
                 "`forked cell N into [A, B]`",
+            )?;
+            // More than the VM has: the conversation goes on, as the steps
+            // below show.
+            let said = first.send("/fork 8", "[rhizo] forked");
+            must(
+                said.as_ref().is_err_and(|e| {
+                    e.contains("8 children need 512 MiB, 64 each, and ")
+                        && e.contains(" are left: make fewer branches")
+                        && e.contains("`rhizo up --memory`")
+                }),
+                &format!("a `/fork` that does not fit says what it needs (it said: {said:?})"),
+                "`8 children need 512 MiB, 64 each, and N are left: make fewer branches, ...`",
             )?;
             let listed = step(&mut first, "/branches", "[rhizo] 3 branches")?;
             must(
@@ -4996,7 +5100,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "the VM ends when the server of `rhizo up` is killed",
         "its VMM gone within 10 s",
     )?;
-    up_with(&[])?;
+    // Each vCPU on a host core of its own, on every VMM (change
+    // `contain-speculation`, design D7).
+    up_with(&["--pin"])?;
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    must(
+        console.contains("[rhizo] vCPUs on host CPUs ["),
+        "`rhizo up --pin` finds the VMM's vCPU threads and pins them",
+        "`[rhizo] vCPUs on host CPUs [N]` in `console.log`",
+    )?;
     ok(&["down"])?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?

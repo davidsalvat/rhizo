@@ -819,6 +819,7 @@ fn measure_cells(
         network: true,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -854,6 +855,7 @@ fn measure_cells(
         let (mut suspend_p90, mut suspend_diff) = (Vec::new(), Vec::new());
         let mut save_diff = Vec::new();
         let mut returned = Vec::new();
+        let mut busy_backed = Vec::new();
         let (mut cold, mut warm) = (Vec::new(), Vec::new());
         let (mut wasm_cold, mut wasm_warm) = (Vec::new(), Vec::new());
         let (mut file_write_read, mut fork_files) = (Vec::new(), Vec::new());
@@ -875,6 +877,7 @@ fn measure_cells(
         let (mut thread_create, mut futex_wake) = (Vec::new(), Vec::new());
         let mut syscall = Vec::new();
         let mut switch_fp = Vec::new();
+        let mut same_pointer = Vec::new();
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
@@ -943,6 +946,9 @@ fn measure_cells(
                     }
                     if let Some(bytes) = returned_bytes(&out.output, &out.marks) {
                         returned.push(bytes as f64);
+                    }
+                    if let Some(bytes) = busy_backed_bytes(&out.marks) {
+                        busy_backed.push(bytes as f64);
                     }
                     if let Some(d) = parse_density_line(&out.output) {
                         density = Some(d);
@@ -1058,6 +1064,9 @@ fn measure_cells(
                     let field = |line, key| crate::profile::field(&out.output, line, key);
                     if let Some(ns) = field("rhizo-shares", "switch_ns") {
                         switch_domains.push(ns as f64);
+                    }
+                    if let Some(ns) = field("rhizo-shares", "same_pointer_ns") {
+                        same_pointer.push(ns as f64);
                     }
                     for (v, key) in crowded.iter_mut().zip(CROWD_KEYS) {
                         if let Some(ns) = field("rhizo-crowd", key) {
@@ -1180,6 +1189,7 @@ fn measure_cells(
             ("cell.switch_untagged_ns", "ns", &mut untagged),
             ("cell.switch_fp_ns", "ns", &mut switch_fp),
             ("cell.switch_domains_ns", "ns", &mut switch_domains),
+            ("cell.switch_same_pointer_ns", "ns", &mut same_pointer),
             ("cell.crowded_fork_us", "us", crowd_fork),
             ("cell.crowded_kill_us", "us", crowd_kill),
             ("cell.crowded_suspend_us", "us", crowd_suspend),
@@ -1190,6 +1200,7 @@ fn measure_cells(
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
             ("density.returned_bytes", "bytes", &mut returned),
+            ("density.busy_backed_bytes", "bytes", &mut busy_backed),
             ("cell.suspend_diff_us", "us", &mut suspend_diff),
             ("cell.save_diff_us", "us", &mut save_diff),
             ("cell.resume_us", "us", &mut resume),
@@ -1485,6 +1496,7 @@ fn measure_runtime(
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: rt.memory_mib,
         bench: None,
         shard: None,
@@ -1675,7 +1687,21 @@ fn returned_bytes(output: &str, marks: &[crate::vmm::Mark]) -> Option<u64> {
     let pss = |name: &str| marks.iter().find(|m| m.name == name)?.pss_bytes;
     let drop = pss("returned-live")?.saturating_sub(pss("returned-after")?);
     report::text(&returned_note(drop, touched));
+    // Where the rest is (design D2 of `report-what-stays-free`): shown.
+    if let Some(line) = output.lines().find(|l| l.starts_with("rhizo-returned ")) {
+        report::text(line);
+    }
     Some(drop)
+}
+
+/// Memory a busy VM keeps backed after a burst (design D3 of
+/// `report-what-stays-free`): the VMM's proportional set size at the
+/// `busy-after` mark, 1000 forks ended 10 s before while a cell kept
+/// working, less at `busy-before`, before the forks. `None` without both
+/// marks (no balloon device).
+fn busy_backed_bytes(marks: &[crate::vmm::Mark]) -> Option<i64> {
+    let pss = |name: &str| marks.iter().find(|m| m.name == name)?.pss_bytes;
+    Some(pss("busy-after")? as i64 - pss("busy-before")? as i64)
 }
 
 /// The line beside `density.returned_bytes`: a drop above what the forks
@@ -2088,6 +2114,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: vmm::DEFAULT_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -4673,6 +4700,19 @@ mod tests {
             ]
         );
         assert!(parse_modules_line("rhizo-modules add_python_ns=1").is_empty());
+    }
+
+    #[test]
+    fn busy_backed_bytes_is_the_growth_between_the_marks() {
+        let mark = |name: &str, pss| crate::vmm::Mark {
+            name: name.into(),
+            at: std::time::Duration::ZERO,
+            cpu_ns: None,
+            pss_bytes: Some(pss),
+        };
+        let marks = [mark("busy-before", 60 << 20), mark("busy-after", 64 << 20)];
+        assert_eq!(busy_backed_bytes(&marks), Some(4 << 20));
+        assert_eq!(busy_backed_bytes(&marks[..1]), None, "a mark missing");
     }
 
     #[test]

@@ -103,6 +103,14 @@ pub struct Info {
     /// The deny floor the kernel holds (`None`: a kernel of protocol 3, or
     /// a server that sent none).
     pub floor: Option<crate::floor::Floor>,
+    /// The speculation protections the kernel said at its start that it does
+    /// not see, in its words.
+    pub unseen: Option<String>,
+    /// Whether each vCPU has a host core of its own (`up --pin`).
+    pub pinned: bool,
+    /// Whether the VM is for tenants that do not trust each other
+    /// (`up --production`).
+    pub production: bool,
 }
 
 impl Info {
@@ -113,6 +121,14 @@ impl Info {
         );
         if let Some(p) = self.protocol {
             text += &format!("protocol={p}\n");
+        }
+        if let Some(u) = &self.unseen {
+            text += &format!("unseen={u}\n");
+        }
+        for (name, on) in [("pinned", self.pinned), ("production", self.production)] {
+            if on {
+                text += &format!("{name}=1\n");
+            }
         }
         if let Some(f) = &self.floor {
             text += &f.encode();
@@ -138,6 +154,9 @@ impl Info {
                 None => None,
             },
             floor: crate::floor::Floor::decode(text),
+            unseen: field("unseen").map(String::from),
+            pinned: field("pinned") == Some("1"),
+            production: field("production") == Some("1"),
         })
     }
 
@@ -185,12 +204,18 @@ mod tests {
                 model: None,
                 index: Vec::new(),
             }),
+            unseen: Some("a predictor barrier; more".into()),
+            pinned: true,
+            production: true,
         };
         assert_eq!(Info::decode(&info.encode()), Some(info.clone()));
         // A version-3 server wrote no protocol.
         let old = Info {
             protocol: None,
             floor: None,
+            unseen: None,
+            pinned: false,
+            production: false,
             ..info
         };
         assert_eq!(old.encode().lines().count(), 7);

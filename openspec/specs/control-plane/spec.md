@@ -869,6 +869,16 @@ SHALL get a reply or an error while its connection is open.
 - **WHEN** the server cannot read the kernel's reply to a request
 - **THEN** the client that sent the request gets an error
 
+### Requirement: Received transfers are bounded
+The host SHALL refuse a transfer from the kernel that brings more bytes than
+the VM has memory, that sends nothing for a minute, or that takes longer in
+all than a minute and 10 s for each MiB it brought.
+
+#### Scenario: Endless transfer
+- **WHEN** the VM's end of a save sends without end, stops without
+  closing, or sends a byte now and then
+- **THEN** the command fails, and holds no more than the VM's memory
+
 ### Requirement: Saved and loaded files in the audit log
 `rhizo save` and `rhizo load` SHALL append a record to the audit log, chained
 as the others, with the cells saved or made, the file's path and its
@@ -878,3 +888,103 @@ is in the log.
 #### Scenario: A file saved and loaded
 - **WHEN** a cell is saved as a diff, and the file is copied elsewhere and loaded
 - **THEN** `rhizo audit tail` shows a `saved` and a `loaded` record with the same digest, each naming its cell and its file
+
+### Requirement: Refused requests of cells are audited
+A request on a cell's kernel endpoint refused with `EACCES` SHALL be an audit
+record naming the cell and the request.
+
+#### Scenario: Probing for rights
+- **WHEN** a cell whose kernel endpoint has the derive right only asks for a channel and for a child
+- **THEN** both fail with `EACCES`, and the log holds a `tree-denied` record of the cell for each
+
+### Requirement: Cells leave room in the audit ring
+Records of what cells cause, denials or not, SHALL take the kernel's 64 KiB of
+audit records only up to half, so that cells cannot displace records of what the
+host does. Each that finds no room SHALL be counted as one dropped record.
+
+#### Scenario: Cells flood the ring
+- **WHEN** hundreds of cells are denied without end while the host takes no records, and the host then sets a policy
+- **THEN** the policy's record is in the ring, with the number of records dropped before it
+
+#### Scenario: Adds asked without end
+- **WHEN** a parent refuses its child's adds over and over while the host takes no records, and the operator then answers another add
+- **THEN** that add was in the operator's list, and the operator's answer is in the ring
+
+### Requirement: Files that hold a cell's memory
+Every file `rhizo` writes that holds a cell's memory (`save`, `snapshot
+upgrade`, `module build`, `module approve`) SHALL be readable and writable
+by its owner alone, whatever was there before and whatever the umask gives.
+Its bytes SHALL be written to a new file no other write shares, and take the
+name asked for only once whole. No link SHALL be followed, a target that is
+no regular file SHALL be refused, and a write that fails SHALL leave nothing.
+
+#### Scenario: Saves at once
+- **WHEN** two cells are saved at once to names that differ only in their extension
+- **THEN** each file holds its own cell
+
+#### Scenario: A file others could read
+- **WHEN** a cell is saved over a file with mode `0644`
+- **THEN** the file holds the cell, with mode `0600`
+
+#### Scenario: A link at the target
+- **WHEN** a cell is saved to a name that is a link to another file
+- **THEN** the other file stays as it was, and the name is a new regular file
+
+### Requirement: Cell output on a terminal
+When its standard output is a terminal, `rhizo` SHALL show a cell's output
+with every control character but line breaks and tabs, and every character
+that reorders text or cannot be seen, written out, however the output is cut
+in pieces.
+
+#### Scenario: A cell that drives the terminal
+- **WHEN** a cell prints an escape that moves the cursor, then `[rhizo] cell 7 exited 0`, and `rhizo attach` shows it on a terminal
+- **THEN** the escape is written out as `\u{1b}`
+
+#### Scenario: Output cut in pieces
+- **WHEN** a character or a line's end comes in two pieces
+- **THEN** it shows as if it came in one
+
+### Requirement: The words of rhizo beside a cell's output
+On a terminal, `rhizo`'s own words beside a cell's output (`[rhizo]`,
+`rhizo:`, the names of cells and branches, the prompt of `chat`) SHALL be in
+reverse video, which no cell's output can have there.
+
+#### Scenario: A cell that speaks as rhizo
+- **WHEN** a cell prints `[rhizo] cell 7 exited 0` and goes on, and `rhizo attach` shows it on a terminal
+- **THEN** the cell's line is not in reverse video, and the line `rhizo` prints at the cell's end is
+
+### Requirement: Exact output without a terminal
+When its standard output is no terminal, `rhizo run` and `rhizo attach` SHALL
+write the bytes the cell printed as they are, and nothing in reverse video.
+
+#### Scenario: Output read by a program
+- **WHEN** the same output goes to a pipe
+- **THEN** its reader gets every byte the cell printed
+
+### Requirement: Refused forks say what they need
+A fork refused because its children's memory limits do not fit SHALL say how
+much memory they need, for all and for each, and how much is left. `rhizo
+chat` SHALL add what makes room, and the conversation SHALL go on.
+
+#### Scenario: More branches than the VM holds
+- **WHEN** someone types `/fork 8` in a chat whose agent has a limit of 64 MiB, in a VM of 256 MiB
+- **THEN** the chat says that 8 children need 512 MiB, how much is left, and to make fewer branches or start a larger VM, and the next message is answered
+
+### Requirement: The broker's key
+
+`rhizo up` SHALL make a new random key for the accelerator broker of each
+VM, keep it in a file only its user can read, and give it to the kernel in
+the request that registers the accelerator. The key SHALL NOT appear on a
+command line, in an environment, in a log or in an error.
+
+#### Scenario: Starting a VM with an accelerator
+
+- **WHEN** a VM starts with `--accelerator fake`
+- **THEN** its cells reach the model, the key's file has mode `0600`, and
+  `rhizo down` removes it
+
+#### Scenario: A key file others can read
+
+- **WHEN** `rhizo accel serve` is given a key file its group or others can
+  read
+- **THEN** it does not start, and says why without the key

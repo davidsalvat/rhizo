@@ -112,6 +112,46 @@ pub(super) fn egress(e: &rhizo_control::Egress) -> Result<rhizo_cap::Egress, u16
     })
 }
 
+pub fn wire_limits(l: rhizo_cap::Limits) -> rhizo_control::Limits {
+    rhizo_control::Limits {
+        memory: l.memory,
+        cpu_ns: l.cpu_ns,
+        sockets: l.sockets,
+        cells: l.cells,
+    }
+}
+
+/// A module policy on the wire, `None` for the empty one (version 5).
+pub fn wire_modules(p: &rhizo_cap::modules::Policy) -> Option<Box<rhizo_control::cell::Modules>> {
+    use rhizo_control::cell::{Allow, allow};
+    if p.is_empty() {
+        return None;
+    }
+    let b = p.budget();
+    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+    Some(Box::new(rhizo_control::cell::Modules {
+        children: b.children,
+        memory: b.memory,
+        cpu_ns: b.cpu_ns,
+        sockets: b.sockets,
+        host: p.approver() == rhizo_cap::modules::Approver::Host,
+        entries: p
+            .entries()
+            .iter()
+            .map(|e| Allow {
+                module: e.module.as_bytes().to_vec(),
+                version: e.version.as_bytes().to_vec(),
+                memory: e.caps.memory,
+                cpu_ns: e.caps.cpu_ns,
+                sockets: e.caps.sockets,
+                flags: bit(e.ask, allow::ASK)
+                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
+                    | bit(e.unsigned, allow::UNSIGNED),
+            })
+            .collect(),
+    }))
+}
+
 /// The wire's egress policy from the tree's.
 pub fn wire_egress(e: &rhizo_cap::Egress) -> rhizo_control::Egress {
     use rhizo_cap::{Egress, Proto};
@@ -235,6 +275,10 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
+        // Ends found in the middle of another change of the tree come first
+        // (`Host::gather`), here and before each request: a cell that knows
+        // of an end asks with the budget it gave back.
+        self.settle();
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
         if signals::NOTICES.load(Ordering::Relaxed) {
@@ -250,6 +294,7 @@ impl Host {
         };
         let mut served = 0;
         while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            self.settle();
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
@@ -420,14 +465,10 @@ impl Host {
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
-                // The entry outlives its grant, whose number another
-                // cell's grant may have taken since.
                 let held = self.with_handles(|_, _, grants| {
-                    grants.get(g).is_some_and(|x| {
-                        matches!(x.object(), Object::Cell(_))
-                            && x.holder() == asked.cell
-                            && *x.label() == l
-                    })
+                    grants
+                        .entry(asked.cell, l.as_bytes(), g)
+                        .is_some_and(|x| matches!(x.object(), Object::Cell(_)))
                 });
                 if held { Ok(g) } else { Err(EACCES) }
             }

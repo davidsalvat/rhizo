@@ -13,6 +13,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
     ktest_case!(cascade_and_promote),
+    ktest_case!(a_child_that_ends_during_its_move),
+    ktest_case!(an_end_told_to_the_host_leaves_its_room),
+    ktest_case!(children_promoted_as_they_end),
+    ktest_case!(a_child_told_gone_leaves_its_room),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(files_count_after_a_resume),
@@ -384,6 +388,156 @@ fn cascade_and_promote() {
     assert_eq!(free_or_in_heap(), before, "every frame came back");
 }
 
+/// A child ends on another CPU before the host looks, and the host moves it
+/// out of its domain: the move and the end are one after the other, never
+/// one inside the other (spec `cell-hierarchy`, re-parenting).
+fn a_child_that_ends_during_its_move() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(64), 8));
+    let cell = super::handles::handles_in(&mut host, &[b"echo"]);
+    host.adopt(cell, parent, child(8, 0), Actor::Host)
+        .expect("placed");
+    let mut looks = 0;
+    host.run(|h| {
+        looks += 1;
+        if looks == 2 {
+            // The other CPUs run; it ends at a line of input, and this one
+            // looks away until it has.
+            super::handles::go(h, cell);
+            let until = crate::cell::now_ns() + 200_000_000;
+            while crate::cell::now_ns() < until {
+                core::hint::spin_loop();
+            }
+            h.reparent(cell, HOST, Actor::Host).expect("still there");
+        }
+        looks > 1 && h.finished(cell).is_some()
+    });
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), "echo go\n".into()));
+    assert_eq!(host.tree().get(cell).map(|n| n.id()), None, "gone");
+    assert!(host.kill(parent));
+    assert!(host.tree().is_empty());
+}
+
+/// The host finds that a child ended in the middle of one operation, and is
+/// told of it: the next one, before another look, has the child's budget.
+fn an_end_told_to_the_host_leaves_its_room() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(64), 1));
+    let cell = super::handles::handles_in(&mut host, &[b"echo"]);
+    host.adopt(cell, parent, child(8, 0), Actor::Host)
+        .expect("placed");
+    let next = idle(&mut host);
+    let mut looks = 0;
+    host.run(|h| {
+        looks += 1;
+        if looks == 2 {
+            super::handles::go(h, cell);
+            let until = crate::cell::now_ns() + 200_000_000;
+            while crate::cell::now_ns() < until {
+                core::hint::spin_loop();
+            }
+            assert!(h.suspend(cell).is_none(), "it ended");
+            assert!(h.take_finished().iter().any(|f| f.id == cell), "told");
+            h.adopt(next, parent, child(8, 0), Actor::Host)
+                .expect("room for one child");
+        }
+        looks > 1
+    });
+    assert!(host.kill(parent));
+    assert!(host.tree().is_empty());
+}
+
+/// Hostile (spec `cell-hierarchy`, promotion): cells that promote their
+/// children as these end, on every CPU, leave a tree without them. Both
+/// budgets twice over fit in memory: a copy holds its maker's whole limit
+/// for a moment.
+fn children_promoted_as_they_end() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    for _ in 0..4 {
+        let askers = [(); 2].map(|()| {
+            let asker = spawn(&mut host, "asker", &[b"promoter"]);
+            assert!(host.set_limits(asker, quota(26), 26), "a budget");
+            let rights = kernel::SPAWN | kernel::NARROW;
+            host.grant_kernel(asker, rights).expect("kernel endpoint");
+            asker
+        });
+        host.run(|_| false);
+        for asker in askers {
+            assert_eq!(ended(&host, asker), (Ending::Exit(0), "done\n".into()));
+        }
+        assert!(host.tree().is_empty());
+        host.take_finished();
+    }
+    // Each of these ends once promoted, so all 24 are, and each takes its MiB
+    // from the budget for good: with the 276 KiB of the asker itself, the most
+    // it is asked for.
+    let asker = spawn(&mut host, "asker", &[b"keeper"]);
+    assert!(host.set_limits(asker, quota(26), 26), "a budget");
+    host.grant_kernel(asker, kernel::SPAWN | kernel::NARROW)
+        .expect("kernel endpoint");
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, asker),
+        (Ending::Exit(0), "promoted 24\n".into())
+    );
+    assert!(host.tree().is_empty());
+}
+
+/// A cell told that a child is gone gets another in its room by a request it
+/// sent already: the budget is back with the answer (spec `cell-hierarchy`,
+/// budgets). At every look each live cell is in the tree, whose children fit
+/// their parent's limits; once the children ended, the asker's whole budget
+/// is free again, less what went with those promoted. On one CPU no child can
+/// end while requests are served, so only more CPUs can show a room missing.
+fn a_child_told_gone_leaves_its_room() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    for _ in 0..12 {
+        let asker = spawn(&mut host, "asker", &[b"refill"]);
+        assert!(host.set_limits(asker, quota(4), 2), "a budget");
+        host.grant_kernel(asker, kernel::SPAWN | kernel::NARROW)
+            .expect("kernel endpoint");
+        host.run(|h| {
+            let live = h.live();
+            assert!(live <= h.tree().len(), "a live cell out of the tree");
+            assert_eq!(h.tree().check(), Ok(()));
+            // Looks away, so that what the cell asks in one go is there in
+            // one go.
+            let until = crate::cell::now_ns() + 1_000_000;
+            while crate::cell::now_ns() < until {
+                core::hint::spin_loop();
+            }
+            live == 1 && h.has_output(asker) // it waits, its children ended
+        });
+        let promoted = match host.output(asker) {
+            Some(b"promoted 0\n") => 0u8,
+            Some(b"promoted 1\n") => 1,
+            Some(b"promoted 2\n") => 2,
+            _ => panic!("refused: {:?}", ended(&host, asker)),
+        };
+        assert_eq!((host.live(), host.tree().len()), (1, 1));
+        let limits = host.tree().get(asker).expect("in the tree").limits();
+        let free = host.tree().own(asker).expect("in the tree");
+        assert_eq!(free, limits);
+        assert_eq!(
+            (free.memory, free.cells),
+            ((4 - u64::from(promoted)) * MIB, 2 - u32::from(promoted))
+        );
+        assert!(host.kill(asker));
+        assert!(host.tree().is_empty());
+        host.take_finished();
+    }
+}
+
 /// Spec `cell-hierarchy`, "Files count": a cell with an 8 MiB memory limit
 /// that writes a file until refused has taken at most 8 MiB in all, its
 /// file data counted with its pages; all of it comes back.
@@ -476,9 +630,13 @@ fn files_count_after_a_resume() {
             hog = host
                 .resume(snapshot, mode, true, false)
                 .unwrap_or_else(|_| panic!("not resumed"));
-            for _ in 0..4 {
-                host.step(); // some of its pages are back
-            }
+            // It looks for its file once and sleeps again: some of its pages
+            // are back.
+            let pending = host.pending_pages(hog).expect("live");
+            assert!(host.wake(hog));
+            step_until(&mut host, "the cell to look and sleep", |h| h.asleep(hog));
+            let left = host.pending_pages(hog).expect("live");
+            assert!(left < pending || pending == 0, "{left} of {pending}");
             *count = host.counted_frames(hog).expect("live");
         }
         // Its program's pages, shared until its first suspend, are its own

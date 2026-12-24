@@ -3,7 +3,7 @@
 
 use crate::USER_END;
 use rhizo_hal::{PhysicalMemory, index};
-use rhizo_mm::paging::{EntryFormat, PageFlags, PageTable};
+use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize, PageTable};
 
 /// A user address that is not mapped, or not with the needed permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,12 +113,26 @@ pub fn copy_to<F: EntryFormat>(
     })
 }
 
+/// What a [`Pager`] did about a page that was missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Paged {
+    /// It is accessible now.
+    Done,
+    /// The pager has no page for that address.
+    Nothing,
+    /// The cell has a page there, of this size, that is not in memory, and
+    /// there is no memory to bring it back: nothing may be mapped in its
+    /// place.
+    NoMemory(PageSize),
+}
+
 /// Makes user addresses accessible on demand: pages of a lazily resumed cell
 /// (H4) or copy-on-write pages (H5).
 pub trait Pager<F: EntryFormat, M: PhysicalMemory> {
     /// Tries to make the page containing `addr` accessible (writable when
-    /// `write`); returns whether it did.
-    fn page_in(&mut self, pt: &PageTable<F>, mem: &mut M, addr: u64, write: bool) -> bool;
+    /// `write`).
+    fn page_in(&mut self, pt: &PageTable<F>, mem: &mut M, addr: u64, write: bool) -> Paged;
 
     /// Forgets pages in `addr..addr + len` that are not in memory yet: the
     /// cell unmapped them, so they must not come back.
@@ -144,8 +158,8 @@ pub trait Pager<F: EntryFormat, M: PhysicalMemory> {
 pub struct NoPager;
 
 impl<F: EntryFormat, M: PhysicalMemory> Pager<F, M> for NoPager {
-    fn page_in(&mut self, _: &PageTable<F>, _: &mut M, _: u64, _: bool) -> bool {
-        false
+    fn page_in(&mut self, _: &PageTable<F>, _: &mut M, _: u64, _: bool) -> Paged {
+        Paged::Nothing
     }
 }
 
@@ -161,7 +175,7 @@ pub fn read<F: EntryFormat, M: PhysicalMemory>(
     // without mapping anything cannot loop forever.
     for _ in 0..=out.len() / 4096 + 2 {
         match copy_from(pt, mem, addr, out) {
-            Err(Fault(at)) if pager.page_in(pt, mem, at, false) => {}
+            Err(Fault(at)) if pager.page_in(pt, mem, at, false) == Paged::Done => {}
             done => return done,
         }
     }
@@ -178,7 +192,7 @@ pub fn write<F: EntryFormat, M: PhysicalMemory>(
 ) -> Result<(), Fault> {
     for _ in 0..=data.len() / 4096 + 2 {
         match copy_to(pt, mem, addr, data) {
-            Err(Fault(at)) if pager.page_in(pt, mem, at, true) => {}
+            Err(Fault(at)) if pager.page_in(pt, mem, at, true) == Paged::Done => {}
             done => return done,
         }
     }
@@ -194,7 +208,7 @@ pub fn write_bytes(mem: &mut impl PhysicalMemory, phys: u64, data: &[u8]) {
 mod tests {
     use super::*;
     use rhizo_hal::testing::FakePhysicalMemory;
-    use rhizo_mm::paging::{Aarch64, PageSize};
+    use rhizo_mm::paging::Aarch64;
 
     fn setup() -> (PageTable<Aarch64>, FakePhysicalMemory) {
         let mut mem = FakePhysicalMemory::new();
@@ -248,7 +262,7 @@ mod tests {
             mem: &mut FakePhysicalMemory,
             addr: u64,
             _: bool,
-        ) -> bool {
+        ) -> Paged {
             self.0 += 0x1000;
             let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
             let mut next = 0x70_0000 + self.0 * 2;
@@ -264,7 +278,8 @@ mod tests {
                 PageSize::Small,
                 rw,
             )
-            .is_ok()
+            .unwrap();
+            Paged::Done
         }
     }
 

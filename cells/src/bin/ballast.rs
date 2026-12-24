@@ -15,7 +15,8 @@
 //! 2 MiB, interleaved and starting together (change `smaller-diffs`,
 //! design D1), then every page is read back, `checked` printed, and it
 //! yields and exits. With `beat` as argument 1 it maps, writes and unmaps a
-//! page every 200 ms, for ever.
+//! page every 200 ms, for ever; with `churn`, argument 2 MiB (default 8)
+//! every 50 ms, for ever (design D3 of `report-what-stays-free`).
 #![no_std]
 #![no_main]
 
@@ -109,6 +110,22 @@ fn main() -> i32 {
         a.iter().fold(0, |n, &d| n * 10 + (d - b'0') as usize)
     });
     let size = mib << 20;
+    if arg(1) == Some(b"churn") {
+        // Memory taken and given back again and again, a busy cell's.
+        loop {
+            let p = syscall(nr::MMAP, [0, size, 3, 0x22, usize::MAX, 0]);
+            check(p > 0, "mmap");
+            for page in 0..size / 4096 {
+                // SAFETY: inside the mapping.
+                unsafe { (p as *mut u64).add(page * 512).write_volatile(1) };
+            }
+            check(
+                syscall(nr::MUNMAP, [p as usize, size, 0, 0, 0, 0]) == 0,
+                "munmap",
+            );
+            sleep_ns(50_000_000);
+        }
+    }
     let p = syscall(nr::MMAP, [0, size, 3, 0x22, usize::MAX, 0]);
     check(p > 0, "mmap");
     let words = p as *mut u64;

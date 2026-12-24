@@ -784,6 +784,24 @@ mod tests {
         );
     }
 
+    /// What a restored cell holds counts past its limit too: it takes
+    /// nothing more, and what it then gives back is what was counted, never
+    /// another's bytes.
+    #[test]
+    fn memory_a_cell_brings_counts_past_the_limit() {
+        let _serial = serial();
+        let used = Meter::new(1, 2);
+        assert!(used.charge(FRAME_SIZE), "its files");
+        used.bring(FRAME_SIZE + 1);
+        assert_eq!(used.used(), 4, "past its limit of 2");
+        assert!(!used.charge(FRAME_SIZE), "nothing more");
+        used.credit(2);
+        assert_eq!(used.used(), 3);
+        used.credit(FRAME_SIZE - 1);
+        assert_eq!(used.used(), 2, "its files still count");
+        assert!(!used.charge(1));
+    }
+
     /// A frame given back by a snapshot (change `incremental-suspend`) is
     /// counted as the cell's own, within its limit, and credited when it
     /// is freed.
