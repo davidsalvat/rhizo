@@ -38,6 +38,17 @@ pub(crate) enum Object {
     Handle(Vec<u8>),
 }
 
+impl Object {
+    /// Bytes a copy of it takes, but for a few.
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Object::Pipe { data, .. } => data.len() as u64,
+            Object::Epoll(list) => size_of_val(&list[..]) as u64,
+            Object::Event { .. } | Object::Handle(_) => 0,
+        }
+    }
+}
+
 /// One entry of an `epoll` interest list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interest {
@@ -148,7 +159,7 @@ impl Tables {
             return Err(Error::Exists);
         }
         if self.fds.first().copied().flatten().is_some() {
-            self.close(0)?;
+            self.unasked(|t| t.close(0))?;
         }
         let pipe = self.alloc_object(Object::Pipe {
             data: VecDeque::new(),
@@ -398,6 +409,7 @@ impl Tables {
     /// Reads a pipe: hands `take` up to `len` bytes in pieces, consuming
     /// what it accepts. Empty: 0 once every write end is closed, `Again`
     /// before.
+    #[inline(always)] // called from one place, on a gated path
     pub fn read_pipe(
         &mut self,
         fd: Fd,
@@ -418,6 +430,10 @@ impl Tables {
                 Err(Error::Again)
             };
         }
+        self.may_change_object(i)?;
+        let Object::Pipe { data, .. } = self.object(i) else {
+            unreachable!("pipe descriptions refer to pipes")
+        };
         let mut done = 0;
         let (a, b) = data.as_slices();
         for piece in [a, b] {
@@ -439,7 +455,29 @@ impl Tables {
     /// Writes a pipe: as many bytes as fit (a write of at most
     /// [`PIPE_BUF`] bytes whole or not at all); `Again` if none fit, `Pipe`
     /// once every read end is closed.
+    #[inline(always)] // on a gated path
     pub fn write_pipe(&mut self, fd: Fd, bytes: &[u8]) -> Result<usize> {
+        let (i, room) = self.room_of(fd)?;
+        if room == 0 || (bytes.len() <= PIPE_BUF && room < bytes.len()) {
+            return Err(Error::Again);
+        }
+        let n = room.min(bytes.len());
+        self.may_change_object(i)?;
+        if let Object::Pipe { data, .. } = self.object_mut(i) {
+            data.extend(&bytes[..n]);
+        }
+        self.changes += 1;
+        Ok(n)
+    }
+
+    /// Bytes a write to pipe `fd` has room for; `Pipe` once every read end
+    /// is closed.
+    pub fn pipe_room(&self, fd: Fd) -> Result<usize> {
+        self.room_of(fd).map(|(_, room)| room)
+    }
+
+    #[inline(always)]
+    fn room_of(&self, fd: Fd) -> Result<(u32, usize)> {
         let (i, write) = self.pipe_of(fd)?;
         if !write {
             return Err(Error::BadFd);
@@ -450,16 +488,7 @@ impl Tables {
         if *readers == 0 {
             return Err(Error::Pipe);
         }
-        let room = PIPE_CAP - data.len();
-        if room == 0 || (bytes.len() <= PIPE_BUF && room < bytes.len()) {
-            return Err(Error::Again);
-        }
-        let n = room.min(bytes.len());
-        if let Object::Pipe { data, .. } = self.object_mut(i) {
-            data.extend(&bytes[..n]);
-        }
-        self.changes += 1;
-        Ok(n)
+        Ok((i, PIPE_CAP - data.len()))
     }
 
     fn event_of(&self, fd: Fd) -> Result<u32> {
@@ -594,6 +623,7 @@ impl Tables {
         if let Target::Inode(_) | Target::View(_) | Target::Revoked = target {
             return Err(Error::Perm); // regular files and directories
         }
+        self.may_change_object(i)?;
         self.changes += 1;
         let Object::Epoll(list) = self.object_mut(i) else {
             unreachable!("epoll descriptions refer to epoll instances")
@@ -627,6 +657,16 @@ impl Tables {
             Object::Epoll(list) => Ok(list),
             _ => Err(Error::Invalid),
         }
+    }
+
+    /// Whether the interest list of `epfd` can be changed: the memory
+    /// [`epoll_mask`](Self::epoll_mask) and
+    /// [`epoll_rotate`](Self::epoll_rotate) take, copied here.
+    pub fn own_epoll(&mut self, epfd: Fd) -> Result<()> {
+        let i = self.epoll_of(epfd)?;
+        self.may_change_object(i)?;
+        self.object_mut(i);
+        Ok(())
     }
 
     /// Keeps only the flags `keep` of `fd`'s entry in `epfd` (a one-shot
@@ -684,6 +724,7 @@ impl Tables {
         if entries.contains_key(last) {
             return Err(Error::Exists);
         }
+        self.may_change(&[dir])?;
         let ino = self.alloc_inode(Inode {
             links: 1,
             node: Node::Socket(name),

@@ -744,8 +744,11 @@ impl Live {
 }
 
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; grants use it next")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(
+        dead_code,
+        reason = "used by in-kernel tests and benchmarks; grants use it next"
+    )
 )]
 impl Host {
     /// Starts making volume `name`, empty; [`volume_result`] says how it
@@ -824,8 +827,11 @@ impl Host {
 /// How the last request ended, with the grant it made, if any; `None`
 /// while it is under way, and once this said it.
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; grants use it next")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(
+        dead_code,
+        reason = "used by in-kernel tests and benchmarks; grants use it next"
+    )
 )]
 pub fn volume_result() -> Option<Result<Option<u32>, VolumeError>> {
     STORE.with(|s| s.result.take())
@@ -905,7 +911,11 @@ impl Host {
     /// Grants attached volume `to.name` as [`grant_volume`](Self::grant_volume)
     /// says.
     fn grant_attached(&mut self, to: &Receiver) -> Result<u32, VolumeError> {
-        let (v, _) = Self::view_on(&to.name)?;
+        let (v, _) = Self::view_on(&to.name).inspect_err(|e| {
+            if matches!(e, VolumeError::Grant(_)) {
+                self.leave_unheld(&to.name); // no number for its view
+            }
+        })?;
         let granted = self.grant_view(v, to.cell, &to.at, to.write, &to.label);
         granted.map_err(|e| {
             self.leave_unheld(&to.name);
@@ -928,7 +938,14 @@ impl Host {
                 false => VolumeError::Disk,
             });
         }
-        let v = view.unwrap_or_else(|| number_view(volume.clone(), 0, true));
+        let v = match view {
+            Some(v) => v,
+            None => {
+                let v = view_number().ok_or(VolumeError::Grant(rhizo_cap::Error::NoMemory))?;
+                enter_view(v, volume.clone(), 0, true);
+                v
+            }
+        };
         STORE.with(|s| {
             let a = s.attached.iter_mut().find(|a| a.volume.same(&volume));
             let a = a.expect("still attached");
@@ -1104,7 +1121,7 @@ pub fn hold_volume_sends(hold: bool) {
 }
 
 /// Whether a commit of attached volume `name` is under way (tests).
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volume_commits(name: &[u8]) -> bool {
     let volume = STORE.with(|s| {
         let a = s.attached.iter().find(|a| a.name == name);
@@ -1123,7 +1140,7 @@ pub fn volume_asked(name: &[u8]) -> u64 {
 }
 
 /// Whether an attached volume has changes that are not durable yet.
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volumes_change() -> bool {
     due(now_ns()).is_some()
 }

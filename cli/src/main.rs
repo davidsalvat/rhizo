@@ -8,12 +8,14 @@
 
 mod accel;
 mod agent;
+mod approvals;
 mod args;
 mod attach;
 mod audit;
 mod build;
 mod chat;
 mod client;
+mod confine;
 mod floor;
 mod hostcheck;
 mod keys;
@@ -104,6 +106,12 @@ fn cmd_keys(dir: &Dir, command: args::Keys) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything is read or opened: what it was given is all it has.
+    if let [command, given @ ..] = &words[..]
+        && command == proxy::COMMAND
+    {
+        proxy::serve(given);
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
@@ -124,8 +132,8 @@ fn main() -> ExitCode {
                 lock,
                 listen,
                 build,
-                offline,
-            } => proxy::run(&dir.0, &lock, listen, &build, offline),
+                terms,
+            } => proxy::run(&dir.0, &lock, listen, &build, terms),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines
@@ -211,31 +219,9 @@ fn main() -> ExitCode {
                 }
                 Ok(())
             }
-            Command::Approvals => {
-                let reply = Client::connect(&dir)?.list(&Request::Approvals)?;
-                let Body::Approvals(rows) = &reply.body else {
-                    return Err(format!("unexpected reply {:?}", reply.body));
-                };
-                println!("{:>6} {:>6}  ADD", "N", "CELL");
-                for (n, a) in rows {
-                    println!(
-                        "{n:>6} {:>6}  {} {} as `{}`, egress {}",
-                        a.cell,
-                        shown(&a.module),
-                        shown(&a.version),
-                        shown(&a.label),
-                        tree::show_egress(&a.egress)
-                    );
-                }
-                println!("{} waiting in {}", rows.len(), reply.timing());
-                Ok(())
-            }
-            Command::Answer { id, approve } => {
-                let reply = Client::connect(&dir)?.call(&Request::Answer { id, approve })?;
-                let said = if approve { "approved" } else { "denied" };
-                println!("{said} {id} in {}", reply.timing());
-                Ok(())
-            }
+            Command::Approvals => approvals::list(&dir),
+            Command::Approve { id, code } => approvals::approve(&dir, id, code.as_deref()),
+            Command::Deny(id) => approvals::deny(&dir, id),
             Command::Policy { id, place } => policy(&mut Client::connect(&dir)?, id, &place),
             Command::Scope { id, socket } => scope::serve(&dir, id, &socket),
             Command::Freeze(id) => {
@@ -461,6 +447,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--cpus", &up.cpus.to_string()])
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
+        .args(up.production.then_some("--production"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -966,6 +953,7 @@ fn save(
             since: base.map(|b| b.0),
         },
     })?;
+    let crossed = crc_of(&bytes);
     let (bytes, diff) = match base {
         Some((_, digest, path)) => (
             rhizo_snapshot::name_base(&bytes, &digest, crc)
@@ -983,6 +971,7 @@ fn save(
             "cell": id,
             "tree": tree,
             "digest": module::digest(&bytes),
+            "crc": crossed,
         }),
     )?;
     private::write(file, &bytes)?;
@@ -994,6 +983,14 @@ fn save(
         rate(bytes.len(), reply.round_trip)
     );
     Ok(())
+}
+
+/// The CRC-32C that `bytes`, a snapshot or a bundle, end in, as the kernel's
+/// audit records write it. Of the bytes that cross to or from the kernel it
+/// joins its record to `rhizo`'s: a diff's file ends in another.
+fn crc_of(bytes: &[u8]) -> String {
+    let crc = bytes.last_chunk().copied().unwrap_or_default();
+    format!("{:08x}", u32::from_le_bytes(crc))
 }
 
 /// Appends `record`, of a cell saved to `file` or loaded from it, to the
@@ -1195,7 +1192,7 @@ fn load(
         .into_iter()
         .map(|(label, cell)| (label.into_bytes(), cell))
         .collect();
-    let n = bytes.len();
+    let (n, crossed) = (bytes.len(), crc_of(&bytes));
     let over = match (place.memory, template) {
         (Some(limit), false) => past_limit(&bytes, limit),
         _ => None,
@@ -1215,6 +1212,7 @@ fn load(
             "cells": made,
             "template": template,
             "digest": digest,
+            "crc": crossed,
         }),
     )
     .map_err(|e| format!("{} is loaded as {made:?}, unrecorded: {e}", file.display()))?;
@@ -1513,7 +1511,7 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     println!(
         "cells: {} running, {} suspended ({:.1} MiB of snapshots), {} templates, {} ended\n\
-         memory: {:.1} MiB free of {:.1} MiB\n(in {})",
+         memory: {:.1} MiB free for cells of {:.1} MiB\n(in {})",
         s.running,
         s.suspended,
         mib(s.snapshot_bytes),
@@ -1568,6 +1566,8 @@ mod tests {
                 protocol: None,
                 floor: None,
                 unseen: None,
+                pinned: false,
+                production: false,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()

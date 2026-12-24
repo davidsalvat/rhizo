@@ -77,6 +77,15 @@ const GDT: [u64; 7] = [
     0x00af_fa00_0000_ffff,
 ];
 
+// Every segment a cell can load starts at 0: `prepare_entry` relies on it.
+const _: () = {
+    let mut i = 0;
+    while i < GDT.len() {
+        assert!(GDT[i] & 0xff00_00ff_ffff_0000 == 0, "a segment with a base");
+        i += 1;
+    }
+};
+
 /// A CPU's GDT and TSS: each CPU needs its own TSS (its stacks, and the
 /// busy bit of its descriptor). Zero until the CPU loads them (so they
 /// cost no image space).
@@ -522,23 +531,46 @@ pub(super) fn entry_ranges() -> [(u64, u64, bool); 7] {
 pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
     load_gdt_and_tss(double_fault_stack, trap_stack);
     load_idt();
-    // SAFETY: enabling SYSCALL and pointing it at the entry stub below; the
+    // SAFETY: pointing SYSCALL (on since `EFER_BITS`) at the entry stub; the
     // selectors match the GDT, and SFMASK clears IF, DF, TF and AC on entry.
+    // The kernel's own GS base is in the other register.
     unsafe {
-        wrmsr(EFER, rdmsr(EFER) | 1);
         wrmsr(STAR, (SYSRET_BASE << 48) | ((KERNEL_CODE as u64) << 32));
         wrmsr(LSTAR, rhizo_syscall_entry as *const () as u64);
         wrmsr(SFMASK, 0x4_7700);
+        // The GS base cells run with (`SWAPGS` puts it in place): 0, as a
+        // CPU starts, so that a cell never runs on one left by the VMM.
+        wrmsr(KERNEL_GS_BASE, 0);
+        // No entry by SYSENTER, nor by SYSCALL from 32-bit code.
+        wrmsr(SYSENTER_CS, 0);
+        wrmsr(CSTAR, 0);
     }
 }
 
+/// `CR0` as every CPU starts with it: PE, MP, ET, NE, WP, AM and PG, and
+/// the caches on. NE makes an x87 error the exception it is rather than a
+/// signal on a pin. TS comes and goes with the FP/SIMD state (`fp_trap`).
+/// Written whole, like [`CR4`] and [`EFER_BITS`]: no bit is what the VMM
+/// left (design D1 of `own-cpu-state`).
+pub(super) const CR0: u32 = 0x8005_0033;
+/// `CR4` as every CPU starts with it: PAE, OSFXSR and OSXMMEXCPT (SSE, for
+/// cells). `user::init_cpu` adds the guards and tags this CPU has.
+pub(super) const CR4: u32 = 1 << 5 | 1 << 9 | 1 << 10;
+/// `EFER` as every CPU starts with it: SCE, LME and NXE.
+pub(super) const EFER_BITS: u32 = 1 | 1 << 8 | 1 << 11;
+
+const SYSENTER_CS: u32 = 0x174;
+#[cfg(feature = "cells")]
 pub(super) const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
+const CSTAR: u32 = 0xC000_0083;
 const SFMASK: u32 = 0xC000_0084;
+const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// # Safety
 /// `msr` must exist on this CPU.
+#[cfg(feature = "cells")]
 pub(super) unsafe fn rdmsr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: guaranteed by the caller.

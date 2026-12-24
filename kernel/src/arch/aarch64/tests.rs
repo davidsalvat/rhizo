@@ -10,6 +10,7 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(counter_frequency_is_known),
     ktest_case!(e0pd_is_on_where_present),
     ktest_case!(pan_is_on),
+    ktest_case!(every_cpu_runs_on_the_kernel_s_state),
     ktest_case!(a_cell_reads_the_counter),
 ];
 
@@ -38,6 +39,28 @@ fn pan_is_on() {
         return;
     }
     assert!(super::user::pan_on(), "PSTATE.PAN is clear");
+}
+
+/// Spec `isolation`, "CPU state is the kernel's own": on every CPU
+/// `SCTLR_EL1` holds the bits the kernel sets and no other.
+fn every_cpu_runs_on_the_kernel_s_state() {
+    assert_eq!(sctlr(0), sctlr_wanted(), "CPU 0");
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, sctlr, 0);
+        assert_eq!(crate::smp::join(cpu), sctlr_wanted(), "CPU {cpu}");
+    }
+}
+
+fn sctlr(_: u64) -> u64 {
+    let v: u64;
+    // SAFETY: reading SCTLR_EL1 has no side effects.
+    unsafe { core::arch::asm!("mrs {}, sctlr_el1", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// SPAN is clear where the CPU has PAN.
+fn sctlr_wanted() -> u64 {
+    super::boot::SCTLR & !(u64::from(super::user::has_pan()) << 23)
 }
 
 fn device_tree_is_valid() {

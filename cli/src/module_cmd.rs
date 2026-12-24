@@ -4,13 +4,16 @@
 //! trust directory, and signing a catalogue file again.
 
 use crate::args::Module;
+use crate::build;
 use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
-use crate::module::{self, Signature, Trust, Value};
+use crate::module::{self, Contents, Manifest, ModuleFile, Signature, Trust, Value};
 use crate::state::Dir;
+use crate::unfinished::Unfinished;
 use rhizo_control::cell::lockfiles_left;
-use rhizo_control::{Body, ModuleInfo, Placement, Request};
+use rhizo_control::{Body, CellInfo, ModuleInfo, Placement, Request};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// How soon a key's end counts as about to expire for `module check`.
 const SOON: u64 = 30 * 86_400;
@@ -19,11 +22,19 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
     let paths = Paths::resolve(&dir.0);
     let now = keys::now();
     match command {
-        Module::Load { file, unsigned } => load(dir, &paths, &file, unsigned, now),
+        Module::Load {
+            file,
+            unsigned,
+            deadline,
+        } => load(dir, &paths, &file, unsigned, deadline, now),
         Module::List => {
-            let rows = table(&mut Client::connect(dir)?)?;
+            let mut client = Client::connect(dir)?;
+            let rows = table(&mut client)?;
+            let Body::List(cells) = client.list(&Request::List)?.body else {
+                return Err("unexpected reply to list".into());
+            };
             for m in &rows {
-                println!("{}", row(m));
+                println!("{}", row(m, &cells));
             }
             println!("{} loaded", rows.len());
             Ok(())
@@ -35,10 +46,16 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
             kill,
         } => unload(dir, &name, version.as_deref(), kill),
         Module::Resign { file, key } => resign(&paths, &file, key.as_deref(), now),
-        Module::Build(options) => crate::build::build(dir, &options),
-        Module::Review { file } => {
-            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        Module::Build(options) => build::build(dir, &options),
+        Module::Review { file, files } => {
+            let at = |e: String| format!("{}: {e}", file.display());
+            let bytes = std::fs::read(&file).map_err(|e| at(e.to_string()))?;
             print!("{}", crate::review::review(&file, &bytes)?);
+            let module = ModuleFile::parse(&bytes).map_err(at)?;
+            if let (true, Contents::Wheels { lock, wheels }) = (files, &module.contents) {
+                let tree = module.manifest.doc.str("tree_digest");
+                print!("{}", build::files(dir, (lock, wheels), tree).map_err(at)?);
+            }
             Ok(())
         }
         Module::Approve { file, key } => {
@@ -154,10 +171,16 @@ pub fn table(client: &mut Client) -> Result<Vec<ModuleInfo>, String> {
     }
 }
 
-/// A module of the table, for people.
-fn row(m: &ModuleInfo) -> String {
+/// A module of the table, for people: whether its template came with its
+/// memory from a file, as the kernel says of it in `cells`, or was made here.
+fn row(m: &ModuleInfo, cells: &[CellInfo]) -> String {
+    let memory = match cells.iter().find(|c| c.id == m.template) {
+        Some(c) if c.image == b"loaded" => " (memory from its file)",
+        Some(_) => " (memory made here)",
+        None => "",
+    };
     format!(
-        "{} {}  digest {}...  template {}{}  children {:?}",
+        "{} {}  digest {}...  template {}{memory}{}  children {:?}",
         crate::shown(&m.name),
         crate::shown(&m.version),
         &module::digest_text(&m.digest)[..16],
@@ -184,7 +207,14 @@ pub fn sig_path(file: &Path) -> PathBuf {
 /// `rhizo module load`: checks the file ([`module::admit`]), loads its
 /// snapshot as a template and registers it in the module table, the
 /// template ended if the table refuses it.
-fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Result<(), String> {
+fn load(
+    dir: &Dir,
+    paths: &Paths,
+    file: &Path,
+    unsigned: bool,
+    deadline: Duration,
+    now: u64,
+) -> Result<(), String> {
     let at = |e: String| format!("{}: {e}", file.display());
     let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
     let sig = match unsigned {
@@ -202,19 +232,16 @@ fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Resu
     let loaded = table(&mut client)?;
     let arch = client.info.arch.clone();
     let a = module::admit(&bytes, sig.as_deref(), trust.as_ref(), &arch, &loaded).map_err(at)?;
-    let reply = crate::send_load(
-        &mut client,
-        a.snapshot.to_vec(),
-        true,
-        Placement::root(),
-        Vec::new(),
-    )
+    let cells = Unfinished::new(dir);
+    let template = match &a.contents {
+        Contents::Snapshot(snapshot) => load_snapshot(&mut client, &cells, snapshot),
+        Contents::Wheels { lock, wheels } => {
+            load_wheels(&mut client, &cells, (lock, wheels), &a.manifest, deadline)
+        }
+    }
     .map_err(at)?;
-    let Body::Cell(template) = reply.body else {
-        return Err(format!("unexpected reply {:?}", reply.body));
-    };
     let (name, version) = (a.manifest.name(), a.manifest.version());
-    let registered = client.call(&Request::LoadModule {
+    let module = Request::LoadModule {
         template,
         name: name.as_bytes().to_vec(),
         version: version.as_bytes().to_vec(),
@@ -222,17 +249,62 @@ fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Resu
         unsigned: a.unsigned,
         egress: a.egress,
         min: a.min,
-    });
-    if let Err(e) = registered {
-        let _ = client.call(&Request::Kill(template));
-        return Err(at(e));
-    }
+    };
+    client.call(&module).map_err(at)?;
+    cells.keep();
     println!(
         "loaded module {name} {version}{} as template {template} (digest {}...)",
         if a.unsigned { ", unsigned" } else { "" },
         &module::digest_text(&a.digest)[..16]
     );
     Ok(())
+}
+
+/// The template a module file's `snapshot` holds.
+fn load_snapshot(client: &mut Client, cells: &Unfinished, snapshot: &[u8]) -> Result<u32, String> {
+    let bytes = snapshot.to_vec();
+    let sent = || {
+        let reply = crate::send_load(client, bytes, true, Placement::root(), Vec::new())?;
+        match reply.body {
+            Body::Cell(template) => Ok((template, ())),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    };
+    cells.start(sent).map(|(template, ())| template)
+}
+
+/// The template made here from a module file's lockfile and wheels (change
+/// `warm-up-at-load`, design D2): nothing of a package runs unless they
+/// install to the tree `m` names, and then only in a cell that reaches
+/// nothing, until `deadline`.
+fn load_wheels(
+    client: &mut Client,
+    cells: &Unfinished,
+    what: (&[u8], &[&[u8]]),
+    m: &Manifest,
+    deadline: Duration,
+) -> Result<u32, String> {
+    let deadline = Instant::now() + deadline;
+    let imports: Vec<&str> = m
+        .doc
+        .str("warm_up")
+        .map(|names| names.split(',').collect())
+        .unwrap_or_default();
+    let cell = build::install(client, cells, what, &imports, deadline)?;
+    if m.doc.str("tree_digest") != Some(cell.tree.as_str()) {
+        return Err(match m.doc.str("python") {
+            Some(python) if python != cell.python => format!(
+                "built with Python {python}, this VM has {}: build the module again",
+                crate::shown(cell.python.as_bytes())
+            ),
+            _ => format!(
+                "its wheels give tree {}, not the one its manifest names",
+                crate::shown(cell.tree.as_bytes())
+            ),
+        });
+    }
+    build::import(client, &cell, deadline)?;
+    Ok(cell.id)
 }
 
 /// `rhizo module unload`: `name` at `version`, which may be left out
@@ -569,7 +641,7 @@ mod tests {
     fn module_check_names_revoked_and_expiring_modules() {
         let (sk, pk, num) = pair(7, 0x1122_3344_5566_7788);
         let (other, _, other_num) = pair(9, 42);
-        let file = ModuleFile::build(b"snapshot", &manifest(None));
+        let file = ModuleFile::build(&Contents::Snapshot(b"snapshot"), &manifest(None));
         let good = sign(&sk, num, &file, "numpy@2.1.3 timestamp:1000");
         let bad = sign(&other, other_num, &file, "numpy@2.1.3 timestamp:1000");
         let revoked = module::digest(b"a bad module");

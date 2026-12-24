@@ -1,34 +1,80 @@
 //! Hostile: makes directories with the longest names until the kernel
 //! refuses (`ENOSPC`: its limit on files, or memory), then prints
-//! `names full` and exits. Never run on Linux.
+//! `names full` and exits. With the argument `change` it waits instead, and
+//! each copy of it, once the host wakes it, removes one of them, says
+//! whether the kernel had memory for that, and sleeps. With `make`, it
+//! prints `ready`, and once the host wakes it makes one directory and one
+//! file, and prints `made`. Never run on Linux.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{check, print, syscall};
+use rhizo_cells::{arg, check, nr, print, sleep_ns, syscall};
 
 #[cfg(target_arch = "aarch64")]
 const MKDIRAT: usize = 34;
+#[cfg(target_arch = "aarch64")]
+const UNLINKAT: usize = 35;
 #[cfg(target_arch = "x86_64")]
 const MKDIRAT: usize = 258;
+#[cfg(target_arch = "x86_64")]
+const UNLINKAT: usize = 263;
 
+const ENOMEM: isize = -12;
 const ENOSPC: isize = -28;
+const AT_REMOVEDIR: usize = 0x200;
 const AT_FDCWD: usize = -100isize as usize;
 
+/// Puts `i` in hex at the front of `name`.
+fn number(name: &mut [u8; 256], i: usize) {
+    for (d, b) in name[..16].iter_mut().enumerate() {
+        *b = b"0123456789abcdef"[(i >> (4 * d)) & 15];
+    }
+}
+
 fn main() -> i32 {
+    if arg(1) == Some(b"make") {
+        print(b"ready\n");
+        sleep_ns(3_600_000_000_000);
+        let made = |nr, name: &core::ffi::CStr, how| {
+            check(
+                syscall(nr, [AT_FDCWD, name.as_ptr() as usize, how, 0o600, 0, 0]) >= 0,
+                "makes a name",
+            );
+        };
+        made(MKDIRAT, c"/dir", 0o755);
+        made(nr::OPENAT, c"/file", 0o102); // O_RDWR | O_CREAT
+        print(b"made\n");
+        return 0;
+    }
     let mut name = [b'n'; 256];
     name[255] = 0;
     for i in 0usize.. {
-        // A different name each time: the index in hex at the front.
-        for (d, b) in name[..16].iter_mut().enumerate() {
-            *b = b"0123456789abcdef"[(i >> (4 * d)) & 15];
-        }
+        number(&mut name, i); // a different name each time
         let r = syscall(MKDIRAT, [AT_FDCWD, name.as_ptr() as usize, 0o755, 0, 0, 0]);
         if r != 0 {
             check(r == ENOSPC, "mkdir fails with ENOSPC");
             break;
         }
     }
+    // Read before the host is told to copy the cell.
+    let pid = || syscall(nr::GETPID, [0; 6]);
+    let source = pid();
     print(b"names full\n");
+    if arg(1).is_some() {
+        // The cell itself waits to be copied; its copies go on, each taking
+        // the pages it writes before it says it is ready, and none after.
+        while pid() == source {
+            sleep_ns(10_000_000);
+        }
+        number(&mut name, 5);
+        print(b"ready\n");
+        sleep_ns(3_600_000_000_000);
+        let at = name.as_ptr() as usize;
+        let r = syscall(UNLINKAT, [AT_FDCWD, at, AT_REMOVEDIR, 0, 0, 0]);
+        check(r == 0 || r == ENOMEM, "rmdir works or fails with ENOMEM");
+        print(if r == 0 { b"removed\n" } else { b"refused\n" });
+        sleep_ns(3_600_000_000_000);
+    }
     0
 }
 

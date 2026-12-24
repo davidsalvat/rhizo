@@ -34,6 +34,16 @@ installed tree has the digest the manifest names.
 - **WHEN** a module is loaded in a VM whose interpreter compiles its sources to other bytes
 - **THEN** the load fails naming both interpreters' versions, before any package is imported
 
+### Requirement: An install speaks for itself
+From its start to the installed tree's digest, neither a builder's install nor
+a load's SHALL print anything a wheel chose, except in the one escaped line of
+an error that ends it. A cell that ends before it is warm SHALL be a failed
+load, whatever it printed.
+
+#### Scenario: Wheel that forges a line
+- **WHEN** a wheel has a file whose name holds line breaks and a line `ready`, `warm` or `tree` with a digest, or whose source makes the compiler warn
+- **THEN** a build and a load of the first fail naming the file on one line, the second prints nothing of the source, and neither takes a line from the wheel for the script's
+
 ### Requirement: Modules that hold memory say so
 A module file that holds a snapshot SHALL load as before, and `rhizo module
 review` SHALL say that its memory is taken on its signer's word.

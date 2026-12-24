@@ -440,6 +440,38 @@ counted in its quota.
 - **WHEN** a cell with an 8 MiB memory quota, in a domain that keeps 64 file pages, writes new contents into a 64 KiB file and maps them, 1024 times or until refused, keeping every mapping
 - **THEN** the kernel's free memory drops by at most 8 MiB, 64 pages and 1 MiB, and every frame comes back when it ends
 
+### Requirement: Registers hold nothing of another cell
+No register that cell code can write SHALL hold, when another cell runs on
+that CPU, a value the first cell left there: the kernel SHALL load it for
+the thread it enters, reset it when the CPU changes cell, or make writing
+it from a cell fault. This SHALL hold on both architectures, on every CPU,
+and with and without KPTI.
+
+#### Scenario: Reading what others wrote
+- **WHEN** cells that write every register the kernel does not save per thread share the CPUs with cells that only read them, on 1 and on 4 CPUs
+- **THEN** the readers always find them as a program starts with them
+
+#### Scenario: Registers no cell may write
+- **WHEN** a cell writes a register that the kernel does not load or reset
+- **THEN** the cell ends as for any fault
+
+### Requirement: A thread keeps its thread pointer
+A thread SHALL run with its own thread pointer whatever another cell did to
+the register that holds it, also when both have the same value.
+
+#### Scenario: A sibling changes its thread pointer
+- **WHEN** a copy of a template changes its thread pointer without a system call, many times, while other copies with the same thread pointer run on the same CPUs
+- **THEN** each of the others keeps its own thread pointer and finishes
+
+### Requirement: No descriptor table in a cell's memory
+On x86_64 no CPU that runs cells SHALL read a descriptor from memory a cell
+can map, whether or not it has SMAP: its GDT, IDT and TSS SHALL be the
+kernel's, and it SHALL have no local descriptor table.
+
+#### Scenario: A segment of the cell's own
+- **WHEN** cells on every CPU, without SMAP and SMEP, map memory at 0x1000, write a segment descriptor there and load it in FS or GS through the local descriptor table
+- **THEN** every one of them ends as for any fault
+
 ### Requirement: Socket numbers are the cell's own
 The inode number a cell reads for a socket (`fstat`, `newfstatat`,
 `statx`) SHALL NOT depend on the sockets of other cells. It SHALL be the
@@ -453,3 +485,28 @@ differ between two open sockets of the cell.
 #### Scenario: Duplicate
 - **WHEN** a cell duplicates a socket's descriptor
 - **THEN** both descriptors report one number, and another socket of the cell reports another
+
+### Requirement: A cell loads only the kernel's segments
+On x86_64 a cell SHALL load in a segment register only null and the user
+segments of the kernel's descriptor table, which all start at 0. Loading
+any other selector SHALL end the cell as any fault does.
+
+#### Scenario: Every selector
+- **WHEN** cells load each selector of the kernel's table, and past its end, in FS and GS
+- **THEN** only null and the user segments load, FS then starts at 0 or at the cell's thread pointer and GS at 0, and every other selector ends its cell
+
+### Requirement: CPU state is the kernel's own
+Every CPU SHALL run cells with control registers whose every bit the kernel
+chose: `CR0`, `CR4` and `EFER` on x86_64 and `SCTLR_EL1` on AArch64 SHALL
+hold no bit left by the VMM or by reset. On x86_64 there SHALL be no way
+into the kernel but its own gates and `SYSCALL`, and a cell SHALL NOT read,
+on a CPU with UMIP, where the kernel's descriptor tables are or which CPU
+runs it from them.
+
+#### Scenario: Registers read back
+- **WHEN** the control registers of every CPU are read after it started
+- **THEN** each holds the kernel's value, with the features that CPU has, and `SYSENTER_CS` and `CSTAR` hold 0
+
+#### Scenario: Descriptor tables asked for
+- **WHEN** cells run `SGDT`, `SIDT`, `SLDT`, `STR` and `SMSW` on a CPU with UMIP
+- **THEN** each of them ends as for any fault

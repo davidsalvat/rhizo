@@ -13,7 +13,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(flags_a_cell_sets_stay_in_the_cell),
     ktest_case!(registers_a_cell_writes_do_not_reach_the_next),
     ktest_case!(a_copy_changing_its_thread_pointer_leaves_its_siblings),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_cell_moves_no_segment),
     ktest_case!(registers_the_kernel_does_not_switch_trap),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_pending_x87_error_stays_with_its_cell),
     #[cfg(target_arch = "x86_64")]
     ktest_case!(a_cell_has_no_descriptor_table),
     ktest_case!(one_page_mapped_without_end_cannot_stop_the_kernel, 41),
@@ -266,10 +270,14 @@ fn registers_a_cell_writes_do_not_reach_the_next() {
 /// it (on x86_64 the kernel took it for loaded already, and they ran on the
 /// other's).
 fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
-    for kpti in [false, true] {
+    let ways: [&[&[u8]]; 2] = [&[b"copies", b"300"], &[b"copies", b"300", b"unseen"]];
+    for (kpti, way) in [false, true]
+        .into_iter()
+        .flat_map(|kpti| ways.map(|way| (kpti, way)))
+    {
         arch::user::set_kpti(kpti);
         let mut host = Host::new();
-        let template = spawn(&mut host, "registers", &[b"copies", b"300"]);
+        let template = spawn(&mut host, "registers", way);
         while host.output(template) != Some(b"ready\n") {
             host.step();
         }
@@ -288,8 +296,63 @@ fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
             assert_eq!(
                 ended(&host, id),
                 (Ending::Exit(0), "pointer kept\n".into()),
-                "kpti {kpti}"
+                "kpti {kpti}, {} arguments",
+                way.len()
             );
+        }
+    }
+}
+
+/// Hostile: whatever selector a cell loads in FS, the base is then as the
+/// kernel wrote it or 0, and in GS 0: what lets the kernel see from the
+/// selectors, and from a thread pointer of 0, that nothing is to be reset
+/// (design D1 of `cheaper-register-reset`). It can load null (0 to 3) and
+/// the user data and code segments; any other ends it: of the kernel, past
+/// the GDT.
+#[cfg(target_arch = "x86_64")]
+fn a_cell_moves_no_segment() {
+    let mut host = Host::new();
+    let ids: Vec<u32> = (0..0x48)
+        .map(|s| {
+            let s = alloc::format!("{s}");
+            spawn(&mut host, "registers", &[b"load", s.as_bytes()])
+        })
+        .collect();
+    host.run(|_| false);
+    for (selector, &id) in ids.iter().enumerate() {
+        let (ending, out) = ended(&host, id);
+        match selector {
+            0..=3 | 0x28..=0x2b | 0x30..=0x33 => assert!(
+                ending == Ending::Exit(0) && ["fs 0 gs 0\n", "fs 8 gs 0\n"].contains(&&*out),
+                "selector {selector:#x}: {ending:?} {out}"
+            ),
+            _ => assert_eq!(ending, Ending::Fault, "selector {selector:#x}: {out}"),
+        }
+    }
+}
+
+/// Hostile: an x87 error a cell leaves pending, unmasked, while others use
+/// the x87 on the same CPUs reaches neither them nor the kernel, which
+/// saves and loads their state; the cell meets it at its next x87
+/// instruction that waits (`CR0.NE`, change `own-cpu-state`).
+#[cfg(target_arch = "x86_64")]
+fn a_pending_x87_error_stays_with_its_cell() {
+    let mut host = Host::new();
+    let ids: Vec<u32> = (0..8)
+        .map(|i| {
+            let mode: &[u8] = if i % 2 == 0 { b"pending" } else { b"x87" };
+            spawn(&mut host, "registers", &[mode, b"200"])
+        })
+        .collect();
+    host.run(|_| false);
+    for (i, &id) in ids.iter().enumerate() {
+        let (ending, out) = ended(&host, id);
+        if i % 2 == 0 {
+            assert_eq!(ending, Ending::Fault, "{out}");
+            assert!(out.starts_with("pending\nwaiting\n"), "{out}");
+            assert!(!out.contains("lost"), "{out}");
+        } else {
+            assert_eq!((ending, &*out), (Ending::Exit(0), "x87 ok\n"));
         }
     }
 }
@@ -297,7 +360,10 @@ fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
 /// Hostile: a register cell code could write and the kernel does not switch
 /// ends the cell that writes it (the list is in the cell's `closed`).
 fn registers_the_kernel_does_not_switch_trap() {
-    let count = if cfg!(target_arch = "x86_64") { 7 } else { 11 };
+    #[cfg(target_arch = "x86_64")]
+    let count = if arch::user::has_umip() { 13 } else { 8 };
+    #[cfg(target_arch = "aarch64")]
+    let count = 11;
     let mut host = Host::new();
     let ids: Vec<u32> = (0..count)
         .map(|k| {
@@ -312,9 +378,9 @@ fn registers_the_kernel_does_not_switch_trap() {
     assert!(open.is_empty(), "registers {open:?} are open to a cell");
 }
 
-/// Hostile: cells write a segment descriptor in memory of their own, where
-/// the local descriptor table a CPU starts with is, and load it in FS or in
-/// GS: each ends, on every CPU.
+/// Hostile: cells ask for memory where the local descriptor table a CPU
+/// starts with is, which is refused, and load a segment of that table in FS
+/// or in GS: each ends, on every CPU.
 #[cfg(target_arch = "x86_64")]
 fn a_cell_has_no_descriptor_table() {
     let mut host = Host::new();

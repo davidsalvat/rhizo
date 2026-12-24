@@ -2,12 +2,17 @@
 //! task 2.1): what `rhizo module load` checks before it sends a module to
 //! the kernel. The kernel trusts this verification and never sees a key.
 //!
-//! A module file is a snapshot file (`snapshots-on-disk`) followed by its
-//! manifest and the manifest's length:
+//! A module file is its contents followed by its manifest and the manifest's
+//! length:
 //!
 //! ```text
-//! snapshot bytes || manifest (canonical TOML) || manifest length u32 LE
+//! contents || manifest (canonical TOML) || manifest length u32 LE
 //! ```
+//!
+//! The contents are a snapshot file (`snapshots-on-disk`) or, if the
+//! manifest says `contents = "wheels"` (change `warm-up-at-load`), the
+//! lockfile and one wheel for each of its pins, in the order of the
+//! projects' normalized names, each behind its length (u64 LE).
 //!
 //! The manifest is TOML in one canonical form, so that the same manifest
 //! always has the same bytes and digest: top-level keys, then tables, each
@@ -182,7 +187,7 @@ impl Toml {
 
 /// A module's manifest (design D4): `name`, `version` and `arch`, the
 /// `base` table (`name`, `version`, `digest`) of a module built on
-/// another, and the rest (`interface`, `entry`, `egress_request`,
+/// another, and the rest (`contents`, `interface`, `entry`, `egress_request`,
 /// `min_limits`, `files_for`, `lockfile_digest`, `tree_digest`,
 /// `builder`), kept as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,16 +246,69 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A module file split: its snapshot's bytes and its manifest.
+/// What a module file holds.
+#[derive(Debug)]
+pub enum Contents<'a> {
+    /// A frozen cell: the kernel checks it as untrusted bytes.
+    Snapshot(&'a [u8]),
+    /// What to make one of: a lockfile, and the wheel of each of its pins.
+    Wheels {
+        lock: &'a [u8],
+        wheels: Vec<&'a [u8]>,
+    },
+}
+
+/// The SHA-256 of `bytes`, as lockfiles write it.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&sha2::Sha256::digest(bytes))
+}
+
+impl<'a> Contents<'a> {
+    /// The lockfile and wheels of `bytes`, each wheel one its pin allows and
+    /// nothing left over.
+    fn wheels(mut bytes: &'a [u8]) -> Result<Contents<'a>, String> {
+        let mut part = || {
+            let (len, rest) = bytes.split_first_chunk().ok_or("a part is missing")?;
+            let len = usize::try_from(u64::from_le_bytes(*len)).ok();
+            let (part, rest) = len
+                .and_then(|len| rest.split_at_checked(len))
+                .ok_or("a part is longer than the file")?;
+            bytes = rest;
+            Ok::<_, String>(part)
+        };
+        let lock = part().map_err(|e| format!("its lockfile: {e}"))?;
+        let pins = std::str::from_utf8(lock)
+            .map_err(|_| "it is not UTF-8".to_string())
+            .and_then(crate::proxy::Lock::parse)
+            .map_err(|e| format!("its lockfile: {e}"))?;
+        let mut wheels = Vec::new();
+        for (name, pin) in &pins.pins {
+            let wheel = part().map_err(|e| format!("the wheel of `{name}`: {e}"))?;
+            let sha = sha256(wheel);
+            if !pin.hashes.contains(&sha) {
+                return Err(format!(
+                    "the wheel of `{name}` is none its lockfile pins: its SHA-256 is {sha}"
+                ));
+            }
+            wheels.push(wheel);
+        }
+        if !bytes.is_empty() {
+            return Err(format!("{} bytes after its last wheel", bytes.len()));
+        }
+        Ok(Contents::Wheels { lock, wheels })
+    }
+}
+
+/// A module file split: its contents and its manifest.
 #[derive(Debug)]
 pub struct ModuleFile<'a> {
-    pub snapshot: &'a [u8],
+    pub contents: Contents<'a>,
     pub manifest: Manifest,
 }
 
 impl<'a> ModuleFile<'a> {
-    /// Splits `bytes`. Only the manifest is read here; the kernel checks
-    /// the snapshot as untrusted bytes.
+    /// Splits `bytes`, and checks wheels against their lockfile, and it
+    /// against the manifest. A snapshot is not looked at.
     pub fn parse(bytes: &'a [u8]) -> Result<ModuleFile<'a>, String> {
         let short = || "too short for a module file".to_string();
         let at = bytes.len().checked_sub(4).ok_or_else(short)?;
@@ -259,17 +317,32 @@ impl<'a> ModuleFile<'a> {
         let text = std::str::from_utf8(&bytes[start..at])
             .map_err(|_| "the manifest is not UTF-8".to_string())?;
         let manifest = Manifest::new(Toml::decode(text).map_err(|e| format!("manifest: {e}"))?)?;
-        Ok(ModuleFile {
-            snapshot: &bytes[..start],
-            manifest,
-        })
+        let contents = match manifest.doc.top.get("contents") {
+            None => Contents::Snapshot(&bytes[..start]),
+            Some(Value::Str(s)) if s == "wheels" => Contents::wheels(&bytes[..start])?,
+            Some(_) => return Err("the manifest names contents this `rhizo` does not know".into()),
+        };
+        if let Contents::Wheels { lock, .. } = contents
+            && manifest.doc.str("lockfile_digest") != Some(digest(lock).as_str())
+        {
+            return Err("its lockfile is not the one its manifest names".into());
+        }
+        Ok(ModuleFile { contents, manifest })
     }
 
-    /// The file of `snapshot` with `manifest`.
-    pub fn build(snapshot: &[u8], manifest: &Manifest) -> Vec<u8> {
+    /// The file of `contents` with `manifest`, which names their kind.
+    pub fn build(contents: &Contents, manifest: &Manifest) -> Vec<u8> {
+        let mut out = Vec::new();
+        match contents {
+            Contents::Snapshot(bytes) => out.extend_from_slice(bytes),
+            Contents::Wheels { lock, wheels } => {
+                for part in std::iter::once(lock).chain(wheels) {
+                    out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                    out.extend_from_slice(part);
+                }
+            }
+        }
         let text = manifest.doc.encode();
-        let mut out = Vec::with_capacity(snapshot.len() + text.len() + 4);
-        out.extend_from_slice(snapshot);
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(&(text.len() as u32).to_le_bytes());
         out
@@ -761,11 +834,11 @@ impl Trust {
     }
 }
 
-/// What `rhizo module load` sends the kernel of a module file it
-/// admitted (task 2.2).
+/// What `rhizo module load` makes a module of: a file it admitted (task
+/// 2.2).
 #[derive(Debug)]
 pub struct Admitted<'a> {
-    pub snapshot: &'a [u8],
+    pub contents: Contents<'a>,
     pub manifest: Manifest,
     /// The BLAKE2b-512 of the whole file.
     pub digest: [u8; 64],
@@ -873,7 +946,7 @@ pub fn admit<'a>(
         *b = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).expect("a digest");
     }
     Ok(Admitted {
-        snapshot: module.snapshot,
+        contents: module.contents,
         manifest: module.manifest,
         digest: bytes,
         unsigned: sig.is_none(),
@@ -1043,7 +1116,10 @@ pub(crate) mod tests {
         let (sk, pk, num) = pair(7, 0x1122_3344_5566_7788);
         let (other, other_pk, other_num) = pair(9, 42);
         let base = digest(b"the base");
-        let file = ModuleFile::build(b"RHZSNAP1 snapshot bytes", &manifest(Some(&base)));
+        let file = ModuleFile::build(
+            &Contents::Snapshot(b"RHZSNAP1 snapshot bytes"),
+            &manifest(Some(&base)),
+        );
         let comment = format!("numpy@2.1.3 base:{base} timestamp:1000");
         let sig = sign(&sk, num, &file, &comment);
         let good = trust("good", &[&pk], "");
@@ -1121,7 +1197,10 @@ pub(crate) mod tests {
         let (sk, pk, num) = pair(7, 0x1122_3344_5566_7788);
         let (other, _, other_num) = pair(9, 42);
         let base = digest(b"the base");
-        let file = ModuleFile::build(b"RHZSNAP1 snapshot bytes", &manifest(Some(&base)));
+        let file = ModuleFile::build(
+            &Contents::Snapshot(b"RHZSNAP1 snapshot bytes"),
+            &manifest(Some(&base)),
+        );
         let sig = sign(
             &sk,
             num,
@@ -1139,7 +1218,7 @@ pub(crate) mod tests {
         };
         let loaded = [row("python", "3.13", &base)];
         let a = admit(&file, Some(&sig), Some(&good), "aarch64", &loaded).expect("admitted");
-        assert_eq!(a.snapshot, b"RHZSNAP1 snapshot bytes");
+        assert!(matches!(a.contents, Contents::Snapshot(s) if s == b"RHZSNAP1 snapshot bytes"));
         assert_eq!(digest_text(&a.digest), digest(&file));
         assert!(!a.unsigned);
         assert_eq!(a.egress, rhizo_control::Egress::None);
@@ -1233,7 +1312,7 @@ pub(crate) mod tests {
             "egress_request".into(),
             Value::Str("tcp:10.0.2.2:9,full".into()),
         );
-        let bad = ModuleFile::build(b"s", &m);
+        let bad = ModuleFile::build(&Contents::Snapshot(b"s"), &m);
         refused(&bad, None, None, "aarch64", &[], "egress_request");
         m.doc
             .top
@@ -1246,7 +1325,7 @@ pub(crate) mod tests {
                 ("cells".to_string(), Value::Int(1)),
             ]),
         );
-        let file = ModuleFile::build(b"s", &m);
+        let file = ModuleFile::build(&Contents::Snapshot(b"s"), &m);
         let a = admit(&file, None, None, "aarch64", &[]).unwrap();
         assert_eq!(a.egress, rhizo_control::Egress::Full);
         assert_eq!(
@@ -1258,7 +1337,7 @@ pub(crate) mod tests {
             Table::from([("sockets".to_string(), Value::Str("many".into()))]),
         );
         refused(
-            &ModuleFile::build(b"s", &m),
+            &ModuleFile::build(&Contents::Snapshot(b"s"), &m),
             None,
             None,
             "aarch64",
@@ -1342,6 +1421,113 @@ pub(crate) mod tests {
         ) {
             let doc = Toml { top, tables };
             prop_assert_eq!(Toml::decode(&doc.encode()), Ok(doc));
+        }
+    }
+
+    /// The lockfile of `wheels`, the first of project `A.b`, the next `c1`
+    /// and on.
+    fn lock_of(wheels: &[&[u8]]) -> String {
+        let line = |(i, w): (usize, &&[u8])| {
+            let name = if i == 0 {
+                "A.b".into()
+            } else {
+                format!("c{i}")
+            };
+            // A second hash each: a pin may allow several files.
+            let other = "0".repeat(64);
+            format!(
+                "{name}==1.0 --hash=sha256:{other} --hash=sha256:{}\n",
+                sha256(w)
+            )
+        };
+        // Not in the order of their names.
+        let lines: Vec<String> = wheels.iter().enumerate().map(line).collect();
+        lines.into_iter().rev().collect()
+    }
+
+    /// The module file of `wheels`, its manifest's keys changed by `change`.
+    pub fn wheels_file(wheels: &[&[u8]], change: impl Fn(&mut Table)) -> Vec<u8> {
+        let lock = lock_of(wheels);
+        wheels_with(lock.as_bytes(), wheels, change)
+    }
+
+    fn wheels_with(lock: &[u8], wheels: &[&[u8]], change: impl Fn(&mut Table)) -> Vec<u8> {
+        let mut doc = Toml::default();
+        for (k, v) in [
+            ("arch", "x86_64"),
+            ("contents", "wheels"),
+            ("lockfile_digest", &digest(lock)),
+            ("name", "demo"),
+            ("version", "1.0"),
+        ] {
+            doc.top.insert(k.into(), Value::Str(v.into()));
+        }
+        change(&mut doc.top);
+        let contents = Contents::Wheels {
+            lock,
+            wheels: wheels.to_vec(),
+        };
+        ModuleFile::build(&contents, &Manifest::new(doc).unwrap())
+    }
+
+    /// Spec `cell-modules`, "Module files of wheels" (change
+    /// `warm-up-at-load`): what was written is read, and the same lockfile
+    /// gives the same file.
+    #[test]
+    fn module_files_of_wheels_are_read_as_written() {
+        let wheels: [&[u8]; 3] = [b"one", b"", b"three"];
+        let file = wheels_file(&wheels, |_| {});
+        assert_eq!(file, wheels_file(&wheels, |_| {}));
+        let module = ModuleFile::parse(&file).unwrap();
+        assert_eq!(module.manifest.name(), "demo");
+        let Contents::Wheels { lock, wheels: read } = module.contents else {
+            panic!("no wheels");
+        };
+        assert_eq!(lock, lock_of(&wheels).as_bytes());
+        assert_eq!(read, wheels);
+    }
+
+    /// Spec `cell-modules`, "Wheel that is not the pinned one", and files
+    /// that end early or late.
+    #[test]
+    fn module_files_of_other_wheels_are_refused() {
+        let (a, b): (&[u8], &[u8]) = (b"one", b"two");
+        let lock = lock_of(&[a, b]);
+        let refused = |file: &[u8], why: &str| {
+            let e = ModuleFile::parse(file).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        let with = |wheels: &[&[u8]]| wheels_with(lock.as_bytes(), wheels, |_| {});
+        assert!(ModuleFile::parse(&with(&[a, b])).is_ok());
+        refused(&with(&[a, b"twO"]), "the wheel of `c1` is none");
+        refused(&with(&[b, a]), "the wheel of `a-b` is none");
+        refused(&with(&[a]), "the wheel of `c1`: a part is missing");
+        refused(&with(&[a, b, b]), "11 bytes after its last wheel");
+        // Lengths past the end: a little, and more than there are addresses.
+        let at = 8 + lock.len();
+        for len in [100_000, u64::MAX] {
+            let mut file = with(&[a, b]);
+            file[at..at + 8].copy_from_slice(&len.to_le_bytes());
+            refused(&file, "longer than the file");
+            file[..8].copy_from_slice(&len.to_le_bytes());
+            refused(&file, "its lockfile: a part is longer");
+        }
+        // A lockfile that is not the manifest's, or no lockfile.
+        let other = |t: &mut Table| {
+            t.insert("lockfile_digest".into(), Value::Str(digest(b"other")));
+        };
+        refused(&wheels_file(&[a], other), "not the one its manifest names");
+        refused(&wheels_with(b"\xff", &[], |_| {}), "not UTF-8");
+        refused(&wheels_with(b"demo", &[], |_| {}), "not a pinned");
+        let unknown = |t: &mut Table| {
+            t.insert("contents".into(), Value::Str("wheel".into()));
+        };
+        refused(&wheels_file(&[a], unknown), "does not know");
+        // Every shorter file, its manifest whole.
+        let file = with(&[a, b]);
+        let contents = at + 2 * (8 + 3);
+        for cut in 1..=contents {
+            assert!(ModuleFile::parse(&file[cut..]).is_err(), "{cut}");
         }
     }
 }

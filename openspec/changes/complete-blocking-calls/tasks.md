@@ -11,7 +11,7 @@ Each task is one pull request, after `add-signals` is merged.
 
 ## 2. Blocking writes
 
-- [ ] 2.1 Pipes and stream sockets go on from `Thread::done` (D1, D2; no
+- [x] 2.1 Pipes and stream sockets go on from `Thread::done` (D1, D2; no
   snapshot version, D5). `files::write` ends a call with `done` set early
   unless it writes a file: these go on instead. A woken `Wait::Io` thread
   with `done` set is left for the call to end, never moved past its

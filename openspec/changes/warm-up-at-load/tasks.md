@@ -2,13 +2,14 @@
 
 1.3 needs the memory rule of `finite-default-limits`.
 
-- [ ] 1.1 Module files of wheels: written, read and checked. Verify: host tests
+- [x] 1.1 Module files of wheels: written, read and checked. Verify: host tests
   with a wheel changed, missing, added and out of order, a length past the end,
   and two files made from one lockfile that are equal
-- [ ] 1.2 `rhizo_build.py` installs from written wheels, with the two waits of
+- [x] 1.2 `rhizo_build.py` installs from written wheels, with the two waits of
   D2. Verify: the control step loads a module whose tree is the builder's
 - [ ] 1.3 `module load` as in D2 and D4. Verify: the control step loads one that
-  works, one whose import ends its cell, one that hangs, one whose wheels or
+  works, one that ends after it printed the right `tree`, one whose import ends
+  its cell, one that hangs, one whose wheels or
   import do not fit the memory it may take, and one whose manifest names another
   tree, whose import must leave no mark; after each the VM's cells and free
   memory are as before

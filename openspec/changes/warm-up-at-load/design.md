@@ -35,6 +35,15 @@ All of these requests exist, and the prototype used 1 to 3 and `freeze`. It did
 not try the second wait, nor `load module` on a cell frozen in place; the kernel's
 code takes any template there.
 
+**Between its start and the digest, the script prints nothing a wheel chose,
+except in an error that ends it** (decided by the coordinator). The host acts on
+the lines it reads, and a wheel chooses its files' names and text: a compiler's
+warning about a file with line breaks in its name printed a digest of the wheel's
+choice before the script's own, with no code of the wheel run. So the compiler's
+warnings are off, a file name that cannot be printed ends the script, and so does
+any error, in one escaped line. A builder's install keeps the same rule. On the
+host, a cell that ends before `warm` is a failed load, whatever it printed.
+
 **The digest is the cell's word here**, unlike in a build. When it is printed
 no package code has run, and the interpreter and script are the loading host's
 own. Compiling reads hostile sources, but whoever broke the compiler
@@ -56,13 +65,28 @@ is the file written.
 Today a load runs no code. Now it runs a reviewed package's import on the
 loading host, so:
 
-- it has a deadline for the whole load, 60 s unless the configuration says
-  otherwise;
-- its memory is bounded by the rule of `finite-default-limits` for cells without
-  a limit: it cannot take what others need. That rule asks when a cell takes
-  memory, and the kernel does not ask it when the *host* writes a file. So
-  `rhizo` compares the wheels' size with the VM's free memory before it writes
-  them;
+- it has a deadline for the whole load, from the start of its cell, 60 s unless
+  `--deadline` says otherwise. `rhizo` enforces it, and gives the cell a deadline
+  in the kernel 10 s later, which kills it if `rhizo` is gone. Two short moments
+  remain in which a `rhizo` killed with `SIGKILL` leaves a cell: one frozen and
+  not yet in the table, and one a build or a review has suspended to save it.
+  Neither runs code, `rhizo ps` lists both and `rhizo kill` ends them. The
+  script gives up after an hour without the host, which covers a cell started
+  and not yet given its deadline;
+- its memory is bounded: until the rule of `finite-default-limits` for cells
+  without a limit replaces it, `rhizo` gives the cell a limit of three quarters
+  of the memory free when it starts, and takes it away once the cell is frozen.
+  Wheels larger than that start no cell. The kernel sets the limit aside at
+  once, used or not, so while a load runs the other cells have a quarter of what
+  was free, besides what they hold. A second load started meanwhile gets three
+  quarters of that quarter, and leaves a sixteenth. For that, the free memory
+  the control kernel reports is what cells may still take, without what is set
+  aside. Counted with it, a second load, or one beside a cell with a large
+  limit it does not use, would ask for more than there is and be refused.
+  The limit and that rule must not both hold: the rule measures what is left
+  after the limit is set aside, so while a load runs, a cell without a limit
+  that holds more than three quarters of what was free could take no page, and
+  a page fault would end it. What turns the rule on takes the limit away;
 - a cell that ends, runs out of time or gives another tree is killed, and
   nothing is entered in the table;
 - its output is shown escaped and bounded, as a builder's is;

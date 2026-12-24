@@ -158,7 +158,8 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
-            heap: live.frames.heap().saturating_sub(parked),
+            // Its tables are counted as they come back.
+            heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
             sockets: live.fs.sockets_held(),
             resized: false,
         });
@@ -289,6 +290,8 @@ impl Host {
             let bytes = (0..snapshot.pages())
                 .map(|i| snapshot.page(i))
                 .filter(|p| matches!(p.data, Data::Bytes(_)))
+                // Those are dropped below.
+                .filter(|p| !rhizo_cell::reaches_kv(p.virt, p.virt + 1))
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
@@ -335,10 +338,9 @@ impl Host {
         // The KV range the kernel mapped for the capture never comes back
         // (design D10 of `add-accelerators`): the cell never runs with it.
         // Only a suspend with sessions open maps it, and they stay open
-        // while the cell is suspended; a snapshot from bytes may hold it
-        // whatever is open here, only if it holds handles.
-        if (origin == 0 || accel::any_session())
-            && lazy.snapshot().has_handles()
+        // while the cell is suspended; a snapshot from bytes may hold
+        // anything there (change `kv-range-stays-empty`).
+        if (origin == 0 || accel::any_session() && lazy.snapshot().has_handles())
             && accel::has_kv_pages(lazy.snapshot())
         {
             lazy.discard(
@@ -381,7 +383,8 @@ impl Host {
         lazy.snapshot_mut().give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
-        let mut fs = files_of(snapshot);
+        let (mut fs, tables) = files_of(snapshot);
+        heap += tables;
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()
             && !binds.volumes.is_empty()
@@ -412,7 +415,9 @@ impl Host {
         let mut live = self.new_live(cell, capture, echo, fs, used);
         if heap != 0 {
             live.frames.bring(heap);
-            accel::credits_follow(origin, id);
+            if back {
+                accel::credits_follow(origin, id);
+            }
         }
         if back && any_handles() {
             self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);

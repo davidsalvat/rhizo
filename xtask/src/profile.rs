@@ -57,6 +57,12 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-snapshot", "import_ns", "cell.snapshot_import"),
     ("rhizo-ops", "syscall_ns", "cell.syscall"),
     ("rhizo-shares", "switch_ns", "cell.switch_domains"),
+    ("rhizo-barrier", "same_domain_ns", "cell.switch_same_domain"),
+    (
+        "rhizo-shares",
+        "same_pointer_ns",
+        "cell.switch_same_pointer",
+    ),
     ("rhizo-crowd", "fork_ns", "cell.crowded_fork"),
     ("rhizo-crowd", "kill_ns", "cell.crowded_kill"),
     ("rhizo-crowd", "suspend_ns", "cell.crowded_suspend"),
@@ -69,6 +75,8 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-view", "end_ns", "cell.view_end"),
     ("rhizo-view", "own_read_ns", "cell.own_read"),
     ("rhizo-child", "spawn_ns", "cell.child_spawn"),
+    ("rhizo-volume", "poll_ns", "volume.poll"),
+    ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
     ("rhizo-save", "track_fault_ns", "cell.track_fault"),
 ];
@@ -190,6 +198,7 @@ pub fn measure(
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: crate::bench::CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -281,6 +290,7 @@ fn icount(
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: crate::bench::CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -563,6 +573,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: crate::bench::CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -730,6 +741,14 @@ mod tests {
         assert_eq!(find(&c, "cell.crowded_kill_insns"), Some(3.0));
         assert_eq!(find(&c, "cell.crowded_suspend_insns"), Some(2.0));
         assert_eq!(find(&c, "cell.crowded_resume_insns"), Some(1.0));
+    }
+
+    #[test]
+    fn what_volumes_cost_others_is_counted() {
+        let c = counted("rhizo-volume poll_ns=2 revoke_copies_ns=3\n", "insns");
+        assert_eq!(find(&c, "volume.poll_insns"), Some(2.0));
+        assert_eq!(find(&c, "volume.revoke_copies_insns"), Some(3.0));
+        assert!(counted("rhizo-volume no disk\n", "insns").is_empty());
     }
 
     #[test]
