@@ -6,7 +6,7 @@
 
 use super::{Body, Entry, Error, Outcome, Place, Server, no_memory};
 use crate::audit::{self, Kind};
-use crate::cell::wire_egress;
+use crate::cell::{wire_egress, wire_limits, wire_modules};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -93,46 +93,6 @@ fn limits_of(l: &wire::Limits) -> cap::Limits {
     }
 }
 
-fn wire_limits(l: cap::Limits) -> wire::Limits {
-    wire::Limits {
-        memory: l.memory,
-        cpu_ns: l.cpu_ns,
-        sockets: l.sockets,
-        cells: l.cells,
-    }
-}
-
-/// A module policy on the wire, `None` for the empty one (version 5).
-fn wire_modules(p: &cap::modules::Policy) -> Option<alloc::boxed::Box<wire::cell::Modules>> {
-    use wire::cell::{Allow, allow};
-    if p.is_empty() {
-        return None;
-    }
-    let b = p.budget();
-    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
-    Some(alloc::boxed::Box::new(wire::cell::Modules {
-        children: b.children,
-        memory: b.memory,
-        cpu_ns: b.cpu_ns,
-        sockets: b.sockets,
-        host: p.approver() == cap::modules::Approver::Host,
-        entries: p
-            .entries()
-            .iter()
-            .map(|e| Allow {
-                module: e.module.as_bytes().to_vec(),
-                version: e.version.as_bytes().to_vec(),
-                memory: e.caps.memory,
-                cpu_ns: e.caps.cpu_ns,
-                sockets: e.caps.sockets,
-                flags: bit(e.ask, allow::ASK)
-                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
-                    | bit(e.unsigned, allow::UNSIGNED),
-            })
-            .collect(),
-    }))
-}
-
 /// The tree's egress policy from the wire's: each rule checked, with the
 /// reason when one is refused (spec `control-plane`, malformed tree
 /// request).
@@ -165,7 +125,15 @@ pub(super) fn egress_of(e: &wire::Egress) -> Result<cap::Egress, (Error, String)
                             format!("egress rule {}: ports {} to {} are none", k + 1, r.lo, r.hi)
                         })
                     })?;
-                out.push(rule);
+                out.push(match r.opens {
+                    false => rule,
+                    true => rule.opening().ok_or_else(|| {
+                        let k = k + 1;
+                        invalid(format!(
+                            "egress rule {k}: only TCP to one address and port opens the floor"
+                        ))
+                    })?,
+                });
             }
             cap::Egress::rules(&out).map_err(tree_error)?
         }
@@ -366,7 +334,16 @@ impl Server {
             0 => HOST,
             id => self.node_of(id)?,
         };
-        Ok((parent, spec_of(p)?))
+        let spec = spec_of(p)?;
+        // Dropped in silence, it would be a cell that cannot connect.
+        let above = self.host.tree().get(parent).map(|n| n.egress());
+        if above.is_some_and(|e| spec.egress.opens_beyond(e)) {
+            return Err((
+                Error::Denied,
+                String::from("its egress opens an endpoint its parent's does not"),
+            ));
+        }
+        Ok((parent, spec))
     }
 
     /// The domain the row of kernel cell `cell` counts for, from that of
@@ -839,7 +816,11 @@ impl Server {
                     Some(c) => egress_of(c)?,
                     None => new.clone(),
                 };
-                if !n.is_some_and(|n| new.within(n.egress()) && new_ceiling.within(n.ceiling())) {
+                if !n.is_some_and(|n| {
+                    new.within(n.egress())
+                        && !new.opens_beyond(n.egress())
+                        && new_ceiling.within(n.ceiling())
+                }) {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }

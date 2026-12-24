@@ -16,8 +16,6 @@ pub(super) fn multi_core() -> (u64, u64, u64, u64, u64) {
         let ids: Vec<u32> = (0..4 * crate::smp::count())
             .map(|_| host.spawn(image, argv, false, false).expect("spawn"))
             .collect();
-        #[cfg(target_arch = "x86_64")]
-        let n = crate::arch::speculation::COUNT.load(Ordering::Relaxed);
         let t0 = bench_clock();
         if parallel {
             host.run(|_| false);
@@ -25,11 +23,6 @@ pub(super) fn multi_core() -> (u64, u64, u64, u64, u64) {
             while host.step() {}
         }
         let t1 = bench_clock();
-        #[cfg(target_arch = "x86_64")]
-        BATCH[usize::from(argv[0] == b"piper") * 2 + usize::from(parallel)].fetch_add(
-            crate::arch::speculation::COUNT.load(Ordering::Relaxed) - n,
-            Ordering::Relaxed,
-        );
         for id in ids {
             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
         }
@@ -286,9 +279,3 @@ pub(super) fn covert() -> (u64, u64, u64, u64) {
     };
     (COVERT_PERIOD_NS, COVERT_BITS, shared, sets)
 }
-
-/// Measurement only: barriers in the timed batches of [`multi_core`]:
-/// `spin` on one CPU and on all, `piper` on one CPU and on all.
-#[cfg(target_arch = "x86_64")]
-pub(super) static BATCH: [core::sync::atomic::AtomicU32; 4] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 4];

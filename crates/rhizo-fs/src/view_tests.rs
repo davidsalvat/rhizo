@@ -354,7 +354,7 @@ fn snapshot_view_needs_room() {
 
 /// A parent with `/work/a` ("A"), `/work/sub/b` ("B") and `/secret`, and
 /// the volume of `/work`.
-fn shared() -> (Fs, Volume) {
+pub(super) fn shared() -> (Fs, Volume) {
     let mut owner = Fs::new();
     owner.put_file(b"/work/a", b"A").unwrap();
     owner.put_file(b"/work/sub/b", b"B").unwrap();
@@ -1201,4 +1201,74 @@ fn live_view_removed_directories_take_no_names() {
     let kept = list(&[".", "..", "a", "e", "f", "sub"]);
     assert_eq!(names(&mut back, b"/work"), kept, "nothing moved");
     assert_eq!(read_all(&mut back, b"/work/f").unwrap(), b"x");
+}
+
+/// The slots of a volume's tables listed as free, and those that are.
+fn free_slots(volume: &Volume) -> [(Vec<u32>, Vec<u32>); 2] {
+    fn holes<T>(slots: &[Option<T>]) -> Vec<u32> {
+        let empty = slots.iter().enumerate().filter(|s| s.1.is_none());
+        empty.map(|(i, _)| i as u32).collect()
+    }
+    volume.with(|t| {
+        let mut free = t.free.as_deref().cloned().expect("a volume's");
+        free.fds.sort_unstable();
+        free.descs.sort_unstable();
+        [(free.fds, holes(&t.fds)), (free.descs, holes(&t.descs))]
+    })
+}
+
+proptest! {
+    /// Cells open files on a volume, close them, fork and end in any order
+    /// (issue #621): each descriptor stays on its own file, and each slot of
+    /// the volume's tables is in use or listed as free, once.
+    #[test]
+    fn a_volume_keeps_track_of_its_free_slots(
+        ops in prop::collection::vec((0u8..6, any::<usize>(), any::<usize>()), 1..120),
+    ) {
+        let mut owner = dataset();
+        let volume = owner.share(b"/data", lock).unwrap();
+        let cell = || {
+            let mut fs = Fs::new();
+            fs.mount_live(b"/v", &volume, false).unwrap();
+            (fs, Vec::<(Fd, u8)>::new())
+        };
+        let mut cells = vec![cell()];
+        for (op, a, b) in ops {
+            let n = cells.len();
+            let (fs, open) = &mut cells[a % n];
+            match op {
+                0..=2 => {
+                    let file = (b % 16) as u8;
+                    let name = format!("/v/f{file}");
+                    let fd = fs.open(None, name.as_bytes(), OpenFlags::default(), 0);
+                    open.push((fd.unwrap(), file));
+                }
+                3 if !open.is_empty() => {
+                    let (fd, _) = open.swap_remove(b % open.len());
+                    fs.close(fd).unwrap();
+                }
+                4 => {
+                    let copy = (fs.clone(), open.clone());
+                    cells.push(copy);
+                }
+                5 => {
+                    cells.swap_remove(a % n);
+                    if n == 1 {
+                        cells.push(cell());
+                    }
+                }
+                _ => {}
+            }
+            for (fs, open) in &mut cells {
+                for &(fd, file) in open.iter() {
+                    let mut byte = [0xff];
+                    prop_assert_eq!(fs.read(fd, &mut byte, Some(0)), Ok(1));
+                    prop_assert_eq!(byte, [file]);
+                }
+            }
+            for (listed, empty) in free_slots(&volume) {
+                prop_assert_eq!(listed, empty);
+            }
+        }
+    }
 }

@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(names_cannot_fill_kernel_memory, 91),
     ktest_case!(output_cannot_fill_kernel_memory),
     ktest_case!(growths_at_once_share_what_is_spare),
+    ktest_case!(copies_of_names_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
 ];
 
@@ -268,4 +269,88 @@ fn growths_at_once_share_what_is_spare() {
     let all = memory::free_bytes() - (4 << 20);
     assert!(memory::spare(all, 2), "all of it");
     memory::spared(all);
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"):
+/// copies of a cell with all the names it may have each remove one, on every
+/// CPU, which gives each tables and a directory of its own. The kernel
+/// refuses what does not fit, spends none of its reserve on them and keeps
+/// running; those refused end without a copy, and every frame comes back.
+fn copies_of_names_cannot_fill_kernel_memory() {
+    // A cell that makes a directory and a file when woken, in memory set
+    // aside for it.
+    let maker = |host: &mut Host| {
+        let id = spawn(host, "namer", &[b"make"]);
+        let own = rhizo_cell::quota::Quota {
+            memory: 1 << 20,
+            ..rhizo_cell::quota::Quota::DEFAULT
+        };
+        assert!(host.set_quota(id, own));
+        host.run(|h| h.asleep(id));
+        id
+    };
+    let makes = |host: &mut Host, id| {
+        assert!(host.wake(id));
+        host.run(|h| h.finished(id).is_some());
+        let made = (Ending::Exit(0), "ready\nmade\n".into());
+        assert_eq!(ended(host, id), made);
+    };
+    // What the kernel makes once.
+    let mut host = Host::new();
+    let first = maker(&mut host);
+    makes(&mut host, first);
+    drop(host);
+    run_expected("hello");
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "namer", &[b"change"]);
+    host.run(|h| h.output(id).is_some_and(|o| !o.is_empty()));
+    let ids = host.fork(id, 200).expect("fork namer");
+    // Its memory is set aside: the copies take none of it.
+    let reserved = maker(&mut host);
+    assert!(host.kill(id));
+    // Every copy has the pages it writes before any changes a file: from
+    // here on memory goes to the copies of files alone, and none may end.
+    host.run(|h| {
+        let waits = |&c: &u32| {
+            assert!(h.finished(c).is_none(), "cell {c} ended before");
+            h.output(c) == Some(b"ready\n") && h.asleep(c)
+        };
+        ids.iter().chain([&reserved]).all(waits)
+    });
+    for &c in &ids {
+        assert!(host.wake(c));
+    }
+    let mut lowest = u64::MAX;
+    let ready = b"ready\n".len();
+    host.run(|h| {
+        lowest = lowest.min(memory::free_bytes());
+        let mut over = |c| h.finished(c).is_some() || h.output(c).is_some_and(|o| o.len() > ready);
+        ids.iter().all(|&c| over(c))
+    });
+    let (mut removed, mut refused) = (0, 0);
+    for &c in &ids {
+        match host.output(c).map(|o| &o[ready..]) {
+            Some(b"removed\n") => removed += 1,
+            Some(b"refused\n") => refused += 1,
+            _ => panic!("cell {c}: {:?}", host.finished(c).map(|f| f.ending)),
+        }
+    }
+    assert!(
+        removed > 0 && refused > 0,
+        "{removed} removed, {refused} refused"
+    );
+    makes(&mut host, reserved);
+    let reserve =
+        memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
+    // The kernel's own small needs may take a little of it; a copy is over
+    // 1 MiB.
+    assert!(
+        lowest + (256 << 10) >= reserve,
+        "{lowest} bytes free, of a reserve of {reserve}"
+    );
+    drop(ids);
+    drop(host); // ends them all, with no memory left
+    assert_eq!(memory_balance(), before, "every frame came back");
+    run_expected("hello");
 }

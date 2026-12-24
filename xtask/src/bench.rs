@@ -819,6 +819,8 @@ fn measure_cells(
         network: true,
         pci_card: false,
         cpus: 1,
+        pin: false,
+        clear_buffers: false,
         memory_mib: CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -826,6 +828,7 @@ fn measure_cells(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
@@ -1504,6 +1507,8 @@ fn measure_runtime(
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
+        clear_buffers: false,
         memory_mib: rt.memory_mib,
         bench: None,
         shard: None,
@@ -1511,6 +1516,7 @@ fn measure_runtime(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
@@ -2121,6 +2127,8 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
+        clear_buffers: false,
         memory_mib: vmm::DEFAULT_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -2128,6 +2136,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples = Samples {
         ready_ms: Vec::new(),

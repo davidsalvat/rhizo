@@ -23,7 +23,7 @@ use rhizo_abi::{
 };
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
-use rhizo_cell::memory::Pager;
+use rhizo_cell::memory::{Paged, Pager};
 use rhizo_cell::quota::{Meter, Metered, Quota};
 use rhizo_cell::space::{self, Frames, WxRanges};
 use rhizo_cell::threads::Wait;
@@ -84,9 +84,11 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
-#[cfg(feature = "control")]
-pub use asks::wire_egress;
+#[cfg(feature = "ktest")]
+pub use asks::last_look;
 use asks::{ASKED, asked};
+#[cfg(feature = "control")]
+pub use asks::{wire_egress, wire_limits, wire_modules};
 #[cfg(feature = "ktest")]
 pub use barrier::domain_changes;
 #[cfg(feature = "bench-cell")]
@@ -112,12 +114,16 @@ pub use pages::*;
 pub use pause::*;
 pub use publish::*;
 use sched::*;
+#[cfg(feature = "ktest")]
+pub use services::captured;
 use services::*;
 #[cfg(any(feature = "control", feature = "ktest"))]
 pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use views::set_last_view;
 use views::*;
 #[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use volumes::Binds;
@@ -126,9 +132,9 @@ use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
-#[cfg(feature = "ktest")]
-pub use volumes::{hold_volume_sends, volume_asked, volume_commits};
+pub use volumes::{VolumeBind, detach_volume, hold_volume_sends, volume_asked};
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
@@ -221,8 +227,10 @@ static MAX_TAG: AtomicU16 = AtomicU16::new(0);
 /// the other CPUs, at most `smp` in all (spec `multi-core`), and turns KPTI
 /// on where the CPU needs it, or always in the test build so every test
 /// runs with it (spec `isolation`, design D1 of `add-kpti`); returns how
-/// many CPUs are online. Call once, before any [`Host`].
-pub fn init(smp: Option<u16>) -> usize {
+/// many CPUs are online. `clear_buffers`: clear the CPU's buffers even if
+/// it leaks them and does not show that it can (design D5 of
+/// `contain-speculation`). Call once, before any [`Host`].
+pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
     crate::heap::window::init();
     frames::init_refs();
     let (generator, strong) =
@@ -238,7 +246,17 @@ pub fn init(smp: Option<u16>) -> usize {
     }
     irq::init(SLICE_NS);
     MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
-    let missing = crate::arch::speculation::init_cpu();
+    let mut missing = crate::arch::speculation::init_cpu();
+    if missing.clearing && clear_buffers {
+        user::set_clearing(true);
+        missing.clearing = false;
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut BootConsole),
+            "{}",
+            rhizo_core::speculation::FORCED
+        );
+    }
     if missing.any() {
         use core::fmt::Write;
         let _ = writeln!(

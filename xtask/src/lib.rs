@@ -173,15 +173,9 @@ pub fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or_default();
     let result = match args.first().map(String::as_str) {
         Some("check") => cmd_check(),
-        Some("build") => build_kernel(
-            Profile::from_args(rest),
-            &if env::var_os("PROBE_PACKAGES").is_some() {
-                vec!["bench-cell", "packages"]
-            } else {
-                vec!["bench-cell"]
-            },
-        )
-        .map(|path| println!("{}", path.display())),
+        Some("build") => {
+            build_kernel(Profile::from_args(rest), &[]).map(|path| println!("{}", path.display()))
+        }
         Some("run") => RunArgs::parse(rest).and_then(|a| cmd_run(&a)),
         Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a)),
         Some("bench") => bench::Options::parse(rest).and_then(|o| bench::cmd(&o)),
@@ -359,6 +353,8 @@ impl RunArgs {
             network: false,
             pci_card: false,
             cpus: 1,
+            pin: false,
+            clear_buffers: false,
             memory_mib: vmm::DEFAULT_MEMORY_MIB,
             bench: None,
             shard: None,
@@ -366,12 +362,13 @@ impl RunArgs {
             control: false,
             broker: None,
             vsock: None,
+            leave_free: false,
         }
     }
 }
 
 fn cmd_run(args: &RunArgs) -> Result {
-    let kernel = build_kernel(args.profile, &["bench-cell"])?;
+    let kernel = build_kernel(args.profile, &[])?;
     if args.gdb {
         report::text("QEMU is waiting for gdb on localhost:1234");
     }
@@ -380,14 +377,7 @@ fn cmd_run(args: &RunArgs) -> Result {
     } else {
         test_timeout()?
     };
-    let _ = timeout;
-    let options = RunOptions {
-        network: true,
-        echo: true,
-        memory_mib: 1024,
-        ..args.run_options(Duration::from_secs(600))
-    };
-    let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), options)?;
+    let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), args.run_options(timeout))?;
     report_timing(args.vmm, &run);
     let mut cmd = format!("cargo xtask run --vmm {}", args.vmm.id());
     if args.profile == Profile::Release {
@@ -403,6 +393,14 @@ fn cmd_run(args: &RunArgs) -> Result {
         },
         &run,
     )
+}
+
+/// Prints the lines to read of a test VM that passed (`rhizo-core`'s
+/// `ktest::NOTE`), whose console is not shown.
+fn report_notes(run: &VmRun) {
+    for note in run.output.lines().filter(|l| l.starts_with("note: ")) {
+        report::text(&format!("[xtask] {note}"));
+    }
 }
 
 /// Prints the host-measured time to ready and the kernel's own cycle count.
@@ -1032,6 +1030,7 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
             Ok(())
         }
         Check::Ktest { cpus: 1, egress } => {
+            report_notes(run);
             check_vm(
                 run.result == VmResult::Passed && run.output.contains("test result: ok."),
                 VmCheck {
@@ -1045,6 +1044,7 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
             egress_ran(egress, vmm, reproduce, run)
         }
         Check::Ktest { cpus, egress } => {
+            report_notes(run);
             egress_ran(egress, vmm, reproduce, run)?;
             let online = format!("cpus: {cpus} online");
             check_vm(

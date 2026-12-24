@@ -6,6 +6,8 @@ use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "cells")]
+use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::frames::FrameAllocator;
 use rhizo_mm::paging::{MapError, PageFlags, PageSize, PageTable, Translation, UnmapError};
@@ -326,12 +328,113 @@ pub fn free_for_cells() -> u64 {
     with_frames(|f| (f.free_frames() as u64).saturating_sub(kept_frames(f))).unwrap_or(0)
 }
 
-/// Whether cells may take `bytes` more (frames or heap) and still leave the
-/// kernel its reserve and reserved domains what is set aside for them.
+/// The frames free for cells from which on no cell can hold more than three
+/// times as many: a quarter of all they share, where the host asked that
+/// cells without a memory limit leave memory free, else 0 (design D2 of
+/// `finite-default-limits`).
 #[cfg(feature = "cells")]
-pub fn cells_may_take(bytes: u64) -> bool {
-    with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
-        .unwrap_or(false)
+static PLENTY: AtomicU64 = AtomicU64::new(0);
+
+/// The free frames, beside what is set aside for reserved domains, from
+/// which on an allocation for a cell need ask nothing more, fixed at boot:
+/// the kernel's reserve, and above it [`PLENTY`] and [`WATERMARK`]. Until
+/// [`leave_free`] sets it, everything is asked.
+#[cfg(feature = "cells")]
+static ROOMY: AtomicU64 = AtomicU64::new(1 << 62);
+
+/// Turns on or off that cells without a memory limit leave memory free.
+#[cfg(feature = "cells")]
+pub fn leave_free(on: bool) {
+    let plenty = if on { shared_frames().div_ceil(4) } else { 0 };
+    PLENTY.store(plenty, Ordering::Relaxed);
+    let reserve = with_frames(|f| reserve_frames(f) as u64).unwrap_or(1 << 62);
+    ROOMY.store(reserve + plenty.max(WATERMARK), Ordering::Relaxed);
+}
+
+/// Whether `count` frames leave so many free that a cell may take them
+/// whatever it holds.
+#[cfg(feature = "cells")]
+#[inline(always)]
+fn leaves_plenty(f: &FrameAllocator<'_>, count: u64) -> bool {
+    f.free_frames() as u64 >= ROOMY.load(Ordering::Relaxed) + RESERVE.frames() + count
+}
+
+/// Whether `count` frames can go to a cell that then holds `holds` (0 for
+/// one with a memory limit), asked in full.
+#[cfg(feature = "cells")]
+#[cold]
+#[inline(never)]
+fn leaves_enough(f: &FrameAllocator<'_>, count: u64, holds: u64) -> bool {
+    (f.free_frames() as u64)
+        .checked_sub(kept_frames(f) + count)
+        .is_some_and(|left| left >= PLENTY.load(Ordering::Relaxed) || holds <= 3 * left)
+}
+
+/// [`leaves_enough`] for an allocation, which notes in [`LOW`] that little
+/// is left.
+#[cfg(feature = "cells")]
+#[cold]
+#[inline(never)]
+fn leaves_enough_noted(f: &FrameAllocator<'_>, count: u64, holds: u64) -> bool {
+    if (f.free_frames() as u64) < kept_frames(f) + count + WATERMARK {
+        LOW.store(true, Ordering::Relaxed);
+    }
+    leaves_enough(f, count, holds)
+}
+
+/// Whether cells may take `bytes` more (frames or heap) and still leave the
+/// kernel its reserve and reserved domains what is set aside for them, a
+/// cell without a memory limit then holding `holds` frames (0 for others).
+#[cfg(feature = "cells")]
+pub fn cell_may_hold(bytes: u64, holds: u64) -> bool {
+    let count = bytes.div_ceil(FRAME_SIZE);
+    with_frames(|f| leaves_plenty(f, count) || leaves_enough(f, count, holds)).unwrap_or(false)
+}
+
+/// Frames each CPU holds in [`RESERVE`] for a copy it is making
+/// ([`set_aside`]), less those the kernel heap took for it since.
+#[cfg(feature = "cells")]
+static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Sets `bytes` aside in [`RESERVE`] if cells may take them
+/// ([`cell_may_hold`]), under one hold of the allocator's lock, and
+/// `counted` more, which a memory limit has set aside already for a cell
+/// that is about to count them: no other CPU sees them free, until this one
+/// takes them for its heap or calls [`release_aside`]. One at a time on a
+/// CPU.
+#[cfg(feature = "cells")]
+pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
+    let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
+    with_frames(|f| {
+        let fits = bytes == 0 || leaves_plenty(f, bytes) || leaves_enough(f, bytes, holds);
+        if fits {
+            RESERVE.hold(bytes + counted);
+            ASIDE[cpu::index()].store(bytes + counted, Ordering::Relaxed);
+        }
+        fits
+    })
+    .unwrap_or(false)
+}
+
+/// The copy this CPU [set memory aside](set_aside) for is made, or not:
+/// what it did not take goes back.
+#[cfg(feature = "cells")]
+pub fn release_aside() {
+    RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+}
+
+/// The kernel heap took `count` frames, with the allocator's lock held:
+/// those set aside for the copy this CPU is making are no longer counted
+/// twice, taken and set aside.
+#[cfg(feature = "cells")]
+pub fn heap_took(count: usize) {
+    let aside = &ASIDE[cpu::index()];
+    let held = aside.load(Ordering::Relaxed);
+    if held > 0 {
+        let taken = held.min(count as u64);
+        aside.store(held - taken, Ordering::Relaxed);
+        RESERVE.release(taken);
+    }
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a
@@ -353,7 +456,7 @@ pub fn alloc_kept() -> Option<u64> {
 /// Frames free above those cells may not take under which the host parks
 /// waiting cells (design D4 of `park-idle-cells`): 4 MiB.
 #[cfg(feature = "cells")]
-const WATERMARK: u64 = 1024;
+pub const WATERMARK: u64 = 1024;
 
 /// Set when an allocation for cells left fewer than [`WATERMARK`] frames
 /// above those they may not take; cleared by whoever finds memory above
@@ -376,12 +479,17 @@ pub fn low() -> bool {
 /// meter took these frames out of it before asking).
 #[cfg(feature = "cells")]
 pub fn alloc_for_cell(count: usize) -> Option<u64> {
+    alloc_unlimited(count, 0)
+}
+
+/// [`alloc_for_cell`], for a cell without a memory limit that then holds
+/// `holds` frames.
+#[cfg(feature = "cells")]
+#[inline(always)]
+pub fn alloc_unlimited(count: usize, holds: u64) -> Option<u64> {
     with_frames(|f| {
-        let (free, kept) = (f.free_frames() as u64, kept_frames(f) + count as u64);
-        if free < kept + WATERMARK {
-            LOW.store(true, Ordering::Relaxed);
-        }
-        if free < kept {
+        let frames = count as u64;
+        if !leaves_plenty(f, frames) && !leaves_enough_noted(f, frames, holds) {
             return None;
         }
         match count {
@@ -453,8 +561,9 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// holds. Waiters take frames for cells and their tables (`KernelFrames`,
 /// under `SHARING`, a cell's lock or the scheduler's, a parked cell's
 /// tables built again in `Host::take`), fill the page cache (`KeptFrames`,
-/// under its lock) or check room for the host (`cell::cells_may_take`, in
-/// the host's requests): the reporting CPU takes none of these locks, between
+/// under its lock), check room for the host (`cell::cells_may_take`, in
+/// the host's requests) or grow a cell's captured output ([`spare`], under
+/// the cell's lock): the reporting CPU takes none of these locks, between
 /// taking the blocks out and giving them back; the kernel heap takes its
 /// frames without waiting. A CPU never waits for its own report: it
 /// reports at the end of a cell's run (`sched::end`), outside every lock,

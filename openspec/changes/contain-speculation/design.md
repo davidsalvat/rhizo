@@ -238,9 +238,11 @@ per-CPU data, which KPTI maps, right before `SWAPGS`. It changes only `ZF`,
 and both returns load the flags after it. The two idle loops run it before
 `HLT`, under the same flag.
 
-**How it is chosen.** One word of flags is read where KPTI's is today. When
-it is 0 the path is today's, to the instruction. CPUs that need more have
-entries of their own.
+**How it is chosen.** One word of flags is read where KPTI's was. When it
+is 0 the way back to a cell is the one from before, to the instruction. CPUs
+that need more have entries of their own: KPTI, clearing, or both. An idle
+CPU tests the same word before it halts: the only instructions this costs a
+CPU that needs none.
 
 **Affected, but clearing hidden.** On every AMD runner the bit that says the
 microcode clears is not shown. The kernel says
@@ -248,7 +250,9 @@ so and does not clear. `rhizo up` repeats it as in D2, in plain words: which
 problem the CPU has, that the hypervisor does not show the clearing, that a
 cell could read what another cell or the kernel left in the CPU's buffers,
 and the option. `rhizo up --clear-buffers` forces it: the host's choice, at
-boot, for the whole VM, which no cell sees or changes. Its help says that
+boot (`clear-buffers` on the kernel's command line), for the whole VM, which
+no cell sees or changes. The kernel then says that it clears, not that the
+clearing is missing. Its help says that
 its effect cannot be confirmed there, and the cost per call below.
 
 **Cost** of a bare system call, ns, forced on under nested KVM:
@@ -304,8 +308,33 @@ tests force the word and count clearings on each kind of return.
   Arm's loop, whose length is by core: 24 on Neoverse N1, 32 on N2 and V1,
   132 on V2. Cortex-A73 and A75 need a firmware call and are reported.
   Separate vectors, chosen at boot. An unknown core gets the longest loop.
-  **CI cannot time it**: its AArch64 runners have no KVM, so it gives counts
-  and nothing on what the loop costs.
+  *As built:* each CPU chooses for itself (cores of one machine may differ),
+  the loop's length is read from its per-CPU data, and the clearing runs
+  before the first branch that a cell's history could steer. Cortex-A65,
+  A65AE and Neoverse E1 need the firmware too, and are reported with the
+  other two. QEMU's emulated `max` is told by its identifier (implementer
+  0, which no hardware has) and gets no loop: it runs nothing
+  speculatively, and the instruction counts stay as they are.
+  The loop ends in `SB` where the CPU has it (`ID_AA64ISAR1_EL1.SB`), else in
+  `DSB` and `ISB`, as Arm's paper says. The difference is the cell's: `DSB`
+  waits for every store it left pending, and `DSB NSH` as long as `DSB SY`.
+  **CI cannot time the kernel's entry**: its AArch64 runners have no KVM.
+  The loop runs in user space too, and there, on four of their Neoverse N2
+  machines, 32 turns added this (medians, ns; the stores miss the cache):
+
+  | Stores pending | Ended with `SB` | With `DSB SY`, `ISB` | With `DSB NSH`, `ISB` |
+  |---|---|---|---|
+  | 0 | 15 | 25 | 25 |
+  | 8 | 48 | 187 | 186 |
+  | 24 | 120 | 260 | 261 |
+  | 48 | 219 | 374 | 375 |
+
+  **On a machine of unlike cores, pin the VM's CPUs to cores of one kind.**
+  Each virtual CPU chooses once, from the core it starts on; one that the
+  host moves to a core of another kind later keeps the first one's sequence,
+  which may be too short there, or missing. Taking the strictest choice of
+  all the VM's CPUs would not cover it: the host may move one to a core none
+  of them started on, and the sequences have no single strictest one.
 
 ### D7. CPU sets on whole cores (P7)
 
@@ -313,8 +342,11 @@ An exclusive CPU set separates hardware only if each vCPU has a core of
 its own. The state `rhizo up` writes says whether vCPUs are pinned.
 `run --cpus` and `reparent --cpus` warn when they are not, and refuse
 under `--production`. `--pin` learns Firecracker's thread names
-(`fc_vcpu <n>`), and Cloud Hypervisor is started with
-`core_scheduling=vcpu`.
+(`fc_vcpu <n>`), has QEMU name its own (`debug-threads=on`: without it
+they have no name to find, and `--pin` failed there), and starts Cloud Hypervisor with `core_scheduling=vcpu`:
+the host's scheduler then never puts two of its vCPUs on one core, whatever
+their affinity, if its kernel has core scheduling. The check is at the one
+place where `rhizo` sends a request, so no command can miss it.
 
 - *Refusing always*: lost. The set still removes the scheduler's channel,
   and the CI machines have fewer cores than vCPUs.

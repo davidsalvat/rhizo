@@ -68,10 +68,7 @@ rhizo_secondary_entry:
     tlbi    vmalle1
     dsb     nsh
     isb
-    mrs     x0, sctlr_el1
-    mov     x1, #((1 << 0) | (1 << 2) | (1 << 12))
-    orr     x0, x0, x1
-    bic     x0, x0, #(1 << 1)
+    ldr     x0, ={sctlr}
     msr     sctlr_el1, x0
     isb
     ldr     x0, =rhizo_secondary_high
@@ -104,7 +101,8 @@ rhizo_secondary_high:
     b       8b
 
     .ltorg
-    "#
+    "#,
+    sctlr = const super::boot::SCTLR,
 );
 
 unsafe extern "C" {

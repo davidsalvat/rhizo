@@ -105,21 +105,19 @@ pvh_start32:
     orl $0x3, %eax
     movl %eax, rhizo_boot_pml4 + 511 * 8
 
-    /* 5. PAE, CR3, EFER.LME | EFER.NXE, CR0.PG | CR0.AM | CR0.WP | CR0.PE. */
-    movl %cr4, %eax
-    orl $(1 << 5), %eax
+    /* 5. CR4, CR3, EFER and CR0, each written whole (`cpu::CR0`). */
+    movl ${cr4}, %eax
     movl %eax, %cr4
 
     movl $rhizo_boot_pml4, %eax
     movl %eax, %cr3
 
     movl $0xC0000080, %ecx
-    rdmsr
-    orl $((1 << 8) | (1 << 11)), %eax
+    movl ${efer}, %eax
+    xorl %edx, %edx
     wrmsr
 
-    movl %cr0, %eax
-    orl $0x80050001, %eax
+    movl ${cr0}, %eax
     movl %eax, %cr0
 
     lgdt rhizo_boot_gdt_ptr
@@ -206,6 +204,9 @@ rhizo_kernel_stack_top:
     "#,
     magic = const PVH_START_INFO_MAGIC,
     stack_size = const KERNEL_STACK_SIZE,
+    cr0 = const super::cpu::CR0,
+    cr4 = const super::cpu::CR4,
+    efer = const super::cpu::EFER_BITS,
     options(att_syntax)
 );
 

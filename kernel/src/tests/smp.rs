@@ -3,7 +3,7 @@
 use super::*;
 use crate::cell::cell_frames;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rhizo_cell::quota::Meter;
+use rhizo_cell::quota::{Meter, Quota};
 use rhizo_mm::LARGE_PAGE_SIZE;
 use rhizo_mm::cow::Frames;
 use rhizo_mm::paging::PageSize;
@@ -12,10 +12,12 @@ use rhizo_mm::paging::PageSize;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(every_cpu_has_its_number_and_own_stack),
     ktest_case!(kernel_globals_are_safe_across_cpus),
+    ktest_case!(memory_set_aside_is_given_once),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
+    ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
     ktest_case!(cells_run_on_every_cpu),
     ktest_case!(busy_cpus_do_not_starve_a_cell),
     ktest_case!(cells_in_parallel_stay_isolated),
@@ -25,6 +27,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
+    ktest_case!(a_limit_given_to_a_copy_is_set_aside_once),
+    ktest_case!(copies_do_not_silence_another_cell),
 ];
 
 /// The current stack pointer, roughly: the address of a local.
@@ -99,6 +103,30 @@ fn kernel_globals_are_safe_across_cpus() {
     );
 }
 
+/// Asks for `bytes` for a copy; 1 if they were set aside.
+fn ask(bytes: u64) -> u64 {
+    memory::set_aside(bytes, 0, 0).into()
+}
+
+/// CPUs that ask at once for more than half of what cells may take are not
+/// told yes for the same memory: one gets it, and the others once it is
+/// released (spec `isolation`, "Copies of shared files ask for memory").
+fn memory_set_aside_is_given_once() {
+    let cpus = crate::smp::count();
+    let before = memory::RESERVE.frames();
+    let bytes = memory::free_for_cells() * FRAME_SIZE / 8 * 5;
+    for round in 0..50 {
+        for cpu in 1..cpus {
+            crate::smp::post(cpu, ask, bytes);
+        }
+        let given = ask(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
+        assert_eq!(given, 1, "round {round}, {cpus} CPUs");
+        assert_eq!(ask(bytes), 0, "round {round}: still set aside");
+        memory::RESERVE.release(bytes.div_ceil(FRAME_SIZE));
+        assert_eq!(memory::RESERVE.frames(), before);
+    }
+}
+
 /// A 20 ms wait on each CPU's own timer lasts 20 ms by the counter, on
 /// the secondary CPUs as on the boot CPU (spec `multi-core`: x86_64
 /// secondary CPUs once kept the local APIC timer's reset divider, and
@@ -133,6 +161,7 @@ fn idle_cpus_wake_only_for_deadlines() {
     use crate::prof::{self, Count};
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
     let mut host = Host::new();
+    host.wait_unwatched();
     let id = spawn(&mut host, "sleeper", &[b"300"]);
     let (w0, t0) = (prof::get(Count::IdleWakeups), now());
     host.run(|h| h.finished(id).is_some());
@@ -155,6 +184,7 @@ fn idle_cpus_wake_only_for_deadlines() {
 fn a_run_with_a_time_limit_ends_on_time() {
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
     let mut host = Host::new();
+    host.wait_unwatched();
     let ids: Vec<u32> = (0..crate::smp::count())
         .map(|_| spawn(&mut host, "sleeper", &[b"3600000"]))
         .collect();
@@ -183,6 +213,7 @@ fn a_run_with_a_time_limit_ends_on_time() {
 fn a_run_sees_a_cell_stop_on_another_cpu() {
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
     let mut host = Host::new();
+    host.wait_unwatched();
     for round in 0..50 {
         let id = spawn(&mut host, "idle", &[]);
         let t0 = now();
@@ -195,6 +226,26 @@ fn a_run_sees_a_cell_stop_on_another_cpu() {
             took < 1_000_000_000,
             "round {round}: the run ended {took} ns after it started"
         );
+        assert!(host.kill(id));
+    }
+}
+
+/// A run ends soon after its condition holds though no cell stops: the
+/// other CPUs each spin a cell, the boot CPU has none, and nothing wakes it
+/// (what tests rely on: `Host::wait_unwatched` says when they do not).
+fn a_run_sees_a_condition_that_wakes_nobody() {
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    let mut host = Host::new();
+    let spinners: Vec<u32> = (1..crate::smp::count())
+        .map(|_| spawn(&mut host, "spin", &[]))
+        .collect();
+    for round in 0..5 {
+        let t0 = now();
+        host.run_until(t0 + 5_000_000_000, |_| now() > t0 + 50_000_000);
+        let took = now() - t0;
+        assert!(took < 2_000_000_000, "round {round}: seen after {took} ns");
+    }
+    for id in spinners {
         assert!(host.kill(id));
     }
 }
@@ -671,4 +722,193 @@ fn beside_a_hog(split_blocks: bool) {
     }
     assert!(free >= kept, "{free} frames free, {kept} set aside or kept");
     assert_eq!(left, 0, "refused within a limit");
+}
+
+/// The most frames set aside that [`take_beside`] saw.
+static MOST_ASIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Looks at what is set aside, takes a frame as a cell without a limit does
+/// and room for a line of its output, and gives both back, until the step is
+/// 1; returns how often it was refused. Many looks for each frame: the CPU
+/// that makes the copies needs the frames' lock too, which goes to nobody in
+/// turn.
+fn take_beside(_: u64) -> u64 {
+    let mut refused = 0;
+    while STEP.load(Ordering::SeqCst) == 0 {
+        for _ in 0..1000 {
+            MOST_ASIDE.fetch_max(memory::RESERVE.frames(), Ordering::Relaxed);
+            core::hint::spin_loop();
+        }
+        match memory::alloc_for_cell(1) {
+            Some(frame) => {
+                memory::with_frames(|f| f.free_contiguous(frame, 1));
+            }
+            None => refused += 1,
+        }
+        match memory::spare(18, 4) {
+            true => memory::spared(18),
+            false => refused += 1,
+        }
+    }
+    refused
+}
+
+/// The limit of the root whose copies are made, and the frames free beside it.
+const LIMIT: u64 = 56 << 20;
+const SPARE: u64 = (16 << 20) / FRAME_SIZE;
+
+/// Holds all frames cells may take but those.
+fn hold_the_rest() -> u64 {
+    let mut held = 0;
+    while memory::free_for_cells() > LIMIT / FRAME_SIZE + SPARE {
+        chain(&mut held, memory::alloc_for_cell(1).expect("free"));
+    }
+    held
+}
+
+fn give_back(mut held: u64) {
+    while let Some(frame) = unchain(&mut held) {
+        memory::with_frames(|f| f.free_contiguous(frame, 1));
+    }
+}
+
+/// A cell in `host` that makes children that make children (its budget 8 of
+/// them), each saying so once it can make no more.
+fn bomb(host: &mut Host) -> u32 {
+    let bomb = spawn(host, "asker", &[b"bomb"]);
+    let budget = Quota {
+        memory: LIMIT,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(bomb, budget, 8), "a budget of 8 cells");
+    host.grant_kernel(bomb, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    bomb
+}
+
+fn all_done(host: &mut Host, bomb: u32) -> bool {
+    let cells = host.tree().subtree(bomb).expect("live");
+    let mut done = |c| host.output(c).is_some_and(|o| o.ends_with(b"done\n"));
+    cells.iter().all(|&c| done(c))
+}
+
+/// Runs `copy` on this CPU, for a root of 56 MiB whose limit its copies
+/// share, while the others look: at no moment is more set aside than that
+/// limit, and with 16 MiB free beside it no cell without a limit is refused
+/// a frame or its output.
+fn copies_beside_others(what: &str, copy: impl FnOnce(&mut Host, Quota)) {
+    let before = memory::RESERVE.frames();
+    STEP.store(0, Ordering::SeqCst);
+    MOST_ASIDE.store(before, Ordering::SeqCst);
+    let held = hold_the_rest();
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, take_beside, 0);
+    }
+    let mut host = Host::new();
+    copy(
+        &mut host,
+        Quota {
+            memory: LIMIT,
+            sockets: 64,
+            ..Quota::DEFAULT
+        },
+    );
+    drop(host);
+    STEP.store(1, Ordering::SeqCst);
+    let refused: u64 = (1..crate::smp::count()).map(crate::smp::join).sum();
+    give_back(held);
+    let most = MOST_ASIDE.load(Ordering::SeqCst) - before;
+    assert!(
+        most <= LIMIT / FRAME_SIZE && refused == 0,
+        "{what}: {most} frames set aside, another cell refused {refused} times"
+    );
+    assert_eq!(memory::RESERVE.frames(), before, "{what}: given back");
+}
+
+/// The limit of a copy comes out of its parent's (spec `cell-hierarchy`,
+/// budgets), so it is set aside once at every moment, not only once the copy
+/// is made: for copies a cell asks for of itself and of a template, for a
+/// program, and for the host's copies of a child, live or frozen.
+fn a_limit_given_to_a_copy_is_set_aside_once() {
+    use rhizo_cap::{Actor, Limits, Rights, Spec};
+    use rhizo_control::cell::kernel;
+    for _ in 0..3 {
+        copies_beside_others("children of children", |host, _| {
+            let bomb = bomb(host);
+            while !all_done(host, bomb) {
+                host.step();
+            }
+            assert!(host.tree().len() > 3, "it made children");
+            assert!(host.kill(bomb));
+        });
+        copies_beside_others("each kind of child", |host, budget| {
+            let template = spawn(host, "hello", &[]);
+            assert!(host.freeze(template));
+            let mut files = rhizo_fs::Fs::new();
+            let hello = crate::cell::test_image("hello");
+            files.put_file(b"/hello", hello).expect("its files");
+            let argv: [&[u8]; 2] = [b"asker", b"kinds"];
+            let image = crate::cell::test_image("asker");
+            let asker = host
+                .spawn_with_files(image, &argv, files, true, false)
+                .expect("spawn asker");
+            assert!(host.set_limits(asker, budget, 3), "a budget for children");
+            host.grant_kernel(asker, kernel::SPAWN)
+                .expect("kernel endpoint");
+            host.grant(Actor::Host, asker, template, Rights::CONTROL, b"tpl")
+                .expect("a control handle on the template");
+            while !host.has_output(asker) || host.live() > 1 {
+                host.step();
+            }
+            let out = "fork 0 2\nprogram 0 3\ntemplate 0 4\n";
+            assert!(host.kill(asker));
+            assert_eq!(ended(host, asker), (Ending::Killed, out.into()));
+            assert!(host.drop_template(template));
+        });
+        copies_beside_others("the host's copies", |host, budget| {
+            let parent = spawn(host, "idle", &[]);
+            assert!(host.set_limits(parent, budget, 4), "a budget");
+            let cell = spawn(host, "idle", &[]);
+            let limits = Limits {
+                memory: 12 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 8,
+                cells: 0,
+            };
+            let spec = Spec {
+                limits,
+                ..Spec::default()
+            };
+            host.place(cell, parent, spec, 0).expect("placed");
+            assert_eq!(host.fork(cell, 2).map(|c| c.len()), Some(2));
+            assert!(host.freeze(cell));
+            host.spawn_from_template(cell, true, false).expect("a copy");
+            assert!(host.kill(parent));
+            assert!(host.tree().get(cell).is_none() || host.drop_template(cell));
+        });
+    }
+}
+
+/// What cells of another domain print is all there, while a cell makes
+/// copies of itself on the other CPUs and little is free beside its limit.
+fn copies_do_not_silence_another_cell() {
+    let held = hold_the_rest();
+    let mut host = Host::new();
+    for _ in 0..4 {
+        let bomb = bomb(&mut host);
+        let mut other = spawn(&mut host, "hello", &[]);
+        host.run(|h| {
+            if h.finished(other).is_some() {
+                let whole = (Ending::Exit(0), "hello from a cell\n".into());
+                assert_eq!(ended(h, other), whole, "beside its copies");
+                other = spawn(h, "hello", &[]);
+            }
+            all_done(h, bomb)
+        });
+        assert!(host.kill(bomb));
+        host.run(|h| h.finished(other).is_some());
+    }
+    drop(host);
+    give_back(held);
 }

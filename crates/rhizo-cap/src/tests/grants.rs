@@ -3,7 +3,7 @@
 
 use super::{MIB, limits, rule, spec};
 use crate::grants::oracle;
-use crate::limits::{CHAIN_MAX, CHANNELS_MAX, HANDLES_MAX};
+use crate::limits::{CHAIN_MAX, CHANNELS_MAX, HANDLES_MAX, RULES_MAX};
 use crate::tree::After;
 use crate::*;
 use proptest::prelude::*;
@@ -1632,6 +1632,29 @@ fn ceilings_stay_within_the_parents() {
         t.set_egress(3, Egress::None, Egress::Full, Actor::Host)
             .is_err()
     );
+}
+
+/// `full` is compared with every rule of a ceiling, one of which may be as
+/// wide, and the check charges for each (design D2 of
+/// `floor-openings-per-cell`).
+#[test]
+fn full_against_a_long_ceiling_is_charged() {
+    let mut t = root();
+    let web = Rule::new(Proto::Tcp, [192, 0, 2, 1], 32, 443, 443).unwrap();
+    let long = Egress::rules(&[web; RULES_MAX]).unwrap();
+    child(&mut t, 2, 1, Egress::None, long);
+    child(&mut t, 3, 1, Egress::Full, Egress::Full);
+    let ch = Channels::new();
+    let mut g = Grants::new();
+    let r = g.grant(
+        &t,
+        &ch,
+        Actor::Cell(1),
+        Object::Cell(3),
+        ask(Rights::CONTROL, 2),
+    );
+    assert_eq!(r, Err(Error::Denied));
+    assert!(g.work_spent() > RULES_MAX as u32, "{}", g.work_spent());
 }
 
 /// Design D10 of `park-idle-cells`, point 2: a subtree with handle ends

@@ -95,10 +95,20 @@ They are the tests of tasks 1.2 and 1.3.
 - Calls past either bound wait, and a free place goes to the waiting
   domains in turn, each one's calls in order. One domain never fills it.
   Four domains together can; a fifth then waits for a call to end.
-- **A call has 120 s in all.** Today 120 s is the limit of each read, with
-  none for the connection or the writes, so a provider that sends a byte a
-  minute holds its place for ever. The time a call waits for a place does
-  not count.
+  - One engine's calls or many's: hosted models share the 64.
+  - `llama`'s one place goes to the domains in turn too.
+  - A session's own next request waits for its domain's turn like any
+    other, and does not take the place its call leaves.
+- **A call has 120 s in all.** Before, 120 s was the limit of each read,
+  with none for the connection or the writes, so a provider that sent a
+  byte a minute held its place for ever. The time a call waits for a place
+  does not count. `llama`'s check of its server counts in the call that
+  needs it. An answer of more than 16 MiB is one the broker cannot read.
+- **A kernel that takes no replies holds up its own only.** One answer may
+  let another VM's session go on, so one step may have replies for two
+  connections: each gets its own write. A write has 10 s for each MiB;
+  then the connection ends, and its sessions with it. Without a limit
+  every call that ends would leave one more thread waiting to write.
 - If the host cannot start a thread, that request fails as in D4.
 
 ## D4. What an error ends
@@ -111,9 +121,14 @@ They are the tests of tasks 1.2 and 1.3.
 - No other session notices either.
 - `EIO` means that the same turn may work later; `EINVAL`, that the
   provider will not take it.
-- `DeviceLost` stays for `fake`, and for `llama` when its server cannot be
-  reached or answers 5xx: it holds the KV. It ends that engine's sessions,
-  as today.
+- **`llama` does the same.** Its server's failure used to be `DeviceLost`,
+  which ended every domain's sessions on it: one turn that took more than
+  120 s was enough. The broker keeps each session's token ids, so nothing
+  of a session is lost with the server: the next request computes what its
+  slot no longer holds. A server that shares prompts is still refused, one
+  turn at a time.
+- `DeviceLost` stays for an engine whose sessions live on its device, as
+  `fake`'s do. It ends that engine's sessions, as today.
 - **A panic in a call** is caught on its thread and is `Unavailable`. No
   lock is held there, so nothing is poisoned. The broker's lock is taken
   even if poisoned: a panic while a request is recorded ends that request,
@@ -145,14 +160,22 @@ again. The cell would also have to know whether its text was kept.
 - **Snapshot.** A turn in flight when a save stops waiting is saved as an
   answer `EIO`. Its token ids are now cut back in the saved record too, so
   a copy loaded elsewhere may send it again. The format does not change.
-- **A lost broker session** (by reading, not reproduced yet). After
-  `DeviceLost`, `NoSession` or a lost connection, the kernel opens a new,
-  empty session at the next turn, but its own token ids still hold the old
-  context, which a snapshot then saves. It will put the context back
-  first, as a resume does (D10 of `add-accelerators`). If it no longer
-  keeps the token ids, because the memory quota could not hold them, it
-  has nothing to put back: every later turn on that session gets `EIO`,
-  and the cell opens another. This applies to local engines too.
+- **A lost broker session.** After `DeviceLost`, `NoSession` or a lost
+  connection, the kernel opened a new, empty session at the next turn, and
+  the cell read an ordinary answer computed without its context. Now it
+  puts the context back first, as a resume does (D10 of
+  `add-accelerators`). If it no longer keeps the token ids, because the
+  memory quota could not hold them, it has nothing to put back: every later
+  turn on that session gets `EIO`, and the cell opens another. This applies
+  to local engines too.
+  - It waits for a turn: a broker that is down is not asked again and again
+    for sessions nobody uses. Only a resume puts a context back at once.
+  - If the broker refuses the context, the turns that wait fail with its
+    error, and the next turn tries again. A session loaded on another model
+    whose tokens differ is such a case.
+  - A copy made while the context is not whole at the broker puts back its
+    own. A suspend does not wait for a context on its way: it saves the
+    token ids.
 
 ## Known gaps
 

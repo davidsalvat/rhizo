@@ -142,8 +142,12 @@ from its parent's budget when it is created, and come back when it ends.
   link-local addresses (cloud metadata) and the card's network. On QEMU's user
   network the gateway leads to the host's 127.0.0.1, so no cell can
   reach a database or development server on the host. The only
-  exceptions are the model endpoint the host grants, the package proxy
-  for builder cells, and what `rhizo up --allow` opens.
+  exceptions:
+  - the model endpoint `--llm` names, for that cell, its copies and those
+    of its children whose own policy names that endpoint;
+  - the package proxy, for builder cells;
+  - what `rhizo up --model` and `--allow` open, for every cell whose
+    policy allows it.
 - **The kernel knows addresses, not names.**
   - Allowing a DNS resolver allows exfiltration through DNS names.
   - An address shared by a CDN reaches every site behind it.
@@ -277,16 +281,43 @@ the core-private caches out of the timing channels.
 
 - **Not the default.** It costs density: the CPUs stay idle when their
   domain is idle, and work is never stolen across the set's edge.
+- **For isolation, not speed.** Two domains that talk a lot do better on
+  one CPU, even where the kernel issues a predictor barrier between them:
+  a channel round trip there took 2.9 µs with the barrier, and 56 µs with
+  a CPU for each, since every message wakes an idle CPU (Xeon 6975P-C, a
+  VM inside a VM; no figure for bare metal).
 - **Rules.** The boot CPU and at least one other CPU stay shared.
 - **What it leaves shared:** the last-level cache, memory bandwidth, the
   kernel's locks and the card.
-- **Host side.** For it to mean anything, the VMM must pin each vCPU to
-  its own physical core (`rhizo up --pin`).
+- **Host side.** For it to mean anything, each vCPU must have a physical
+  core of its own: `rhizo up --pin`, on every VMM. Without it `rhizo`
+  warns when it gives a set, and on a VM started with `--production` it
+  refuses.
 - **Measured.** Under KVM, about 12 bits per second pass on a shared CPU
   (`covert.cpu_bps`) and 8 to 12 with sets (`covert.cpu_sets_bps`): sets
   narrow the channel but do not close it on the CI runners, whose vCPUs
   are not pinned. Whether pinning closes it needs a dedicated host (an
   open question of D17).
+
+## Tenants hostile to each other: one VM each
+
+Domains share one kernel, and that kernel's memory maps every domain. A
+CPU bug that lets a cell read kernel memory, known or not published yet,
+reads the other domains' too, and so does a bug of the kernel itself.
+
+- **One `rhizo up` per tenant** when tenants may attack each other: a VM
+  is a boundary the hardware keeps. Within it, domains keep apart the
+  agents of one tenant.
+- **`rhizo up --pin`** on each, so that no two vCPUs of a VM share a
+  core, and **cores of its own for each VM**: `--pin` takes the first
+  cores it may use, so two VMs started alike get the same ones. Start each
+  under `taskset` with both hyperthreads of its cores, and no other work
+  there.
+- **A host each** for the highest value: VMs of one host still share its
+  last-level cache and its memory.
+- **What `rhizo up` reports.** It warns of what the kernel does not see
+  of the CPU, such as controls the VMM hides. On such a machine a VM per
+  tenant matters more.
 
 ## Audit log
 

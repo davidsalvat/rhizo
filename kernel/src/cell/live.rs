@@ -114,6 +114,20 @@ pub(super) struct OnDemand {
     pub(super) wx: WxRanges,
 }
 
+impl OnDemand {
+    /// The size of the page holding `addr` that is still only in the
+    /// snapshot, if one is: after a try to restore it, there was no memory,
+    /// and nothing else may be mapped in its place. Asked only where
+    /// something would be: the faults that restore or copy a page do not.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn owed(&self, addr: u64) -> Option<PageSize> {
+        let lazy = self.lazy.as_ref()?;
+        let i = lazy.snapshot.find(addr).filter(|&i| lazy.pending[i])?;
+        Some(lazy.snapshot.page(i).size)
+    }
+}
+
 /// The snapshot of a lazily resumed cell and which of its pages are still
 /// only in the snapshot.
 #[derive(Debug)]
@@ -153,7 +167,13 @@ impl Lazy {
     #[inline]
     pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
         match meter.limit() < Quota::NONE.frames() {
-            false => self.restore(pt, &mut cell_frames(meter), addr),
+            false => {
+                let mut frames = Metered::<_, true> {
+                    frames: KernelFrames,
+                    meter,
+                };
+                self.restore(pt, &mut frames, addr)
+            }
             true => self.restore_counted(pt, meter, addr),
         }
     }

@@ -76,7 +76,7 @@ fn failed(session: u32, failure: Failure) -> Vec<Reply> {
     vec![Reply::Failed { session, failure }]
 }
 
-const KEY: Key = Key([9; 32]);
+pub(super) const KEY: Key = Key([9; 32]);
 
 /// A broker listening on a port of its own.
 fn listening() -> (SocketAddr, Arc<Mutex<Broker<Fake>>>) {
@@ -139,7 +139,7 @@ fn hello(stream: &mut TcpStream) -> Greeting {
 }
 
 /// A connection of a kernel that holds the key.
-fn kernel(address: SocketAddr) -> TcpStream {
+pub(super) fn kernel(address: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(address).unwrap();
     let proof = hello(&mut stream).proof(&KEY, Side::Kernel);
     send(&mut stream, 0, &Request::Prove { proof });
@@ -782,7 +782,7 @@ fn accel_llama_server_reuses_its_prompt_cache() {
         hex(&model.fingerprint),
         "1f56043a653f49752d8107ff20b5b74b909a367e5adab3e72d45affc1ad1da38"
     );
-    let server = xtask::tools::LlamaServer::start(&file).unwrap();
+    let server = xtask::tools::LlamaServer::start(&file, 1, &["--cache-ram", "0"]).unwrap();
     let mut broker = Broker::new(Llama::new(&server.url, model).unwrap());
 
     // "<s> Once upon a time" in its tokenizer.
@@ -838,11 +838,46 @@ fn accel_llama_server_reuses_its_prompt_cache() {
         failed(t, Failure::Refused)
     );
 
+    // Spec `accelerators`, "A slot changes hands": another domain computes
+    // the whole of a prompt this one sent.
+    for (domain, computed) in [(1, 5), (1, 1), (2, 5), (2, 1), (1, 5)] {
+        let before = broker.engines[0].prefilled();
+        let s = open(&mut broker, domain, Rights::INFER, BIG);
+        broker.handle(PEER, at(domain), append(s, &prompt));
+        broker.handle(PEER, at(domain), generate(s, 1));
+        let prefilled = broker.engines[0].prefilled() - before;
+        assert_eq!(prefilled, computed, "domain {domain}");
+    }
+
     drop(server);
     assert_eq!(
         broker.handle(PEER, at(1), generate(s, 1)),
-        failed(s, Failure::DeviceLost)
+        failed(s, Failure::Unavailable)
     );
+}
+
+/// Spec `accelerators`, "A server that shares prompts": the pinned server
+/// is refused as it starts by default, with one slot or two.
+#[test]
+fn accel_llama_server_that_shares_prompts_is_refused() {
+    if std::env::var_os("RHIZO_LLAMA").is_none() {
+        eprintln!("RHIZO_LLAMA is not set: llama-server not run");
+        return;
+    }
+    let file = xtask::tools::tiny_model();
+    let ngram: &[&str] = &["--cache-ram", "0", "--spec-type", "ngram-mod"];
+    for (slots, more, why) in [
+        (1, &[][..], "--cache-ram 0"),
+        (2, &[], "--cache-ram 0"),
+        (1, ngram, "--spec-type none"),
+    ] {
+        let server = xtask::tools::LlamaServer::start(&file, slots, more).unwrap();
+        let refused = Llama::new(&server.url, gguf::read(&file).unwrap());
+        let refused = refused.expect_err("refused");
+        assert!(refused.contains(why), "{refused}");
+    }
+    let server = xtask::tools::LlamaServer::start(&file, 2, &["--cache-ram", "0"]).unwrap();
+    assert!(Llama::new(&server.url, gguf::read(&file).unwrap()).is_ok());
 }
 
 /// Design D5 of `broker-provider-calls`: a turn past the session's budget

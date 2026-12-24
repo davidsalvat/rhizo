@@ -1,0 +1,305 @@
+# Design
+
+## Context
+
+Instructions per unit were counted under `-icount` with a throwaway cell
+that makes each call on 32 MiB, on both architectures, with the code of
+`bound-file-copies` and of blocking writes. "Largest" is for a cell holding
+1 GiB. Times are **estimates**: 3 instructions per nanosecond, except for
+`getrandom`, where #619 saw a call of 32 MiB (847 M instructions) last at
+least 107 ms: at most 8 per ns, so its time here is a lower bound. Work bound by memory, such as zeroing, may take longer
+than its count says, and the first touch of guest memory costs the VMM a
+page fault more. Task 1.1 measures the times on KVM.
+
+| Call | Unit | x86_64 | AArch64 | Largest in one call | Time |
+|---|---|---|---|---|---|
+| `getrandom` | KiB | 25,852 | 26,728 | 1 GiB | 3.4 s or more |
+| `mmap`, `brk`, anonymous (2 MiB pages) | 4 KiB | 520 | 202 | 1 GiB | 45 ms |
+| `mprotect` over reserved addresses (maps and zeroes) | 4 KiB | 735 | 395 | 1 GiB | 64 ms |
+| `mprotect` of 2 MiB pages (steps of 4 KiB) | 4 KiB | 85 | 75 | 1 GiB | 7 ms |
+| `mprotect` of 4 KiB pages | page | 473 | 415 | 1 GiB | 41 ms |
+| `munmap`, `mmap` with `MAP_FIXED`, 4 KiB pages | page | 364 | 302 | 1 GiB | 32 ms |
+| `munmap` of 2 MiB pages | 4 KiB | 1.6 | 1.3 | 1 GiB | 0.1 ms |
+| `munmap` of nothing | GiB | 1.2 | 1.0 | 128 TiB | under 0.1 ms |
+| `munmap` in a cell with pages still in its snapshot | page of the snapshot | 82 | not counted | 1 GiB | 7 ms |
+| `write` of new blocks | 4 KiB | 2,444 | 2,488 | 256 MiB | 53 ms |
+| `write` over old blocks | 4 KiB | 1,142 | 1,203 | 256 MiB | 25 ms |
+| `read` | 4 KiB | 771 | 866 | 256 MiB | 17 ms |
+| `mmap` of a file, its first time | 4 KiB | 2,867 | 2,931 | 256 MiB | 63 ms |
+| the same again | 4 KiB | 758 | 696 | 256 MiB | 17 ms |
+| `ftruncate` to 0, blocks shared with the page cache | 4 KiB | 14 | 16 | 256 MiB | 0.3 ms |
+| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 4 ms |
+| `writev` of 1,024 entries, 1 byte each | call | 1.1 M | 1.0 M | as shown, plus its bytes | 0.4 ms |
+| `getdents64`, 64 KiB | call | 0.9 M | 0.9 M | as shown | 0.3 ms |
+
+Two long pieces of work are not calls, and this change does not cover them:
+
+| Host work | Unit | x86_64 | AArch64 | At 1 GiB | Time |
+|---|---|---|---|---|---|
+| the end of a cell with 4 KiB pages (from `munmap`; 2 MiB pages cost almost nothing) | page | 300 to 360 | 300 | 1 GiB | 26 to 32 ms |
+| the first copy of a cell loaded from a file and resumed lazily: every page still pending is copied in first | MiB | 132,000 | 165,000 | 1 GiB | 45 to 56 ms |
+
+The second was counted with 64 MiB. Resumed from a snapshot kept in the
+kernel, the same copy costs 36,000 instructions in all, as it shares the
+frames. Each has an issue: #628 and #629.
+
+**`getrandom` has no cap to follow.** Older kernels returned at most
+32 MiB less one byte. On Linux 6.18 one call returned all of 124 MiB, so a
+cap here would give a short count that Linux does not.
+
+**A refusal can cost as much.** `mmap` of a file goes past the file's end,
+so its length is bounded by memory alone: 1 GiB over a file of one byte, in
+a VM of 512 MiB, is refused after 155 M instructions, about 50 ms, spent on
+mapping until memory ran out and undoing it (counted on x86_64).
+
+By reading only, not counted:
+
+- **`write` to the console:** 256 bytes a step, no bound. Task 3.1 of
+  `complete-blocking-calls` covers it with a fixed 64 KiB; it uses this
+  change's look instead.
+- **`madvise`** with `MADV_WIPEONFORK`: one translation per page.
+- **`poll`, `select`, `epoll_wait`:** grow with the cell's descriptors, which
+  its quota bounds.
+- **Pipes and sockets:** at most 64 KiB and 256 KiB a turn, then they wait.
+- **`clone`** makes threads only; copies of a cell are the host's.
+- **`sendfile`, `copy_file_range`, `splice`, `mremap`, `MAP_POPULATE`:** the
+  kernel has none.
+
+## D1. A piece, then a look
+
+A call with a long range works in pieces. After each piece that is not the
+last it looks once:
+
+- **the host wants the cell:** `CLAIM` holds its number (one load), or
+- **the slice is over:** the clock has passed the end of the slice.
+
+The second is needed as much as the first. On a VM with one CPU the host
+runs on that CPU, so it claims nothing: it waits for the slice to end.
+
+If either holds, the call stores its progress (D2), the thread goes back to
+its instruction and stays runnable, and the call gives `Outcome::Yield`.
+Otherwise it goes on with the next piece. So a call that nobody waits for
+is not cut, and pays one look per piece.
+
+Every turn does at least one piece, so a call always ends, however often
+the host asks.
+
+| Work | Piece | Most instructions in it |
+|---|---|---|
+| `getrandom` | 16 KiB | 0.43 M |
+| `read`, `write`, `readv`, `writev`, console | 64 KiB, or 1,024 entries | 1.1 M |
+| memory calls | up to the next 2 MiB boundary | 1.5 M (a file's first `mmap`) |
+| freeing a file's blocks (D5) | 512 blocks | 0.1 M |
+
+The bound: **1.5 M instructions between two looks, about 0.5 ms**, a tenth
+of the 5 ms that #549 and the parts of `tree-in-parts` take. Console steps
+also write to a device, whose time is the VMM's.
+
+**Nothing is added to a short call.** Both questions, the clock's included,
+sit between two pieces, so a call of one piece asks neither. `syscall`,
+`pipe_rtt` and `channel_rtt` must be as on main.
+
+`rhizo-abi` gets the look as one method of `Services`, so host tests can
+ask for the CPU at any piece.
+
+## D2. Progress, signals and snapshots
+
+`Thread::done` holds the progress. Two kinds of call use it:
+
+- **Calls that count bytes** (`read`, `write` and their variants,
+  `getrandom`, the console): the bytes moved, as blocking and volume writes
+  have it today.
+- **Memory calls**: 2 MiB units of address space done, as they stop only at
+  a 2 MiB boundary, with **bit 31** set. Counts end at `0x7fff_f000`, so the
+  bit is free. A memory call goes on only from a value with the bit; any
+  other it takes as 0.
+
+**Signals.** Today a signal turns `done` into the result of the call. That
+is right for a write that waits, and wrong here: Linux does not end a
+`munmap` or a `read` of a file at a signal, and a number of pages is no
+result. The rule becomes:
+
+- a signal that ends the cell does so between two pieces;
+- any other leaves a thread that is *runnable* with progress to go on. When
+  the call ends, the handler runs. If the call comes to wait, for room or a
+  disk, the signal ends it there with its count, as it does today.
+
+**Snapshots: no new format version.** Bits 30 and 31 never leave memory.
+When a cell is suspended between two pieces:
+
+| Call | In the snapshot | Why it is right |
+|---|---|---|
+| `read`, `write` and the like | the count | A runnable thread with a count goes on from it, as after a volume's wait |
+| `getrandom` | nothing: made again from its start | the bytes are random either way |
+| `munmap`, `mprotect` | the same | What is done is a hole, or has its new permission. Doing it again changes nothing, and other threads map in between only after a load, which is the order "their call, then this one" |
+| `mmap` with `MAP_FIXED` | the same | it unmaps its range first, as it does today |
+| `mmap` elsewhere, `brk` that grows | the same, after the suspend unmapped its part | see below |
+
+The last row is the hard one: made again, the call would find its own pages
+where it wants to map. The suspend unmaps the part first. Nobody was told
+its address, and its pages are zero, so nothing is lost. That costs almost
+nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
+pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
+known (#628). A copy of a running cell needs none of this: it keeps the
+progress.
+
+An older kernel reads such a file rightly, as it holds nothing new.
+
+**A count in a file is not trusted.** A file with a `done` above
+`0x7fff_f000`, which includes every value with bit 30 or 31, is refused. So
+a forged count never makes a memory call start in the middle, past its
+checks: without bit 31 that call starts at 0. For a call that counts bytes,
+a forged count skips bytes of the cell's own buffer or list, which the cell
+could have done itself, and the calls check every address as they do now.
+
+**A list read again.** `readv` and `writev` read their list on each turn, and
+another thread can change it between two. The call finds its place by
+passing over `done` bytes of the list as it is now. If the list now holds
+`done` bytes or fewer, the call ends with its count. So it moves no more
+bytes than were left, none twice in the file, and touches no address
+outside the list it just read.
+
+## D3. Memory calls keep their meaning
+
+These return no count, so a program must not see that they were cut.
+
+- **Checks come first, over the whole range.** `munmap` walks its range
+  today to refuse part of a 2 MiB page. Only the pages at its two ends can
+  lie partly outside, so two translations do. `mprotect` with
+  `PROT_WRITE | PROT_EXEC` checks every page: its check is cut like its
+  work, with a second mark, bit 30, for "still checking".
+- **A part done is not done again** while the cell stays in memory.
+- **Ranges change at the end**, as now: write-or-execute and wipe ranges
+  are set by the last piece, computed again by it.
+- **A failure in the middle.** `mmap` undoes what it mapped, also in
+  pieces: bit 30 marks the way back. `munmap` and `mprotect` leave what is
+  done, as Linux's `mprotect` does.
+- **Memory is asked for once**, by the first piece, as `can_map` does now.
+  Another cell can still take it before the last, and then the call fails
+  as it does today when memory runs out.
+
+## D4. The other threads of the cell
+
+Today a call holds the cell's lock to its end: other threads compute, but
+their calls and page faults wait. How much of that must stay depends on
+the call.
+
+**Others go on:** `getrandom`, `pread64`, `pwrite64` and the console. Their
+progress is only a count. (For the two on files, once a descriptor that is
+replaced ends the calls pending on it: D6.) Siblings make calls and take page faults between
+two pieces, so a thread that asks for seconds of random bytes no longer
+stops them for seconds.
+
+**Others wait:**
+
+- *memory calls*, or a thread could map inside another's `munmap`, or meet
+  the hole that `MAP_FIXED` opens for a moment, which would end the cell;
+- *`read` and `write` at the descriptor's own offset*. The offset has moved
+  by the part done, and the call finds its start from it. A sibling that
+  reads on the same descriptor meanwhile would shift the rest. Linux makes
+  the sibling wait too. These last tens of milliseconds at most.
+
+While such a call is cut:
+
+- choosing a thread of the cell gives that one first;
+- on several CPUs, a sibling that makes a call goes back to its
+  instruction, runnable, and its CPU takes the open call instead;
+- a **page fault** of a sibling does the same: the thread goes back to the
+  instruction that faulted, and faults again, or not, once the call ended.
+  It is not looked into first, as the hole it met may be the call's.
+
+This is looked at only where a cell has several threads and takes its lock
+already. A cell with one thread pays nothing.
+
+## D5. What is not cut by a piece of the range
+
+- **A file's blocks.** `ftruncate`, `close` and `unlink` take the blocks out
+  of the file at once, so every reader sees the change, and the same call
+  frees them in pieces. What is left to free is kept with the cell's files
+  and counts against its memory until it is freed. A suspend frees it
+  first: 4 ms at most.
+- **Pages still in the snapshot.** `munmap` looks at every one of them on
+  each call, whatever its length. It is made to look only at those of its
+  range, if they are sorted by address. If not, the pass is cut as above;
+  task 2.2 finds out.
+
+## D6. A descriptor closed or replaced under a call
+
+**The fault (#634, fixed by task 0.1).** A call that waits is made again
+from its instruction, and looks its descriptor up again. If thread A waits
+in `write(5, secret)`, and thread B closes 5 and opens a socket that gets
+number 5, A's call sends its bytes to the socket. A `read` takes another
+file's bytes the same way, and `accept` another socket's connection. Linux
+does not: the call keeps the file it started on.
+
+Cutting `pread64` and `pwrite64` would add calls to which this can happen.
+So it is fixed first, in a change of its own (task 0.1).
+
+**The rule.** When `close`, `dup2` or `dup3` frees or replaces a number, every
+other thread of the cell with a pending call on it ends that call there:
+with its count if it moved bytes, with `EBADF` if not, as if the close had
+come first. Pending means waiting, or woken and not yet back in its call.
+
+- **No byte goes elsewhere**, ever: the call never looks the number up
+  again. It can end sooner than on Linux, where it would go on with the old
+  file. A program that closes a descriptor another thread is using cannot
+  count on more.
+- **Which call it is** is read from the thread's registers, as its call
+  would be: number and arguments (`Sys::uses` lists the calls).
+- **The thread ends its call itself**, at its next entry to the kernel. The
+  one that closes only marks it, before it closes: a woken thread may run on
+  another CPU already, with its registers there. The cell lock puts the mark
+  and the call in an order. With `O_SYNC`, the call waits for the commit of
+  its bytes first.
+- **The mark outlives the other threads.** The one that closed may end
+  before the marked one enters the kernel, and leave the cell with one
+  thread: that thread looks at its mark all the same.
+- **A signal handler** never sees the mark. A signal that comes after it
+  waits for the call to end. A thread that faults before it makes its call
+  again (its code page is gone) enters its handler with the call over. A call
+  that a handler interrupted before the close is made afresh after it, with
+  `SA_RESTART`, on the file the number names then. Linux does the same.
+- **Calls with a directory's descriptor** (`openat` and its kind) end too,
+  even with an absolute path, where Linux does not use the number. They wait
+  only for a volume's disk. To tell them apart would mean reading the path in
+  another thread's call.
+- **Woken and not yet back** looks like a thread that computes: both are
+  runnable. A thread that has not made its call yet must not be ended, as
+  its call may rightly mean the new file. So a wake marks the thread, and
+  its next entry to the kernel clears the mark. Only cells with several
+  threads mark or clear.
+- **In a snapshot** a marked thread is saved as one that waits on descriptors,
+  with the deadline it had. The format has that wait already, and a cell new
+  to the scheduler makes all such calls again. A thread waiting for a disk
+  is saved the same way: today it is saved as one that computes. So the rule
+  holds after a load too, with no new format version. A call a close ended
+  is saved as over: its result set, or a wait for its commit.
+- **`epoll_wait`** ends too when its own number is replaced: it could take
+  events of another instance, and some events are given only once.
+- **`poll` and `select`** need nothing. They read their list again and may
+  answer for the new file, which is true of that number when they answer.
+  They move no bytes. An `epoll` list drops a file at its close.
+
+A cell with one thread cannot close under its own call, and pays nothing.
+The other calls on descriptors do not change: the work is in `close`, `dup2`
+and `dup3`, of cells with several threads.
+
+## Alternatives
+
+- **Return short from `read`, `write` and `getrandom`** (named in #619). A
+  regular file never gives a short count on Linux before its end, and
+  programs that rely on it lose data: the reason for blocking writes.
+- **Interrupts taken inside calls.** The kernel would need every lock and
+  global to stand one, for a few long loops.
+- **Lazy anonymous memory** makes `mmap` short, and moves the work to page
+  faults. It changes what a cell pays at each first touch and how memory is
+  promised: a decision of its own.
+- **Pending calls keep their file**, as on Linux. The file would need a holder
+  that is not a descriptor, in snapshots and copies too: a format version,
+  and work at every wait.
+- **`munmap` made again from its start.** The part already done is a hole,
+  passed quickly, but another thread may have mapped there: it would lose
+  its memory.
+- **A fixed budget per turn, without a look** (D3 of
+  `complete-blocking-calls`). A long call then loses its CPU also when
+  nobody wants it.

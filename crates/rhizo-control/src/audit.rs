@@ -421,7 +421,7 @@ impl Ring {
         let len = u16::from_le_bytes([self.bytes.pop_front()?, self.bytes.pop_front()?]) as usize;
         let payload: Vec<u8> = self.bytes.drain(..len).collect();
         // The ring holds only what `push` wrote.
-        Record::read(&mut Reader(&payload)).ok()
+        Record::read(&mut Reader(&payload, true)).ok()
     }
 
     /// Puts in the counts of folds whose second is over.

@@ -21,6 +21,23 @@ host SHALL be refused in the same way.
 - **WHEN** a copy's removal of a name fails with `ENOMEM` and memory is free again later
 - **THEN** the name was still there and the same call removes it
 
+### Requirement: Inherited files count for the copy
+The tables and names a copy inherited SHALL count against its memory when it
+makes them its own. A cell with a memory limit that has room for them SHALL
+NOT be refused them, whatever other cells took.
+
+#### Scenario: Limited cell beside a full machine
+- **WHEN** a cell without a limit took every frame it could, or 200 copies changed their files until refused, and a copy with a memory limit makes its first directory and its first file
+- **THEN** both calls work
+
+#### Scenario: Limited cell with a long file
+- **WHEN** a cell with a memory limit writes a file of its own while all other memory is set aside for others
+- **THEN** it can fill its limit
+
+#### Scenario: Tables counted once after a resume
+- **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
+- **THEN** what it counts does not grow from one resume to the next
+
 ### Requirement: Closing without memory
 Unlike on Linux, a `close` refused because there is no memory for a copy
 SHALL leave the descriptor open, and `dup2` and `dup3` over an open

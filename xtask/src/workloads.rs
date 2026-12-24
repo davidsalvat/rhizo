@@ -189,6 +189,8 @@ fn laptop(
         network: true,
         pci_card: false,
         cpus: LAPTOP_CPUS,
+        pin: false,
+        clear_buffers: false,
         memory_mib: LAPTOP_MEMORY_MIB,
         bench: Some(Bench::Laptop {
             idle_secs,
@@ -199,6 +201,7 @@ fn laptop(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
     for _ in 0..opts.runs.clamp(1, 3) {
@@ -318,6 +321,8 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
         network: false,
         pci_card: false,
         cpus: opts.cpus,
+        pin: false,
+        clear_buffers: false,
         memory_mib: SERVER_MEMORY_MIB,
         bench: Some(Bench::Server {
             cells: opts.cells,
@@ -328,6 +333,7 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let runs = if opts.soak { 1 } else { opts.runs.clamp(1, 3) };
     let mut samples: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();

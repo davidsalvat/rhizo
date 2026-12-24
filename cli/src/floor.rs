@@ -7,8 +7,9 @@
 //! exceptions, each an exact TCP endpoint, what `--allow` names, and for
 //! builder cells only the package proxy (`--index`, design D5 of
 //! `add-cell-modules`). A client giving a cell `--egress model` for
-//! an endpoint not carved out yet carves out that endpoint too: the host
-//! names it on its command line, and the kernel audits every change.
+//! an endpoint not carved out opens it for that cell, in the cell's own
+//! policy ([`opening`]); only with a kernel of the protocol before does it
+//! carve that endpoint out for every cell.
 //!
 //! The server records the floor in the state file, and a client changes it
 //! there and in the kernel together, under a lock, so that two clients
@@ -17,7 +18,7 @@
 use crate::client::Client;
 use crate::state::{Dir, Info};
 use crate::tree::{endpoint_rule, parse_rule};
-use rhizo_control::{Proto, Request, Rule};
+use rhizo_control::{PREVIOUS, Proto, Request, Rule};
 use std::net::Ipv4Addr;
 use xtask::vmm::Vmm;
 
@@ -251,10 +252,37 @@ pub fn text(r: &Rule) -> String {
     format!("{proto}:{a}.{b}.{c}.{d}/{}:{}-{}", r.prefix, r.lo, r.hi)
 }
 
+/// The rule that opens the model endpoint `endpoint` (`IP:PORT`) in the
+/// deny floor for the cell whose policy holds it, and no other (design D1
+/// of `floor-openings-per-cell`); without the mark if the floor carves it
+/// out already. A kernel of the version before knows no mark: there it is
+/// carved out for every cell, which is said.
+pub fn opening(client: &mut Client, endpoint: &str) -> Result<Rule, String> {
+    let model = parse_rule(&format!("tcp:{endpoint}"))?;
+    let floor = client.info.floor.as_ref();
+    if floor.is_some_and(|f| f.carved.contains(&model)) {
+        return Ok(model);
+    }
+    if client.protocol == PREVIOUS {
+        let dir = client.dir.clone();
+        carve(client, &dir, model)?;
+        eprintln!(
+            "[rhizo] this VM's kernel (protocol {}) opens {endpoint} to every cell whose egress \
+             allows it, not to this one alone",
+            PREVIOUS
+        );
+        return Ok(model);
+    }
+    Ok(Rule {
+        opens: true,
+        ..model
+    })
+}
+
 /// Carves `model`, the endpoint a cell is given `--egress model` for, out
 /// of the floor of `client`'s VM if it is not yet: in the kernel, then in
 /// the state file.
-pub fn carve(client: &mut Client, dir: &Dir, model: Rule) -> Result<(), String> {
+fn carve(client: &mut Client, dir: &Dir, model: Rule) -> Result<(), String> {
     let lock = std::fs::File::create(dir.floor_lock())
         .map_err(|e| format!("cannot lock the floor: {e}"))?;
     lock.lock()
@@ -284,6 +312,63 @@ mod tests {
             assert!(o.take(pair[0], pair[1])?, "{}", pair[0]);
         }
         Ok(o)
+    }
+
+    /// Spec `control-plane`, "A model endpoint is opened for its cell":
+    /// the rule carries the opening and the floor stays as it is, unless
+    /// the kernel knows no opening, where it is carved out as before.
+    #[test]
+    fn an_opening_is_the_cells_unless_the_kernel_knows_none() {
+        use std::io::{Read, Write};
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-opening-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+        let connect = |protocol: u8| {
+            let info = format!(
+                "pid={}\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n\
+                 protocol={protocol}\n",
+                std::process::id()
+            );
+            Info::decode(&info).unwrap().write(&dir).unwrap();
+            Client::connect(&dir).unwrap()
+        };
+        let plain = endpoint_rule("10.0.2.2:8080").unwrap();
+        let carved = |dir: &Dir| Info::read(dir).unwrap().floor.unwrap_or_default().carved;
+
+        let mut client = connect(rhizo_control::VERSION);
+        let rule = opening(&mut client, "10.0.2.2:8080").unwrap();
+        let marked = Rule {
+            opens: true,
+            ..plain
+        };
+        assert_eq!((rule, carved(&dir)), (marked, vec![]));
+        drop(listener.accept().unwrap());
+
+        let mut client = connect(PREVIOUS);
+        let (mut kernel, _) = listener.accept().unwrap();
+        let floor = Floor {
+            carved: vec![plain],
+            ..Floor::default()
+        };
+        let sent = floor.request().encode_as(PREVIOUS, 1).unwrap();
+        let answer = std::thread::spawn(move || {
+            let mut got = vec![0; sent.len()];
+            kernel.read_exact(&mut got).unwrap();
+            assert_eq!(got, sent);
+            let done = rhizo_control::Message::Done {
+                ns: 1,
+                body: rhizo_control::Body::None,
+            };
+            let mut frame = done.encode(1);
+            frame[2] = PREVIOUS;
+            kernel.write_all(&frame).unwrap();
+        });
+        assert_eq!(opening(&mut client, "10.0.2.2:8080"), Ok(plain));
+        answer.join().unwrap();
+        assert_eq!(carved(&dir), [plain]);
+        // Carved out already: nothing more to ask.
+        assert_eq!(opening(&mut client, "10.0.2.2:8080"), Ok(plain));
+        let _ = std::fs::remove_dir_all(&dir.0);
     }
 
     /// The floor holds the addresses of the host's interfaces beside

@@ -337,11 +337,14 @@ pub struct Parked(Vec<Option<ViewFd>>);
 
 /// Kernel memory a file held open on a volume for a suspended cell takes,
 /// counted against the cell's memory: its entry here, and its descriptor and
-/// description in the volume's tables, twice, as lists that grew may have
-/// room for as many again.
+/// description in the volume's tables, with room for both among the free
+/// ones, twice, as lists that grew may have room for as many again.
 const OPEN_COST: u64 = 2
-    * (size_of::<Option<ViewFd>>() + size_of::<Option<(u32, bool)>>() + size_of::<Option<Desc>>())
-        as u64;
+    * (size_of::<Option<ViewFd>>()
+        + size_of::<Option<(u32, bool)>>()
+        + size_of::<Option<Desc>>()
+        + size_of::<Fd>()
+        + size_of::<u32>()) as u64;
 
 impl Parked {
     /// Closes what is open on `volume`.
@@ -391,6 +394,17 @@ pub(crate) struct Views {
     pub(crate) reopen: Vec<Reopen>,
     /// In the tree of a volume on disk, which mounts nothing: its disk.
     pub(crate) disk: Option<Box<store::commit::Disk>>,
+}
+
+impl Views {
+    /// Bytes a copy of it takes.
+    pub(crate) fn size(&self) -> u64 {
+        (size_of::<Self>()
+            + size_of_val(&self.mounts[..])
+            + size_of_val(&self.open[..])
+            + size_of_val(&self.detached[..])
+            + size_of_val(&self.reopen[..])) as u64
+    }
 }
 
 impl Clone for Views {
@@ -490,10 +504,11 @@ impl Fs {
     /// go on sharing theirs.
     pub fn keep_own(&mut self, volume: &Volume, last: &mut Option<(Fs, Fs)>) -> Result<Parked> {
         if let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) {
-            *self = after.clone();
+            // Its names stay counted, or to count, as they were.
+            self.tables = after.tables.clone();
             return Ok(Parked(Vec::new()));
         }
-        let before = (Arc::strong_count(&self.0) > 1).then(|| self.clone());
+        let before = (Arc::strong_count(&self.tables) > 1).then(|| self.clone());
         let open = (**self).keep_own(volume)?;
         if let Some(before) = before {
             *last = Some((before, self.clone()));
@@ -1069,7 +1084,7 @@ impl Tables {
             return Err(Error::NoSpace);
         }
         if there.is_some() {
-            self.unlink(None, at, true)?;
+            self.unasked(|t| t.unlink(None, at, true))?;
         }
         // Numbers first, then the records, directories renumbered.
         let mut numbers = Vec::with_capacity(view.0.len());
@@ -1177,6 +1192,7 @@ impl Tables {
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
         tree.fd_limit = usize::MAX;
+        tree.free = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
         for &ino in &moved {

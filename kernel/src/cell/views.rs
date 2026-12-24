@@ -61,14 +61,14 @@ struct View {
     stored: bool,
 }
 
-/// The live views with grants on them, and the number the next takes.
+/// The live views with grants on them, and the last number given.
 struct Views {
-    next: u32,
+    last: u32,
     live: Vec<View>,
 }
 
 static VIEWS: Global<Views> = Global::new(Views {
-    next: 0,
+    last: 0,
     live: Vec::new(),
 });
 
@@ -82,19 +82,33 @@ pub(super) fn stored(v: u32) -> bool {
     VIEWS.with(|t| t.live.iter().any(|x| x.id == v && x.stored))
 }
 
-/// Numbers a live view of `volume`, with `room` bytes set aside by its
+/// A number no live view had in this boot; `None` once they run out. Grants
+/// name a view by it, so one used twice would give the holder of a view the
+/// files of another (change `never-renumber-a-view`).
+pub(super) fn view_number() -> Option<u32> {
+    VIEWS.with(|t| {
+        t.last = t.last.checked_add(1)?;
+        Some(t.last)
+    })
+}
+
+/// Makes `last` the last number given; returns what it was.
+#[cfg(feature = "ktest")]
+pub fn set_last_view(last: u32) -> u32 {
+    VIEWS.with(|t| core::mem::replace(&mut t.last, last))
+}
+
+/// Enters live view `id` of `volume`, with `room` bytes set aside by its
 /// owner, or on disk (`stored`).
-pub(super) fn number_view(volume: Volume, room: u64, stored: bool) -> u32 {
+pub(super) fn enter_view(id: u32, volume: Volume, room: u64, stored: bool) {
     VIEWS.with(|t| {
         SHARED.store(true, Ordering::Relaxed);
-        t.next += 1;
         t.live.push(View {
-            id: t.next,
+            id,
             volume,
             room,
             stored,
         });
-        t.next
     })
 }
 
@@ -145,12 +159,15 @@ pub(super) fn view_key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
 
 /// Files `fs` with no live mount: each volume's files the cell owns become
 /// its own, as they are now, and the mount points of the views it receives
-/// empty directories (a copy that inherits no grant).
+/// empty directories (a copy that inherits no grant). They keep the limits
+/// of `fs`, which its encoding does not hold.
 pub(super) fn private_files(fs: &Fs) -> Fs {
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     let mut out = Fs::decode(&bytes).unwrap_or_default();
     out.forget_detached();
+    let (files, sockets) = fs.limits();
+    out.set_limits(files, sockets);
     out
 }
 
@@ -202,6 +219,9 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn share_view(&mut self, owner: u32, path: &[u8], room: u64) -> Result<u32, CapError> {
+        // Taken first, and left unused if the view has one: past here
+        // nothing is undone for lack of it.
+        let v = view_number().ok_or(CapError::NoMemory)?;
         let volume = self
             .with_live(owner, |l| {
                 if !l.frames.charge(room) {
@@ -219,7 +239,7 @@ impl Host {
             return Ok(v);
         }
         volume.set_limit(volume.charged().saturating_add(room));
-        let v = number_view(volume, room, false);
+        enter_view(v, volume, room, false);
         let ask = Ask {
             rights: Rights::READ.union(Rights::WRITE),
             holder: owner,

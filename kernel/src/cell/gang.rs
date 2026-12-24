@@ -316,10 +316,8 @@ impl GangCell {
                 }
                 return After::Resume;
             }
-            let mut tlb = CellTlb::new(Some((gang, cpu)));
-            if sharing(live.shares, || {
-                grow_stack(&pt, &mut tlb, &mut cell_frames(&live.frames), addr)
-            }) || back_wx(live, &pt, &mut tlb, addr)
+            if grow_live(live, &pt, Some((gang, cpu)), addr)
+                || back_wx(live, &pt, &mut CellTlb::new(Some((gang, cpu))), addr)
             {
                 return After::Resume;
             }
@@ -405,7 +403,7 @@ impl GangCell {
             let threads = &self.live.cell.threads;
             let spare = threads
                 .iter()
-                .filter(|t| t.wait == Wait::Ready && !busy.contains(&t.tid))
+                .filter(|t| t.wait.is_ready() && !busy.contains(&t.tid))
                 .count() as u32;
             (spare, threads.wake_at())
         };

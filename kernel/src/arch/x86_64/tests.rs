@@ -10,12 +10,95 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(kpti_leaves_cells_only_the_entry_pages),
     ktest_case!(user_guards_are_on),
     ktest_case!(no_cpu_has_a_local_descriptor_table),
+    ktest_case!(every_cpu_runs_on_the_kernel_s_state),
     ktest_case!(a_cell_reads_the_counter),
     ktest_case!(the_timer_is_never_periodic_with_a_short_count),
     ktest_case!(the_clock_runs_at_the_apic_timer_s_rate),
     ktest_case!(the_x87_scrub_follows_the_cpu),
     ktest_case!(x87_pointers_never_survive_a_load),
+    ktest_case!(clearing_the_buffers_changes_no_cell),
 ];
+
+/// With the clearing forced, every return to a cell clears the CPU's
+/// buffers once, through either instruction and with KPTI and without, and
+/// so does every halt; with it off, none does. Cells behave the same (spec
+/// `isolation`, CPU buffers cleared before a cell runs).
+fn clearing_the_buffers_changes_no_cell() {
+    use super::{cpu, speculation, user};
+    use core::sync::atomic::Ordering;
+
+    /// Every CPU's clearings on the two returns, and what ended each run.
+    fn counts() -> alloc::vec::Vec<([u64; 2], [u64; 3])> {
+        (0..crate::smp::count())
+            .map(|n| {
+                let [sysret, iret, _] = cpu::cleared(n);
+                let ends = user::ENTERED[n]
+                    .each_ref()
+                    .map(|n| n.load(Ordering::Relaxed));
+                ([sysret, iret], ends)
+            })
+            .collect()
+    }
+    fn halt(_: u64) -> u64 {
+        let before = cpu::cleared(cpu::index())[2];
+        crate::cell::timed_wait(1000);
+        cpu::cleared(cpu::index())[2] - before
+    }
+
+    for (clearing, kpti) in [(true, true), (true, false), (false, false), (false, true)] {
+        user::set_kpti(kpti);
+        user::set_clearing(clearing);
+        let before = counts();
+        for program in ["abi", "fault_null", "registers", "sleeper", "threads"] {
+            crate::tests::run_expected(program);
+        }
+        let mut host = crate::cell::Host::new();
+        let first = host
+            .spawn(crate::cell::test_image("forkme"), &[b"forkme"], true, true)
+            .expect("spawn");
+        while host.output(first) != Some(b"ready\n") {
+            host.step();
+        }
+        let forks = host.fork(first, 3).expect("fork");
+        let spinners = [(); 2].map(|()| {
+            host.spawn(
+                crate::cell::test_image("spin"),
+                &[b"spin", b"20"],
+                true,
+                true,
+            )
+            .expect("spawn")
+        });
+        host.run(|_| false);
+        for id in forks {
+            let f = host.finished(id).expect("ended");
+            assert_eq!(f.ending, crate::cell::Ending::Exit(0));
+            assert_eq!(f.output, b"own ok\n");
+        }
+        for id in spinners {
+            assert!(host.finished(id).is_some());
+        }
+        drop(host);
+        let (mut cleared, mut ended) = ([0; 2], [0; 3]);
+        for (cpu, (after, before)) in counts().iter().zip(&before).enumerate() {
+            let c = [0, 1].map(|i| after.0[i] - before.0[i]);
+            let e = [0, 1, 2].map(|i| after.1[i] - before.1[i]);
+            let entries: u64 = e.iter().sum();
+            let expected = if clearing { entries } else { 0 };
+            assert_eq!(c[0] + c[1], expected, "CPU {cpu}, KPTI {kpti}");
+            cleared = [0, 1].map(|i| cleared[i] + c[i]);
+            ended = [0, 1, 2].map(|i| ended[i] + e[i]);
+        }
+        assert!(ended.iter().all(|&n| n > 0), "every way out: {ended:?}");
+        assert!(cleared.iter().all(|&n| (n > 0) == clearing), "{cleared:?}");
+        assert_eq!(halt(0), clearing as u64);
+        for cpu in 1..crate::smp::count() {
+            crate::smp::post(cpu, halt, 0);
+            assert_eq!(crate::smp::join(cpu), clearing as u64, "CPU {cpu}");
+        }
+    }
+    user::set_clearing(speculation::clears());
+}
 
 /// The x87 pointers are scrubbed before each load exactly on AMD and Hygon
 /// CPUs without `XSAVEERPTR` and under QEMU's emulation (design D1 of
@@ -172,7 +255,7 @@ fn kpti_leaves_cells_only_the_entry_pages() {
 fn user_guards_are_on() {
     let guards = super::user::user_guards();
     assert_eq!(super::user::user_guards_on(), guards);
-    if guards != 0b11 << 20 {
+    if guards >> 20 != 0b11 {
         use rhizo_hal::Console;
         super::console::BootConsole.write_bytes(b"(SMEP or SMAP missing on this CPU) ");
     }
@@ -195,14 +278,49 @@ fn has_a_local_table(_: u64) -> u64 {
     u64::from(readable)
 }
 
+/// Spec `isolation`, "CPU state is the kernel's own": on every CPU, CR0, CR4
+/// and EFER hold the bits the kernel sets and no other, and no entry but
+/// the kernel's is open.
+fn every_cpu_runs_on_the_kernel_s_state() {
+    every_cpu(own_state);
+}
+
+fn own_state(_: u64) -> u64 {
+    use super::cpu::{CR0, CR4, EFER, EFER_BITS, rdmsr};
+    const LMA: u64 = 1 << 10; // set by the CPU: long mode is active
+    const TS: u64 = 1 << 3;
+    const PCIDE: u64 = 1 << 17;
+    let (cr0, cr4): (u64, u64);
+    // SAFETY: reading control registers has no side effects.
+    unsafe { core::arch::asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4) };
+    assert_eq!(cr0 & !TS, u64::from(CR0), "CR0");
+    let guards = super::user::user_guards();
+    assert_eq!(cr4 & !PCIDE, u64::from(CR4) | guards, "CR4");
+    // SAFETY: EFER exists on every CPU with long mode.
+    let efer = unsafe { rdmsr(EFER) };
+    let auto_ibrs = super::speculation::auto_ibrs();
+    assert_eq!(efer, u64::from(EFER_BITS) | LMA | auto_ibrs, "EFER");
+    for msr in [0x174, 0xC000_0083, 0xC000_0102] {
+        // SAFETY: SYSENTER_CS, CSTAR and KERNEL_GS_BASE exist on every CPU
+        // with long mode.
+        assert_eq!(unsafe { rdmsr(msr) }, 0, "MSR {msr:#x}");
+    }
+    0
+}
+
+/// Runs `check` on every CPU; it returns 0.
+fn every_cpu(check: fn(u64) -> u64) {
+    assert_eq!(check(0), 0, "CPU 0");
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, check, 0);
+        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
+    }
+}
+
 /// Spec `isolation`, "No descriptor table in a cell's memory", on every
 /// CPU. LDTR reads 0 as a CPU starts too, so its table is asked for.
 fn no_cpu_has_a_local_descriptor_table() {
-    assert_eq!(has_a_local_table(0), 0, "CPU 0");
-    for cpu in 1..crate::smp::count() {
-        crate::smp::post(cpu, has_a_local_table, 0);
-        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
-    }
+    every_cpu(has_a_local_table);
 }
 
 fn pvh_start_info_is_valid() {

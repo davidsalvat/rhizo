@@ -42,13 +42,14 @@ use super::asks::*;
 use super::*;
 use crate::audit::{Recorder, caused};
 use alloc::string::String;
+use core::fmt::Write as _;
 use rhizo_cap::HOST;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::ModuleRequest;
 use rhizo_control::audit::Kind;
 use rhizo_control::cell::{
-    Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
+    Add, Approval, CellReply, Grants, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
 };
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
@@ -136,7 +137,7 @@ pub(super) enum Refused {
     No(u16),
     /// It waits for approval of what it would be, from this load of the
     /// module.
-    Ask(Approval, u64),
+    Ask(Box<Approval>, u64),
 }
 
 impl From<u16> for Refused {
@@ -275,7 +276,7 @@ impl Host {
         for cell in into {
             let mounted = self.with_live(cell, |l| {
                 for dir in [&b"/opt"[..], b"/opt/modules"] {
-                    match l.fs.mkdir(None, dir) {
+                    match l.fs.unasked(|t| t.mkdir(None, dir)) {
                         Ok(()) | Err(rhizo_fs::Error::Exists) => {}
                         Err(e) => return Err(e),
                     }
@@ -375,8 +376,8 @@ impl Host {
     /// module uses it (0: one does, or files only), and its children
     /// alive; `None` if the table holds no such module.
     #[cfg_attr(
-        not(feature = "control"),
-        allow(dead_code, reason = "used by the control kernel")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn unload_module(&mut self, name: &[u8], version: &[u8]) -> Option<(u32, Vec<u32>)> {
         let at = self
@@ -411,14 +412,15 @@ impl Host {
     }
 
     /// Makes the module child `a` asks of cell `by` (design D2), approved
-    /// already when `shown` is the load of the module that was: its number in
-    /// the requester's domain.
+    /// already when `shown` is the add that was: its number in the
+    /// requester's domain.
     /// Refused, leaving nothing behind, as the module comment says, and
     /// `EINVAL` for an empty label, `EEXIST` for a label in use, `ESTALE`
-    /// if the module is no longer the one approved; an add
+    /// if the module, or what the child opens of the deny floor, is no
+    /// longer what was approved; an add
     /// that needs approval and has none is refused with what the approver
     /// is to be shown.
-    fn add_for(&mut self, by: u32, a: &Add, shown: Option<u64>) -> Result<u32, Refused> {
+    fn add_for(&mut self, by: u32, a: &Add, shown: Option<&Pending>) -> Result<u32, Refused> {
         let name = label(&a.label)?;
         if name.as_bytes().is_empty() {
             return Err(EINVAL.into());
@@ -464,7 +466,7 @@ impl Host {
                 Some((m, e))
             })
             .ok_or(ENOENT)?;
-        if shown.is_some_and(|load| load != m.load) {
+        if shown.is_some_and(|p| p.load != m.load) {
             return Err(ESTALE.into());
         }
         let asked = &a.limits;
@@ -474,6 +476,10 @@ impl Host {
             sockets: asked.sockets.max(m.min.sockets),
             cells: asked.cells.max(m.min.cells),
         };
+        // A module of files alone makes no cell.
+        if m.files.is_none() {
+            can_run(limits, true)?;
+        }
         let caps = &entry.caps;
         if limits.memory > caps.memory
             || limits.cpu_ns > caps.cpu_ns
@@ -489,6 +495,8 @@ impl Host {
         // requester's (design D3a), checked before anyone is asked.
         let (limits, delegated) = match &a.delegate {
             None => (limits, Policy::EMPTY),
+            // Files take no policy: they make no child (design D1).
+            Some(_) if m.files.is_some() => return Err(EINVAL.into()),
             Some(d) => {
                 let delegated = delegation(d)?;
                 let limits = with_slice(limits, delegated.budget());
@@ -516,21 +524,46 @@ impl Host {
         // Approval: an entry marked `ask`, or egress the entry does not
         // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
+        // As the child will hold it, with what its parent opens of the
+        // floor (design D3 of `floor-openings-per-cell`).
+        let given = || -> Result<_, u16> {
+            let given = m.egress.clone().opened_by(n.egress());
+            Ok(wire_egress(&given.map_err(cap_errno)?))
+        };
+        if let Some(p) = shown
+            && p.approval.egress != given()?
+        {
+            return Err(ESTALE.into());
+        }
         if shown.is_none() && (entry.ask || (egress && (root || !entry.egress_granted))) {
+            // The figures charged and the policy given (design D1 of
+            // `show-whole-approvals`); files take nothing of the budget.
+            let grants = Grants {
+                digest: m.digest,
+                unsigned: m.unsigned,
+                limits: match m.files {
+                    None => wire_limits(limits),
+                    Some(_) => wire_limits(Limits::ZERO),
+                },
+                files: (m.files.as_ref()).map(|f| {
+                    f.into
+                        .as_ref()
+                        .map_or(Vec::new(), |l| l.as_bytes().to_vec())
+                }),
+                delegate: wire_modules(&delegated),
+            };
             let approval = Approval {
                 cell: by,
                 label: a.label.clone(),
                 module: m.name.as_bytes().to_vec(),
                 version: m.version.as_bytes().to_vec(),
-                egress: wire_egress(&m.egress),
+                egress: given()?,
+                grants,
             };
-            return Err(Refused::Ask(approval, m.load));
+            return Err(Refused::Ask(Box::new(approval), m.load));
         }
         if let Some(files) = &m.files {
             // Files only: no child, nothing of the budget (design D1).
-            if a.delegate.is_some() {
-                return Err(EINVAL.into());
-            }
             let (name, files) = (
                 m.name.clone(),
                 Box::new(Files {
@@ -612,7 +645,7 @@ impl Host {
                 return Err(EACCES);
             }
             Err(Refused::No(e)) => return Err(e),
-            Err(Refused::Ask(approval, load)) => (approval, load),
+            Err(Refused::Ask(approval, load)) => (*approval, load),
         };
         if self
             .approvals
@@ -789,20 +822,23 @@ impl Host {
         Ok(rows)
     }
 
-    /// The operator answers approval request `id`; `false` if no such
-    /// request waits for the operator.
+    /// The operator answers approval request `id`: approves what it was
+    /// `shown`, the requester by kernel identifier, or denies it (`None`).
+    /// Whether it did: `false` if it was shown another than the one that
+    /// waits, which goes on waiting; `None` if no such request waits for
+    /// the operator.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn answer_approval(&mut self, id: u32, approve: bool) -> bool {
-        match self.take_pending(|p| p.id == id && p.approver == HOST) {
-            Some(p) => {
-                self.decide(&p, approve);
-                true
-            }
-            None => false,
+    pub fn answer_approval(&mut self, id: u32, shown: Option<&Approval>) -> Option<bool> {
+        let p = self.take_pending(|p| p.id == id && p.approver == HOST)?;
+        if shown.is_some_and(|a| *a != p.approval) {
+            self.approvals_mut().pending.push(p);
+            return Some(false);
         }
+        self.decide(&p, shown.is_some());
+        Some(true)
     }
 
     /// How long adds wait for their approver, those waiting included.
@@ -839,12 +875,10 @@ impl Host {
     /// of the module its approver was shown; denied, refused with `EACCES`.
     fn decide(&mut self, p: &Pending, approve: bool) {
         let made = match approve {
-            true => self
-                .add_for(p.cell, &p.add, Some(p.load))
-                .map_err(|e| match e {
-                    Refused::No(e) => e,
-                    Refused::Ask(..) => unreachable!("approved"),
-                }),
+            true => self.add_for(p.cell, &p.add, Some(p)).map_err(|e| match e {
+                Refused::No(e) => e,
+                Refused::Ask(..) => unreachable!("approved"),
+            }),
             false => Err(EACCES),
         };
         // Only the operator's own answer is the host's: a cell and its
@@ -860,7 +894,7 @@ impl Host {
                 by,
                 Kind::Approved,
                 p,
-                "approved, refused: the module changed meanwhile",
+                "approved, refused: what it grants changed meanwhile",
             ),
             (true, Err(e)) => audit(
                 by,
@@ -1008,8 +1042,13 @@ fn audit(record: Recorder, kind: Kind, p: &Pending, what: &str) {
         HOST => "the operator",
         _ => "its parent",
     };
+    // Its first 16 bytes, as `module-loaded` names it.
+    let mut digest = String::new();
+    for b in &a.grants.digest[..16] {
+        let _ = write!(digest, "{b:02x}");
+    }
     let detail = alloc::format!(
-        "approval {} by {by} of {} {} as `{}`, egress {:?}: {what}",
+        "approval {} by {by} of {} {} as `{}`, digest {digest}, egress {:?}: {what}",
         p.id,
         String::from_utf8_lossy(&a.module),
         String::from_utf8_lossy(&a.version),

@@ -38,6 +38,36 @@ macro_rules! entry_page {
     };
 }
 
+/// Test builds count the clearings of the CPU's buffers in `PerCpu`, right
+/// after each (the returns load the flags).
+#[cfg(all(feature = "cells", feature = "ktest"))]
+macro_rules! count_clearing {
+    ($offset:literal) => {
+        concat!("inc qword ptr gs:[", $offset, "]")
+    };
+}
+#[cfg(not(all(feature = "cells", feature = "ktest")))]
+macro_rules! count_clearing {
+    ($offset:literal) => {
+        ""
+    };
+}
+
+/// Assembly only builds that run cells have: the copies of the entry code
+/// that clear buffers, whose `PerCpu` fields the boot-only build lacks.
+#[cfg(feature = "cells")]
+macro_rules! with_cells {
+    ($code:literal) => {
+        $code
+    };
+}
+#[cfg(not(feature = "cells"))]
+macro_rules! with_cells {
+    ($code:literal) => {
+        ""
+    };
+}
+
 // ---------------------------------------------------------------------------
 // GDT and TSS
 // ---------------------------------------------------------------------------
@@ -146,6 +176,14 @@ pub struct PerCpu {
     /// Top of this CPU's trap stack (TSS `RSP0`), where `IRETQ` to a cell
     /// finds its frame (mapped for cells with KPTI).
     trap_top: AtomicU64,
+    /// The selector `VERW` takes from memory to clear the CPU's buffers
+    /// (the form with a register does not clear them): the kernel's
+    /// data segment.
+    #[cfg(feature = "cells")]
+    verw: AtomicU64,
+    /// Clearings before `SYSRETQ`, before `IRETQ` and before a halt.
+    #[cfg(feature = "ktest")]
+    cleared: [AtomicU64; 3],
 }
 
 /// Every CPU's per-CPU data, alone on its pages: with KPTI the cells'
@@ -168,6 +206,10 @@ pub(super) static PERCPU: AllPerCpu = AllPerCpu(
             user_cr3: AtomicU64::new(0),
             scratch: AtomicU64::new(0),
             trap_top: AtomicU64::new(0),
+            #[cfg(feature = "cells")]
+            verw: AtomicU64::new(0x10),
+            #[cfg(feature = "ktest")]
+            cleared: [const { AtomicU64::new(0) }; 3],
         }
     }; MAX_CPUS],
 );
@@ -198,6 +240,12 @@ impl PerCpu {
     }
 }
 
+/// The offsets the entry code clears buffers and counts it with.
+#[cfg(feature = "cells")]
+const _: () = assert!(core::mem::offset_of!(PerCpu, verw) == 72);
+#[cfg(feature = "ktest")]
+const _: () = assert!(core::mem::offset_of!(PerCpu, cleared) == 80);
+
 /// The number of the CPU running this code.
 pub fn index() -> usize {
     let index: u64;
@@ -205,6 +253,25 @@ pub fn index() -> usize {
     // (set before any Rust code, swapped only around cell code).
     unsafe { asm!("mov {}, gs:[0]", out(reg) index, options(nostack, readonly, preserves_flags)) };
     index as usize
+}
+
+/// Clears what this CPU's internal buffers hold, where its microcode does.
+#[cfg(feature = "cells")]
+pub(super) fn clear_buffers() {
+    // SAFETY: `VERW` only reads the selector in this CPU's `PerCpu` and
+    // changes ZF.
+    unsafe { asm!("verw word ptr gs:[72]", options(nostack, readonly)) };
+    #[cfg(feature = "ktest")]
+    PERCPU.0[index()].cleared[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// What CPU `cpu` cleared its buffers before: `SYSRETQ`, `IRETQ`, halts.
+#[cfg(feature = "ktest")]
+pub(super) fn cleared(cpu: usize) -> [u64; 3] {
+    PERCPU.0[cpu]
+        .cleared
+        .each_ref()
+        .map(|n| n.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Error code of the last exception from a cell on this CPU.
@@ -531,28 +598,46 @@ pub(super) fn entry_ranges() -> [(u64, u64, bool); 7] {
 pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
     load_gdt_and_tss(double_fault_stack, trap_stack);
     load_idt();
-    // SAFETY: enabling SYSCALL and pointing it at the entry stub below; the
+    // SAFETY: pointing SYSCALL (on since `EFER_BITS`) at the entry stub; the
     // selectors match the GDT, and SFMASK clears IF, DF, TF and AC on entry.
     // The kernel's own GS base is in the other register.
     unsafe {
-        wrmsr(EFER, rdmsr(EFER) | 1);
         wrmsr(STAR, (SYSRET_BASE << 48) | ((KERNEL_CODE as u64) << 32));
         wrmsr(LSTAR, rhizo_syscall_entry as *const () as u64);
         wrmsr(SFMASK, 0x4_7700);
         // The GS base cells run with (`SWAPGS` puts it in place): 0, as a
         // CPU starts, so that a cell never runs on one left by the VMM.
         wrmsr(KERNEL_GS_BASE, 0);
+        // No entry by SYSENTER, nor by SYSCALL from 32-bit code.
+        wrmsr(SYSENTER_CS, 0);
+        wrmsr(CSTAR, 0);
     }
 }
 
+/// `CR0` as every CPU starts with it: PE, MP, ET, NE, WP, AM and PG, and
+/// the caches on. NE makes an x87 error the exception it is rather than a
+/// signal on a pin. TS comes and goes with the FP/SIMD state (`fp_trap`).
+/// Written whole, like [`CR4`] and [`EFER_BITS`]: no bit is what the VMM
+/// left (design D1 of `own-cpu-state`).
+pub(super) const CR0: u32 = 0x8005_0033;
+/// `CR4` as every CPU starts with it: PAE, OSFXSR and OSXMMEXCPT (SSE, for
+/// cells). `user::init_cpu` adds the guards and tags this CPU has.
+pub(super) const CR4: u32 = 1 << 5 | 1 << 9 | 1 << 10;
+/// `EFER` as every CPU starts with it: SCE, LME and NXE.
+pub(super) const EFER_BITS: u32 = 1 | 1 << 8 | 1 << 11;
+
+const SYSENTER_CS: u32 = 0x174;
+#[cfg(feature = "cells")]
 pub(super) const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
+const CSTAR: u32 = 0xC000_0083;
 const SFMASK: u32 = 0xC000_0084;
 const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// # Safety
 /// `msr` must exist on this CPU.
+#[cfg(feature = "cells")]
 pub(super) unsafe fn rdmsr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: guaranteed by the caller.
@@ -602,7 +687,9 @@ core::arch::global_asm!(
     // Entering a cell and its system calls come in two copies (design D5
     // of `add-kpti`): with KPTI, in the entry pages, switching CR3; without,
     // in the kernel's code, with nothing of KPTI on the way.
-    .macro RHIZO_ENTER_CELL kpti
+    // Each has another copy that clears the CPU's buffers last, after the
+    // cell's registers are loaded: both returns load the flags it changes.
+    .macro RHIZO_ENTER_CELL kpti clear
     push rbx
     push rbp
     push r12
@@ -642,6 +729,12 @@ core::arch::global_asm!(
     .else
     mov rdi, [rdi + 56]
     .endif
+    .if \clear
+    verw word ptr gs:[72]
+    "#,
+    count_clearing!("80"),
+    r#"
+    .endif
     swapgs
     sysretq
 2:
@@ -673,6 +766,12 @@ core::arch::global_asm!(
     mov rdi, gs:[56]
     .else
     mov rdi, [rdi + 56]
+    .endif
+    .if \clear
+    verw word ptr gs:[72]
+    "#,
+    count_clearing!("88"),
+    r#"
     .endif
     swapgs
     iretq
@@ -714,7 +813,16 @@ core::arch::global_asm!(
 rhizo_entry_b_start:
     .global rhizo_enter_cell_kpti
 rhizo_enter_cell_kpti:
-    RHIZO_ENTER_CELL 1
+    RHIZO_ENTER_CELL 1 0
+    "#,
+    with_cells!(
+        r#"
+    .global rhizo_enter_cell_kpti_clear
+rhizo_enter_cell_kpti_clear:
+    RHIZO_ENTER_CELL 1 1
+    "#
+    ),
+    r#"
     .global rhizo_syscall_entry_kpti
 rhizo_syscall_entry_kpti:
     RHIZO_SYSCALL_ENTRY 1
@@ -775,7 +883,16 @@ rhizo_entry_b_end:
     .text
     .global rhizo_enter_cell
 rhizo_enter_cell:
-    RHIZO_ENTER_CELL 0
+    RHIZO_ENTER_CELL 0 0
+    "#,
+    with_cells!(
+        r#"
+    .global rhizo_enter_cell_clear
+rhizo_enter_cell_clear:
+    RHIZO_ENTER_CELL 0 1
+    "#
+    ),
+    r#"
     .global rhizo_syscall_entry
 rhizo_syscall_entry:
     RHIZO_SYSCALL_ENTRY 0

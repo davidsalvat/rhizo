@@ -485,3 +485,38 @@ differ between two open sockets of the cell.
 #### Scenario: Duplicate
 - **WHEN** a cell duplicates a socket's descriptor
 - **THEN** both descriptors report one number, and another socket of the cell reports another
+
+### Requirement: A cell loads only the kernel's segments
+On x86_64 a cell SHALL load in a segment register only null and the user
+segments of the kernel's descriptor table, which all start at 0. Loading
+any other selector SHALL end the cell as any fault does.
+
+#### Scenario: Every selector
+- **WHEN** cells load each selector of the kernel's table, and past its end, in FS and GS
+- **THEN** only null and the user segments load, FS then starts at 0 or at the cell's thread pointer and GS at 0, and every other selector ends its cell
+
+### Requirement: CPU state is the kernel's own
+Every CPU SHALL run cells with control registers whose every bit the kernel
+chose: `CR0`, `CR4` and `EFER` on x86_64 and `SCTLR_EL1` on AArch64 SHALL
+hold no bit left by the VMM or by reset. On x86_64 there SHALL be no way
+into the kernel but its own gates and `SYSCALL`, and a cell SHALL NOT read,
+on a CPU with UMIP, where the kernel's descriptor tables are or which CPU
+runs it from them.
+
+#### Scenario: Registers read back
+- **WHEN** the control registers of every CPU are read after it started
+- **THEN** each holds the kernel's value, with the features that CPU has, and `SYSENTER_CS` and `CSTAR` hold 0
+
+#### Scenario: Descriptor tables asked for
+- **WHEN** cells run `SGDT`, `SIDT`, `SLDT`, `STR` and `SMSW` on a CPU with UMIP
+- **THEN** each of them ends as for any fault
+
+### Requirement: Captured output leaves the kernel memory
+The captured output of all cells together SHALL leave the kernel at least
+a quarter of the memory it keeps for itself, and what a cell prints past
+its first 4 KiB at least half of it. Output past these bounds is not
+captured; the cell's call succeeds as if it were.
+
+#### Scenario: Loud cells with no memory left
+- **WHEN** a cell takes all the memory it can, and 24 others print 1 MiB each and stay
+- **THEN** the kernel can still take 2 MiB for its own tables, and all that a cell that prints little after them printed is captured

@@ -1,5 +1,5 @@
-# Measurement branch, never merged: main, `clear-buffers` and the same with
-# the clearing forced (change `contain-speculation`, 5.3 and 5.4), in turns.
+# Measurement branch, never merged (change `contain-speculation`): this tree
+# is `clear-buffers` with this file changed.
 name: bench
 on:
   push:
@@ -7,17 +7,17 @@ on:
 permissions:
   contents: read
 jobs:
-  pair:
+  # 5.3 and 5.4: main, the clearing off, and forced, in turns.
+  verw:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: clear-buffers
           fetch-depth: 0
       - uses: ./.github/actions/setup
         with:
@@ -25,8 +25,7 @@ jobs:
           sources: "true"
       - run: |
           grep -m1 'model name' /proc/cpuinfo
-          base=$(git merge-base HEAD origin/main)
-          git worktree add ../before "$base"
+          git worktree add ../before "$(git merge-base HEAD origin/main)"
           git worktree add ../forced HEAD
           # Clears whatever the CPU says, for its cost on every class.
           sed -i 's/if missing.clearing && clear_buffers {/if missing.clearing || !clear_buffers {/' ../forced/kernel/src/cell.rs
@@ -42,5 +41,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pair-${{ matrix.n }}
+          name: verw-${{ matrix.n }}
           path: "*-?.json"

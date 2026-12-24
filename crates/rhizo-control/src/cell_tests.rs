@@ -344,14 +344,33 @@ pub(crate) fn modules() -> impl Strategy<Value = Modules> {
         )
 }
 
+fn grants() -> impl Strategy<Value = Grants> {
+    (
+        any::<[u8; 64]>(),
+        any::<bool>(),
+        limits(),
+        proptest::option::of(bytes()),
+        proptest::option::of(modules().prop_map(Box::new)),
+    )
+        .prop_map(|(digest, unsigned, limits, files, delegate)| Grants {
+            digest,
+            unsigned,
+            limits,
+            files,
+            delegate,
+        })
+}
+
 pub(crate) fn approval() -> impl Strategy<Value = Approval> {
-    (any::<u32>(), bytes(), bytes(), bytes(), egress()).prop_map(
-        |(cell, label, module, version, egress)| Approval {
+    let texts = (bytes(), bytes(), bytes());
+    (any::<u32>(), texts, egress(), grants()).prop_map(
+        |(cell, (label, module, version), egress, grants)| Approval {
             cell,
             label,
             module,
             version,
             egress,
+            grants,
         },
     )
 }
@@ -482,7 +501,7 @@ fn delegate() -> Modules {
 fn add_before_delegation(message: &[u8]) -> Result<Add, Error> {
     let (kind, _, payload) = frame(message).map_err(|(_, e)| e)?;
     assert_eq!(kind, kind::ADD);
-    let mut r = Reader(payload);
+    let mut r = Reader(payload, true);
     let add = Add {
         module: r.bytes()?,
         version: r.bytes()?,

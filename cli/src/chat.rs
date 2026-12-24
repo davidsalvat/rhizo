@@ -214,9 +214,9 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
 /// the module budget `rhizo chat` gives the agent: room for one. A module
 /// child shares its template's frames (published) and holds little of its
 /// own.
-const PYTHON_MEMORY: u64 = 32 << 20;
+pub const PYTHON_MEMORY: u64 = 32 << 20;
 /// Its sockets: the channel to its agent, and one more.
-const PYTHON_SOCKETS: u32 = 2;
+pub const PYTHON_SOCKETS: u32 = 2;
 /// The static agent's limits: its module budget, and as much again for
 /// itself and its conversation; a module budget needs limited memory,
 /// sockets and descendants (one: its module child).

@@ -29,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_reported_block_is_allocated_again),
     ktest_case!(blocks_freed_before_quiet_are_reported),
     ktest_case!(allocations_wait_for_a_report),
+    ktest_case!(captured_output_waits_for_a_report),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
 
@@ -474,7 +475,7 @@ fn a_parked_cell_wakes_on_its_deadline() {
 fn take_all() -> u64 {
     crate::cell::drop_images();
     let mut held = u64::MAX;
-    while memory::cells_may_take(FRAME_SIZE) {
+    while memory::cell_may_hold(FRAME_SIZE, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.write_u64(frame, held);
         held = frame;
@@ -625,7 +626,7 @@ fn parking_leaves_the_tables_it_frees() {
     let id = spawn(&mut host, "sleeper", &[b"50"]);
     park_when_waiting(&mut host, id);
     let mut held = u64::MAX;
-    while memory::cells_may_take(FRAME_SIZE) {
+    while memory::cell_may_hold(FRAME_SIZE, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.zero_frame(frame);
         DirectMap.write_u64(frame, held);
@@ -731,24 +732,30 @@ fn freed_blocks_are_reported_once() {
         crate::balloon::present(),
         "xtask gives every VM a balloon device with page reporting"
     );
-    crate::balloon::report(); // what earlier tests freed
-    let before = memory_balance();
-    ballast_runs(b"8");
-    let first = crate::balloon::report();
-    assert!(first >= 4, "{first} blocks reported, its 4 at least");
-    assert_eq!(crate::balloon::report(), 0, "each reported once");
-    assert_eq!(memory_balance(), before, "reported blocks are free again");
+    // No report of the kernel's own takes the blocks first.
+    crate::balloon::paused(|| {
+        crate::balloon::report(); // what earlier tests freed
+        let before = memory_balance();
+        ballast_runs(b"8");
+        let first = crate::balloon::report();
+        assert!(first >= 4, "{first} blocks reported, its 4 at least");
+        assert_eq!(crate::balloon::report(), 0, "each reported once");
+        assert_eq!(memory_balance(), before, "reported blocks are free again");
+    });
 }
 
 /// Frames of reported blocks are handed out again: a cell writes and
 /// reads back 8 MiB in them, and they are reportable again once it ends.
 fn a_reported_block_is_allocated_again() {
-    ballast_runs(b"8");
-    assert!(crate::balloon::report() >= 4);
-    // The lowest free frames go first: the blocks just reported.
-    ballast_runs(b"8");
-    let again = crate::balloon::report();
-    assert!(again >= 4, "{again} blocks reportable again");
+    // No report of the kernel's own takes the blocks first.
+    crate::balloon::paused(|| {
+        ballast_runs(b"8");
+        assert!(crate::balloon::report() >= 4);
+        // The lowest free frames go first: the blocks just reported.
+        ballast_runs(b"8");
+        let again = crate::balloon::report();
+        assert!(again >= 4, "{again} blocks reportable again");
+    });
 }
 
 /// Spec `physical-memory`, free blocks reported to the host: the 8 MiB a
@@ -777,18 +784,13 @@ fn blocks_freed_before_quiet_are_reported() {
     assert!(host.kill(id));
 }
 
-/// Spec `physical-memory`, "Frames under report count as coming back":
-/// blocks out with the device are memory coming back, not memory gone.
-/// With another CPU holding blocks out as a report does, and what is set
-/// aside for reserved domains grown meanwhile past what is free (a child
-/// with a memory limit made then), an allocation for a cell, one of what
-/// a limit set aside, one for the page cache and a check of room all wait
-/// for the report and succeed. With one CPU nobody else sees a report.
-fn allocations_wait_for_a_report() {
-    use crate::cell::KernelFrames;
+/// Calls `ask` while another CPU holds free blocks out as a report does,
+/// with too few frames left for anything until its first round is back:
+/// what is set aside for reserved domains has grown past what is free (a
+/// child with a memory limit made then). Returns the frames still out
+/// after `ask`. Not with one CPU: nobody else sees its report.
+fn short_under_report(ask: impl FnOnce()) -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
-    use rhizo_mm::cow::Frames;
-    use rhizo_mm::paging::PageSize;
     // Rounds of a report, 50 ms apart: the last ends long after the first.
     const ROUNDS: usize = 4;
     // Frames short until the first round is back.
@@ -798,56 +800,89 @@ fn allocations_wait_for_a_report() {
         crate::balloon::hold_as_reported(ROUNDS, 50_000_000, |n| HELD.store(n, Ordering::Release));
         0
     }
-    if crate::smp::count() == 1 {
-        return;
-    }
-    // What one report of 64 MiB of blocks takes, rounds of 32 at most:
-    // the longest a waiter can wait while the device answers.
-    crate::balloon::report();
-    ballast_runs(b"64");
-    let start = crate::cell::now_ns();
-    let blocks = crate::balloon::report();
-    let us = (crate::cell::now_ns() - start) / 1000;
-    let line = alloc::format!("{blocks} blocks reported in {us} us\n");
-    arch::console::BootConsole.write_bytes(line.as_bytes());
-    ballast_runs(b"64"); // free blocks to hold
-    HELD.store(u64::MAX, Ordering::Relaxed);
-    crate::smp::post(1, hold, 0);
-    while HELD.load(Ordering::Acquire) == u64::MAX {
-        core::hint::spin_loop();
-    }
-    let held = HELD.load(Ordering::Relaxed);
+    // No report of the kernel's own takes the blocks before the hold.
+    let held = crate::balloon::paused(|| {
+        // What one report of 64 MiB of blocks takes, rounds of 32 at most:
+        // the longest a waiter can wait while the device answers.
+        crate::balloon::report();
+        ballast_runs(b"64");
+        let start = crate::cell::now_ns();
+        let blocks = crate::balloon::report();
+        let us = (crate::cell::now_ns() - start) / 1000;
+        let line = alloc::format!("{blocks} blocks reported in {us} us\n");
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+        ballast_runs(b"64"); // free blocks to hold
+        HELD.store(u64::MAX, Ordering::Relaxed);
+        crate::smp::post(1, hold, 0);
+        while HELD.load(Ordering::Acquire) == u64::MAX {
+            core::hint::spin_loop();
+        }
+        HELD.load(Ordering::Relaxed)
+    });
     // Everything free set aside, and a little more: short of frames until
     // a round is back, even for what is set aside.
     let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
     let grown = free.saturating_sub(memory::RESERVE.frames()) + SHORT;
     memory::RESERVE.hold(grown);
-    // As cells and the host ask: the wait is their last try.
-    let room = crate::cell::cells_may_take(0);
-    let frame = KernelFrames.alloc();
-    let aside = KernelFrames.alloc_set_aside(PageSize::Small, &AtomicU64::new(1));
-    let kept = memory::after_report(memory::alloc_kept);
-    // Served by the first round, not by the end of the report.
+    ask();
     let still_out = memory::OUT.load(Ordering::Acquire);
     crate::smp::join(1);
     memory::RESERVE.release(grown);
-    for f in [frame, aside].into_iter().flatten() {
-        KernelFrames.free(f, PageSize::Small);
-    }
-    if let Some(f) = kept {
-        memory::with_frames(|a| a.free(f));
-    }
     // A round covers the kernel's own reserve (8 MiB at most), what is
     // short and the frames taken.
     assert!(
         held / ROUNDS as u64 > (8 << 20) / 4096 + SHORT + 4,
         "{held} frames out"
     );
+    still_out
+}
+
+/// Spec `physical-memory`, "Frames under report count as coming back":
+/// blocks out with the device are memory coming back, not memory gone.
+/// With another CPU holding blocks out as a report does, and what is set
+/// aside for reserved domains grown meanwhile past what is free (a child
+/// with a memory limit made then), an allocation for a cell, one of what
+/// a limit set aside, one for the page cache and a check of room all wait
+/// for the report and succeed. With one CPU nobody else sees a report.
+fn allocations_wait_for_a_report() {
+    use crate::cell::KernelFrames;
+    use core::sync::atomic::AtomicU64;
+    use rhizo_mm::cow::Frames;
+    use rhizo_mm::paging::PageSize;
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let (mut room, mut frame, mut aside, mut kept) = (false, None, None, None);
+    let still_out = short_under_report(|| {
+        // As cells and the host ask: the wait is their last try.
+        room = crate::cell::cells_may_take(0);
+        frame = KernelFrames.alloc();
+        aside = KernelFrames.alloc_set_aside(PageSize::Small, &AtomicU64::new(1));
+        kept = memory::after_report(memory::alloc_kept);
+    });
+    for f in [frame, aside].into_iter().flatten() {
+        KernelFrames.free(f, PageSize::Small);
+    }
+    if let Some(f) = kept {
+        memory::with_frames(|a| a.free(f));
+    }
     assert!(room, "room once a round is back");
     assert!(frame.is_some(), "a cell's frame once a round is back");
     assert!(aside.is_some(), "a frame set aside once a round is back");
     assert!(kept.is_some(), "a page cache frame once a round is back");
     assert!(still_out > 0, "served before the report's last round");
+}
+
+/// Spec `isolation`, "A cell prints while blocks are under report": what a
+/// cell prints then is captured, once the first round is back.
+fn captured_output_waits_for_a_report() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut captured = alloc::vec::Vec::new();
+    let still_out = short_under_report(|| captured = crate::cell::captured(b"one line\n"));
+    assert_eq!(captured, b"one line\n");
+    assert!(still_out > 0, "captured before the report's last round");
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down
@@ -862,7 +897,7 @@ fn pressure_parks_waiting_cells_before_refusing() {
     let before = memory_balance();
     // The frames held are listed in themselves: the heap stays as it is.
     let mut held = u64::MAX;
-    while memory::cells_may_take(ROOM) {
+    while memory::cell_may_hold(ROOM, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.write_u64(frame, held);
         held = frame;

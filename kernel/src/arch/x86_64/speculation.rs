@@ -26,51 +26,21 @@ pub fn has_barrier() -> bool {
 
 /// Keeps indirect branches and returns from following what ran before, on
 /// a CPU that can: IBPB, then 32 harmless entries in the return stack,
-/// which not every CPU's IBPB empties.
+/// which not every CPU's IBPB empties. AMD says so of EPYC generations 1
+/// to 3 (AMD-SB-1040,
+/// <https://www.amd.com/en/resources/product-security/bulletin/amd-sb-1040.html>);
+/// Intel, of the last call before it on some CPUs (CVE-2022-26373,
+/// <https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/advisory-guidance/post-barrier-return-stack-buffer-predictions.html>).
 pub fn barrier() {
     if !has_barrier() {
         return;
     }
-    COUNT.fetch_add(1, Ordering::Relaxed);
-    let parts = PARTS.load(Ordering::Relaxed);
-    if parts & 1 != 0 {
-        // SAFETY: as below.
-        unsafe { wrmsr(IA32_PRED_CMD, IBPB) };
-    }
-    if parts & 2 != 0 {
-        fill();
-    }
-}
-
-/// Measurement only: which parts of the barrier run (1 IBPB, 2 the calls),
-/// and how many barriers ran.
-pub static PARTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
-pub static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// Measurement only: median TSC ticks of the barrier as `PARTS` has it.
-pub fn raw() -> u64 {
-    let mut t = [0u64; 201];
-    for s in &mut t {
-        // SAFETY: reading the TSC between two fences.
-        unsafe {
-            asm!("lfence");
-            let a = core::arch::x86_64::_rdtsc();
-            barrier();
-            asm!("lfence");
-            *s = core::arch::x86_64::_rdtsc() - a;
-        }
-    }
-    t.sort_unstable();
-    t[100]
-}
-
-#[inline(always)]
-fn fill() {
     // SAFETY: `BARRIER` is set only where CPUID offers IBPB, which changes
     // predictions alone. Each call goes to the next `3:` and never returns
     // (a guess that it does waits at `4:`); its return address goes on the
     // stack, which `add` gives back: 256 bytes, no red zone on this target.
     unsafe {
+        wrmsr(IA32_PRED_CMD, IBPB);
         asm!(
             "mov {left:e}, 32",
             "2: call 3f",
@@ -125,6 +95,9 @@ fn plan() -> Plan {
 pub fn init_cpu() -> Missing {
     let plan = plan();
     BARRIER.store(!plan.missing.barrier, Ordering::Relaxed);
+    if plan.clearing {
+        super::user::set_clearing(true);
+    }
     // SAFETY: CPUID offers each bit set, so its register exists and takes
     // it; they only restrict what the CPU predicts.
     unsafe {
@@ -136,6 +109,18 @@ pub fn init_cpu() -> Missing {
         }
     }
     plan.missing
+}
+
+/// Whether this CPU needs its buffers cleared and shows that it can.
+#[cfg(feature = "ktest")]
+pub fn clears() -> bool {
+    plan().clearing
+}
+
+/// The bit of `EFER` [`init_cpu`] sets on this CPU, or 0.
+#[cfg(feature = "ktest")]
+pub fn auto_ibrs() -> u64 {
+    if plan().auto_ibrs { AIBRSE } else { 0 }
 }
 
 /// Whether this CPU has on all that [`init_cpu`] turns on.

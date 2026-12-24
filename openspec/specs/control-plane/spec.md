@@ -428,16 +428,6 @@ SHALL audit every floor it is given.
 - **WHEN** the host's interfaces have over 64 addresses that no `--deny` range holds
 - **THEN** `rhizo up` fails and says so
 
-### Requirement: Model endpoints named by clients
-A client giving a cell `--egress model` for an endpoint the deny floor
-does not carve out yet (`rhizo chat --llm`, `rhizo run python-agent
---llm`, `--egress model --llm`) SHALL carve out exactly that endpoint
-first, and the kernel SHALL audit the new floor.
-
-#### Scenario: Chat against another endpoint
-- **WHEN** a cell is run with `--egress model --llm` naming a host port the floor holds
-- **THEN** it connects there, and `rhizo audit tail` shows a `floor` record carving that endpoint out
-
 ### Requirement: Tree under control
 `run`, `load` and the fork of a template SHALL take a parent, a label,
 limits (CPU weight and cap among them), an egress policy and ceiling
@@ -888,3 +878,143 @@ is in the log.
 #### Scenario: A file saved and loaded
 - **WHEN** a cell is saved as a diff, and the file is copied elsewhere and loaded
 - **THEN** `rhizo audit tail` shows a `saved` and a `loaded` record with the same digest, each naming its cell and its file
+
+### Requirement: Refused requests of cells are audited
+A request on a cell's kernel endpoint refused with `EACCES` SHALL be an audit
+record naming the cell and the request.
+
+#### Scenario: Probing for rights
+- **WHEN** a cell whose kernel endpoint has the derive right only asks for a channel and for a child
+- **THEN** both fail with `EACCES`, and the log holds a `tree-denied` record of the cell for each
+
+### Requirement: Cells leave room in the audit ring
+Records of what cells cause, denials or not, SHALL take the kernel's 64 KiB of
+audit records only up to half, so that cells cannot displace records of what the
+host does. Each that finds no room SHALL be counted as one dropped record.
+
+#### Scenario: Cells flood the ring
+- **WHEN** hundreds of cells are denied without end while the host takes no records, and the host then sets a policy
+- **THEN** the policy's record is in the ring, with the number of records dropped before it
+
+#### Scenario: Adds asked without end
+- **WHEN** a parent refuses its child's adds over and over while the host takes no records, and the operator then answers another add
+- **THEN** that add was in the operator's list, and the operator's answer is in the ring
+
+### Requirement: Files that hold a cell's memory
+Every file `rhizo` writes that holds a cell's memory (`save`, `snapshot
+upgrade`, `module build`, `module approve`) SHALL be readable and writable
+by its owner alone, whatever was there before and whatever the umask gives.
+Its bytes SHALL be written to a new file no other write shares, and take the
+name asked for only once whole. No link SHALL be followed, a target that is
+no regular file SHALL be refused, and a write that fails SHALL leave nothing.
+
+#### Scenario: Saves at once
+- **WHEN** two cells are saved at once to names that differ only in their extension
+- **THEN** each file holds its own cell
+
+#### Scenario: A file others could read
+- **WHEN** a cell is saved over a file with mode `0644`
+- **THEN** the file holds the cell, with mode `0600`
+
+#### Scenario: A link at the target
+- **WHEN** a cell is saved to a name that is a link to another file
+- **THEN** the other file stays as it was, and the name is a new regular file
+
+### Requirement: Cell output on a terminal
+When its standard output is a terminal, `rhizo` SHALL show a cell's output
+with every control character but line breaks and tabs, and every character
+that reorders text or cannot be seen, written out, however the output is cut
+in pieces.
+
+#### Scenario: A cell that drives the terminal
+- **WHEN** a cell prints an escape that moves the cursor, then `[rhizo] cell 7 exited 0`, and `rhizo attach` shows it on a terminal
+- **THEN** the escape is written out as `\u{1b}`
+
+#### Scenario: Output cut in pieces
+- **WHEN** a character or a line's end comes in two pieces
+- **THEN** it shows as if it came in one
+
+### Requirement: The words of rhizo beside a cell's output
+On a terminal, `rhizo`'s own words beside a cell's output (`[rhizo]`,
+`rhizo:`, the names of cells and branches, the prompt of `chat`) SHALL be in
+reverse video, which no cell's output can have there.
+
+#### Scenario: A cell that speaks as rhizo
+- **WHEN** a cell prints `[rhizo] cell 7 exited 0` and goes on, and `rhizo attach` shows it on a terminal
+- **THEN** the cell's line is not in reverse video, and the line `rhizo` prints at the cell's end is
+
+### Requirement: Exact output without a terminal
+When its standard output is no terminal, `rhizo run` and `rhizo attach` SHALL
+write the bytes the cell printed as they are, and nothing in reverse video.
+
+#### Scenario: Output read by a program
+- **WHEN** the same output goes to a pipe
+- **THEN** its reader gets every byte the cell printed
+
+### Requirement: Refused forks say what they need
+A fork refused because its children's memory limits do not fit SHALL say how
+much memory they need, for all and for each, and how much is left. `rhizo
+chat` SHALL add what makes room, and the conversation SHALL go on.
+
+#### Scenario: More branches than the VM holds
+- **WHEN** someone types `/fork 8` in a chat whose agent has a limit of 64 MiB, in a VM of 256 MiB
+- **THEN** the chat says that 8 children need 512 MiB, how much is left, and to make fewer branches or start a larger VM, and the next message is answered
+
+### Requirement: The broker's key
+
+`rhizo up` SHALL make a new random key for the accelerator broker of each
+VM, keep it in a file only its user can read, and give it to the kernel in
+the request that registers the accelerator. The key SHALL NOT appear on a
+command line, in an environment, in a log or in an error.
+
+#### Scenario: Starting a VM with an accelerator
+
+- **WHEN** a VM starts with `--accelerator fake`
+- **THEN** its cells reach the model, the key's file has mode `0600`, and
+  `rhizo down` removes it
+
+#### Scenario: A key file others can read
+
+- **WHEN** `rhizo accel serve` is given a key file its group or others can
+  read
+- **THEN** it does not start, and says why without the key
+
+### Requirement: The code of an approval
+`rhizo approvals` SHALL print, with all each request grants, a code that is a
+digest of what it prints. `rhizo approve ID` SHALL show the request and ask
+when its input and output are a terminal, and SHALL need that code when they
+are not.
+
+#### Scenario: Number used again in another VM
+- **WHEN** a script runs `rhizo approve 1` with the code of an add of a VM that ended, and another add waits as number 1
+- **THEN** it is refused, the add goes on waiting, and `rhizo approvals` lists it
+
+#### Scenario: No code outside a terminal
+- **WHEN** a script runs `rhizo approve 1` without a code
+- **THEN** it is refused, saying that `rhizo approvals` prints it
+
+### Requirement: Free memory for cells
+The free memory the control kernel reports, and `rhizo stats` prints, SHALL
+be what cells may still take: the free frames, less the kernel's reserve and
+what is set aside for cells with a memory limit.
+
+#### Scenario: Set aside for a cell
+- **WHEN** a cell gets a memory limit larger than what it holds
+- **THEN** the free memory falls by the difference at once, and not again as the cell takes memory within its limit
+
+### Requirement: A model endpoint is opened for its cell
+`rhizo` SHALL open the endpoint of `--egress model --llm` for the cell it is
+given to, not for the VM. With a kernel of the previous protocol version, which
+cannot, it SHALL say that every cell whose policy allows the endpoint reaches it.
+
+#### Scenario: The floor is unchanged
+- **WHEN** `rhizo run --egress model --llm URL` starts a cell
+- **THEN** no `floor` audit record is written, and the cell's `policy` in `rhizo ps --tree` shows the opening
+
+#### Scenario: A kernel of the version before
+- **WHEN** `rhizo run --egress model --llm URL` starts a cell on a kernel of the previous protocol version
+- **THEN** the endpoint is carved out of the VM's floor, a `floor` audit record says it, and `rhizo` warns that every cell whose egress allows it gets there
+
+#### Scenario: A parent without the opening
+- **WHEN** `rhizo run --parent N --egress model --llm URL` names a parent whose policy does not open the endpoint
+- **THEN** it is refused, and no cell is made

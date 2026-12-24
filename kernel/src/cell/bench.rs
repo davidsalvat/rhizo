@@ -11,6 +11,7 @@ mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
 mod views;
+mod volumes;
 mod workloads;
 
 use accel::*;
@@ -21,6 +22,7 @@ use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
 use views::*;
+use volumes::*;
 use workloads::*;
 
 /// `bench-cell`: spawns and runs the hello cell repeatedly and prints the
@@ -54,21 +56,6 @@ pub fn bench(console: &mut impl Console) {
     }
     // The packages' kernel measures numpy only (its VM has the memory).
     if cfg!(feature = "packages") {
-        #[cfg(target_arch = "x86_64")]
-        for round in 0..3 {
-            use crate::arch::speculation::{COUNT, PARTS};
-            for (parts, name) in [(0, "none"), (3, "both")] {
-                PARTS.store(parts, Ordering::Relaxed);
-                let n = COUNT.load(Ordering::Relaxed);
-                let warm = numpy().map_or(0, |n| n.1);
-                let n = COUNT.load(Ordering::Relaxed) - n;
-                let _ = writeln!(
-                    rhizo_hal::ConsoleWriter(console),
-                    "PROBE numpy round={round} {name}: numpy_warm={warm} numpy_barriers={n}"
-                );
-            }
-        }
-        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "PROBE end");
         let _ = match numpy() {
             Some((cold, warm)) => writeln!(
                 rhizo_hal::ConsoleWriter(console),
@@ -94,28 +81,6 @@ pub fn bench(console: &mut impl Console) {
     if let Some(workload) = crate::wire::options().bench {
         crate::workloads::run(console, workload);
         return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if crate::smp::count() > 1 {
-        use crate::arch::speculation::{PARTS, has_barrier};
-        let mut c = rhizo_hal::ConsoleWriter(console);
-        let _ = writeln!(c, "PROBE smp has_barrier={}", has_barrier());
-        for round in 0..6 {
-            for (parts, name) in [(0, "none"), (3, "both")] {
-                PARTS.store(parts, Ordering::Relaxed);
-                let (_, _, _, serial, parallel) = multi_core();
-                let n = [0, 1, 2, 3].map(|i| multi_core::BATCH[i].swap(0, Ordering::Relaxed));
-                let pct = parallel * 4000 / serial.max(1);
-                let _ = writeln!(
-                    c,
-                    "PROBE smp round={round} {name}: calls_serial={serial} calls_parallel={parallel} \
-                     pct_x10={pct} barriers_serial={} barriers_parallel={}",
-                    n[2], n[3]
-                );
-            }
-        }
-        PARTS.store(3, Ordering::Relaxed);
-        let _ = writeln!(c, "PROBE end");
     }
     if crate::smp::count() > 1 {
         let (serial, parallel, wake, calls_serial, calls_parallel) = multi_core();
@@ -260,28 +225,6 @@ fn benchmarks(console: &mut impl Console) {
         switch_domains_ns(),
         switch_same_pointer_ns()
     );
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::arch::speculation::{COUNT, PARTS, has_barrier};
-        let mut c = rhizo_hal::ConsoleWriter(console);
-        let _ = writeln!(c, "PROBE has_barrier={}", has_barrier());
-        for round in 0..6 {
-            for (parts, name) in [(0, "none"), (3, "both")] {
-                PARTS.store(parts, Ordering::Relaxed);
-                let n = COUNT.load(Ordering::Relaxed);
-                let agent = agent_figures();
-                let _ = writeln!(
-                    c,
-                    "PROBE agent round={round} {name}: {agent:?} barriers_in_fork={} barriers={}",
-                    super::agent::FORK_BARRIERS.swap(0, Ordering::Relaxed),
-                    COUNT.load(Ordering::Relaxed) - n
-                );
-            }
-        }
-        PARTS.store(3, Ordering::Relaxed);
-        let _ = writeln!(c, "PROBE end");
-        return;
-    }
     let (cold, warm) = workload();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
@@ -299,11 +242,12 @@ fn benchmarks(console: &mut impl Console) {
     // time limit, which the runtimes reach (change `gate-aarch64-resume`).
     let (pipe, loopback, tcp_resume) = net();
     let egress = egress_check();
+    let opened = egress_opened();
     let budget = budget_check();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress} budget_check_ns={budget}"
+         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget}"
     );
     let s = suspend_resume();
     let _ = writeln!(
@@ -374,6 +318,15 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-child spawn_ns={child}"
     );
+    // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
+    // AArch64 runner.
+    let _ = match volumes() {
+        Some([poll, revoke, suspend]) => writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
+        ),
+        None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
+    };
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).

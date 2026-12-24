@@ -8,10 +8,12 @@
 
 use super::{Body, Error, Outcome, Server, no_memory};
 use crate::audit::{self, Kind};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap::{self as cap, Object, Rights};
+use rhizo_control::cell::Approval;
 use rhizo_control::part::{Names, Part};
 use rhizo_control::{GrantInfo, Grantable, Held};
 use rhizo_snapshot::{HandleKind, Handles};
@@ -178,7 +180,13 @@ impl Server {
                 _ => 0,
             };
             let names = [&approval.label, &approval.module, &approval.version];
-            let heap = rules + names.iter().map(|n| n.len()).sum::<usize>();
+            let g = &approval.grants;
+            let policy = g.delegate.as_deref().map_or(0, |m| {
+                let names = m.entries.iter().map(|e| e.module.len() + e.version.len());
+                size_of_val(m) + size_of_val(&m.entries[..]) + names.sum::<usize>()
+            });
+            let more = g.files.as_ref().map_or(0, Vec::len) + policy;
+            let heap = rules + more + names.iter().map(|n| n.len()).sum::<usize>();
             part.offer(id, Some(heap), || (id, approval.clone()))
                 .map_err(no_memory)?;
             end = id.saturating_add(1);
@@ -189,6 +197,36 @@ impl Server {
             approval.cell = names.host(approval.cell);
         }
         Ok(part.body(end, 0))
+    }
+
+    /// `answer`: denies the add waiting as approval `n`, or approves it if
+    /// it is the one the operator was `shown` (design D2 of
+    /// `show-whole-approvals`).
+    pub(super) fn answer(
+        &mut self,
+        n: u32,
+        approve: bool,
+        shown: Option<Box<Approval>>,
+    ) -> Outcome {
+        let shown = match (approve, shown) {
+            (false, _) => None,
+            (true, Some(mut a)) => {
+                a.cell = self.kernel_of(a.cell);
+                Some(a)
+            }
+            (true, None) => {
+                let why = "an approval names what it approves, as `approvals` lists it";
+                return Err((Error::Invalid, String::from(why)));
+            }
+        };
+        let why = match self.host.answer_approval(n, shown.as_deref()) {
+            Some(true) => return Ok(Body::None),
+            Some(false) => format!(
+                "approval {n} is of another add than the one shown: it still waits, look again"
+            ),
+            None => format!("no add waits for the operator as approval {n}"),
+        };
+        Err((Error::Invalid, why))
     }
 
     /// Binds the labels `bind` names, of the cell handles `recorded`, of

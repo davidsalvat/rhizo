@@ -281,11 +281,12 @@ static long one_timer(long us, int sleep) {
     return took;
 }
 
-// The median of `n` (odd) timers of `us`, each one checked by one_timer.
-static long median_timer(long us, int sleep, int n) {
-    long t[9];
+// The median of `n` (odd, at most 5) timers of `us` in `pause`, each one
+// checked by one_timer.
+static long median_timer(long us, int n) {
+    long t[5];
     for (int i = 0; i < n; i++) {
-        long v = one_timer(us, sleep);
+        long v = one_timer(us, 1);
         int j = i;
         for (; j > 0 && t[j - 1] > v; j--)
             t[j] = t[j - 1];
@@ -294,16 +295,27 @@ static long median_timer(long us, int sleep, int n) {
     return t[n / 2];
 }
 
-// The timer: `pause` until a 50 ms `setitimer` and a loop without system
-// calls until a 20 ms one (the medians of 5 and 9 tries, so a host that
-// stops the machine for a while moves no figure), three periods of a
-// 10 ms one read back with `getitimer`, and `alarm` returning the seconds
-// left.
+// `timer-busy`: once `/go` is there, a loop without system calls until a
+// 20 ms `setitimer`, 9 times. The kernel's test counts the ticks that find
+// one due.
+static void part_timer_busy(void) {
+    on(SIGALRM, on_alarm, 0, 0);
+    printf("ready\n");
+    while (access("/go", F_OK) != 0)
+        usleep(1000);
+    for (int i = 0; i < 9; i++)
+        one_timer(20000, 0);
+    printf("busy ok\n");
+}
+
+// The timer: `pause` until a 50 ms `setitimer` (the median of 5 tries, so a
+// host that stops the machine for a while does not move it), three periods
+// of a 10 ms one read back with `getitimer`, and `alarm` returning the
+// seconds left.
 static void part_timer(int verbose) {
     struct itimerval it, cur;
     on(SIGALRM, on_alarm, 0, 0);
-    long slept = median_timer(50000, 1, 5);
-    long busy = median_timer(20000, 0, 9);
+    long slept = median_timer(50000, 5);
     memset(&it, 0, sizeof it);
     alarms = 0;
     it.it_interval.tv_usec = 10000;
@@ -324,7 +336,7 @@ static void part_timer(int verbose) {
         fail("alarm");
     signal(SIGALRM, SIG_DFL);
     if (verbose)
-        printf("pause %ld ms, busy %ld ms\n", slept, busy);
+        printf("pause %ld ms\n", slept);
     printf("timer ok\n");
 }
 
@@ -409,6 +421,10 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "timer") == 0) {
         part_timer(1);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "timer-busy") == 0) {
+        part_timer_busy();
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "timer-threads") == 0)
