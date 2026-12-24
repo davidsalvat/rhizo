@@ -394,11 +394,17 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                 wake_woken(s, cpu, now_ns);
             }
             let taken = s.taken[cpu];
-            if claimed(live.cell.id) {
-                charge_if_shared(s, cpu, live.cell.id);
-                s.claimed = Some(live);
-            } else if filed {
-                file(s, Some(cpu), live);
+            if claimed(live.cell.id) || filed {
+                if live.cell.threads.len() > 1 && !claimed(live.cell.id) {
+                    file_threads(s, cpu, live);
+                } else {
+                    charge_if_shared(s, cpu, live.cell.id);
+                    if claimed(live.cell.id) {
+                        s.claimed = Some(live);
+                    } else {
+                        file(s, Some(cpu), live);
+                    }
+                }
             } else {
                 s.sched.requeue_charged(cpu, live, || slice(taken));
             }
@@ -470,31 +476,24 @@ fn charge(s: &mut Shared, cpu: usize, id: u32) {
 /// scheduler), else asleep until its earliest deadline, or parked for good
 /// when none of its threads has one (design D2 of `add-threads`). A cell
 /// waiting on descriptors waits for a socket it looked at to change (design
-/// D2 of `add-socket-wait-queues`). Back on `cpu`, its slice is charged.
+/// D2 of `add-socket-wait-queues`).
 pub(super) fn file(s: &mut Shared, cpu: Option<usize>, live: Box<Live>) {
-    if live.cell.threads.len() > 1 {
-        file_threads(s, cpu, live);
-    } else {
-        file_as::<false>(s, cpu, live);
-    }
+    file_as::<false>(s, cpu, live);
 }
 
-/// [`file`] for a cell with several threads. Looking at each is the cell's
-/// CPU time too, and grows with them: its slice is charged after it, and
-/// against its quota it counts with its next slice. Out of line, so that
-/// filing a cell with one thread carries none of it.
+/// [`file`] for a cell with several threads, back on `cpu`. Looking at each
+/// is the cell's CPU time too, and grows with them: its slice is charged
+/// after it, and against its quota it counts with its next slice. A cell
+/// with one thread, whose looks take a fixed time, carries none of this.
 #[inline(never)]
-fn file_threads(s: &mut Shared, cpu: Option<usize>, live: Box<Live>) {
-    file_as::<true>(s, cpu, live);
+fn file_threads(s: &mut Shared, cpu: usize, live: Box<Live>) {
+    file_as::<true>(s, Some(cpu), live);
 }
 
 /// [`file`], with the looks at its threads `COUNTED`.
 #[inline(always)]
 fn file_as<const COUNTED: bool>(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
     let id = live.cell.id;
-    if !COUNTED && let Some(cpu) = cpu {
-        charge_if_shared(s, cpu, id);
-    }
     let start = if COUNTED { Counter.cycles() } else { 0 };
     nudge(s, &mut live);
     if cpu.is_none() {
@@ -504,11 +503,14 @@ fn file_as<const COUNTED: bool>(s: &mut Shared, cpu: Option<usize>, mut live: Bo
     }
     // After the looks, in each case.
     let looked = |s: &mut Shared, live: &mut Live| {
-        if COUNTED && live.cell.quota.cpu_ns != u64::MAX {
+        if !COUNTED {
+            return;
+        }
+        if live.cell.quota.cpu_ns != u64::MAX {
             let ticks = Counter.cycles().wrapping_sub(start);
             live.cpu_ticks = live.cpu_ticks.wrapping_add(ticks);
         }
-        if COUNTED && let Some(cpu) = cpu {
+        if let Some(cpu) = cpu {
             charge_if_shared(s, cpu, id);
         }
     };
