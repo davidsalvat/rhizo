@@ -38,6 +38,10 @@
 //!   argument, and only then has each socket connect, or send its first
 //!   datagram, to 192.0.2.1 until refused, and prints `reached N`.
 //!
+//! With `shares ALL SOME`, it takes ALL MiB and prints `filled`; once it has
+//! the file `/go`, writes the first SOME of them again, prints `wrote SOME`
+//! and `exhausted`, and keeps them (copies of it write what they share).
+//!
 //! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
 //! as long as which the server keeps its side of others open, prints `keeps`
 //! and sleeps. With `closes PORT IP TAG`, it opens 100 of those others,
@@ -341,6 +345,16 @@ fn main() -> i32 {
     }
     if arg(1) == Some(b"wait") {
         wait_for(c"/go");
+    }
+    if arg(1) == Some(b"shares") {
+        let mib = |n| arg(n).map_or(0, number) << 20;
+        let p = syscall(nr::MMAP, [0, mib(2), 3, 0x22, usize::MAX, 0]);
+        check(p > 0, "mmap");
+        touch(p as usize, mib(2));
+        print(b"filled\n");
+        wait_for(c"/go");
+        touch(p as usize, mib(3));
+        return hold(b"wrote", mib(3) >> 20);
     }
     if arg(1) == Some(b"pipes") {
         return hold(b"pipes", pipes());

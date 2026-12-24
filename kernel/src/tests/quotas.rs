@@ -471,8 +471,8 @@ fn copies_that_write_what_they_share_leave_memory_free() {
         // Even, as the cell writes pages of 2 MiB.
         let mib = |of: u64| alloc::format!("{}", (free * of / 1000) & !1);
         let (all, some, new) = (mib(460), mib(170), mib(100));
-        let args: [&[u8]; 3] = [b"some", all.as_bytes(), some.as_bytes()];
-        let source = spawn(&mut host, "ballast", &args);
+        let args: [&[u8]; 3] = [b"shares", all.as_bytes(), some.as_bytes()];
+        let source = spawn(&mut host, "hog", &args);
         host.run(|h| h.output(source) == Some(b"filled\n"));
         let mut holders = alloc::vec![source];
         if template {
@@ -487,7 +487,8 @@ fn copies_that_write_what_they_share_leave_memory_free() {
         for (n, &id) in holders[..3].iter().enumerate() {
             assert!(host.write_file(id, b"/go", b""));
             host.run(|h| {
-                h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"wrote\n"))
+                h.finished(id).is_some()
+                    || h.output(id).is_some_and(|o| o.ends_with(b"exhausted\n"))
             });
             let left = free_for_cells() >> 20;
             let ended = host.finished(id).is_some();

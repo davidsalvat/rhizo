@@ -15,9 +15,7 @@
 //! with `churn`, argument 2 MiB (default 8) every 50 ms, for ever (design
 //! D3 of `report-what-stays-free`). With `more` as argument 3, once it
 //! has read its pages back it asks for 1 MiB and prints `refused` if it
-//! gets `ENOMEM` (change `finite-default-limits`). With `some` it waits
-//! until `/go` is there, writes its first argument 3 MiB again, prints
-//! `wrote` and sleeps an hour.
+//! gets `ENOMEM` (change `finite-default-limits`).
 #![no_std]
 #![no_main]
 
@@ -37,11 +35,6 @@ fn until_there(path: &[u8]) {
     }
 }
 
-/// The number `digits` spell.
-fn number(digits: &[u8]) -> usize {
-    digits.iter().fold(0, |n, &d| n * 10 + (d - b'0') as usize)
-}
-
 fn main() -> i32 {
     if arg(1) == Some(b"beat") {
         // A heartbeat: a page mapped, written and unmapped every 200 ms.
@@ -57,7 +50,9 @@ fn main() -> i32 {
             sleep_ns(200_000_000);
         }
     }
-    let mib = arg(2).map_or(8, number);
+    let mib = arg(2).map_or(8, |a| {
+        a.iter().fold(0, |n, &d| n * 10 + (d - b'0') as usize)
+    });
     let size = mib << 20;
     if arg(1) == Some(b"churn") {
         // Memory taken and given back again and again, a busy cell's.
@@ -101,15 +96,6 @@ fn main() -> i32 {
         }
         print(b"checked\n");
         return 0;
-    }
-    if mode == b"some" {
-        until_there(b"/go\0");
-        for page in 0..arg(3).map_or(0, number) * 256 {
-            // SAFETY: inside the mapping.
-            unsafe { words.add(page * 512).write_volatile(0) };
-        }
-        print(b"wrote\n");
-        sleep_ns(3_600_000_000_000);
     }
     if mode == b"half" {
         for at in (p as usize..p as usize + size).step_by(2 << 20) {
