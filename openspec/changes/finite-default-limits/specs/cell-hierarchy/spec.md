@@ -1,0 +1,45 @@
+# Delta: cell-hierarchy
+
+## ADDED Requirements
+
+### Requirement: Cells without a memory limit leave memory free
+Where the host turns the rule on at boot, the kernel SHALL refuse memory to
+a cell without a memory limit when it would then hold more than three times
+the memory left free for cells, not counting what is set aside for cells
+with a limit. The refusal SHALL be the one the cell gets when the machine is
+full. The rule SHALL set nothing aside. Without the option there SHALL be no
+such rule.
+
+#### Scenario: One cell takes all it can
+- **WHEN** a cell without a memory limit takes memory until refused
+- **THEN** it holds at most 75 % of what was free for cells, and a new cell runs to its end beside it
+
+#### Scenario: Several do
+- **WHEN** four cells without a memory limit, one after another, take memory until refused
+- **THEN** a new cell still runs to its end
+
+### Requirement: Copies under the rule for cells without a limit
+What a copy shares with its source SHALL count as held by the copy, also
+when it writes it. This SHALL hold for copies of a cell and for cells made
+from a template.
+
+#### Scenario: Copies write what they share
+- **WHEN** copies of a cell without a memory limit write the pages they share with it, one after another
+- **THEN** a copy is refused a page once what is left free is a third of what it holds, and a new cell still runs
+
+#### Scenario: Copies set nothing aside
+- **WHEN** a cell at the most the rule lets it hold is forked three times
+- **THEN** the three copies run
+
+### Requirement: Coming back under the rule for cells without a limit
+The rule SHALL NOT keep the kernel from ending, suspending, resuming or
+copying a cell. A cell that comes back holding more than the rule allows
+SHALL keep all it had and get no more.
+
+#### Scenario: Suspended at the most it may hold
+- **WHEN** a cell at the most the rule lets it hold is suspended, resumed and forked
+- **THEN** each succeeds and every page reads as before
+
+#### Scenario: Back with more than the rule allows
+- **WHEN** a file whose cell holds more than the rule allows in this VM is loaded and resumed
+- **THEN** the cell reads all its pages and is refused more
