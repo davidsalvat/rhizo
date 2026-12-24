@@ -2,7 +2,7 @@
 //! to D3 of `add-cell-hierarchy`): where each cell goes when it is made,
 //! its domain and its number there, and what its end does to its subtree.
 
-use super::shares::{Joins, Ready, To};
+use super::shares::{Joins, To};
 use super::*;
 use alloc::string::String;
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Tree};
