@@ -253,10 +253,12 @@ pub fn fp_load(state: &FpState) {
     }
     if FXSAVE_LEAK.load(Ordering::Relaxed) {
         // SAFETY: CR0.TS is clear and x87 enabled; `fnclex` drops pending
-        // exceptions so `fild` cannot raise one, `emms` empties the x87
-        // stack so its push cannot overflow, and `FP_SCRUB` is a kernel
-        // static, always mapped. Only x87 state changes, and `FXRSTOR`
-        // below replaces all of it but the pointers.
+        // exceptions and comes first: with CR0.NE, `emms` or `fild` before
+        // it would raise, in the kernel, an error the previous cell left
+        // pending. `emms` empties the x87 stack so the push of `fild`
+        // cannot overflow, and `FP_SCRUB` is a kernel static, always
+        // mapped. Only x87 state changes, and `FXRSTOR` below replaces all
+        // of it but the pointers.
         unsafe {
             asm!(
                 "fnclex",
@@ -276,12 +278,10 @@ pub fn fp_load(state: &FpState) {
     }
 }
 
-/// Enables SSE for cells (and for the save and load above), SMEP and SMAP,
-/// and PCIDs when the CPU has them; returns the highest tag cells may use
-/// (4095), or 0 without PCIDs (every switch flushes). Call once, on the
-/// boot CPU, before the others start.
+/// Enables UMIP, SMEP and SMAP, and PCIDs when the CPU has them; returns
+/// the highest tag cells may use (4095), or 0 without PCIDs (every switch
+/// flushes). Call once, on the boot CPU, before the others start.
 pub fn init_tags() -> u16 {
-    enable_sse();
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);
     init_cpu_features();
@@ -293,53 +293,44 @@ pub fn init_tags() -> u16 {
     4095
 }
 
-/// Sets up a secondary CPU like [`init_tags`] did the boot CPU: SSE, SMEP
+/// Sets up a secondary CPU like [`init_tags`] did the boot CPU: UMIP, SMEP
 /// and SMAP, and PCIDs if the boot CPU uses them.
 pub fn init_cpu() {
-    enable_sse();
     enable_user_guards();
     if PCID.load(Ordering::Relaxed) {
         enable_pcid();
     }
 }
 
-fn enable_sse() {
-    // SAFETY: CR0.MP set, CR0.EM clear, CR4.OSFXSR and OSXMMEXCPT set: SSE
-    // works with FXSAVE support. The kernel is built without SSE.
-    unsafe {
-        asm!(
-            "mov {t}, cr0",
-            "and {t}, {em}",
-            "or {t}, 2",
-            "mov cr0, {t}",
-            "mov {t}, cr4",
-            "or {t}, {sse}",
-            "mov cr4, {t}",
-            t = out(reg) _,
-            em = const !(1u64 << 2),
-            sse = const (1u64 << 9) | (1u64 << 10),
-            options(nostack)
-        );
-    }
-}
-
-/// CR4.SMEP (bit 20) and CR4.SMAP (bit 21), for the features CPUID lists.
+/// CR4.UMIP (bit 11), CR4.SMEP (bit 20) and CR4.SMAP (bit 21), for the
+/// features CPUID lists.
+const UMIP: u64 = 1 << 11;
 const SMEP: u64 = 1 << 20;
 const SMAP: u64 = 1 << 21;
 
-/// The CR4 guards this CPU has: SMEP (`CPUID.7.0:EBX[7]`) and SMAP
-/// (`EBX[20]`).
+/// The CR4 guards this CPU has: UMIP (`CPUID.7.0:ECX[2]`), SMEP (`EBX[7]`)
+/// and SMAP (`EBX[20]`).
 pub fn user_guards() -> u64 {
     if core::arch::x86_64::__cpuid(0).eax < 7 {
         return 0;
     }
-    let ebx = core::arch::x86_64::__cpuid_count(7, 0).ebx;
-    (if ebx & (1 << 7) != 0 { SMEP } else { 0 }) | (if ebx & (1 << 20) != 0 { SMAP } else { 0 })
+    let r = core::arch::x86_64::__cpuid_count(7, 0);
+    let has = |bit: bool, guard| if bit { guard } else { 0 };
+    has(r.ecx & (1 << 2) != 0, UMIP)
+        | has(r.ebx & (1 << 7) != 0, SMEP)
+        | has(r.ebx & (1 << 20) != 0, SMAP)
 }
 
-/// Turns on SMEP (ring 0 never executes a user page) and SMAP (ring 0 never
-/// reads or writes one) where the CPU has them (design D1 of
-/// `add-user-access-guards`).
+/// Whether the CPU has UMIP.
+#[cfg(feature = "ktest")]
+pub fn has_umip() -> bool {
+    user_guards() & UMIP != 0
+}
+
+/// Turns on SMEP (ring 0 never executes a user page), SMAP (ring 0 never
+/// reads or writes one; design D1 of `add-user-access-guards`) and UMIP
+/// (ring 3 reads neither the addresses of the kernel's descriptor tables
+/// nor which CPU it runs on; `own-cpu-state`) where the CPU has them.
 fn enable_user_guards() {
     let guards = user_guards();
     if guards == 0 {
@@ -349,7 +340,8 @@ fn enable_user_guards() {
     // address: cell memory is reached through the direct map, and the entry
     // code touches only per-CPU data, kernel stacks and the `Registers` in
     // the kernel heap. RFLAGS.AC, which would lift SMAP, is cleared on every
-    // entry from a cell (SFMASK for SYSCALL, `popfq` for exceptions).
+    // entry from a cell (SFMASK for SYSCALL, `popfq` for exceptions). UMIP
+    // is about ring 3 alone.
     unsafe {
         asm!(
             "mov {t}, cr4",
@@ -368,7 +360,7 @@ pub fn user_guards_on() -> u64 {
     let cr4: u64;
     // SAFETY: reading CR4 has no side effects.
     unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
-    cr4 & (SMEP | SMAP)
+    cr4 & (UMIP | SMEP | SMAP)
 }
 
 fn enable_pcid() {
@@ -510,15 +502,43 @@ fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
     let user_flags = (regs.flags & 0xdd5) | 0x202;
     let sysret =
         regs.pc < 0x0000_8000_0000_0000 && regs.gpr[2] == regs.pc && regs.gpr[10] == user_flags;
-    if other {
+    if other && segments_loaded() {
         clear_segments();
     }
-    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls || other {
+    // The last cell may have moved the FS base without a trace: loading null
+    // leaves FS as it was and clears the base on most CPUs. But every segment
+    // it can load starts at 0, so the base is what was written or 0, and a
+    // thread pointer of 0 needs no write (design D1 of
+    // `cheaper-register-reset`).
+    let moved = other && regs.tls != 0;
+    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls || moved {
         // SAFETY: the FS base is the cell's thread pointer; the kernel does
         // not use FS.
         unsafe { wrmsr(FS_BASE, regs.tls) };
     }
     sysret
+}
+
+/// Whether DS, ES, FS or GS holds anything but null. Reading them is nearly
+/// free; loading the four took 40 to 230 ns on the CPUs measured.
+#[inline(always)]
+fn segments_loaded() -> bool {
+    let (ds, es, fs, gs): (u32, u32, u32, u32);
+    // SAFETY: reading the selectors has no side effects.
+    unsafe {
+        asm!(
+            "mov {:e}, ds",
+            "mov {:e}, es",
+            "mov {:e}, fs",
+            "mov {:e}, gs",
+            out(reg) ds,
+            out(reg) es,
+            out(reg) fs,
+            out(reg) gs,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (ds | es | fs | gs) != 0
 }
 
 /// Loads null in DS, ES, FS and GS, which ring 3 can load and the entry

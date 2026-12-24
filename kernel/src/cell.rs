@@ -83,9 +83,9 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
-#[cfg(feature = "control")]
-pub use asks::wire_egress;
 use asks::{ASKED, asked};
+#[cfg(feature = "control")]
+pub use asks::{wire_egress, wire_limits, wire_modules};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 #[cfg(feature = "control")]
@@ -115,6 +115,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use views::set_last_view;
 use views::*;
 #[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use volumes::Binds;

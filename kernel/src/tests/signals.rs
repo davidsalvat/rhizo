@@ -63,6 +63,7 @@ fn part(arg: &[u8]) -> (Ending, alloc::string::String) {
 /// One part of the C program `name`, alone in its cell.
 fn part_of(name: &str, arg: &[u8]) -> (Ending, alloc::string::String) {
     let mut host = Host::new();
+    host.wait_unwatched();
     let id = spawn(&mut host, name, &[arg]);
     host.run(|h| h.finished(id).is_some());
     ended(&host, id)
@@ -1285,6 +1286,7 @@ fn syscall_fuzzer_with_handlers() {
 fn a_timer_wakes_a_cell_whose_threads_all_wait() {
     for arg in [&b""[..], b"blocked"] {
         let mut host = Host::new();
+        host.wait_unwatched();
         let args: &[&[u8]] = if arg.is_empty() {
             &[b"timer-threads"]
         } else {

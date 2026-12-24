@@ -23,6 +23,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_false_broker_gets_no_request),
     ktest_case!(a_silent_broker_ends_a_turn),
     ktest_case!(a_turn_waits_for_the_brokers_proof),
+    ktest_case!(a_turn_waits_for_the_cards_address),
+    ktest_case!(a_turn_without_an_address_ends),
+    ktest_case!(an_idle_session_uses_no_turns_wait),
+    ktest_case!(a_cell_waiting_for_an_address_suspends_at_once),
     ktest_case!(turns_nobody_answers_are_bounded),
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
@@ -203,6 +207,136 @@ fn a_turn_waits_for_the_brokers_proof() {
     assert_eq!(said.as_deref(), Some(b"open\n".as_slice()));
     assert_eq!(ended(&host, id), (Ending::Exit(0), expected));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A turn without an address": the card lost its
+/// lease as a cell sent the first turn of a link, before the connection
+/// to the broker or before the broker proved itself on it. The turn waits
+/// for the next lease and is answered.
+fn a_turn_waits_for_the_cards_address() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    for hold in [Host::hold_accel_link, Host::hold_accel_replies] {
+        let Some(id) = turn_without_address(&mut host, terms, hold) else {
+            arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
+            return;
+        };
+        host.run(|_| false);
+        assert_eq!(ended(&host, id), (Ending::Exit(0), expected.clone()));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "An address that does not come": the turn fails
+/// with `EIO` once its time is up, and the next one, with an address, is
+/// answered.
+fn a_turn_without_an_address_ends() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    // Less than a poll of the card takes: no lease comes in time.
+    Host::set_address_deadline(0);
+    let id = turn_without_address(&mut host, terms, Host::hold_accel_link);
+    if id.is_some() {
+        host.run(|_| false);
+    }
+    Host::set_address_deadline(120_000_000_000);
+    let Some(id) = id else {
+        arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
+        return;
+    };
+    let (_, out) = ended(&host, id);
+    assert!(out.starts_with("open\nerror 5\n"), "{out}");
+    opened_alone(&mut host, terms);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "An address lost before the turn": the card loses
+/// its lease under a session with no turn to answer, and a turn comes when
+/// nearly all the time one may wait has passed. It has all of it.
+fn an_idle_session_uses_no_turns_wait() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    const WAIT: u64 = 1_000_000_000;
+    let (mut host, terms) = fake_host();
+    let id = waiting_cell(&mut host, terms);
+    host.run(|h| h.output(id) == Some(b"ready\n"));
+    Host::set_address_deadline(WAIT);
+    Host::hold_address(true);
+    let lost = Host::lose_lease();
+    let start = now_ns();
+    host.run_until(start + WAIT * 9 / 10, |_| false);
+    go(&mut host, id);
+    host.run_until(start + WAIT * 11 / 10, |_| false);
+    Host::hold_address(false);
+    host.run(|_| false);
+    Host::set_address_deadline(120_000_000_000);
+    if !lost {
+        arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
+        return;
+    }
+    let (ending, out) = ended(&host, id);
+    assert!(out.starts_with("ready\ntokens "), "{out}");
+    assert_eq!(ending, Ending::Exit(0));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Suspended without an address": the broker has
+/// nothing of a session whose turn waits for an address, so its cell is
+/// suspended at once, and the turn is answered once it is back.
+fn a_cell_waiting_for_an_address_suspends_at_once() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    let id = mode_cell(&mut host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    pass(&mut host);
+    Host::hold_address(true);
+    go(&mut host, id);
+    pass(&mut host);
+    let start = now_ns();
+    let snapshot = host.suspend(id);
+    let took = now_ns() - start;
+    Host::hold_address(false);
+    let id = host
+        .resume(snapshot.expect("suspend"), Resume::Lazy, true, false)
+        .expect("resume");
+    host.run(|_| false);
+    // A save waits 5 s for what the broker owes.
+    assert!(took < 2_500_000_000, "suspended in {took} ns");
+    let after = expected.strip_prefix("open\n").expect("open first");
+    assert_eq!(ended(&host, id), (Ending::Exit(0), after.into()));
+    assert!(host.tree().is_empty());
+}
+
+/// An `accel opened` cell whose first turn meets a card that lost its
+/// lease: at the next poll, before the link does what `hold` kept it from.
+/// `None` if the card's address is not from a lease.
+fn turn_without_address(host: &mut Host, terms: AccelTerms, hold: fn(bool)) -> Option<u32> {
+    let id = mode_cell(host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    // No session has sent a turn: the link closes.
+    pass(host);
+    hold(true);
+    go(host, id);
+    pass(host);
+    let lost = Host::lose_lease();
+    hold(false);
+    if !lost {
+        host.run(|_| false);
+    }
+    lost.then_some(id)
 }
 
 /// Spec `accelerators`, "Fork without prefill": a cell with a 4,096-token

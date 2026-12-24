@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
+    ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
     ktest_case!(cells_run_on_every_cpu),
     ktest_case!(busy_cpus_do_not_starve_a_cell),
     ktest_case!(cells_in_parallel_stay_isolated),
@@ -158,6 +159,7 @@ fn idle_cpus_wake_only_for_deadlines() {
     use crate::prof::{self, Count};
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
     let mut host = Host::new();
+    host.wait_unwatched();
     let id = spawn(&mut host, "sleeper", &[b"300"]);
     let (w0, t0) = (prof::get(Count::IdleWakeups), now());
     host.run(|h| h.finished(id).is_some());
@@ -180,6 +182,7 @@ fn idle_cpus_wake_only_for_deadlines() {
 fn a_run_with_a_time_limit_ends_on_time() {
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
     let mut host = Host::new();
+    host.wait_unwatched();
     let ids: Vec<u32> = (0..crate::smp::count())
         .map(|_| spawn(&mut host, "sleeper", &[b"3600000"]))
         .collect();
@@ -208,6 +211,7 @@ fn a_run_with_a_time_limit_ends_on_time() {
 fn a_run_sees_a_cell_stop_on_another_cpu() {
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
     let mut host = Host::new();
+    host.wait_unwatched();
     for round in 0..50 {
         let id = spawn(&mut host, "idle", &[]);
         let t0 = now();
@@ -220,6 +224,26 @@ fn a_run_sees_a_cell_stop_on_another_cpu() {
             took < 1_000_000_000,
             "round {round}: the run ended {took} ns after it started"
         );
+        assert!(host.kill(id));
+    }
+}
+
+/// A run ends soon after its condition holds though no cell stops: the
+/// other CPUs each spin a cell, the boot CPU has none, and nothing wakes it
+/// (what tests rely on: `Host::wait_unwatched` says when they do not).
+fn a_run_sees_a_condition_that_wakes_nobody() {
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    let mut host = Host::new();
+    let spinners: Vec<u32> = (1..crate::smp::count())
+        .map(|_| spawn(&mut host, "spin", &[]))
+        .collect();
+    for round in 0..5 {
+        let t0 = now();
+        host.run_until(t0 + 5_000_000_000, |_| now() > t0 + 50_000_000);
+        let took = now() - t0;
+        assert!(took < 2_000_000_000, "round {round}: seen after {took} ns");
+    }
+    for id in spinners {
         assert!(host.kill(id));
     }
 }
