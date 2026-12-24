@@ -1986,8 +1986,11 @@ impl Snapshot {
     /// neither executable nor write-or-execute, none in a wipe range, and
     /// no frame of it shared (a fork or a volume may have taken one since
     /// the save). Only after [`give_back`](Self::give_back). Returns
-    /// whether it did; nothing changed otherwise, and each record is then
-    /// restored by [`restore_page`](Self::restore_page).
+    /// whether it did. Otherwise no page is mapped, the frames are counted
+    /// as before and every record is still to restore, even when the
+    /// frames are refused as one page or a table is short (change
+    /// `no-memory-is-not-a-hole`): each is then restored by
+    /// [`restore_page`](Self::restore_page).
     pub fn restore_run<F: EntryFormat>(
         &mut self,
         run: core::ops::Range<usize>,

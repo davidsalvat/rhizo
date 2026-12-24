@@ -107,7 +107,7 @@ fn connect(port: u16, ip: [u8; 4]) -> i32 {
     0
 }
 
-/// Mode `large`.
+/// Mode `rounds`: `k` pages a round, with `wipe` or not.
 fn rounds(k: usize, wipe: bool) -> i32 {
     const SIZE: usize = 4 << 20;
     const ROUNDS: u64 = 3;
