@@ -11,6 +11,7 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(e0pd_is_on_where_present),
     ktest_case!(pan_is_on),
     ktest_case!(a_cell_reads_the_counter),
+    ktest_case!(clearing_the_history_changes_no_cell),
 ];
 
 /// Where the CPU has FEAT_E0PD, `TCR_EL1.E0PD1` is set: cell accesses to
@@ -75,4 +76,56 @@ fn the_baseline_profile_hides_the_cpu_model() {
     assert_eq!(host, alloc::format!("midr {midr:x} \n"));
     let baseline = crate::tests::cpu_view(Name::Baseline).expect("the baseline is kept");
     assert_eq!(baseline, "midr 0 \n");
+}
+
+/// Cells make system calls, fault, check their registers, fork and take
+/// turns the same with the branch history cleared either way on every
+/// entry, on every CPU, and with it left alone (spec `isolation`, branch
+/// history cleared on entry). QEMU's emulated CPU needs no clearing, so
+/// it is forced.
+fn clearing_the_history_changes_no_cell() {
+    use super::speculation::force_history;
+    use rhizo_core::speculation::History;
+
+    /// On the CPU it runs on; returns its vector table.
+    fn force(loops: u64) -> u64 {
+        force_history(match loops {
+            NEEDED => None,
+            0 => Some(History::Instruction),
+            n => Some(History::Loop(n)),
+        });
+        let table: u64;
+        // SAFETY: reading VBAR_EL1 has no side effects.
+        unsafe { core::arch::asm!("mrs {}, vbar_el1", out(reg) table, options(nomem, nostack)) };
+        table
+    }
+    const NEEDED: u64 = u64::MAX;
+
+    let mut tables = alloc::vec::Vec::new();
+    for loops in [132, 0, NEEDED] {
+        let table = force(loops);
+        for cpu in 1..crate::smp::count() {
+            crate::smp::post(cpu, force, loops);
+            assert_eq!(crate::smp::join(cpu), table, "CPU {cpu}");
+        }
+        assert!(!tables.contains(&table), "each way has its own vectors");
+        tables.push(table);
+        for program in ["abi", "fault_null", "registers", "sleeper", "threads"] {
+            crate::tests::run_expected(program);
+        }
+        let mut host = crate::cell::Host::new();
+        let first = host
+            .spawn(crate::cell::test_image("forkme"), &[b"forkme"], true, true)
+            .expect("spawn");
+        while host.output(first) != Some(b"ready\n") {
+            host.step();
+        }
+        let forks = host.fork(first, 3).expect("fork");
+        host.run(|_| false);
+        for id in forks {
+            let f = host.finished(id).expect("ended");
+            assert_eq!(f.ending, crate::cell::Ending::Exit(0));
+            assert_eq!(f.output, b"own ok\n");
+        }
+    }
 }

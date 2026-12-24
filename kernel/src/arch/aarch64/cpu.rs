@@ -7,6 +7,8 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rhizo_core::exception::{self, Aarch64Exception};
 use rhizo_core::smp::MAX_CPUS;
+#[cfg(feature = "cells")]
+use rhizo_core::speculation::History;
 use rhizo_hal::{ExitStatus, PhysicalMemory, Power, Tlb};
 
 // Sixteen vectors of 0x80 bytes in a 2 KiB-aligned table. Exceptions taken
@@ -20,8 +22,15 @@ use rhizo_hal::{ExitStatus, PhysicalMemory, Power, Tlb};
 //   vector index (design decision D3, option B). The kernel stacks are
 //   this CPU's: `TPIDR_EL1` points at its `PerCpu`.
 //
+// Two more tables, for CPUs a cell's branch history follows into the kernel,
+// clear it before anything else (design D6 of `contain-speculation`; both
+// sequences are those of Arm's Spectre-BHB white paper): with `CLRBHB`
+// (`hint #22`), or with a loop of as many taken branches as the core
+// remembers. `clear_history` picks each CPU's.
+//
 // `Registers` layout: pc 0, sp 8, x0-x30 at 16 + 8n, tls 264, flags 272.
-// `PerCpu` layout: index 0, kernel sp 8, exception stack top 16.
+// `PerCpu` layout: index 0, kernel sp 8, exception stack top 16, history
+// loop 24.
 core::arch::global_asm!(
     r#"
     .macro RHIZO_VECTOR n
@@ -37,19 +46,48 @@ core::arch::global_asm!(
     b       rhizo_el0_trap
     .endm
 
-    .text
+    .macro RHIZO_EL0_VECTOR_CLRBHB n
+    .balign 0x80
+    stp     x0, x1, [sp, #16]
+    hint    #22
+    isb
+    mov     x0, #\n
+    b       rhizo_el0_trap
+    .endm
+
+    .macro RHIZO_EL0_VECTOR_LOOP n
+    .balign 0x80
+    stp     x0, x1, [sp, #16]
+    mrs     x0, tpidr_el1
+    ldr     x0, [x0, #24]
+1:  b       2f
+2:  subs    x0, x0, #1
+    b.ne    1b
+    dsb     sy
+    isb
+    mov     x0, #\n
+    b       rhizo_el0_trap
+    .endm
+
+    .macro RHIZO_VECTORS name, el0
     .balign 2048
-    .global rhizo_vectors
-rhizo_vectors:
+    .global \name
+\name:
     .irp n, 0,1,2,3,4,5,6,7
     RHIZO_VECTOR \n
     .endr
     .irp n, 8,9,10,11
-    RHIZO_EL0_VECTOR \n
+    \el0 \n
     .endr
     .irp n, 12,13,14,15
     RHIZO_VECTOR \n
     .endr
+    .endm
+
+    .text
+    RHIZO_VECTORS rhizo_vectors, RHIZO_EL0_VECTOR
+    RHIZO_VECTORS rhizo_vectors_clrbhb, RHIZO_EL0_VECTOR_CLRBHB
+    RHIZO_VECTORS rhizo_vectors_loop, RHIZO_EL0_VECTOR_LOOP
 
 rhizo_vector_common:
     mrs     x0, esr_el1
@@ -149,6 +187,8 @@ pub struct PerCpu {
     kernel_sp: AtomicU64,
     /// Top of this CPU's exception stack (`SP_EL1` when no cell runs).
     exception_stack: AtomicU64,
+    /// Turns of the loop in `rhizo_vectors_loop`.
+    history_loop: AtomicU64,
 }
 
 /// Per-CPU data of every CPU, by number.
@@ -158,8 +198,32 @@ static PERCPU: [PerCpu; MAX_CPUS] = [const {
         index: AtomicU64::new(0),
         kernel_sp: AtomicU64::new(0),
         exception_stack: AtomicU64::new(0),
+        history_loop: AtomicU64::new(1),
     }
 }; MAX_CPUS];
+
+/// Makes this CPU's entries from cells clear the branch history as
+/// `history` says. The next entry does.
+#[cfg(feature = "cells")]
+pub(super) fn clear_history(history: History) {
+    unsafe extern "C" {
+        static rhizo_vectors: u8;
+        static rhizo_vectors_clrbhb: u8;
+        static rhizo_vectors_loop: u8;
+    }
+    let table = match history {
+        History::Apart | History::Firmware => &raw const rhizo_vectors,
+        History::Instruction => &raw const rhizo_vectors_clrbhb,
+        History::Loop(turns) => {
+            PERCPU[index()].history_loop.store(turns, Ordering::Relaxed);
+            &raw const rhizo_vectors_loop
+        }
+    };
+    // SAFETY: each is a whole vector table, aligned to 2 KiB, that does the
+    // same but for the clearing; the loop's count, which the CPU itself
+    // reads, is stored above and is at least 1.
+    unsafe { asm!("msr vbar_el1, {}", "isb", in(reg) table, options(nostack)) };
+}
 
 /// The number of the CPU running this code.
 pub fn index() -> usize {

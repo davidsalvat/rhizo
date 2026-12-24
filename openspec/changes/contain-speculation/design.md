@@ -304,6 +304,13 @@ tests force the word and count clearings on each kind of return.
   Arm's loop, whose length is by core: 24 on Neoverse N1, 32 on N2 and V1,
   132 on V2. Cortex-A73 and A75 need a firmware call and are reported.
   Separate vectors, chosen at boot. An unknown core gets the longest loop.
+  *As built:* each CPU chooses for itself (cores of one machine may differ),
+  the loop's length is read from its per-CPU data, and the clearing runs
+  before the first branch that a cell's history could steer. Cortex-A65,
+  A65AE and Neoverse E1 need the firmware too, and are reported with the
+  other two. QEMU's emulated `max` is told by its identifier (implementer
+  0, which no hardware has) and gets no loop: it runs nothing
+  speculatively, and the instruction counts stay as they are.
   **CI cannot time it**: its AArch64 runners have no KVM, so it gives counts
   and nothing on what the loop costs.
 
