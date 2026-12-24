@@ -174,6 +174,18 @@ impl Lazy {
         let Some(i) = self.snapshot.find(addr).filter(|&i| self.pending[i]) else {
             return false;
         };
+        // A 2 MiB page a tracked save joined, whole if none of it is
+        // restored or dropped yet (design D1 of `smaller-diffs`).
+        if let Some(run) = self.snapshot.joined(i)
+            && self.pending[run.clone()].iter().all(|&p| p)
+            && self
+                .snapshot
+                .restore_run(run.clone(), pt, &mut DirectMap, frames)
+        {
+            self.left -= run.len();
+            self.pending[run].fill(false);
+            return true;
+        }
         if self
             .snapshot
             .restore_page(i, pt, &mut DirectMap, frames)

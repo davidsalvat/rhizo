@@ -35,7 +35,9 @@ impl Tlb for CellTlb<'_> {
         if let Some((gang, cpu)) = self.gang {
             gang.hold_others(cpu);
         }
-        CpuTlb.flush_pages(virt, count);
+        for i in 0..count {
+            CpuTlb.flush_page(virt + i * FRAME_SIZE);
+        }
         self.shrank = true;
     }
 }
@@ -410,9 +412,8 @@ fn clean_large_page(meter: &Meter) -> PageTable<Format> {
 }
 
 /// Design D1 of `smaller-diffs`, the meter of a cell with a limit, round
-/// after round: a clean 2 MiB page split by its first write, joined at
-/// the 32nd, forked, split by a copy (`cow-small-pages`), promoted, and
-/// torn down. After each step the meter counts what a walk of the cell's
+/// after round: a clean 2 MiB page split by its first write, written
+/// more, forked, copied page by page (`cow-small-pages`), and torn down. After each step the meter counts what a walk of the cell's
 /// tables holds, and it ends at zero. Then, a frame or none from its
 /// limit, the cell's first write to a clean 2 MiB page makes it writable
 /// whole, taking nothing.
@@ -438,21 +439,14 @@ pub fn meter_balances_through_splits() {
             write(&pt, &meter, MMAP_BASE + i * FRAME_SIZE);
             check("clean fault");
         }
-        assert_eq!(size_at(&pt, MMAP_BASE), PageSize::Large);
-        check("joined");
         let child = pt
             .fork_lower_half(&mut DirectMap, &mut cell_frames(&other))
             .expect("forked");
         check("forked");
-        write(&pt, &meter, MMAP_BASE + FRAME_SIZE);
-        assert_eq!(size_at(&pt, MMAP_BASE), PageSize::Small);
-        check("split by a copy");
-        for i in 2..12 {
+        for i in 0..12 {
             write(&pt, &meter, MMAP_BASE + i * FRAME_SIZE);
             check("copied");
         }
-        assert_eq!(size_at(&pt, MMAP_BASE), PageSize::Large);
-        check("promoted");
         child.destroy_lower_half(&mut DirectMap, &mut cell_frames(&other));
         check("the child gone");
         pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));

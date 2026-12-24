@@ -743,12 +743,9 @@ impl<F: EntryFormat> PageTable<F> {
             tlb.flush_page(virt & !(size.bytes() - 1));
             mem.write_u64(slot, new);
             frames.free_copied(page, size);
-        } else if level == 0 {
-            mem.write_u64(slot, writable);
-            count_clean::<F>(mem, frames, tlb, above, entry, virt);
-        } else if !(F::is_clean(entry) // `split_clean` leaves write-or-execute pages
-            && size == PageSize::Large
-            && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
+        } else if size == PageSize::Small
+            || !(F::is_clean(entry) // `split_clean` leaves write-or-execute pages
+                && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
         {
             mem.write_u64(slot, writable);
         }
@@ -1122,126 +1119,6 @@ fn split_clean<F: EntryFormat>(
     mem.write_u64(slot, 0);
     tlb.flush_page(virt & !(crate::LARGE_PAGE_SIZE - 1));
     mem.write_u64(slot, with_copies(F::table(table), 1));
-    true
-}
-
-/// The clean faults in a table [`split_clean`] made, at which the page is
-/// mapped whole again (design D1 of `smaller-diffs`, measured): a cell
-/// that writes this many of its 512 frames writes most of it.
-const JOIN: u64 = 32;
-const _: () = assert!(JOIN < COPIES_FULL);
-
-/// Counts the write fault just resolved on `entry`, if it was clean, in
-/// the last-level table that the entry at `above` points to, in that
-/// entry, and at the [`JOIN`]th maps the page whole again ([`join`]). A
-/// table that splits no page counts 0 and stays so: one test, the common
-/// case, and whether `entry` was clean only asked past it. The count shares its bits
-/// with [`split_large`]'s copies, so it only says when to look: [`join`]
-/// checks the table itself, and a table it refuses ([`COPIES_FULL`]) is
-/// never looked at again.
-#[inline(always)]
-fn count_clean<F: EntryFormat>(
-    mem: &mut impl PhysicalMemory,
-    frames: &mut impl Frames,
-    tlb: &mut impl Tlb,
-    above: u64,
-    entry: u64,
-    virt: u64,
-) {
-    let up = mem.read_u64(above);
-    if up & COPIES_MASK != 0 {
-        count_more::<F>(mem, frames, tlb, above, entry, virt, up);
-    }
-}
-
-/// [`count_clean`] of a table that counts: one more, or [`join`]; nothing
-/// for a full count, or for a fault on an entry that was not clean (a
-/// copy-on-write page no longer shared, in a table [`split_large`]
-/// made, whose count is its copies).
-#[cold]
-#[inline(never)]
-fn count_more<F: EntryFormat>(
-    mem: &mut impl PhysicalMemory,
-    frames: &mut impl Frames,
-    tlb: &mut impl Tlb,
-    above: u64,
-    entry: u64,
-    virt: u64,
-    up: u64,
-) {
-    let count = copies_in(up);
-    let next = match count + 1 >= JOIN {
-        _ if count == COPIES_FULL || !F::is_clean(entry) => return,
-        true if join::<F>(mem, frames, tlb, above, virt) => return,
-        true => COPIES_FULL,
-        false => count + 1,
-    };
-    mem.write_u64(above, with_copies(up, next));
-}
-
-/// An entry as [`join`] compares it: a clean entry as the writable entry
-/// it stands for, without the bits the hardware writes. Anything else is
-/// compared as it is, so a read-only entry without the clean mark stays
-/// read-only, and the copy-on-write and kept marks, permissions and
-/// attributes all count.
-#[inline(always)]
-fn joinable<F: EntryFormat>(e: u64) -> u64 {
-    let e = match F::is_clean(e) {
-        true => F::with_clean(F::with_leaf_writable(e, true), false),
-        false => e,
-    };
-    e & !F::HARDWARE_BITS
-}
-
-/// Whether the last-level `table` maps one 2 MiB page whole: its first
-/// entry is valid, writable once [`joinable`], and maps a frame aligned to
-/// 2 MiB, and entry `i` is the first plus `i` frames, compared as words.
-fn maps_one_page<F: EntryFormat>(mem: &impl PhysicalMemory, table: u64) -> Option<u64> {
-    let first = mem.read_u64(table);
-    let want = joinable::<F>(first);
-    let page = F::address(first);
-    if !F::is_valid(first) || !F::flags(want).is_writable() || page % crate::LARGE_PAGE_SIZE != 0 {
-        return None;
-    }
-    (1..ENTRIES)
-        .all(|i| joinable::<F>(mem.read_u64(table + i * 8)) == want + i * FRAME_SIZE)
-        .then_some(want)
-}
-
-/// Maps the page a table of [`split_clean`]'s splits whole again, writable
-/// and unmarked, in place of the table entry at `above` (design D1 of
-/// `smaller-diffs`), if the table is this hierarchy's own, maps one page
-/// whole ([`maps_one_page`]) and no frame of it is shared: the entry
-/// cleared, the 512 translations flushed, the large entry written, the
-/// table given back. Its frames stay as they are counted: a page split and
-/// held alone counts as the same page held whole. Unmarked, so the next
-/// diff holds the whole page: a page written is never taken for clean.
-#[cold]
-#[inline(never)]
-fn join<F: EntryFormat>(
-    mem: &mut impl PhysicalMemory,
-    frames: &mut impl Frames,
-    tlb: &mut impl Tlb,
-    above: u64,
-    virt: u64,
-) -> bool {
-    let up = mem.read_u64(above);
-    let table = F::address(up);
-    let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
-    if !F::table_writable(up) || frames.is_shared(table, PageSize::Small) {
-        return false;
-    }
-    let Some(want) = maps_one_page::<F>(mem, table) else {
-        return false;
-    };
-    let page = F::address(want);
-    if frames.is_shared_run(page, ENTRIES) {
-        return false;
-    }
-    mem.write_u64(above, 0);
-    tlb.flush_pages(base, ENTRIES);
-    mem.write_u64(above, F::leaf(page, PageSize::Large, F::flags(want)));
-    frames.free_table(page, table);
     true
 }
 

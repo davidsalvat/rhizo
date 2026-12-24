@@ -699,86 +699,9 @@ fn clean_large_pages_split<F: EntryFormat>() {
     }
 }
 
-/// At the `JOIN`th clean fault in it, a split page held alone is mapped
-/// whole again, writable and unmarked, on its own frames, and its table
-/// goes back. Bits the hardware sets on its own do not stop it; a frame
-/// made read-only does, for good.
-fn clean_large_pages_join<F: EntryFormat>() {
-    let mut w = World::<F>::new();
-    let pt = w.table();
-    let page = clean_big(&mut w, &pt);
-    let refs = w.frames.refs.len();
-    for i in 0..JOIN - 1 {
-        assert!(resolve(&mut w, &pt, BIG + i * 2 * FRAME_SIZE));
-        w.mem.write_u64(page + i * 2 * FRAME_SIZE, 1000 + i);
-    }
-    // The CPU sets accessed and dirty in some entries.
-    let slot = w.slot(&pt, BIG);
-    for i in [0, 7, 300] {
-        let e = w.mem.read_u64(slot + i * 8);
-        w.mem.write_u64(slot + i * 8, e | F::HARDWARE_BITS);
-    }
-    assert_eq!(
-        mapped(&w, &pt, BIG).1,
-        PageSize::Small,
-        "split until the last"
-    );
-    assert!(resolve(&mut w, &pt, BIG + 511 * FRAME_SIZE));
-    let (frame, size, flags, clean) = mapped(&w, &pt, BIG);
-    assert_eq!((frame, size), (page, PageSize::Large), "whole again");
-    assert!(
-        flags.is_writable() && !clean,
-        "writable, unmarked: {flags:?}"
-    );
-    assert_eq!(w.frames.refs.len(), refs + 511, "its frames only, no table");
-    for i in 0..ENTRIES {
-        let want = match i % 2 == 0 && i / 2 < JOIN - 1 {
-            true => 1000 + i / 2,
-            false => i,
-        };
-        assert_eq!(w.read(&pt, BIG + i * FRAME_SIZE), want, "frame {i}");
-    }
-    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
-    assert_eq!(w.frames.live(), 0);
-    // A frame made read-only (`mprotect`) is never joined, nor made
-    // writable: the table is not looked at again.
-    let mut w = World::<F>::new();
-    let pt = w.table();
-    clean_big(&mut w, &pt);
-    assert!(resolve(&mut w, &pt, BIG));
-    let slot = w.slot(&pt, BIG) + 100 * 8;
-    let clean = w.mem.read_u64(slot);
-    w.mem.write_u64(slot, F::with_clean(clean, false));
-    for i in 1..JOIN + 4 {
-        assert!(resolve(&mut w, &pt, BIG + i * FRAME_SIZE));
-        if i == JOIN {
-            w.mem.write_u64(slot, clean);
-        }
-    }
-    assert_eq!(mapped(&w, &pt, BIG).1, PageSize::Small, "never joined");
-    assert!(resolve(&mut w, &pt, BIG + 100 * FRAME_SIZE));
-    assert_eq!(mapped(&w, &pt, BIG).1, PageSize::Small);
-    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
-    assert_eq!(w.frames.live(), 0);
-    // Nor is a split page kept split (`keep_split`, change
-    // `wiped-parts-stay-split`).
-    let mut w = World::<F>::new();
-    let pt = w.table();
-    clean_big(&mut w, &pt);
-    assert!(resolve(&mut w, &pt, BIG));
-    pt.keep_split(&mut w.mem, &mut w.frames, &mut RecordingTlb::default(), BIG)
-        .unwrap();
-    for i in 1..JOIN + 4 {
-        assert!(resolve(&mut w, &pt, BIG + i * FRAME_SIZE));
-    }
-    assert_eq!(mapped(&w, &pt, BIG).1, PageSize::Small, "kept split");
-    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
-    assert_eq!(w.frames.live(), 0);
-}
-
 /// Design D1 of `smaller-diffs`, hostile: a split page clean-faulted once,
 /// forked, written by both sides so that each copies, then clean-faulted
-/// past `JOIN` by both. Neither hierarchy's mapping changes frame for an
+/// past 32 by both. Neither hierarchy's mapping changes frame for an
 /// address it did not write, each reads its own bytes, and every frame
 /// goes back.
 fn split_pages_through_forks<F: EntryFormat>() {
@@ -809,7 +732,7 @@ fn split_pages_through_forks<F: EntryFormat>() {
     };
     put(&mut w, 1, 1, 2001);
     put(&mut w, 0, 2, 1002);
-    for i in 3..JOIN + 8 {
+    for i in 3..40 {
         put(&mut w, 1, i, 2000 + i);
         put(&mut w, 0, i, 1000 + i);
     }
@@ -822,113 +745,13 @@ fn split_pages_through_forks<F: EntryFormat>() {
 #[test]
 fn split_clean_aarch64() {
     clean_large_pages_split::<Aarch64>();
-    clean_large_pages_join::<Aarch64>();
     split_pages_through_forks::<Aarch64>();
 }
 
 #[test]
 fn split_clean_x86_64() {
     clean_large_pages_split::<X86_64>();
-    clean_large_pages_join::<X86_64>();
     split_pages_through_forks::<X86_64>();
-}
-
-/// The entry-by-entry check [`maps_one_page`] stands for: every entry
-/// valid, mapping frame `i` of a 2 MiB page in order, with the first's
-/// permissions and marks once a clean entry reads as writable, and the
-/// first writable.
-fn maps_one_page_by_flags<F: EntryFormat>(entries: &[u64]) -> Option<u64> {
-    let key = |e: u64| {
-        let mut f = F::flags(e);
-        if F::is_clean(e) {
-            f = f | PageFlags::WRITABLE;
-        }
-        (F::is_valid(e), f, F::is_kept(e))
-    };
-    let page = F::address(entries[0]);
-    let first = key(entries[0]);
-    let ok = first.0
-        && first.1.is_writable()
-        && page % (2 << 20) == 0
-        && (0..ENTRIES).all(|i| {
-            let e = entries[i as usize];
-            F::address(e) == page + i * FRAME_SIZE && key(e) == first
-        });
-    ok.then(|| F::leaf(page, PageSize::Small, first.1))
-}
-
-/// Random tables near one page mapped whole: entries `leaf` made of a
-/// page's frames with a clean, writable or read-only state each, then one
-/// change to one entry (`near`): a bit flipped, a frame off, a mark, the
-/// hardware's bits.
-fn word_compare_agrees<F: EntryFormat>(
-    base: PageFlags,
-    states: &[u8],
-    near: Option<(usize, u8, u32)>,
-    page: u64,
-) {
-    let mut mem = FakePhysicalMemory::new();
-    let table = 1 << 30;
-    let mut entries = Vec::new();
-    for i in 0..ENTRIES {
-        let leaf = F::leaf(
-            page + i * FRAME_SIZE,
-            PageSize::Small,
-            base | PageFlags::WRITABLE,
-        );
-        let e = match states[i as usize % states.len()] % 3 {
-            0 => leaf,
-            1 => F::with_clean(F::with_leaf_writable(leaf, false), true),
-            _ => leaf | F::HARDWARE_BITS,
-        };
-        entries.push(e);
-    }
-    if let Some((at, how, bit)) = near {
-        let at = at % 512;
-        let e = entries[at];
-        entries[at] = match how % 7 {
-            0 => e ^ 1 << (bit % 64),
-            1 => e + FRAME_SIZE,
-            2 => F::with_cow(e, true),
-            3 => F::leaf(F::address(e), PageSize::Small, base | PageFlags::KEPT),
-            4 => F::with_clean(F::with_leaf_writable(e, false), false),
-            5 => F::with_leaf_executable(e, !F::flags(e).is_executable()),
-            _ => e | F::HARDWARE_BITS,
-        };
-    }
-    for (i, &e) in entries.iter().enumerate() {
-        mem.write_u64(table + i as u64 * 8, e);
-    }
-    let words = maps_one_page::<F>(&mem, table).map(|e| (F::address(e), F::flags(e)));
-    let flags = maps_one_page_by_flags::<F>(&entries).map(|e| (F::address(e), F::flags(e)));
-    // A bit no flag reads (an attribute or a bit of the address above the
-    // frame's) the word compare sees and the check by flags may not: the
-    // word compare refuses what the check accepts, never the reverse.
-    if words.is_some() {
-        assert_eq!(words, flags, "entries {entries:x?}");
-    }
-    if near.is_none_or(|(_, how, _)| how % 7 != 0) {
-        assert_eq!(words, flags, "entries {entries:x?}");
-    }
-}
-
-proptest! {
-    #[test]
-    fn the_word_compare_is_the_check_by_flags(
-        user in any::<bool>(),
-        nx in any::<bool>(),
-        states in proptest::collection::vec(any::<u8>(), 1..8),
-        near in proptest::option::of((any::<usize>(), any::<u8>(), any::<u32>())),
-        page in (1u64..64).prop_map(|p| p << 21),
-        misaligned in any::<bool>(),
-    ) {
-        let mut base = PageFlags::empty();
-        if user { base = base | PageFlags::USER; }
-        if nx { base = base | PageFlags::NO_EXECUTE; }
-        let page = page + u64::from(misaligned) * FRAME_SIZE;
-        word_compare_agrees::<X86_64>(base, &states, near, page);
-        word_compare_agrees::<Aarch64>(base, &states, near, page);
-    }
 }
 
 #[test]
