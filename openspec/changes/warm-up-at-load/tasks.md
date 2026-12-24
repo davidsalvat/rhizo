@@ -5,7 +5,7 @@
 - [x] 1.1 Module files of wheels: written, read and checked. Verify: host tests
   with a wheel changed, missing, added and out of order, a length past the end,
   and two files made from one lockfile that are equal
-- [ ] 1.2 `rhizo_build.py` installs from written wheels, with the two waits of
+- [x] 1.2 `rhizo_build.py` installs from written wheels, with the two waits of
   D2. Verify: the control step loads a module whose tree is the builder's
 - [ ] 1.3 `module load` as in D2 and D4. Verify: the control step loads one that
   works, one that ends after it printed the right `tree`, one whose import ends
