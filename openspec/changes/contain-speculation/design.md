@@ -311,8 +311,10 @@ tests force the word and count clearings on each kind of return.
   other two. QEMU's emulated `max` is told by its identifier (implementer
   0, which no hardware has) and gets no loop: it runs nothing
   speculatively, and the instruction counts stay as they are.
-  **CI cannot time it**: its AArch64 runners have no KVM, so it gives counts
-  and nothing on what the loop costs.
+  **CI cannot time the kernel's entry**: its AArch64 runners have no KVM.
+  The loop itself runs in user space too, and on their Neoverse N2 it took
+  25 ns at its length there (32), 9 of which an `ISB` takes alone; before a
+  Linux system call it added as much (205 to 230 ns).
 
 ### D7. CPU sets on whole cores (P7)
 
