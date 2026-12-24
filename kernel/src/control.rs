@@ -74,6 +74,16 @@ const KEPT_OUTPUT: usize = 1 << 20;
 /// of `keep-room-for-the-operator`).
 const OUTPUT_QUEUED: usize = TX_MAX / 2;
 const RECORDS_QUEUED: usize = TX_MAX / 8 * 5;
+/// Least a watcher is sent at a time if its cell printed as much, the headers
+/// of its frames counted: when the queue has no room for that much for
+/// everyone, cells take turns.
+const PART_MIN: usize = 4 << 10;
+/// Least room in the queue for more output: a part for all watchers of any
+/// cell.
+const ROOM_MIN: usize = WATCHERS * PART_MIN;
+/// More than the header and fixed fields of an `output` frame and a whole
+/// `ended` frame take.
+const FRAMES: usize = 64;
 /// Longest the kernel waits for its frames to leave (`link::finish`): its
 /// last ones before the power off, and a save's record before the save.
 const FINISH_NS: u64 = 1_000_000_000;
@@ -157,6 +167,9 @@ struct Server {
     ended: Vec<u32>,
     /// Every module child up to this kernel cell is in the table.
     adopted: u32,
+    /// The cell whose turn it is to have its output sent, when there was no
+    /// room for all.
+    turn: u32,
     /// Some ended since [`end_waiting`](Self::end_waiting) and since
     /// [`forget`](Self::forget) looked.
     news: (bool, bool),
@@ -243,6 +256,7 @@ pub fn serve() {
         next: 1,
         ended: Vec::new(),
         adopted: 0,
+        turn: 0,
         news: (false, false),
         decoder: Decoder::new(),
         items: Vec::new(),
@@ -295,18 +309,17 @@ pub fn serve() {
         // Watched cells' output goes out as soon as they wait for something
         // (an agent's reply, then its read of the next line), else every
         // `OUTPUT_EVERY_NS` (design D3 of `add-interactive-chat`).
-        let watched: Vec<u32> = server
-            .cells
-            .iter()
-            .filter(|e| !e.watchers.is_empty())
-            .filter_map(|e| match e.place {
-                Place::Live(cell) => Some(cell),
-                _ => None,
-            })
-            .collect();
-        let watchers = server.watchers();
-        // Output that waited for room in the queue.
-        let left = (server.cells.iter()).any(|e| !e.watchers.is_empty() && !e.out.is_empty());
+        let mut watched: Vec<u32> = Vec::new();
+        // Whether output or an end waited for room in the queue.
+        let mut left = false;
+        for e in server.cells.iter().filter(|e| !e.watchers.is_empty()) {
+            match e.place {
+                Place::Live(cell) => watched.push(cell),
+                Place::Ended(_) => left = true,
+                _ => {}
+            }
+            left |= !e.out.is_empty();
+        }
         let flush_at = now + OUTPUT_EVERY_NS;
         let Server {
             host,
@@ -327,7 +340,7 @@ pub fn serve() {
                 || decoder.in_frame()
                 || crate::vsock::connection() != on
                 || h.has_finished()
-                || (share(watchers) > 0
+                || (room(OUTPUT_QUEUED) >= ROOM_MIN
                     && (((left || !watched.is_empty()) && now_ns() >= flush_at)
                         || watched.iter().any(|&cell| h.has_output(cell))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
@@ -1799,30 +1812,39 @@ impl Server {
             *row = self.ended[*row] as usize;
         }
         gone.sort_unstable();
-        for &id in &gone {
-            self.tell_end(id as u32);
-        }
+        // A row whose watchers do not know its end yet only loses its output.
+        gone.retain(|&id| match self.entry(id as u32) {
+            Ok(e) if !e.watchers.is_empty() => {
+                e.out = Vec::new();
+                self.news.1 = true;
+                false
+            }
+            _ => true,
+        });
         let kept = |id: &u32| gone.binary_search(&(*id as usize)).is_err();
         self.cells.retain(|e| kept(&e.id));
         self.ended.retain(kept);
     }
 
-    /// The watchers of every cell.
-    fn watchers(&self) -> usize {
-        self.cells.iter().map(|e| e.watchers.len()).sum()
-    }
-
-    /// Sends watched cells' new output, as much for each watcher as the
-    /// queue has room for, and tells them when their cell ended.
+    /// Sends watched cells' new output, an equal part of the room in the
+    /// queue for each watcher, and tells them when their cell ended. With too
+    /// little room for all, cells take turns.
     fn flush(&mut self) {
-        let share = share(self.watchers());
-        if share == 0 {
+        let mut room = room(OUTPUT_QUEUED);
+        let watchers: usize = self.cells.iter().map(|e| e.watchers.len()).sum();
+        if watchers == 0 || room < ROOM_MIN {
             return;
         }
-        let mut ended = Vec::new();
-        for entry in &mut self.cells {
+        let part = (room / watchers).max(PART_MIN);
+        let first = self.cells.partition_point(|e| e.id < self.turn);
+        for i in (first..self.cells.len()).chain(0..first) {
+            let entry = &mut self.cells[i];
             if entry.watchers.is_empty() {
                 continue;
+            }
+            if part * entry.watchers.len() > room {
+                self.turn = entry.id;
+                return;
             }
             // What waits here goes first; the rest waits in the cell's own
             // capture, which is bounded.
@@ -1832,22 +1854,22 @@ impl Server {
             {
                 entry.out = new;
             }
-            let rest = entry.out.split_off(share.min(entry.out.len()));
-            for data in core::mem::replace(&mut entry.out, rest).chunks(MAX_OUTPUT) {
+            if !entry.out.is_empty() {
+                let n = entry.out.len().min(part - FRAMES).min(MAX_OUTPUT);
+                let rest = entry.out.split_off(n);
                 let message = Message::Output {
                     cell: entry.id,
-                    data: data.to_vec(),
+                    data: core::mem::replace(&mut entry.out, rest),
                 };
                 for &w in &entry.watchers {
                     send(w, &message);
                 }
+                room -= (n + FRAMES) * entry.watchers.len();
             }
-            if entry.out.is_empty() && matches!(entry.place, Place::Ended(_)) {
-                ended.push(entry.id);
+            if entry.out.is_empty() {
+                let id = entry.id;
+                self.tell_end(id);
             }
-        }
-        for id in ended {
-            self.tell_end(id);
         }
     }
 
@@ -1868,11 +1890,6 @@ impl Server {
             }
         }
     }
-}
-
-/// How many bytes of output each of `watchers` may be sent now.
-fn share(watchers: usize) -> usize {
-    room(OUTPUT_QUEUED) / watchers.max(1)
 }
 
 /// How many bytes may go into the queue to the host before `most` wait
