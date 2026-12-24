@@ -116,6 +116,8 @@ pub use pages::*;
 pub use pause::*;
 pub use publish::*;
 use sched::*;
+#[cfg(feature = "ktest")]
+pub use services::captured;
 use services::*;
 #[cfg(any(feature = "control", feature = "ktest"))]
 pub use signals::Posted;
