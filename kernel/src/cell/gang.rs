@@ -408,7 +408,7 @@ impl GangCell {
             let threads = &self.live.cell.threads;
             let spare = threads
                 .iter()
-                .filter(|t| t.wait == Wait::Ready && !busy.contains(&t.tid))
+                .filter(|t| t.wait.is_ready() && !busy.contains(&t.tid))
                 .count() as u32;
             (spare, threads.wake_at())
         };
