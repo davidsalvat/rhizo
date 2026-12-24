@@ -107,9 +107,10 @@ meanwhile. As there, cells run for at least as long as the part took.
 100 cells that compute, a 1 GiB cell would need 4 slices, one turn of the
 queue each: about 4 s. By parts it takes about 64 ms however many there are.
 
-**A cell ended by another cell** is not one of these. The only way is `SIGKILL`
-through a handle with the `signal` right: no request on the kernel endpoint
-ends a cell, and the `control` right gives none. Today the host ends the target
+**A cell ended by another cell** is not one of these. The only way is a signal,
+from an ancestor or through a handle with the `signal` right: no request on the
+kernel endpoint ends a cell. A signal the target can catch ends it in its own
+slice, by itself. `SIGKILL` does not wait for it. Today the host ends the target
 when it posts the notice (`post_notice`), all of it at once, and nobody pays. It
 will do the first 8 steps, charged to the target (D5), and put the rest back as
 an ending cell (D2). The 8 steps are for all the `SIGKILL`s of one turn

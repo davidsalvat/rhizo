@@ -35,7 +35,7 @@ what the operator kills SHALL be charged to no cell.
 - **THEN** the first domain gets no more CPU than its share, the freeing included
 
 #### Scenario: Children ended by a signal
-- **WHEN** the children do not exit, and their parent ends each with `SIGKILL` through its handle
+- **WHEN** the children do not exit, and their parent ends each with `SIGKILL`
 - **THEN** the first domain gets no more CPU than its share, the freeing included
 
 ### Requirement: An ending cell counts until its memory is free
