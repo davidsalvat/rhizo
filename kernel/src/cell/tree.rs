@@ -143,7 +143,8 @@ impl Host {
         let q = &mut cell.quota;
         (q.memory, q.cpu_ns, q.sockets) = (own.memory, own.cpu_ns, own.sockets);
         let q = cell.quota;
-        let more = child.frames.move_limit(q.frames());
+        let budget = self.module_frames(id);
+        let more = child.frames.move_limit(q.frames()) + child.frames.move_budget(budget);
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
@@ -157,10 +158,16 @@ impl Host {
         let id = child.cell.id;
         let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
         let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
-        let more = child.frames.move_limit(u64::MAX);
+        let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
         self.reshare_if_by_weight();
+    }
+
+    /// Frames left of cell `id`'s module budget, which its meter sets
+    /// aside beside its limit.
+    pub(super) fn module_frames(&self, id: u32) -> u64 {
+        self.tree.get().module_memory_left(id) / FRAME_SIZE
     }
 
     /// Whether cell `id` is a root of the tree.
@@ -223,16 +230,20 @@ impl Host {
     #[inline(never)]
     pub(super) fn copies_entered(&mut self, source: u32, copies: &mut [Box<Live>]) -> bool {
         let parent = self.tree.get().get(source).map_or(HOST, |n| n.parent());
-        if parent == HOST {
-            self.refresh_reserved();
-            return true;
-        }
         let mut more = 0;
         for copy in copies.iter_mut() {
-            if let Some(own) = self.tree.get().own(copy.cell.id) {
+            more += (copy.frames).move_budget(self.module_frames(copy.cell.id));
+            if parent != HOST
+                && let Some(own) = self.tree.get().own(copy.cell.id)
+            {
                 copy.cell.quota.memory = own.memory;
                 more += copy.frames.move_limit(copy.cell.quota.frames());
             }
+        }
+        if parent == HOST {
+            memory::RESERVE.add(more);
+            self.refresh_reserved();
+            return true;
         }
         more += self.sync(parent);
         memory::RESERVE.add(more);
@@ -287,21 +298,14 @@ impl Host {
             .get(id)
             .filter(|n| n.is_root())
             .map_or(Limits::ZERO, |n| n.limits().reservation());
-        // What its meter, or its suspension, sets aside now, and will.
-        let (used, limit) = match self.held_by(id) {
-            Some(used) => {
-                let meter = self.held_aside.iter().find(|h| h.0 == id);
-                (used, meter.map_or(u64::MAX, |(_, m)| m.limit()))
-            }
-            None => self
-                .with_live(id, |live| (live.frames.used(), live.frames.limit()))
-                .unwrap_or((0, u64::MAX)),
+        // Its old limit is whole already, in use or set aside for it, its
+        // modules and its children; without one, only what it uses is.
+        let used = match self.held_by(id) {
+            Some(used) => used,
+            None => (self.with_live(id, |live| live.frames.used())).unwrap_or(0),
         };
-        let held = |limit: u64| match limit < Quota::NONE.frames() {
-            true => limit.saturating_sub(used),
-            false => 0,
-        };
-        let more = held(new.memory / FRAME_SIZE).saturating_sub(held(limit));
+        let has = used.max(old.memory / FRAME_SIZE);
+        let more = (new.memory / FRAME_SIZE).saturating_sub(has);
         // A root without a memory limit leaves the count of those as it
         // takes its reservation.
         let was = self.tree.get().get(id).is_some_and(|n| n.is_root()) && old == Limits::ZERO;
@@ -694,6 +698,7 @@ impl Host {
             return 0;
         };
         let (pid, domain) = (n.pid(), n.domain());
+        let budget = self.module_frames(id);
         let apply = |cell: &mut Cell| {
             (cell.pid, cell.domain) = (pid, domain);
             let q = &mut cell.quota;
@@ -707,10 +712,10 @@ impl Host {
             s.resized = true;
             let (used, limit) = (s.frames, own.memory / FRAME_SIZE);
             return match self.held_aside.iter().find(|h| h.0 == id) {
-                Some((_, meter)) => meter.move_limit(limit),
+                Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
                 None if limit < Quota::NONE.frames() => {
                     let meter = Meter::new(used, u64::MAX);
-                    let more = meter.move_limit(limit);
+                    let more = meter.move_limit(limit) + meter.move_budget(budget);
                     self.held_aside.push((id, meter));
                     more
                 }
@@ -728,7 +733,7 @@ impl Host {
                 let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
                 live.frames.expect(ahead);
             }
-            let more = live.frames.move_limit(q.frames());
+            let more = live.frames.move_limit(q.frames()) + live.frames.move_budget(budget);
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
             if has_policies() {
                 let left = live.fs.sockets_left();

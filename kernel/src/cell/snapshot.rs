@@ -165,7 +165,9 @@ impl Host {
         });
         self.end(live, Ending::Suspended);
         if limit < Quota::NONE.frames() {
-            self.held_aside.push((id, Meter::new(used, limit)));
+            let meter = Meter::new(used, limit);
+            memory::RESERVE.add(meter.move_budget(self.module_frames(id)));
+            self.held_aside.push((id, meter));
         }
         Some(snapshot)
     }
@@ -447,6 +449,7 @@ impl Host {
             live.frames.bring(rhizo_abi::files_hold(&live.fs));
         }
         if live.frames.limit() < Quota::NONE.frames() {
+            memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
             live.frames.expect(lazy.needs());
         }
         // Not `then_some`, which copies it once more.

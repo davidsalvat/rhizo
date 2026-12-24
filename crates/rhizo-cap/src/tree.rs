@@ -963,6 +963,17 @@ impl Tree {
         budget.left(self.modules_used(id))
     }
 
+    /// Memory left of cell `id`'s module budget, which the kernel sets
+    /// aside for the modules to come (spec `cell-hierarchy`, reserved
+    /// roots).
+    #[inline]
+    pub fn module_memory_left(&self, id: u32) -> u64 {
+        match self.get(id).is_some_and(|n| n.moduled) {
+            true => self.modules_free(id).memory,
+            false => 0,
+        }
+    }
+
     /// Whether cell `id` is a module child or below one: its reservation
     /// comes from a module budget, so it never leaves it by promotion,
     /// which would take its charge out of limits that hold that budget
@@ -2205,7 +2216,9 @@ impl Tree {
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
-        if n.children > 0 && !limits.bounded() {
+        // As `set_modules`: no budget without limits to carve it from.
+        let budgeted = n.moduled && n.modules().budget() != modules::Budget::ZERO;
+        if (n.children > 0 || budgeted) && !limits.bounded() {
             return Err(Error::Unlimited);
         }
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
