@@ -257,6 +257,28 @@ fn under_a_slice() -> u64 {
 
 fn main() -> i32 {
     let kind = arg(1).unwrap_or_default();
+    for (name, len) in [
+        (&b"in-1"[..], 1u64),
+        (b"in-2", 2),
+        (b"in-8", 8),
+        (b"in-1024", 1024),
+    ] {
+        if kind == name {
+            // 16 MiB in calls of `len` pieces: the total, four times.
+            let at = map(0, 2 * LEN, READ_WRITE, 0);
+            for _ in 0..4 {
+                let t0 = now_ns();
+                let mut off = 0;
+                while off < 2 * LEN {
+                    timed(nr::GETRANDOM, [at + off, len << 14, 0, 0, 0, 0]);
+                    off += len << 14;
+                }
+                number(now_ns() - t0);
+                print(b" ");
+            }
+            return 0;
+        }
+    }
     if kind == b"under-a-slice" {
         number(under_a_slice());
         return 0;
