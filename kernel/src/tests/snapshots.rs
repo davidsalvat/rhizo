@@ -227,7 +227,7 @@ fn a_fork_short_of_frames_loses_no_page() {
 fn a_page_short_of_frames_is_restored_later() {
     let before = memory_balance();
     let mut host = Host::new();
-    let id = spawn(&mut host, "ballast", &[b"protect"]);
+    let id = spawn(&mut host, "rewrite", &[b"same"]);
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }

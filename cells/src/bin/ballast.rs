@@ -13,11 +13,7 @@
 //! half of each, then prints `checked`, yields, and exits. With `beat` as
 //! argument 1 it maps, writes and unmaps a page every 200 ms, for ever;
 //! with `churn`, argument 2 MiB (default 8) every 50 ms, for ever (design
-//! D3 of `report-what-stays-free`). With `protect` it asks three times for
-//! the permissions its first whole 2 MiB already have, a yield before each:
-//! for none of it, then for all of it twice, printing `short` where there
-//! was no memory and `ok` where there was; then it reads back every page as
-//! `all`.
+//! D3 of `report-what-stays-free`).
 #![no_std]
 #![no_main]
 
@@ -28,11 +24,6 @@ const AT_FDCWD: usize = -100isize as usize;
 const FACCESSAT: usize = 48;
 #[cfg(target_arch = "x86_64")]
 const FACCESSAT: usize = 269;
-#[cfg(target_arch = "aarch64")]
-const MPROTECT: usize = 226;
-#[cfg(target_arch = "x86_64")]
-const MPROTECT: usize = 10;
-const ENOMEM: isize = -12;
 
 /// Yields until `path` (ending in a zero byte) is there, with no bound
 /// of its own: the host's wait for the next line bounds it.
@@ -114,17 +105,6 @@ fn main() -> i32 {
         print(b"checked\n");
         yield_now();
         return 0;
-    }
-    if mode == b"protect" {
-        let at = (p as usize).next_multiple_of(2 << 20);
-        for len in [0, 2 << 20, 2 << 20] {
-            match syscall(MPROTECT, [at, len, 3, 0, 0, 0]) {
-                0 => print(b"ok\n"),
-                ENOMEM => print(b"short\n"),
-                _ => check(false, "mprotect"),
-            };
-            yield_now();
-        }
     }
     let pages = match mode {
         b"one" | b"first" => 1,
