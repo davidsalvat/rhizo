@@ -785,8 +785,8 @@ fn two_threads_write_one_clean_large_page() {
 
 /// `copies rounds` with `args`, saved with tracking at `filled` and after
 /// each of its three rounds, then resumed `how` (with a memory limit of
-/// `limit` MiB, if any, checked to count as much after each resume as
-/// before the suspend): for each round, whether the first 2 MiB was one
+/// `limit` MiB, if any, checked to count as much after each resume but
+/// the first as before the suspend): for each round, whether the first 2 MiB was one
 /// page when suspended, and the bytes of it written since the save before.
 fn rounds(host: &mut Host, args: &[&[u8]], how: Resume, limit: Option<u64>) -> Vec<(bool, u64)> {
     let crc = crate::arch::mem::crc32c;
@@ -826,12 +826,12 @@ fn rounds(host: &mut Host, args: &[&[u8]], how: Resume, limit: Option<u64>) -> V
         let since = (save > 1).then_some(save - 1);
         drop(snapshot.export_tracked(&DirectMap, crc, Some(save), since));
         id = host.resume(snapshot, how, true, false).expect("resume");
-        if limit.is_some() {
+        // From the second: its program's pages, shared until its first
+        // suspend, are its own from then on.
+        if limit.is_some() && save > 1 {
             let after = host.counted_frames(id).expect("live");
-            assert!(
-                after.abs_diff(before) <= 2,
-                "{before} then {after} ({how:?})"
-            );
+            let diff = after.abs_diff(before);
+            assert!(diff <= 2, "save {save}: {before} then {after} ({how:?})");
         }
     }
     host.run(|_| false);
