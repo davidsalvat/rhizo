@@ -52,26 +52,45 @@ pub fn bench(console: &mut impl Console) {
             "close",
             "writev",
         ] {
+            use rhizo_cap::{HOST, Spec};
+            let others = crate::smp::count() > 1;
             let mut host = Host::new();
             host.look_every(Some(1_000_000));
             let argv: [&[u8]; 2] = [b"longcall", kind.as_bytes()];
             let id = host
                 .spawn(test_image("longcall"), &argv, true, false)
                 .expect("spawn");
-            let (mut last, mut longest) = (None, 0);
+            let spec = Spec {
+                cpus: u64::from(others) << 1,
+                ..Spec::default()
+            };
+            host.place(id, HOST, spec, 0).expect("its CPU");
+            let (mut last, mut request) = (None, 0);
+            let mut turns = Vec::new();
+            let mut on = 0u64;
             host.run(|h| {
+                on |= 1 << crate::arch::cpu::index();
+                let asked = crate::cell::now_ns();
                 h.pending_pages(id);
                 let now = crate::cell::now_ns();
-                longest = longest.max(now - last.replace(now).unwrap_or(now));
+                request = request.max(now - asked);
+                turns.push((now - last.replace(now).unwrap_or(now)) / 1000);
                 h.finished(id).is_some()
             });
             let f = host.finished(id).expect("ended");
             let out = core::str::from_utf8(&f.output).unwrap_or("?").trim_end();
-            let _ = writeln!(
+            let most = turns.iter().max().copied().unwrap_or(0);
+            let _ = write!(
                 rhizo_hal::ConsoleWriter(console),
-                "long {out} waited {longest} {:?}",
+                "long {out} request {request} between {most} cell {:b} host {on:b} {:?}",
+                f.cpus,
                 f.ending
             );
+            if kind == "getrandom" {
+                let long: Vec<u64> = turns.iter().copied().filter(|&t| t > 1500).collect();
+                let _ = write!(rhizo_hal::ConsoleWriter(console), " turns {long:?}");
+            }
+            let _ = writeln!(rhizo_hal::ConsoleWriter(console));
         }
         return;
     }
