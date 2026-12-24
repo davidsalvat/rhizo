@@ -16,6 +16,10 @@ afterwards. Queueing a live cell SHALL need no memory.
 - **WHEN** the same cell has memory of its limit left
 - **THEN** both requests succeed, and a cell that promoted a child so can still take all its limit leaves it
 
+#### Scenario: Loud cells beside a full machine
+- **WHEN** other cells have printed until the kernel keeps no more of it, on a full machine, and a cell with memory of its limit left moves a child and promotes it
+- **THEN** both requests succeed
+
 ### Requirement: What the scheduler's tables take of the reserve
 What the tables hold SHALL follow the most cells there have been at once, not
 how often cells ask, and memory cells give back SHALL fill the reserve before

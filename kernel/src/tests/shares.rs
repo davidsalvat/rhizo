@@ -955,10 +955,14 @@ fn shares_without_memory_are_refused() {
     a_cell_moves_its_children_beside_a_full_machine();
     part("full");
     a_cell_with_nothing_left_is_refused();
+    part("loud");
+    loud_cells_leave_room_for_a_move();
     part("limit");
     a_limit_holds_after_a_move();
     part("end");
     a_parent_ends_beside_a_full_machine();
+    part("race");
+    children_that_end_during_a_move();
 }
 
 /// Plain roots in the tree beside a test's cells.
@@ -1089,6 +1093,107 @@ fn asker(host: &mut Host, role: &[u8], mib: u64) -> (u32, u32) {
 fn said(host: &mut Host, cell: u32, what: &str) -> bool {
     let out = host.output(cell).unwrap_or_default();
     core::str::from_utf8(out).is_ok_and(|o| o.contains(what))
+}
+
+/// Hostile: on a full machine, cells that print until the kernel keeps no
+/// more of it leave another owner's move and promotion their part of the
+/// reserve.
+fn loud_cells_leave_room_for_a_move() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000));
+    let owner = spawn(&mut host, "ballast", &[b"all", b"0", b"hold"]);
+    parent(&mut host, owner, 3);
+    let mut below = |cells| {
+        let id = spawn(&mut host, "ballast", &[b"all", b"0", b"hold"]);
+        let spec = child(4, 1 << 60, cells, u32::MAX);
+        host.adopt(id, owner, spec, Actor::Host).expect("placed");
+        id
+    };
+    let (to, moved) = (below(1), below(0));
+    // Memory for the loud cells to run in, given back below.
+    let room = spawn(&mut host, "ballast", &[b"all", b"6", b"hold"]);
+    host.run(|h| h.asleep(room));
+    host.crowd(CROWD);
+    let full = Full::new(true);
+    assert!(host.kill(room));
+    let loud: Vec<u32> = (0..12)
+        .map(|_| {
+            let mut files = rhizo_fs::Fs::new();
+            files
+                .put_file(b"/spill", &[b'x'; 64 << 10])
+                .expect("its file");
+            let argv: &[&[u8]] = &[b"spill", b"16", b"hold"];
+            let image = crate::cell::test_image("spill");
+            host.spawn_with_files(image, argv, files, true, false)
+                .expect("spawn spill")
+        })
+        .collect();
+    host.run(|h| loud.iter().all(|&id| h.asleep(id)));
+    let rest = Full::new(true);
+    assert!(
+        !memory::spare(256 << 10, 2),
+        "what they print fills its half of the reserve"
+    );
+    for to in [to, HOST] {
+        host.reparent(moved, to, Actor::Cell(owner))
+            .expect("with memory of its limit left");
+    }
+    rest.free();
+    full.free();
+    assert!(loud.into_iter().all(|id| host.kill(id)));
+    for cell in [owner, moved] {
+        host.kill_tree(cell, Actor::Host).expect("ended");
+    }
+    host.crowd(0);
+}
+
+/// Two parents end on another CPU while the host moves one of them: the
+/// room taken for the move is not spent on the children they leave, and
+/// each of these gets its own part of the CPUs.
+fn children_that_end_during_a_move() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000));
+    let top = spawn(&mut host, "spin", &[]);
+    parent(&mut host, top, 4);
+    let kept = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..child(1, 1 << 50, 0, u32::MAX)
+    };
+    let pairs = [(); 2].map(|()| {
+        let cell = super::handles::handles_in(&mut host, &[b"echo"]);
+        let spec = child(8, 1 << 55, 1, u32::MAX);
+        host.adopt(cell, top, spec, Actor::Host).expect("placed");
+        (cell, spinner_under(&mut host, cell, kept.clone()))
+    });
+    let mut looks = 0;
+    let end = now_ns() + 20_000_000_000;
+    host.run(|h| {
+        looks += 1;
+        if looks == 2 {
+            // The other CPUs run; both end at a line of input, and this one
+            // looks away until they have.
+            pairs.map(|(cell, _)| super::handles::go(h, cell));
+            let until = now_ns() + 300_000_000;
+            while now_ns() < until {
+                core::hint::spin_loop();
+            }
+            h.reparent(pairs[0].0, HOST, Actor::Host).expect("there");
+        }
+        let ran = pairs.map(|(_, kept)| h.charged_ns(kept).is_some_and(|ns| ns > 0));
+        looks > 2 && ran == [true; 2] || now_ns() > end
+    });
+    for (cell, kept) in pairs {
+        assert!(host.finished(cell).is_some(), "it ended");
+        assert!(host.tree().get(kept).is_some_and(|n| n.is_root()));
+        let charged = host.charged_ns(kept);
+        assert!(charged.is_some_and(|ns| ns > 0), "in its own domain");
+        assert!(host.kill(kept));
+    }
+    host.kill_tree(top, Actor::Host).expect("ended");
+    assert!(host.tree().is_empty());
 }
 
 /// A cell that promoted its child beside a full machine still takes all the
