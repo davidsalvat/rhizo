@@ -135,8 +135,12 @@ Those after it wait 10 ms at most until one's record leaves again, so the VM
 stands still for 1 s in all, not for 1 s a save. If the host's server ends, its
 connection does too, and the save is refused at once. The operator's are too:
 `rhizo save` says why, the cell stays suspended, and the save can be asked
-again. With a host that reads, it is one more wait for the device in a request
-that copies a whole cell; task 1.3 measures it.
+again. With a host that reads,
+the wait was 0.4 to 55 us in the median and 0.15 ms at most, for saves of 14 KB
+to 17 MB that took 9 ms to 5 s (CI, four VMMs). A cell's output queued before
+the save is waited for too: 2.3 MB took up to 47 ms, and the queue holds 4 MiB
+at most, so cells alone do not bring a save near 1 s while the host reads at
+that rate.
 
 **Can a client stop the operator's saves?** By reading the code, not for
 longer than the host does not read:

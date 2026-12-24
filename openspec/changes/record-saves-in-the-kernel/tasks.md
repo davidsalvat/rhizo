@@ -13,7 +13,7 @@
   control`: a save of each kind leaves one record whose size and CRC are those
   of the bytes received; a listener that closes halfway leaves two, and one
   that refuses says 0 bytes
-- [ ] 1.3 No record, no save (D7); verify `cargo test -p rhizo-control`: a
+- [x] 1.3 No record, no save (D7); verify `cargo test -p rhizo-control`: a
   full ring says it dropped the record; and `cargo xtask test --only control`
   over a vsock: with the host not reading and the channel's queue filled by a
   cell's output, a save is refused, its listener gets no connection, and the
@@ -36,5 +36,5 @@
 - [x] 2.3 `rhizo down` ends a VM of any protocol (D6), and a host test holds
   the version that cells write by hand to the crate's; verify `cargo test -p
   rhizo-cli -p rhizo-control`
-- [ ] 3.1 `docs/cell-hierarchy.md` and the command's help say what a scope
+- [x] 3.1 `docs/cell-hierarchy.md` and the command's help say what a scope
   gives with and without the right; verify `cargo xtask check`
