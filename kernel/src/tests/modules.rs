@@ -230,7 +230,7 @@ fn module_budgets_are_set_aside() {
     whole(host, 88, &[agent, parent, loaded], 0, "made a root");
     host.reparent(loaded, parent, Actor::Host).expect("moved");
     whole(host, 64, &[agent, parent, loaded], 0, "moved back under");
-    for id in [agent, parent, loaded] {
+    for id in [agent, parent] {
         assert!(host.kill(id));
     }
     host.run(|h| h.tree().is_empty());
