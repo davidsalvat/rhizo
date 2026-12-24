@@ -86,6 +86,9 @@ pub struct Binds<'a> {
     pub volume_refused: Option<(Vec<u8>, VolumeError)>,
     /// The names of the volumes that changed after the commit recorded.
     pub newer: Vec<Vec<u8>>,
+    /// The numbers the members of the bundle being loaded had: signals keep
+    /// these senders (design D11 of `add-signals`).
+    pub members: Vec<u32>,
 }
 
 /// Frames set aside for a volume, less those it holds by now, until this is

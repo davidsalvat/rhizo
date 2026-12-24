@@ -3156,11 +3156,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a suspended cell holds the host's signal, and the reply says so",
             "`signal 15 pending in suspended N until resumed`",
         )?;
+        let file = files.join("held.rhz").to_string_lossy().into_owned();
+        ok(&["save", &held, &file])?;
         ok(&["resume", &held])?;
         let out = ok(&["attach", &held])?;
         must(
             out.contains(&format!("cell {held} killed by signal 15")),
             "a held signal is delivered at the resume",
+            "`cell N killed by signal 15`",
+        )?;
+        let out = ok(&["load", &file])?;
+        let saved = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &saved])?;
+        let out = ok(&["attach", &saved])?;
+        must(
+            out.contains(&format!("cell {saved} killed by signal 15")),
+            "a held signal is in the file `rhizo save` writes",
             "`cell N killed by signal 15`",
         )?;
         let parent = detached(&[
@@ -3200,7 +3215,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "the suspended parent and its running child are killed",
             "a `killed` line for each",
         )?;
-        for c in [&handler, &plain, &held, &parent, &child] {
+        for c in [&handler, &plain, &held, &saved, &parent, &child] {
             ok(&["kill", c])?; // forget it
         }
         // A subtree of more cells than the audit ring holds records of
