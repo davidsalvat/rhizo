@@ -31,6 +31,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_session_the_broker_lost_goes_on),
     ktest_case!(a_turn_behind_a_lost_context_fails_once),
     ktest_case!(a_context_refused_is_put_back_again),
+    ktest_case!(a_context_past_one_frame_is_put_back),
+    ktest_case!(a_context_refused_half_way_goes_on_from_there),
     ktest_case!(copies_of_a_session_on_its_way_go_on),
     ktest_case!(a_copy_the_broker_refused_goes_on),
     ktest_case!(a_context_on_its_way_holds_no_suspend),
@@ -1285,7 +1287,12 @@ fn with_context(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> u32 {
 
 /// The last line of a cell whose session was never lost.
 fn never_lost(host: &mut Host, terms: AccelTerms) -> String {
-    let id = with_context(host, terms, b"resume");
+    never_lost_as(host, terms, b"resume")
+}
+
+/// The same of a cell in `mode`.
+fn never_lost_as(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> String {
+    let id = with_context(host, terms, mode);
     go(host, id);
     host.run(|_| false);
     last_line(host, id)
@@ -1385,6 +1392,57 @@ fn a_context_refused_is_put_back_again() {
     let id = half_back(&mut host, terms);
     Host::drop_accel_sessions();
     all_go_on(&mut host, &[id], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// [`fake_host`]'s, for contexts of some megabytes.
+fn roomy_host() -> (Host, AccelTerms) {
+    let (host, mut terms) = fake_host();
+    terms.budget.mem = 8 << 20;
+    (host, terms)
+}
+
+/// Spec `accelerators`, "A lost device's context", with more token ids than
+/// one frame holds: the link is lost, or the cell is suspended without its
+/// KV. The session goes on with its whole context.
+fn a_context_past_one_frame_is_put_back() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = roomy_host();
+    let expected = never_lost_as(&mut host, terms, b"huge");
+    let id = with_context(&mut host, terms, b"huge");
+    Host::cut_accel_link();
+    all_go_on(&mut host, &[id], &expected);
+
+    let id = with_context(&mut host, terms, b"huge");
+    let snapshot = host.suspend(id).expect("suspend");
+    let session = &snapshot.handles().sessions[0];
+    assert!(session.kv.is_empty(), "suspended with its KV");
+    assert!(4 * session.tokens.len() > rhizo_accel::frame::MAX_PAYLOAD);
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    all_go_on(&mut host, &[id], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// The broker refuses a later part of a context on its way back: the turn
+/// behind it fails, and the next one puts back what is missing, once.
+fn a_context_refused_half_way_goes_on_from_there() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = roomy_host();
+    let expected = never_lost_as(&mut host, terms, b"parts");
+    let id = with_context(&mut host, terms, b"parts");
+    Host::cut_accel_link();
+    Host::refuse_accel_part(true);
+    let before = Host::accel_reprefilled();
+    all_go_on(&mut host, &[id], &expected);
+    assert!(!Host::refuse_accel_part(false), "no part was refused");
+    let twice = Host::accel_reprefilled() - before;
+    assert_eq!(twice, 9 * 4096, "tokens the broker took again");
     assert!(host.tree().is_empty());
 }
 
