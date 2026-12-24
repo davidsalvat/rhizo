@@ -66,9 +66,11 @@ one. So delivery to a thread with `done` other than 0 sets its result to
 says.
 
 If another thread closes the descriptor and opens another file under the
-same number during the wait, the rest goes to the new file. Linux keeps the
-first one open. Calls made again already behave so today; this change does
-not alter it.
+same number during the wait, the rest goes to the new file. **That is a
+fault**: Linux keeps the first one open. Every call made again has it, before
+this change too, whether it moved bytes or not. Task 0.1 of
+`bound-long-calls` ends it: the close ends such calls, with their count or
+`EBADF`.
 
 **Small pipe writes stay whole.** A write of at most `PIPE_BUF` (4,096
 bytes) to a pipe waits for room for all of it, so it never has a count and
