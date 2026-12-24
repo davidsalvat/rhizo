@@ -223,7 +223,7 @@ fn main() -> ExitCode {
             Command::Approve { id, code } => approvals::approve(&dir, id, code.as_deref()),
             Command::Deny(id) => approvals::deny(&dir, id),
             Command::Policy { id, place } => policy(&mut Client::connect(&dir)?, id, &place),
-            Command::Scope { id, socket } => scope::serve(&dir, id, &socket),
+            Command::Scope { id, socket, save } => scope::serve(&dir, id, save, &socket),
             Command::Freeze(id) => {
                 let reply = Client::connect(&dir)?.call(&Request::Freeze(id))?;
                 println!("froze {id} into a template in {}", reply.timing());
@@ -666,9 +666,11 @@ fn snapshot_upgrade(input: &std::path::Path, output: &std::path::Path) -> Result
 /// `rhizo down`: asks the kernel to power off and waits for the server,
 /// which leaves only the console log in the state directory.
 fn cmd_down(dir: &Dir) -> Result<(), String> {
-    let mut client = Client::connect(dir)?;
     let t0 = Instant::now();
-    let reply = client.call(&Request::Shutdown).map_err(|e| {
+    let (info, reply) = Client::power_off(dir).map_err(|e| {
+        if !dir.state().exists() {
+            return e;
+        }
         format!(
             "the kernel did not answer the power off ({e}); its console log is in {}",
             dir.0.display()
@@ -688,15 +690,15 @@ fn cmd_down(dir: &Dir) -> Result<(), String> {
     if !gone(Duration::from_secs(10)) {
         // The VMM did not end with the kernel's power off: end it.
         let _ = std::process::Command::new("kill")
-            .arg(client.info.vmm_pid.to_string())
+            .arg(info.vmm_pid.to_string())
             .status();
         if !gone(Duration::from_secs(5)) {
             return Err("the VM did not stop".into());
         }
     }
     println!(
-        "rhizo is down: power off requested in {}, VM gone {} after the request",
-        reply.timing(),
+        "rhizo is down: power off requested{}, VM gone {} after the request",
+        reply.map_or(String::new(), |r| format!(" in {}", r.timing())),
         duration(t0.elapsed().as_nanos() as u64)
     );
     Ok(())
@@ -741,7 +743,7 @@ fn template(run: &args::Run) -> Result<Run, String> {
 /// The rule of the model endpoint `--egress model` names, as the guest
 /// reaches it: the one `--llm` gives, opened in the deny floor for the
 /// cell, else the one `rhizo up --model` gave.
-fn model_rule(client: &mut Client, llm: Option<&str>) -> Result<Option<Rule>, String> {
+fn model_rule(client: &Client, llm: Option<&str>) -> Result<Option<Rule>, String> {
     let Some(url) = llm else {
         return Ok(client.info.floor.as_ref().and_then(|f| f.model));
     };
@@ -1037,7 +1039,7 @@ fn send_load(
     bytes: Vec<u8>,
     template: bool,
     placement: Placement,
-    bind: Vec<(Vec<u8>, u32)>,
+    bind: Vec<rhizo_control::Bind>,
 ) -> Result<Reply, String> {
     send_bound_load(client, bytes, template, placement, (bind, Vec::new()))
 }
@@ -1049,7 +1051,7 @@ fn send_bound_load(
     bytes: Vec<u8>,
     template: bool,
     placement: Placement,
-    (bind, bind_accel): (Vec<(Vec<u8>, u32)>, Vec<rhizo_control::AccelGrant>),
+    (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
 ) -> Result<Reply, String> {
     let size = bytes.len() as u64;
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
@@ -1181,14 +1183,30 @@ fn load(
     (file, digest, bytes): (&std::path::Path, &str, Vec<u8>),
     template: bool,
     place: &tree::Place,
-    (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
+    (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
 ) -> Result<(), String> {
+    if !bind.is_empty() && client.protocol != rhizo_control::VERSION {
+        return Err(format!(
+            "the VM's kernel speaks control protocol {}, which gives a bound handle every right \
+             its file asks for: --bind needs protocol {}. {}",
+            client.protocol,
+            rhizo_control::VERSION,
+            client::UPGRADE
+        ));
+    }
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
     let (placement, asked) = held(placement, place);
-    let bind = bind
-        .into_iter()
-        .map(|(label, cell)| (label.into_bytes(), cell))
-        .collect();
+    let recorded = match bind.is_empty() {
+        true => None,
+        false => decoded(&bytes).map(|s| s.handles()),
+    };
+    let bound = bound_text(&bind, |label| {
+        let handles = &recorded.as_ref()?.handles;
+        let cell = |h: &&rhizo_snapshot::Handle| h.kind == rhizo_snapshot::HandleKind::Cell;
+        let mut of = handles.iter().filter(cell);
+        let handle = of.find(|h| h.label.as_bytes() == label)?;
+        Some(handle.rights.bits())
+    });
     let (n, crossed) = (bytes.len(), crc_of(&bytes));
     let over = match (place.memory, template) {
         (Some(limit), false) => past_limit(&bytes, limit),
@@ -1234,20 +1252,45 @@ fn load(
     if let Some(over) = over {
         println!("{over}");
     }
+    print!("{bound}");
     Ok(())
+}
+
+/// The cell's snapshot in `bytes`, of either architecture; `None` for a
+/// subtree's file, or one the kernel refuses.
+fn decoded(bytes: &[u8]) -> Option<rhizo_snapshot::Snapshot> {
+    use rhizo_cell::elf::Machine;
+    [Machine::Aarch64, Machine::X86_64]
+        .into_iter()
+        .find_map(|m| {
+            rhizo_snapshot::Snapshot::from_bytes(bytes.to_vec(), m, rhizo_snapshot::crc32c).ok()
+        })
+}
+
+/// A line for each of the bindings `bind`: the rights its handle gets, and
+/// those the file, which nobody vouches for, `asked` for under its label
+/// (design D2 of `bind-states-the-rights`).
+fn bound_text(bind: &[rhizo_control::Bind], asked: impl Fn(&[u8]) -> Option<u16>) -> String {
+    use rhizo_control::rights::text;
+    let line = |b: &rhizo_control::Bind| {
+        let asked = asked(&b.label).unwrap_or(0);
+        format!(
+            "{} on cell {}: {} (the file asked for {})\n",
+            shown(&b.label),
+            b.cell,
+            text(asked & b.rights),
+            text(asked)
+        )
+    };
+    bind.iter().map(line).collect()
 }
 
 /// What to say of a cell whose snapshot `bytes` hold more pages and files
 /// than its memory limit of `limit` bytes: resumed, it keeps them (spec
 /// `cell-hierarchy`, "What a restored cell counts").
 fn past_limit(bytes: &[u8], limit: u64) -> Option<String> {
-    use rhizo_cell::elf::Machine;
-    // A subtree's file is none of these: the kernel places it.
-    let snapshot = [Machine::Aarch64, Machine::X86_64]
-        .into_iter()
-        .find_map(|m| {
-            rhizo_snapshot::Snapshot::from_bytes(bytes.to_vec(), m, rhizo_snapshot::crc32c).ok()
-        })?;
+    // A subtree's file is none: the kernel places it.
+    let snapshot = decoded(bytes)?;
     let pages: u64 = (0..snapshot.pages())
         .map(|i| snapshot.page(i).size.bytes())
         .sum();
@@ -1264,25 +1307,7 @@ fn past_limit(bytes: &[u8], limit: u64) -> Option<String> {
 
 /// What a grant is on, its rights and its label, for people.
 fn grant_text(row: &rhizo_control::GrantInfo) -> String {
-    use rhizo_control::rights::*;
-    let names = [
-        ("observe", OBSERVE),
-        ("input", INPUT),
-        ("message", MESSAGE),
-        ("control", CONTROL),
-        ("signal", SIGNAL),
-        ("send", SEND),
-        ("receive", RECEIVE),
-        ("carry", CARRY),
-        ("infer", INFER),
-        ("compute", COMPUTE),
-        ("stats", STATS),
-    ];
-    let rights: Vec<&str> = names
-        .iter()
-        .filter(|(_, bit)| row.rights & bit != 0)
-        .map(|(name, _)| *name)
-        .collect();
+    let rights = rhizo_control::rights::text(row.rights);
     let (what, dir) = match row.object {
         rhizo_control::Held::Cell(c) => (format!("cell {c}"), "cell"),
         rhizo_control::Held::Endpoint(e) => (format!("channel {} end {}", e >> 1, e & 1), "chan"),
@@ -1293,7 +1318,7 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
         true => "(no label)".to_string(),
         false => format!("/run/rhizo/{dir}/{label}"),
     };
-    format!("{what} [{}] as {at}", rights.join(","))
+    format!("{what} [{rights}] as {at}")
 }
 
 /// Text a cell or a module chose, for the operator's terminal: characters
@@ -1518,6 +1543,29 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The rights a bound handle gets are those given that the file asks
+    /// for; what the file chose is shown as text.
+    #[test]
+    fn a_binding_shows_what_the_file_asked_for() {
+        use rhizo_control::{Bind, rights::*};
+        let shown = |label: &[u8], asked, rights| {
+            let bind = Bind {
+                label: label.to_vec(),
+                cell: 3,
+                rights,
+            };
+            super::bound_text(&[bind], |_| Some(asked))
+        };
+        assert_eq!(
+            shown(b"tools", OBSERVE | MESSAGE | CONTROL, OBSERVE | INPUT),
+            "tools on cell 3: observe (the file asked for observe,message,control)\n"
+        );
+        assert_eq!(
+            shown(b"a\x1b[2J", MESSAGE | 0xa000, MESSAGE),
+            "a\\u{1b}[2J on cell 3: message (the file asked for message,0xa000)\n"
+        );
+    }
+
     /// What `kill --signal` prints of its reply.
     #[test]
     fn kill_signal_names_what_it_reached() {
