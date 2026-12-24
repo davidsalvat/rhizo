@@ -126,7 +126,7 @@ impl Host {
             false => t.add_child(id, parent, spec, by, &|_| used),
         })?;
         let tree = self.tree.get();
-        let (Some(n), Some(own)) = (tree.get(id), tree.own(id)) else {
+        let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             unreachable!("just entered");
         };
         let (pid, domain) = (n.pid(), n.domain());
@@ -143,8 +143,8 @@ impl Host {
         let q = &mut cell.quota;
         (q.memory, q.cpu_ns, q.sockets) = (own.memory, own.cpu_ns, own.sockets);
         let q = cell.quota;
-        let budget = self.module_frames(id);
-        let more = child.frames.move_limit(q.frames()) + child.frames.move_budget(budget);
+        let more =
+            child.frames.move_limit(q.frames()) + child.frames.move_budget(budget / FRAME_SIZE);
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
@@ -167,7 +167,20 @@ impl Host {
     /// Frames left of cell `id`'s module budget, which its meter sets
     /// aside beside its limit.
     pub(super) fn module_frames(&self, id: u32) -> u64 {
-        self.tree.get().module_memory_left(id) / FRAME_SIZE
+        let tree = self.tree.get();
+        tree.own_with_modules(id).map_or(0, |o| o.1) / FRAME_SIZE
+    }
+
+    /// Frames each copy of root `id`, whose own limit is `memory`, holds
+    /// beside that limit: what `id` gave its modules and its children, as a
+    /// copy has neither. They are set aside from the admission of the copies
+    /// until their meters have them ([`copies_entered`](Self::copies_entered)):
+    /// nobody takes them while the copies are made. Nothing for other cells.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_holds(&self, id: u32, memory: u64) -> i64 {
+        let root = self.tree.get().get(id).filter(|n| n.is_root());
+        root.map_or(0, |n| (n.limits().memory - memory) / FRAME_SIZE) as i64
     }
 
     /// Whether cell `id` is a root of the tree.
@@ -221,7 +234,8 @@ impl Host {
 
     /// After copies of cell `source`, which has a memory limit, entered
     /// the tree (design D4): copies of a root are reserved roots the
-    /// kernel's reservations count; copies of a child are carved from its
+    /// kernel's reservations count, with what the source gave its children
+    /// back in their own limits; copies of a child are carved from its
     /// parent, which may then use that much less. Out of line: copies of
     /// cells without a memory limit never come here. A child's copies wipe
     /// their ranges now, within their own limits: without memory for that
@@ -232,12 +246,12 @@ impl Host {
         let parent = self.tree.get().get(source).map_or(HOST, |n| n.parent());
         let mut more = 0;
         for copy in copies.iter_mut() {
-            more += (copy.frames).move_budget(self.module_frames(copy.cell.id));
-            if parent != HOST
-                && let Some(own) = self.tree.get().own(copy.cell.id)
-            {
+            if let Some((own, budget)) = self.tree.get().own_with_modules(copy.cell.id) {
+                // A root's has held the rest since it was admitted.
+                more -= self.copy_holds(copy.cell.id, copy.cell.quota.memory);
                 copy.cell.quota.memory = own.memory;
                 more += copy.frames.move_limit(copy.cell.quota.frames());
+                more += copy.frames.move_budget(budget / FRAME_SIZE);
             }
         }
         if parent == HOST {
@@ -694,11 +708,12 @@ impl Host {
     /// the other cells of the same change return.
     #[must_use]
     fn sync(&mut self, id: u32) -> i64 {
-        let (Some(n), Some(own)) = (self.tree.get().get(id), self.tree.get().own(id)) else {
+        let tree = self.tree.get();
+        let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             return 0;
         };
         let (pid, domain) = (n.pid(), n.domain());
-        let budget = self.module_frames(id);
+        let budget = budget / FRAME_SIZE;
         let apply = |cell: &mut Cell| {
             (cell.pid, cell.domain) = (pid, domain);
             let q = &mut cell.quota;

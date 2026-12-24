@@ -64,6 +64,13 @@ fn agent_with_a_budget(host: &mut Host) -> (u32, u32) {
     assert!(host.freeze(echo));
     host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
+    // `lua` is the same with a limit its private copy does not fit in.
+    let least = Limits {
+        memory: 16 << 10,
+        ..MIN
+    };
+    host.load_module(echo, b"lua", b"", &[0; 64], false, Egress::None, least)
+        .expect("a module");
     (agent, echo)
 }
 
@@ -75,7 +82,7 @@ fn limit(mib: u64) -> Quota {
     }
 }
 
-/// A policy for `python` with a budget of two modules in `mib` MiB.
+/// A policy for `python` and `lua` with a budget of two modules in `mib` MiB.
 fn budget(mib: u64) -> Policy {
     let budget = Budget {
         children: 2,
@@ -83,7 +90,7 @@ fn budget(mib: u64) -> Policy {
         cpu_ns: u64::MAX,
         sockets: 8,
     };
-    let entries = [entry(b"python", b"3", None)];
+    let entries = [entry(b"python", b"3", None), entry(b"lua", b"", None)];
     Policy::new(budget, Approver::Host, &entries).expect("a policy")
 }
 
@@ -117,9 +124,23 @@ fn module_budgets_are_set_aside() {
         panic!("{added:?}, not two modules")
     };
     whole(host, 48, &[agent, one, two], 0, "two added");
+    let out = host.output(agent).expect("live");
+    assert!(
+        out.windows(11).any(|w| w == b"\nmissing 12"),
+        "one refused once it was in the tree"
+    );
     assert!(host.kill(one));
     host.run(|h| h.finished(one).is_some());
     whole(host, 48, &[agent, two], 0, "one ended");
+    let copy = host.fork(agent, 1).expect("a copy")[0];
+    whole(
+        host,
+        96,
+        &[agent, two, copy],
+        0,
+        "copied without its modules",
+    );
+    assert!(host.kill(copy));
     for mib in [24, 8] {
         host.set_modules(agent, budget(mib))
             .expect("another budget");
@@ -129,6 +150,20 @@ fn module_budgets_are_set_aside() {
         assert!(host.set_limits(agent, limit(mib), 4));
         whole(host, mib, &[agent, two], 0, "the limit changed");
     }
+    // Saved whole and loaded, the root has no budget; its limit is whole.
+    let mut members = host.suspend_tree(agent, Actor::Host).expect("suspended");
+    let bytes = host.bundle(&mut members).expect("a bundle");
+    for (_, snapshot) in &members {
+        crate::cell::close_parked(snapshot);
+        host.drop_snapshot(snapshot);
+    }
+    drop(members);
+    assert_eq!(memory::RESERVE.frames(), 0, "saved");
+    let loaded = (host.load_bundle(&bytes, &mut Default::default())).expect("loaded");
+    whole(host, 40, &loaded, 0, "loaded with a module");
+    let agent = loaded[0];
+    host.set_modules(agent, budget(8)).expect("a policy");
+    whole(host, 40, &loaded, 0, "given a budget again");
     assert!(host.kill(agent));
     host.run(|h| h.tree().get(agent).is_none());
     assert_eq!(memory::RESERVE.frames(), 0, "ended");
@@ -1846,7 +1881,12 @@ fn placed() {
         "the agent's policy holds its child's"
     );
     let other = idle(&mut host);
-    assert!(host.set_limits(other, limits, 4));
+    // Room for the child beside the agent's whole limit.
+    let beside = Quota {
+        memory: 32 * MIB,
+        ..limits
+    };
+    assert!(host.set_limits(other, beside, 4));
     assert_eq!(
         host.reparent(child, other, Actor::Host),
         Err(TreeError::Denied),

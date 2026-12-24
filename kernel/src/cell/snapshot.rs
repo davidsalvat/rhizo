@@ -415,6 +415,9 @@ impl Host {
             used = meter.used();
         }
         let mut live = self.new_live(cell, capture, echo, fs, used);
+        if live.frames.limit() < Quota::NONE.frames() {
+            memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
+        }
         if heap != 0 {
             live.frames.bring(heap);
             if back {
@@ -449,7 +452,6 @@ impl Host {
             live.frames.bring(rhizo_abi::files_hold(&live.fs));
         }
         if live.frames.limit() < Quota::NONE.frames() {
-            memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
             live.frames.expect(lazy.needs());
         }
         // Not `then_some`, which copies it once more.
@@ -481,6 +483,10 @@ impl Host {
         } = self.copies(id, n, true)?;
         if !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
+            if limited {
+                let own = children[0].cell.quota.memory;
+                memory::RESERVE.add(-self.copy_holds(id, own) * n as i64);
+            }
             for child in &children {
                 self.discard(child);
             }
@@ -524,6 +530,8 @@ impl Host {
                 // copy: out of its own) once they are in the tree.
                 parent.cell.quota.memory = u64::MAX;
                 wipe = false;
+            } else {
+                memory::RESERVE.add(self.copy_holds(id, memory) * n as i64);
             }
         }
         let pt = PageTable::<Format>::from_root(parent.cell.root);
@@ -532,6 +540,9 @@ impl Host {
         if let Some(lazy) = parent.demand.lazy.as_mut()
             && !lazy.finish(&pt, &parent.frames)
         {
+            if limited && wipe {
+                memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
+            }
             parent.cell.quota.memory = memory;
             self.requeue(parent, wake);
             return None;
@@ -566,6 +577,9 @@ impl Host {
         parent.shares = true;
         self.requeue(parent, wake);
         if children.len() < n {
+            if limited && wipe {
+                memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
+            }
             for child in &children {
                 self.discard(child);
             }
@@ -822,6 +836,7 @@ impl Host {
         if !may_copy(cell) {
             return None;
         }
+        let memory = cell.quota.memory;
         let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let carved = limited && !self.is_root(id);
         if carved {
@@ -831,10 +846,22 @@ impl Host {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
-        let mut child = self.child_of(cell, fs, wx, (capture, echo), !carved)?;
+        let root = limited && !carved;
+        if root {
+            memory::RESERVE.add(self.copy_holds(id, memory));
+        }
+        let Some(mut child) = self.child_of(cell, fs, wx, (capture, echo), !carved) else {
+            if root {
+                memory::RESERVE.add(-self.copy_holds(id, memory));
+            }
+            return None;
+        };
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
+            if root {
+                memory::RESERVE.add(-self.copy_holds(id, memory));
+            }
             self.discard(&copies[0]);
             return None;
         }

@@ -26,3 +26,13 @@ same way against the kernel's pools.
 #### Scenario: Limits that change
 - **WHEN** nothing else is free and the limit of a reserved root is raised, or lowered by no more than it has unused
 - **THEN** raising it is refused and lowering it is not
+
+## ADDED Requirements
+
+### Requirement: No limit is taken off a cell that gave part of it away
+The kernel SHALL refuse to leave a cell that has children or a module budget
+without a memory, socket or descendant limit, and SHALL say why.
+
+#### Scenario: No limits with a module budget
+- **WHEN** the operator asks for no memory limit (`rhizo policy`) for a cell with a module budget
+- **THEN** it is refused, saying that its module policy must be emptied first, and its limits stay
