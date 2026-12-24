@@ -624,11 +624,18 @@ pub(super) fn hello_runs() -> (u64, u64, usize) {
     let mut host = Host::new();
     for _ in 0..RUNS {
         host.finished.clear();
+        #[cfg(target_arch = "x86_64")]
+        let n = crate::arch::speculation::COUNT.load(Ordering::Relaxed);
         let t0 = bench_clock();
         let id = host
             .spawn(image, &[b"hello"], true, false)
             .expect("the hello cell spawns");
         let t1 = bench_clock();
+        #[cfg(target_arch = "x86_64")]
+        INSIDE.fetch_add(
+            crate::arch::speculation::COUNT.load(Ordering::Relaxed) - n,
+            Ordering::Relaxed,
+        );
         tables = host.table_frames(id).unwrap_or(0);
         host.run(|_| false);
         let t2 = bench_clock();
@@ -1278,3 +1285,6 @@ pub(super) fn crowd() -> [u64; 6] {
         s[s.len() / 2]
     })
 }
+
+/// Measurement only: barriers inside the timed spawns of [`hello_runs`].
+pub(super) static INSIDE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

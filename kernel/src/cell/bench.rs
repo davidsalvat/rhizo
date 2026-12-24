@@ -264,6 +264,20 @@ fn benchmarks(console: &mut impl Console) {
                 );
             }
         }
+        // Starting a cell: with the barrier as the last cell ran it, and with
+        // none, in turns; barriers counted inside the timed spawn.
+        for round in 0..5 {
+            for (parts, name) in [(0, "none"), (3, "both")] {
+                PARTS.store(parts, Ordering::Relaxed);
+                let (spawn, run, _) = hello_runs();
+                let inside = cells::INSIDE.swap(0, Ordering::Relaxed);
+                let _ = writeln!(
+                    c,
+                    "PROBE hello round={round} {name}: spawn={spawn} run={run} \
+                     barriers_in_spawn={inside}"
+                );
+            }
+        }
         PARTS.store(3, Ordering::Relaxed);
         let _ = writeln!(c, "PROBE end");
     }
