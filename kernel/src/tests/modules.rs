@@ -66,7 +66,7 @@ fn agent_with_a_budget(host: &mut Host) -> (u32, u32) {
         .expect("a module");
     // `lua` is the same with a limit its private copy does not fit in.
     let least = Limits {
-        memory: 16 << 10,
+        memory: 4 << 10,
         ..MIN
     };
     host.load_module(echo, b"lua", b"", &[0; 64], false, Egress::None, least)
