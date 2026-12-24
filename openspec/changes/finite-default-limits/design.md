@@ -115,19 +115,25 @@ starts at zero. Two things follow.
 - **Pages it shares.** Writing one takes a frame that no meter counts for a
   cell without a limit. So a copy starts with what its source held as
   *inherited*, one number set at the copy. The rule adds it to what the copy
-  holds, and is checked when a shared page is copied. It is not reduced when
-  the copy unmaps inherited memory, which errs on the side of refusing.
+  holds, whatever the copy asks for, and is asked when a shared page is
+  copied. It is not reduced when the copy unmaps inherited memory, which
+  errs on the side of refusing. It goes when the copy gets a memory limit,
+  or pages of its own on entering another domain.
 
-**This second part is not shown to help yet.** A cell of 100 MiB was forked
-three times and all four wrote every page. Three of the four ended, a cell
-that was there before kept running, and new cells ran, both with the rule and
-without it: the cells that end give their memory back. By arithmetic the hole
-is there: three copies that each write 33 of those 100 MiB fill the VM and
-none of them ends. It is also what `cow_fault` pays for (D9).
+**Shown to help (task 1.2).** Where every copy writes all it shares, this part
+changes nothing: the first cells to end give their memory back. It matters
+when each writes some. With a cell of 46 % of the memory and three holders
+that each write 17 % of it, 3 % stay free and none ends without this part;
+with it the third is refused, and a new cell of 10 % runs. The test does this
+with copies of a cell and with cells of a template, and fails without either.
 
-Recommendation: keep it, on condition that the in-kernel test of task 1.2
-fails without it. Without this part, the rule holds for new memory only, and
-only the host can open the gap, as a cell without limits cannot copy itself.
+`sysinfo` in a copy without a limit shows what it inherited as used, as it
+does for the memory of its source.
+
+**Beside the families of `count-inherited-memory`.** There, a member counts
+all it maps from the fork on, what it shares included, so its *inherited* is
+zero. This number is only for the copies that are of no family: those of a
+cell that never had a memory limit.
 
 A cell cannot make copies of itself without a memory limit. With one, its
 children come out of its own budget, as today. A copy of a template inherits

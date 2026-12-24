@@ -394,7 +394,7 @@ impl Host {
             volumes::take_answered(holder); // it ended, or is suspended
             volumes::close_parked(holder, volume);
             // Or is a template, whose copies start from its files.
-            if let Some((_, fs, _)) = self.templates.iter_mut().find(|t| t.0.id == holder) {
+            if let Some((_, fs, ..)) = self.templates.iter_mut().find(|t| t.0.id == holder) {
                 let _ = fs.unmount_live(volume);
             }
         }

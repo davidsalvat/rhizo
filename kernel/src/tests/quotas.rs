@@ -19,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kernel_memory_leaves_memory_free),
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
+    ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
 ];
@@ -453,6 +454,48 @@ fn a_cell_comes_back_with_more_than_the_rule_allows() {
         let (ending, out) = ended(&host, copy);
         assert_eq!(ending, Ending::Exit(0), "{out}");
         assert!(out.contains("checked\n"), "{out}");
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `cell-hierarchy`, "Copies write what they share": of a cell of 46 %
+/// of the memory, three holders each write 17 % of it that they share.
+/// That would leave 3 % with none of them refused; the third is refused at
+/// a third of what it holds, so a cell of 10 % still runs. The holders are
+/// the cell and two of its three copies, or three cells of a template.
+fn copies_that_write_what_they_share_leave_memory_free() {
+    let before = memory_balance();
+    for template in [false, true] {
+        let mut host = Host::new();
+        let free = free_for_cells() >> 20;
+        // Even, as the cell writes pages of 2 MiB.
+        let mib = |of: u64| alloc::format!("{}", (free * of / 1000) & !1);
+        let (all, some, new) = (mib(460), mib(170), mib(100));
+        let args: [&[u8]; 3] = [b"some", all.as_bytes(), some.as_bytes()];
+        let source = spawn(&mut host, "ballast", &args);
+        host.run(|h| h.output(source) == Some(b"filled\n"));
+        let mut holders = alloc::vec![source];
+        if template {
+            assert!(host.freeze(source));
+            holders = (0..3)
+                .map(|_| host.spawn_from_template(source, true, true).expect("made"))
+                .collect();
+        } else {
+            holders.extend(host.fork(source, 3).expect("forked"));
+        }
+        let _rule = LeaveFree::on();
+        for (n, &id) in holders[..3].iter().enumerate() {
+            assert!(host.write_file(id, b"/go", b""));
+            host.run(|h| {
+                h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"wrote\n"))
+            });
+            let left = free_for_cells() >> 20;
+            let ended = host.finished(id).is_some();
+            assert_eq!(ended, n == 2, "holder {n} of {free} MiB, {left} left");
+        }
+        let new = spawn(&mut host, "ballast", &[b"all", new.as_bytes()]);
+        host.run(|h| h.finished(new).is_some());
+        assert_eq!(ended(&host, new).0, Ending::Exit(0));
     }
     assert_eq!(memory_balance(), before, "every frame came back");
 }

@@ -101,6 +101,9 @@ pub struct Meter {
     cap: Counter<u64>,
     /// Whether frames are taken for a page that is being restored.
     restoring: Counter<bool>,
+    /// Frames a copy without a limit shares with its source, which counts
+    /// them (design D3 of `finite-default-limits`): 0 with a limit.
+    inherited: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
 }
@@ -150,6 +153,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            inherited: Counter::new(0),
             pot: None,
         }
     }
@@ -203,6 +207,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            inherited: Counter::new(0),
             pot: Some(pot.clone()),
         })
     }
@@ -364,6 +369,9 @@ impl Meter {
 
     #[inline(always)]
     fn put_limit(&self, limit: u64) {
+        if limit < Quota::NONE.frames() {
+            self.inherited.set(0);
+        }
         self.limit.set(limit);
         self.cap.set(limit.saturating_sub(self.ahead.get()));
     }
@@ -371,6 +379,20 @@ impl Meter {
     /// Frames counted, those of the pages not restored yet included.
     pub fn counted(&self) -> u64 {
         self.used() + self.ahead.get()
+    }
+
+    /// Frames a cell without a limit holds: those counted, and those it
+    /// shares with the cell it is a copy of.
+    #[inline(always)]
+    pub fn holds(&self) -> u64 {
+        self.counted() + self.inherited.get()
+    }
+
+    /// Makes this, the meter of a new copy without a limit, hold the
+    /// `frames` its source [holds](Self::holds), however many of them it
+    /// unmaps later.
+    pub fn inherit(&self, frames: u64) {
+        self.inherited.set(frames);
     }
 
     /// Whether the cell may take nothing more.
@@ -532,7 +554,10 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
         let limit = self.meter.limit();
         let phys = match size {
             _ if limit < Quota::NONE.frames() => self.frames.alloc_set_aside(size, &RESERVE.0),
-            _ if !BACK => self.frames.alloc_unlimited(size, used),
+            _ if !BACK => {
+                let holds = used + self.meter.inherited.get();
+                self.frames.alloc_unlimited(size, holds)
+            }
             PageSize::Small => self.frames.alloc(),
             _ => self.frames.alloc_large(),
         }?;
@@ -698,7 +723,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     }
 
     fn metered(&self) -> Option<(u64, u64)> {
-        Some((self.meter.counted(), self.meter.limit()))
+        Some((self.meter.holds(), self.meter.limit()))
     }
 
     fn charge(&mut self, bytes: u64) -> bool {
@@ -792,6 +817,24 @@ mod tests {
         };
         assert!(back.alloc().is_some());
         assert_eq!(used.used(), 3);
+    }
+
+    /// What a copy shares counts as held in all the source is told, but not
+    /// as used; with a limit it is under no such rule.
+    #[test]
+    fn a_copy_holds_what_it_inherits_until_it_has_a_limit() {
+        let _serial = serial();
+        let used = Meter::new(0, u64::MAX);
+        used.inherit(1);
+        let mut m = Metered::<_> {
+            frames: Two,
+            meter: &used,
+        };
+        assert!(m.alloc().is_some());
+        assert_eq!(m.alloc(), None, "it would hold three");
+        assert_eq!((used.used(), m.metered()), (1, Some((2, u64::MAX))));
+        used.set_limit(9);
+        assert_eq!(m.metered(), Some((1, 9)));
     }
 
     /// Frames that go from one meter's limit to another's stay set aside once.

@@ -170,6 +170,16 @@ struct CopyFrames<'a> {
 }
 
 impl CopyFrames<'_> {
+    /// Frames the cell holds, the page written among them, or 0 with a
+    /// memory limit: it is not under the rule for cells without one.
+    #[inline(always)]
+    fn holds(&self) -> u64 {
+        match self.meter.limit() < Quota::NONE.frames() {
+            true => 0,
+            false => self.meter.holds(),
+        }
+    }
+
     /// Whether the page written is the page cache's.
     #[cold]
     #[inline(never)]
@@ -186,12 +196,12 @@ impl Frames for CopyFrames<'_> {
         if self.meter.is_full() && self.copies_kept() {
             return None;
         }
-        KernelFrames.alloc()
+        KernelFrames.alloc_unlimited(PageSize::Small, self.holds())
     }
 
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
-        KernelFrames.alloc_large()
+        KernelFrames.alloc_unlimited(PageSize::Large, self.holds())
     }
 
     #[inline(always)]
