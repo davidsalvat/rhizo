@@ -39,7 +39,7 @@ without the maintainers' word, asked with the figures.
 ## 6. CPU sets on whole cores (D7)
 
 - [x] 6.1 The warning and the refusal; verify host tests of both scenarios
-- [ ] 6.2 `--pin` on Firecracker, `core_scheduling=vcpu` on Cloud Hypervisor; verify a test of the thread names and of the command line, and a VM on each started with `--pin` on a KVM runner
+- [x] 6.2 `--pin` on Firecracker, `core_scheduling=vcpu` on Cloud Hypervisor; verify a test of the thread names and of the command line, and a VM on each started with `--pin` on a KVM runner
 
 ## 7. Fewer indirect branches (D8), once `rhizo-abi` is quiet
 
