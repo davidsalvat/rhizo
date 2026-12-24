@@ -515,6 +515,17 @@ impl Gate {
         self.stream.next_packet(max, out)
     }
 
+    /// Temporary: bytes queued, bytes sent, bytes the peer took, its buffer.
+    pub fn fill(&self) -> (usize, u32, u32, u32) {
+        let p = self.stream.peer;
+        (
+            self.stream.tx.len(),
+            self.stream.tx_cnt,
+            p.map_or(0, |p| p.fwd_cnt),
+            p.map_or(0, |p| p.buf_alloc),
+        )
+    }
+
     /// As [`Stream::sending`].
     pub fn sending(&self) -> bool {
         self.stream.sending()

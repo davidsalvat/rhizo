@@ -225,6 +225,11 @@ pub fn finish(deadline: u64) -> bool {
     }
 }
 
+/// Temporary: `Gate::fill`.
+pub fn fill() -> (usize, u32, u32, u32) {
+    CHANNEL.with(|c| c.as_ref().map_or((0, 0, 0, 0), |c| c.stream.fill()))
+}
+
 /// Sends `bytes` (a frame) to the host; `false` if it is not connected.
 pub fn write(bytes: &[u8]) -> bool {
     CHANNEL.with(|c| {

@@ -1826,6 +1826,67 @@ fn records_of(vm: &mut Vm, kind: rhizo_control::audit::Kind) -> Result<Vec<Strin
         .collect())
 }
 
+/// Temporary: what a save does when it comes with the requests for output.
+fn save_race(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    let whole = |cell, host, track, since| Request::Save {
+        cell,
+        host,
+        track,
+        since,
+    };
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let vm = &mut Vm::boot(vmm, kernel, opts, Stdio::null())?;
+    // Temporary: the save asked at once after the output, as the test did.
+    if let (Some(on), Some(secret)) = (vm.vsock, vm.secret()) {
+        let mut host = Slow::connect(vm, on, &secret)?;
+        let cell = host.started(vm, "idle", &["idle"])?;
+        let id = vm.submit(&Request::Suspend(cell))?;
+        host.reply(id)?;
+        for gap in [0, 0, 0, 1000] {
+            let loud = host.loud(vm)?;
+            let transfer = Transfer::new(vmm)?;
+            let to = transfer.host;
+            let received = transfer.receive(u64::from(vmm::DEFAULT_MEMORY_MIB) << 20);
+            for cell in loud {
+                vm.submit(&Request::Output(cell))?;
+            }
+            thread::sleep(Duration::from_millis(gap));
+            let id = vm.submit(&whole(cell, to, false, None))?;
+            thread::sleep(Duration::from_secs(3));
+            let (mut output, mut record) = (0, None);
+            let reply = loop {
+                match host.next()? {
+                    (_, Message::Output { data, .. }) => output += data.len(),
+                    (_, Message::Audit(r)) if r.kind == rhizo_control::audit::Kind::Saved => {
+                        record = Some(output);
+                    }
+                    (of, m) if of == id => break m,
+                    _ => {}
+                }
+            };
+            drop(received);
+            let mut said = String::new();
+            while let Some(Event::Text(t)) = vm.next(Duration::from_millis(100)) {
+                said.push_str(&String::from_utf8_lossy(&t));
+            }
+            let said = said
+                .lines()
+                .filter(|l| l.contains("save-wait"))
+                .collect::<Vec<_>>();
+            report::text(&format!(
+                "[xtask] SAVE-RACE {}, {gap} ms later: {said:?}; read after: the record behind \
+                 {record:?} bytes of output, the reply behind {output}: {reply:?}",
+                vmm.id()
+            ));
+            for cell in loud {
+                let id = vm.submit(&Request::Kill(cell))?;
+                host.reply(id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Temporary: the wait for a save's record, printed; removed before merge.
 fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let whole = |cell, host, track, since| Request::Save {
@@ -1872,7 +1933,7 @@ fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
                 .lines()
                 .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
             waits.push(
-                line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
+                line.and_then(|(_, w)| w.split(' ').next()?.trim().parse::<u64>().ok())
                     .unwrap_or(0),
             );
             let t0 = Instant::now();
@@ -1926,7 +1987,7 @@ fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
             .lines()
             .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
         busy.push(
-            line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
+            line.and_then(|(_, w)| w.split(' ').next()?.trim().parse::<u64>().ok())
                 .unwrap_or(0),
         );
         for cell in loud {
@@ -2184,21 +2245,44 @@ impl Slow {
         })
     }
 
-    /// The reply to request `id`, past what comes before it.
-    fn reply(&mut self, id: u32) -> Result<Message> {
+    /// The next message, and the request it answers.
+    fn next(&mut self) -> Result<(u32, Message)> {
         let mut byte = [0];
         loop {
             self.reader
                 .read_exact(&mut byte)
                 .map_err(|e| format!("the vsock connection is gone: {e}"))?;
-            let Some(Item::Frame(f)) = self.decoder.push(byte[0]) else {
-                continue;
-            };
-            let message = Message::decode(&f).map_err(|e| e.as_str().to_string())?;
-            if f.id == id && !matches!(message, Message::Output { .. } | Message::Ended { .. }) {
-                return Ok(message);
+            if let Some(Item::Frame(f)) = self.decoder.push(byte[0]) {
+                let message = Message::decode(&f).map_err(|e| e.as_str().to_string())?;
+                return Ok((f.id, message));
             }
         }
+    }
+
+    /// The reply to request `id`, past what comes before it.
+    fn reply(&mut self, id: u32) -> Result<Message> {
+        loop {
+            match self.next()? {
+                (_, Message::Output { .. } | Message::Ended { .. }) => {}
+                (of, message) if of == id => return Ok(message),
+                _ => {}
+            }
+        }
+    }
+
+    /// Fills the way from the kernel to the host, which reads no more after
+    /// this: the output of cells ([`loud`](Self::loud)) is asked for, and
+    /// read until the last cell's begins. The kernel queues all it has of a
+    /// cell's output at once, after the requests that came with the one for
+    /// it, so a request sent before this returns could still find nothing
+    /// queued; one sent after it finds most of a MiB.
+    fn fill(&mut self, vm: &mut Vm) -> Result {
+        let mut last = 0;
+        for cell in self.loud(vm)? {
+            last = vm.submit(&Request::Output(cell))?;
+        }
+        while !matches!(self.next()?, (id, Message::Output { .. }) if id == last) {}
+        Ok(())
     }
 
     /// Starts three cells that print 1 MiB each, all the kernel keeps of
@@ -2287,9 +2371,7 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         since: None,
     };
     let transfer = Transfer::new(vmm)?;
-    for cell in host.loud(&mut vm)? {
-        vm.submit(&Request::Output(cell))?;
-    }
+    host.fill(&mut vm)?;
     let ids = [
         vm.submit(&save(transfer.host))?,
         vm.submit(&save(transfer.host))?,
@@ -2333,9 +2415,7 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
 
     // The host goes away while the kernel waits for it.
     let transfer = Transfer::new(vmm)?;
-    for cell in host.loud(&mut vm)? {
-        vm.submit(&Request::Output(cell))?;
-    }
+    host.fill(&mut vm)?;
     vm.submit(&save(transfer.host))?;
     thread::sleep(Duration::from_millis(300));
     drop(host);
@@ -3485,10 +3565,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .into_error()
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
-    no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    let checked = no_save_goes_unrecorded(vmm, accel, kernel);
+    if let Err(e) = save_race(vmm, accel, kernel) {
+        report::text(&format!("[xtask] SAVE-RACE {}: {e}", vmm.id()));
+    }
     if let Err(e) = measure_waits(vmm, accel, kernel) {
         report::text(&format!("[xtask] SAVE-WAIT {}: {e}", vmm.id()));
     }
+    checked.map_err(fail)?;
     let state = target_dir()
         .join("xtask-test")
         .join(arch::current().id())
