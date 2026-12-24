@@ -814,12 +814,14 @@ impl Host {
         if !may_copy(cell) {
             return None;
         }
+        // Before the copies below: a cell held across a way out is copied
+        // twice more on its way to `child_of`.
+        let aside = hold_for_sockets(fs, 1)?;
         let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let ends: Vec<u32> = match any_handles() {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
-        let aside = hold_for_sockets(&fs, 1)?;
         let mut child = self.child_of(cell, fs, wx, capture, echo)?;
         drop(aside);
         child.expire_timers();
