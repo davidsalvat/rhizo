@@ -225,15 +225,27 @@ impl Host {
         if self.with_live(id, |l| l.frames.credit(bytes)).is_some() {
             return;
         }
-        let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) else {
-            return;
-        };
-        let heap = s.heap.saturating_sub(bytes);
-        s.frames -= s.heap.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
+        if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
+            self.recount(at, self.suspended[at].heap.saturating_sub(bytes));
+        }
+    }
+
+    /// The cell `suspended[at]` is counted `heap` bytes of kernel memory from
+    /// now on.
+    pub(super) fn recount(&mut self, at: usize, heap: u64) {
+        let s = &mut self.suspended[at];
+        let id = s.id;
+        s.frames = s.frames - s.heap.div_ceil(FRAME_SIZE) + heap.div_ceil(FRAME_SIZE);
         s.heap = heap;
         if let Some((_, aside)) = self.held_aside.iter().find(|h| h.0 == id) {
             aside.set_used(s.frames);
         }
+    }
+
+    /// Bytes of kernel memory counted for live cell `id` besides frames.
+    #[cfg(feature = "ktest")]
+    pub fn charged_heap(&mut self, id: u32) -> Option<u64> {
+        self.with_live(id, |live| live.frames.heap())
     }
 
     /// Frames counted against the memory quota of live cell `id`.

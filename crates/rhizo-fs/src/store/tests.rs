@@ -1669,3 +1669,28 @@ fn copies_only_read_volumes() {
     copy.only_read_volumes();
     assert!(copy.shares_with(&plain));
 }
+
+/// Spec `volumes`: however large its cache, a volume begins a commit once
+/// 32 MiB changed, all of it one state; what is written next waits for the
+/// commit after.
+#[test]
+fn a_commit_begins_before_the_cache_is_full() {
+    let shape = Shape {
+        blocks: 1 << 14,
+        cache: 1 << 15,
+        ..SMALL
+    };
+    let (disk, entry) = made(shape);
+    let mut m = Machine::started(disk, &entry);
+    let fd = m.open("/v/large", CREATE).unwrap();
+    let mut write = |i: u64| {
+        let n = m.fs.write_with(fd, i * BLOCK as u64, BLOCK, |b| {
+            b.fill(1);
+            true
+        });
+        assert_eq!(n, Ok(Some(BLOCK)));
+        m.volume.is_committing()
+    };
+    assert!((0..8192).all(|i| !write(i)));
+    assert!(write(8192));
+}

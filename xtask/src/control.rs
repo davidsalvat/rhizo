@@ -3156,11 +3156,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a suspended cell holds the host's signal, and the reply says so",
             "`signal 15 pending in suspended N until resumed`",
         )?;
+        let file = files.join("held.rhz").to_string_lossy().into_owned();
+        ok(&["save", &held, &file])?;
         ok(&["resume", &held])?;
         let out = ok(&["attach", &held])?;
         must(
             out.contains(&format!("cell {held} killed by signal 15")),
             "a held signal is delivered at the resume",
+            "`cell N killed by signal 15`",
+        )?;
+        let out = ok(&["load", &file])?;
+        let saved = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &saved])?;
+        let out = ok(&["attach", &saved])?;
+        must(
+            out.contains(&format!("cell {saved} killed by signal 15")),
+            "a held signal is in the file `rhizo save` writes",
             "`cell N killed by signal 15`",
         )?;
         let parent = detached(&[
@@ -3200,7 +3215,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "the suspended parent and its running child are killed",
             "a `killed` line for each",
         )?;
-        for c in [&handler, &plain, &held, &parent, &child] {
+        for c in [&handler, &plain, &held, &saved, &parent, &child] {
             ok(&["kill", c])?; // forget it
         }
         // A subtree of more cells than the audit ring holds records of
@@ -4711,6 +4726,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 children.len() == 2,
                 "`/fork 2` makes two branches",
                 "`forked cell N into [A, B]`",
+            )?;
+            // More than the VM has: the conversation goes on, as the steps
+            // below show.
+            let said = first.send("/fork 8", "[rhizo] forked");
+            must(
+                said.as_ref().is_err_and(|e| {
+                    e.contains("8 children need 512 MiB, 64 each, and ")
+                        && e.contains(" are left: make fewer branches")
+                        && e.contains("`rhizo up --memory`")
+                }),
+                &format!("a `/fork` that does not fit says what it needs (it said: {said:?})"),
+                "`8 children need 512 MiB, 64 each, and N are left: make fewer branches, ...`",
             )?;
             let listed = step(&mut first, "/branches", "[rhizo] 3 branches")?;
             must(
