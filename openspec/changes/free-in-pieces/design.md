@@ -76,6 +76,10 @@ a parent that ends a child and makes the next at its whole budget would be
 refused for some milliseconds. For the same reason its sockets close at the
 end: a parent may take a closed channel as the news.
 
+**What a peer sees meanwhile.** Its writes go into the room left in the buffer,
+then wait (or get `EAGAIN`), and then see the close, as when a cell is busy and
+then ends. What was written is dropped with the socket and reaches nobody else.
+
 **To everyone else it has ended.** Suspend, copy, freeze, input, signals and
 `WriteFile` find no live cell. A kill answers when it is gone. `ps` shows it
 as running, since a state of its own would need a new protocol version. It
@@ -160,11 +164,17 @@ another's memory.
   file or by copy-on-write, against 300 to 364. Task 1.1 counts it for
   `mmap` too.
 - **Who pays.** The cell: its slices are charged to it and its domain, as
-  any other slice of its own. Today nobody pays.
-  The first 8 steps stay uncharged, as today: at most 0.5 ms an end. A cell
+  any other slice of its own. **From the first step:** the first 8, done as it
+  ends, count in its last slice, for its domain's weight and its CPU caps.
+  Today nobody pays for them, so a domain gains up to 0.5 ms of CPU with each
+  child that takes 16 MiB and ends. The same holds for the cells that end
+  because their parent did: the host frees them, and charges the time to each
+  before it leaves the tree. Otherwise the 16 MiB would only move to a
+  grandchild. A cell
   ended for its CPU quota goes on freeing past it, or it would never end. A
   subtree past its CPU cap waits for the next period, holding its own memory
-  only. What the host kills, the host pays for, as today.
+  only. What the operator kills, the host pays for, as today: no cell can ask
+  for it.
 - **Growing without a bound.** There is no list. An ending cell is a cell: it
   counts in the bounds of cells, descendants and memory until it is gone.
 - **A page read by its next owner.** Two rules, both as today, now for every
@@ -223,6 +233,7 @@ machinery on the page fault's path.
 |---|---|
 | End | One subtraction and test for each page table and 2 MiB page given back. Entries are cleared only by a step that stops |
 | Fork | Nothing: whether pages are pending is asked today |
+| The charge of an end | Nothing for a cell that ends by itself, by reading: `give_back` charges its last slice before freeing, and will do it after. One charge a cell for those that end with their parent, only while cells share by weight. `crowded_end` and `crowded_kill` are kills by the host and charge nothing. Task 1.1 counts it |
 | A slice's start | Nothing: an ending cell uses the test a parked cell uses |
 | A failed fault or `mmap` | One load, on the way to a refusal |
 | Live cells | At most 16 bytes, of about 28.5 KiB |
@@ -249,7 +260,8 @@ Also as long as one cell's memory, found by reading:
 
 - **A move to another domain** copies every page the cell shares: at least the
   cost of bringing them in, so 45 ms or more at 1 GiB. The longest left. It
-  needs its own design: half way, the cell would have pages in both domains.
+  needs its own design (#655): half way, the cell would have pages in both
+  domains.
 - **Suspend itself** moves the frames to the snapshot: about 5 ns a page, 1.3 ms
   at 1 GiB. Under 5 ms up to about 4 GiB, so left whole.
 - **Freeze** marks each page. Not counted; task 1.1 does.

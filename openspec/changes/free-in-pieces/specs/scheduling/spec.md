@@ -19,6 +19,21 @@ SHALL run none of its code in them.
 - **WHEN** a cell holding 64 MiB in 4 KiB pages is ended because its CPU time quota is used up
 - **THEN** all its memory comes back
 
+### Requirement: The time of an end is charged
+
+The time spent freeing a cell that ended by itself, or because its parent
+ended, SHALL be charged to that cell from the first page: to its domain's
+weight and to the CPU caps it is under. What the operator kills SHALL be
+charged to no cell.
+
+#### Scenario: Children that take memory and exit
+- **WHEN** a domain's cells make children that take 16 MiB in 4 KiB pages and exit, over and over, beside a domain of the same weight that computes, on one CPU
+- **THEN** the first domain gets no more CPU than its share, the freeing included
+
+#### Scenario: Children that end with their parent
+- **WHEN** the children that exit are small, and each has a child holding 16 MiB that ends with it
+- **THEN** the first domain gets no more CPU than its share, the freeing included
+
 ### Requirement: An ending cell counts until its memory is free
 
 Until the memory of a cell that ended is free, the cell SHALL stay in the tree

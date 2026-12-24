@@ -10,8 +10,8 @@ change is archived after `tree-in-parts`, one of whose requirements it modifies.
 
 - [ ] 1.1 Counts on both architectures, with a throwaway build: the end of cells
   with 64 MiB in 4 KiB pages, in split 2 MiB pages, parked, with files, and
-  resumed with pages pending; dropping a snapshot of 64 MiB; `freeze`; and
-  taking a 4 KiB page with `mmap` (D5). On KVM, the longest request while a
+  resumed with pages pending; dropping a snapshot of 64 MiB; `freeze`; the
+  charge of an end, by itself and with its parent, by weight (D7); and taking a 4 KiB page with `mmap` (D5). On KVM, the longest request while a
   1 GiB cell ends and is copied. Verify: the figures replace the estimates in
   the design, and a step that passes 0.5 M instructions is made smaller.
 - [ ] 1.2 `rhizo-mm`: freeing a user half, and a parked one, that stops after a
@@ -32,7 +32,9 @@ change is archived after `tree-in-parts`, one of whose requirements it modifies.
   makes the next one at its whole budget; a copy that shares pages with an
   ending cell writes and ends meanwhile, on 4 CPUs; suspend, copy, freeze and
   input find no live cell; a cell past its CPU quota, and one under a CPU cap,
-  still end; no frame is lost.
+  still end; no frame is lost; the shares of the scenario "Children that take
+  memory and exit", with children of 16 MiB, and with grandchildren that end with
+  their parent (fails on main).
 - [ ] 2.2 The host's kills by parts, inside one cell too, and walks that meet an
   ending cell (D3). Verify: `ps` is answered while a large cell is killed; a
   `kill --tree` and a `suspend --tree` over an ending cell; the kill's reply
