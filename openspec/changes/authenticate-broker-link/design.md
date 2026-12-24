@@ -89,7 +89,62 @@
   (`id_slot`), and remembers whose tokens each holds. A domain keeps its
   slot while it can. When a slot changes hands, that request is sent with
   `cache_prompt` false. This costs a prefill when more domains take turns
-  than the server has slots. Task 2 measures it.
+  than the server has slots.
+
+A `llama-server` can reuse what one slot computed in another, and that is
+the operator's choice, not the broker's. So **the broker checks what the
+server does**, and refuses it if a slot reuses more than its own tokens:
+
+- It computes a prompt in a slot, then another one there, then asks for
+  the first again with more behind it, in that slot and in a second one.
+  All of it must be computed. This finds the cache in RAM, which is on by
+  default and which naming a slot does not avoid (`--cache-ram 0` turns it
+  off). `/props` does not show it.
+- Each answer names the way the server drafts tokens. Only `none` is
+  accepted. `/props` always says `none`, so it is not used.
+
+This runs when the broker starts, so the server must be up by then, and
+costs five requests of 224 tokens in all. The broker opens a connection
+for each request, so it cannot see a restart as such. It checks again
+before the next request when one failed, when a slot that should have
+held tokens held none, when a server computed less than its slot lacked,
+or when an answer names a way to draft. A server that then fails the check
+is refused, and the broker says why on its standard error.
+
+*What is left:* the server restarts with its cache in RAM on, between two
+requests and with none failing, another domain sends a prompt, and a
+domain that had a slot asks next. That one request may be answered from
+RAM. It also shows the restart, so there is no second one.
+
+What else a server shares, read in its source at the pinned version
+(b13000):
+
+| Shared | Why it tells no domain what another sent |
+|---|---|
+| Prompt similarity in the choice of a slot | It only looks at the slot the request names, and each request names one |
+| Prompt cache in RAM (`--cache-ram`, `--cache-idle-slots`) | It would: the check refuses it |
+| Drafts (`--spec-type`, `--spec-default`) | They would: `ngram-mod` keeps one table for all slots, and the others keep state for each slot that a new prompt may not clear. Refused |
+| One KV buffer for all slots (`--kv-unified`) | Each token in it belongs to one slot. A full buffer empties idle slots, which tells that others are active, not what they sent. The check tries a second slot |
+| Reused chunks (`--cache-reuse`) and context shift | Both move tokens inside one slot. The broker asks for no reused chunks (`n_cache_reuse` 0) |
+| Context checkpoints | Kept for each slot, and dropped when a prompt does not start with their tokens |
+| `/slots`, and slots saved to files | The broker calls neither. Any program that reaches the server's port can, so that port must be closed to all but the broker |
+| Copies between slots | Only for requests with several answers, which the broker does not send |
+| Time in the queue | It tells that others are active, as any shared device does |
+
+**What it costs**, in tokens computed for each turn of 20 (contexts from
+400 tokens, four slots, the tiny model):
+
+| | before | now |
+|---|---|---|
+| 1 or 4 domains in turns | 21 | 21 |
+| 5 or 8 domains in turns | 21 | 460, the whole context |
+| 2, 4 or 10 forks in turns, rounds 1 to 4 | 20, 44, 68, 92 | the same |
+
+So a server needs a slot (`-np`) for each domain that works at the same
+time. Forks lose nothing while they share at least half of their context
+with the slot, which does what the cache in RAM did. Past that, and with
+more forks than slots, each turn computes its whole context, where the
+cache in RAM would have kept it.
 
 ## What this does not do
 

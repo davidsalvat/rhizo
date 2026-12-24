@@ -115,6 +115,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use views::set_last_view;
 use views::*;
 #[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use volumes::Binds;

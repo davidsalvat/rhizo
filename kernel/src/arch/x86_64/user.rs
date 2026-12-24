@@ -510,15 +510,43 @@ fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
     let user_flags = (regs.flags & 0xdd5) | 0x202;
     let sysret =
         regs.pc < 0x0000_8000_0000_0000 && regs.gpr[2] == regs.pc && regs.gpr[10] == user_flags;
-    if other {
+    if other && segments_loaded() {
         clear_segments();
     }
-    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls || other {
+    // The last cell may have moved the FS base without a trace: loading null
+    // leaves FS as it was and clears the base on most CPUs. But every segment
+    // it can load starts at 0, so the base is what was written or 0, and a
+    // thread pointer of 0 needs no write (design D1 of
+    // `cheaper-register-reset`).
+    let moved = other && regs.tls != 0;
+    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls || moved {
         // SAFETY: the FS base is the cell's thread pointer; the kernel does
         // not use FS.
         unsafe { wrmsr(FS_BASE, regs.tls) };
     }
     sysret
+}
+
+/// Whether DS, ES, FS or GS holds anything but null. Reading them is nearly
+/// free; loading the four took 40 to 230 ns on the CPUs measured.
+#[inline(always)]
+fn segments_loaded() -> bool {
+    let (ds, es, fs, gs): (u32, u32, u32, u32);
+    // SAFETY: reading the selectors has no side effects.
+    unsafe {
+        asm!(
+            "mov {:e}, ds",
+            "mov {:e}, es",
+            "mov {:e}, fs",
+            "mov {:e}, gs",
+            out(reg) ds,
+            out(reg) es,
+            out(reg) fs,
+            out(reg) gs,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (ds | es | fs | gs) != 0
 }
 
 /// Loads null in DS, ES, FS and GS, which ring 3 can load and the entry
