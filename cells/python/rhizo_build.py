@@ -35,7 +35,9 @@ them against the lockfile, installs and compiles them as above, prints `tree
 <digest>` and waits for `/build/wheels/import`: until then nothing of a wheel
 runs, so the digest is that of this script and interpreter. It refuses to start
 with files in `site-packages`: the interpreter ran their `.pth` files and
-`sitecustomize` before this script. Then it imports
+`sitecustomize` before this script. Between its start and the digest it prints
+nothing a wheel chose, except in the one line of an error that ends it, escaped:
+the host acts on the lines it reads. Then it imports
 each `MODULE` and serves, as above. Run with no argument (as `pack_stdlib.py`
 runs it to find the modules it imports), it does nothing.
 
@@ -53,6 +55,7 @@ import socket
 import struct
 import sys
 import time
+import warnings
 import zlib
 
 LOCK = "/build/lock.txt"
@@ -61,7 +64,8 @@ SITE = os.path.join(os.path.dirname(os.__file__), "site-packages")
 
 
 def fail(why):
-    print("FAIL", why, flush=True)
+    """Ends the script with one line, whatever `why` holds."""
+    print("FAIL", why.encode("unicode_escape").decode(), flush=True)
     sys.exit(1)
 
 
@@ -130,10 +134,8 @@ def entries(wheel):
         packed, plain, name_len, extra, comment = struct.unpack_from("<IIHHH", wheel, at + 20)
         local, = struct.unpack_from("<I", wheel, at + 42)
         name = wheel[at + 46 : at + 46 + name_len].decode()
-        # Names end up in lines the host reads (a warning of the compiler, a
-        # failure below): one with a line break would write a line of its own.
         if not name.isprintable():
-            fail(f"{name!a}: a file name that cannot be printed")
+            fail(f"{name}: a file name that cannot be printed")
         at += 46 + name_len + extra + comment
         n, e = struct.unpack_from("<HH", wheel, local + 26)
         start = local + 30 + n + e
@@ -171,7 +173,10 @@ def compile_tree(root):
         with open(path, "rb") as f:
             source = f.read()
         try:
-            code = compile(source, path, "exec", dont_inherit=True)
+            # Its warnings would print the file's name and its text.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                code = compile(source, path, "exec", dont_inherit=True)
         except SyntaxError as e:
             fail(f"{os.path.relpath(path, root)}: {e}")
         key = _imp.source_hash(external._RAW_MAGIC_NUMBER, source)
@@ -233,6 +238,7 @@ def wait_for(name):
 
 
 def serve(modules):
+    sys.excepthook = sys.__excepthook__
     sys.dont_write_bytecode = True
     # `site` adds `site-packages` only when it exists at the start; the
     # frozen memory keeps the path for every copy. Last, so that no module
@@ -298,6 +304,8 @@ def build(index, modules):
     serve(modules)
 
 
+# An error nobody caught may carry a wheel's text too.
+sys.excepthook = lambda kind, e, _: fail(f"{kind.__name__}: {e}")
 if sys.argv[1:2] == ["load"]:
     load(sys.argv[2:])
 elif len(sys.argv) > 1:

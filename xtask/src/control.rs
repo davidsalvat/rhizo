@@ -4539,19 +4539,35 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             // suspended, saved and resumed before it (change
             // `host-computes-tree-digest`): one that changes its own file,
             // its size the same, is found out from the files themselves, and
-            // one that ends the builder ends the build. Neither writes a
+            // one that ends the builder ends the build. Nor may a file's name
+            // write the lines the host waits for (change `warm-up-at-load`,
+            // design D2): the compiler warns of that file. None writes a
             // module nor leaves a builder.
-            for (name, source, why) in [
+            let forged = format!("odd\nready\nwarm\ntree {}\n.py", "ab".repeat(32));
+            for (name, source, other, why) in [
                 (
                     "sneaky",
                     "ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                    "other.py",
                     "its warm-up changed files: \
                      /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
                 ),
-                ("ending", "import os\nos._exit(7)\n", "ended before `warm`"),
+                (
+                    "ending",
+                    "import os\nos._exit(7)\n",
+                    "other.py",
+                    "ended before `warm`",
+                ),
+                (
+                    "forged",
+                    "",
+                    &forged,
+                    "ended before `ready`: FAIL odd\\nready\\nwarm\\ntree",
+                ),
             ] {
                 let wheel = crate::hostnet::wheel(&[
                     (&format!("rhizo_{name}/__init__.py"), source.as_bytes()),
+                    (other, b"ODD = '\\d'\n"),
                     (
                         &format!("rhizo_{name}-1.0.dist-info/METADATA"),
                         format!("Name: rhizo-{name}\nVersion: 1.0\n").as_bytes(),
@@ -5407,10 +5423,10 @@ fn written_wheels(
         return Err(format!("the builder printed {tree:?}, the load:\n{before}"));
     }
     // Files Python runs by itself when it starts, and modules named as those
-    // the script imports: at its start (`json`, `hashlib`, `zlib`), while it
-    // compiles (`warnings`, for the escape in `odd.py`; nothing else is
-    // imported before the digest), and to serve (`rhizo_module`, which
-    // imports `ast` first).
+    // the script imports: at its start (`json`, `hashlib`, `zlib`,
+    // `warnings`; it imports nothing else before the digest), and to serve
+    // (`rhizo_module`, which imports `ast` first). `odd.py` has the compiler
+    // warn, which would print the line.
     let mark = |name: &str| format!("import sys; print('MARK {name}', flush=True)\n").into_bytes();
     let mut files = vec![(
         "early/__init__.py".to_string(),
@@ -5429,7 +5445,7 @@ fn written_wheels(
     ] {
         files.push((name.to_string(), mark(name)));
     }
-    files.push(("odd.py".to_string(), b"ODD = '\\d'\n".to_vec()));
+    files.push(("odd.py".to_string(), b"ODD = '\\d' # tree\n".to_vec()));
     let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
     let pinned = |wheel: &[u8]| -> Result<String> {
         let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
@@ -5440,14 +5456,12 @@ fn written_wheels(
     };
     let wheel = crate::hostnet::wheel(&files);
     let (before, after) = load(&pinned(&wheel)?, &wheel, "early")?;
-    let early = before.contains("MARK") || before.contains("imported early");
-    if early || after != "imported early\nwarm\n" {
+    if before.lines().count() != 1 || after != "imported early\nwarm\n" {
         return Err(format!(
-            "something of a wheel ran by itself: before the digest:\n{before}after it:\n{after}"
+            "something of a wheel ran or was printed by itself: before the digest:\n{before}after it:\n{after}"
         ));
     }
-    // The compiler's warnings name the file: this one would print a digest of
-    // the wheel's choice.
+    // A line that names the file would print a digest of the wheel's choice.
     let name = format!("early\ntree {}\n.py", "ab".repeat(32));
     let wheel = crate::hostnet::wheel(&[(&name, b"ODD = '\\d'\n")]);
     match load(&pinned(&wheel)?, &wheel, "early") {
