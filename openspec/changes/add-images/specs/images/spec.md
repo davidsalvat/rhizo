@@ -57,11 +57,26 @@ It SHALL stop reading at the limit, whatever sizes the archive states.
 A name with a tag SHALL be resolved to a manifest digest once and used by
 that digest from then on. A tag that names another digest later SHALL NOT
 change what runs until the operator asks for it with `rhizo image pull`,
-which SHALL show both. Every start SHALL record the digest in the audit log.
+which SHALL show both. Every start SHALL record in the audit log the digest and
+the network, views and limits given on the command line.
 
 #### Scenario: A tag that moved
 - **WHEN** the registry's `python:3.13-slim` changes after a first run
 - **THEN** `rhizo run --image python:3.13-slim` starts the pinned one
+
+### Requirement: What was approved is what runs
+The host SHALL use for a cell the same bytes it showed the operator: read
+again, a layer or the configuration SHALL have the digest shown. A snapshot
+the host keeps of an image SHALL be sent only if the bytes sent have the hash
+kept with the approval, and SHALL be readable and writable by its owner only.
+
+#### Scenario: A kept snapshot replaced
+- **WHEN** an image was approved and run, and its kept snapshot is then replaced by another
+- **THEN** the next run does not load it, and starts from the image again or says that it cannot
+
+#### Scenario: A file that changes between two readings
+- **WHEN** the image's file is replaced while the operator is asked
+- **THEN** nothing starts from the new bytes
 
 ### Requirement: The operator sees what an image asks for
 Before an image not used before starts, `rhizo` SHALL show its digest, its
@@ -70,6 +85,8 @@ environment, and what of its configuration it does not honor (user, ports,
 volumes, health check), with every character that could steer a terminal
 made visible. An image SHALL NOT give its cell any network, view, handle,
 limit or other right: only the options of `run` do.
+
+It SHALL show beside them the network, views and limits the command line gives.
 
 #### Scenario: An image that exposes a port
 - **WHEN** an image has `EXPOSE 80` and `USER app` and runs without `--egress`

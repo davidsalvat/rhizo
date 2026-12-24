@@ -51,6 +51,13 @@ The host keeps the file under `<state>/images/`, named by the image's digest
 and the command: a second `rhizo run` of the same forks the template that is
 loaded, or loads the file, and reads no layer.
 
+**That file is what really runs the second time**, so it is checked. Its
+SHA-256 is kept with the operator's approval (D5), and `rhizo` compares it
+with the hash of the bytes it sends: it reads the file into memory once,
+hashes that and sends that. A file that does not match is deleted and made
+again from the image, or refused if the image is gone. The directory has mode
+0700 and its files 0600.
+
 The command line is in the snapshot's stack, so another command is another
 file and another load of the whole image. For `python -c ...` that is wrong,
 and D7 mends it. It comes later because it needs a protocol version, and
@@ -72,6 +79,19 @@ name turns out to be no directory (`step`) or is the last one of a call that
 follows links is it looked at whether it is a link, so a path without one
 pays at most the test of the last name's kind. `cell.fork_with_files_insns`
 and the file calls' counts must not rise; if they do, the phase stops there.
+
+**A link that changes while it is followed.** In a live view or a volume the
+writer can replace a link between two looks of a reader. A walk is done under
+one hold of the tree's lock, and each step decides on what that step has just
+read: there is no check first and use after. `O_NOFOLLOW` is decided in the
+same step that finds the last name, not by a look before. If a walk has to let
+the lock go (a volume waiting for its disk), it starts again from the
+beginning.
+
+**`/run/rhizo`.** A cell's own link may point into it, as any path of its own
+may: it gives the cell nothing it could not open by name. A link in a view
+cannot, as it is absolute or stays in the view. An image that brings entries
+under `/run/rhizo` is refused: the kernel keeps that directory.
 
 A link in a view: an absolute one is `EXDEV`. Followed from the receiver's
 root, as Linux does with a bind mount, a cell with a writable view could
@@ -110,9 +130,12 @@ One constant. What it costs:
   and targets count against its memory (`NAME_COST` and their bytes).
 
 `DATA_MAX` stays at 256 MiB. `node` fits; the full `python:3.13` image, 414.5
-MB compressed, does not, and is refused with the number. Larger ones want their files
-on a volume's disk, which cannot start programs yet (`add-volumes`, out of
-scope).
+MB compressed, does not, and is refused with the number. Larger ones want
+their files on a volume's disk, which cannot start programs yet
+(`add-volumes`, out of scope).
+
+The new bound goes in after pull requests 2 and 3 of `bound-file-copies`, which
+ask for and count these larger tables also where the host copies them.
 
 Alternatives: 8,192 (`node` leaves room for 900); 32,768, as volumes have
 (no image that fits 256 MiB needed it, and the tables would be 295 KB).
@@ -140,11 +163,17 @@ can give a wrong tree to a cell, never a written file on the host.
 | Owner, group, mode, times, extended attributes | dropped |
 | The size an entry states | read as many bytes and no more; ended early is refused |
 | Sparse files | refused |
+| Anything at or under `run/rhizo` | refused: the kernel keeps it |
 
 **Limits**, checked while reading, whatever a header says: 16,384 entries,
 256 MiB of blocks, 1 GiB decompressed per image, 128 layers, 4 MiB for a
 manifest, an index or a configuration, 1 GiB compressed on disk. What a
 later layer replaces still counts in the 1 GiB.
+
+**One reading.** What is shown is what is used: the manifest, the
+configuration and the layers come from one reading of the image's file, kept
+open. Where a layer is read a second time, after the operator's answer, it is
+hashed again and must have the digest that was shown.
 
 **Digests** first: a layer is hashed as it comes and used only if the hash is
 its manifest's; so are the configuration and the manifest itself, and the
@@ -168,11 +197,17 @@ layers   4, 43.1 MB, 120.2 MiB of files in 5,632 entries
 command  python3
 env      PATH, LANG, GPG_KEY, PYTHON_VERSION, PYTHON_SHA256
 not kept user app; ports 80/tcp; volume /data
+given    egress api.example.com:443; view ./data at /data (read only); memory 512 MiB
 ```
 
 At a terminal it asks; `--yes` answers, and without a terminal and without
 `--yes` it stops. The answer is kept with the digest: the same image does not
 ask twice, and a tag that comes to mean another digest does.
+
+The approval covers the digest and what the image says. The rights come from
+the command line: the question shows them beside the image, and the audit
+record of every start, asked or not, carries the digest and the options given
+(network, views, limits).
 
 **An image gives no rights.** Network, views, handles and limits are only
 what the options of `run` say, as for any cell. The environment reaches the
@@ -244,30 +279,25 @@ they change the snapshot format.
 `rhizo run ./my-program` for one static or dynamic file is the same path
 without layers: a few lines after phase 2.
 
-## Open questions
+## Decided by the coordinator
 
-1. **Real links in the kernel, or copies made by the host?** Real links. Copies
-   double an image and stop at `python`.
-2. **The snapshot format's number.** Yours to give. One version: links. The
-   bound on files needs none, but a file with more than 4,096 entries does
-   not load in an older kernel, which says it is corrupt.
-3. **A saved file first, or the registry?** The file. It has every hostile
-   layer of the other, and no network, credentials or pins. A registry alone
-   is another pull request of its size.
-4. **A command by a new load in phase 2, or wait for the protocol?** Load.
-   It shows the whole path with no protocol version, and phase 3 replaces only
-   the last step.
-5. **A device node: refuse the image, or leave the entry out?** Refuse. Images
-   of today do not have them, and a program that finds `/dev/null` missing
-   fails later and stranger. A cell has no `/dev` now: if a common image
-   fails for it, that is a change of the kernel's files, not of this one.
-6. **An absolute link in a view: `EXDEV`, or followed in the receiver's tree
-   as Linux does?** `EXDEV`. The cost: a view of `/usr` of an image has some
-   links that do not open.
-7. **Ask before a new image's first run?** Yes, once per digest, `--yes` for
-   scripts. Without a question, a tag typed wrong runs a stranger's program;
-   it runs in a cell, but with the network and views the command line gave.
-8. **Confine the reader from phase 2?** From phase 4. In phase 2 the operator
-   has the file and the reader is safe Rust that writes nothing; in phase 4
-   the child exists already in the proxy's shape.
-9. **16,384 or 32,768 entries?** 16,384 (D3).
+1. Real links in the kernel, not copies made by the host: those double an
+   image and stop at `python`.
+2. Snapshot format version 23 is reserved for phase 1. The bound on files
+   needs no version, but a file with more than 4,096 entries does not load in
+   an older kernel, which says it is corrupt.
+3. A saved file first, the registry later. The file has every hostile layer of
+   the other, and no network, credentials or pins.
+4. Phase 2 loads the image again for each command; phase 3 replaces that step.
+5. A device node refuses the image. A cell has no `/dev` now: if a common
+   image fails for it, that is a change of the kernel's files, not of this
+   one.
+6. An absolute link in a view is `EXDEV`. The cost: a view of `/usr` of an
+   image has some links that do not open.
+7. The operator is asked once per digest; `--yes` for scripts. Without a
+   question, a tag typed wrong runs a stranger's program with the network and
+   views the command line gave.
+8. The reader is confined from phase 4, on two conditions for phase 2: the
+   fuzz test of task 2.1, and a help text that says a file is as trusted as
+   its origin.
+9. 16,384 entries (D3).

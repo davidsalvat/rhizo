@@ -21,3 +21,11 @@ root, as in any path.
 #### Scenario: A link in a view
 - **WHEN** a view holds a link to `/etc/passwd` and its receiver opens it
 - **THEN** it fails with `EXDEV`, whether the receiver has that file or not
+
+#### Scenario: A link replaced while it is followed
+- **WHEN** one cell replaces a name in a shared view with a link out of it, over and over, while another opens paths through that name
+- **THEN** every open gives a file of the view or fails, never a file outside it
+
+#### Scenario: Into the kernel's directory
+- **WHEN** a cell's own link points to `/run/rhizo/kernel`, and a view it was given holds the same link
+- **THEN** the first opens as the path itself does, and the second fails with `EXDEV`

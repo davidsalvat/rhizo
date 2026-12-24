@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Links in snapshots
-A snapshot SHALL keep a cell's symbolic links. Decoding SHALL refuse a link
+From format version 23, a snapshot SHALL keep a cell's symbolic links. Decoding SHALL refuse a link
 with an empty target, one longer than 4,095 bytes or holding a zero byte, or
 one that has entries. A file of an earlier format version SHALL load as one
 without links.

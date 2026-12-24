@@ -1,8 +1,12 @@
 # Tasks
 
-## 1. Links and files in the kernel (snapshot format: number from the coordinator)
+## 1. Links and files in the kernel (snapshot format 23)
 
-- [ ] 1.1 `rhizo-fs`: a link as a kind of node, followed in the path walk as the `files` delta says, never out of a view; removing, renaming and listing act on the link; its target counts against the cell's memory. Verify: host tests for each scenario, and a property test that no path through links leaves a view.
+After pull requests 2 and 3 of `bound-file-copies`, which count the larger
+tables of 1.2. The delta of `isolation` changes one number and adds a scenario:
+take the rest of that requirement as it stands in main when 1.2 opens.
+
+- [ ] 1.1 `rhizo-fs`: a link as a kind of node, followed in the path walk as the `files` delta says, never out of a view; removing, renaming and listing act on the link; its target counts against the cell's memory. Verify: host tests for each scenario, and a property test that no path through links leaves a view, also when a link is replaced at every step of the walk.
 - [ ] 1.2 The bound of 16,384. Verify: host test at the bound; the cost of the first change in a copy of a full tree, in the pull request.
 - [ ] 1.3 The format version with links, its checks and the upgrade. Verify: round trip and forged-target tests, a file of the version before loads, the decoder's fuzzer.
 - [ ] 1.4 `rhizo-abi`: the calls of the `linux-abi` delta. Verify: a C cell whose output on Linux is the expectation, on both architectures.
@@ -10,10 +14,10 @@
 
 ## 2. `rhizo run --image FILE`
 
-- [ ] 2.1 `cli/src/image/layers.rs`: layers to a tree of plain names, by the table and the limits of D4. Verify: a host test for each row of the table and each limit, among them a bomb, a path through a link and a lying size; a fuzz test that a tree it accepts has no name with `/`, `.` or `..`.
-- [ ] 2.2 Saved images: `docker save` and OCI layouts, digests before use, the architecture chosen. Verify: host tests with small images made by the test, one of them with a wrong digest.
+- [ ] 2.1 `cli/src/image/layers.rs`: layers to a tree of plain names, by the table and the limits of D4. Verify: a host test for each row of the table and each limit, among them a bomb, a path through a link and a lying size; a fuzz test that a tree it accepts has no name with `/`, `.` or `..` (required by decision 8).
+- [ ] 2.2 Saved images: `docker save` and OCI layouts, digests before use, one reading (D4), the architecture chosen; the help says a file is as trusted as its origin. Verify: host tests with small images made by the test, one with a wrong digest and one replaced between showing and use.
 - [ ] 2.3 The template from the tree (D1): program found through `PATH` and links, `#!`, arguments, environment and working directory. Verify: a control test runs a C program from an image made by the test and reads its output and exit status.
-- [ ] 2.4 What the operator sees and answers, the kept answer, the audit record (D5). Verify: host tests of the text with control characters, and that no terminal and no `--yes` stops it.
+- [ ] 2.4 What the operator sees and answers, the kept answer with the snapshot's hash (D1), the audit record with the options given (D5). Verify: host tests of the text with control characters, that no terminal and no `--yes` stops it, that a replaced snapshot is not sent, and the modes of the directory and its files.
 - [ ] 2.5 `python:3.13-slim` from a file, in the workflow that already downloads pinned files, by digest. Verify: it prints 42 on both architectures.
 
 ## 3. A command without another load (control protocol: number from the coordinator)

@@ -52,8 +52,7 @@ CPython of `python:3.13-slim` ran from their own images' files.
 - `files`: symbolic links.
 - `isolation`: the bound on a cell's files.
 - `linux-abi`: the calls that read and follow links.
-- `snapshots`: a format version with links. **Its number is the
-  coordinator's to give.**
+- `snapshots`: format version 23, with links.
 
 ## Impact
 
