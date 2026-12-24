@@ -24,6 +24,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
+    ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -501,6 +502,46 @@ fn host_operations_leave_other_cells_running() {
     assert!(host.kill(spinner));
     assert!(host.kill(watcher));
     assert_eq!(host.live(), 0);
+}
+
+/// A cell makes one long system call of each kind while the host asks for
+/// the cell every millisecond: prints how long the call took, the first time
+/// and the shortest, and the longest time between two answers to the host
+/// (change `bound-long-calls`, task 1.1).
+fn long_calls_and_the_host_that_waits() {
+    let kinds = [
+        "getrandom",
+        "mmap",
+        "mprotect-reserved",
+        "mprotect-large",
+        "mprotect-small",
+        "munmap-small",
+        "write-new",
+        "write-over",
+        "read",
+        "mmap-file",
+        "mmap-file-again",
+        "ftruncate",
+    ];
+    for kind in kinds {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000));
+        let id = spawn(&mut host, "longcall", &[kind.as_bytes()]);
+        let (mut last, mut longest) = (None, 0);
+        host.run(|h| {
+            h.pending_pages(id);
+            let now = crate::cell::now_ns();
+            longest = longest.max(now - last.replace(now).unwrap_or(now));
+            false
+        });
+        let (ending, output) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0), "{output}");
+        let line = alloc::format!(
+            "long call over 8 MiB: {} ns, host waited {longest} ns\n",
+            output.trim_end()
+        );
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+    }
 }
 
 /// Host operations mixed from the run's stop condition while cells run on
