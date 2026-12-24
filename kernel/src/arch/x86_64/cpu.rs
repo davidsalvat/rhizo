@@ -46,9 +46,24 @@ macro_rules! count_clearing {
         concat!("inc qword ptr gs:[", $offset, "]")
     };
 }
-#[cfg(all(feature = "cells", not(feature = "ktest")))]
+#[cfg(not(all(feature = "cells", feature = "ktest")))]
 macro_rules! count_clearing {
     ($offset:literal) => {
+        ""
+    };
+}
+
+/// Assembly only builds that run cells have: the copies of the entry code
+/// that clear buffers, whose `PerCpu` fields the boot-only build lacks.
+#[cfg(feature = "cells")]
+macro_rules! with_cells {
+    ($code:literal) => {
+        $code
+    };
+}
+#[cfg(not(feature = "cells"))]
+macro_rules! with_cells {
+    ($code:literal) => {
         ""
     };
 }
@@ -224,6 +239,12 @@ impl PerCpu {
         other
     }
 }
+
+/// The offsets the entry code clears buffers and counts it with.
+#[cfg(feature = "cells")]
+const _: () = assert!(core::mem::offset_of!(PerCpu, verw) == 72);
+#[cfg(feature = "ktest")]
+const _: () = assert!(core::mem::offset_of!(PerCpu, cleared) == 80);
 
 /// The number of the CPU running this code.
 pub fn index() -> usize {
@@ -793,9 +814,15 @@ rhizo_entry_b_start:
     .global rhizo_enter_cell_kpti
 rhizo_enter_cell_kpti:
     RHIZO_ENTER_CELL 1 0
+    "#,
+    with_cells!(
+        r#"
     .global rhizo_enter_cell_kpti_clear
 rhizo_enter_cell_kpti_clear:
     RHIZO_ENTER_CELL 1 1
+    "#
+    ),
+    r#"
     .global rhizo_syscall_entry_kpti
 rhizo_syscall_entry_kpti:
     RHIZO_SYSCALL_ENTRY 1
@@ -857,9 +884,15 @@ rhizo_entry_b_end:
     .global rhizo_enter_cell
 rhizo_enter_cell:
     RHIZO_ENTER_CELL 0 0
+    "#,
+    with_cells!(
+        r#"
     .global rhizo_enter_cell_clear
 rhizo_enter_cell_clear:
     RHIZO_ENTER_CELL 0 1
+    "#
+    ),
+    r#"
     .global rhizo_syscall_entry
 rhizo_syscall_entry:
     RHIZO_SYSCALL_ENTRY 0

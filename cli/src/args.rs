@@ -37,12 +37,11 @@ Commands:
                              an effect, and it makes a bare system call 4 to
                              5 times slower on the AMD CPUs measured (about
                              0.2 us more). Without effect on other CPUs
-                             The deny floor no egress policy reaches holds
-                             the host's own addresses, private networks
-                             (10/8, 172.16/12, 192.168/16, 100.64/10),
-                             loopback, link-local 169.254/16, 0/8 and
-                             240/4 (behind NAT, a host does not know its
-                             public address: add it with --deny):
+
+      The deny floor no egress policy reaches holds the host's own addresses,
+      private networks (10/8, 172.16/12, 192.168/16, 100.64/10), loopback,
+      link-local 169.254/16, 0/8 and 240/4 (behind NAT, a host does not know
+      its public address: add it with --deny). These change it:
       --model <host:port>    The model endpoint, carved out of the floor:
                              every cell whose policy allows it gets there,
                              those with egress `full` too (and what
