@@ -480,7 +480,7 @@ impl Host {
             return None;
         }
         if limited {
-            self.copies_entered(id);
+            self.copies_entered(id, &mut children);
         }
         if any_handles() {
             self.copy_handles(id, &ends, &mut children);
@@ -524,13 +524,19 @@ impl Host {
             true => parent.fs.sockets().collect(),
             false => Vec::new(),
         };
+        // The limit of a copy that is no root comes out of its parent's.
+        let carved = limited && (!siblings || !self.is_root(id));
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             if !may_copy(&parent.cell) {
                 break;
             }
+            let mut cell = parent.cell.clone();
+            if carved {
+                cell.quota.memory = u64::MAX; // until it is in the tree
+            }
             let Some(child) = self.child_of(
-                parent.cell.clone(),
+                cell,
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 parent.output.is_some(),
@@ -801,7 +807,10 @@ impl Host {
         if !may_copy(cell) {
             return None;
         }
-        let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        if limited && !self.is_root(id) {
+            cell.quota.memory = u64::MAX; // until it is in the tree
+        }
         let ends: Vec<u32> = match any_handles() {
             true => fs.sockets().collect(),
             false => Vec::new(),
@@ -814,7 +823,7 @@ impl Host {
             return None;
         }
         if limited {
-            self.copies_entered(id);
+            self.copies_entered(id, &mut copies);
         }
         if any_handles() {
             self.copy_handles(id, &ends, &mut copies);
