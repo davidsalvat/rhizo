@@ -64,9 +64,9 @@ refuses honest programs that fit today.
 
 The rule needs no counter: the free frames are already read under the frame
 allocator's lock to give out the page. While a quarter of all that cells share
-is free, no cell can hold more than three times as much, so one comparison
-with a number fixed at boot decides, and what the cell holds is read only
-below that.
+is free, no cell can hold more than three times as much. So one comparison
+with a number fixed at boot decides, which also covers the kernel's reserve
+and the parking watermark. Below it, all is asked in full, out of line.
 
 **The balloon.** The host cannot take frames from the kernel: its balloon
 device only reports free blocks (`park-idle-cells`, D8), with no inflate. A
