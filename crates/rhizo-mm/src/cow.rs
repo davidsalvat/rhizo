@@ -682,7 +682,9 @@ impl<F: EntryFormat> PageTable<F> {
             writable = F::with_leaf_executable(writable, false);
         }
         if shared {
-            if size == PageSize::Large
+            // Probe (#635): PROMOTE 1, a 2 MiB page copied whole at once.
+            if PROBE_SPLIT
+                && size == PageSize::Large
                 && split_large::<F>(mem, frames, tlb, slot, entry, writable, virt)?
             {
                 return Ok(true);
@@ -1061,6 +1063,9 @@ const COPIES_FULL: u64 = 0x7f;
 /// The copy at which the rest of a split page is copied too and the page
 /// mapped whole again (design D5 of `cow-small-pages`).
 const PROMOTE: u64 = 8;
+
+/// Probe (#635): whether a shared 2 MiB page is split on its first write.
+const PROBE_SPLIT: bool = false;
 
 fn copies_in(entry: u64) -> u64 {
     (entry & COPIES_MASK) >> COPIES_SHIFT
