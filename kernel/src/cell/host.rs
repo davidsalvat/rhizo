@@ -71,7 +71,7 @@ pub struct Host {
     pub(super) finished: Vec<Finished>,
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
-    pub(super) templates: Vec<(Cell, Fs, WxRanges, u64)>,
+    pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
     /// The module table: templates registered as modules (design D4 of
     /// `add-cell-modules`).
     pub(super) modules: Vec<modules::Module>,

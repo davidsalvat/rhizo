@@ -71,7 +71,7 @@ impl Host {
         if self.is_published(id) {
             return Ok(());
         }
-        let Some((_, fs, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) else {
+        let Some((_, fs, _)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) else {
             return Err(Refused::NoTemplate);
         };
         let pinned = publish_files(fs);

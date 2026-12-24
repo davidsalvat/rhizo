@@ -106,38 +106,62 @@ such cells would then not fit in this VM, as they do today.
 
 ## D3. Copies
 
-A copy made by the host shares its source's pages, and today its meter
-starts at zero. Two things follow.
+A copy made by the host shares its source's pages, and its meter starts at
+zero. Two things follow.
 
 - **New memory.** A copy gets no allowance of its own to escape with: what
   it takes lowers what is free, which every cell without a limit is measured
   against. A copy may take three quarters of what is left, as any new cell.
-- **Pages it shares.** Writing one takes a frame that no meter counts for a
-  cell without a limit. So a copy starts with what its source held as
-  *inherited*, one number set at the copy. The rule adds it to what the copy
-  holds, whatever the copy asks for, and is asked when a shared page is
-  copied. It is not reduced when the copy unmaps inherited memory, which
-  errs on the side of refusing. It goes when the copy gets a memory limit,
-  as any copy does that enters another domain with pages of its own.
+- **Pages it shares.** Writing one takes a frame, for the source as for the
+  copy, that no meter of a cell without a limit counts. So each such cell
+  counts the frames it *copied*: taken to copy what it shares, and not given
+  back. The next one is refused when that count would pass three times what
+  is left. Copying is treated as new memory is.
 
-**Shown to help (task 1.2).** Where every copy writes all it shares, this part
-changes nothing: the first cells to end give their memory back. It matters
-when each writes some. With a cell of 46 % of the memory and three holders
-that each write 17 % of it, 3 % stay free and none ends without this part;
-with it the third is refused, and a new cell of 10 % runs. The test does this
-with copies of a cell and with cells of a template, and fails without either.
+**Why not all it shares.** The first design counted what a copy shares as
+held. A write cannot return `ENOMEM`: a page refused there ends the cell. A
+cell near its most, forked, was ended at its first write to its stack, and so
+was the copy. Any cell sharing pages could also be ended because another took
+memory.
 
-`sysinfo` in a copy without a limit shows what it inherited as used, as it
-does for the memory of its source.
+**Who is refused.** Only a cell that copied more than three times what is
+left. One that copied `c` frames goes on while a third of `c` is free,
+whatever it holds and whatever others do; when nothing is left, all are
+refused, as today.
 
-**Beside the families of `count-inherited-memory`.** There, a member counts
-all it maps from the fork on, what it shares included, so its *inherited* is
-zero. This number is only for the copies that are of no family: those of a
-cell that never had a memory limit.
+**What is left.** One cell can ask for three quarters of what it finds and
+copy three quarters of the rest: it leaves a sixteenth, not a quarter, and
+`n` such cells `1/16^n`. Copying needs pages the host shared with it.
+
+**Why not both in one count.** That would leave a quarter. But a program that
+takes memory until `ENOMEM`, and handles it, would then be ended at its next
+write to a page it shares. Being told no must not end it.
+
+**When the count goes back to zero.** Without that, a cell the host forks
+often would be ended by its own ordinary writes. All the ways, each the
+host's alone:
+
+| Event | The count |
+|---|---|
+| The host forks the cell (`Host::fork`) | back to zero |
+| Suspend and resume, or load, in place or not | zero: a new meter, which counts the pages it brings back as used |
+| A template made from the cell | the cell is over; each cell from it starts at zero |
+| The cell asks for a copy of itself | kept: the kernel makes the copy before the tree refuses it, so the reset is not in what both share |
+| The host sets a memory limit | zero, as it is under the limit instead |
+
+A cell has no request to suspend, resume, load or fork another; what it may
+ask for (children, modules, moves in the tree) makes no cell without a limit.
+
+The count is not saved: the snapshot format does not change.
+
+**Shown (task 1.2).** Two holders of half the memory that each write 22.5 %
+of it: without this, 5 % stays free and none is refused; with it the second
+is, and a new cell of 10 % runs. The same with cells of a template. A cell
+that holds 85 % is forked, and it and its copy go on; so do one of 72 % and
+its three copies.
 
 A cell cannot make copies of itself without a memory limit. With one, its
-children come out of its own budget, as today. A copy of a template inherits
-what the template held.
+children come out of its own budget, as today.
 
 ## D4. Resume, load, bundles
 

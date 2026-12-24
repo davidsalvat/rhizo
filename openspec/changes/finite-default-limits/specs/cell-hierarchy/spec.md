@@ -30,17 +30,22 @@ memory aside.
 - **THEN** the cell with the limit still gets all of its own
 
 ### Requirement: Copies under the rule for cells without a limit
-What a copy shares with its source SHALL count as held by the copy, also
-when it writes it. This SHALL hold for copies of a cell and for cells made
-from a template.
+The kernel SHALL count the memory a cell without a memory limit takes to copy
+pages it shares, and SHALL refuse a copy that would take that count past three
+times what is then left free. What the cell holds besides SHALL NOT count
+there. Only the host SHALL be able to set the count back to zero.
 
 #### Scenario: Copies write what they share
-- **WHEN** copies of a cell without a memory limit write the pages they share with it, one after another
-- **THEN** a copy is refused a page once what is left free is a third of what it holds, and a new cell still runs
+- **WHEN** a cell without a memory limit and its copy, or two cells of a template, write pages they share, one after another
+- **THEN** one is refused a page once it copied three times what is left free, and a new cell still runs
 
-#### Scenario: Copies set nothing aside
-- **WHEN** a cell at the most the rule lets it hold is forked three times
-- **THEN** the three copies run
+#### Scenario: A big cell is forked
+- **WHEN** a cell at the most the rule lets it hold is forked three times, and each of the four writes a little of what it shares
+- **THEN** all four go on
+
+#### Scenario: Asking for copies clears nothing
+- **WHEN** a cell without a memory limit asks for a copy of itself, which is refused, between its writes to pages it shares
+- **THEN** it is refused a page as if it had not asked
 
 ### Requirement: Coming back under the rule for cells without a limit
 The rule SHALL NOT keep the kernel from ending, suspending, resuming or

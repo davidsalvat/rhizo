@@ -251,12 +251,11 @@ impl Host {
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
         }
-        let holds = live.frames.holds();
         let Live {
             cell, fs, demand, ..
         } = *live;
         let id = cell.id;
-        self.templates.push((cell, fs, demand.wx, holds));
+        self.templates.push((cell, fs, demand.wx));
         Ok(id)
     }
 
@@ -554,10 +553,12 @@ impl Host {
             ) else {
                 break;
             };
-            if !limited {
-                child.frames.inherit(parent.frames.holds());
-            }
             children.push(child);
+        }
+        if siblings {
+            // The host's fork: a cell must not clear its count by asking
+            // for a copy of itself, even one that is refused.
+            parent.frames.set_copied(0);
         }
         parent.cell.quota.memory = memory;
         // The parent lost write access to everything it shares: drop what its
@@ -681,11 +682,10 @@ impl Host {
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
         }
-        let holds = live.frames.holds();
         let Live {
             cell, fs, demand, ..
         } = *live;
-        self.templates.push((cell, fs, demand.wx, holds));
+        self.templates.push((cell, fs, demand.wx));
         self.pause_deadline(id);
         true
     }
@@ -709,7 +709,7 @@ impl Host {
             }
             false => rhizo_snapshot::Handles::default(),
         };
-        let (cell, fs, wx, _) = self.templates.iter_mut().find(|(c, ..)| c.id == id)?;
+        let (cell, fs, wx) = self.templates.iter_mut().find(|(c, ..)| c.id == id)?;
         // What it is loaded into is a copy, as its forks are.
         if let Some(s) = cell.signals.as_deref_mut() {
             s.keep_for_copy();
@@ -794,7 +794,7 @@ impl Host {
     /// time it used before it was one, `None` if it did not exist.
     pub(super) fn remove_template(&mut self, id: u32) -> Option<u64> {
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
-        let (template, fs, ..) = self.templates.swap_remove(index);
+        let (template, fs, _) = self.templates.swap_remove(index);
         self.forget_modules(template.id);
         self.end_template_memory(template.id, template.root);
         release_sockets(&fs, template.id, true);
@@ -820,11 +820,11 @@ impl Host {
         if limited && !self.admits_copies(id, 1) {
             return None;
         }
-        let (cell, fs, wx, holds) = &self.templates[index];
+        let (cell, fs, wx) = &self.templates[index];
         if !may_copy(cell) {
             return None;
         }
-        let (mut cell, fs, wx, holds) = (cell.clone(), fs.clone(), wx.clone(), *holds);
+        let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let carved = limited && !self.is_root(id);
         if carved {
             cell.quota.memory = u64::MAX; // until it is in the tree
@@ -834,9 +834,6 @@ impl Host {
             false => Vec::new(),
         };
         let mut child = self.child_of(cell, fs, wx, (capture, echo), !carved)?;
-        if !limited {
-            child.frames.inherit(holds);
-        }
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
