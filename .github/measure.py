@@ -101,7 +101,7 @@ def one(which, package, spec, lap):
             f.write('[budget]\nchildren = 16\nmemory = "128M"\nsockets = 4\n\n[[allow]]\n'
                     f'module = "{package}"\nunsigned = true\n')
         for _ in range(5):
-            _, _, text = run("run", "python", "--file", f"/app/agent.py={agent}", "--modules", policy, "--mem",
+            _, _, text = run("run", "python", "--file", f"/app/agent.py={AGENT}", "--modules", policy, "--mem",
                              "160M", "--sockets", "16", "--cells", "20", "--", "/app/agent.py", package, "8")
             us = [int(x) // 1000 for x in re.findall(r"add (\d+)", text)]
             say(which=which, package=package, lap=lap, step="add", us=us)
