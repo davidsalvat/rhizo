@@ -817,47 +817,48 @@ impl Host {
     pub fn spawn_from_template(&mut self, id: u32, capture: bool, echo: bool) -> Option<u32> {
         let _p = cost::scope(Part::Spawn);
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
+        let (cell, fs, _) = &self.templates[index];
+        if !may_copy(cell) {
+            return None;
+        }
+        // One check for most copies: of a cell without a memory limit, in
+        // which the kernel changes nothing before they run.
+        match cell.quota.memory == u64::MAX && !any_handles() && !fs.has_sockets() {
+            true => self.copy_template(id, index, true, (capture, echo)),
+            false => self.copy_held(id, index, (capture, echo)),
+        }
+    }
+
+    /// [`copy_template`](Self::copy_template) for the other copies, with
+    /// the memory for what the kernel changes in them held until it has
+    /// (design D3 of `bound-file-copies`).
+    #[inline(never)]
+    fn copy_held(&mut self, id: u32, index: usize, out: (bool, bool)) -> Option<u32> {
         let limited = self.templates[index].0.quota.memory != u64::MAX;
         if limited && !self.admits_copies(id, 1) {
             return None;
         }
-        if !may_copy(&self.templates[index].0) {
-            return None;
-        }
-        // One check for a copy the kernel changes nothing in, as most.
-        let changes = any_handles() || self.templates[index].1.has_sockets();
-        match changes {
-            false => self.copy_template(index, limited, false, (capture, echo)),
-            true => self.copy_changed(index, limited, (capture, echo)),
-        }
-    }
-
-    /// [`copy_template`](Self::copy_template) for a copy the kernel changes
-    /// before it runs, with the memory for that held until it has (design D3
-    /// of `bound-file-copies`).
-    #[cold]
-    #[inline(never)]
-    fn copy_changed(&mut self, index: usize, limited: bool, out: (bool, bool)) -> Option<u32> {
-        let handles = any_handles() && self.holds_handles(self.templates[index].0.id);
+        let handles = any_handles() && self.holds_handles(id);
         let _aside = hold_for_copies(&self.templates[index].1, handles, 1)?;
-        self.copy_template(index, limited, true, out)
+        self.copy_template(id, index, false, out)
     }
 
-    /// A new cell from the template at `index`, with a memory limit if
-    /// `limited`; the kernel changes the copy if `changes`. Inlined, so the
-    /// copies nothing changes in carry nothing of the others.
+    /// A new cell from template `id`, at `index`: `plain` if it has no
+    /// memory limit and the kernel changes nothing in the copy. Inlined, so
+    /// that plain copies carry nothing of the others.
     #[inline(always)]
     fn copy_template(
         &mut self,
+        id: u32,
         index: usize,
-        limited: bool,
-        changes: bool,
+        plain: bool,
         out: (bool, bool),
     ) -> Option<u32> {
         let (cell, fs, wx) = &self.templates[index];
-        let id = cell.id;
         let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
-        let ends: Vec<u32> = match changes {
+        let limited = !plain && cell.quota.memory != u64::MAX;
+        let handles = !plain && any_handles();
+        let ends: Vec<u32> = match handles {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
@@ -875,7 +876,7 @@ impl Host {
         if limited && !self.copies_entered(id, &mut copies) {
             return None;
         }
-        if changes && any_handles() {
+        if handles {
             self.copy_handles(id, &ends, &mut copies);
         }
         let [child] = copies;
