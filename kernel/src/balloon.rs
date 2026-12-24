@@ -89,6 +89,9 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
+/// Option B probe: when the period of the running path began.
+static DUE_PERIOD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Once frames freed since the last report reach the threshold, reports
 /// the free blocks that stayed free over the whole period before, and
 /// starts a new period. A block freed again within the period is being
@@ -100,6 +103,12 @@ pub fn report_if_due() {
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
     {
         let t0 = crate::cell::now_ns();
+        // Option B: a period of this path lasts at least `QUIET_NS`.
+        let last = DUE_PERIOD.load(Ordering::Relaxed);
+        if t0.saturating_sub(last) < rhizo_mm::quiet::QUIET_NS {
+            return;
+        }
+        DUE_PERIOD.store(t0, Ordering::Relaxed);
         reports(true, true);
         LONGEST_DUE_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
     }
