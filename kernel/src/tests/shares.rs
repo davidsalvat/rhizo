@@ -285,7 +285,8 @@ fn cpu_cap_holds_a_gang() {
 /// what the scheduler counts and the quota does not is less per slice than a
 /// whole slice of the cell with one thread, on the same machine, for each
 /// CPU: they may wait for one another to take and file. With many the looks
-/// at each weigh most, and nine tenths must be counted. A host that stops
+/// at each weigh most, and nine tenths must be counted: on one CPU only, as
+/// on several the host may wait seconds for the cell's lock. A host that stops
 /// the machine in between only adds to what is missed: the best of a few
 /// tries. The fixed work itself is held by the instruction counts
 /// (`cell.switch_insns`, `cell.pipe_rtt_insns`), not here in time.
@@ -293,7 +294,8 @@ fn timers_no_thread_runs_for_are_charged() {
     const TRIES: usize = 5;
     let cpus = crate::smp::count() as u64;
     let mut one = 0; // a whole slice of one thread, ns
-    for extra in [0, 1, 200] {
+    let extras: &[u64] = if cpus > 1 { &[0, 1] } else { &[0, 1, 200] };
+    for &extra in extras {
         let mut host = Host::new();
         let root = spawn(&mut host, "idle", &[]);
         let quota = Quota {
