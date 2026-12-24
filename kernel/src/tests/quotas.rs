@@ -519,30 +519,34 @@ fn waits_for_a_report() {
         crate::balloon::hold_as_reported(1, 50_000_000, |n| HELD.store(n, Ordering::Release));
         0
     }
-    let mut host = Host::new();
     let fill = |host: &mut Host, bytes: u64| {
         let mib = alloc::format!("{}", bytes >> 20);
         let id = spawn(host, "ballast", &[b"all", mib.as_bytes(), b"hold"]);
         host.run(|h| h.output(id) == Some(b"filled\n"));
         id
     };
-    // Each round's whole blocks, taken while there are some: once memory is
-    // filled, what is left is in pieces, which no report takes. Filled to
-    // 85 %, as above a quarter free the rule is not asked.
-    let free = free_for_cells();
-    let blocks = [(); 2].map(|()| fill(&mut host, 16 << 20));
-    fill(&mut host, free_for_cells() - free * 15 / 100);
-    let _rule = LeaveFree::on();
-    for (page, id) in [true, false].into_iter().zip(blocks) {
-        assert!(host.kill(id));
+    for page in [true, false] {
+        // Whole blocks to hold, taken while there are some: once memory is
+        // filled, what is left is in pieces, which no report takes. Filled
+        // to 90 %, so that with the blocks out less than a quarter is left,
+        // above which the rule is not asked. Each round fills anew: blocks
+        // held once are not held again.
+        let mut host = Host::new();
+        let free = free_for_cells();
+        let blocks = fill(&mut host, 8 << 20);
+        fill(&mut host, free_for_cells() - free / 10);
+        let _rule = LeaveFree::on();
+        assert!(host.kill(blocks));
         let whole = memory::with_frames(|f| f.free_blocks().reportable);
         assert!(whole > Some(0), "free blocks to hold");
-        let holds = 3 * memory::free_for_cells() - 64;
+        let free = memory::free_for_cells();
+        let holds = 3 * free - 64;
         HELD.store(u64::MAX, Ordering::Relaxed);
         crate::smp::post(1, hold, 0);
         while HELD.load(Ordering::Acquire) == u64::MAX {
             core::hint::spin_loop();
         }
+        let left = memory::free_for_cells();
         let refused = !memory::cell_may_hold(0, holds);
         let frame = match page {
             true => crate::cell::KernelFrames.alloc_unlimited(PageSize::Small, holds),
@@ -553,9 +557,16 @@ fn waits_for_a_report() {
         if let Some(f) = frame {
             crate::cell::KernelFrames.free(f, PageSize::Small);
         }
-        assert!(HELD.load(Ordering::Relaxed) > 64, "blocks were out");
-        assert!(refused, "short while they are out");
-        assert!(room, "kernel memory once they are back");
-        assert_eq!(frame.is_some(), page, "a page once they are back");
+        let quarter = memory::shared_frames().div_ceil(4);
+        let out = HELD.load(Ordering::Relaxed);
+        let of = alloc::format!(
+            "page {page}: {free} frames free, {out} then out, {left} left, \
+             a quarter is {quarter}, {holds} held"
+        );
+        assert!(out > 64, "blocks were out ({of})");
+        assert!(left < quarter, "the rule is asked ({of})");
+        assert!(refused, "short while they are out ({of})");
+        assert!(room, "kernel memory once they are back ({of})");
+        assert_eq!(frame.is_some(), page, "a page once they are back ({of})");
     }
 }
