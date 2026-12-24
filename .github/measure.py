@@ -8,7 +8,7 @@ AGENT = """import sys, time
 import rhizo_module
 for i in range(int(sys.argv[2])):
     t0 = time.monotonic_ns()
-    m = rhizo_module.add(sys.argv[1], "m%d" % i)
+    m = rhizo_module.add(sys.argv[1], "m%d" % i, memory=8 << 20, sockets=0)
     m.eval("None")
     print("add", time.monotonic_ns() - t0, flush=True)
 """
@@ -79,14 +79,14 @@ def one(which, package, spec, lap):
         with open(lock, "w") as f:
             f.write(f"{pin} --hash=sha256:{sha}\n")
         file = os.path.join(out, f"{package}-1.0.rzmod")
-        for _ in range(3 if package == "demo" else 1):
+        for _ in range(1):
             if os.path.exists(file):
                 os.remove(file)
             ms, _, _ = run("module", "build", lock, "--name", package, "--version", "1.0", *imports,
                            "--out", out, "--offline")
             say(which=which, package=package, lap=lap, step="build", ms=ms)
         say(which=which, package=package, lap=lap, step="file", bytes=os.path.getsize(file))
-        n = 5 if package == "demo" else 2
+        n = 1
         for i in range(n):
             more = ["--deadline", "9m"] if which == "after" else []
             ms, _, _ = run("module", "load", file, "--unsigned", *more)
@@ -100,11 +100,13 @@ def one(which, package, spec, lap):
         with open(policy, "w") as f:
             f.write('[budget]\nchildren = 16\nmemory = "128M"\nsockets = 4\n\n[[allow]]\n'
                     f'module = "{package}"\nunsigned = true\n')
-        for _ in range(3):
+        for _ in range(5):
             _, _, text = run("run", "python", "--file", f"/app/agent.py={agent}", "--modules", policy, "--mem",
                              "160M", "--sockets", "16", "--cells", "20", "--", "/app/agent.py", package, "8")
-            say(which=which, package=package, lap=lap, step="add",
-                us=[int(x) // 1000 for x in re.findall(r"add (\d+)", text)])
+            us = [int(x) // 1000 for x in re.findall(r"add (\d+)", text)]
+            say(which=which, package=package, lap=lap, step="add", us=us)
+            if len(us) < 8:
+                print("error add:", text[-1500:].replace("\n", " | "), flush=True)
     finally:
         run("down", may_fail=True)
 
@@ -115,8 +117,8 @@ for which in TREES:  # builds the kernels and warms the caches
         one(which, "demo", specs["demo"], "warm")
     except Exception as e:
         print("error", which, e, flush=True)
-for lap in range(3):
-    for package in ("demo", "numpy"):
+for lap in range(4):
+    for package in ("demo", "numpy") if vmm == "firecracker" else ("demo",):
         for which in ("before", "after") if lap % 2 == 0 else ("after", "before"):
             try:
                 one(which, package, specs[package], lap)
