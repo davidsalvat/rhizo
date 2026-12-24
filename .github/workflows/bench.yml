@@ -19,9 +19,14 @@ env:
 
 jobs:
   bench:
-    name: probe-635-groups
+    name: Probe #635: p8, g64 P4, g64 P6 and g32 P6 alternately
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    # Three copies of the job, each on the machine it gets.
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
     env:
       RHIZO_NODE: "1"
     steps:
@@ -44,11 +49,11 @@ jobs:
               echo "::group::round $round build $label ($ref)"
               cargo xtask --arch x86_64 bench --env ci --no-reference --no-icount --output "out/$label-$round.json" > "out/$label-$round.log" 2>&1 || echo "build $label round $round failed: $?"
               echo "::endgroup::"
-              grep -aE 'rhizo-probe' "out/$label-$round.log" | sed "s/^/$label-$round /" || true
+              grep -aE '^(workload\.(python_warm|node_warm|agent_fork|cpython_warm|numpy_warm)_us|cell\.(fork_touch|resume_touch)_us)/|rhizo-probe|runner class' "out/$label-$round.log" | sed "s/^/$label-$round /" || true
             done
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-results
+          name: probe-results-${{ matrix.copy }}
           path: out/
