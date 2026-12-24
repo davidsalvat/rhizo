@@ -361,6 +361,7 @@ impl RunArgs {
             control: false,
             broker: None,
             vsock: None,
+            leave_free: false,
         }
     }
 }
