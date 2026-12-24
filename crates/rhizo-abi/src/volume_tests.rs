@@ -37,6 +37,7 @@ const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0x40;
 const O_APPEND: u64 = 0x400;
 const O_DSYNC: u64 = 0x1000;
+const DUP3: u64 = 24;
 const O_SYNC: u64 = 0x10_1000;
 
 /// Where the cell keeps what it writes, and where it reads to.
@@ -198,7 +199,7 @@ impl Rig {
             assert!(!self.w.cell.threads.is_runnable(), "it uses no CPU");
             self.wake();
             let t = self.w.cell.threads.get(tid).unwrap();
-            assert_eq!(t.wait, Wait::Ready);
+            assert!(t.wait.is_ready());
             if t.regs.pc == pc {
                 return t.regs.gpr[0] as i64;
             }
@@ -582,7 +583,7 @@ fn volume_o_sync_count_at_a_signal_is_durable() {
     assert!(moved > 0, "the cache is full");
     r.signal(other, me);
     assert!(
-        !matches!(r.w.cell.threads.current().wait, Wait::Ready),
+        !r.w.cell.threads.current().wait.is_ready(),
         "not before its bytes are durable"
     );
     r.wake();
@@ -651,4 +652,73 @@ fn pages_are_brought_in_with_the_volume_unlocked() {
     assert!(r.w.peek(TO_SNAPSHOT, 100) == want[PAGE..]);
     assert_eq!(r.call(PREAD, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
     assert_eq!(r.call(PWRITE, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
+}
+
+/// A thread waits for the disk in the middle of its call, and another gives
+/// the descriptor's number to another file: the call ends with its count,
+/// and the rest goes to, or comes from, no other file.
+#[test]
+fn volume_wait_never_goes_on_in_another_file() {
+    for nr in [WRITE, PWRITE, READ, PREAD] {
+        let mut r = Rig::big();
+        let mut fd = r.open("/v/a", O_CREAT);
+        let reads = matches!(nr, READ | PREAD);
+        if reads {
+            assert_eq!(r.call(WRITE, &[fd, FROM, BIG as u64]), BIG as i64);
+            fd = r.again(fd, "/v/a");
+        }
+        let (me, other) = r.two_threads();
+        let args = [fd, if reads { TO } else { FROM }, BIG as u64, 0];
+        let pc = r.w.cell.regs().pc;
+        assert_eq!(r.w.call(nr, &args).1, Outcome::Block);
+        let moved = i64::from(r.w.cell.threads.current().done);
+        // The other thread puts a file outside the volume in its place.
+        assert!(r.w.cell.threads.make_current(other));
+        let new = r.open_beside("/other", O_CREAT);
+        assert_eq!(r.w.call(WRITE, &[new, FROM, 9000]).0, 9000);
+        assert_eq!(r.w.call(LSEEK, &[new, 0, 0]).0, 0);
+        assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
+        r.w.poke(TO, &vec![0xee; BIG]);
+        assert!(r.w.cell.threads.make_current(me));
+        while r.answer() {}
+        r.w.disk_answered();
+        let ended = if r.w.cell.regs().pc == pc {
+            r.w.cell.regs().gpr[0] as i64
+        } else {
+            r.w.cell.regs_mut().pc = pc;
+            r.w.call(nr, &args).0
+        };
+        let expected = if moved == 0 { -EBADF } else { moved };
+        assert_eq!(ended, expected, "call {nr}, {moved} moved");
+        assert!(r.w.peek(TO, BIG) == vec![0xee; BIG], "call {nr}");
+        assert_eq!(r.w.call(LSEEK, &[fd, 0, 2]).0, 9000, "call {nr}: its size");
+        assert_eq!(r.w.call(PREAD, &[fd, TO, 9000, 0]).0, 9000);
+        assert!(r.w.peek(TO, 9000) == data(9000), "call {nr}: its bytes");
+    }
+}
+
+/// With `O_SYNC`, the bytes such a call counts are durable when it returns.
+#[test]
+fn volume_count_of_a_replaced_descriptor_is_durable() {
+    let mut r = Rig::big();
+    let fd = r.open("/v/a", O_CREAT | O_SYNC);
+    let (me, other) = r.two_threads();
+    let args = [fd, FROM, BIG as u64];
+    let pc = r.w.cell.regs().pc;
+    assert_eq!(r.w.call(WRITE, &args).1, Outcome::Block);
+    let moved = r.w.cell.threads.current().done as usize;
+    assert!(moved > 0);
+    assert!(r.w.cell.threads.make_current(other));
+    let new = r.open_beside("/other", O_CREAT);
+    assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
+    assert!(r.w.cell.threads.make_current(me));
+    r.w.cell.regs_mut().pc = pc;
+    assert_eq!(r.w.call(WRITE, &args).1, Outcome::Block, "for the commit");
+    while !matches!(r.w.cell.threads.get(me), Some(t) if t.wait.is_ready()) {
+        assert!(r.answer(), "a wait for nothing");
+        r.w.disk_answered();
+    }
+    assert_eq!(r.w.cell.regs().gpr[0], moved as u64);
+    assert_eq!(r.w.cell.regs().pc, pc, "past its call");
+    assert!(r.after_power_loss("/v/a") == data(BIG)[..moved]);
 }

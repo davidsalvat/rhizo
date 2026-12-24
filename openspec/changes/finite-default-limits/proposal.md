@@ -11,8 +11,8 @@ cannot suspend the cell that did it, for want of memory.
 ## What Changes
 
 - A cell without a memory limit may hold at most three times the memory it
-  leaves free. One alone stops at 75 %. Any number of them, copies included,
-  always leave some.
+  leaves free. One alone stops at 75 %. The next one, a copy included, may take
+  three quarters of the rest.
 - Nothing is set aside, so `rhizo fork N 3` works where it works today.
 - `rhizo up` turns the rule on; `rhizo up --unlimited` leaves it off, prints
   so and records it.

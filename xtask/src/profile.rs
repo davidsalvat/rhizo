@@ -38,6 +38,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-net", "loopback_rtt_ns", "cell.loopback_rtt"),
     ("rhizo-net", "tcp_resume_ns", "cell.tcp_resume"),
     ("rhizo-net", "egress_check_ns", "net.egress_check"),
+    ("rhizo-net", "egress_opened_ns", "net.egress_opened"),
     ("rhizo-net", "budget_check_ns", "net.budget_check"),
     ("rhizo-chan", "channel_rtt_ns", "cell.channel_rtt"),
     ("rhizo-chan", "handle_pass_ns", "cell.handle_pass"),
@@ -77,6 +78,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-child", "spawn_ns", "cell.child_spawn"),
     ("rhizo-volume", "poll_ns", "volume.poll"),
     ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
+    ("rhizo-volume", "suspend_copies_ns", "volume.suspend_copies"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
     ("rhizo-save", "track_fault_ns", "cell.track_fault"),
 ];
@@ -206,6 +208,7 @@ pub fn measure(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
@@ -298,6 +301,7 @@ fn icount(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples = Samples::default();
     for guest in [&plain, profiled] {
@@ -581,6 +585,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), opts)?;
     if run.result == VmResult::Failed {
@@ -745,9 +750,11 @@ mod tests {
 
     #[test]
     fn what_volumes_cost_others_is_counted() {
-        let c = counted("rhizo-volume poll_ns=2 revoke_copies_ns=3\n", "insns");
+        let line = "rhizo-volume poll_ns=2 revoke_copies_ns=3 suspend_copies_ns=4\n";
+        let c = counted(line, "insns");
         assert_eq!(find(&c, "volume.poll_insns"), Some(2.0));
         assert_eq!(find(&c, "volume.revoke_copies_insns"), Some(3.0));
+        assert_eq!(find(&c, "volume.suspend_copies_insns"), Some(4.0));
         assert!(counted("rhizo-volume no disk\n", "insns").is_empty());
     }
 

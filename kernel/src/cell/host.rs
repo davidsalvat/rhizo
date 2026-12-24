@@ -68,6 +68,12 @@ pub struct Host {
     /// shapes the scheduler, kept here so that a tree change on round
     /// robin tests one field, no lock.
     pub(super) by_weight: bool,
+    /// When to compute again the shares an end found no memory for, and how
+    /// long that is after the last try.
+    pub(super) late: Option<(u64, u64)>,
+    /// Cells that may enter before the scheduler's queues need more room:
+    /// this many at least.
+    pub(super) room_left: usize,
     pub(super) finished: Vec<Finished>,
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
@@ -188,6 +194,8 @@ impl Host {
             peeked: Vec::new(),
             others: false,
             by_weight: false,
+            late: None,
+            room_left: 0,
             until: None,
             tree: TreeCell::new(),
             grants: GrantsCell::new(),
@@ -773,6 +781,10 @@ impl Host {
         }
         // An add waiting for its approver is refused at its deadline.
         if let Some(due) = self.approvals_due() {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
+        // Shares an end found no memory for.
+        if let Some((due, _)) = self.late {
             wake = Some(wake.map_or(due, |w| w.min(due)));
         }
         // Never past the run's time limit: another CPU's timer may hold the

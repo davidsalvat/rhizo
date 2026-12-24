@@ -238,7 +238,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     pub fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         self.refresh();
         if self.share.charge(cpu, key, ns, now) {
-            for node in self.share.spent() {
+            while let Some(node) = self.share.spent() {
                 self.hold(node);
             }
         }
@@ -247,22 +247,21 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// Moves the queued entries under `node`'s used-up cap to sleep.
     #[cold]
     fn hold(&mut self, node: u32) {
-        let mut held = Vec::new();
         for cpu in 0..self.queues.len() {
             let mut i = 0;
             while i < self.queues[cpu].len() {
                 let key = self.queues[cpu][i].1;
                 if self.share.under(key, node) {
                     let until = self.share.held(key).unwrap_or(0);
-                    held.extend(self.queues[cpu].remove(i).map(|(_, _, e)| (e, until)));
+                    let entry = self.queues[cpu].remove(i);
                     self.share.dequeued(cpu, key);
+                    if let Some((_, _, entry)) = entry {
+                        self.sleep(entry, until);
+                    }
                 } else {
                     i += 1;
                 }
             }
-        }
-        for (entry, until) in held {
-            self.sleep(entry, until);
         }
     }
 
@@ -283,6 +282,40 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
 }
 
 impl<T: Keyed, F: Share> Scheduler<T, F> {
+    /// How many entries fit in any one CPU's queue, and asleep, without
+    /// more memory.
+    pub fn room_for(&self) -> usize {
+        let queues = self.queues.iter().map(VecDeque::capacity);
+        let least = queues.chain([self.sleeping.capacity(), self.hints.slots.len()]);
+        least.min().unwrap_or(0)
+    }
+
+    /// Room for `n` entries in all in one of the scheduler's tables, by
+    /// number: any CPU's queue, or the sleepers' two. `false` past the last:
+    /// each may be long to copy, so a caller lets go of the lock in between.
+    pub fn room(&mut self, room: &mut fair::Room, table: usize, n: usize) -> bool {
+        if let Some(queue) = self.queues.get_mut(table) {
+            room.deque(queue, n);
+            return true;
+        }
+        match table - self.queues.len() {
+            0 => room.deque(&mut self.sleeping, n),
+            1 if n > self.hints.slots.len() => {
+                let most = (2 * n).next_power_of_two();
+                let mut slots = Vec::new();
+                room.vec(&mut slots, most);
+                if room.take && !room.short {
+                    slots.resize(most, Hint::default());
+                    self.hints.slots = slots;
+                    self.number_again();
+                }
+            }
+            1 => {}
+            _ => return false,
+        }
+        true
+    }
+
     fn with(cpus: usize) -> Self {
         let cpus = cpus.max(1);
         Self {
@@ -304,21 +337,19 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// when it is put back.
     pub fn set_sets(&mut self, sets: Option<Sets>) {
         self.sets = sets;
-        let mut moved = Vec::new();
         for cpu in 0..self.queues.len() {
             let mut i = 0;
             while i < self.queues[cpu].len() {
                 let key = self.queues[cpu][i].1;
                 if self.allowed(key) & 1 << cpu == 0 {
-                    moved.extend(self.queues[cpu].remove(i));
+                    if let Some((_, key, entry)) = self.queues[cpu].remove(i) {
+                        let to = self.shortest_in(self.allowed(key));
+                        self.queue(to, key, entry);
+                    }
                 } else {
                     i += 1;
                 }
             }
-        }
-        for (_, key, entry) in moved {
-            let to = self.shortest_in(self.allowed(key));
-            self.queue(to, key, entry);
         }
         self.relearn();
     }
@@ -577,8 +608,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// slots as sleepers or more.
     #[cold]
     fn number_again(&mut self) {
-        let slots = (2 * self.sleeping.len()).next_power_of_two();
-        self.hints.slots = alloc::vec![Hint::default(); slots.max(self.hints.slots.len())];
+        if self.sleeping.len() > self.hints.slots.len() {
+            let slots = (2 * self.sleeping.len()).next_power_of_two();
+            self.hints.slots = alloc::vec![Hint::default(); slots];
+        }
         for (e, order) in self.sleeping.iter_mut().zip(0..) {
             e.1 = order;
             self.hints.set(e.2, e.0, order);

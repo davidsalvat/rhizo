@@ -307,7 +307,7 @@ fn server(console: &mut impl Console) {
     prof::start(); // counts the cells made without a tag
     let fill = Counter.cycles();
     'fill: while workers.len() < target {
-        if !memory::cells_may_take(HEADROOM) {
+        if !memory::cell_may_hold(HEADROOM, 0) {
             limit = "memory";
             break;
         }

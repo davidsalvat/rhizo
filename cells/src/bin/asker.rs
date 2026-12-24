@@ -35,6 +35,11 @@
 //!   moving `copy2` under `copy`, `back E` for moving it back under
 //!   itself, `promote E` for making it a root and `gone E` for moving it
 //!   back again; then it sleeps until it is ended.
+//! - `full` (change `refuse-shares-without-memory`): makes `copy` and
+//!   `copy2` of the template `cell/tpl` controls, takes memory until
+//!   refused, prints `full` and sleeps until the host wakes it; then
+//!   prints `reparent E` for moving `copy2` under `copy`, `promote E` for
+//!   making it a root and `asked`, and does so again each time it is woken;
 //! - `bomb` (task 4.3): forks itself, each copy with the spawn right,
 //!   twelve times at sizes from 16 MiB with room for three descendants
 //!   down to 2 MiB with none, and every child it gets does the same; each
@@ -196,7 +201,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 12;
+const VERSION: u8 = 13;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -611,6 +616,32 @@ fn spawn() -> i32 {
     line(b"gone", ask(k, REPARENT, back.get(), &[]).0);
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+/// Asks with nothing left of its memory limit, each time the host says so.
+fn full() -> i32 {
+    let k = open_kernel();
+    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
+    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+    loop {
+        let page = syscall(nr::MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
+        if page < 0 {
+            break;
+        }
+        // SAFETY: the kernel just mapped this page for this cell.
+        unsafe { (page as *mut u8).write_volatile(1) };
+    }
+    print(b"full\n");
+    let mut under = Payload::new();
+    under.bytes(b"copy2").u8(1).bytes(b"copy");
+    let mut copy2 = Payload::new();
+    copy2.bytes(b"copy2");
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        line(b"reparent", ask(k, REPARENT, under.get(), &[]).0);
+        line(b"promote", ask(k, PROMOTE, copy2.get(), &[]).0);
+        print(b"asked\n");
     }
 }
 
@@ -1589,6 +1620,7 @@ fn main() -> i32 {
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
         Some(b"spawn") => spawn(),
+        Some(b"full") => full(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
         Some(b"promoter") => promoter(false),

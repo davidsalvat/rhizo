@@ -2,6 +2,7 @@
 //! to D3 of `add-cell-hierarchy`): where each cell goes when it is made,
 //! its domain and its number there, and what its end does to its subtree.
 
+use super::shares::{Joins, To};
 use super::*;
 use alloc::string::String;
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Tree};
@@ -92,12 +93,15 @@ impl Host {
             limits: root_limits(&cell.quota),
             ..Spec::default()
         };
+        let Ok(ready) = self.ready(1, true, |_| Joins::ROOT) else {
+            return false;
+        };
         let Ok(pid) = self.tree_mut(|t| t.add_root(cell.id, spec, 0)) else {
             return false;
         };
         cell.renumber(pid);
         cell.domain = cell.id;
-        self.reshare_if_by_weight();
+        self.reshare(ready);
         true
     }
 
@@ -121,6 +125,14 @@ impl Host {
         let id = child.cell.id;
         let used = self.usage(parent);
         let by = Actor::Cell(parent);
+        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let ready = self.ready(1, true, move |h| Joins {
+            enter: 1,
+            to: h.joining(parent, 1),
+            capped,
+            plain: true,
+            own: h.left(parent, used),
+        })?;
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
             false => t.add_child(id, parent, spec, by, &|_| used),
@@ -148,7 +160,7 @@ impl Host {
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
-        self.reshare_if_by_weight();
+        self.reshare(ready);
         Ok(())
     }
 
@@ -161,7 +173,7 @@ impl Host {
         let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
-        self.reshare_if_by_weight();
+        self.reshare_ended();
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets
@@ -223,13 +235,11 @@ impl Host {
     ) -> bool {
         let parent = self.tree.get().get(source).map_or(0, |n| n.parent());
         let used = self.usage(parent);
-        let entered = self
-            .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
-            .is_ok();
-        if entered {
-            self.reshare_if_by_weight();
+        if !self.enters(ids.len(), true) {
+            return self.add_copies_ready(source, ids, parent, used, placed);
         }
-        entered
+        self.tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+            .is_ok()
     }
 
     /// After copies of cell `source`, which has a memory limit, entered
@@ -403,6 +413,17 @@ impl Host {
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
+        let ready = match back {
+            true => self.ready(1, true, move |h| Joins {
+                to: h.joining(origin, 1),
+                own: h.aside(origin) * FRAME_SIZE,
+                ..Joins::ROOT
+            }),
+            false => Ok(None),
+        };
+        let Ok(ready) = ready else {
+            return false;
+        };
         if back
             && let Some(n) = self.tree_mut(|t| {
                 let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
@@ -417,7 +438,7 @@ impl Host {
                 let q = &mut cell.quota;
                 (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
             }
-            self.reshare_if_by_weight();
+            self.reshare(ready);
             return true;
         }
         // A snapshot of a cell this host still holds (a template's) makes a
@@ -453,11 +474,20 @@ impl Host {
         if reserved && !self.admits_root(cell.id, spec.limits) {
             return false;
         }
+        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let ready = self.ready(1, plain, move |_| Joins {
+            capped,
+            plain,
+            ..Joins::ROOT
+        });
+        let Ok(ready) = ready else {
+            return false;
+        };
         let Ok(pid) = self.tree_mut(|t| t.add_root(cell.id, spec, source)) else {
             return false;
         };
         (cell.pid, cell.domain) = (pid, cell.id);
-        self.reshare_after(plain);
+        self.reshare(ready);
         if reserved {
             self.refresh_reserved();
         }
@@ -542,6 +572,59 @@ impl Host {
                 cells: 0,
             })
         })
+    }
+
+    /// [`add_copies`](Self::add_copies) when there is something to get
+    /// [`ready`](Self::ready): out of the way of every other fork. `parent`,
+    /// the source's, uses `used`.
+    #[cold]
+    #[inline(never)]
+    fn add_copies_ready(
+        &mut self,
+        source: u32,
+        ids: &[u32],
+        parent: u32,
+        used: Limits,
+        placed: &mut dyn FnMut(usize, u32, u32),
+    ) -> bool {
+        let n = ids.len();
+        let node = self.tree.get().get(source);
+        let capped = node.is_some_and(|n| n.cpu_max() != u32::MAX);
+        let joins = Joins {
+            enter: n,
+            to: self.joining(source, n),
+            capped: usize::from(capped) * n,
+            plain: true,
+            own: self.left(parent, used),
+        };
+        let Ok(ready) = self.ready_for(joins) else {
+            return false;
+        };
+        let entered = self
+            .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+            .is_ok();
+        if entered {
+            self.reshare(ready);
+        }
+        entered
+    }
+
+    /// `n` cells joining the domain of cell `with`, or making one of their
+    /// own ([`HOST`]).
+    fn joining(&self, with: u32, n: usize) -> To {
+        match self.tree.get().domain(with) {
+            Some(domain) => To::Domain(domain, n),
+            None => To::New(1, n),
+        }
+    }
+
+    /// What cell `id`, using `used`, may still use of its memory limit,
+    /// which is set aside for it; 0 without one.
+    fn left(&self, id: u32, used: Limits) -> u64 {
+        match self.tree.get().own(id) {
+            Some(own) if own.memory != u64::MAX => own.memory.saturating_sub(used.memory),
+            _ => 0,
+        }
     }
 
     /// Whether a snapshot of `bytes` may wait for `parent` beside those
@@ -694,7 +777,7 @@ impl Host {
         }
         self.settling = false;
         self.release_held();
-        self.reshare_if_by_weight();
+        self.reshare_ended();
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
@@ -798,7 +881,6 @@ impl Host {
         }
         let more = self.sync_up(id);
         memory::RESERVE.add(more);
-        self.reshare_if_by_weight();
         if root {
             self.refresh_reserved();
         }
@@ -918,6 +1000,14 @@ impl Host {
             return Err(TreeError::Budget);
         }
         let used = self.usage(parent);
+        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let ready = self.ready(0, plain, move |h| Joins {
+            enter: 0,
+            to: h.joining(parent, 1),
+            capped,
+            plain,
+            own: h.left(parent, used),
+        })?;
         self.tree_mut(|t| t.end(id, 0, &mut fresh_domain))?; // a leaf: allocates nothing
         let placed = if parent == HOST {
             self.tree_mut(|t| t.add_root(id, spec, skip)).map(|_| ())
@@ -946,12 +1036,12 @@ impl Host {
             self.sync_networks(id);
             return Err(e);
         }
+        self.reshare(ready);
         let mut more = self.sync(id);
         self.sync_networks(id);
         more += self.sync_up(parent);
         more += self.sync_up(old);
         memory::RESERVE.add(more);
-        self.reshare_after(plain);
         self.refresh_reserved();
         // A cell that never ran (placed before its first slice): its thread
         // takes its new number. One that ran, here or before a snapshot or
@@ -1122,8 +1212,30 @@ impl Host {
         if leaves {
             self.unshare_subtree(id)?;
         }
+        // The memory of the cell that asks; for the host, of the one moved.
+        let whose = match by {
+            Actor::Cell(cell) => cell,
+            Actor::Host => id,
+        };
+        // A cell without children promoted with its weight whole.
+        let plain = to == HOST
+            && cpus == 0
+            && !change.splits_weight()
+            && super::shares::plain_as_root(self.tree.get(), id);
+        let ready = self.ready(0, plain, move |h| {
+            let holds = h.usage(whose);
+            let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
+            Joins {
+                enter: 0,
+                to: h.joining(to, moved),
+                capped: 0,
+                plain,
+                own: h.left(whose, holds),
+            }
+        })?;
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));
+        self.reshare(ready);
         self.handles_moved(id);
         self.pause_if_stopped(id);
         self.adds_moved(id);
@@ -1139,7 +1251,6 @@ impl Host {
         more += self.sync_up(old);
         more += self.sync_up(to);
         memory::RESERVE.add(more);
-        self.reshare();
         self.refresh_reserved();
         Ok(())
     }

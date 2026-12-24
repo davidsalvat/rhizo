@@ -156,6 +156,14 @@ impl Place {
         Ok(Budgets { net, deadline })
     }
 
+    /// The ceiling given, if one is; none opens the deny floor.
+    pub fn ceiling(&self, model: Option<Rule>) -> Result<Option<Egress>, String> {
+        let model = model.map(|m| Rule { opens: false, ..m });
+        (self.ceiling.as_ref())
+            .map(|c| c.resolve(model))
+            .transpose()
+    }
+
     /// Whether a network budget is given: `run` and `load` then make the
     /// cell with egress `none` and open it once the budget holds (decision
     /// 5 of `add-budgets-v2`).
@@ -164,15 +172,17 @@ impl Place {
     }
 
     /// The placement to send; `model` is the model endpoint's rule, when
-    /// one is known.
+    /// one is known (its ceiling opens nothing).
     pub fn placement(&self, model: Option<Rule>) -> Result<Placement, String> {
-        let egress = |e: &Option<EgressArg>| e.as_ref().map(|e| e.resolve(model)).transpose();
         Ok(Placement {
             parent: self.parent.unwrap_or(0),
             label: self.label.clone().unwrap_or_default().into_bytes(),
             limits: self.limits(),
-            egress: egress(&self.egress)?.unwrap_or_default(),
-            ceiling: egress(&self.ceiling)?,
+            egress: match &self.egress {
+                Some(e) => e.resolve(model)?,
+                None => Egress::None,
+            },
+            ceiling: self.ceiling(model)?,
             on_parent_end: self.on_parent_end.unwrap_or_default(),
             cpus: self.cpus.unwrap_or(0),
             cpu_weight: self.cpu_weight.unwrap_or(0),
@@ -183,9 +193,16 @@ impl Place {
 
 impl EgressArg {
     /// The policy, with `model` replaced by the model endpoint's rule.
+    /// `full` opens nothing of the deny floor, so with an endpoint `--llm`
+    /// opens it is a rule for everything beside that one, the first so
+    /// that a public destination matches at once (design D2 of
+    /// `floor-openings-per-cell`).
     pub fn resolve(&self, model: Option<Rule>) -> Result<Egress, String> {
         if self.full {
-            return Ok(Egress::Full);
+            return Ok(match model.filter(|m| m.opens) {
+                Some(model) => Egress::Rules(vec![parse_rule("any:0.0.0.0/0:0-65535")?, model]),
+                None => Egress::Full,
+            });
         }
         let mut rules = self.rules.clone();
         if self.model {
@@ -258,6 +275,7 @@ pub fn parse_rule(text: &str) -> Result<Rule, String> {
         prefix,
         lo,
         hi,
+        opens: false,
     })
 }
 
@@ -352,7 +370,12 @@ pub fn show_egress(e: &Egress) -> String {
                 } else {
                     format!("{}-{}", r.lo, r.hi)
                 };
-                format!("{proto}:{a}.{b}.{c}.{d}/{}:{ports}", r.prefix)
+                let opens = if r.opens {
+                    " (opens the deny floor)"
+                } else {
+                    ""
+                };
+                format!("{proto}:{a}.{b}.{c}.{d}/{}:{ports}{opens}", r.prefix)
             })
             .collect::<Vec<_>>()
             .join(","),
@@ -640,6 +663,7 @@ mod tests {
                     prefix: 32,
                     lo: 8080,
                     hi: 8080,
+                    opens: false,
                 }]),
                 ceiling: None,
                 on_parent_end: OnParentEnd::Promote,
@@ -714,17 +738,42 @@ mod tests {
                     addr: [140, 82, 112, 0],
                     prefix: 20,
                     lo: 443,
-                    hi: 443
+                    hi: 443,
+                    opens: false,
                 },
                 Rule {
                     proto: Proto::Udp,
                     addr: [10, 0, 0, 1],
                     prefix: 32,
                     lo: 53,
-                    hi: 54
+                    hi: 54,
+                    opens: false,
                 },
             ])))
         );
+        // With an endpoint `--llm` opens: `full` is everything beside it,
+        // and no ceiling opens it.
+        let rules = |t: &[&str]| t.iter().map(|t| parse_rule(t).unwrap()).collect::<Vec<_>>();
+        let model = Rule {
+            opens: true,
+            ..endpoint_rule("10.0.2.2:8080").unwrap()
+        };
+        for (egress, ceiling) in [("full", "full"), ("full,model", "model")] {
+            let p = place(&format!("--egress {egress} --ceiling {ceiling}")).unwrap();
+            let sent = p.placement(Some(model)).unwrap();
+            let mut both = rules(&["any:0.0.0.0/0:0-65535", "tcp:10.0.2.2:8080"]);
+            both[1].opens = true;
+            assert_eq!(sent.egress, Egress::Rules(both));
+            assert_eq!(
+                show_egress(&sent.egress),
+                "any:0.0.0.0/0:0-65535,tcp:10.0.2.2/32:8080 (opens the deny floor)"
+            );
+            let bound = match ceiling {
+                "full" => Egress::Full,
+                _ => Egress::Rules(rules(&["tcp:10.0.2.2:8080"])),
+            };
+            assert_eq!(sent.ceiling, Some(bound));
+        }
         // `model` needs the model endpoint.
         assert!(e("model").unwrap().is_err());
         for bad in [
