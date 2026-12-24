@@ -1,5 +1,5 @@
-# Measurement branch, never merged: the agent's fork with the barrier between
-# domains on and off (change `contain-speculation`, task 4.3).
+# Measurement branch, never merged: what clearing the branch history costs on
+# the Arm runners' CPU (change `contain-speculation`, task 9.1).
 name: bench
 on:
   push:
@@ -7,30 +7,20 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+  history:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
     strategy:
       fail-fast: false
-      max-parallel: 8
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        n: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
-      - id: cpu
-        run: |
-          grep -m1 'model name' /proc/cpuinfo
-          if grep -q '697.P' /proc/cpuinfo; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
-      - if: steps.cpu.outputs.go == '1'
-        uses: ./.github/actions/setup
-        with:
-          qemu: qemu-system-x86
-          sources: "true"
-      - name: Measure
-        if: steps.cpu.outputs.go == '1'
-        run: |
+      - run: |
           {
-            grep -m1 'model name' /proc/cpuinfo
-            cargo xtask --arch x86_64 run --release 2>&1 | tee all.txt | grep -a 'PROBE\|PANIC\|panic\|FAILED' || tail -30 all.txt
-          } 2>&1 | cut -c1-330 | tee probe.txt
+            lscpu | grep -i 'model name\|vendor'
+            cat /sys/devices/system/cpu/vulnerabilities/spectre_v2
+            ls -l /dev/kvm 2>&1
+            gcc -O2 -Wall -o history tools-probe/history.c && ./history && ./history
+          } 2>&1 | tee probe.txt
           echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"
