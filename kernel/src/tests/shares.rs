@@ -1101,10 +1101,10 @@ fn said(host: &mut Host, cell: u32, what: &str) -> bool {
 fn loud_cells_leave_room_for_a_move() {
     let mut host = Host::new();
     host.look_every(Some(1_000_000));
-    let owner = spawn(&mut host, "ballast", &[b"all", b"0", b"hold"]);
+    let owner = spawn(&mut host, "ballast", &[b"all", b"1", b"hold"]);
     parent(&mut host, owner, 3);
     let mut below = |cells| {
-        let id = spawn(&mut host, "ballast", &[b"all", b"0", b"hold"]);
+        let id = spawn(&mut host, "ballast", &[b"all", b"1", b"hold"]);
         let spec = child(4, 1 << 60, cells, u32::MAX);
         host.adopt(id, owner, spec, Actor::Host).expect("placed");
         id
@@ -1130,10 +1130,13 @@ fn loud_cells_leave_room_for_a_move() {
         .collect();
     host.run(|h| loud.iter().all(|&id| h.asleep(id)));
     let rest = Full::new(true);
-    assert!(
-        !memory::spare(256 << 10, 2),
-        "what they print fills its half of the reserve"
-    );
+    assert!(!memory::spare(MIB, 2), "less than a growth is left of it");
+    // What the last refused growths left of the loud cells' half.
+    let mut half = Vec::new();
+    while memory::spare(FRAME_SIZE, 2) {
+        memory::spared(FRAME_SIZE);
+        half.push(Vec::<u8>::with_capacity(FRAME_SIZE as usize));
+    }
     for to in [to, HOST] {
         host.reparent(moved, to, Actor::Cell(owner))
             .expect("with memory of its limit left");
@@ -1175,7 +1178,9 @@ fn children_that_end_during_a_move() {
         if looks == 2 {
             // The other CPUs run; both end at a line of input, and this one
             // looks away until they have.
-            pairs.map(|(cell, _)| super::handles::go(h, cell));
+            for (cell, _) in pairs {
+                super::handles::go(h, cell);
+            }
             let until = now_ns() + 300_000_000;
             while now_ns() < until {
                 core::hint::spin_loop();
