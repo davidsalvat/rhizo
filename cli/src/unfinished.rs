@@ -73,6 +73,14 @@ impl Unfinished {
         Ok(started)
     }
 
+    /// Ends `id`, one of them, now.
+    pub fn end(&self, client: &mut Client, id: u32) -> Result<(), String> {
+        let mut cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
+        client.call(&Request::Kill(id))?;
+        cells.retain(|&c| c != id);
+        Ok(())
+    }
+
     /// The cells stay: the command did what it started them for.
     pub fn keep(self) {
         self.cells

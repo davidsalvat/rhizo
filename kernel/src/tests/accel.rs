@@ -27,6 +27,14 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_turn_without_an_address_ends),
     ktest_case!(an_idle_session_uses_no_turns_wait),
     ktest_case!(a_cell_waiting_for_an_address_suspends_at_once),
+    ktest_case!(a_session_the_link_lost_goes_on),
+    ktest_case!(a_session_the_broker_lost_goes_on),
+    ktest_case!(a_turn_behind_a_lost_context_fails_once),
+    ktest_case!(a_context_refused_is_put_back_again),
+    ktest_case!(copies_of_a_session_on_its_way_go_on),
+    ktest_case!(a_context_on_its_way_holds_no_suspend),
+    ktest_case!(a_context_not_kept_fails_every_turn),
+    ktest_case!(a_request_of_nobody_waits_quietly),
     ktest_case!(turns_nobody_answers_are_bounded),
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
@@ -650,6 +658,10 @@ fn ten_forks_one_cache_write() {
 enum Saved {
     /// `accel resume`, waiting before its turn.
     Waiting,
+    /// `accel bytes`, waiting before its turn.
+    WaitingBytes,
+    /// `accel again`, waiting before its turn.
+    WaitingAgain,
     /// `accel queue`, its turn sent and not answered by the kernel.
     TurnQueued,
     /// `accel queue`, its turn answered and the answer not read.
@@ -691,13 +703,15 @@ fn save_and_load(
     };
     let mode: &[u8] = match saved {
         Saved::Waiting => b"resume",
+        Saved::WaitingBytes => b"bytes",
+        Saved::WaitingAgain => b"again",
         Saved::TurnFailed => b"refused",
         Saved::TurnInFlight => b"retry",
         _ => b"queue",
     };
     let cell = mode_cell(&mut host, terms, mode);
     let last = match saved {
-        Saved::Waiting => b"ready\n".as_slice(),
+        Saved::Waiting | Saved::WaitingBytes | Saved::WaitingAgain => b"ready\n".as_slice(),
         Saved::TurnFailed => b"failed 122\nfailed 122\n",
         _ => b"sent\n",
     };
@@ -1078,7 +1092,10 @@ fn a_session_made_too_late_is_closed() {
 
 /// Spec `accelerators`, "Another model": a cell loaded with its label
 /// bound to a handle on another model prefills its session again from
-/// its token ids, importing no KV block, and goes on.
+/// its token ids, importing no KV block, and goes on. If the model refuses
+/// them, as a hosted one does with tokens that are not bytes, the cell's
+/// turn fails, and so does the one it sends after: none is answered
+/// without its context.
 fn another_model_prefills_a_loaded_session_again() {
     let Some((hosted, _)) = hosted_model().filter(|_| crate::wire::options().accel.is_some())
     else {
@@ -1092,7 +1109,7 @@ fn another_model_prefills_a_loaded_session_again() {
         })
     };
     let ((ending, out), _, session, prefilled) =
-        save_and_load(Saved::Waiting, &[FAKE_MODEL, hosted], &other);
+        save_and_load(Saved::WaitingBytes, &[FAKE_MODEL, hosted], &other);
     assert_eq!(ending, Ending::Exit(0), "{out}");
     assert!(out.starts_with("tokens "), "{out}");
     assert_eq!(
@@ -1100,6 +1117,9 @@ fn another_model_prefills_a_loaded_session_again() {
         session.tokens.len() as u64,
         "every token prefilled"
     );
+    let ((ending, out), ..) = save_and_load(Saved::WaitingAgain, &[FAKE_MODEL, hosted], &other);
+    assert_eq!(ending, Ending::Exit(1), "{out}");
+    assert!(out.contains("eight tokens"), "{out}");
 }
 
 /// The frames of `snapshot`'s KV range, in order; `None` for a page it
@@ -1231,5 +1251,246 @@ fn kv_frames_never_shared_across_domains() {
     assert_eq!(Host::kv_kept_frames(), kept + 2 * frames[0].len());
     drop_all(&mut host, [a, b]);
     assert_eq!(Host::kv_kept_frames(), kept, "freed with their holders");
+    assert!(host.tree().is_empty());
+}
+
+/// Whether the tests of lost sessions can run: with a broker.
+fn no_broker() -> bool {
+    let none = crate::wire::options().accel.is_none();
+    if none {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+    }
+    none
+}
+
+/// [`fake_host`]'s terms for a cell and copies of it.
+fn copied(terms: AccelTerms) -> AccelTerms {
+    AccelTerms {
+        budget: AccelBudget {
+            sessions: 5,
+            ..terms.budget
+        },
+        ..terms
+    }
+}
+
+/// An `accel` cell in `mode` whose session holds its context at the
+/// broker, and that waits for its line.
+fn with_context(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> u32 {
+    let id = mode_cell(host, copied(terms), mode);
+    host.run(|h| h.output(id).is_some_and(|o| o.starts_with(b"ready\n")) && Host::accel_settled());
+    id
+}
+
+/// The last line of a cell whose session was never lost.
+fn never_lost(host: &mut Host, terms: AccelTerms) -> String {
+    let id = with_context(host, terms, b"resume");
+    go(host, id);
+    host.run(|_| false);
+    last_line(host, id)
+}
+
+/// Cell `id` ended well: the last line it printed.
+fn last_line(host: &Host, id: u32) -> String {
+    let (ending, out) = ended(host, id);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    out.lines().last().unwrap_or_default().into()
+}
+
+/// Each of `cells` goes on and answers `expected`.
+fn all_go_on(host: &mut Host, cells: &[u32], expected: &str) {
+    for &id in cells {
+        go(host, id);
+    }
+    // A session nobody answers is a failure, not a hang.
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    for &id in cells {
+        assert_eq!(last_line(host, id), expected, "cell {id}");
+    }
+}
+
+/// Spec `accelerators`, "A lost device's context": the connection breaks
+/// between two turns. The session answers as one that was never lost, and
+/// so does a copy made while the broker has nothing of it.
+fn a_session_the_link_lost_goes_on() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let source = with_context(&mut host, terms, b"resume");
+    Host::cut_accel_link();
+    let copy = host.fork(source, 1).expect("fork")[0];
+    all_go_on(&mut host, &[source, copy], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A lost device's context": the broker lost the
+/// session, and the kernel learns it from the turn that fails, or from the
+/// copy it cannot make. The turn sent again, and the copy's first, are
+/// answered as if nothing was lost.
+fn a_session_the_broker_lost_goes_on() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let source = with_context(&mut host, terms, b"again");
+    Host::drop_accel_sessions();
+    let copy = host.fork(source, 1).expect("fork")[0];
+    host.run(|_| Host::accel_settled());
+    all_go_on(&mut host, &[source, copy], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// An `accel again` cell whose session the broker made again, and whose
+/// context is not back there yet: its replies are held from then on.
+fn half_back(host: &mut Host, terms: AccelTerms) -> u32 {
+    let id = with_context(host, terms, b"again");
+    Host::evict_accel_sessions();
+    host.run(|_| Host::accel_settled());
+    let made = Host::accel_sessions_made();
+    go(host, id);
+    host.run(|_| Host::accel_sessions_made() > made);
+    id
+}
+
+/// The connection breaks while a context is put back, with a turn waiting
+/// behind it. The cell reads one failure, sends the turn again and is
+/// answered.
+fn a_turn_behind_a_lost_context_fails_once() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let id = half_back(&mut host, terms);
+    Host::hold_accel_replies(true);
+    pass(&mut host);
+    Host::cut_accel_link();
+    Host::hold_accel_replies(false);
+    all_go_on(&mut host, &[id], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// The broker loses the session again before its context is back: the turn
+/// behind it fails, and does not go without its context.
+fn a_context_refused_is_put_back_again() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let id = half_back(&mut host, terms);
+    Host::drop_accel_sessions();
+    all_go_on(&mut host, &[id], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// A copy made before its source's context is back, and a copy of a copy
+/// made while a turn is in flight, answer as their source does.
+fn copies_of_a_session_on_its_way_go_on() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let source = half_back(&mut host, terms);
+    Host::hold_accel_turns(true);
+    let copy = host.fork(source, 1).expect("fork")[0];
+    pass(&mut host);
+    Host::hold_accel_turns(false);
+    all_go_on(&mut host, &[source, copy], &expected);
+
+    let source = mode_cell(&mut host, copied(terms), b"opened");
+    host.run(|h| h.output(source) == Some(b"open\n"));
+    // The connection of the cells before closes.
+    pass(&mut host);
+    go(&mut host, source);
+    host.run(|_| Host::accel_sessions_made() > 0);
+    Host::hold_accel_replies(true);
+    pass(&mut host);
+    let copy = host.fork(source, 1).expect("fork")[0];
+    let second = host.fork(copy, 1).expect("fork")[0];
+    Host::hold_accel_replies(false);
+    all_go_on(&mut host, &[source, copy, second], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// A cell is suspended while its context is put back: at once, and it goes
+/// on once resumed.
+fn a_context_on_its_way_holds_no_suspend() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let id = half_back(&mut host, terms);
+    Host::hold_accel_turns(true);
+    pass(&mut host);
+    let start = now_ns();
+    let snapshot = host.suspend(id);
+    let took = now_ns() - start;
+    Host::hold_accel_turns(false);
+    let id = host
+        .resume(snapshot.expect("suspend"), Resume::Lazy, true, false)
+        .expect("resume");
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    // A save waits 5 s for what the broker owes.
+    assert!(took < 2_500_000_000, "suspended in {took} ns");
+    assert_eq!(last_line(&host, id), expected);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A failed turn leaves nothing": a session lost by
+/// the broker whose token ids the cell's memory could not hold has nothing
+/// to put back. Its turns fail with `EIO`; none is answered without its
+/// context.
+fn a_context_not_kept_fails_every_turn() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let id = with_context(&mut host, terms, b"again");
+    let quota = rhizo_cell::quota::Quota {
+        memory: FRAME_SIZE,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, quota, 1), "a budget");
+    Host::hold_accel_turns(true);
+    go(&mut host, id);
+    pass(&mut host);
+    Host::cut_accel_link();
+    Host::hold_accel_turns(false);
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    let (ending, out) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(1), "{out}");
+    assert!(out.contains("eight tokens"), "{out}");
+    assert!(host.tree().is_empty());
+}
+
+/// A cell ends while its opening waits for an address: the request it
+/// leaves does not have the card polled every millisecond until one comes.
+fn a_request_of_nobody_waits_quietly() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    host.wait_unwatched();
+    let [id, idle] = [0; 2].map(|_| mode_cell(&mut host, terms, b"opened"));
+    host.run(|h| [id, idle].iter().all(|&i| h.output(i) == Some(b"open\n")));
+    pass(&mut host);
+    Host::hold_address(true);
+    go(&mut host, id);
+    pass(&mut host);
+    assert!(host.kill(id));
+    pass(&mut host);
+    let polls = Host::accel_polls();
+    host.run_until(now_ns() + 500_000_000, |_| false);
+    let polls = Host::accel_polls() - polls;
+    Host::hold_address(false);
+    assert!(polls < 50, "{polls} polls in 500 ms");
+    assert!(host.kill(idle));
+    host.run(|_| false);
     assert!(host.tree().is_empty());
 }

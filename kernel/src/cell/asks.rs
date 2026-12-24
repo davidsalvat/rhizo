@@ -25,9 +25,11 @@ pub(super) const EINVAL: u16 = 22;
 pub(super) const EMFILE: u16 = 24;
 pub(super) const EMLINK: u16 = 31;
 pub(super) const EPIPE: u16 = 32;
+pub(super) const ETIME: u16 = 62;
 pub(super) const EBADMSG: u16 = 74;
 pub(super) const EMSGSIZE: u16 = 90;
 pub(super) const EOPNOTSUPP: u16 = 95;
+pub(super) const ENOBUFS: u16 = 105;
 pub(super) const ETOOMANYREFS: u16 = 109;
 pub(super) const EDQUOT: u16 = 122;
 pub(super) const EBUSY: u16 = 16;
@@ -58,7 +60,9 @@ pub struct Look {
     /// The cells whose requests were answered, in order.
     cells: [u32; SERVED_MAX],
     served: usize,
-    /// How many of them were done past the look's time.
+    /// How many of them were done past the look's time, or more in a look
+    /// since this was last read: a run's last comes after its last stop
+    /// check.
     pub late: usize,
 }
 
@@ -109,6 +113,19 @@ pub(super) fn cap_errno(e: CapError) -> u16 {
         CapError::Pipe => EPIPE,
         CapError::TooBig => EMSGSIZE,
         CapError::TooManyRefs => ETOOMANYREFS,
+    }
+}
+
+/// Refuses a child that `limits` leave nothing to run on, naming what is
+/// missing (change `built-modules-answer`): `ENOMEM` without memory, `ETIME`
+/// without CPU time, and `ENOBUFS` without a socket for the `channel` it is
+/// given, which it could not open.
+pub(super) fn can_run(limits: rhizo_cap::Limits, channel: bool) -> Result<(), u16> {
+    match limits {
+        l if l.memory == 0 => Err(ENOMEM),
+        l if l.cpu_ns == 0 => Err(ETIME),
+        l if channel && l.sockets == 0 => Err(ENOBUFS),
+        _ => Ok(()),
     }
 }
 
@@ -334,12 +351,23 @@ impl Host {
         let mut served = 0;
         let until = now_ns() + SERVE_NS;
         #[cfg(feature = "ktest")]
-        LAST.with(|l| *l = Look::NONE);
+        LAST.with(|l| {
+            *l = Look {
+                late: l.late,
+                ..Look::NONE
+            };
+        });
+        #[cfg(feature = "ktest")]
+        let mut past = 0;
         // After each request: whether the look ends with it.
-        let ends = |served: usize| {
+        #[cfg_attr(not(feature = "ktest"), allow(unused_mut))]
+        let mut ends = |served: usize| {
             let late = now_ns() >= until;
             #[cfg(feature = "ktest")]
-            LAST.with(|l| l.late += usize::from(late));
+            {
+                past += usize::from(late);
+                LAST.with(|l| l.late = l.late.max(past));
+            }
             late || served == SERVED_MAX
         };
         let mut full = false;

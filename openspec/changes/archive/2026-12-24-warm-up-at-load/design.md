@@ -65,13 +65,28 @@ is the file written.
 Today a load runs no code. Now it runs a reviewed package's import on the
 loading host, so:
 
-- it has a deadline for the whole load, 60 s unless the configuration says
-  otherwise;
-- its memory is bounded by the rule of `finite-default-limits` for cells without
-  a limit: it cannot take what others need. That rule asks when a cell takes
-  memory, and the kernel does not ask it when the *host* writes a file. So
-  `rhizo` compares the wheels' size with the VM's free memory before it writes
-  them;
+- it has a deadline for the whole load, from the start of its cell, 60 s unless
+  `--deadline` says otherwise. `rhizo` enforces it, and gives the cell a deadline
+  in the kernel 10 s later, which kills it if `rhizo` is gone. Two short moments
+  remain in which a `rhizo` killed with `SIGKILL` leaves a cell: one frozen and
+  not yet in the table, and one a build or a review has suspended to save it.
+  Neither runs code, `rhizo ps` lists both and `rhizo kill` ends them. The
+  script gives up after an hour without the host, which covers a cell started
+  and not yet given its deadline;
+- its memory is bounded: until the rule of `finite-default-limits` for cells
+  without a limit replaces it, `rhizo` gives the cell a limit of three quarters
+  of the memory free when it starts, and takes it away once the cell is frozen.
+  Wheels larger than that start no cell. The kernel sets the limit aside at
+  once, used or not, so while a load runs the other cells have a quarter of what
+  was free, besides what they hold. A second load started meanwhile gets three
+  quarters of that quarter, and leaves a sixteenth. For that, the free memory
+  the control kernel reports is what cells may still take, without what is set
+  aside. Counted with it, a second load, or one beside a cell with a large
+  limit it does not use, would ask for more than there is and be refused.
+  The limit and that rule must not both hold: the rule measures what is left
+  after the limit is set aside, so while a load runs, a cell without a limit
+  that holds more than three quarters of what was free could take no page, and
+  a page fault would end it. What turns the rule on takes the limit away;
 - a cell that ends, runs out of time or gives another tree is killed, and
   nothing is entered in the table;
 - its output is shown escaped and bounded, as a builder's is;
@@ -139,6 +154,24 @@ What the figures leave out:
   today's load of the small package. The table compares within one run.
 
 Saved after the load, numpy's template is 130 MB, against 153 MB today.
+
+**The change itself**, against main before it, release `rhizo`, both on the
+same runner, medians. numpy is installed and not imported, as above.
+
+| | x86_64, Firecracker | AArch64, emulated |
+|---|---|---|
+| Load, small package | 213 to 30 ms | 184 to 533 ms |
+| Load, numpy | 2.05 to 2.40 s | 1.9 to 30.7 s |
+| Build, small package | 659 to 862 ms | 1.37 to 1.99 s |
+| Build, numpy | 8.4 to 12.8 s | 35.5 to 67.3 s |
+| File, small package | 17.7 MB to 856 bytes | 17.2 MB to 857 bytes |
+| File, numpy | 175 to 16.7 MB | 185 to 15.7 MB |
+
+numpy got slower: main's load was already half of what the prototype was
+compared with. What is bought is the file, 10 times smaller and with no memory
+that a builder made. The slower build is its trial load (D3): of 10.6 s, 2.0 s
+install the wheels again, 3.1 s save the cell before and after the import, and
+0.6 s read those saves.
 
 ## D9. Lost alternatives
 

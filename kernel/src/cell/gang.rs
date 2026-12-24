@@ -11,6 +11,9 @@ pub(super) struct Gang {
     /// calls, faults that change its tables, and choosing threads.
     cell: Global<GangCell>,
     id: u32,
+    /// Its cell's domain: a host operation that changes it takes the cell
+    /// off its CPUs first, which ends the gang.
+    domain: u32,
     root: u64,
     tag: u16,
     /// Whether its CPU profile hides features (design D3 of
@@ -442,6 +445,7 @@ impl GangCell {
 pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, keep: bool) {
     let gang = Box::new(Gang {
         id: live.cell.id,
+        domain: live.cell.domain,
         root: live.cell.root,
         tag: live.tag,
         hides: live.cell.cpu.hides(),
@@ -486,6 +490,7 @@ pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr, nudge
     // SAFETY: `cpu` is counted in `Shared::gangs` for this gang (it just
     // joined), so the gang stays alive until it leaves.
     let gang = unsafe { ptr.0.as_ref() };
+    barrier::before(cpu, gang.domain);
     let mut regs = Registers::default();
     let first = gang.locked(shared, ptr, |cell| {
         // `Gangs::join` took one offered thread (or the deadline).

@@ -32,7 +32,7 @@ pub(crate) fn net_err(e: NetError) -> i64 {
 }
 
 /// The socket handle of `fd` and its family and type.
-fn socket_of<F, M, T, A, S>(
+pub(crate) fn socket_of<F, M, T, A, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
 ) -> Result<(Handle, Family, Type), i64> {
@@ -440,49 +440,68 @@ pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
 const EALREADY: i64 = 114;
 const ETIMEDOUT: i64 = 110;
 
-/// `write` on a socket, and `send`/`sendto` without a destination.
+/// `write` on a socket.
 pub(crate) fn send<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
     len: u64,
-    flags: u64,
+    done: &mut u32,
 ) -> i64 {
-    sendto(cx, [u64::from(fd), addr, len, flags, 0, 0])
+    sendto(cx, [u64::from(fd), addr, len, 0, 0, 0], done)
 }
 
-/// `sendto(fd, buf, len, flags, dest, dest_len)`.
+/// `sendto(fd, buf, len, flags, dest, dest_len)`, whose call made again has
+/// sent `done` bytes.
 pub(crate) fn sendto<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
+    done: &mut u32,
 ) -> i64 {
     let (h, family, ty) = match socket_of(cx, a[0]) {
         Ok(s) => s,
+        // Another file took the number of the socket the call sent on.
+        Err(_) if *done != 0 => return core::mem::take(done).into(),
         Err(e) => return e,
     };
-    let dest = match (ty, a[4]) {
-        (Type::Dgram, addr) if addr != 0 => match read_addr(cx, family, addr, a[5]) {
-            Ok(Given::Inet(ip, port)) => Some(Addr::Inet { ip, port }),
-            Ok(Given::UnixPath(_)) => return -EINVAL,
-            Err(e) => return e,
-        },
-        _ => None,
-    };
-    let cap = match ty {
-        Type::Dgram if a[2] > rhizo_net::DGRAM_MAX as u64 => return -EMSGSIZE,
-        Type::Dgram => a[2],
-        Type::Stream => a[2].min(rhizo_net::STREAM_BUF as u64),
-        Type::SeqPacket => return crate::packets::send(cx, a[0], h, a[1], a[2], a[3]),
-    };
-    with_user_bytes(cx, a[1], cap as usize, |cx, bytes| {
-        send_bytes(cx, a[0], h, bytes, dest.as_ref(), a[3])
-    })
+    if *done != 0 {
+        return streams::go_on(cx, done, a[0], &[(a[1], a[2])], a[3], 0);
+    }
+    match ty {
+        Type::Stream => {
+            let cap = a[2].min(rhizo_net::STREAM_BUF as u64) as usize;
+            let n = with_user_bytes(cx, a[1], cap, |cx, bytes| {
+                send_bytes(cx, a[0], h, bytes, None, a[3])
+            });
+            if n as u64 == a[2] || n <= 0 {
+                return n;
+            }
+            streams::go_on(cx, done, a[0], &[(a[1], a[2])], a[3], n as u64)
+        }
+        Type::SeqPacket => crate::packets::send(cx, a[0], h, a[1], a[2], a[3]),
+        Type::Dgram => {
+            let dest = match a[4] {
+                0 => None,
+                addr => match read_addr(cx, family, addr, a[5]) {
+                    Ok(Given::Inet(ip, port)) => Some(Addr::Inet { ip, port }),
+                    Ok(Given::UnixPath(_)) => return -EINVAL,
+                    Err(e) => return e,
+                },
+            };
+            if a[2] > rhizo_net::DGRAM_MAX as u64 {
+                return -EMSGSIZE;
+            }
+            with_user_bytes(cx, a[1], a[2] as usize, |cx, bytes| {
+                send_bytes(cx, a[0], h, bytes, dest.as_ref(), a[3])
+            })
+        }
+    }
 }
 
 const EMSGSIZE: i64 = 90;
 
 /// Sends `bytes` (already copied from the cell) on socket `h` of `fd`.
-fn send_bytes<F, M, T, A: Frames, S: Services>(
+pub(crate) fn send_bytes<F, M, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
@@ -655,6 +674,15 @@ fn read_msghdr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     if count > 1024 {
         return Err(-EMSGSIZE);
     }
+    Ok((h, read_iov(cx, iov, count)?))
+}
+
+/// The `count` buffers (address and length) of the `struct iovec`s at `iov`.
+pub(crate) fn read_iov<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    iov: u64,
+    count: u64,
+) -> Result<Vec<(u64, u64)>, i64> {
     let mut list = Vec::with_capacity(count as usize);
     for i in 0..count {
         let mut e = [0u8; 16];
@@ -667,7 +695,7 @@ fn read_msghdr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
         }
         list.push((base, len));
     }
-    Ok((h, list))
+    Ok(list)
 }
 
 pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
@@ -676,8 +704,13 @@ pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
     fd: u64,
     msg: u64,
     flags: u64,
+    done: &mut u32,
 ) -> i64 {
-    let run = |cx: &mut Context<'_, F, M, T, A, S>| -> Result<i64, i64> {
+    // Another file took the number of the socket the call sent on.
+    if *done != 0 && !streams::is_stream(cx, fd) {
+        return core::mem::take(done).into();
+    }
+    let mut run = |cx: &mut Context<'_, F, M, T, A, S>| -> Result<i64, i64> {
         // The descriptor first, as Linux checks it.
         cx.fs.socket(fd as u32).map_err(err)?;
         let (hdr, iov) = read_msghdr(cx, msg)?;
@@ -720,7 +753,10 @@ pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
         let cap = match ty {
             Type::Dgram if total > rhizo_net::DGRAM_MAX as u64 => return Err(-EMSGSIZE),
             Type::Dgram => total,
-            Type::Stream => total.min(rhizo_net::STREAM_BUF as u64),
+            Type::Stream if total != 0 => {
+                return Ok(streams::go_on(cx, done, fd, &iov, flags, 0));
+            }
+            Type::Stream => 0,
             Type::SeqPacket if total > u64::from(rhizo_cap::limits::MESSAGE_MAX) => {
                 return Err(-EMSGSIZE);
             }
@@ -738,7 +774,10 @@ pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
         }
         Ok(send_bytes(cx, fd, h, &bytes, dest.as_ref(), flags))
     };
-    run(cx).unwrap_or_else(|e| e)
+    match run(cx) {
+        Err(_) if *done != 0 => core::mem::take(done).into(),
+        r => r.unwrap_or_else(|e| e),
+    }
 }
 
 pub(crate) fn recvmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
