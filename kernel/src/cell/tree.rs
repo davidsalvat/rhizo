@@ -49,7 +49,10 @@ pub(super) fn table_room() -> u32 {
 
 /// Records that a cell was refused, near cell `at`, because the domain has
 /// no number left for it (change `bound-domain-numbers`): the caller hears
-/// of it as of memory, which it is not.
+/// of it as of memory, which it is not. Out of line: no copy made comes
+/// here.
+#[cold]
+#[inline(never)]
 fn told(e: TreeError, at: u32) {
     if e == TreeError::NoNumber {
         let detail = b"refused: the domain has given its last cell number";

@@ -1463,10 +1463,11 @@ impl Tree {
     fn next_numbers(&mut self, at: usize, skip: u32, count: u32) -> Result<u32, Error> {
         let d = &mut self.domains[at];
         let first = d.next_pid + u32::from(d.next_pid == skip);
-        d.next_pid = first
-            .checked_add(count)
-            .filter(|&next| next <= NUMBERS_END)
-            .ok_or(Error::NoNumber)?;
+        // `first` is one past the end at most, when the last was skipped.
+        if (NUMBERS_END + 1 - first) <= count {
+            return Err(Error::NoNumber);
+        }
+        d.next_pid = first + count;
         Ok(first)
     }
 
