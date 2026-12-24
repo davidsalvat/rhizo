@@ -2787,7 +2787,7 @@ fn diff_saves(r: &Restart) -> Result {
     // The diff crossed once: the kernel's own record of it, too (D3).
     must(
         sent.as_ref().is_some_and(|crc| {
-            let named = format!("save --since of cell {cell}, ");
+            let named = format!("save --track --since of cell {cell}, ");
             let of = |l: &&str| l.contains(&named) && l.contains(&format!(" crc {crc}, to "));
             out.lines().filter(of).count() == 1
         }),
