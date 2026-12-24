@@ -71,5 +71,30 @@ With the same thread pointer, not 0, in both cells:
 - **`CR4.FSGSBASE`** makes the write cheap, and opens both bases to ring 3.
 
 What remains with A is the price of a guarantee that did not exist before
-`reset-user-registers`. Copies of a template are the common case, so it has
-a metric of its own.
+`reset-user-registers`. It reaches any two cells with the same thread
+pointer: copies of one template, and two runs of one program, which the
+kernel lays out alike. `cell.switch_fp_ns` measures such a pair: both of its
+`fp_regs` cells, read in a test, have the thread pointer 0x4d23c0. So the
+case has a metric of its own, `cell.switch_same_pointer_ns`.
+
+## D4. The whole, on real CPUs
+
+Medians in ns before `reset-user-registers` and with this change (run
+51465145225: six runners, the kernels in turns, four VMMs).
+
+| | Xeon 6975P-C | EPYC 9V45 | EPYC 9V74 | EPYC 7763 |
+|---|---:|---:|---:|---:|
+| `switch_ns` | 232, 230 | 171, 170 | 146, 143 | 177, 172 |
+| `switch_domains_ns` | 265, 264 | 178, 178 | 167, 166 | 210, 202 |
+| `switch_fp_ns` | 323, 390 | 345, 361 | 351, 377 | 408, 466 |
+| `switch_same_pointer_ns` | none, 295 | none, 192 | none, 167 | none, 230 |
+
+**What remains, per class:**
+
+| | Xeon 6975P-C | EPYC 9V45 | EPYC 9V74 | EPYC 7763 |
+|---|---:|---:|---:|---:|
+| `switch_fp_ns`, now less before | 68 | 16 | 27 | 58 |
+| `switch_same_pointer_ns` less `switch_ns`, now | 65 | 22 | 24 | 58 |
+
+Both metrics get a timing baseline with those of the runner classes, so that
+this cost cannot grow unseen.

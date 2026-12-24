@@ -114,6 +114,16 @@ fn cell_rejects_bad_executables() {
     assert_eq!(memory::free_bytes(), before);
 }
 
+/// Steps `host` until `done`, named by `what`, for 20 seconds at most: on a
+/// busy machine no number of steps is enough or too many.
+pub(super) fn step_until(host: &mut Host, what: &str, mut done: impl FnMut(&mut Host) -> bool) {
+    let end = crate::cell::now_ns() + 20_000_000_000;
+    while !done(host) {
+        assert!(crate::cell::now_ns() < end, "waited 20 s for {what}");
+        host.step();
+    }
+}
+
 pub(super) fn spawn(host: &mut Host, name: &str, args: &[&[u8]]) -> u32 {
     let mut argv = alloc::vec![name.as_bytes()];
     argv.extend_from_slice(args);

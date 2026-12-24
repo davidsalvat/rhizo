@@ -248,6 +248,12 @@ pub fn wire_sockets() -> usize {
     with_net(|net| net.wire_sockets())
 }
 
+/// The network card's connections open in both directions.
+#[cfg(feature = "ktest")]
+pub fn wire_connected() -> usize {
+    with_net(|net| net.wire_connected())
+}
+
 /// Sets how long connections through the network card wait for an answer
 /// before they give up, from now on (`rhizo_net::Net::set_wire_timeout`).
 #[cfg_attr(

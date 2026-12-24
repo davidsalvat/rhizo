@@ -38,8 +38,7 @@ pub struct Options {
     /// The modules imported as the warm-up.
     pub imports: Vec<String>,
     pub out: PathBuf,
-    /// The proxy serves its cache alone.
-    pub offline: bool,
+    pub proxy: crate::proxy::Terms,
 }
 
 /// Where the host listens for what the guest reaches at `rule`'s address:
@@ -210,9 +209,12 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         listen_address(&index[0], vmm),
         &dir.0.join("proxy"),
         &crate::audit::dir(&dir.0),
-        o.offline,
+        o.proxy,
     )
     .map_err(|e| format!("module build: the package proxy: {e}"))?;
+    if let Some(accepted) = proxy.accepted() {
+        screen::say(accepted);
+    }
     let arch = client.info.arch.clone();
     let guest = &index[0];
     let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
@@ -236,7 +238,11 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         });
         // Its token dies once it is ready, or failed (design D5).
         let ended = proxy.end(&token);
-        let (id, watch, installed) = ready?;
+        let (id, watch, installed) = match (ready, &ended) {
+            // A builder whose proxy failed says only that nobody answers.
+            (Err(e), Err(why)) => return Err(format!("{e}; {why}")),
+            (ready, _) => ready?,
+        };
         ended?;
         // Resumed it is no builder: its warm-up has no network.
         client.call(&Request::Resume(id))?;
@@ -291,7 +297,7 @@ mod tests {
             twice: true,
             imports: vec!["demo".into(), "json".into()],
             out: ".".into(),
-            offline: false,
+            proxy: crate::proxy::Terms::default(),
         };
         let tree = "ab".repeat(32);
         let m = manifest(&o, "x86_64", b"demo==1.0 --hash=sha256:00\n", &tree).unwrap();

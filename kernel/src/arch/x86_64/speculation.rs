@@ -26,7 +26,11 @@ pub fn has_barrier() -> bool {
 
 /// Keeps indirect branches and returns from following what ran before, on
 /// a CPU that can: IBPB, then 32 harmless entries in the return stack,
-/// which not every CPU's IBPB empties.
+/// which not every CPU's IBPB empties. AMD says so of EPYC generations 1
+/// to 3 (AMD-SB-1040,
+/// <https://www.amd.com/en/resources/product-security/bulletin/amd-sb-1040.html>);
+/// Intel, of the last call before it on some CPUs (CVE-2022-26373,
+/// <https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/advisory-guidance/post-barrier-return-stack-buffer-predictions.html>).
 pub fn barrier() {
     if !has_barrier() {
         return;
@@ -102,6 +106,12 @@ pub fn init_cpu() -> Missing {
         }
     }
     plan.missing
+}
+
+/// The bit of `EFER` [`init_cpu`] sets on this CPU, or 0.
+#[cfg(feature = "ktest")]
+pub fn auto_ibrs() -> u64 {
+    if plan().auto_ibrs { AIBRSE } else { 0 }
 }
 
 /// Whether this CPU has on all that [`init_cpu`] turns on.

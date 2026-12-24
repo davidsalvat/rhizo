@@ -27,7 +27,7 @@ without the maintainers' word, asked with the figures.
 
 - [x] 4.1 The compare and the cold barrier; verify the four scenarios by counting barriers, on 1 and 4 CPUs, on both architectures
 - [x] 4.2 `cell.switch_same_domain_ns` and `cell.switch_barrier_ns`; verify the scenario "Metrics present"
-- [ ] 4.3 `cell.switch_insns`, `cell.switch_domains_insns`, `cell.fork_insns` and `cell.resume_insns` within their gates; `cell.switch_ns` on each runner class CI gives, with the justification of its rise, in the pull request
+- [x] 4.3 `cell.switch_insns`, `cell.switch_domains_insns`, `cell.fork_insns` and `cell.resume_insns` within their gates; `cell.switch_ns` on each runner class CI gives, with the justification of its rise, in the pull request
 
 ## 5. Reports that reach whoever starts the VM, and buffers (D2, D5)
 
@@ -38,8 +38,8 @@ without the maintainers' word, asked with the figures.
 
 ## 6. CPU sets on whole cores (D7)
 
-- [ ] 6.1 The warning and the refusal; verify host tests of both scenarios
-- [ ] 6.2 `--pin` on Firecracker, `core_scheduling=vcpu` on Cloud Hypervisor; verify a test of the thread names and of the command line, and a VM on each started with `--pin` on a KVM runner
+- [x] 6.1 The warning and the refusal; verify host tests of both scenarios
+- [x] 6.2 `--pin` on Firecracker, `core_scheduling=vcpu` on Cloud Hypervisor; verify a test of the thread names and of the command line, and a VM on each started with `--pin` on a KVM runner
 
 ## 7. Fewer indirect branches (D8), once `rhizo-abi` is quiet
 
