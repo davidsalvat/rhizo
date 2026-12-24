@@ -1598,7 +1598,14 @@ fn main() -> i32 {
         Some(b"kinds") => kinds(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
-        Some(b"modules") => modules(),
+        Some(b"modules") => {
+            // Once the host gave it a file `/go`, if told to `wait`.
+            let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
+            while rhizo_cells::arg(2).is_some() && syscall(nr::OPENAT, go) < 0 {
+                rhizo_cells::sleep_ns(1_000_000);
+            }
+            modules()
+        }
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),
         Some(b"once") => once(),

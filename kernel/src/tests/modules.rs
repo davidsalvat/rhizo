@@ -52,10 +52,10 @@ fn modules_are_child_cells() {
 }
 
 /// A cell of 48 MiB, 16 of them for its modules, `python` among them, and
-/// the template of that one.
+/// the template of that one. It adds them once it has the file `/go`.
 fn agent_with_a_budget(host: &mut Host) -> (u32, u32) {
     use rhizo_control::cell::kernel;
-    let agent = spawn(host, "asker", &[b"modules"]);
+    let agent = spawn(host, "asker", &[b"modules", b"wait"]);
     assert!(host.set_limits(agent, limit(48), 4), "limits");
     host.set_modules(agent, budget(16)).expect("a policy");
     host.grant_kernel(agent, kernel::MODULES)
@@ -110,6 +110,7 @@ fn module_budgets_are_set_aside() {
     };
     let (agent, echo) = agent_with_a_budget(host);
     whole(host, 48, &[agent], 0, "given");
+    assert!(host.write_file(agent, b"/go", b""));
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     let added: Vec<u32> = host.tree().children(agent).collect();
     let [one, two] = added[..] else {
@@ -206,6 +207,7 @@ fn a_module_runs_beside_a_greedy_neighbour() {
     let mut host = Host::new();
     let (agent, echo) = agent_with_a_budget(&mut host);
     let hog = greedy(&mut host);
+    assert!(host.write_file(agent, b"/go", b""));
     host.run_until(now_ns() + 10_000_000_000, |h| {
         h.finished(agent).is_some() || h.output(agent).is_some_and(|o| o.ends_with(b"done\n"))
     });
@@ -223,11 +225,29 @@ fn a_module_runs_beside_a_greedy_neighbour() {
     assert!(host.drop_template(echo));
 }
 
-/// Spec `cell-hierarchy`, "Reserved roots": with nothing else free, a root
-/// is not made reserved on memory promised to another's modules; a limit is
-/// lowered, and raised again to what the machine still holds, no further.
+/// Spec `cell-hierarchy`, "Reserved roots": roots with module budgets are
+/// admitted while their whole limits fit, and no more; with nothing else
+/// free, a limit is lowered, and raised again to what the machine still
+/// holds, no further.
 fn limits_change_in_a_full_machine() {
     let mut host = Host::new();
+    crate::cell::drop_images();
+    let room = memory::free_for_cells() * FRAME_SIZE;
+    let mut roots = Vec::new();
+    loop {
+        let root = spawn(&mut host, "idle", &[]);
+        let admitted = host.set_limits(root, limit(24), 4);
+        roots.push(root);
+        if !admitted {
+            break;
+        }
+        host.set_modules(root, budget(16)).expect("a policy");
+    }
+    let admitted = roots.len() as u64 - 1;
+    assert!(admitted * 24 * MIB <= room, "{admitted} in {room} bytes");
+    for root in roots {
+        assert!(host.kill(root));
+    }
     let (agent, echo) = agent_with_a_budget(&mut host);
     let late = spawn(&mut host, "idle", &[]);
     let hog = greedy(&mut host);
