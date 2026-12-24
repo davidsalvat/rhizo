@@ -15,17 +15,18 @@ Each task is one pull request. No metric may get worse; `syscall`,
 
 ## 1. The mechanism
 
-- [ ] 1.1 A test and its measure: a cell that asks for channels and makes one
+- [x] 1.1 A test and its measure: a cell that asks for channels and makes one
   long call of each kind, and the longest request of the host meanwhile
   (the asker shared with the test of #549, agreed with its owner). Verify:
   the times of the design's table on KVM replace the estimates.
-- [ ] 1.2 The look, the mark in `done`, signals that wait (D1, D2), and
+- [x] 1.2 The look, the mark in `done`, signals that wait (D1, D2), and
   `getrandom`, which other threads of its cell run beside (D4). Verify: host
   tests with the CPU asked for after every piece: the whole count, a handler runs after the call, a fatal signal ends the cell
   before it, another thread's call is served between two pieces; a cell
   suspended, loaded and copied in the middle; hostile files (`done` with bit
   30 or 31 is refused, a count before any other call changes nothing); the
-  request of #619 under 5 ms on KVM.
+  request of #619 under 5 ms on KVM, for a cell on another CPU, with two
+  long calls back to back: the bound is of one piece, not of one call.
 
 ## 2. Memory
 

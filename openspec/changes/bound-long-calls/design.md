@@ -5,39 +5,52 @@
 Instructions per unit were counted under `-icount` with a throwaway cell
 that makes each call on 32 MiB, on both architectures, with the code of
 `bound-file-copies` and of blocking writes. "Largest" is for a cell holding
-1 GiB. Times are **estimates**: 3 instructions per nanosecond, except for
-`getrandom`, where #619 saw a call of 32 MiB (847 M instructions) last at
-least 107 ms: at most 8 per ns, so its time here is a lower bound. Work bound by memory, such as zeroing, may take longer
-than its count says, and the first touch of guest memory costs the VMM a
-page fault more. Task 1.1 measures the times on KVM.
+1 GiB.
+
+Times are measured on KVM with the cell of task 1.1, which makes each call
+on 8 MiB (`getrandom` on 16), and scaled to the largest call: the range over
+three x86_64 machines of CI (EPYC 9V74 and 7763, Xeon 6973P-C), each the
+median of six boots of a release kernel. Where there are two, the first is
+of a first call, on frames the guest may never have touched, for which the
+VMM takes a page fault, and the second of the shortest of the next two.
+Times with "about" are estimates from the instructions, at 3 per nanosecond.
 
 | Call | Unit | x86_64 | AArch64 | Largest in one call | Time |
 |---|---|---|---|---|---|
-| `getrandom` | KiB | 25,852 | 26,728 | 1 GiB | 3.4 s or more |
-| `mmap`, `brk`, anonymous (2 MiB pages) | 4 KiB | 520 | 202 | 1 GiB | 45 ms |
-| `mprotect` over reserved addresses (maps and zeroes) | 4 KiB | 735 | 395 | 1 GiB | 64 ms |
-| `mprotect` of 2 MiB pages (steps of 4 KiB) | 4 KiB | 85 | 75 | 1 GiB | 7 ms |
-| `mprotect` of 4 KiB pages | page | 473 | 415 | 1 GiB | 41 ms |
-| `munmap`, `mmap` with `MAP_FIXED`, 4 KiB pages | page | 364 | 302 | 1 GiB | 32 ms |
-| `munmap` of 2 MiB pages | 4 KiB | 1.6 | 1.3 | 1 GiB | 0.1 ms |
+| `getrandom` | KiB | 25,852 | 26,728 | 1 GiB | 2.2 to 3.3 s |
+| `mmap`, `brk`, anonymous (2 MiB pages) | 4 KiB | 520 | 202 | 1 GiB | 48 to 80 ms, then 15 to 38 ms |
+| `mprotect` over reserved addresses (maps and zeroes) | 4 KiB | 735 | 395 | 1 GiB | 29 to 45 ms, then 16 to 41 ms |
+| `mprotect` of 2 MiB pages (steps of 4 KiB) | 4 KiB | 85 | 75 | 1 GiB | 1.0 to 2.3 ms |
+| `mprotect` of 4 KiB pages | page | 473 | 415 | 1 GiB | 20 to 44 ms |
+| `munmap`, `mmap` with `MAP_FIXED`, 4 KiB pages | page | 364 | 302 | 1 GiB | 15 to 36 ms |
+| `munmap` of 2 MiB pages | 4 KiB | 1.6 | 1.3 | 1 GiB | 0.1 to 0.3 ms |
 | `munmap` of nothing | GiB | 1.2 | 1.0 | 128 TiB | under 0.1 ms |
-| `munmap` in a cell with pages still in its snapshot | page of the snapshot | 82 | not counted | 1 GiB | 7 ms |
-| `write` of new blocks | 4 KiB | 2,444 | 2,488 | 256 MiB | 53 ms |
-| `write` over old blocks | 4 KiB | 1,142 | 1,203 | 256 MiB | 25 ms |
-| `read` | 4 KiB | 771 | 866 | 256 MiB | 17 ms |
-| `mmap` of a file, its first time | 4 KiB | 2,867 | 2,931 | 256 MiB | 63 ms |
-| the same again | 4 KiB | 758 | 696 | 256 MiB | 17 ms |
-| `ftruncate` to 0, blocks shared with the page cache | 4 KiB | 14 | 16 | 256 MiB | 0.3 ms |
-| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 4 ms |
-| `writev` of 1,024 entries, 1 byte each | call | 1.1 M | 1.0 M | as shown, plus its bytes | 0.4 ms |
-| `getdents64`, 64 KiB | call | 0.9 M | 0.9 M | as shown | 0.3 ms |
+| `munmap` in a cell with pages still in its snapshot | page of the snapshot | 82 | not counted | 1 GiB | about 7 ms |
+| `write` of new blocks | 4 KiB | 2,444 | 2,488 | 256 MiB | 35 to 75 ms, then 24 to 40 ms |
+| `write` over old blocks | 4 KiB | 1,142 | 1,203 | 256 MiB | 16 to 20 ms, then 13 to 19 ms |
+| `read` | 4 KiB | 771 | 866 | 256 MiB | 12 to 18 ms |
+| `mmap` of a file, its first time | 4 KiB | 2,867 | 2,931 | 256 MiB | 41 to 69 ms |
+| the same again | 4 KiB | 758 | 696 | 256 MiB | 4 to 6 ms |
+| `ftruncate` to 0, blocks shared with the page cache | 4 KiB | 14 | 16 | 256 MiB | about 0.3 ms |
+| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 0.9 to 1.8 ms |
+| `writev` of 1,024 entries, 1 byte each | call | 1.1 M | 1.0 M | as shown, plus its bytes | 0.12 to 0.16 ms |
+| `getdents64`, 64 KiB | call | 0.9 M | 0.9 M | as shown | about 0.3 ms |
+
+**The host's wait** (EPYC 7763, calls of `getrandom` of 52 ms, the cell held
+to one CPU):
+
+- **The cell on another CPU:** a request waits for the end of the call, 52 to
+  56 ms.
+- **The cell on the host's own CPU:** the host waited 105 ms, two calls in a
+  row. A cell gives up its CPU at the second tick of a slice, and a long call
+  hides all ticks but one, so the slice went on into the next call.
 
 Two long pieces of work are not calls, and this change does not cover them:
 
 | Host work | Unit | x86_64 | AArch64 | At 1 GiB | Time |
 |---|---|---|---|---|---|
-| the end of a cell with 4 KiB pages (from `munmap`; 2 MiB pages cost almost nothing) | page | 300 to 360 | 300 | 1 GiB | 26 to 32 ms |
-| the first copy of a cell loaded from a file and resumed lazily: every page still pending is copied in first | MiB | 132,000 | 165,000 | 1 GiB | 45 to 56 ms |
+| the end of a cell with 4 KiB pages (from `munmap`; 2 MiB pages cost almost nothing) | page | 300 to 360 | 300 | 1 GiB | about 26 to 32 ms |
+| the first copy of a cell loaded from a file and resumed lazily: every page still pending is copied in first | MiB | 132,000 | 165,000 | 1 GiB | about 45 to 56 ms |
 
 The second was counted with 64 MiB. Resumed from a snapshot kept in the
 kernel, the same copy costs 36,000 instructions in all, as it shares the
@@ -71,22 +84,29 @@ A call with a long range works in pieces. After each piece that is not the
 last it looks once:
 
 - **the host wants the cell:** `CLAIM` holds its number (one load), or
-- **its time is up:** the call has run for a time slice (10 ms) since the
-  first look of this turn. The slice itself has no end written down: a cell
-  gives up its CPU at the second timer tick. So a call keeps its own time,
-  and a switch of cells pays nothing for it.
+- **its slice is over:** 10 ms have passed since this CPU took the cell. The
+  scheduler writes that time already, to charge the cell for its slice, so a
+  switch of cells pays nothing for the look.
 
 The second is needed as much as the first. The CPU the host runs on runs
 cells too, and there it claims nothing: it waits for the slice to end.
 
-**The bound.** One call holds its CPU for one budget (10 ms) and one piece
-after its first look, or for one piece once the host claims the cell. Calls
-that each end before their budget do not add up: a tick that comes during a
-call is pending, and taken on the way back to the cell, before the next call.
-Each of the two ticks that end a slice comes late by at most one such call.
-So a cell keeps its CPU for at most two ticks, two budgets and two pieces, 41
-ms, where one that computes keeps it for two ticks, 20 ms. Its domain is
-charged for all of it.
+**The bound** depends on where the cell runs:
+
+- **On another CPU, claimed by the host: one piece.** The 5 ms of #619 is
+  for this case.
+- **On the host's own CPU: a slice.** No cut can make it 5 ms, as the host
+  has no way to ask.
+
+A slice ends at its second timer tick, so a cell that only computes keeps its
+CPU for two ticks at most, 20 ms. Long calls add one piece to that, however
+many come in a row and however short of a slice each one ends. A tick that
+comes during a call is pending, and taken on the way back to the cell, before
+its next call. Past 10 ms, every call gives up the CPU after its first piece.
+
+Measuring from the call's own start, instead, was tried: a slice could then
+hold the rest of one call and 10 ms of the next, 16.8 ms measured on KVM, and
+by reading up to two ticks and two such calls, about 41 ms.
 
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
@@ -103,9 +123,9 @@ the host asks.
 | memory calls | up to the next 2 MiB boundary | 1.5 M (a file's first `mmap`) |
 | freeing a file's blocks (D5) | 512 blocks | 0.1 M |
 
-The bound: **1.5 M instructions between two looks, about 0.5 ms**, a tenth
-of the 5 ms that #549 and the parts of `tree-in-parts` take. Console steps
-also write to a device, whose time is the VMM's.
+The bound: **1.5 M instructions between two looks, 0.3 to 0.6 ms** on KVM,
+a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console
+steps also write to a device, whose time is the VMM's.
 
 **Nothing is added to a short call.** Both questions, the clock's included,
 sit between two pieces, so a call of one piece asks neither. `syscall`,

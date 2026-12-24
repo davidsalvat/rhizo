@@ -454,11 +454,9 @@ pub trait Services: Console {
     /// Fills `out` with random bytes.
     fn random(&mut self, out: &mut [u8]);
     /// Asked by a long call of cell `cell` between two pieces: whether it is
-    /// to give up the CPU, as the host waits for the cell or the call has
-    /// run for a time slice (design D1 of `bound-long-calls`). `began`: when
-    /// it was first asked in this turn of the call, 0 before.
-    fn wanted(&mut self, cell: u32, began: &mut u64) -> bool {
-        let _ = (cell, began);
+    /// to give up the CPU, as the host waits for the cell or its time slice
+    /// is over (design D1 of `bound-long-calls`).
+    fn wanted(&mut self, _cell: u32) -> bool {
         false
     }
     /// Whether the cell may take `bytes` more memory (pages, or kernel-held
@@ -2201,7 +2199,6 @@ fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         true => u64::from(before & !Thread::CUT) * PIECE,
         false => 0,
     };
-    let mut began = 0;
     let result = 'call: loop {
         let end = len.min(done + PIECE);
         while done < end {
@@ -2216,7 +2213,7 @@ fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         if done >= len {
             break done as i64;
         }
-        if cx.services.wanted(cell.id, &mut began) {
+        if cx.services.wanted(cell.id) {
             let t = cell.threads.current_mut();
             t.done = Thread::CUT | (done / PIECE) as u32;
             t.regs.pc -= arch.syscall_len();
