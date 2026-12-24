@@ -2,7 +2,7 @@
 //! `broker-provider-calls`): one connection, as the kernel's, to a broker
 //! on a fake hosted model that answers when the test lets it.
 
-use super::api::{Api, Lifetime};
+use super::api::{Api, CALLS_MAX, Lifetime};
 use super::llama::{Llama, tests as server};
 use super::tests::{KEY as VM_KEY, PEER, kernel};
 use super::*;
@@ -229,6 +229,36 @@ fn api_gateway_what_waits_is_bounded() {
     c.hold(false);
     c.text(turn);
     assert!(matches!(c.reply(again), Reply::Charge { .. }));
+}
+
+/// Design D3: past so many calls in flight, a turn waits for one to end.
+#[test]
+fn api_gateway_calls_in_flight_are_bounded() {
+    let url = "http://127.0.0.1:1";
+    let api = Api::new(url, MODEL, KEY.into(), [5; 32], Lifetime::Short).unwrap();
+    let mut broker = Broker::new(api);
+    let mut calls: Vec<(u32, Vec<Job>)> = (0..=CALLS_MAX)
+        .map(|_| {
+            let open = Request::Open {
+                model: broker.engines[0].model(),
+                rights: Rights::INFER,
+                budget: Budget::ZERO,
+            };
+            let [Reply::Opened { session: s }] = broker.handle(PEER, asked(1).header, open)[..]
+            else {
+                panic!("not opened");
+            };
+            let step = broker.request(asked(1), turn(s, "x"), 0);
+            assert!(step.replies.is_empty());
+            (s, step.jobs)
+        })
+        .collect();
+    let (waits, none) = calls.pop().unwrap();
+    assert!(none.is_empty(), "one too many");
+    assert!(calls.iter().all(|c| c.1.len() == 1));
+    let step = broker.finished(calls[0].1[0].number, None, 0);
+    let started: Vec<u32> = step.jobs.iter().map(|j| j.session).collect();
+    assert_eq!(started, [waits]);
 }
 
 /// Spec `accelerators`, "A warm-up that fails".
