@@ -4417,6 +4417,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a builder installs the pinned wheel from the package proxy and prints its tree's digest",
                 &format!("`installed {wheel_name}`, then `tree <64 hex digits>`"),
             )?;
+            let tree = built.lines().find(|l| l.starts_with("tree "));
+            written_wheels(rhizo, &state, &ok, (&lock, &demo_wheel), tree)
+                .map_err(|e| fail(&e, "a module's tree made from wheels the host writes"))?;
             ok(&["freeze", &builder])?;
             let out = ok(&["ps"])?;
             must(
@@ -5331,6 +5334,97 @@ fn cell_in(out: &str) -> Result<u32> {
     let mut words = out.split_whitespace().skip_while(|w| *w != "cell");
     let id = words.nth(1).and_then(|n| n.parse().ok());
     id.ok_or_else(|| format!("no cell in {out:?}"))
+}
+
+/// A module made in a cell from wheels the host writes (change
+/// `warm-up-at-load`, design D2): the lockfile and wheel of `demo` give
+/// `tree`, the line the builder printed, and a wheel that would run early
+/// does not.
+fn written_wheels(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    demo: (&str, &[u8]),
+    tree: Option<&str>,
+) -> Result {
+    // Loads `wheel` and imports `module`: what the cell printed after its
+    // version until it waits to import, and then.
+    let load = |lock: &str, wheel: &[u8], module: &str| -> Result<(String, String)> {
+        let cell = cell_in(&ok(&[
+            "run",
+            "python",
+            "--detach",
+            "--env",
+            "PYTHONHASHSEED=0",
+            "--file",
+            &format!("/build/lock.txt={lock}"),
+            "--",
+            "/app/rhizo_build.py",
+            "load",
+            module,
+        ])?)?;
+        let log = std::cell::RefCell::new(String::new());
+        let mut output = Chat::start(rhizo, state, &["attach", &cell.to_string()], &log)?;
+        output.until("python 3.")?;
+        let mut socket = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+        let mut id = 400;
+        let mut write = |name: &str, data: &[u8]| {
+            id += 1;
+            let request = Request::WriteFile {
+                cell,
+                path: format!("/build/wheels/{name}").into_bytes(),
+                data: data.to_vec(),
+            };
+            ask(&mut socket, id, &request, None)?.map(drop)
+        };
+        // In two parts, as a wheel over what a request carries.
+        let (one, two) = wheel.split_at(wheel.len() / 2);
+        write("0-0", one)?;
+        write("0-1", two)?;
+        write("all", b"")?;
+        let before = output.until("tree ")?;
+        write("import", b"")?;
+        let after = output.until("warm")?;
+        ok(&["kill", &cell.to_string()])?;
+        Ok((before, after))
+    };
+    let (lock, wheel) = demo;
+    let (before, _) = load(lock, wheel, "rhizo_demo")?;
+    if before.lines().last() != tree {
+        return Err(format!("the builder printed {tree:?}, the load:\n{before}"));
+    }
+    // Files Python runs by itself when it starts, and modules named as those
+    // the script imports.
+    let mark = |name: &str| format!("import sys; print('MARK {name}', flush=True)\n").into_bytes();
+    let mut files = vec![(
+        "early/__init__.py".to_string(),
+        b"import json, hashlib, rhizo_module\nprint('imported early', flush=True)\n".to_vec(),
+    )];
+    for name in [
+        "early.pth",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "json.py",
+        "hashlib.py",
+        "zlib.py",
+        "rhizo_module.py",
+    ] {
+        files.push((name.to_string(), mark(name)));
+    }
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let wheel = crate::hostnet::wheel(&files);
+    let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
+    std::fs::write(&at, &wheel).map_err(|e| e.to_string())?;
+    let sha = crate::cpython::sha256(&at);
+    let _ = std::fs::remove_file(&at);
+    let lock = format!("early==1.0 --hash=sha256:{}\n", sha?);
+    let (before, after) = load(&lock, &wheel, "early")?;
+    if before.lines().count() != 1 || after != "imported early\nwarm\n" {
+        return Err(format!(
+            "something of a wheel ran by itself: before the digest:\n{before}after it:\n{after}"
+        ));
+    }
+    Ok(())
 }
 
 /// Spec `control-plane`, "Cells that wait for a parent" and "Waiting cells

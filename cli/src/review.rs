@@ -101,11 +101,11 @@ pub fn tree_digest(fs: &mut Fs) -> Result<String, String> {
 
 /// Every path of a cell's files but those the kernel keeps: the digest of
 /// a file's contents, nothing for a directory.
-pub type Contents = BTreeMap<Vec<u8>, Option<[u8; 32]>>;
+pub type Files = BTreeMap<Vec<u8>, Option<[u8; 32]>>;
 
-/// The [`Contents`] of `fs`.
-pub fn contents(fs: &mut Fs) -> Result<Contents, String> {
-    let (mut out, mut files) = (Contents::new(), Vec::new());
+/// The [`Files`] of `fs`.
+pub fn contents(fs: &mut Fs) -> Result<Files, String> {
+    let (mut out, mut files) = (Files::new(), Vec::new());
     let mut dirs = vec![Vec::new()];
     while let Some(dir) = dirs.pop() {
         for (name, kind) in entries(fs, if dir.is_empty() { b"/" } else { &dir })? {
@@ -131,7 +131,7 @@ pub fn contents(fs: &mut Fs) -> Result<Contents, String> {
 }
 
 /// The paths made, removed or changed from `before` to `after`.
-pub fn changed(before: &Contents, after: &Contents) -> Vec<String> {
+pub fn changed(before: &Files, after: &Files) -> Vec<String> {
     let gone = before.keys().filter(|p| !after.contains_key(*p));
     after
         .iter()

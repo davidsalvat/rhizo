@@ -1,8 +1,11 @@
 """A builder cell's install (design D5 of `add-cell-modules`): what
 `pip install --require-hashes --only-binary :all: --no-deps -r lock.txt`
-does for wheels, from the package proxy alone.
+does for wheels, from the package proxy alone; and the same install from
+wheels the host writes, which makes a module's memory when it is loaded
+(change `warm-up-at-load`).
 
     python3 /app/rhizo_build.py http://HOST:PORT/TOKEN/simple/ [MODULE...]
+    python3 /app/rhizo_build.py load [MODULE...]
 
 It reads the lockfile `/build/lock.txt` (`name==version
 --hash=sha256:<hex>...`, `\\` continuing a line, `#` a comment), reads
@@ -23,7 +26,15 @@ endian) and its contents; then `ready`. The host computes that digest again
 from the saved files and trusts none printed. It waits until the index
 refuses its token or is out of reach (the host ends the build), imports each `MODULE` (the warm-up)
 and serves `repl:python` as a module does (`rhizo_module.py`), printing
-`warm` where the host freezes it. Run with no argument (as `pack_stdlib.py`
+`warm` where the host freezes it.
+
+With `load` there is no index. It prints `python <version>` and waits for the
+wheels: that of the lockfile's `N`th project, by normalized name, in the files
+`/build/wheels/N-0`, `N-1` and on, then an empty `/build/wheels/all`. It checks
+them against the lockfile, installs and compiles them as above, prints `tree
+<digest>` and waits for `/build/wheels/import`: until then nothing of a wheel
+runs, so the digest is that of this script and interpreter. Then it imports
+each `MODULE` and serves, as above. Run with no argument (as `pack_stdlib.py`
 runs it to find the modules it imports), it does nothing.
 
 The cell has no `zipfile` nor `pip`: a wheel is read here, its stored and
@@ -43,6 +54,7 @@ import time
 import zlib
 
 LOCK = "/build/lock.txt"
+WHEELS = "/build/wheels"
 SITE = os.path.join(os.path.dirname(os.__file__), "site-packages")
 
 
@@ -194,6 +206,59 @@ def wait_ended(host, port, base):
         time.sleep(0.01)
 
 
+def written(n):
+    """The wheel the host wrote for project `n`, each part removed once read:
+    the cell's files and its memory come from one budget."""
+    wheel, part = bytearray(), 0
+    while os.path.exists(path := f"{WHEELS}/{n}-{part}"):
+        with open(path, "rb") as f:
+            wheel += f.read()
+        os.remove(path)
+        part += 1
+    return wheel
+
+
+def wait_for(name):
+    """Waits until the host wrote the empty file `name`, and removes it."""
+    path = f"{WHEELS}/{name}"
+    while not os.path.exists(path):
+        time.sleep(0.002)
+    os.remove(path)
+
+
+def serve(modules):
+    sys.dont_write_bytecode = True
+    # `site` adds `site-packages` only when it exists at the start; the
+    # frozen memory keeps the path for every copy. Last, so that no module
+    # installed there stands in for one of the interpreter's.
+    if SITE not in sys.path:
+        sys.path.append(SITE)
+    import rhizo_module
+
+    rhizo_module.serve("repl:python", modules)
+
+
+def load(modules):
+    # What this process still imports for itself comes from no wheel.
+    sys.path[:] = [p for p in sys.path if p != SITE]
+    with open(LOCK) as f:
+        pins = read_lock(f.read())
+    os.makedirs(SITE, exist_ok=True)
+    os.makedirs(WHEELS, exist_ok=True)
+    print("python", sys.version.split()[0], flush=True)
+    wait_for("all")
+    for n, (name, hashes) in enumerate(sorted(pins.items())):
+        wheel = written(n)
+        got = hashlib.sha256(wheel).hexdigest()
+        if got not in hashes:
+            fail(f"{name}: hash mismatch: the wheel written is {got}")
+        install(wheel)
+    compile_tree(SITE)
+    print("tree", tree_digest(SITE), flush=True)
+    wait_for("import")
+    serve(modules)
+
+
 def build(index, modules):
     rest = index.split("://", 1)[1]
     hostport, _, base = rest.partition("/")
@@ -222,15 +287,10 @@ def build(index, modules):
     print("tree", tree_digest(SITE), flush=True)
     print("ready", flush=True)
     wait_ended(host, port, base)
-    sys.dont_write_bytecode = True
-    # `site` adds `site-packages` only when it exists at the start; the
-    # frozen memory keeps the path for every copy.
-    if SITE not in sys.path:
-        sys.path.append(SITE)
-    import rhizo_module
-
-    rhizo_module.serve("repl:python", modules)
+    serve(modules)
 
 
-if len(sys.argv) > 1:
+if sys.argv[1:2] == ["load"]:
+    load(sys.argv[2:])
+elif len(sys.argv) > 1:
     build(sys.argv[1], sys.argv[2:])

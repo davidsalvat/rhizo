@@ -2,7 +2,7 @@
 
 1.3 needs the memory rule of `finite-default-limits`.
 
-- [ ] 1.1 Module files of wheels: written, read and checked. Verify: host tests
+- [x] 1.1 Module files of wheels: written, read and checked. Verify: host tests
   with a wheel changed, missing, added and out of order, a length past the end,
   and two files made from one lockfile that are equal
 - [ ] 1.2 `rhizo_build.py` installs from written wheels, with the two waits of

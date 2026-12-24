@@ -6,7 +6,7 @@
 use crate::args::Module;
 use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
-use crate::module::{self, Signature, Trust, Value};
+use crate::module::{self, Contents, Signature, Trust, Value};
 use crate::state::Dir;
 use rhizo_control::cell::lockfiles_left;
 use rhizo_control::{Body, ModuleInfo, Placement, Request};
@@ -388,8 +388,8 @@ fn resign(paths: &Paths, file: &Path, key: Option<&str>, now: u64) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::ModuleFile;
     use crate::module::tests::{NOW, manifest, pair, sign, trust};
-    use crate::module::{Contents, ModuleFile};
     use rhizo_control::ModuleRequest;
     use rhizo_control::cell::{LOCKFILE_MAX, LOCKFILES_TAKEN, lockfiles_taken};
 
