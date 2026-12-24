@@ -513,7 +513,7 @@ impl Drop for Disk {
 /// Makes the process `cmd` starts get `signal` when the thread that starts
 /// it ends, killed or not: that thread must live as long as the process is
 /// wanted.
-pub(crate) fn ends_with_this_thread(cmd: &mut Command, signal: libc::c_int) {
+pub fn ends_with_this_thread(cmd: &mut Command, signal: libc::c_int) {
     let parent = std::process::id();
     let before_exec = move || {
         // SAFETY: both calls are async-signal-safe and touch no memory.

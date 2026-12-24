@@ -244,7 +244,10 @@ fn version_19_file_upgrades_without_volumes() {
     let v19 = include_bytes!("../tests/data/version-19.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v19[8..12].try_into().unwrap()), 19);
     let up = upgrade(v19.clone(), crc32c).unwrap();
-    let (old, new) = (&v19[..v19.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
+    let (old, new) = (
+        &v19[..v19.len() - CHECKSUM],
+        super::cpu_tests::without_signals(&up),
+    );
     assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), VERSION);
     assert_eq!((&new[..8], &new[12..]), (&old[..8], &old[12..]));
     assert_eq!(read(&v19), Err(FormatError::Version(19)));

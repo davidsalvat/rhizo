@@ -2,6 +2,7 @@
 //! `contain-speculation`, design D2): what no kernel inside a VM can see or
 //! repair. Findings are warnings, or refusals under `--production`.
 
+use rhizo_core::speculation::{CLEARING, REPORT};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -161,6 +162,52 @@ pub fn refuses(found: &[Finding], production: bool) -> bool {
     production && found.iter().any(|f| f.unfit)
 }
 
+/// What the kernel said at its start that it does not see, in its words:
+/// `boot` is its console before it answered, when no cell existed that could
+/// have printed the same.
+pub fn unseen(boot: &[u8]) -> Option<String> {
+    let boot = String::from_utf8_lossy(boot);
+    let mut lines = boot.lines();
+    lines.find_map(|l| Some(l.strip_prefix(REPORT)?.trim_end().to_string()))
+}
+
+/// What `rhizo up` prints about `unseen`: what one cell could read, and what
+/// to do.
+pub fn unseen_warnings(unseen: &str) -> Vec<String> {
+    let names = unseen.split(';').next().unwrap_or_default();
+    let (buffers, predictions): (Vec<_>, Vec<_>) =
+        names.split(", ").partition(|name| *name == CLEARING);
+    let mut warnings = Vec::new();
+    if !predictions.is_empty() {
+        warnings.push(format!(
+            "not visible to the kernel: {}. A cell may steer what the kernel or another cell \
+             does speculatively, and so read memory that is not its own. Give tenants that do \
+             not trust each other a VM each, or use another VMM, a newer QEMU (10.2.1 is the one \
+             tested) or a CPU model that shows it",
+            predictions.join(", ")
+        ));
+    }
+    if !buffers.is_empty() {
+        warnings.push(
+            "this CPU leaks its internal buffers, and the hypervisor does not show that it can \
+             clear them, so the kernel does not: a cell may read what the kernel or another cell \
+             left there. Give tenants that do not trust each other a VM each"
+                .into(),
+        );
+    }
+    warnings
+}
+
+/// The record of `unseen` for the audit log.
+pub fn unseen_record(unseen: &str, warnings: &[String], production: bool) -> Value {
+    json!({
+        "kind": "kernel-report",
+        "production": production,
+        "unseen": unseen,
+        "findings": warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +348,51 @@ mod tests {
         assert!(refuses(&found, true) && !refuses(&found, false));
         assert_eq!(record(&found, true)["refused"], true);
         assert_eq!(record(&found, false)["findings"][0], found[0].what);
+    }
+
+    /// The line the kernel prints, from the code that words it.
+    fn line(missing: rhizo_core::speculation::Missing) -> String {
+        format!("{REPORT}{missing}{}\r\n", missing.remedy())
+    }
+
+    #[test]
+    fn the_kernels_report_says_what_a_cell_could_read_and_what_to_do() {
+        use rhizo_core::speculation::Missing;
+        let predictions = Missing {
+            separation: true,
+            barrier: true,
+            ..Missing::default()
+        };
+        let clearing = Missing {
+            clearing: true,
+            ..Missing::default()
+        };
+        let both = Missing {
+            clearing: true,
+            ..predictions
+        };
+        for (missing, parts) in [
+            (
+                predictions,
+                &["separate kernel predictions, a predictor barrier"][..],
+            ),
+            (clearing, &["internal buffers"]),
+            (both, &["a predictor barrier. A cell", "internal buffers"]),
+        ] {
+            let boot = format!("Rhizo\r\n{}rhizo: 2 CPUs\r\n", line(missing));
+            let warnings = unseen_warnings(&unseen(boot.as_bytes()).unwrap());
+            assert_eq!(warnings.len(), parts.len(), "{warnings:?}");
+            for (warning, part) in warnings.iter().zip(parts) {
+                assert!(warning.contains(part), "{warning}");
+                assert!(warning.contains("a VM each"), "{warning}");
+            }
+        }
+        assert!(unseen_warnings(&predictions.to_string())[0].contains("another VMM"));
+    }
+
+    #[test]
+    fn a_kernel_that_misses_nothing_reports_nothing() {
+        assert_eq!(unseen(b"Rhizo\r\nrhizo: 2 CPUs\r\n"), None);
+        assert_eq!(unseen(format!("cell said {REPORT}x\n").as_bytes()), None);
     }
 }

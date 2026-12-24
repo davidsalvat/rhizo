@@ -4,7 +4,7 @@
 use super::*;
 use crate::cell::{
     VolumeBind, VolumeError, abandon_volume_request, detach_volume, hold_volume_sends,
-    volume_commits, volume_result, volumes_change,
+    volume_asked, volume_commits, volume_result, volumes_change,
 };
 use crate::disk;
 use alloc::string::String;
@@ -24,11 +24,13 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_outlives_its_cell),
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
+    ktest_case!(volume_idle_is_not_asked_beside_a_commit),
     ktest_case!(volume_larger_than_the_quota),
     ktest_case!(volume_moves_missing_pages_short_of_memory),
     ktest_case!(volume_wakes_an_idle_boot_cpu),
     ktest_case!(volume_revoked),
     ktest_case!(volume_refused_changes_nothing),
+    ktest_case!(volume_refused_without_a_view_number),
     ktest_case!(volume_flows_between_its_cells),
     ktest_case!(volume_across_suspend),
     ktest_case!(volume_gone_while_suspended),
@@ -322,6 +324,37 @@ fn volume_commit_is_not_paid_by_another_domain() {
     detached(&mut host, before);
 }
 
+/// Hostile (task 3.4b of `add-volumes`): while a volume commits, the boot
+/// CPU's polls ask it alone, not every volume attached: whatever cell that
+/// CPU runs pays for them. The idle one still does its cell's `fsync` after.
+fn volume_idle_is_not_asked_beside_a_commit() {
+    have(b"kept", SMALL);
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let idle = spawn(&mut host, "volume", &[b"across"]);
+    grant(&mut host, b"kept", idle, true).expect("granted");
+    run_until(&mut host, |h| h.output(idle) == Some(b"ready\n"));
+    run_until(&mut host, |_| !volumes_change());
+    let busy = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    grant(&mut host, b"small", busy, true).expect("granted");
+    run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
+    hold_in_fsync(&mut host, busy);
+    let asked = [b"kept".as_slice(), b"small"].map(volume_asked);
+    for _ in 0..100 {
+        host.poll_disk(crate::cell::now_ns());
+    }
+    assert!(volume_commits(b"small"), "held");
+    assert_eq!(volume_asked(b"kept"), asked[0], "idle, and asked");
+    assert_eq!(volume_asked(b"small"), asked[1] + 100, "its commit goes on");
+    disk::hold_answers(false);
+    run_until(&mut host, |h| h.finished(busy).is_some());
+    assert!(host.write_file(idle, b"/go", b""));
+    run_until(&mut host, |h| h.finished(idle).is_some());
+    assert_eq!(ended(&host, idle).1, "ready\nacross\n");
+    detached(&mut host, before);
+}
+
 /// Spec `volumes`: a cell with a memory quota of 8 MiB writes and reads
 /// back 24 MiB. What the volume caches meanwhile comes out of what was set
 /// aside for it: no byte counts twice.
@@ -505,6 +538,35 @@ fn volume_refused_changes_nothing() {
     assert_eq!(taken(), in_use);
     assert!(host.kill(other));
     detached(&mut host, before.0);
+}
+
+/// Spec `files`, "Live view numbers are never used twice": with none left, a
+/// volume attached for a grant is refused and detached, its files as they
+/// were.
+fn volume_refused_without_a_view_number() {
+    have(b"kept", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let writer = spawn(&mut host, "volume", &[b"keep"]);
+    grant(&mut host, b"kept", writer, true).expect("granted");
+    run_until(&mut host, |h| h.finished(writer).is_some());
+    assert_eq!(ended(&host, writer), (Ending::Exit(0), "kept\n".into()));
+    detached(&mut host, before);
+
+    let reader = spawn(&mut host, "volume", &[b"find"]);
+    let last = crate::cell::set_last_view(u32::MAX);
+    assert_eq!(
+        grant(&mut host, b"kept", reader, false),
+        Err(VolumeError::Grant(CapError::NoMemory))
+    );
+    detached(&mut host, before);
+    assert!(host.held(reader).is_empty());
+
+    crate::cell::set_last_view(last);
+    grant(&mut host, b"kept", reader, false).expect("granted again");
+    run_until(&mut host, |h| h.finished(reader).is_some());
+    assert_eq!(ended(&host, reader), (Ending::Exit(0), "found\n".into()));
+    detached(&mut host, before);
 }
 
 /// A volume that one cell writes and another reads is a flow between them,

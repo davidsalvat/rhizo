@@ -3017,7 +3017,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
-    up()?;
+    let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !console.contains(SECRET_LINE),
@@ -3056,6 +3056,41 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run hello` shows the cell's output and its exit",
             &format!("{hello:?} and `exited 0`"),
         )?;
+        // The kernel's report of what it does not see (change
+        // `contain-speculation`) is taken from its console before any cell
+        // runs: `rhizo up` said it and recorded it if and only if it is
+        // there, and a cell printing that very line changes nothing.
+        const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
+        let reported = usize::from(console.lines().any(|l| l.starts_with(REPORT)));
+        let reports = |when: &str| -> Result {
+            let out = ok(&["audit", "tail"])?;
+            must(
+                out.matches("host kernel-report").count() == reported,
+                &format!("the audit log holds the kernel's own report, {when}"),
+                &format!("{reported} `kernel-report` records"),
+            )
+        };
+        must(
+            started.contains("a VM each") == (reported == 1),
+            "`rhizo up` repeats what the kernel does not see, with what to do",
+            "a warning if and only if the kernel's console has the report",
+        )?;
+        reports("after `rhizo up`")?;
+        let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
+        let before = state_file();
+        let forged = format!("/spill={REPORT}a predictor barrier\n");
+        let out = ok(&["run", "spill", "--file", &forged])?;
+        must(
+            out.contains(REPORT),
+            "a cell prints the line the kernel's report has",
+            "the line in the cell's output",
+        )?;
+        must(
+            state_file() == before,
+            "a cell printing the kernel's report changes no state",
+            "the state file as `rhizo up` left it",
+        )?;
+        reports("after a cell printed one")?;
         // An idle cell through every operation.
         let out = ok(&["run", "idle", "--detach"])?;
         let cell = out
@@ -3191,11 +3226,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a suspended cell holds the host's signal, and the reply says so",
             "`signal 15 pending in suspended N until resumed`",
         )?;
+        let file = files.join("held.rhz").to_string_lossy().into_owned();
+        ok(&["save", &held, &file])?;
         ok(&["resume", &held])?;
         let out = ok(&["attach", &held])?;
         must(
             out.contains(&format!("cell {held} killed by signal 15")),
             "a held signal is delivered at the resume",
+            "`cell N killed by signal 15`",
+        )?;
+        let out = ok(&["load", &file])?;
+        let saved = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &saved])?;
+        let out = ok(&["attach", &saved])?;
+        must(
+            out.contains(&format!("cell {saved} killed by signal 15")),
+            "a held signal is in the file `rhizo save` writes",
             "`cell N killed by signal 15`",
         )?;
         let parent = detached(&[
@@ -3235,7 +3285,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "the suspended parent and its running child are killed",
             "a `killed` line for each",
         )?;
-        for c in [&handler, &plain, &held, &parent, &child] {
+        for c in [&handler, &plain, &held, &saved, &parent, &child] {
             ok(&["kill", c])?; // forget it
         }
         // A subtree of more cells than the audit ring holds records of
@@ -4746,6 +4796,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 children.len() == 2,
                 "`/fork 2` makes two branches",
                 "`forked cell N into [A, B]`",
+            )?;
+            // More than the VM has: the conversation goes on, as the steps
+            // below show.
+            let said = first.send("/fork 8", "[rhizo] forked");
+            must(
+                said.as_ref().is_err_and(|e| {
+                    e.contains("8 children need 512 MiB, 64 each, and ")
+                        && e.contains(" are left: make fewer branches")
+                        && e.contains("`rhizo up --memory`")
+                }),
+                &format!("a `/fork` that does not fit says what it needs (it said: {said:?})"),
+                "`8 children need 512 MiB, 64 each, and N are left: make fewer branches, ...`",
             )?;
             let listed = step(&mut first, "/branches", "[rhizo] 3 branches")?;
             must(

@@ -869,6 +869,16 @@ SHALL get a reply or an error while its connection is open.
 - **WHEN** the server cannot read the kernel's reply to a request
 - **THEN** the client that sent the request gets an error
 
+### Requirement: Received transfers are bounded
+The host SHALL refuse a transfer from the kernel that brings more bytes than
+the VM has memory, that sends nothing for a minute, or that takes longer in
+all than a minute and 10 s for each MiB it brought.
+
+#### Scenario: Endless transfer
+- **WHEN** the VM's end of a save sends without end, stops without
+  closing, or sends a byte now and then
+- **THEN** the command fails, and holds no more than the VM's memory
+
 ### Requirement: Saved and loaded files in the audit log
 `rhizo save` and `rhizo load` SHALL append a record to the audit log, chained
 as the others, with the cells saved or made, the file's path and its
@@ -950,3 +960,12 @@ write the bytes the cell printed as they are, and nothing in reverse video.
 #### Scenario: Output read by a program
 - **WHEN** the same output goes to a pipe
 - **THEN** its reader gets every byte the cell printed
+
+### Requirement: Refused forks say what they need
+A fork refused because its children's memory limits do not fit SHALL say how
+much memory they need, for all and for each, and how much is left. `rhizo
+chat` SHALL add what makes room, and the conversation SHALL go on.
+
+#### Scenario: More branches than the VM holds
+- **WHEN** someone types `/fork 8` in a chat whose agent has a limit of 64 MiB, in a VM of 256 MiB
+- **THEN** the chat says that 8 children need 512 MiB, how much is left, and to make fewer branches or start a larger VM, and the next message is answered
