@@ -971,7 +971,7 @@ fn measure_cells(
                     }
                     // How long CPUs spent reporting free blocks (task 2.7 of
                     // `park-idle-cells`): shown, not gated.
-                    for line in out.output.lines().filter(|l| l.starts_with("rhizo-probe ")) {
+                    for line in out.output.lines().filter(|l| l.starts_with("rhizo-probe")) {
                         eprintln!("{line}");
                     }
                     if let Some(line) = out.output.lines().find(|l| l.starts_with("rhizo-balloon "))
@@ -1579,7 +1579,7 @@ fn measure_runtime(
 /// `(cold_ns, warm_ns)` of the `rhizo-node` line of a Node.js `bench-cell`
 /// kernel.
 fn parse_node_line(output: &str) -> Option<(u64, u64)> {
-    for line in output.lines().filter(|l| l.starts_with("rhizo-probe ")) {
+    for line in output.lines().filter(|l| l.starts_with("rhizo-probe")) {
         eprintln!("{line}");
     }
     let line = output.lines().find(|l| l.starts_with("rhizo-node "))?;

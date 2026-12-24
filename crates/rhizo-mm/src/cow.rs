@@ -682,6 +682,9 @@ impl<F: EntryFormat> PageTable<F> {
             writable = F::with_leaf_executable(writable, false);
         }
         if shared {
+            if size == PageSize::Large || copies_in(mem.read_u64(above)) > 0 && size == PageSize::Small {
+                probe_record(virt);
+            }
             if size == PageSize::Large
                 && split_large::<F>(mem, frames, tlb, slot, entry, writable, virt)?
             {
@@ -1060,7 +1063,7 @@ const COPIES_MASK: u64 = 0x7f << COPIES_SHIFT;
 const COPIES_FULL: u64 = 0x7f;
 /// The copy at which the rest of a split page is copied too and the page
 /// mapped whole again (design D5 of `cow-small-pages`).
-const PROMOTE: u64 = 8;
+const PROMOTE: u64 = 0x7f;
 
 fn copies_in(entry: u64) -> u64 {
     (entry & COPIES_MASK) >> COPIES_SHIFT
@@ -1187,3 +1190,17 @@ fn copy_as_small_pages<F: EntryFormat, A: Frames>(
 
 #[cfg(test)]
 mod tests;
+
+/// Probe (#635): the 4 KiB pages written in split 2 MiB pages, in order.
+pub static PROBE_FAULTS: [core::sync::atomic::AtomicU64; 4096] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4096];
+/// Probe (#635): how many were recorded.
+pub static PROBE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn probe_record(virt: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let i = PROBE_COUNT.fetch_add(1, Relaxed);
+    if i < PROBE_FAULTS.len() {
+        PROBE_FAULTS[i].store(virt >> 12, Relaxed);
+    }
+}

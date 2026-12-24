@@ -198,8 +198,9 @@ pub(super) fn python() -> Option<(u64, u64)> {
     host.run_to_pause(template, b"warm", Pause::Waits)
         .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(template));
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let probe = crate::cell::sched::probe_start();
+        rhizo_mm::cow::PROBE_COUNT.store(0, core::sync::atomic::Ordering::Relaxed);
         let t0 = bench_clock();
         let id = host
             .spawn_from_template(template, true, false)
@@ -207,6 +208,9 @@ pub(super) fn python() -> Option<(u64, u64)> {
         host.run(|h| h.finished(id).is_some());
         warm.push(ns(t0, bench_clock()));
         crate::cell::agent::PROBE_PYTHON.push(crate::cell::sched::probe_bytes(probe));
+        if round + 1 == ROUNDS {
+            probe_dump("python");
+        }
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
     cold.sort_unstable();
@@ -266,9 +270,10 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
     // the timer's due time with the clock and would wait for the rest.
     let end = now_ns() + 50_000_000;
     while now_ns() < end {}
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         host.finished.clear();
         let probe = crate::cell::sched::probe_start();
+        rhizo_mm::cow::PROBE_COUNT.store(0, core::sync::atomic::Ordering::Relaxed);
         let t0 = bench_clock();
         let id = host
             .spawn_from_template(template, true, false)
@@ -277,6 +282,9 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
         warm.push(ns(t0, bench_clock()));
         if !jit {
             crate::cell::agent::PROBE_NODE.push(crate::cell::sched::probe_bytes(probe));
+            if round + 1 == ROUNDS {
+                probe_dump("node");
+            }
         }
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
@@ -698,4 +706,37 @@ pub(super) fn modules() -> Option<ModuleFigures> {
         extra_bytes,
         file_bytes,
     })
+}
+
+type ProbeLog = ([core::sync::atomic::AtomicU64; 4096], core::sync::atomic::AtomicUsize);
+/// Probe (#635): the last round's pages written in split 2 MiB pages.
+pub(crate) static PROBE_PY_FAULTS: ProbeLog = (
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4096],
+    core::sync::atomic::AtomicUsize::new(0),
+);
+pub(crate) static PROBE_NODE_FAULTS: ProbeLog = (
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4096],
+    core::sync::atomic::AtomicUsize::new(0),
+);
+
+fn probe_dump(name: &str) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let to = if name == "python" { &PROBE_PY_FAULTS } else { &PROBE_NODE_FAULTS };
+    let n = rhizo_mm::cow::PROBE_COUNT.load(Relaxed).min(4096);
+    for i in 0..n {
+        to.0[i].store(rhizo_mm::cow::PROBE_FAULTS[i].load(Relaxed), Relaxed);
+    }
+    to.1.store(n, Relaxed);
+}
+
+pub(crate) fn probe_print(console: &mut impl rhizo_hal::Console, name: &str, log: &ProbeLog) {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    let n = log.1.load(Relaxed);
+    let mut w = rhizo_hal::ConsoleWriter(console);
+    let _ = write!(w, "rhizo-probe-faults {name} n={n}");
+    for i in 0..n {
+        let _ = write!(w, " {:x}", log.0[i].load(Relaxed));
+    }
+    let _ = writeln!(w);
 }

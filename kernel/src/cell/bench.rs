@@ -50,6 +50,7 @@ pub fn bench(console: &mut impl Console) {
             "rhizo-probe node_fork_bytes={}",
             super::agent::PROBE_NODE.mean()
         );
+        workloads::probe_print(console, "node", &workloads::PROBE_NODE_FAULTS);
         // With its JIT (change `node-jit`).
         if let Some((cold, warm, flips)) = node(true) {
             let _ = writeln!(
@@ -354,6 +355,7 @@ fn benchmarks(console: &mut impl Console) {
         super::agent::PROBE_PYTHON.mean(),
         super::agent::PROBE_AGENT.mean()
     );
+    workloads::probe_print(console, "python", &workloads::PROBE_PY_FAULTS);
     match agent {
         Ok([turn, model, suspend_resume, fork]) => {
             let _ = writeln!(
