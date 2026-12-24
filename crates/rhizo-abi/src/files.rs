@@ -18,7 +18,7 @@ const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
 const O_CLOEXEC: u64 = 0x8_0000;
 const O_NONBLOCK: u64 = 0x800;
-const O_DSYNC: u64 = 0x1000;
+pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
 const O_SYNC: u64 = 0x10_1000;
 const PATH_MAX: usize = 4096;
@@ -215,15 +215,16 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
             let n = write_file(cx, thread, fd, addr, len, offset);
             written(cx, thread, fd, n)
         }
+        Ok(Kind::Pipe) if offset.is_none() => poll::write_pipe(cx, fd, addr, len, &mut thread.done),
+        Ok(Kind::Socket) if offset.is_none() => sockets::send(cx, fd, addr, len, &mut thread.done),
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle) => -EBADF,
         Ok(_) if offset.is_some() => -ESPIPE,
         Ok(Kind::Console) => console(cx, cell, addr, len),
-        Ok(Kind::Pipe) => poll::write_pipe(cx, fd, addr, len),
+        Ok(Kind::Pipe | Kind::Socket) => -ESPIPE, // answered above
         Ok(Kind::Event) => poll::write_event(cx, fd, addr, len),
-        Ok(Kind::Socket) => sockets::send(cx, fd, addr, len, 0),
         Ok(Kind::Epoll) => -EINVAL,
     }
 }
@@ -630,6 +631,16 @@ pub(crate) fn dup<F, M, T, A: Frames, S: Services>(
         Ok(new) => new as i64,
         Err(e) => err(e),
     }
+}
+
+/// Whether [`dup3`] with these arguments puts a file in place of `new`.
+pub(crate) fn can_dup3<F, M, T, A, S>(
+    cx: &Context<'_, F, M, T, A, S>,
+    old: u64,
+    new: u64,
+    flags: u64,
+) -> bool {
+    old != new && flags & !O_CLOEXEC == 0 && cx.fs.kind(old as u32).is_ok()
 }
 
 pub(crate) fn dup3<F, M, T, A: Frames, S: Services>(

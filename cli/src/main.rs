@@ -739,17 +739,14 @@ fn template(run: &args::Run) -> Result<Run, String> {
 }
 
 /// The rule of the model endpoint `--egress model` names, as the guest
-/// reaches it: the one `--llm` gives, carved out of the deny floor if it is
-/// not yet, else the one `rhizo up --model` gave.
+/// reaches it: the one `--llm` gives, opened in the deny floor for the
+/// cell, else the one `rhizo up --model` gave.
 fn model_rule(client: &mut Client, llm: Option<&str>) -> Result<Option<Rule>, String> {
     let Some(url) = llm else {
         return Ok(client.info.floor.as_ref().and_then(|f| f.model));
     };
-    let rule = agent::guest_endpoint(url, Vmm::parse(&client.info.vmm)?)
-        .and_then(|e| tree::endpoint_rule(&e))?;
-    let dir = client.dir.clone();
-    floor::carve(client, &dir, rule)?;
-    Ok(Some(rule))
+    let endpoint = agent::guest_endpoint(url, Vmm::parse(&client.info.vmm)?)?;
+    floor::opening(client, &endpoint).map(Some)
 }
 
 /// The placement `place` gives, `None` for the defaults.
@@ -1397,15 +1394,10 @@ fn subtree(dir: &Dir, request: &Request, done: &str) -> Result<(), String> {
 fn policy(client: &mut Client, id: u32, place: &tree::Place) -> Result<(), String> {
     let model = model_rule(client, place.llm.as_deref())?;
     if let Some(egress) = &place.egress {
-        let ceiling = place
-            .ceiling
-            .as_ref()
-            .map(|c| c.resolve(model))
-            .transpose()?;
         let reply = client.call(&Request::Policy {
             cell: id,
             egress: egress.resolve(model)?,
-            ceiling,
+            ceiling: place.ceiling(model)?,
         })?;
         println!("set {id}'s egress in {}", reply.timing());
     }
@@ -1511,7 +1503,7 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     println!(
         "cells: {} running, {} suspended ({:.1} MiB of snapshots), {} templates, {} ended\n\
-         memory: {:.1} MiB free of {:.1} MiB\n(in {})",
+         memory: {:.1} MiB free for cells of {:.1} MiB\n(in {})",
         s.running,
         s.suspended,
         mib(s.snapshot_bytes),

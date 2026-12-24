@@ -2,6 +2,7 @@
 
 use crate::tree::Place;
 use std::path::PathBuf;
+use std::time::Duration;
 use xtask::arch::Arch;
 use xtask::vmm::Accel;
 
@@ -35,10 +36,12 @@ Commands:
                              loopback, link-local 169.254/16, 0/8 and
                              240/4 (behind NAT, a host does not know its
                              public address: add it with --deny):
-      --model <host:port>    The model endpoint, carved out of the floor
-                             (and what `--egress model` names); `rhizo chat`
-                             and `--egress model --llm` carve theirs too,
-                             for every cell whose policy allows it
+      --model <host:port>    The model endpoint, carved out of the floor:
+                             every cell whose policy allows it gets there,
+                             those with egress `full` too (and what
+                             `--egress model` names). `run --llm` is the
+                             narrow way: it opens the endpoint for that
+                             cell alone
       --deny <cidr>          More addresses in the floor (A.B.C.D/N)
       --allow <rule>         Carve an endpoint or a range out of the floor:
                              PROTO:CIDR:PORTS (tcp:192.168.1.5:5432,
@@ -64,7 +67,10 @@ Commands:
                              PROTO:CIDR:PORTS (tcp:140.82.112.0/20:443),
                              several joined by commas
       --ceiling <policy>     Its exposure ceiling (default: its egress)
-      --mem <size>           Memory limit (256M, 2G)
+      --mem <size>           Memory limit (256M, 2G), set aside for the cell.
+                             Without it nothing is: several cells without a
+                             limit can leave too little for a new one or for
+                             each other. Give it to cells you do not trust
       --cpu-time <time>      CPU time limit (90s, 500ms)
       --sockets <n>          Socket limit
       --cells <n>            Descendant limit (its children need one)
@@ -72,7 +78,9 @@ Commands:
       --cpus <set>           An exclusive CPU set, roots only (2-3,5)
       --cpu-weight <n>       CPU weight among its siblings (1 to 10000)
       --cpu-max <cpus>       CPU cap of its subtree (1.5)
-      --llm <url>            The model endpoint `--egress model` names
+      --llm <url>            The model endpoint `--egress model` names,
+                             opened in the deny floor for this cell and
+                             those below it whose policy names it too
       --net-rate <rate>      Network budget through the card, bytes per
                              second each way (256K, 10M; none), shared
                              with its children that have none of their own
@@ -115,7 +123,10 @@ Commands:
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
-  stats                      Memory and cells of the VM
+  stats                      Memory and cells of the VM. The free memory is
+                             what cells may still take: not the kernel's
+                             reserve, nor what is set aside for cells with a
+                             memory limit
   fork <id> [n] [options]    Fork a running cell into n (default 1), or
                              make n cells of a template, placed as `run`'s
   suspend <id> [--tree]      Suspend a running cell (--tree: its subtree)
@@ -224,13 +235,16 @@ Commands:
                              ~/.config/rhizo/signing, the public key trusted
                              in $RHIZO_TRUST (default ~/.rhizo/trust) with
                              its purpose and validity (--days: its end)
-  module load <file> [--unsigned]
+  module load <file> [--unsigned] [--deadline <time>]
                              Verify a module file (<file>.minisig against
                              the trust directory, its revocation list, its
                              architecture and its base) and load it into
                              the kernel's module table (protocol 6);
                              --unsigned: without a signature, matched only
-                             by entries that allow unsigned modules
+                             by entries that allow unsigned modules. A
+                             module of wheels is installed in a cell with
+                             no network and its packages are imported there
+                             (--deadline: within this time, 60s by default)
   module list                The modules loaded, with their children
   module check               Loaded modules the revocation list revokes,
                              and catalogue files refused or whose key
@@ -245,8 +259,8 @@ Commands:
   module build <lock> --name <n> --version <v> [options]
                              Install a lockfile's wheels in a builder (the
                              package proxy `up --index` named, run here),
-                             freeze it and write the unsigned module file
-                             <out>/<n>-<v>.rzmod
+                             load them once and write the unsigned module
+                             file <out>/<n>-<v>.rzmod
       --twice                Two independent builders, whose installed
                              trees must be equal
       --import <m,...>       Modules imported as the warm-up
@@ -257,6 +271,13 @@ Commands:
                              5.13): a proxy that a package or the index takes
                              over could read and change your files, and so
                              run commands as you
+  module review <file> [--files [--deadline <time>]]
+                             What a module file holds, checked: its
+                             manifest, lockfile and wheels, or the memory
+                             of an older one; --files: also what its wheels
+                             install, in a cell of the running VM that
+                             imports nothing (--deadline: within this time,
+                             60s by default)
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -528,6 +549,8 @@ pub enum Module {
     Load {
         file: PathBuf,
         unsigned: bool,
+        /// How long making the memory of a module of wheels may take.
+        deadline: Duration,
     },
     List,
     Check,
@@ -547,8 +570,12 @@ pub enum Module {
     /// Builds a module from a lockfile (task 3.2).
     Build(crate::build::Options),
     /// Shows what a built module file holds.
+    /// With `files`, the files of a module of wheels too, installed in the
+    /// running VM within `deadline`.
     Review {
         file: PathBuf,
+        files: bool,
+        deadline: Duration,
     },
     /// Signs a reviewed module file with `key` (default: the only module
     /// key trusted) into the catalogue.
@@ -1212,24 +1239,54 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
     }
 }
 
+/// How long a module's load, or the install of `review --files`, may take
+/// unless `--deadline` says otherwise.
+pub const LOAD_TIME: Duration = Duration::from_secs(60);
+
 fn parse_module(args: &[String]) -> Result<Module, String> {
-    const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
+    const USAGE: &str = "usage: rhizo module load <file> [--unsigned] [--deadline <time>], module list, module check, \
                          module unload <name>[@<version>] [--kill], module resign <file> \
                          [--key <id>], module build <lock> --name <n> --version <v> \
                          [--twice] [--import <m,...>] [--out <dir>] [--offline] \
                          [--proxy-can-change-my-files], \
-                         module review <file>, module approve <file> [--key <id>], \
+                         module review <file> [--files [--deadline <time>]], module approve <file> [--key <id>], \
                          or module request";
+    if let Some(command @ ("load" | "review")) = args.first().map(String::as_str) {
+        let option = if command == "load" {
+            "--unsigned"
+        } else {
+            "--files"
+        };
+        let (rest, deadline) = valued(&args[1..], "--deadline")?;
+        let (given, files): (Vec<_>, Vec<_>) = rest.iter().partition(|a| *a == option);
+        let ([file], 0..=1) = (files.as_slice(), given.len()) else {
+            return Err(USAGE.into());
+        };
+        if file.starts_with("--") {
+            return Err(format!("unknown option `{file}`; {USAGE}"));
+        }
+        let given = !given.is_empty();
+        if command == "review" && deadline.is_some() && !given {
+            return Err(format!("--deadline needs --files; {USAGE}"));
+        }
+        let deadline = deadline.as_deref().map(crate::tree::time).transpose()?;
+        let deadline = deadline.map_or(LOAD_TIME, Duration::from_nanos);
+        let file = PathBuf::from(file);
+        return Ok(match command {
+            "load" => Module::Load {
+                file,
+                unsigned: given,
+                deadline,
+            },
+            _ => Module::Review {
+                file,
+                files: given,
+                deadline,
+            },
+        });
+    }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
-        ["load", file] => Module::Load {
-            file: PathBuf::from(file),
-            unsigned: false,
-        },
-        ["load", file, "--unsigned"] | ["load", "--unsigned", file] => Module::Load {
-            file: PathBuf::from(file),
-            unsigned: true,
-        },
         ["list"] => Module::List,
         ["check"] => Module::Check,
         ["request"] => Module::Request,
@@ -1259,9 +1316,6 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
         ["resign", file, "--key", key] => Module::Resign {
             file: PathBuf::from(file),
             key: Some(key.to_string()),
-        },
-        ["review", file] => Module::Review {
-            file: PathBuf::from(file),
         },
         ["approve", file] => Module::Approve {
             file: PathBuf::from(file),
@@ -1705,14 +1759,38 @@ mod tests {
             m("module load np.rzmod --unsigned"),
             Module::Load {
                 file: "np.rzmod".into(),
-                unsigned: true
+                unsigned: true,
+                deadline: Duration::from_secs(60)
             }
         );
+        assert_eq!(
+            m("module load --deadline 2m np.rzmod"),
+            Module::Load {
+                file: "np.rzmod".into(),
+                unsigned: false,
+                deadline: Duration::from_secs(120)
+            }
+        );
+        for bad in [
+            "a b",
+            "a --unsigned --unsigned",
+            "a --deadline",
+            "a --twice",
+        ] {
+            assert!(parse_words(&format!("module load {bad}")).is_err(), "{bad}");
+        }
+        for bad in ["a b", "a --deadline 2m", "a --unsigned"] {
+            assert!(
+                parse_words(&format!("module review {bad}")).is_err(),
+                "{bad}"
+            );
+        }
         assert_eq!(
             m("module load np.rzmod"),
             Module::Load {
                 file: "np.rzmod".into(),
-                unsigned: false
+                unsigned: false,
+                deadline: Duration::from_secs(60)
             }
         );
         assert_eq!(m("module list"), Module::List);
@@ -1764,7 +1842,25 @@ mod tests {
         assert_eq!(
             m("module review demo-1.0.rzmod"),
             Module::Review {
-                file: "demo-1.0.rzmod".into()
+                file: "demo-1.0.rzmod".into(),
+                files: false,
+                deadline: LOAD_TIME
+            }
+        );
+        assert_eq!(
+            m("module review demo-1.0.rzmod --files"),
+            Module::Review {
+                file: "demo-1.0.rzmod".into(),
+                files: true,
+                deadline: LOAD_TIME
+            }
+        );
+        assert_eq!(
+            m("module review --files --deadline 2m demo-1.0.rzmod"),
+            Module::Review {
+                file: "demo-1.0.rzmod".into(),
+                files: true,
+                deadline: Duration::from_secs(120)
             }
         );
         assert_eq!(

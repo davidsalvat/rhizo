@@ -194,7 +194,7 @@ pub(crate) fn pselect6<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
 
 /// A call that waited with a mask of its own ended with `result`: the
 /// thread's mask comes back, unless the call waits on.
-fn mask_back(cell: &mut Cell, result: i64) {
+pub(crate) fn mask_back(cell: &mut Cell, result: i64) {
     if result == BLOCK {
         return;
     }
@@ -340,7 +340,7 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
             .get(tid)
             .map(|t| t.wait)
             // A call that waits for a commit ends with it, as on Linux.
-            .filter(|w| !matches!(w, Wait::Ready | Wait::Commit { .. }))
+            .filter(|&w| waits(w))
         else {
             continue;
         };
@@ -361,6 +361,8 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
                 };
                 match wait {
                     _ if action.handler == SIG_DFL => None,
+                    // Its count is its result, once the handler runs.
+                    Wait::Io { .. } if t.done != 0 => None,
                     Wait::Io { .. }
                         if action.flags & SA_RESTART != 0
                             && restarts(arch, call_number(arch, &t.regs)) =>
@@ -388,17 +390,20 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
                     // Its handler runs, and then a call that moved nothing
                     // yet is made again, whatever `SA_RESTART` says: Linux
                     // does not interrupt it (design D6 of `add-volumes`).
-                    Wait::Volume | Wait::Ready | Wait::Commit { .. } => None,
+                    _ => None, // [`Wait::Volume`]
                 }
             }
         };
         let Some(t) = cell.threads.get_mut(tid) else {
             continue;
         };
-        if let Some(r) = result {
-            t.regs.gpr[0] = r as u64;
-        }
-        t.wait = Wait::Ready;
+        t.wait = match result {
+            Some(r) => {
+                t.regs.gpr[0] = r as u64;
+                Wait::Ready
+            }
+            None => Wait::Again,
+        };
         if let Some(s) = cell.signals.as_deref_mut() {
             running_off(s, tid);
         }
@@ -462,7 +467,7 @@ pub(crate) fn wakes(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
 
 /// Whether a thread in `wait` waits in a call a signal can end.
 fn waits(wait: Wait) -> bool {
-    !matches!(wait, Wait::Ready | Wait::Commit { .. })
+    !wait.is_ready() && !matches!(wait, Wait::Commit { .. })
 }
 
 /// The waiting thread's call is over (it runs next); its saved mask stays

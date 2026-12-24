@@ -31,6 +31,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(closing_connections_stay_within_a_domains_sockets),
     ktest_case!(the_card_takes_only_memory_the_kernel_has),
     ktest_case!(egress_levels_against_the_echo_server),
+    ktest_case!(an_opening_of_the_floor_is_the_cells_own),
+    ktest_case!(a_loaded_file_opens_nothing),
     ktest_case!(ports_of_other_domains_do_not_show),
 ];
 
@@ -900,6 +902,198 @@ fn a_connection_nobody_answers_times_out() {
         ended(&host, told),
         (Ending::Exit(0), "timed out\nblocking\ntimed out\n".into())
     );
+    assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// The echo server's endpoint with nothing carved out of the deny floor,
+/// its rule plain and as one that opens it, and `reach`'s arguments for
+/// it; `None` without a card and an echo server.
+fn shut_floor(host: &mut Host) -> Option<([rhizo_net::Rule; 2], alloc::string::String)> {
+    let Some((ip, port)) = crate::wire::options().echo else {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return None;
+    };
+    assert!(
+        host.wire_address(10_000_000_000).is_some(),
+        "the card gets an address"
+    );
+    assert!(crate::cell::set_floor(&[], &[]));
+    let plain = rhizo_net::Rule::new(rhizo_net::Proto::Tcp, ip, 32, port, port).expect("a rule");
+    let opening = plain.opening().expect("one endpoint");
+    Some(([plain, opening], endpoint((ip, port))))
+}
+
+/// What `reach asked` cell `id` says next, woken if it has spoken.
+fn next_letter(host: &mut Host, id: u32) -> u8 {
+    if host.output(id).is_some_and(|o| !o.is_empty()) {
+        assert!(host.wake(id));
+    }
+    letter(host, id)
+}
+
+/// The next letter cell `id` prints.
+fn letter(host: &mut Host, id: u32) -> u8 {
+    let said = host.output(id).map_or(0, <[u8]>::len);
+    host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.len() > said));
+    host.output(id).expect("live")[said]
+}
+
+/// Spec `networking`, "An opening of the deny floor belongs to a cell"
+/// (change `floor-openings-per-cell`): the cell whose policy opens an
+/// endpoint of the floor reaches it, and so do its forks, itself resumed,
+/// a child whose rule is that endpoint and a copy of a template that opens
+/// it; not a child with `full` or a range that holds it, nor one that was
+/// there before the opening, until the host says so. A neighbour with
+/// `full` that tries all the while never connects. The opening taken from
+/// the cell goes from its child too.
+fn an_opening_of_the_floor_is_the_cells_own() {
+    use rhizo_cap::{Actor, Limits, Spec};
+    let mut host = Host::new();
+    let Some(([plain, opening], at)) = shut_floor(&mut host) else {
+        return;
+    };
+    let (ip, _) = crate::wire::options().echo.expect("found above");
+    let policy = |rules: &[rhizo_net::Rule]| rhizo_net::Egress::rules(rules).expect("few");
+    let any = rhizo_net::Rule::new(rhizo_net::Proto::Any, [0; 4], 0, 0, 65535).expect("a rule");
+    let asked: [&[u8]; 2] = [b"asked", at.as_bytes()];
+    let neighbour = spawn(&mut host, "reach", &[b"until", at.as_bytes()]);
+    assert!(host.set_egress(neighbour, rhizo_net::Egress::Full));
+
+    let cell = spawn(&mut host, "reach", &asked);
+    let quota = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(cell, quota, 4));
+    let child = |host: &mut Host, egress| {
+        let id = spawn(host, "reach", &asked);
+        let spec = Spec {
+            limits: Limits {
+                memory: 4 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 4,
+                cells: 0,
+            },
+            egress,
+            ..Spec::default()
+        };
+        host.place(id, cell, spec, 0).expect("placed");
+        id
+    };
+    assert!(host.set_egress(cell, policy(&[any, plain])));
+    assert_eq!(next_letter(&mut host, cell), b'D');
+    let before = child(&mut host, policy(&[plain]));
+    assert!(!host.set_egress(before, policy(&[opening])), "its parent's");
+    assert!(host.set_egress(cell, policy(&[any, opening])));
+    assert_eq!(next_letter(&mut host, cell), b'C');
+    assert_eq!(next_letter(&mut host, before), b'D');
+    assert!(host.set_egress(before, policy(&[opening])));
+    assert_eq!(next_letter(&mut host, before), b'C');
+
+    let wide = rhizo_net::Rule::new(
+        rhizo_net::Proto::Tcp,
+        [ip[0], ip[1], ip[2], 0],
+        24,
+        1,
+        65535,
+    );
+    let children = [
+        (policy(&[plain]), b'C'),
+        (rhizo_net::Egress::Full, b'D'),
+        (policy(&[wide.expect("a rule")]), b'D'),
+    ]
+    .map(|(egress, want)| (child(&mut host, egress), want));
+    for (id, want) in children {
+        assert_eq!(next_letter(&mut host, id), want, "child {id}");
+    }
+    let fork = host.fork(before, 1).map(|f| f[0]);
+    assert_eq!(fork, None, "no fifth child");
+    let snapshot = host.suspend(before).expect("live");
+    let before = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("not resumed"));
+    assert!(host.wake(before));
+    assert_eq!(letter(&mut host, before), b'C', "resumed");
+
+    // A narrowed ceiling of the parent's rule takes the opening from all.
+    let (all, one) = (policy(&[any, plain]), children[0].0);
+    host.set_policy(cell, all.clone(), all, Actor::Host)
+        .expect("a root's");
+    for id in [cell, before, one] {
+        assert_eq!(next_letter(&mut host, id), b'D', "cell {id}");
+    }
+    assert!(host.kill(cell));
+
+    // A root of its own, for its forks.
+    let root = spawn(&mut host, "reach", &asked);
+    assert!(host.set_egress(root, policy(&[opening])));
+    assert_eq!(next_letter(&mut host, root), b'C');
+    let forks = host.fork(root, 2).expect("forked");
+    for id in forks.into_iter().chain([root]) {
+        assert!(host.wake(id));
+        assert_eq!(letter(&mut host, id), b'C', "fork {id}");
+        assert!(host.kill(id));
+    }
+
+    // It tried from the start, for up to ten seconds: opened for it now, it
+    // connects at last.
+    match host.finished(neighbour).is_some() {
+        true => assert_eq!(ended(&host, neighbour).1, "DD\n"),
+        false => {
+            assert_eq!(host.output(neighbour), Some(&b""[..]));
+            assert!(host.set_egress(neighbour, policy(&[opening])));
+            host.run(|h| h.finished(neighbour).is_some());
+            assert_eq!(ended(&host, neighbour), (Ending::Exit(0), "DC\n".into()));
+        }
+    }
+    host.run(|_| false);
+    open_in_floor(None);
+    drop(host);
+    assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// Spec `networking`, "A loaded file opens nothing": the bytes of a cell
+/// that opens the echo server in the floor, loaded as a template and
+/// placed with that destination, reach nothing; copies of it do once the
+/// host opens it for the template.
+fn a_loaded_file_opens_nothing() {
+    let mut host = Host::new();
+    let Some(([plain, opening], at)) = shut_floor(&mut host) else {
+        return;
+    };
+    let policy = |rule| rhizo_net::Egress::rules(&[rule]).expect("one");
+    let source = spawn(&mut host, "reach", &[b"asked", at.as_bytes()]);
+    assert!(host.set_egress(source, policy(opening)));
+    assert_eq!(next_letter(&mut host, source), b'C');
+    let snapshot = host.suspend(source).expect("live");
+    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let mut loaded = Snapshot::from_bytes(bytes, arch::user::MACHINE, crate::arch::mem::crc32c)
+        .expect("just written");
+    crate::cell::to_place(&mut loaded);
+    let template = host
+        .load_template(loaded)
+        .unwrap_or_else(|_| panic!("not loaded"));
+    let spec = rhizo_cap::Spec {
+        egress: policy(plain),
+        ..rhizo_cap::Spec::default()
+    };
+    host.place(template, rhizo_cap::HOST, spec, 0)
+        .expect("placed");
+    for want in *b"DC" {
+        let copy = host.spawn_from_template(template, true, false);
+        let copy = copy.expect("a copy");
+        // Every deadline of a copy has expired: it asks on its own.
+        host.run(|h| h.output(copy).is_some_and(|o| !o.is_empty()));
+        assert_eq!(host.output(copy), Some(&[want][..]));
+        assert!(host.kill(copy));
+        assert!(host.set_egress(template, policy(opening)));
+    }
+    assert!(host.drop_template(template));
+    host.run(|_| false);
+    open_in_floor(None);
+    drop(host);
     assert_eq!(crate::cell::open_sockets(), 0);
 }
 

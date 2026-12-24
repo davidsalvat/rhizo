@@ -130,6 +130,7 @@ pub(super) fn run_slice(
     now: u64,
     share: bool,
 ) {
+    barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
         match park::unpark(&mut live) {
             // Its tables do not fit: it ends as a fault on memory would.
@@ -181,11 +182,11 @@ pub(super) fn run_slice(
         // a thread that waits: it fires, and a thread it woke runs; with
         // none, the cell goes back, its code not run (design D4).
         if live.cell.signals.is_some() {
-            if live.cell.threads.current().wait != Wait::Ready {
+            if !live.cell.threads.current().wait.is_ready() {
                 let none = fp_key(live.cell.id, 0);
                 signals::fire_timer(&mut live, None, none);
                 live.cell.threads.next(now_ns());
-                if live.cell.threads.current().wait == Wait::Ready {
+                if live.cell.threads.current().wait.is_ready() {
                     continue 'thread;
                 }
                 break 'thread Back::File;
@@ -254,6 +255,10 @@ pub(super) fn run_slice(
                         cost::sample(live.cell.id, live.cell.regs().pc);
                     }
                     prof::add(Count::Interrupts, 1);
+                    #[cfg(feature = "ktest")]
+                    if live.cell.threads.alarm <= now_ns() {
+                        prof::add(Count::DueTicks, 1);
+                    }
                     ticks += 1;
                     // The end of its slice, or the host waits for it.
                     if ticks < cost::ticks_per_slice() && !claimed(live.cell.id) {

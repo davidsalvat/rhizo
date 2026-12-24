@@ -9,6 +9,8 @@ use rhizo_fs::store::format::Shape;
 /// As many as a store has.
 const VOLUMES: usize = 32;
 const COPIES: usize = 500;
+/// Twice as many, for the suspend.
+const CROWD: usize = 2 * COPIES;
 
 /// Runs a sleeping cell until `stop`: the host's run loop polls the disk.
 fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
@@ -44,9 +46,10 @@ fn volume_cell(host: &mut Host, argv: &[&[u8]]) -> u32 {
 /// `volume.poll`: one poll of the disk while one of [`VOLUMES`] attached
 /// volumes commits and the others are idle, the mean of 1,000; and
 /// `volume.revoke_copies`: the host revoking the grant of a cell that has
-/// [`COPIES`] suspended copies, each with two files open on the volume.
+/// [`COPIES`] suspended copies, each with two files open on the volume; and
+/// `volume.suspend_copies`: suspending the last of [`CROWD`] such copies.
 /// `None` without a disk.
-pub(super) fn volumes() -> Option<[u64; 2]> {
+pub(super) fn volumes() -> Option<[u64; 3]> {
     const POLLS: u64 = 1000;
     crate::disk::blocks()?;
     let before = crate::memory::RESERVE.frames();
@@ -73,12 +76,19 @@ pub(super) fn volumes() -> Option<[u64; 2]> {
     let held = grant(&mut host, &names[0], source, true);
     run_until(&mut host, |h| h.output(source) == Some(b"ready\n"));
     run_until(&mut host, |_| !volumes_change());
-    let copies: Vec<Snapshot> = (0..COPIES)
+    let mut suspend = 0;
+    let mut copies: Vec<Snapshot> = (0..CROWD)
         .map(|_| {
             let copy = host.fork(source, 1).expect("forked")[0];
-            host.suspend(copy).expect("suspended")
+            let t0 = bench_clock();
+            let copy = host.suspend(copy).expect("suspended");
+            suspend = bench_ns(bench_clock() - t0).unwrap_or(0);
+            copy
         })
         .collect();
+    for copy in copies.drain(COPIES..) {
+        host.drop_snapshot(&copy);
+    }
     let t0 = bench_clock();
     host.revoke(rhizo_cap::Actor::Host, held).expect("revoked");
     let revoke = bench_ns(bench_clock() - t0).unwrap_or(0);
@@ -115,5 +125,5 @@ pub(super) fn volumes() -> Option<[u64; 2]> {
     run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
     drop(host);
     no_handles_left();
-    Some([poll, revoke])
+    Some([poll, revoke, suspend])
 }

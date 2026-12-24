@@ -32,6 +32,11 @@ impl Proto {
 /// One allowed set of destinations: a protocol, an IPv4 network and an
 /// inclusive range of ports. Always normalized: the address has no bit
 /// past its prefix, and the range is not empty.
+///
+/// The host may mark one for a single TCP endpoint as opening the deny
+/// floor for whoever holds it ([`opening`](Self::opening), change
+/// `floor-openings-per-cell`). [`contains`](Self::contains) and
+/// [`Egress::within`] compare destinations and ignore the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rule {
     proto: Proto,
@@ -39,6 +44,7 @@ pub struct Rule {
     prefix: u8,
     lo: u16,
     hi: u16,
+    opens: bool,
 }
 
 /// The mask of a prefix of `len` bits.
@@ -56,7 +62,22 @@ impl Rule {
             prefix,
             lo,
             hi,
+            opens: false,
         })
+    }
+
+    /// This rule marked as opening the deny floor; `None` unless it is TCP
+    /// to one address and one port.
+    pub fn opening(self) -> Option<Self> {
+        (self.proto == Proto::Tcp && self.prefix == 32 && self.lo == self.hi).then_some(Self {
+            opens: true,
+            ..self
+        })
+    }
+
+    /// Whether the rule opens the deny floor.
+    pub fn opens(&self) -> bool {
+        self.opens
     }
 
     pub fn proto(&self) -> Proto {
@@ -90,7 +111,7 @@ impl Rule {
     }
 
     /// The destinations both rules allow, if any: two networks meet only
-    /// when one holds the other.
+    /// when one holds the other. It opens the floor if both do.
     pub fn meet(&self, other: &Rule) -> Option<Rule> {
         let proto = self.proto.meet(other.proto)?;
         let (wide, narrow) = if self.prefix <= other.prefix {
@@ -108,7 +129,18 @@ impl Rule {
             prefix: narrow.prefix,
             lo,
             hi,
+            opens: self.opens && other.opens,
         })
+    }
+
+    /// Whether nothing is lost by keeping this rule and not `other`.
+    fn absorbs(&self, other: &Rule) -> bool {
+        self.contains(other) && (self.opens || !other.opens)
+    }
+
+    /// Whether the rule lets everything through.
+    fn is_all(&self) -> bool {
+        self.proto == Proto::Any && self.prefix == 0 && (self.lo, self.hi) == (0, u16::MAX)
     }
 }
 
@@ -149,13 +181,60 @@ impl Egress {
         }
     }
 
+    /// Whether a rule of this policy opens the deny floor for `proto` (TCP
+    /// or UDP) to `addr`:`port`.
+    pub fn opens(&self, proto: Proto, addr: [u8; 4], port: u16) -> bool {
+        (self.list().iter()).any(|r| r.opens && r.allows(proto, addr, port))
+    }
+
+    /// Its rules: none for `None` and `Full`.
+    fn list(&self) -> &[Rule] {
+        match self {
+            Egress::Rules(rules) => rules,
+            Egress::None | Egress::Full => &[],
+        }
+    }
+
+    /// Whether a rule of this policy opens what none of `other`'s does.
+    pub fn opens_beyond(&self, other: &Egress) -> bool {
+        self.list().iter().any(|r| r.opens && !other.has_opening(r))
+    }
+
+    /// Whether a marked rule of this policy contains `rule`.
+    fn has_opening(&self, rule: &Rule) -> bool {
+        self.list().iter().any(|r| r.opens && r.contains(rule))
+    }
+
+    /// This policy with the marks `from`'s rules give its own, and no
+    /// others: a rule opens the floor when a marked rule of `from`
+    /// contains it (design D3 of `floor-openings-per-cell`).
+    pub fn opened_by(self, from: &Egress) -> Result<Egress, Error> {
+        if (self.list().iter()).all(|r| r.opens == from.has_opening(r)) {
+            return Ok(self);
+        }
+        let mut out: Vec<Rule> = Vec::new();
+        reserve(&mut out, self.list().len())?;
+        out.extend(self.list().iter().map(|r| Rule {
+            opens: from.has_opening(r),
+            ..*r
+        }));
+        Egress::rules(&out)
+    }
+
+    /// This policy without a mark: what a ceiling is, and what `full` has
+    /// in common with it.
+    pub fn unopened(self) -> Result<Egress, Error> {
+        self.opened_by(&Egress::None)
+    }
+
     /// Whether this policy allows nothing `other` does not: the order of
     /// design D7. Conservative: a rule covered only by the union of several
     /// rules of `other` is not within it, so narrowing refuses in doubt.
     pub fn within(&self, other: &Egress) -> bool {
         match (self, other) {
             (Egress::None, _) | (_, Egress::Full) => true,
-            (_, Egress::None) | (Egress::Full, _) => false,
+            (_, Egress::None) => false,
+            (Egress::Full, Egress::Rules(b)) => b.iter().any(Rule::is_all),
             (Egress::Rules(a), Egress::Rules(b)) => {
                 a.iter().all(|r| b.iter().any(|wide| wide.contains(r)))
             }
@@ -169,7 +248,7 @@ impl Egress {
     pub fn intersect(&self, other: &Egress) -> Result<Egress, Error> {
         let (a, b) = match (self, other) {
             (Egress::None, _) | (_, Egress::None) => return Ok(Egress::None),
-            (Egress::Full, p) | (p, Egress::Full) => return Ok(p.clone()),
+            (Egress::Full, p) | (p, Egress::Full) => return p.clone().unopened(),
             (Egress::Rules(a), Egress::Rules(b)) => (a, b),
         };
         let mut out: Vec<Rule> = Vec::new();
@@ -177,8 +256,8 @@ impl Egress {
         for r in a.iter() {
             for s in b.iter() {
                 let Some(m) = r.meet(s) else { continue };
-                if out.len() < crate::limits::RULES_MAX && !out.iter().any(|o| o.contains(&m)) {
-                    out.retain(|o| !m.contains(o));
+                if out.len() < crate::limits::RULES_MAX && !out.iter().any(|o| o.absorbs(&m)) {
+                    out.retain(|o| !m.absorbs(o));
                     out.push(m);
                 }
             }

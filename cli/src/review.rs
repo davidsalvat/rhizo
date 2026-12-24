@@ -172,7 +172,8 @@ pub fn review(file: &Path, bytes: &[u8]) -> Result<String, String> {
             for wheel in wheels {
                 holds += &format!("  {:>10}  sha256:{}\n", wheel.len(), module::sha256(wheel));
             }
-            holds += "the files they install are not shown\n";
+            holds += "the files they install are not shown: --files has the running VM install \
+                      them, importing nothing, and lists them\n";
             (lock.to_vec(), holds)
         }
     };
@@ -202,13 +203,23 @@ fn snapshot_contents(snapshot: &[u8], m: &Manifest) -> Result<(Vec<u8>, String),
             "the files installed are not the tree its manifest names: theirs is {tree}"
         ));
     }
+    let memory = "memory: taken on its signer's word. It is in this file, and no lockfile, \
+                  file or review says how it came to be\n\n";
+    Ok((
+        lock,
+        memory.to_string() + &installed(&mut fs).map_err(site)?,
+    ))
+}
+
+/// The files installed in `fs`, for people.
+pub fn installed(fs: &mut Fs) -> Result<String, String> {
     let mut installed = Vec::new();
-    files_under(&mut fs, SITE, &mut installed).map_err(site)?;
+    files_under(fs, SITE, &mut installed)?;
     let mut out = format!("installed ({} files):\n", installed.len());
     for (path, size) in &installed {
         out += &format!("  {size:>10}  {}\n", shown(path));
     }
-    Ok((lock, out))
+    Ok(out)
 }
 
 /// The module key `key` names, or the only one `trust` holds.
@@ -427,7 +438,7 @@ mod tests {
             "wheels (2):",
             &format!("3  sha256:{}", module::sha256(b"one")),
             &format!("3  sha256:{}", module::sha256(b"two")),
-            "files they install are not shown",
+            "files they install are not shown: --files",
             "A.b==1.0",
         ] {
             assert!(text.contains(part), "{part} in {text}");
