@@ -292,7 +292,7 @@ fn cpu_cap_holds_a_gang() {
 fn timers_no_thread_runs_for_are_charged() {
     const TRIES: usize = 5;
     let cpus = crate::smp::count() as u64;
-    let mut one = u64::MAX;
+    let mut one = 0; // a whole slice of one thread, ns
     for extra in [0, 1, 200] {
         let mut host = Host::new();
         let root = spawn(&mut host, "idle", &[]);
@@ -313,7 +313,6 @@ fn timers_no_thread_runs_for_are_charged() {
             let slices = host.slices(root).expect("shared by weight");
             [now_ns(), cpu_of(host, &[storm]), charged, slices]
         };
-        let (mut whole, mut tried) = (u64::MAX, 0);
         let counted = (0..TRIES).any(|_| {
             let before = counts(&mut host);
             host.run_until(now_ns() + 200_000_000, |_| false);
@@ -322,21 +321,16 @@ fn timers_no_thread_runs_for_are_charged() {
             let line = alloc::format!("({used} of {charged} of {elapsed} ns, {slices} slices) ");
             crate::arch::console::BootConsole.write_bytes(line.as_bytes());
             assert!(slices > 0, "it ran");
-            tried += 1;
-            whole = whole.min(elapsed / slices);
             match extra {
-                0 => true, // the measure of a slice
+                0 => {
+                    one = elapsed / slices;
+                    true
+                }
                 1 => charged.saturating_sub(used) / slices <= one * cpus,
                 _ => used >= charged / 10 * 9,
             }
         });
-        assert!(
-            counted,
-            "{extra} more threads: too little counted {tried} times, {one} ns a slice of one thread"
-        );
-        if extra == 0 {
-            one = whole;
-        }
+        assert!(counted, "{extra} more threads, {one} ns a slice of one");
         for id in [storm, root] {
             assert!(host.kill(id));
         }
