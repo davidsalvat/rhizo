@@ -344,7 +344,32 @@ pub(crate) fn modules() -> impl Strategy<Value = Modules> {
         )
 }
 
+fn grants() -> impl Strategy<Value = Grants> {
+    (
+        any::<[u8; 64]>(),
+        any::<bool>(),
+        limits(),
+        proptest::option::of(bytes()),
+        proptest::option::of(modules().prop_map(Box::new)),
+    )
+        .prop_map(|(digest, unsigned, limits, files, delegate)| Grants {
+            digest,
+            unsigned,
+            limits,
+            files,
+            delegate,
+        })
+}
+
 pub(crate) fn approval() -> impl Strategy<Value = Approval> {
+    (approval_v11(), grants()).prop_map(|(a, g)| Approval {
+        grants: Some(Box::new(g)),
+        ..a
+    })
+}
+
+/// As version 11 says it: without the rest of what it grants.
+pub(crate) fn approval_v11() -> impl Strategy<Value = Approval> {
     (any::<u32>(), bytes(), bytes(), bytes(), egress()).prop_map(
         |(cell, label, module, version, egress)| Approval {
             cell,
@@ -352,6 +377,7 @@ pub(crate) fn approval() -> impl Strategy<Value = Approval> {
             module,
             version,
             egress,
+            grants: None,
         },
     )
 }

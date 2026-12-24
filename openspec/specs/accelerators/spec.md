@@ -1,6 +1,12 @@
-# Delta for Accelerators
+# accelerators Specification
 
-## ADDED Requirements
+## Purpose
+
+How cells use a model through the accelerator broker: who the kernel and
+the broker accept at the other end, and what keeps the sessions of domains
+and of VMs apart.
+
+## Requirements
 
 ### Requirement: Both ends of the broker link prove themselves
 
@@ -76,7 +82,9 @@ it. When the connection ends, the broker SHALL close its sessions.
 ### Requirement: Prompt caches kept apart
 
 A prompt cache behind the broker SHALL NOT be shared between domains, nor
-between two VMs or two boots of one.
+between two VMs or two boots of one. The broker SHALL refuse a local
+server whose answers show that it reuses in one slot what another slot
+computed.
 
 #### Scenario: The same prompt in two VMs
 
@@ -88,3 +96,15 @@ between two VMs or two boots of one.
 - **WHEN** a request to a local server takes a slot that last served
   another domain
 - **THEN** the server computes the whole prompt
+
+#### Scenario: A server that shares prompts
+
+- **WHEN** the broker starts on a `llama-server` that keeps prompts in RAM
+  or drafts tokens
+- **THEN** it does not start, and says which option of the server to change
+
+#### Scenario: Another server in its place
+
+- **WHEN** the server restarts with other options while the broker runs
+- **THEN** the broker checks it again after the first answer that shows
+  it or the first request that fails, and refuses it if it shares prompts

@@ -22,12 +22,13 @@ Commands:
       --accelerator <spec>   Register an accelerator the VM's broker serves,
                              which `run --accel` gives cells handles on
                              (protocol 6): fake (the deterministic engine)
-      --pin                  Each vCPU on a host core of its own (QEMU,
-                             Cloud Hypervisor), for exclusive CPU sets
+      --pin                  Each vCPU on a host core of its own, for
+                             exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
                              trust each other (open CPU vulnerabilities,
                              shared hyperthreads, merged pages, swap)
-                             instead of warning
+                             instead of warning, and exclusive CPU sets
+                             without --pin
                              The deny floor no egress policy reaches holds
                              the host's own addresses, private networks
                              (10/8, 172.16/12, 192.168/16, 100.64/10),
@@ -190,8 +191,11 @@ Commands:
                              Move a cell under another, or make it a root
                              (--cpus: with an exclusive CPU set, protocol 5)
   approvals                  List the adds of modules waiting for the
-                             operator (protocol 5)
-  approve <n>                Approve waiting add <n>
+                             operator (protocol 5),
+                             with all each grants and its code
+  approve <n> [<code>]       Approve waiting add <n>: shows it and asks, or
+                             takes the code of what `approvals` showed
+                             (needed when not at a terminal)
   deny <n>                   Deny waiting add <n>
   policy <id> [--egress <p>] [--ceiling <p>] [--mem ...] [--net-rate ...]
                              Narrow or set a cell's egress, limits, network
@@ -248,6 +252,11 @@ Commands:
       --import <m,...>       Modules imported as the warm-up
       --out <dir>            Where the file goes (default .)
       --offline              The proxy serves its cache alone
+      --proxy-can-change-my-files
+                             Go on where the kernel has no Landlock (Linux
+                             5.13): a proxy that a package or the index takes
+                             over could read and change your files, and so
+                             run commands as you
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -269,6 +278,8 @@ Commands:
                              127.0.0.1:0; never all interfaces)
       --build <id>           The build's name in the logs (default build)
       --offline              Serve the cache alone
+      --proxy-can-change-my-files
+                             As for `module build`
   accel ls                   List the accelerators, the handles the host
                              granted on them, their domains, budgets and
                              open sessions (protocol 6)
@@ -283,7 +294,11 @@ Commands:
       --listen <addr>        Where the kernel reaches it (default
                              127.0.0.1:7070)
       --mem <size>           The fake engine's device memory (default 1G)
-      --server <url>         The llama-server (http://host:port)
+      --server <url>         The llama-server (http://host:port), up, started
+                             with --cache-ram 0, and with a slot (-np) for
+                             each domain that works at the same time. Close
+                             its port to all but this broker, which alone
+                             keeps the domains apart
       --model <file|name>    The GGUF file llama serves, for the
                              fingerprint; the hosted model's name for api
       --api-key-env <var>    The variable holding the API key, which stays
@@ -381,7 +396,7 @@ pub enum Command {
         lock: PathBuf,
         listen: std::net::SocketAddr,
         build: String,
-        offline: bool,
+        terms: crate::proxy::Terms,
     },
     /// The background server `up` starts (not for users).
     Serve(Up),
@@ -461,11 +476,13 @@ pub enum Command {
     },
     /// The adds waiting for the operator.
     Approvals,
-    /// Approves (`true`) or denies a waiting add.
-    Answer {
+    /// Approves a waiting add, named by the code of what was shown.
+    Approve {
         id: u32,
-        approve: bool,
+        code: Option<String>,
     },
+    /// Denies one.
+    Deny(u32),
     /// Sets a cell's egress, ceiling and limits (those given).
     Policy {
         id: u32,
@@ -853,12 +870,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             [] => Command::Approvals,
             _ => return Err("usage: rhizo approvals".into()),
         },
-        "approve" | "deny" => match args {
-            [n] => Command::Answer {
+        "approve" => match args {
+            [n, code @ ..] if code.len() < 2 => Command::Approve {
                 id: number("approval", n)?,
-                approve: name == "approve",
+                code: code.first().cloned(),
             },
-            _ => return Err(format!("usage: rhizo {name} <n>")),
+            _ => return Err("usage: rhizo approve <n> [<code>]".into()),
+        },
+        "deny" => match args {
+            [n] => Command::Deny(number("approval", n)?),
+            _ => return Err("usage: rhizo deny <n>".into()),
         },
         "policy" => {
             let (words, place, _) = split(args, &[], "policy")?;
@@ -1195,7 +1216,8 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
     const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
                          module unload <name>[@<version>] [--kill], module resign <file> \
                          [--key <id>], module build <lock> --name <n> --version <v> \
-                         [--twice] [--import <m,...>] [--out <dir>] [--offline], \
+                         [--twice] [--import <m,...>] [--out <dir>] [--offline] \
+                         [--proxy-can-change-my-files], \
                          module review <file>, module approve <file> [--key <id>], \
                          or module request";
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1257,13 +1279,14 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
                 twice: false,
                 imports: Vec::new(),
                 out: PathBuf::from("."),
-                offline: false,
+                proxy: crate::proxy::Terms::default(),
             };
             let mut it = rest.iter();
             while let Some(&flag) = it.next() {
                 match flag {
                     "--twice" => o.twice = true,
-                    "--offline" => o.offline = true,
+                    "--offline" => o.proxy.offline = true,
+                    crate::proxy::OPEN_FILES => o.proxy.open_files = true,
                     "--name" | "--version" | "--import" | "--out" => {
                         let value = *it
                             .next()
@@ -1290,14 +1313,19 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
 }
 
 fn parse_proxy(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str =
-        "usage: rhizo proxy --lock <file> [--listen <addr:port>] [--build <id>] [--offline]";
-    let (mut lock, mut listen, mut build, mut offline) =
-        (None, "127.0.0.1:0".to_string(), "build".to_string(), false);
+    const USAGE: &str = "usage: rhizo proxy --lock <file> [--listen <addr:port>] [--build <id>] [--offline] \
+         [--proxy-can-change-my-files]";
+    let (mut lock, mut listen, mut build) = (None, "127.0.0.1:0".to_string(), "build".to_string());
+    let mut terms = crate::proxy::Terms::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        if flag == "--offline" {
-            offline = true;
+        let switch = match flag.as_str() {
+            "--offline" => Some(&mut terms.offline),
+            crate::proxy::OPEN_FILES => Some(&mut terms.open_files),
+            _ => None,
+        };
+        if let Some(switch) = switch {
+            *switch = true;
             continue;
         }
         let value = it
@@ -1316,7 +1344,7 @@ fn parse_proxy(args: &[String]) -> Result<Command, String> {
             .parse()
             .map_err(|_| format!("--listen: `{listen}` is not an address and port"))?,
         build,
-        offline,
+        terms,
     })
 }
 
@@ -1692,7 +1720,7 @@ mod tests {
         assert_eq!(
             m(
                 "module build lock.txt --name demo --version 1.0 --twice --import demo,json \
-               --out mods --offline"
+               --out mods --offline --proxy-can-change-my-files"
             ),
             Module::Build(crate::build::Options {
                 lock: "lock.txt".into(),
@@ -1701,7 +1729,10 @@ mod tests {
                 twice: true,
                 imports: vec!["demo".into(), "json".into()],
                 out: "mods".into(),
-                offline: true,
+                proxy: crate::proxy::Terms {
+                    offline: true,
+                    open_files: true,
+                },
             })
         );
         assert!(parse_words("module build lock.txt --name demo").is_err());
@@ -2367,20 +2398,17 @@ mod tests {
         assert!(parse_words("reparent 7 --to root --cpus 64").is_err());
         assert!(parse_words("reparent 7 --to root --cpus").is_err());
         assert_eq!(command("approvals"), Command::Approvals);
+        assert_eq!(command("approve 4"), Command::Approve { id: 4, code: None });
         assert_eq!(
-            command("approve 4"),
-            Command::Answer {
+            command("approve 4 0a1b"),
+            Command::Approve {
                 id: 4,
-                approve: true
+                code: Some("0a1b".into())
             }
         );
-        assert_eq!(
-            command("deny 5"),
-            Command::Answer {
-                id: 5,
-                approve: false
-            }
-        );
+        assert_eq!(command("deny 5"), Command::Deny(5));
+        assert!(parse_words("approve 4 0a1b 2").is_err());
+        assert!(parse_words("deny 5 0a1b").is_err());
         assert!(parse_words("approve").is_err());
         assert!(parse_words("deny x").is_err());
         assert!(parse_words("approvals 1").is_err());

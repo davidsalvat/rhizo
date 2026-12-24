@@ -104,6 +104,12 @@ pub fn init_cpu() -> Missing {
     plan.missing
 }
 
+/// The bit of `EFER` [`init_cpu`] sets on this CPU, or 0.
+#[cfg(feature = "ktest")]
+pub fn auto_ibrs() -> u64 {
+    if plan().auto_ibrs { AIBRSE } else { 0 }
+}
+
 /// Whether this CPU has on all that [`init_cpu`] turns on.
 #[cfg(feature = "ktest")]
 pub fn is_on() -> bool {

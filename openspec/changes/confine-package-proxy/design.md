@@ -4,17 +4,24 @@
 
 The parent binds the listening socket, reads the configuration, the lockfile
 and the root certificates, and starts `/proc/self/exe` with a hidden command.
-The child gets the listening socket and one end of a socket pair, and every
-other descriptor closed. The lockfile, the tokens, the certificates and the
-configuration come through the pair: arguments show in `ps`.
+The child gets the listening socket and one end of two socket pairs, and every
+other descriptor closed. One pair carries lines of JSON: the lockfile, the
+tokens, the certificates and the configuration (arguments show in `ps`), and
+what the child says. The other carries the connections of D2, so that a
+descriptor never arrives between two lines.
 
 The parent decides: it registers a build, ends it, and reads its summary. If
-the child dies the build fails; it is not started again.
+the child dies the build fails; it is not started again. The parent keeps no
+copy of the listening socket, so a builder is then refused at once instead of
+waiting.
 
 **Its terminal.** The child calls `setsid`, so it has no controlling terminal,
 and its standard input, output and error are `/dev/null`. What it has to say,
 the text of a panic included, goes through the pair as input the parent checks
 (D5).
+
+**When the build ends** the parent kills the child, and that is the end of it:
+the filter lets it start threads only, so nothing is left running.
 
 **If the parent dies** the child ends, in two ways:
 
@@ -50,11 +57,14 @@ The parent never reads what comes over those sockets. TLS stays in the child,
 so the parent parses nothing but one byte and the lines of D5. A name server's
 answer is parsed by the parent's C library, as in every other `rhizo` command.
 
-**Limits, kept by the parent:** one connection being opened at a time, 30 s to
-open it, 1,000 for each build, none for a build that ended. A child that asks
-past them ends the build. `rhizo proxy` serves many builds through one child
-and cannot tell whose connection it opens, so there the limit is 1,000 in any
-hour, and past it requests upstream fail until the hour is over.
+**Limits, kept by the parent:** one connection being opened at a time; 30 s to
+open it, or a request's time if that is shorter; 1,000 for each build, refused
+ones counted. A child that asks past them ends the build. Between builds it
+gets none, which alone ends nothing: a build may end while its last request
+asks. `rhizo proxy` serves one build, as `rhizo module build` does.
+
+The child checks a request's own deadline before it asks and once it has the
+socket. The parent cannot: it knows no request.
 
 ## D3. `ureq` with a connector of ours
 
@@ -78,7 +88,10 @@ loaded before. The first version (Linux 5.13) is enough, with two things to
 mind:
 
 - it refuses every rename to another directory, and the cache downloads into
-  `cache/tmp`: the temporary file moves beside its final name;
+  `cache/tmp`: the temporary file moves beside its final name, named after
+  the build's token, since a build's files come one at a time. One that a killed
+  proxy leaves is never served, and the next proxy deletes it once it is older
+  than a build may take, since another proxy may be writing it;
 - it cannot refuse `truncate` before 6.2, so seccomp does.
 
 **seccomp**, for what Landlock does not cover:
@@ -88,22 +101,26 @@ mind:
 | `socket`, `socketpair`, `connect`, `bind`, `listen` | no connection but those it is given; the control socket is a path Landlock does not guard |
 | `sendto` with an address or `MSG_FASTOPEN`, `sendmsg`, `sendmmsg` | a socket whose connection ended could be connected again by sending; `sendmsg` also passes descriptors |
 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | they run other calls past the filter |
-| `execve`, `execveat`, `ptrace`, `process_vm_*`, `process_madvise`, `pidfd_open`, `pidfd_getfd`, `kcmp`, `move_pages`, `migrate_pages`, `perf_event_open` | other programs, and other processes' memory |
+| `clone` but for a thread, `fork`, `vfork` | a process left behind would outlive this one (D1) |
+| `execve`, `execveat`, `ptrace`, `process_vm_*`, `process_madvise`, `process_mrelease`, `pidfd_open`, `pidfd_getfd`, `kcmp`, `move_pages`, `migrate_pages`, `perf_event_open` | other programs, and other processes' memory |
 | `kill`, `tkill`, `tgkill` but to itself, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal` | signals to other processes |
 | `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`; `ioctl` with `FIOSETOWN` or `SIOCSPGRP` | the kernel would send the signal for it, once a socket becomes readable |
 | `prlimit64` but on itself, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam`, `sched_setattr`, `setpriority`, `ioprio_set` | they take another process's number: a limit on the parent's memory or CPU time could stop it |
 | `add_key`, `request_key`, `keyctl`; System V `shm*`, `msg*`, `sem*`; `mq_open`, `mq_unlink` | shared with the user's other programs, and no file rule covers them |
 | `ioctl` with `TIOCSTI`, `TIOCLINUX` or `TIOCSCTTY` | typing on a terminal for the operator, or taking one (D1) |
-| `truncate`, `chmod`, `chown`, `setxattr`, `removexattr`, `utimensat` and their variants, `inotify_add_watch`, `fanotify_*` | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others, or watch them |
-| `bpf`, `mount` and its newer calls, `setns`, `unshare`, `prctl` but for a thread's name, `syslog` | more rights, fewer rules, or the kernel's log |
+| `truncate`, `chmod`, `chown`, `setxattr`, `removexattr`, `utimensat`, `file_setattr` and their variants, `inotify_add_watch`, `fanotify_*` | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others, or watch them |
+| `bpf`, `mount` and its newer calls, `pivot_root`, `chroot`, `setns`, `unshare`, `clone` with a new namespace, `prctl` but for a thread's name, `syslog` | more rights, fewer rules, or the kernel's log |
 
 Refused calls answer `EPERM`. Where the table names an argument, the filter
 compares the 32 bits the kernel reads: comparing 64 would let a caller pass by
 setting the upper ones. `prlimit64` with process number 0 stays, because the C
 library reads its own limits with it, and so does `tgkill` to its own process,
-which is how a program aborts.
+which is how a program aborts. `clone3` answers `ENOSYS`: its flags are in
+memory, which no filter reads, and the C library then calls `clone`.
 
-Looked at and left: timers and `mq_notify` signal only the caller's own
+Looked at and left: no Landlock rule covers `stat`, `access`, `readlink` or
+`getxattr`, so the child can still learn which of the operator's files exist,
+their size and dates, but not read them; timers and `mq_notify` signal only the caller's own
 process; POSIX shared memory is files, which Landlock refuses; `flock` and
 record locks need a descriptor the child does not have.
 
@@ -117,13 +134,17 @@ so that a refusal by the kernel is not taken for one by the filter. Calls of
 another architecture (`x32`, 32-bit) end the child, so the numbers cannot be
 read another way.
 
-Before both: `no_new_privs`, no core dump, not dumpable, and limits on memory
-(512 MiB) and descriptors (1024).
+With both: `no_new_privs`, no capabilities (an operator may be root), no core
+dump, not dumpable, and limits on the memory it may write (512 MiB,
+`RLIMIT_DATA`: a limit on addresses would count what the allocator only
+reserves) and descriptors (1024).
 
 ## D5. What the parent believes
 
 The child's lines are bounded in length and count, parsed as one JSON object
-with known fields, and shown with control characters escaped. What a build
+with known fields, and shown with control characters escaped. It may answer
+only what it was asked, so one answer at most waits in memory, and it has 60 s
+to take an order and as long again to answer it. What a build
 installs does not rest on them: the builder checks each file against the
 lockfile's hash, and the host computes the tree's digest. A child that lies
 can only fail a build or give the audit log false counts, which are marked as
@@ -132,12 +153,14 @@ the proxy's word.
 ## D6. Order
 
 Landlock and seccomp hold for the calling thread and those it starts later, so
-the child confines itself before its first thread and before it accepts.
+the child confines itself before its first thread and before it accepts. The
+parent asks the kernel for Landlock before it starts the child, and tells it
+the cache's directory.
 
 ## D7. A host without the file rules
 
-`--proxy-can-read-my-files` lets the build go on where Landlock is missing. It
-is named for what is lost first. The proxy could then read and write what the
+`--proxy-can-change-my-files` lets the build go on where Landlock is missing. It
+is named for the worst that is lost. The proxy could then read and write what the
 operator can, terminals under `/dev/pts` included: it could print on them and
 read what is typed. It could not type (`TIOCSTI` is refused), but it could change
 a file the operator's shell runs later, so in the end it could run commands as the
