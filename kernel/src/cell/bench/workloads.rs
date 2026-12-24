@@ -417,7 +417,7 @@ pub(super) fn density() -> (u64, u64) {
 /// killed and every free block reported (`balloon::report`), then a mark
 /// (`returned-after`). Returns the bytes the forks took in the VM, or
 /// `None` without a balloon device.
-pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<u64> {
+pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<Returned> {
     const N: usize = 1000;
     if !crate::balloon::present() {
         return None;
@@ -432,24 +432,132 @@ pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<u64> {
     // What earlier benchmarks freed goes back now: only what the forks
     // take is between the marks.
     crate::balloon::report();
-    let before = memory::free_bytes();
+    let before = free_kinds();
     let ids: Vec<u32> = (0..N)
         .map(|_| {
             host.spawn_from_template(template, false, false)
                 .expect("fork")
         })
         .collect();
-    for _ in 0..N {
-        host.step(); // each child runs into its sleep
+    // Each child runs into its sleep, even if preempted on the way.
+    for &id in &ids {
+        while !host.asleep(id) {
+            host.step();
+        }
     }
-    let touched = before - memory::free_bytes();
+    let live = free_kinds();
+    let reported = crate::balloon::reported();
     super::compare::mark(out, "returned-live");
     for id in ids {
         host.kill(id);
     }
     crate::balloon::report();
     super::compare::mark(out, "returned-after");
-    Some(touched)
+    let after = free_kinds();
+    let block = (rhizo_mm::frames::BLOCK_FRAMES as u64 * rhizo_mm::FRAME_SIZE) as i64;
+    let r = Returned {
+        touched: before[0] - live[0],
+        held: before[0] - after[0],
+        heap: after[3] - before[3],
+        reported: (crate::balloon::reported() - reported) as i64 * block,
+        broken: (after[0] - after[1]) - (live[0] - live[1]),
+        unreported: after[2],
+    };
+    Some(r)
+}
+
+/// Memory a busy VM keeps backed after a burst (design D3 of
+/// `report-what-stays-free`): a `ballast` cell takes and gives back 8 MiB
+/// every 50 ms throughout, so no CPU is idle for a whole period; a mark
+/// (`busy-before`), then 1000 forks of a template of `idle`, each run into
+/// its sleep, and killed; 10 s more of the busy cell, then a mark
+/// (`busy-after`). `None` without a balloon device.
+pub(super) fn busy_backed(out: &mut impl core::fmt::Write) -> Option<()> {
+    const N: usize = 1000;
+    const BUSY_NS: u64 = 10_000_000_000;
+    if !crate::balloon::present() {
+        return None;
+    }
+    let mut host = Host::new();
+    let busy = host
+        .spawn(
+            test_image("ballast"),
+            &[b"ballast", b"churn", b"8"],
+            true,
+            false,
+        )
+        .expect("spawn");
+    let template = host
+        .spawn(test_image("idle"), &[b"idle"], true, false)
+        .expect("spawn");
+    while host.output(template) != Some(b"idle\n") {
+        host.step();
+    }
+    assert!(host.freeze(template));
+    host.run_until(crate::cell::now_ns() + BUSY_NS / 10, |_| false);
+    super::compare::mark(out, "busy-before");
+    let ids: Vec<u32> = (0..N)
+        .map(|_| {
+            host.spawn_from_template(template, false, false)
+                .expect("fork")
+        })
+        .collect();
+    for &id in &ids {
+        while !host.asleep(id) {
+            host.step();
+        }
+    }
+    for id in ids {
+        host.kill(id);
+    }
+    host.run_until(crate::cell::now_ns() + BUSY_NS, |_| false);
+    super::compare::mark(out, "busy-after");
+    assert!(
+        host.finished(busy).is_none(),
+        "the busy cell runs throughout"
+    );
+    assert!(host.kill(busy));
+    Some(())
+}
+
+/// What [`returned`] measured, in bytes, beside the drop the host sees:
+/// where the memory the forks took is once they ended and every free block
+/// was reported (design D2 of `report-what-stays-free`). Each part is
+/// counted on its own, and they add up to `touched` with
+/// [`other`](Self::other).
+pub(super) struct Returned {
+    /// What the 1000 forks took.
+    pub touched: i64,
+    /// Not free again: kept by the kernel, or never given back.
+    pub held: i64,
+    /// Of `held`, pages the kernel heap kept for its next allocations.
+    pub heap: i64,
+    /// Reported to the host from the first mark to the second.
+    pub reported: i64,
+    /// Freed into blocks partly in use, which no report can take.
+    pub broken: i64,
+    /// In whole free blocks left unreported, the reserve a report leaves.
+    pub unreported: i64,
+}
+
+impl Returned {
+    /// What the parts leave out of `touched`: 0 unless something else took
+    /// or gave back memory between the marks.
+    pub fn other(&self) -> i64 {
+        self.touched - self.held - self.reported - self.broken - self.unreported
+    }
+}
+
+/// Free bytes, those in whole free blocks, those in whole blocks a report
+/// would take next, and the kernel heap's pages.
+fn free_kinds() -> [i64; 4] {
+    let frame = rhizo_mm::FRAME_SIZE as i64;
+    let heap = crate::heap::stats().pages;
+    memory::with_frames(|f| {
+        let blocks = f.free_blocks();
+        [f.free_frames(), blocks.whole, blocks.reportable, heap].map(|n| n as i64 * frame)
+    })
+    .unwrap_or_default()
 }
 
 /// What [`modules`] measured (task 5.1 of `add-cell-modules`, design D8).

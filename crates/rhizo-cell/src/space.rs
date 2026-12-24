@@ -251,6 +251,11 @@ impl WxRanges {
         Self((!wx.is_empty() || !wipe.is_empty()).then(|| Box::new(Marks { wx, wipe })))
     }
 
+    /// Whether there are neither write-or-execute nor wipe ranges.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// The write-or-execute ranges, in address order.
     pub fn ranges(&self) -> &[(u64, u64)] {
         self.0.as_deref().map_or(&[], |m| m.wx.as_slice())

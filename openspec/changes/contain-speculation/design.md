@@ -14,6 +14,39 @@ Two routes, which need different answers:
 - **Cell to cell of another domain**, on one CPU (D4) or on two threads
   of one core (D7).
 
+## What our guest sees
+
+What counts is what a hypervisor shows Rhizo, not what the CPU has nor what
+the host's Linux says of itself. Read on the CI runners, which are VMs, by
+the runner's own `CPUID`, by what its KVM offers, and by our kernel under
+each VMM:
+
+| CPU | Runner's own `CPUID` | Our guest | Kernel predictions kept from cells |
+|---|---|---|---|
+| Xeon 6975P-C | Enhanced IBRS, IBPB, STIBP, `BHI_DIS_S` | The same, but no `BHI_DIS_S` under QEMU 8.2.2 (`-cpu max` and `host`); shown under QEMU 10.2.1, Firecracker and Cloud Hypervisor | Yes |
+| Xeon 8573C | No IBRS, no IBPB | The same | **No** |
+| EPYC 7763, 9V74, 9V45 | No IBRS, no IBPB, no AutoIBRS | The same | **No** |
+| Xeon 6973P-C, 8370C | Not read; no IBRS reached our guest, and on the first the runner's KVM offers none | No IBRS, no IBPB | **No** |
+
+**Who hides it: the cloud's hypervisor, not `rhizo up`.** The bits are
+missing from the runner's own `CPUID` before any VMM of ours runs (its
+Linux says `Hypervisor detected: Microsoft Hyper-V`, and falls back to
+retpolines). `rhizo up` passes no template to Firecracker or Cloud
+Hypervisor, and `-cpu max` to QEMU (`host` on AArch64 with KVM), which is
+all that KVM offers and that QEMU knows by name. The one bit a VMM of ours
+hid is `BHI_DIS_S`, by an old QEMU. Not seen, since no runner has it: whether
+each VMM passes AutoIBRS on an AMD host that shows it.
+
+**Can the host protect a cell's kernel from the cell?** In principle, and
+we cannot rely on it. Intel keeps four predictor modes apart, guest user and
+guest supervisor among them; with enhanced IBRS and the bit at 1 a less
+privileged mode does not choose the targets of a more privileged one. On
+AMD, most guests run under the OR of the host's `SPEC_CTRL` and their own.
+So a host that leaves the bit set while the guest runs protects the guest's
+kernel too. But a guest from which the feature is hidden can neither read
+nor set it, and nothing says that hypervisors leave it set. The kernel
+therefore says "not visible to this kernel", never "protected" nor "open".
+
 ## Decisions
 
 ### D1. Mode bits once per CPU (P1)
@@ -32,14 +65,52 @@ reset value is unknown (KVM's happens to be 0).
 - *Legacy IBRS*, without the enhanced form, has to be written on every
   entry: lost, a register write per system call on CPUs of 2018 and
   before. They are reported.
-- *Retpolines*: unstable in the pinned toolchain, and 13 to 50 cycles per
-  indirect branch. Lost while CPUs offer the above.
+- *Retpolines*, where the CPU offers none of the above: lost, with the
+  figures in D8.
 
 ### D2. What is missing is said, twice (P1, P2)
 
 **The kernel** prints one line at start when a protection it wants is
 missing, naming each, as it does for Meltdown. A CPU that has them all
 prints nothing, so boot pays nothing.
+
+**What it says when predictions are not kept apart**: that no such
+protection is *visible to this kernel*, that a cell may then steer what the
+kernel speculates on, and that tenants who do not trust each other need a VM
+each. Nothing in software closes it (D8). What stays in place there:
+
+- The barrier between domains (D4), *if* IBPB is visible. On the runners
+  above that lack IBRS it is not, so nothing flushes predictions there.
+- KPTI where Meltdown needs it. It does not help here: the kernel's own
+  speculation runs on the kernel's tables.
+- Masked indices (D3) and, where the CPU has it, supervisor execution
+  prevention. They make a leak harder, not impossible.
+
+A leak would need all of: predictor entries trained in the cell that a
+kernel indirect branch then uses; code already in the kernel that, entered
+there, reads through a register the cell influences; and a trace in a cache
+that the cell can time. No exploit is written, so how hard that is here is
+**not known**.
+
+**`rhizo up` repeats the kernel's line.** Today it reaches only the VM's
+console, in a file nobody opens. `rhizo up` prints it as a warning with what
+to do: another VMM, a newer QEMU (10.2.1 is the one tested, not a minimum)
+or a CPU model that shows the bit.
+
+*No cell can forge it.* The background server takes the line only from the
+console bytes that came before the kernel's hello, on the same serial line,
+when no cell exists. It never looks at later text nor reads the console file
+again, and hands the line to `rhizo up` in the state file. On the terminal
+it goes through the same filter as any text of the VM.
+
+*`--production` warns and does not refuse*, and the warning goes to the
+audit log both ways. The host's findings are things its owner can change;
+most cloud machines hide these bits and their owner cannot change that. A
+refusal would teach people to leave `--production` out, and lose its other
+checks. An option that refuses comes when somebody asks for one.
+
+- *A request of the control protocol for it*: lost. A version for one line
+  that the console holds already.
 
 **The host** knows more: microcode, SMT, page merging, swap. `rhizo up`
 reads these from `/sys` and `/proc` before it starts the VM, in a file of
@@ -124,26 +195,100 @@ domains that wake each other all the time pays it every time.
 
 ### D5. Buffers cleared on the way back (P5)
 
-`VERW` right before `SYSRETQ` or `IRETQ`, on CPUs that leak buffers and
-whose microcode clears them: Intel without the matching `_NO` bits, and
-AMD that reports `VERW_CLEAR` (Zen 3 and 4, TSA). About 460 to 610 cycles
-on Intel; on AMD unknown, to be measured.
+`VERW` with a memory operand, before every return to a cell and before
+`HLT`, on CPUs that leak their buffers.
 
-The code is a separate copy of the exit path, chosen at boot, as the one
-KPTI uses. Other CPUs run what they run today, to the instruction.
+**Which.** Intel with MDS (no `MDS_NO`), TAA (TSX without `TAA_NO`) or
+register file sampling (`RFDS_CLEAR`, or a model of Intel's table without
+`RFDS_NO`); not for MMIO stale data alone, as no cell reaches device memory
+(below). AMD's list for TSA:
+family 19h, and family 1Ah models 00h to 4Fh and 60h to 7Fh, unless the CPU
+reports the `_NO` bits. The EPYC 9V45 (family 1Ah, model 02h) is in it; the
+runner's Linux says `Not affected`. We follow AMD.
 
-This PR and D6's wait until the entry path is free (`reset-user-registers`).
+**Where.** A cell is entered at one place, `rhizo_enter_cell`, which ends in
+`SYSRETQ` or `IRETQ`, with KPTI and without:
+
+| Back to a cell after | Through |
+|---|---|
+| A system call | `SYSRETQ` |
+| A fault, an interrupt, a switch, the first start | `IRETQ` |
+| An NMI or a machine check taken in a cell | Neither: they come to the kernel's loop as faults do and end the cell |
+| Any of them taken in the kernel | Neither: the kernel stops, or the interrupt ends an idle `HLT` |
+
+`VERW` runs after the cell's registers are loaded, on a selector in the
+per-CPU data, which KPTI maps, right before `SWAPGS`. It changes only `ZF`,
+and both returns load the flags after it. The two idle loops run it before
+`HLT`, under the same flag.
+
+**How it is chosen.** One word of flags is read where KPTI's is today. When
+it is 0 the path is today's, to the instruction. CPUs that need more have
+entries of their own.
+
+**Affected, but clearing hidden.** On every AMD runner the bit that says the
+microcode clears is not shown. The kernel says
+so and does not clear. `rhizo up` repeats it as in D2, in plain words: which
+problem the CPU has, that the hypervisor does not show the clearing, that a
+cell could read what another cell or the kernel left in the CPU's buffers,
+and the option. `rhizo up --clear-buffers` forces it: the host's choice, at
+boot, for the whole VM, which no cell sees or changes. Its help says that
+its effect cannot be confirmed there, and the cost per call below.
+
+**Cost** of a bare system call, ns, forced on under nested KVM:
+
+| CPU | Today | With `VERW` |
+|---|---|---|
+| Xeon 6975P-C, 6973P-C | 69 | 77 |
+| Xeon 8573C | 89 | 98 |
+| EPYC 7763 | 61 | 280 |
+| EPYC 9V45 | 50 | 254 |
+| EPYC 9V74 | Per call not timed; `VERW` alone 494 ticks | |
+| Xeon 8370C (not affected, below) | Per call not timed; `VERW` alone 450 to 464 ticks | |
+
+No Xeon here is affected as far as cells go, and none needs it. The 8370C's
+Linux reports MMIO stale data, but it shows `MDS_NO` and `TAA_NO`, and there
+Intel asks for `VERW` "only for MMIO-capable attackers"
+([Processor MMIO Stale Data](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/processor-mmio-stale-data-vulnerabilities.html)),
+so the kernel does not report it. *This rests on a condition: no cell
+reaches device memory.* A cell given a device of its own breaks it (D10).
+On the EPYCs `VERW` adds 20 to 30 times what it adds on those Xeons, so
+their microcode *probably* clears: an inference, not a statement of AMD's.
+
+- *Clearing only after a list of calls that touch secrets*: **dropped**, not
+  postponed. A call off the list may still load another cell's data
+  speculatively, so the list would be our argument against AMD's plain
+  advice, and that takes a need somebody measured.
+- *Forcing it by default when hidden*: lost. Four to five times the bare
+  call, for an effect nobody can confirm.
+
+CI cannot show that the instruction clears anything on real hardware. The
+tests force the word and count clearings on each kind of return.
 
 ### D6. Branch history cleared on entry (P6)
 
-- x86_64, on Intel CPUs with neither `BHI_NO` nor `BHI_DIS_S`: the
-  software sequence Intel publishes, on entry from a cell.
-- AArch64, on cores without ECBHB: `CLRBHB` where the CPU has it, else
+- **x86_64: not written now.** Intel asks for the software sequence where
+  IBRS is in use and `BHI_DIS_S` is not there; where IBRS is not enumerated
+  it expects no further action. No runner is such a machine but the 6975P-C
+  under an old QEMU, whose answer is a newer one: `BHI_DIS_S` cost nothing
+  measurable there. **It stays an open task**, for a person's own Ice Lake or
+  Cascade Lake, which offers its guest IBRS without the mode bit. What it
+  would cost, ns per bare system call:
+
+  | CPU | Today | Short sequence | Long sequence |
+  |---|---|---|---|
+  | Xeon 6975P-C, 6973P-C | 69 | 87 | 132 |
+  | Xeon 8573C | 89 | 113 | 169 |
+  | EPYC 7763 | 61 | 89 | 135 |
+  | EPYC 9V45 | 50 | 62 | 89 |
+
+  The short one is for CPUs before Alder Lake, the long one from Alder Lake
+  and Sapphire Rapids on. The EPYCs are timed for scale only.
+- **AArch64**, on cores without ECBHB: `CLRBHB` where the CPU has it, else
   Arm's loop, whose length is by core: 24 on Neoverse N1, 32 on N2 and V1,
   132 on V2. Cortex-A73 and A75 need a firmware call and are reported.
-
-Separate vectors, chosen at boot, as in D5. An unknown core gets the
-longest loop.
+  Separate vectors, chosen at boot. An unknown core gets the longest loop.
+  **CI cannot time it**: its AArch64 runners have no KVM, so it gives counts
+  and nothing on what the loop costs.
 
 ### D7. CPU sets on whole cores (P7)
 
@@ -159,9 +304,58 @@ under `--production`. `--pin` learns Firecracker's thread names
 
 ### D8. Fewer indirect branches (P8)
 
-`-C jump-tables=no` and fewer `dyn` calls on the paths of a system call.
-Kept only if `cell.syscall_insns`, `cell.switch_insns` and the timings are
-equal or better; the figures are recorded either way.
+Without IBRS every indirect branch of the kernel is one a cell may train.
+Counted in the release control kernel:
+
+| | x86_64 | AArch64 |
+|---|---|---|
+| In the image | 2,816 | 799 |
+| Reached while serving a cell, by direct calls only | 1,123 | 464 |
+| The same, and functions whose address that code takes | 2,456 | 487 |
+
+System calls, faults and interrupts reach nearly the same ones (910, 996 and
+1,099 by direct calls on x86_64): there is no small entry to protect alone.
+On x86_64 the 1,123 are 754 calls to five library functions (`memcpy` and
+its like) by way of the global offset table, 273 calls through `dyn`, and 96
+jump tables.
+
+**Kept: generics for `Sockets`, `Pager` and `FilePages`** in `rhizo-abi`.
+The kernel's calls use one implementation of each, and most of the 273 look
+like theirs. A pull request of its own, with gated counts, image size and
+reachable branches before and after, once `rhizo-abi` is quiet. It makes
+fewer targets; it does **not** close the gap.
+
+**Lost, with what was measured** so that nobody has to again:
+
+- *Retpolines* (`-C target-feature=+retpoline`, Rust 1.97.0). They leave 4
+  to 8 reachable branches, all in the prebuilt `core` and `alloc`. Against
+  today's kernel, with jump tables off as well, 3 rounds on each machine
+  (jobs in brackets):
+
+  | | EPYC 9V45 (3) | EPYC 9V74 (1) | Xeon 8573C (1) | Xeon 6975P-C (3) |
+  |---|---|---|---|---|
+  | `loopback_rtt` | +26 to +35 % | +15 % | +29 % | +30 to +34 % |
+  | `spawn` | +3 to +10 % | +9 % | +24 % | +22 to +23 % |
+  | `tcp_resume` | +9 to +15 % | +10 % | +6 % | +11 to +12 % |
+  | `pipe_rtt` | -1 to +5 % | +1 % | +9 % | +7 % |
+  | Bare system call, `switch` | -4 to +2 % | 0 to +1 % | -6 to -1 % | -1 to 0 % |
+
+  `rustc` calls the flag unknown, unstable and possibly unsound, and
+  announces that the form with a thunk of our own, which a kernel could
+  choose at boot, becomes a hard error. Returns are not covered, and there
+  are over 2,000: on Skylake-generation CPUs and AMD's Zen to Zen 2 they can
+  be steered too. Intel advises enhanced IBRS wherever it exists.
+  **Looked at again if `rustc` gives a stable form.**
+- *`-C jump-tables=no`*: stable, takes 92 of the 96, and no timing moved.
+  But `switch_insns` rises 3.5 % on x86_64 (847 to 877), over its gate, for
+  a part of the problem. Lost.
+- *Direct calls to the library functions*: no supported way. `lld` turns
+  `call *f@GOTPCREL(%rip)` into a direct call only for the relocation
+  `R_X86_64_GOTPCRELX`; stable `rustc` emits the older
+  `R_X86_64_GOTPCREL`, and the switch, `-Z relax-elf-relocations`, is
+  nightly only. `-C relro-level=off` changes nothing under fat LTO, where
+  the prebuilt `core` decides. Rewriting the linked binary works and was
+  timed at no gain; lost, a patched kernel is not what the compiler checked.
 
 ### D9. How it is measured
 
@@ -176,12 +370,15 @@ equal or better; the figures are recorded either way.
 - **The rule itself** is tested by counting barriers, not by timing:
   the count is the same with and without the hardware's support.
 
+- **A change to the entry, exit or switch path brings its time on real
+  machines before it merges**, beside its instruction count.
+
 What CI can say, with no machine of our own:
 
 | | Figure |
 |---|---|
 | Instruction counts, both architectures | Yes, exact |
-| x86_64 timings on the CPU models the runners have (Zen 3, 4 and 5; Ice Lake and Granite Rapids Xeons) | Yes, one model per run, under nested KVM: a barrier that exits to the outer hypervisor reads too high |
+| x86_64 timings on the CPU models the runners have (*What our guest sees*) | Yes, one model per run, under nested KVM: a barrier that exits to the outer hypervisor reads too high |
 | x86_64 on bare-metal KVM; older Intel (`VERW`, software history clearing); SMT siblings | **Unknown** |
 | AArch64 cycles (the runners have no KVM) | **Unknown**; counts only |
 | Whether an attack works before and fails after | **Not tested**: no exploit is written |
@@ -192,6 +389,8 @@ What CI can say, with no machine of our own:
 |---|---|---|
 | The direct map holds every domain (P9) | Taking other domains' pages out costs page-table work on every frame given and freed, on the paths `cell.fork_insns` and `cell.resume_insns` gate | Noted, not planned |
 | Speculation bugs not published yet, and those the kernel trains against itself | Nothing to turn on | One VM per tenant (P10) |
+| A cell training the kernel's indirect branches where IBRS is not visible (D2, D8) | No software answer worth its cost on a stable compiler | A VMM or CPU model that shows it; else one VM per tenant (P10) |
+| MMIO stale data, once a cell reaches device memory (D5): a device given to a cell, or accelerator memory mapped into one | Today no cell does, so CPUs with only this problem are neither cleared nor reported | Whoever adds it counts these CPUs as leaking first (`leaks_buffers`) |
 | Tenants hostile to each other | One kernel is shared | One `rhizo up` per tenant (P10); a host each for the highest value |
 | Rowhammer | It is the memory. An unprivileged program can do it, DDR5 and ECC included | ECC with tested modules, faster refresh, no page merging, no neighbours |
 | Last-level cache, memory bus | Shared by design | Pinned sets, or a machine each |
@@ -214,7 +413,14 @@ What CI can say, with no machine of our own:
 
 [Linux, Spectre](https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/spectre.html) ·
 [Linux, MDS](https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/mds.html) ·
-[AMD, TSA](https://www.amd.com/en/resources/product-security/bulletin/amd-sb-7029.html) ·
+[AMD, TSA](https://www.amd.com/content/dam/amd/en/documents/resources/bulletin/technical-guidance-for-mitigating-transient-scheduler-attacks.pdf) ·
+[AMD, branch type confusion](https://www.amd.com/content/dam/amd/en/documents/resources/technical-guidance-for-mitigating-branch-type-confusion.pdf) (returns on Zen to Zen 2) ·
+AMD64 Architecture Programmer's Manual, volume 2 (`SPEC_CTRL` in guests) ·
+[Intel, IBRS](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/indirect-branch-restricted-speculation.html) ·
+[Intel, predictor modes](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/speculative-execution-side-channel-mitigations.html) ·
+[Intel, BHI](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/branch-history-injection.html) ·
+[Intel, retpoline](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/retpoline-branch-target-injection-mitigation.html) ·
+[Intel, return stack underflow](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/advisory-guidance/return-stack-buffer-underflow.html) ·
 [Intel, IBPB](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/indirect-branch-predictor-barrier.html) ·
 [Arm, Spectre-BHB](https://documentation-service.arm.com/static/6582fe1db52744113be61756) ·
 [native BHI](https://www.vusec.net/projects/native-bhi/) ·
