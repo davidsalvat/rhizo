@@ -30,6 +30,7 @@ imports), it checks the snippet's limits and does nothing else.
 
 import ast
 import contextlib
+import errno
 import importlib
 import io
 import json
@@ -91,11 +92,16 @@ class Module:
         os.close(self.fd)
 
 
-def add(module, label, version="", memory=0, sockets=0):
+# What a refusal for limits the child could not run in lacks.
+LACKS = {errno.ENOMEM: "memory", errno.ETIME: "cpu", errno.ENOBUFS: "sockets"}
+
+
+def add(module, label, version="", memory=0, sockets=0, cpu=0):
     """Adds `module` (at a version `version` is a prefix of, in whole
-    parts) as `label`, with at least the module's least limits."""
+    parts) as `label`, with at least the module's least limits: `memory` in
+    bytes, `sockets`, and `cpu` in seconds."""
     payload = _bytes(module.encode()) + _bytes(version.encode()) + _bytes(label.encode())
-    payload += struct.pack("<QQII", memory, 0, sockets, 0)
+    payload += struct.pack("<QQII", memory, int(cpu * 1e9), sockets, 0)
     k = os.open("/run/rhizo/kernel", os.O_RDWR)
     try:
         os.write(k, _frame(ADD, 1, payload))
@@ -107,7 +113,10 @@ def add(module, label, version="", memory=0, sockets=0):
         return Module(label, struct.unpack_from("<I", reply, 12)[0])
     if kind == FAILED and len(reply) == 14:
         e = struct.unpack_from("<H", reply, 12)[0]
-        raise OSError(e, "%s: %s" % (module, os.strerror(e)))
+        why = os.strerror(e)
+        if e in LACKS:
+            why += ": its cell needs `%s`: ask for some, or load a module whose least limits have it" % LACKS[e]
+        raise OSError(e, "%s: %s" % (module, why))
     raise OSError("not a reply to add: %r" % reply[:16])
 
 

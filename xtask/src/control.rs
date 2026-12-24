@@ -4736,6 +4736,66 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "the built module loads into the module table",
                 "a `demo 1.0` row with `(memory made here)` in `rhizo module list`",
             )?;
+            const MIN_LIMITS: &[u8] = b"\n[min_limits]\n";
+            // An agent that asks for no limits gets an answer from it, and
+            // the reason from the same module without least limits (change
+            // `built-modules-answer`).
+            let mut bare = std::fs::read(&module).map_err(|e| e.to_string())?;
+            let start = bare
+                .windows(MIN_LIMITS.len())
+                .rposition(|w| w == MIN_LIMITS)
+                .ok_or("the built manifest has no least limits")?;
+            let len = &bare[bare.len() - 4..];
+            let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+            let text = bare.len() - 4 - len;
+            let top = String::from_utf8_lossy(&bare[text..start])
+                .replace("name = \"demo\"", "name = \"bare\"");
+            bare.truncate(text);
+            bare.extend_from_slice(top.as_bytes());
+            bare.extend_from_slice(&(top.len() as u32).to_le_bytes());
+            let bare_path = files.join("bare-1.0.rzmod");
+            std::fs::write(&bare_path, &bare).map_err(|e| e.to_string())?;
+            ok(&["module", "load", &bare_path.to_string_lossy(), "--unsigned"])?;
+            let _ = std::fs::remove_file(&bare_path);
+            let policy = files.join("built.toml");
+            std::fs::write(
+                &policy,
+                "[budget]\nchildren = 1\nmemory = \"32M\"\nsockets = 4\n\n\
+                 [[allow]]\nmodule = \"demo\"\nunsigned = true\n\n\
+                 [[allow]]\nmodule = \"bare\"\nunsigned = true\n",
+            )
+            .map_err(|e| e.to_string())?;
+            let out = ok(&[
+                "run",
+                "python",
+                "--file",
+                "/app/agent.py=import rhizo_module\n\
+                 for lack in {}, {'memory': 1 << 24}, {'memory': 1 << 24, 'cpu': 9}:\n    \
+                     try: rhizo_module.add('bare', 'bare', **lack)\n    \
+                     except OSError as e: print('bare', e)\n\
+                 demo = rhizo_module.add('demo', 'demo')\n\
+                 print('demo', demo.eval('import rhizo_demo; rhizo_demo.ANSWER'))\n",
+                "--modules",
+                &policy.to_string_lossy(),
+                "--mem",
+                "64M",
+                "--sockets",
+                "8",
+                "--cells",
+                "1",
+                "--",
+                "/app/agent.py",
+            ])?;
+            must(
+                ["`memory`", "`cpu`", "`sockets`"].iter().all(|lack| {
+                    out.lines()
+                        .any(|l| l.starts_with("bare ") && l.contains(&format!("needs {lack}")))
+                }) && out.lines().any(|l| l.starts_with("demo 4")),
+                "a built module answers an agent that asks for no limits, and one without \
+                 least limits is refused with what is missing",
+                "`bare ... needs` `memory`, `cpu` and `sockets`, then `demo 4...`",
+            )?;
+            ok(&["module", "unload", "bare@1.0"])?;
             ok(&["module", "unload", "demo@1.0"])?;
             // `rhizo module review` and `approve` (task 3.2): what the
             // operator sees, read from the module's own files, then the
@@ -5690,7 +5750,11 @@ fn failing_loads(
         std::fs::write(&*path, joined_module(contents, &text)).map_err(|e| e.to_string())?;
         let load = ["module", "load", &path, "--unsigned", "--deadline", "10s"];
         let out = refused(&load)?;
-        if !out.contains(why) || out.contains("imported odd") != imported {
+        let late = "not done in 10s (`--deadline` gives it more)";
+        if !out.contains(why)
+            || out.contains("imported odd") != imported
+            || out.contains(late) != why.starts_with("took too long")
+        {
             return Err(format!("a load that should say `{why}` said:\n{out}"));
         }
         let ((after, now), modules) = (held()?, ok(&["module", "list"])?);

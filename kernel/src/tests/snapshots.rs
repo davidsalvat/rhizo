@@ -9,6 +9,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(suspend_resume_after_every_step_is_invisible_eager, 174),
     ktest_case!(suspend_resume_after_every_step_is_invisible_lazy),
     ktest_case!(suspend_between_parallel_runs_is_invisible),
+    ktest_case!(blocking_writes_end_as_on_linux),
+    ktest_case!(a_write_goes_on_in_a_resumed_cell_and_in_a_copy),
     ktest_case!(suspend_returns_all_memory),
     ktest_case!(lazy_resume_restores_only_touched_pages),
     ktest_case!(a_fork_short_of_frames_loses_no_page),
@@ -124,6 +126,51 @@ fn suspend_resume_after_every_step_is_invisible_eager() {
 
 fn suspend_resume_after_every_step_is_invisible_lazy() {
     suspend_resume_after_every_step(Resume::Lazy);
+}
+
+/// 1 MiB written to pipes and stream sockets in one call each, and calls a
+/// handler, a send timeout and a reader that goes end with their count, with
+/// the output Linux gives (`cells/expected.rs`).
+fn blocking_writes_end_as_on_linux() {
+    run_expected("writes");
+}
+
+/// `writes pipe` writes 1 MiB to a slow reader in one call. Each time all
+/// its threads wait, the call is part done: the cell is suspended, saved,
+/// loaded and resumed there, and once forked. The call returns the full count
+/// in the cell and in its copy, every byte read once and in order (design D5
+/// of `complete-blocking-calls`).
+fn a_write_goes_on_in_a_resumed_cell_and_in_a_copy() {
+    const DONE: &str = "pipe write: wrote 1048576, read 1048576 in order\n";
+    let mut host = Host::new();
+    let mut id = spawn(&mut host, "writes", &[b"pipe"]);
+    let mut output = Vec::new();
+    let mut rounds = Rounds::default();
+    let mut copy = None;
+    while host.finished(id).is_none() {
+        host.step();
+        if !host.waits(id) || rounds.files >= 4 {
+            continue;
+        }
+        copy.get_or_insert_with(|| host.fork(id, 1).expect("fork")[0]);
+        let snapshot = host.suspend(id).expect("live");
+        output.extend_from_slice(&host.finished(id).expect("suspended").output);
+        id = host
+            .resume(rounds.reload(snapshot), Resume::Lazy, true, false)
+            .expect("resume");
+    }
+    let (ending, last) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(0));
+    output.extend_from_slice(last.as_bytes());
+    let output = alloc::string::String::from_utf8_lossy(&output);
+    assert_eq!(output, alloc::format!("writing\n{DONE}"));
+    // A slow machine may sleep past some of the 16 stops.
+    assert!(rounds.files > 1, "resumed {} times", rounds.files);
+    let copy = copy.expect("forked");
+    host.run(|h| h.finished(copy).is_some());
+    let (ending, output) = ended(&host, copy);
+    assert_eq!(ending, Ending::Exit(0));
+    assert!(output.ends_with(DONE), "{output}");
 }
 
 fn suspend_returns_all_memory() {
