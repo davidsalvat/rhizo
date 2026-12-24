@@ -107,7 +107,7 @@ fn the_baseline_profile_hides_the_cpu_model() {
 /// history cleared on entry). QEMU's emulated CPU needs no clearing, so
 /// it is forced.
 fn clearing_the_history_changes_no_cell() {
-    use super::speculation::force_history;
+    use super::speculation::{force_history, this_cpu};
     use rhizo_core::speculation::History;
 
     /// On the CPU it runs on; returns its vector table.
@@ -128,12 +128,19 @@ fn clearing_the_history_changes_no_cell() {
 
     let mut tables = alloc::vec::Vec::new();
     for way in [3, 2, 1, 0] {
+        if way == 3 && this_cpu().sb == 0 {
+            super::console::BootConsole.write_bytes(b"(no SB: that ending not run) ");
+            continue;
+        }
         let table = force(way);
         for cpu in 1..crate::smp::count() {
             crate::smp::post(cpu, force, way);
             assert_eq!(crate::smp::join(cpu), table, "CPU {cpu}");
         }
-        assert!(!tables.contains(&table), "each way has its own vectors");
+        // What a CPU needs may be one of the ways forced before.
+        if way != 0 || this_cpu().history() == History::Apart {
+            assert!(!tables.contains(&table), "each way has its own vectors");
+        }
         tables.push(table);
         for program in ["abi", "fault_null", "registers", "sleeper", "threads"] {
             crate::tests::run_expected(program);
