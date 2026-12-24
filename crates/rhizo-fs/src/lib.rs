@@ -409,8 +409,6 @@ pub const O_NONBLOCK_FLAG: u32 = 0x800;
 /// `O_PATH`, the same on both architectures.
 pub const O_PATH_FLAG: u32 = 0o10_000_000;
 
-/// The tables of a file system: inodes, open descriptions, descriptors,
-/// other open objects and the working directory. Reached through an [`Fs`].
 /// Free slots, the last freed taken first, with room for all of them:
 /// closing allocates nothing.
 #[derive(Debug, Clone, Default)]
@@ -430,6 +428,8 @@ fn free_slot(free: &mut Vec<u32>, len: usize) -> usize {
     )
 }
 
+/// The tables of a file system: inodes, open descriptions, descriptors,
+/// other open objects and the working directory. Reached through an [`Fs`].
 #[derive(Debug, Clone)]
 pub struct Tables {
     inodes: Vec<Option<Arc<Inode>>>,
