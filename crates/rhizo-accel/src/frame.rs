@@ -16,14 +16,17 @@
 //! task 2.5): a saved cell resumes its sessions on another broker of the
 //! same model without prefilling them again. Version 4 puts a turn's tokens
 //! in its `Generate`, which happens whole or not at all, and adds the
-//! failure `Unavailable` (design D5 of `broker-provider-calls`).
+//! failure `Unavailable` (design D5 of `broker-provider-calls`). Version 5
+//! starts every connection with `Hello`, `Challenge` and `Prove`, before
+//! which nothing else is taken (change `authenticate-broker-link`).
 
+use crate::greet::{NONCE_LEN, PROOF_LEN};
 use crate::kv::{self, KvBlock};
 use crate::{Budget, Fingerprint, Layout, Rights};
 use alloc::vec::Vec;
 
 /// The protocol's version, in every frame.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = *b"RA";
 /// Bytes of a frame before its payload.
@@ -33,6 +36,11 @@ pub const MAX_PAYLOAD: usize = 1 << 20;
 /// Bytes of an `Exported` payload besides its block (an `Import`'s take
 /// one fewer).
 const BLOCK_FRAME_LEN: usize = 9;
+/// Bytes of a `Hello` frame, and of a `Prove` frame.
+pub const GREETING_LEN: usize = HEADER_LEN + PROOF_LEN;
+/// Bytes of a `Challenge` frame.
+pub const CHALLENGE_LEN: usize = HEADER_LEN + NONCE_LEN + PROOF_LEN;
+const _: () = assert!(2 * NONCE_LEN == PROOF_LEN);
 
 /// Most tokens of a block in `layout` whose `Exported` or `Import` frame
 /// fits [`MAX_PAYLOAD`] (at least 1, at most [`kv::MAX_TOKENS`]); `None`
@@ -91,6 +99,14 @@ pub struct Params {
 /// Kernel to broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    /// The first frame of a connection: the number the kernel made at its
+    /// boot and a fresh one ([`Greeting`](crate::greet::Greeting)).
+    Hello {
+        boot: [u8; NONCE_LEN],
+        nonce: [u8; NONCE_LEN],
+    },
+    /// The kernel's proof, once the broker's was right; not answered.
+    Prove { proof: [u8; PROOF_LEN] },
     /// Opens a session on a model with the rights and the budget the
     /// kernel carved for it.
     Open {
@@ -147,6 +163,11 @@ pub enum Failure {
 /// Broker to kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    /// To a `Hello`: the broker's fresh number and its proof.
+    Challenge {
+        nonce: [u8; NONCE_LEN],
+        proof: [u8; PROOF_LEN],
+    },
     /// A session was opened.
     Opened { session: u32 },
     /// Tokens generated; `done` with the last of a `Generate`.
@@ -186,6 +207,8 @@ mod kind {
     pub const FORK: u8 = 0x05;
     pub const EXPORT: u8 = 0x06;
     pub const IMPORT: u8 = 0x07;
+    pub const HELLO: u8 = 0x08;
+    pub const PROVE: u8 = 0x09;
     pub const OPENED: u8 = 0x81;
     pub const TOKENS: u8 = 0x82;
     pub const CHARGE: u8 = 0x83;
@@ -193,6 +216,7 @@ mod kind {
     pub const FAILED: u8 = 0x85;
     pub const FORKED: u8 = 0x86;
     pub const EXPORTED: u8 = 0x87;
+    pub const CHALLENGE: u8 = 0x88;
 }
 
 impl Request {
@@ -240,6 +264,14 @@ impl Request {
                 p.u32(*session).blob(block);
                 kind::IMPORT
             }
+            Request::Hello { boot, nonce } => {
+                p.bytes(boot).bytes(nonce);
+                kind::HELLO
+            }
+            Request::Prove { proof } => {
+                p.bytes(proof);
+                kind::PROVE
+            }
         };
         frame(kind, header, &p.0, out);
     }
@@ -275,6 +307,11 @@ impl Request {
                 session: r.u32()?,
                 block: r.blob()?,
             },
+            kind::HELLO => Request::Hello {
+                boot: r.array()?,
+                nonce: r.array()?,
+            },
+            kind::PROVE => Request::Prove { proof: r.array()? },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -327,6 +364,10 @@ impl Reply {
                 p.u32(*session).u8(u8::from(*done)).blob(block);
                 kind::EXPORTED
             }
+            Reply::Challenge { nonce, proof } => {
+                p.bytes(nonce).bytes(proof);
+                kind::CHALLENGE
+            }
         };
         frame(kind, header, &p.0, out);
     }
@@ -357,6 +398,10 @@ impl Reply {
                 session: r.u32()?,
                 done: r.flag()?,
                 block: r.blob()?,
+            },
+            kind::CHALLENGE => Reply::Challenge {
+                nonce: r.array()?,
+                proof: r.array()?,
             },
             kind::FAILED => Reply::Failed {
                 session: r.u32()?,

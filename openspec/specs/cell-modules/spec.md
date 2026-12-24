@@ -222,11 +222,23 @@ kept lockfile SHALL be dropped when its cell ends or is suspended.
 ### Requirement: Reproducible module trees
 Two builds from the same lockfile and base SHALL give the same installed
 tree digest, and `rhizo module build --twice` SHALL refuse to go on when
-they differ.
+they differ. The host SHALL compute the digest from the files of the saved
+module, never from what the builder printed. A build whose warm-up changed
+any of the builder's files SHALL fail, naming them, and write no module.
+`rhizo module review` and `approve` SHALL compute the digest again and refuse
+a module whose manifest names another.
 
 #### Scenario: Two builds
 - **WHEN** a module is built twice from one lockfile
 - **THEN** both tree digests are equal and the manifest records it
+
+#### Scenario: A package that changes files when imported
+- **WHEN** a module is built from a package whose import changes a file, its size the same, after the builder printed `ready`
+- **THEN** the build fails naming that file, and no module is written
+
+#### Scenario: A manifest naming another tree
+- **WHEN** a module file whose manifest names another tree digest than its files have is reviewed or approved
+- **THEN** it is refused, and nothing is signed
 
 ### Requirement: Packages installed by an agent stay private
 Packages a cell installs itself SHALL stay in its own files: copied only
@@ -263,7 +275,8 @@ SHALL report loaded modules the list revokes.
 the build's lockfile names, fetched from the configured index over
 verified TLS, each checked against its pinned SHA-256 before any byte is
 served; requests without a live build token SHALL get `403`. It SHALL
-listen only where the guest reaches the host and log every request.
+listen only where the guest reaches the host and log every request, up to
+the limits of "Package proxy limits".
 
 #### Scenario: Off-list and tampered files
 - **WHEN** a builder asks the proxy for a project outside its lockfile, and upstream serves a pinned file with other bytes
@@ -289,3 +302,42 @@ version loaded again, SHALL be refused with `ESTALE`, and make no child.
 #### Scenario: The same version loaded again
 - **WHEN** an add waits for approval of a module, that version is unloaded and loaded again, and the approver approves
 - **THEN** the add fails with `ESTALE` and makes no child
+
+### Requirement: The operator approves for delegated policies
+An add that a delegated module policy has wait SHALL be answered by the
+operator, whatever approver the delegation names: no cell SHALL approve an
+add under a policy a cell gave. A delegation naming the parent as approver
+SHALL be refused where the delegator's policy names the host.
+
+#### Scenario: The delegator approves nothing
+- **WHEN** a cell whose policy marks `python` with `ask` adds a module delegating it that entry with itself as approver, and the module adds `python`
+- **THEN** the add waits for the operator, the delegator's own answer to it is refused, and the operator's approval makes the module
+
+### Requirement: Package proxy limits
+A request to the package proxy SHALL end by one deadline, which covers every
+redirect, retry and the reply, and which never passes its build's. The end of
+a build SHALL stop its requests, and a build that outlived its time SHALL
+fail. At most one request SHALL go upstream at a time. A build's requests,
+the logged requests that name no live build, and the text a client or the
+index puts in a log line SHALL each have a limit; past its own, a build SHALL
+be answered `503`.
+
+#### Scenario: Silent index
+- **WHEN** four requests of a build wait for an index that never answers
+- **THEN** all end by their deadline, after one connection to the index
+
+#### Scenario: Flood of refused requests
+- **WHEN** a client without a live token sends requests with long paths without end
+- **THEN** the log stops growing, saying that no more are logged, and lines of builds are still written
+
+#### Scenario: Slow file
+- **WHEN** the proxy takes longer than a minute to bring a pinned file
+- **THEN** the builder waits for it and installs it
+
+### Requirement: Builds end
+`rhizo module build` SHALL end a builder that has not finished within the
+build's time, or that prints a line longer than 64 KiB, and write no module.
+
+#### Scenario: Silent builder
+- **WHEN** a builder prints nothing until the build's time has passed
+- **THEN** the build fails saying so, and no builder is left

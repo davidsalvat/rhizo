@@ -245,7 +245,7 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     sharing(live.shares, || {
         space::destroy(old, &mut DirectMap, &mut KernelFrames)
     });
-    live.frames.set_used(used.used());
+    live.frames.set_pages(used.used());
     live.shares = false;
     true
 }

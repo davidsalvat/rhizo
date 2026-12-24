@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 # The control protocol spoken with the control kernel.
 rhizo-control = { path = "../crates/rhizo-control" }
+# How the kernel words the speculation protections it does not see, which
+# `rhizo up` looks for (design D2 of `contain-speculation`).
+rhizo-core = { path = "../crates/rhizo-core" }
 # Building the control kernel, launching VMMs and the host's side of their
 # network: the same code as `cargo xtask` (design D5 of `add-control-plane`).
 xtask = { path = "../xtask" }
@@ -65,6 +68,10 @@ ureq = { version = "3.6", default-features = false, features = ["rustls-no-provi
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 sha2 = "0.11"
+# The index's pages, read into the fields the proxy uses instead of a tree
+# of every value a hostile page holds (change `bound-package-proxy`); MIT OR
+# Apache-2.0, in the tree already beneath `serde_json`.
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1"

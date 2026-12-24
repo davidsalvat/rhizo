@@ -9,9 +9,11 @@
 //! reaches with `accel=` (tasks 1.4 and 3.2 of `add-accelerators`).
 
 use crate::vmm::Vmm;
+use rhizo_accel::greet::{Greeting, NONCE_LEN, Side, TEST_KEY};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -44,8 +46,8 @@ pub enum Network {
 pub enum Servers {
     None,
     /// The accelerator broker of this program, which is `rhizo`, with its
-    /// fake engine.
-    Broker,
+    /// fake engine and the key of the VM's link in that file.
+    Broker(&'static Path),
     /// Those of the kernel's tests and benchmarks: echo, the fake model, and
     /// the accelerator broker with both its fake models.
     Tests,
@@ -84,12 +86,12 @@ fn tap_network(tap: &'static str, host: &str, guest: &str, servers: Servers) -> 
 fn server_options(servers: Servers, bind: &str, seen_as: &str) -> Result<String, String> {
     Ok(match servers {
         Servers::None => String::new(),
-        Servers::Broker => accel_option(bind, seen_as, false),
+        Servers::Broker(key) => accel_option(bind, seen_as, Some(key)),
         Servers::Tests => format!(
             " echo={seen_as}:{} llm={seen_as}:{}{}",
             echo_server(bind)?,
             llm_server(bind, 0)?,
-            accel_option(bind, seen_as, true)
+            accel_option(bind, seen_as, None)
         ),
     })
 }
@@ -134,9 +136,10 @@ pub fn guest_address(vmm: Vmm) -> &'static str {
 /// endpoint's port is chosen at start), and the fake API server, whose
 /// counts the in-kernel tests read. Empty, with a warning, when the broker
 /// cannot start (the kernel's accelerator tests then say they did not
-/// run). Not for `tests`: only ` accel=`, on the fake engine.
-fn accel_option(bind: &str, seen_as: &str, tests: bool) -> String {
-    match accel_broker(bind, tests) {
+/// run). For a user's VM, whose link has the `key` in that file: only
+/// ` accel=`, on the fake engine.
+fn accel_option(bind: &str, seen_as: &str, key: Option<&Path>) -> String {
+    match accel_broker(bind, key) {
         Ok(b) => {
             let mut option = format!(" accel={seen_as}:{}", b.port);
             if let Some((model, api)) = b.hosted {
@@ -166,10 +169,11 @@ struct Broker {
 const FAKE_API_KEY: &str = "rhizo-fake-api-key";
 
 /// `rhizo accel serve --engine fake` listening on `addr`, started once and
-/// ended with this process; for `tests`, of a `rhizo` built now, and with
-/// `--engine api`, its hosted model on a fake API server on `addr`. Else
-/// this program is `rhizo`.
-fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
+/// ended with this process: this program's, `rhizo`, with the `key` in
+/// that file; without one, for tests, of a `rhizo` built now, with the
+/// test kernels' key, and with `--engine api`, its hosted model on a fake
+/// API server on `addr`.
+fn accel_broker(addr: &str, key: Option<&Path>) -> Result<Broker, String> {
     type Brokers = BTreeMap<String, Result<Broker, String>>;
     static BROKERS: OnceLock<Mutex<Brokers>> = OnceLock::new();
     let brokers = BROKERS.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -177,13 +181,15 @@ fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
     brokers
         .entry(addr.to_string())
         .or_insert_with(|| {
-            let (rhizo, api) = if tests {
+            let (rhizo, api, key) = if let Some(key) = key {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                (exe, None, key.to_path_buf())
+            } else {
                 let (url, _) = crate::fake_api::start(addr, FAKE_API_KEY, "fake-hosted-model")?;
                 let port = url.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
                 let port = port.ok_or_else(|| format!("the fake API is at {url}"))?;
-                (crate::control::build_rhizo()?, Some((url, port)))
-            } else {
-                (std::env::current_exe().map_err(|e| e.to_string())?, None)
+                let rhizo = crate::control::build_rhizo()?;
+                (rhizo, Some((url, port)), test_key_file(addr)?)
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let listen = format!("{addr}:0");
@@ -191,7 +197,9 @@ fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
             // this process lives: the broker gets SIGTERM when it ends.
             thread::spawn(move || {
                 let mut cmd = Command::new(rhizo);
-                cmd.args(["accel", "serve", "--listen", &listen, "--engine", "fake"])
+                cmd.args(["accel", "serve", "--listen", &listen, "--key-file"])
+                    .arg(&key)
+                    .args(["--engine", "fake"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped());
                 if let Some((url, _)) = &api {
@@ -240,12 +248,34 @@ fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
                     };
                     Ok(Broker { port, fake, hosted })
                 });
+                // It has read the key.
+                if api.is_some() {
+                    let _ = std::fs::remove_file(&key);
+                }
                 let _ = tx.send(said);
                 let _ = child.wait();
             });
             rx.recv().map_err(|e| e.to_string())?
         })
         .clone()
+}
+
+/// A file with the test kernels' key for the broker on `addr`: the key is
+/// public, but a broker takes none that others can read.
+fn test_key_file(addr: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = format!("rhizo-test-broker-{}-{addr}.key", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let hex: String = TEST_KEY.0.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(hex.as_bytes()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// `(session_open_us, token_rtt_us)` of the fake broker called directly
@@ -260,12 +290,36 @@ pub fn accel_direct() -> Result<(f64, f64), String> {
     use rhizo_accel::frame::{Header, Params, Reply, Request};
     let Broker {
         port, fake: model, ..
-    } = accel_broker("127.0.0.1", true)?;
+    } = accel_broker("127.0.0.1", None)?;
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     s.set_nodelay(true).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| e.to_string())?;
     let mut inbound = Vec::new();
+    // Each proves that it holds the key, as the kernel and the broker do.
+    let said = Greeting {
+        boot: [0; NONCE_LEN],
+        kernel: [0; NONCE_LEN],
+        broker: [0; NONCE_LEN],
+        port,
+    };
+    let none = Header { id: 0, domain: 0 };
+    let mut out = Vec::new();
+    Request::Hello {
+        boot: said.boot,
+        nonce: said.kernel,
+    }
+    .encode(none, &mut out);
+    s.write_all(&out).map_err(|e| e.to_string())?;
+    let mut bytes = [0; rhizo_accel::frame::CHALLENGE_LEN];
+    s.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    let Ok((_, Reply::Challenge { nonce: broker, .. }, _)) = Reply::decode(&bytes) else {
+        return Err("the broker did not prove itself".into());
+    };
+    out.clear();
+    let proof = Greeting { broker, ..said }.proof(&TEST_KEY, Side::Kernel);
+    Request::Prove { proof }.encode(none, &mut out);
+    s.write_all(&out).map_err(|e| e.to_string())?;
     let mut id = 0;
     // Sends `requests`, then reads replies up to the last one's end
     // (`Opened`, `Charge`, `Closed`; a `Failed` is an error).

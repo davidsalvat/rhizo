@@ -49,6 +49,8 @@ fn request() -> impl Strategy<Value = Request> {
         any::<u32>().prop_map(|session| Request::Export { session }),
         (any::<u32>(), proptest::collection::vec(any::<u8>(), 0..80))
             .prop_map(|(session, block)| Request::Import { session, block }),
+        any::<([u8; 16], [u8; 16])>().prop_map(|(boot, nonce)| Request::Hello { boot, nonce }),
+        any::<[u8; 32]>().prop_map(|proof| Request::Prove { proof }),
     ]
 }
 
@@ -85,6 +87,7 @@ fn reply() -> impl Strategy<Value = Reply> {
             }
         }),
         any::<u32>().prop_map(|session| Reply::Closed { session }),
+        any::<([u8; 16], [u8; 32])>().prop_map(|(nonce, proof)| Reply::Challenge { nonce, proof }),
         (any::<u32>(), any::<u64>())
             .prop_map(|(session, prefilled)| Reply::Forked { session, prefilled }),
         (any::<u32>(), failure()).prop_map(|(session, failure)| Reply::Failed { session, failure }),
@@ -175,7 +178,7 @@ fn frames_follow_one_another_on_a_stream() {
 }
 
 /// The fork of version 2 and its reply, byte for byte, in a frame of
-/// version 4; a fork in an older frame is another protocol's.
+/// version 5; a fork in an older frame is another protocol's.
 #[test]
 fn a_fork_and_its_reply_are_fixed() {
     let h = Header { id: 7, domain: 3 };
@@ -185,7 +188,7 @@ fn a_fork_and_its_reply_are_fixed() {
         fork,
         [
             b"RA".as_slice(),
-            &[4, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
+            &[5, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
         ]
         .concat()
     );
@@ -200,7 +203,7 @@ fn a_fork_and_its_reply_are_fixed() {
         &forked[frame::HEADER_LEN..],
         &[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     );
-    for older in [1, 2, 3] {
+    for older in [1, 2, 3, 4] {
         fork[2] = older;
         assert_eq!(Request::decode(&fork), Err(frame::Error::Foreign));
     }
@@ -228,7 +231,7 @@ fn a_turn_and_its_failure_are_fixed() {
         },
     }
     .encode(h, &mut turn);
-    assert_eq!(turn[2..4], [4, 3]);
+    assert_eq!(turn[2..4], [5, 3]);
     let words: Vec<u32> = turn[frame::HEADER_LEN..]
         .chunks(4)
         .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
@@ -338,6 +341,44 @@ fn exported_blocks_fit_their_frames() {
         ..session
     };
     assert_eq!(frame::export_blocks(&one), None);
+}
+
+/// Change `authenticate-broker-link` (design D1): a proof is right for its
+/// key, its side and all that both ends said on that connection, and wrong
+/// for anything else. The key prints no bytes.
+#[test]
+fn a_proof_is_of_one_side_of_one_connection() {
+    use crate::greet::{Greeting, Key, Side};
+    let key = Key([7; 32]);
+    let said = Greeting {
+        boot: [1; 16],
+        kernel: [2; 16],
+        broker: [3; 16],
+        port: 7070,
+    };
+    let proof = said.proof(&key, Side::Kernel);
+    assert!(said.proves(&key, Side::Kernel, &proof));
+    assert!(!said.proves(&key, Side::Broker, &proof), "the other side's");
+    let mut other = key;
+    other.0[31] ^= 1;
+    assert!(!said.proves(&other, Side::Kernel, &proof), "another key");
+    for i in 0..32 {
+        let mut damaged = proof;
+        damaged[i] ^= 0x80;
+        assert!(!said.proves(&key, Side::Kernel, &damaged), "byte {i}");
+    }
+    for i in 0..50 {
+        let mut s = said;
+        match i {
+            0..16 => s.boot[i] ^= 1,
+            16..32 => s.kernel[i - 16] ^= 1,
+            32..48 => s.broker[i - 32] ^= 1,
+            48 => s.port ^= 1,
+            _ => s.port ^= 1 << 8,
+        }
+        assert!(!s.proves(&key, Side::Kernel, &proof), "{s:?}");
+    }
+    assert_eq!(std::format!("{key:?}"), "Key");
 }
 
 #[test]

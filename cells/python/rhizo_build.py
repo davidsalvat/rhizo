@@ -19,8 +19,9 @@ Every installed `.py` file is then compiled to its `__pycache__` in
 `PYTHONHASHSEED`, which the host fixes). Then it prints `tree <digest>`:
 the BLAKE2b-256 of the installed tree, over its files sorted by path, each
 as its path, a NUL, its mode in octal, a NUL, its length (8 bytes, little
-endian) and its contents; then `ready`. It waits until the index refuses
-its token (the host ends the build), imports each `MODULE` (the warm-up)
+endian) and its contents; then `ready`. The host computes that digest again
+from the saved files and trusts none printed. It waits until the index
+refuses its token or is out of reach (the host ends the build), imports each `MODULE` (the warm-up)
 and serves `repl:python` as a module does (`rhizo_module.py`), printing
 `warm` where the host freezes it. Run with no argument (as `pack_stdlib.py`
 runs it to find the modules it imports), it does nothing.
@@ -79,6 +80,9 @@ def read_lock(text):
 def status(host, port, path, accept):
     """The status and body of `path`."""
     with socket.create_connection((host, port), timeout=60) as s:
+        # The proxy sends nothing of a file before it has all of it, however
+        # long that takes: the host ends a build that takes too long.
+        s.settimeout(None)
         s.sendall(
             f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\n"
             "Connection: close\r\n\r\n".encode()
@@ -174,6 +178,22 @@ def tree_digest(root):
     return h.hexdigest()
 
 
+def wait_ended(host, port, base):
+    """Waits until the host ended the build: no token is alive in what it
+    freezes (design D5). The host suspends this cell meanwhile; resumed, it
+    is no builder and cannot reach the index (`EACCES`). A connection cut on
+    the way is tried again."""
+    while True:
+        try:
+            if status(host, port, base, "*/*")[0].split(b" ", 2)[1:2] == [b"403"]:
+                return
+        except PermissionError:
+            return
+        except OSError:
+            pass
+        time.sleep(0.01)
+
+
 def build(index, modules):
     rest = index.split("://", 1)[1]
     hostport, _, base = rest.partition("/")
@@ -201,10 +221,7 @@ def build(index, modules):
     compile_tree(SITE)
     print("tree", tree_digest(SITE), flush=True)
     print("ready", flush=True)
-    # The host ends the build once it read `ready`: no token is alive
-    # in what it freezes (design D5).
-    while status(host, port, base, "*/*")[0].split(b" ", 2)[1:2] != [b"403"]:
-        time.sleep(0.01)
+    wait_ended(host, port, base)
     sys.dont_write_bytecode = True
     # `site` adds `site-packages` only when it exists at the start; the
     # frozen memory keeps the path for every copy.

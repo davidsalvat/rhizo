@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sharing_a_page_takes_no_memory),
     ktest_case!(spawn_from_template_runs_like_the_program),
     ktest_case!(wipeonfork_reads_zero_in_copies),
+    ktest_case!(a_large_page_wiped_in_part_loses_nothing_else),
     ktest_case!(generation_changes_only_in_copies),
     ktest_case!(copy_pid_differs),
     ktest_case!(loads_of_a_copied_template_see_new_generations),
@@ -327,6 +328,51 @@ fn wipeonfork_reads_zero_in_copies() {
     assert_eq!(reported(&source, "page"), "1", "{source}");
     for copy in copies {
         assert_eq!(reported(&copy, "page"), "0", "{copy}");
+    }
+}
+
+/// A 2 MiB page marked `MADV_WIPEONFORK` in part, however it came to be,
+/// reads zero there and nowhere else in a fork and after a resume, and
+/// neither is refused (spec `fork`, "Pages wiped in part stay split").
+/// While `parts` writes, a suspended copy of it shares the page, which is
+/// then split, and mapped whole again after enough writes.
+fn a_large_page_wiped_in_part_loses_nothing_else() {
+    fn until(host: &mut Host, id: u32, line: &[u8]) {
+        while !host.output(id).expect("live").ends_with(line) {
+            host.step();
+        }
+    }
+    fn shared(host: &mut Host, id: u32) -> Snapshot {
+        let copy = host.fork(id, 1).expect("fork")[0];
+        host.suspend(copy).expect("live")
+    }
+    for mode in [&b"mark"[..], b"late", b"keep", b"refill"] {
+        let what = core::str::from_utf8(mode).unwrap();
+        for fork in [true, false] {
+            let mut host = Host::new();
+            let source = spawn(&mut host, "parts", &[mode]);
+            until(&mut host, source, b"filled\n");
+            let mut held = alloc::vec![shared(&mut host, source)];
+            if mode == b"late" {
+                until(&mut host, source, b"filled\nfilled\n");
+                held.push(shared(&mut host, source));
+            }
+            until(&mut host, source, b"marked\n");
+            let copy = if fork {
+                host.fork(source, 1)
+                    .unwrap_or_else(|| panic!("{what}: no fork"))[0]
+            } else {
+                let snapshot = host.suspend(source).expect("live");
+                host.resume(snapshot, Resume::Eager, true, false)
+                    .expect("resume")
+            };
+            host.run(|_| false);
+            let end = (Ending::Exit(0), "wiped\n".into());
+            assert_eq!(ended(&host, copy), end, "{what}, fork: {fork}");
+            if fork {
+                assert!(ended(&host, source).1.ends_with("held\n"), "{what}");
+            }
+        }
     }
 }
 

@@ -845,6 +845,53 @@ fn split_page_promoted_after_many_copies<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0, "every frame returned once");
 }
 
+/// A split page kept split (`keep_split`, change `wiped-parts-stay-split`)
+/// is never mapped whole again, in the hierarchy or in its fork, while its
+/// writes stay its own; the other hierarchy and another page are promoted
+/// as before.
+fn split_page_kept_split<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let second = LARGE + (2 << 20);
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    w.map(&parent, second, PageSize::Large, RW);
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    let mut tlb = RecordingTlb::default();
+    let mut keep = |w: &mut World<F>, pt: &PageTable<F>, at| {
+        pt.keep_split(&mut w.mem, &mut w.frames, &mut tlb, at)
+            .unwrap();
+    };
+    let live = w.frames.live();
+    keep(&mut w, &child, LARGE); // whole: nothing to keep
+    assert_eq!(w.frames.live(), live, "nothing made");
+    for at in [LARGE, second] {
+        assert!(w.write(&child, at, 1));
+    }
+    // Marked while a fork shares the tables: it is not kept with it.
+    let other = child.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    keep(&mut w, &child, LARGE + 0x1f_f000);
+    let copy = child.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    for pt in [&child, &other, &copy] {
+        for at in [LARGE, second] {
+            for i in 0..2 * PROMOTE {
+                assert!(w.write(pt, at + i * 0x1000, i + 100));
+            }
+        }
+    }
+    let size = |w: &World<F>, pt: &PageTable<F>, at| pt.translate(&w.mem, at).unwrap().size;
+    assert_eq!(size(&w, &child, LARGE), PageSize::Small);
+    assert_eq!(size(&w, &copy, LARGE), PageSize::Small, "its fork's too");
+    assert_eq!(size(&w, &other, LARGE), PageSize::Large);
+    for pt in [&child, &other, &copy] {
+        assert_eq!(size(&w, pt, second), PageSize::Large);
+        assert_eq!(w.read(pt, LARGE + 0x3000), 103);
+    }
+    for pt in [parent, child, other, copy] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.live(), 0, "every frame returned once");
+}
+
 /// Physical memory a test's CPUs share.
 #[derive(Clone)]
 struct SharedMemory(std::rc::Rc<std::cell::RefCell<FakePhysicalMemory>>);
@@ -1303,6 +1350,7 @@ fn fork_aarch64() {
     parts_of_a_split_page_come_back_one_by_one::<Aarch64>();
     the_last_whole_mapping_is_split_in_place::<Aarch64>();
     split_page_promoted_after_many_copies::<Aarch64>();
+    split_page_kept_split::<Aarch64>();
     promotion_keeps_writes_of_other_cpus::<Aarch64>();
     copies_are_break_before_make::<Aarch64>();
     unshare_tables_leaves_pages_shared::<Aarch64>();
@@ -1321,6 +1369,7 @@ fn fork_x86_64() {
     parts_of_a_split_page_come_back_one_by_one::<X86_64>();
     the_last_whole_mapping_is_split_in_place::<X86_64>();
     split_page_promoted_after_many_copies::<X86_64>();
+    split_page_kept_split::<X86_64>();
     promotion_keeps_writes_of_other_cpus::<X86_64>();
     copies_are_break_before_make::<X86_64>();
     unshare_tables_leaves_pages_shared::<X86_64>();

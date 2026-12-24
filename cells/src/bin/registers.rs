@@ -7,11 +7,18 @@
 //!   Prints `registers clean`;
 //! - `fill N`: writes all of them and yields, `N` times;
 //! - `closed K`: writes register `K` of [`closed`], which must end the cell;
+//! - `load S` (x86_64): loads selector `S` in FS over a thread pointer of
+//!   8, and in GS, and prints where each segment then starts; or the cell
+//!   ends, where it may not load `S`;
+//! - `table fs` or `table gs` (x86_64): writes a segment descriptor in its
+//!   own memory and loads it, which must end the cell;
 //! - `copies N`: sets its thread pointer, prints `ready` and sleeps 20 ms
 //!   (where a host freezes it), then prints `copy` and sleeps 20 ms again
 //!   (where a host forks the copy). The copy that was forked then changes
-//!   its thread pointer without a system call, `N` times; its fork, with
-//!   the same thread pointer, must keep it, and prints `pointer kept`.
+//!   its thread pointer without a system call, `N` times (with a third
+//!   argument, in the way that leaves nothing to see in a selector); its
+//!   fork, with the same thread pointer, must keep it, and prints
+//!   `pointer kept`.
 #![no_std]
 #![no_main]
 
@@ -39,16 +46,17 @@ mod registers {
     pub fn clean() -> bool {
         static WORD: u64 = 0x1234_5678_9abc;
         let (ds, es, fs, gs): (u32, u32, u32, u32);
-        let word: u64;
-        // SAFETY: reads the selectors, and `WORD` through GS, whose base
-        // must be 0.
+        let (word, at_pointer): (u64, u64);
+        // SAFETY: reads the selectors, and `WORD` through GS and FS, whose
+        // bases must be 0 (this program set no thread pointer).
         unsafe {
             asm!("mov {:e}, ds", "mov {:e}, es", "mov {:e}, fs", "mov {:e}, gs",
-                 "mov {}, gs:[{}]",
                  out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs,
-                 lateout(reg) word, in(reg) &WORD, options(nostack, readonly));
+                 options(nostack, readonly));
+            asm!("mov {}, gs:[{at}]", "mov {}, fs:[{at}]", out(reg) word,
+                 out(reg) at_pointer, at = in(reg) &WORD, options(nostack, readonly));
         }
-        (ds | es | fs | gs) == 0 && word == WORD
+        (ds | es | fs | gs) == 0 && word == WORD && at_pointer == WORD
     }
 
     /// Writes register `k` of those no cell may write.
@@ -68,14 +76,58 @@ mod registers {
         }
     }
 
+    pub fn load(selector: usize) {
+        static WORDS: [u64; 2] = [0, 8];
+        set_pointer(core::ptr::without_provenance(8));
+        let (fs, gs): (u64, u64);
+        // SAFETY: a segment that starts at 0 or 8 reads one of `WORDS`; at
+        // any other place the cell faults or reads another word, which is
+        // the test.
+        unsafe {
+            asm!("mov fs, {s:x}", "mov gs, {s:x}", "mov {}, fs:[{at}]", "mov {}, gs:[{at}]",
+                 out(reg) fs, out(reg) gs, s = in(reg) selector, at = in(reg) &WORDS,
+                 options(nostack, readonly));
+        }
+        super::print(match (fs, gs) {
+            (0, 0) => b"fs 0 gs 0\n",
+            (8, 0) => b"fs 8 gs 0\n",
+            _ => b"moved\n",
+        });
+    }
+
+    /// Loads, in GS or FS, a segment described in this cell's memory: at
+    /// 0x1000, in the 64 KiB from 0 a CPU starts with as its local
+    /// descriptor table (no cell can map 0 itself).
+    pub fn table(gs: bool) {
+        const AT: usize = 0x1000;
+        let fixed = 0x32; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+        let page = super::syscall(super::nr::MMAP, [AT, 4096, 3, fixed, usize::MAX, 0]);
+        super::check(page == AT as isize, "map the table");
+        let selector = AT as u32 | 7;
+        // SAFETY: the page was just mapped; this program uses no
+        // thread-local storage.
+        unsafe {
+            // User data that starts at 1 MiB.
+            (AT as *mut u64).write_volatile(0x00cf_f210_0000_ffff);
+            if gs {
+                asm!("mov gs, {:x}", in(reg) selector, options(nostack));
+            } else {
+                asm!("mov fs, {:x}", in(reg) selector, options(nostack));
+            }
+        }
+        super::print(b"loaded\n");
+    }
+
     pub fn set_pointer(to: *const u64) {
         let r = super::syscall(158, [0x1002, to as usize, 0, 0, 0, 0]); // ARCH_SET_FS
         super::check(r == 0, "arch_prctl");
     }
 
-    pub fn change_pointer() {
+    /// With `unseen`, by loading null, which FS holds already.
+    pub fn change_pointer(unseen: bool) {
+        let to = if unseen { 0 } else { DATA as u32 };
         // SAFETY: this program uses no thread-local storage.
-        unsafe { asm!("mov fs, {:x}", in(reg) DATA as u32, options(nostack)) };
+        unsafe { asm!("mov fs, {:x}", in(reg) to, options(nostack)) };
     }
 
     pub fn at_pointer() -> u64 {
@@ -128,12 +180,14 @@ mod registers {
         }
     }
 
+    pub fn load(_selector: usize) {}
+
     pub fn set_pointer(to: *const u64) {
         // SAFETY: this program uses no thread-local storage.
         unsafe { asm!("msr tpidr_el0, {}", in(reg) to, options(nostack)) };
     }
 
-    pub fn change_pointer() {
+    pub fn change_pointer(_unseen: bool) {
         set_pointer(core::ptr::null());
     }
 
@@ -168,7 +222,7 @@ fn generation() -> u64 {
     u64::from_le_bytes(word)
 }
 
-fn copies(rounds: usize) {
+fn copies(rounds: usize, unseen: bool) {
     registers::set_pointer(&BLOCK);
     print(b"ready\n");
     sleep_ns(20_000_000);
@@ -177,7 +231,7 @@ fn copies(rounds: usize) {
     sleep_ns(20_000_000);
     if generation() == before {
         for _ in 0..rounds {
-            registers::change_pointer();
+            registers::change_pointer(unseen);
             yield_now();
         }
         return;
@@ -199,7 +253,10 @@ fn main() -> i32 {
             }
         }
         Some(b"closed") => registers::closed(n),
-        Some(b"copies") => copies(n),
+        Some(b"load") => registers::load(n),
+        Some(b"copies") => copies(n, arg(3).is_some()),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"table") => registers::table(arg(2) == Some(b"gs")),
         _ => {
             for _ in 0..n {
                 check(registers::clean(), "another cell's register");

@@ -58,7 +58,7 @@ pub fn set_barrier(on: bool) {
     BARRIER.store(on && !plan().missing.barrier, Ordering::Relaxed);
 }
 
-/// What this CPU turns on and what it lacks.
+/// What this CPU turns on and what it does not show.
 fn plan() -> Plan {
     let leaf7 = (__cpuid(0).eax >= 7).then(|| __cpuid_count(7, 0));
     let leaf7_edx = leaf7.map_or(0, |l| l.edx);
@@ -66,6 +66,8 @@ fn plan() -> Plan {
     let extended = |leaf| (highest >= leaf).then(|| __cpuid(leaf));
     X86 {
         amd: super::user::amd_like(),
+        signature: __cpuid(1).eax,
+        leaf7_ebx: leaf7.map_or(0, |l| l.ebx),
         leaf7_edx,
         leaf7_2_edx: match leaf7 {
             Some(l) if l.eax >= 2 => __cpuid_count(7, 2).edx,
@@ -73,6 +75,7 @@ fn plan() -> Plan {
         },
         ext8_ebx: extended(0x8000_0008).map_or(0, |l| l.ebx),
         ext21_eax: extended(0x8000_0021).map_or(0, |l| l.eax),
+        ext21_ecx: extended(0x8000_0021).map_or(0, |l| l.ecx),
         capabilities: if leaf7_edx & X86::HAS_CAPABILITIES != 0 {
             // SAFETY: CPUID.7.0:EDX[29] says the MSR exists.
             unsafe { rdmsr(IA32_ARCH_CAPABILITIES) }
@@ -83,7 +86,7 @@ fn plan() -> Plan {
     .plan()
 }
 
-/// Turns on what this CPU offers; returns what it lacks. Once per CPU,
+/// Turns on what this CPU offers; returns what it does not show. Once per CPU,
 /// before it runs a cell.
 pub fn init_cpu() -> Missing {
     let plan = plan();

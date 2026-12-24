@@ -132,25 +132,18 @@ impl Host {
     /// comes back as its entry if its key matches (this boot made it) and
     /// it was neither revoked nor did its object end meanwhile, each live
     /// view mounted again where it was. A cell handle or view it held that
-    /// no record names is dropped. Returns how many channels it made still
-    /// live: their room is its memory's again.
+    /// no record names is dropped.
     #[inline(never)]
-    pub(super) fn handles_back(
-        &mut self,
-        origin: u32,
-        id: u32,
-        snapshot: &Snapshot,
-        fs: &mut Fs,
-    ) -> u32 {
+    pub(super) fn handles_back(&mut self, origin: u32, id: u32, snapshot: &Snapshot, fs: &mut Fs) {
         if !any_handles() {
-            return 0;
+            return;
         }
         let records = match snapshot.has_handles() {
             true => snapshot.handles().handles,
             false => Vec::new(),
         };
         let volumes = all_volumes();
-        let (owned, views) = self.with_handles(|net, _, grants| {
+        let views = self.with_handles(|net, _, grants| {
             grants.rekey(origin, id);
             net.channels_mut().rekey(origin, id);
             net.rekey_cell(origin, id);
@@ -175,11 +168,10 @@ impl Host {
                     net.forget_grant(g);
                 }
             }
-            let views = match volumes.is_empty() {
+            match volumes.is_empty() {
                 true => Vec::new(),
                 false => Self::views_back(net, grants, &volumes, (origin, id), &records, fs),
-            };
-            (net.channels().owned(id), views)
+            }
         });
         let volume = |r: &Handle| matches!(r.kind, HandleKind::Volume { .. });
         if records.iter().any(volume) {
@@ -188,7 +180,6 @@ impl Host {
         if !views.is_empty() {
             self.views_gone(&views);
         }
-        owned
     }
 
     /// Gives `copies` of cell `source`, just entered the tree and not yet
@@ -434,8 +425,9 @@ impl Host {
     /// exported snapshot with its place under the member that is its
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
-    /// stay as they were. `None` if a member's parent is no member (the
-    /// root's excepted).
+    /// stay as they were, the signals held for them now in them. `None` if a
+    /// member's parent is no member (the root's excepted), or without
+    /// memory for those signals.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -449,6 +441,11 @@ impl Host {
                 0 => None,
                 _ => Some(ids.iter().position(|&p| p == parent)? as u32),
             });
+        }
+        for (id, snapshot) in members.iter_mut() {
+            if !self.record_signals(snapshot, *id) {
+                return None;
+            }
         }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
         self.with_handles(|net, _, grants| {
@@ -563,6 +560,7 @@ impl Host {
                 return Err(refused);
             }
         }
+        binds.members = members.iter().map(|m| m.1.tree().pid).collect();
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
         let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
             for (_, _, live) in lives.into_iter().rev() {

@@ -11,8 +11,9 @@ use crate::cell;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rhizo_accel::greet::Key;
 use rhizo_cap::{self as cap, AccelTerms, Object, Rights};
-use rhizo_control::{AccelBudget, AccelGrant, AccelInfo, AccelUse};
+use rhizo_control::{AccelBudget, AccelGrant, AccelInfo, AccelKey, AccelUse};
 use rhizo_snapshot::Handles;
 
 /// An accelerator the host registered.
@@ -44,17 +45,26 @@ fn wire_budget(b: &cap::AccelBudget) -> AccelBudget {
 
 impl Server {
     /// `accel`: registers accelerator `name` (again: its models and
-    /// budget replaced), served by the broker at `accel=`.
+    /// budget replaced), served by the broker at `accel=`, which holds
+    /// `key`. Refused without a hardware random source, since neither side
+    /// could prove itself (design D2 of `authenticate-broker-link`).
     pub(super) fn register_accel(
         &mut self,
         name: Vec<u8>,
         models: &[[u8; 32]],
         budget: AccelBudget,
+        key: AccelKey,
     ) -> Outcome {
         if crate::wire::options().accel.is_none() {
             return Err((
                 Error::Invalid,
                 String::from("the kernel has no accelerator broker (`accel=`)"),
+            ));
+        }
+        if !cell::random_bytes(&mut []) {
+            return Err((
+                Error::Invalid,
+                String::from("no hardware random source to prove the accelerator broker with"),
             ));
         }
         if name.is_empty() || models.is_empty() {
@@ -70,6 +80,7 @@ impl Server {
         self.host
             .register_accel(id, models, cap_budget(&budget))
             .map_err(|_| (Error::Invalid, String::from("too many models")))?;
+        cell::Host::set_accel_key(Key(key.0));
         self.accels.retain(|d| d.id != id);
         self.accels.push(Device {
             name,

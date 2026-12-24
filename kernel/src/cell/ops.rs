@@ -219,6 +219,35 @@ impl Host {
         })?
     }
 
+    /// Gives cell `id` back `bytes` of kernel memory counted for it, live or
+    /// suspended.
+    pub(super) fn credit(&mut self, id: u32, bytes: u64) {
+        if self.with_live(id, |l| l.frames.credit(bytes)).is_some() {
+            return;
+        }
+        if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
+            self.recount(at, self.suspended[at].heap.saturating_sub(bytes));
+        }
+    }
+
+    /// The cell `suspended[at]` is counted `heap` bytes of kernel memory from
+    /// now on.
+    pub(super) fn recount(&mut self, at: usize, heap: u64) {
+        let s = &mut self.suspended[at];
+        let id = s.id;
+        s.frames = s.frames - s.heap.div_ceil(FRAME_SIZE) + heap.div_ceil(FRAME_SIZE);
+        s.heap = heap;
+        if let Some((_, aside)) = self.held_aside.iter().find(|h| h.0 == id) {
+            aside.set_used(s.frames);
+        }
+    }
+
+    /// Bytes of kernel memory counted for live cell `id` besides frames.
+    #[cfg(feature = "ktest")]
+    pub fn charged_heap(&mut self, id: u32) -> Option<u64> {
+        self.with_live(id, |live| live.frames.heap())
+    }
+
     /// Frames counted against the memory quota of live cell `id`.
     #[cfg_attr(
         not(feature = "ktest"),
@@ -226,6 +255,13 @@ impl Host {
     )]
     pub fn charged_frames(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| live.frames.used())
+    }
+
+    /// Frames live cell `id` counts: those charged and those its pages not
+    /// restored yet will take.
+    #[cfg(feature = "ktest")]
+    pub fn counted_frames(&mut self, id: u32) -> Option<u64> {
+        self.with_live(id, |live| live.frames.counted())
     }
 
     /// Ends live cell `id` if it exists; returns whether it did.
@@ -271,6 +307,7 @@ impl Host {
         )
     )]
     pub fn take_finished(&mut self) -> Vec<Finished> {
+        self.settle(); // an end told of has given its budget back
         core::mem::take(&mut self.finished)
     }
 
