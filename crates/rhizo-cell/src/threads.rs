@@ -54,25 +54,20 @@ pub enum Wait {
     /// cell has other threads: only they ask.
     Again,
     /// Nothing: it can run, and the call it makes again is over, as another
-    /// thread closed or replaced its descriptor. The bytes it moved are to
-    /// be durable on the volume mounted as `mount`, if one is given.
-    Closed { mount: Option<u32> },
+    /// thread closed or replaced its descriptor.
+    Closed,
 }
 
 impl Wait {
     /// Whether the thread can run.
     #[inline(always)]
     pub fn is_ready(self) -> bool {
-        matches!(self, Wait::Ready | Wait::Again | Wait::Closed { .. })
+        matches!(self, Wait::Ready | Wait::Again | Wait::Closed)
     }
 
     fn deadline(self) -> Option<u64> {
         match self {
-            Wait::Ready
-            | Wait::Again
-            | Wait::Closed { .. }
-            | Wait::Volume
-            | Wait::Commit { .. } => None,
+            Wait::Ready | Wait::Again | Wait::Closed | Wait::Volume | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
@@ -318,7 +313,7 @@ impl Threads {
             return None;
         }
         let next = self.others.remove(0);
-        self.look = !self.others.is_empty() || matches!(next.wait, Wait::Closed { .. });
+        self.look = !self.others.is_empty() || matches!(next.wait, Wait::Closed);
         Some(core::mem::replace(&mut self.current, next))
     }
 

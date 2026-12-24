@@ -458,7 +458,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
 ) -> Delivered {
     let current = cell.threads.current();
     // Its call ends first, as it makes it again.
-    if let Wait::Closed { .. } = current.wait {
+    if let Wait::Closed = current.wait {
         return Delivered::Nothing;
     }
     let tid = current.tid;
@@ -526,7 +526,7 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     } else if current.done != 0 {
         current.regs.gpr[0] = core::mem::take(&mut current.done).into();
         current.regs.pc += arch.syscall_len();
-    } else if let Wait::Closed { .. } = current.wait {
+    } else if let Wait::Closed = current.wait {
         // A fault before it made its call again: over, as there.
         current.regs.gpr[0] = (-EBADF) as u64;
         current.regs.pc += arch.syscall_len();
@@ -962,7 +962,7 @@ mod tests {
         SA_SIGINFO, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1,
         SIGUSR2,
     };
-    use rhizo_cell::threads::{Thread, Wait};
+    use rhizo_cell::threads::Wait;
 
     // AArch64 numbers.
     const RT_SIGACTION: u64 = 134;
@@ -1597,6 +1597,26 @@ mod tests {
         w.services.wanted = false;
         assert_eq!(piece(&mut w).0, LONG as i64);
         assert_eq!(w.cell.regs().pc, pc + 8);
+    }
+
+    /// Another thread unmaps the buffer between two pieces.
+    #[test]
+    fn signals_a_cut_call_loses_its_buffer() {
+        for pieces in [1, 3] {
+            let (mut w, me, other) = long_call(SIGUSR1);
+            let pc = w.cell.regs().pc;
+            for _ in 0..pieces {
+                assert_eq!(piece(&mut w).1, Outcome::Yield);
+            }
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(215, &[BUFFER, 0x12000]).0, 0, "munmap");
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(piece(&mut w).0, pieces * 16 * 1024, "the bytes given");
+            assert_eq!(w.cell.regs().pc, pc + 4);
+            assert_eq!(w.cell.threads.current().done, 0);
+            // Gone before its first byte.
+            assert_eq!(piece(&mut w), (-EFAULT, Outcome::Resume));
+        }
     }
 
     #[test]

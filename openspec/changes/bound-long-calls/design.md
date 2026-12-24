@@ -79,6 +79,15 @@ last it looks once:
 The second is needed as much as the first. The CPU the host runs on runs
 cells too, and there it claims nothing: it waits for the slice to end.
 
+**The bound.** One call holds its CPU for one budget (10 ms) and one piece
+after its first look, or for one piece once the host claims the cell. Calls
+that each end before their budget do not add up: a tick that comes during a
+call is pending, and taken on the way back to the cell, before the next call.
+Each of the two ticks that end a slice comes late by at most one such call.
+So a cell keeps its CPU for at most two ticks, two budgets and two pieces, 41
+ms, where one that computes keeps it for two ticks, 20 ms. Its domain is
+charged for all of it.
+
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
 Otherwise it goes on with the next piece. So a call that nobody waits for
@@ -194,7 +203,10 @@ the call.
 progress is only a count. (For the two on files, once a descriptor that is
 replaced ends the calls pending on it: D6.) Siblings make calls and take page faults between
 two pieces, so a thread that asks for seconds of random bytes no longer
-stops them for seconds.
+stops them for seconds. The thread gives up the CPU with the cell's lock
+free, its progress in its own record: other threads change anything they
+like, the buffer included. If they unmap it, the call ends with the bytes
+given so far.
 
 **Others wait:**
 
@@ -256,8 +268,12 @@ come first. Pending means waiting, or woken and not yet back in its call.
 - **The thread ends its call itself**, at its next entry to the kernel. The
   one that closes only marks it, before it closes: a woken thread may run on
   another CPU already, with its registers there. The cell lock puts the mark
-  and the call in an order. With `O_SYNC`, the call waits for the commit of
-  its bytes first.
+  and the call in an order.
+- **With `O_SYNC`**, a call that moved bytes waits for their commit before it
+  waits for room. If the close comes during that commit, the thread sleeps
+  on, and the call returns its count once the commit is durable. So no
+  count of bytes that a power loss would take back reaches the program, or
+  a handler. Every other pending call has durable bytes only.
 - **The mark outlives the other threads.** The one that closed may end
   before the marked one enters the kernel, and leave the cell with one
   thread: that thread looks at its mark all the same.
@@ -280,7 +296,7 @@ come first. Pending means waiting, or woken and not yet back in its call.
   to the scheduler makes all such calls again. A thread waiting for a disk
   is saved the same way: today it is saved as one that computes. So the rule
   holds after a load too, with no new format version. A call a close ended
-  is saved as over: its result set, or a wait for its commit.
+  is saved as over, its result set.
 - **`epoll_wait`** ends too when its own number is replaced: it could take
   events of another instance, and some events are given only once.
 - **`poll` and `select`** need nothing. They read their list again and may
