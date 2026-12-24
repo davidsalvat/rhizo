@@ -33,9 +33,9 @@ same file (a probe, not this change), x86_64 without KVM:
 | The first change in a copy | 19 / 31 / 41 us |
 | Smallest VM that loads `python` | 288 MiB; 256 MiB, the default, is refused |
 
-**Programs run from the images' files**, 41 commands, each with an empty
-environment. A start took 1 to 60 ms of the kernel's time once, 0.8 to 4 ms
-most times.
+**Programs run from the images' files**, 42 commands, each with an empty
+environment. A start took 0.8 to 5 ms of the kernel's time for most, and up to
+200 ms for some programs' first one.
 
 | | |
 |---|---|
