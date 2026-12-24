@@ -4468,7 +4468,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             // What a module held before it held wheels.
             let frozen = files.join("frozen.rhz");
             ok(&["save", &builder, &frozen.to_string_lossy()])?;
-            ok(&["kill", &builder])?;
+            // Nor is it a module: as a `rhizo` killed before it loads the
+            // module leaves it.
+            left_behind(&builder, "template", &ok)
+                .map_err(|e| fail(&e, "a cell left behind is listed and ends"))?;
             // The builder checks every wheel against its lockfile itself:
             // a cached file that changed fails the build.
             std::fs::write(&cached, b"not the pinned wheel")
@@ -5397,6 +5400,27 @@ fn cell_in(out: &str) -> Result<u32> {
     id.ok_or_else(|| format!("no cell in {out:?}"))
 }
 
+/// A cell that a killed `rhizo` left behind, in `state`, shows in `rhizo ps`,
+/// and `rhizo kill` ends it (change `warm-up-at-load`, design D4).
+fn left_behind(id: &str, state: &str, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    let row = || -> Result<String> {
+        let out = ok(&["ps"])?;
+        let row = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(id));
+        Ok(row.unwrap_or_default().to_string())
+    };
+    let before = row()?;
+    ok(&["kill", id])?;
+    let after = row()?;
+    if !before.contains(state) || !(after.is_empty() || after.contains("killed")) {
+        return Err(format!(
+            "cell {id}, {state}, showed as `{before}`, and once killed as `{after}`"
+        ));
+    }
+    Ok(())
+}
+
 /// Puts `wheel`, of project `rhizo-<name>`, in the package proxy's `cache`,
 /// and a lockfile that pins it in `files`: the lockfile's path.
 fn pinned_wheel(cache: &Path, files: &Path, name: &str, wheel: &[u8]) -> Result<PathBuf> {
@@ -5538,6 +5562,24 @@ fn failing_loads(
     let other_tree = format!("tree_digest = \"{}\"", "ab".repeat(32));
     let path = files.join("changed-1.0.rzmod");
     let path = path.to_string_lossy();
+    // A cell without a limit, which takes new memory all the time: no load
+    // may stop it.
+    let source = "import time\nn = 0\nwhile True:\n    held = b'x' * (1 << 20)\n    \
+                  n += 1\n    print('tick', n, flush=True)\n    time.sleep(0.05)\n";
+    let file = format!("/app/ticks.py={source}");
+    let ticks = [
+        "run",
+        "python",
+        "--detach",
+        "--file",
+        &file,
+        "--",
+        "/app/ticks.py",
+    ];
+    let other = cell_in(&ok(&ticks)?)?.to_string();
+    let its = std::cell::RefCell::new(String::new());
+    let mut other_output = Chat::start(rhizo, state, &["attach", &other], &its)?;
+    other_output.until("tick")?;
     // The cells that have not ended, and the memory free in MiB.
     let held = || -> Result<(String, f64)> {
         let out = ok(&["stats"])?;
@@ -5600,6 +5642,12 @@ fn failing_loads(
             ));
         }
     }
+    while other_output.lines.try_recv().is_ok() {}
+    other_output
+        .until("tick")
+        .map_err(|e| format!("a cell beside the loads stopped: {e}"))?;
+    left_behind(&other, "running", ok)?;
+    let (cells, _) = held()?;
     // `rhizo` killed while the packages are imported ends no cell itself: the
     // kernel does, soon after the deadline the load had.
     let text = manifest.replace(warm_up, "warm_up = \"rhizo_odd.hangs\"");
@@ -5676,7 +5724,10 @@ fn written_wheels(
         })?;
         write("import", b"")?;
         let after = output.until("warm")?;
-        ok(&["kill", &cell.to_string()])?;
+        // As a `rhizo` killed while it saves the cell leaves it.
+        let id = cell.to_string();
+        ok(&["suspend", &id])?;
+        left_behind(&id, "suspended", ok)?;
         Ok((before, after))
     };
     let (lock, wheel) = demo;
