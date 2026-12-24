@@ -36,7 +36,9 @@ enum When {
 }
 use When::{Always, Given, Has, Is, IsNot, Lacks, NotSelf};
 
-// What `libc` has no name for.
+// What `libc` has no name for, on one architecture or both. The numbers of
+// calls newer than Linux 5.0 are the same on both.
+const SYS_FCHMODAT2: c_long = 452;
 const F_SETSIG: c_int = 10;
 const F_SETOWN_EX: c_int = 15;
 const FIOSETOWN: u32 = 0x8901;
@@ -146,7 +148,7 @@ const REFUSED: &[(c_long, When)] = &[
     (libc::SYS_truncate, Always),
     (libc::SYS_fchmod, Always),
     (libc::SYS_fchmodat, Always),
-    (libc::SYS_fchmodat2, Always),
+    (SYS_FCHMODAT2, Always),
     (libc::SYS_fchown, Always),
     (libc::SYS_fchownat, Always),
     (libc::SYS_setxattr, Always),
@@ -647,6 +649,52 @@ pub mod tests {
                     .map(drop),
             ),
         ]
+    }
+
+    /// What `filter` answers to call `nr` of architecture `arch`, its
+    /// arguments zero: the few instructions it is made of, run here.
+    fn answer(filter: &[sock_filter], arch: u32, nr: u32) -> u32 {
+        let (mut at, mut value) = (0, 0);
+        loop {
+            let i = &filter[at];
+            at += 1;
+            let holds = match u32::from(i.code) {
+                0x20 => {
+                    value = [nr, arch].get(i.k as usize / 4).copied().unwrap_or(0);
+                    continue;
+                }
+                0x06 => return i.k,
+                0x15 => value == i.k,
+                0x35 => value >= i.k,
+                0x45 => value & i.k != 0,
+                other => panic!("instruction {other:#x}"),
+            };
+            at += usize::from(if holds { i.jt } else { i.jf });
+        }
+    }
+
+    /// Calls of another architecture, whose numbers mean other calls, end
+    /// the process, and so do those of `x32`, which says it is `x86_64`.
+    #[test]
+    fn calls_of_another_architecture_end_the_process() {
+        let filter = filter(MARK as u32);
+        let (read, socket) = (libc::SYS_read as u32, libc::SYS_socket as u32);
+        assert_eq!(answer(&filter, ARCH, read), libc::SECCOMP_RET_ALLOW);
+        assert_eq!(
+            answer(&filter, ARCH, socket),
+            libc::SECCOMP_RET_ERRNO | MARK as u32
+        );
+        // i386, Arm, and the one of the two that this is not.
+        for arch in [0x4000_0003, 0x4000_0028, 0xc000_003e, 0xc000_00b7] {
+            for nr in [read, socket] {
+                if arch != ARCH {
+                    assert_eq!(answer(&filter, arch, nr), libc::SECCOMP_RET_KILL_PROCESS);
+                }
+            }
+        }
+        for nr in [0x4000_0000, 0x4000_0000 | read, u32::MAX] {
+            assert_eq!(answer(&filter, ARCH, nr), libc::SECCOMP_RET_KILL_PROCESS);
+        }
     }
 
     /// Every entry of the table is refused, for its reason, and what a
