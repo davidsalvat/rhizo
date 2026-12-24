@@ -353,7 +353,12 @@ impl Arch {
 
     /// (number, arguments) from the saved registers.
     fn call(self, cell: &Cell) -> (u64, [u64; 6]) {
-        let r = &cell.regs().gpr;
+        self.call_in(cell.regs())
+    }
+
+    /// (number, arguments) from the registers `regs`.
+    fn call_in(self, regs: &rhizo_cell::Registers) -> (u64, [u64; 6]) {
+        let r = &regs.gpr;
         match self {
             Arch::Aarch64 => (r[8], [r[0], r[1], r[2], r[3], r[4], r[5]]),
             // gpr order: rax rbx rcx rdx rsi rdi rbp r8 r9 r10 ...
@@ -417,6 +422,26 @@ impl Arch {
     }
 }
 
+impl Sys {
+    /// Whether this call, which can wait and is made again then, takes
+    /// descriptor `fd` among its arguments `a`. `poll` and `select` are not
+    /// here: they move no bytes and take no event, and their answer is true
+    /// of the file the number names when they give it.
+    fn uses(self, a: [u64; 6], fd: u32) -> bool {
+        use Sys::*;
+        let named = |i: usize| a[i] as u32 == fd;
+        match self {
+            Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
+            | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64
+            | Fstat | Lseek | Ftruncate | Fsync | Fchmod | Fadvise64 | Openat | Mkdirat
+            | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat => named(0),
+            Renameat | Renameat2 => named(0) || named(2),
+            Mmap => named(4) && a[3] & MAP_ANONYMOUS == 0,
+            _ => false,
+        }
+    }
+}
+
 /// What the kernel provides to system calls besides memory. Its `Console`
 /// is the cell's standard output and error.
 pub trait Services: Console {
@@ -430,14 +455,17 @@ pub trait Services: Console {
     fn random(&mut self, out: &mut [u8]);
     /// Whether the cell may take `bytes` more memory (pages, or kernel-held
     /// data such as file blocks, names and thread records) without eating
-    /// into the memory the kernel keeps for itself.
-    fn can_store(&mut self, bytes: u64) -> bool;
+    /// into the memory the kernel keeps for itself; a cell without a memory
+    /// limit would then hold `holds` frames, and may have to leave more free
+    /// (design D2 of `finite-default-limits`). 0 for one with a limit.
+    fn can_store(&mut self, bytes: u64, holds: u64) -> bool;
     /// Sets memory aside for a copy the cell is about to make, until
     /// [`release`](Self::release): `bytes`, if the cell may take them
     /// ([`can_store`](Self::can_store)), asked and held at once, so that no
     /// other CPU is told yes for the same memory, and `counted` more, which
     /// its memory limit has set aside for it and the caller counts next.
-    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool;
+    /// `holds` as in [`can_store`](Self::can_store).
+    fn set_aside(&mut self, bytes: u64, counted: u64, holds: u64) -> bool;
     /// The copy is made, or not: what is still [set
     /// aside](Self::set_aside) for it, if anything, goes back.
     fn release(&mut self);
@@ -673,11 +701,20 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// reservation holds, make its file names, file data, sockets and
     /// threads fail (finding S30 in `docs/security.md`).
     fn has_counted(&mut self, bytes: u64) -> bool {
-        if self.reserved() {
-            self.services.make_room();
-            return true;
+        match self.frames.metered() {
+            Some((_, limit)) if limit < Quota::NONE.frames() => {
+                self.services.make_room();
+                true
+            }
+            open => self
+                .services
+                .can_store(bytes, open.map_or(0, |(used, _)| used)),
         }
-        self.services.can_store(bytes)
+    }
+
+    /// Frames counted for the cell.
+    fn holds(&self) -> u64 {
+        self.frames.metered().map_or(0, |(used, _)| used)
     }
 
     /// Whether the cell has a memory limit, so is in a reserved domain.
@@ -691,8 +728,11 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = self.limit_left().unwrap_or(0);
-        bytes <= room || self.services.can_store(bytes - room)
+        let (room, holds) = match self.limit_left() {
+            Some(room) => (room, 0),
+            None => (0, self.holds() + bytes.div_ceil(FRAME_SIZE)),
+        };
+        bytes <= room || self.services.can_store(bytes - room, holds)
     }
 
     /// Bytes the cell's memory limit leaves it, set aside for it; `None`
@@ -712,14 +752,14 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// leaves, which a longer block `list` of its own file may take: only
     /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
-        let own = match self.limit_left() {
-            Some(left) => (counted + list.min(left)).min(bytes),
-            None => 0,
+        let (own, holds) = match self.limit_left() {
+            Some(left) => ((counted + list.min(left)).min(bytes), 0),
+            None => (0, self.holds() + counted.div_ceil(FRAME_SIZE)),
         };
         if own > 0 {
             self.services.make_room();
         }
-        if bytes > 0 && !self.services.set_aside(bytes - own, own) {
+        if bytes > 0 && !self.services.set_aside(bytes - own, own, holds) {
             return false;
         }
         let charged = self.frames.charge(counted);
@@ -998,7 +1038,16 @@ impl Abi {
         // Only another thread of the cell can wait for its pipes, event
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
-        let fs_seen = (cell.threads.len() > 1).then(|| cx.fs.changes());
+        let fs_seen = if cell.threads.look() {
+            let t = cell.threads.current_mut();
+            if let Wait::Closed { mount } = t.wait {
+                return Self::end_closed(cell, cx, mount);
+            }
+            t.wait = Wait::Ready;
+            Some(cx.fs.changes())
+        } else {
+            None
+        };
         #[cfg(debug_assertions)]
         let tables = cx.fs.tables();
         let result = match self.arch.decode(nr) {
@@ -1246,7 +1295,10 @@ impl Abi {
             }
             Some(Sys::Openat) => files::openat(cx, self.arch, cell, a[0], a[1], a[2]),
             Some(Sys::Open) => files::openat(cx, self.arch, cell, AT_FDCWD, a[0], a[1]),
-            Some(Sys::Close) => files::close(cx, a[0]),
+            Some(Sys::Close) => {
+                self.replaced(cell, cx, a[0]);
+                files::close(cx, a[0])
+            }
             Some(Sys::Read) => files::read(cx, cell.threads.current_mut(), a[0], a[1], a[2], None),
             Some(Sys::Pread) => match a[3] as i64 {
                 at if at < 0 => -EINVAL,
@@ -1279,9 +1331,18 @@ impl Abi {
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
             Some(Sys::Dup2) => match cx.fs.kind(a[0] as u32) {
                 Ok(_) if a[0] as u32 == a[1] as u32 => (a[1] as u32).into(),
-                _ => files::dup(cx, a[0], a[1], true, false),
+                Ok(_) => {
+                    self.replaced(cell, cx, a[1]);
+                    files::dup(cx, a[0], a[1], true, false)
+                }
+                Err(e) => files::err(e),
             },
-            Some(Sys::Dup3) => files::dup3(cx, a[0], a[1], a[2]),
+            Some(Sys::Dup3) => {
+                if files::can_dup3(cx, a[0], a[1], a[2]) {
+                    self.replaced(cell, cx, a[1]);
+                }
+                files::dup3(cx, a[0], a[1], a[2])
+            }
             Some(Sys::Fcntl) => files::fcntl(cx, a[0], a[1], a[2]),
             Some(Sys::Faccessat) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Faccessat2) => files::faccessat(cx, a[0], a[1], a[2]),
@@ -1368,6 +1429,100 @@ impl Abi {
         Outcome::Block
     }
 
+    /// The calling thread closes descriptor `fd`, or puts another file in its
+    /// place: calls other threads make again on it are over, as those would
+    /// look the number up again (design D6 of `bound-long-calls`).
+    #[inline(always)]
+    fn replaced<F, M, T, A, S: Services>(
+        &self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        fd: u64,
+    ) {
+        if cell.threads.len() > 1 {
+            self.end_calls_on(cell, cx, fd as u32);
+        }
+    }
+
+    /// [`replaced`](Self::replaced) in a cell with other threads. One that
+    /// was woken may run on another CPU already, its registers there: each
+    /// is told, and ends its call itself ([`end_closed`](Self::end_closed)).
+    #[cold]
+    #[inline(never)]
+    fn end_calls_on<F, M, T, A, S: Services>(
+        &self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        fd: u32,
+    ) {
+        if cx.fs.kind(fd).is_err() {
+            return;
+        }
+        let me = cell.threads.current().tid;
+        for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
+            let again = match t.wait {
+                Wait::Again | Wait::Io { .. } | Wait::Volume => true,
+                Wait::Commit { .. } => t.done != 0,
+                _ => false,
+            };
+            let (nr, a) = self.arch.call_in(&t.regs);
+            if !again || !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
+                continue;
+            }
+            // What it wrote with `O_SYNC` is durable when it returns.
+            let mount = match cx.fs.syncs(fd, files::O_DSYNC as u32) && t.done != 0 {
+                true => match cx.fs.sync(fd) {
+                    Ok(commit) => commit.map(|(mount, _)| mount),
+                    Err(_) => Some(u32::MAX), // none: `EIO`
+                },
+                false => None,
+            };
+            t.wait = Wait::Closed { mount };
+        }
+    }
+
+    /// The calling thread makes a call again whose descriptor another thread
+    /// closed or replaced: it ends with the count of the bytes it moved,
+    /// durable on `mount` if one is given, or with `EBADF`.
+    #[cold]
+    #[inline(never)]
+    fn end_closed<F, M, T, A, S: Services>(
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        mount: Option<u32>,
+    ) -> Outcome {
+        cell.threads.looked();
+        let t = cell.threads.current_mut();
+        let mut result = match core::mem::take(&mut t.done) {
+            0 => -EBADF,
+            moved => moved.into(),
+        };
+        if let Some(mount) = mount {
+            match cx
+                .fs
+                .sync_again(cx.fs.mount_point_of(mount).unwrap_or(u32::MAX))
+            {
+                Ok((mount, number)) => {
+                    t.wait = Wait::Commit {
+                        result,
+                        mount,
+                        number,
+                    };
+                    cx.services.disk_wanted(cx.fs);
+                    return Outcome::Block;
+                }
+                Err(e) => result = files::err(e),
+            }
+        }
+        t.regs.gpr[0] = result as u64;
+        signals::waits::mask_back(cell, result);
+        // One that came meanwhile waited for the call to end.
+        match cell.signals {
+            Some(_) => Outcome::Signal,
+            None => Outcome::Resume,
+        }
+    }
+
     /// The disk answered requests of volumes `cell` has, or one of its views
     /// was revoked: threads waiting for a block make their calls again, and
     /// the calls whose commit is durable, or never will be (`EIO`), end
@@ -1378,25 +1533,28 @@ impl Abi {
         let mut woken = false;
         for t in cell.threads.iter_mut() {
             match t.wait {
-                Wait::Volume => {}
+                Wait::Volume => t.wait = Wait::Again,
                 Wait::Commit {
                     result,
                     mount,
                     number,
                 } => match fs.is_durable(mount, number) {
                     Ok(false) => continue,
-                    Ok(true) if t.done != 0 => {}
-                    Ok(true) => t.regs.gpr[0] = result as u64,
+                    Ok(true) if t.done != 0 => t.wait = Wait::Again,
+                    Ok(true) => {
+                        t.regs.gpr[0] = result as u64;
+                        t.wait = Wait::Ready;
+                    }
                     Err(e) => {
                         if core::mem::take(&mut t.done) != 0 {
                             t.regs.pc += self.arch.syscall_len();
                         }
                         t.regs.gpr[0] = files::err(e) as u64;
+                        t.wait = Wait::Ready;
                     }
                 },
                 _ => continue,
             }
-            t.wait = Wait::Ready;
             woken = true;
         }
         woken

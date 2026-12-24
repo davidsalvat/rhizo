@@ -357,6 +357,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         control: true,
         broker: None,
         vsock: None,
+        leave_free: false,
     }
 }
 

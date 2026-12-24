@@ -18,7 +18,7 @@ const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
 const O_CLOEXEC: u64 = 0x8_0000;
 const O_NONBLOCK: u64 = 0x800;
-const O_DSYNC: u64 = 0x1000;
+pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
 const O_SYNC: u64 = 0x10_1000;
 const PATH_MAX: usize = 4096;
@@ -631,6 +631,16 @@ pub(crate) fn dup<F, M, T, A: Frames, S: Services>(
         Ok(new) => new as i64,
         Err(e) => err(e),
     }
+}
+
+/// Whether [`dup3`] with these arguments puts a file in place of `new`.
+pub(crate) fn can_dup3<F, M, T, A, S>(
+    cx: &Context<'_, F, M, T, A, S>,
+    old: u64,
+    new: u64,
+    flags: u64,
+) -> bool {
+    old != new && flags & !O_CLOEXEC == 0 && cx.fs.kind(old as u32).is_ok()
 }
 
 pub(crate) fn dup3<F, M, T, A: Frames, S: Services>(

@@ -384,6 +384,9 @@ pub struct RunOptions {
     pub broker: Option<&'static Path>,
     /// A virtio socket device, for a control kernel's frames.
     pub vsock: Option<Vsock>,
+    /// Cells without a memory limit leave memory free (`leave-free`), as
+    /// `rhizo up` has them: what is measured is what runs.
+    pub leave_free: bool,
 }
 
 /// A virtio socket device and how the host reaches it (change
@@ -470,15 +473,16 @@ fn vhost_vsock_usable() -> bool {
 /// The console and exit options of a Rhizo kernel on `vmm`.
 fn rhizo_args(vmm: Vmm, kvm: bool, opts: &RunOptions) -> String {
     let args = vmm.rhizo_cmdline(kvm);
-    let mut args = if opts.control {
-        args.replace("console=e9", "console=serial")
-    } else {
-        args.to_string()
+    let args = match opts.control {
+        true => args.replace("console=e9", "console=serial"),
+        false => args.to_string(),
     };
-    if opts.clear_buffers {
-        args += " clear-buffers";
-    }
-    args
+    let clear = if opts.clear_buffers {
+        " clear-buffers"
+    } else {
+        ""
+    };
+    args + if opts.leave_free { " leave-free" } else { "" } + clear
 }
 
 /// The `shard=I/N` and `selfcheck=NAME` options for a Rhizo command line,

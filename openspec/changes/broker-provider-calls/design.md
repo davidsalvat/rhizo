@@ -95,10 +95,20 @@ They are the tests of tasks 1.2 and 1.3.
 - Calls past either bound wait, and a free place goes to the waiting
   domains in turn, each one's calls in order. One domain never fills it.
   Four domains together can; a fifth then waits for a call to end.
-- **A call has 120 s in all.** Today 120 s is the limit of each read, with
-  none for the connection or the writes, so a provider that sends a byte a
-  minute holds its place for ever. The time a call waits for a place does
-  not count.
+  - One engine's calls or many's: hosted models share the 64.
+  - `llama`'s one place goes to the domains in turn too.
+  - A session's own next request waits for its domain's turn like any
+    other, and does not take the place its call leaves.
+- **A call has 120 s in all.** Before, 120 s was the limit of each read,
+  with none for the connection or the writes, so a provider that sent a
+  byte a minute held its place for ever. The time a call waits for a place
+  does not count. `llama`'s check of its server counts in the call that
+  needs it. An answer of more than 16 MiB is one the broker cannot read.
+- **A kernel that takes no replies holds up its own only.** One answer may
+  let another VM's session go on, so one step may have replies for two
+  connections: each gets its own write. A write has 10 s for each MiB;
+  then the connection ends, and its sessions with it. Without a limit
+  every call that ends would leave one more thread waiting to write.
 - If the host cannot start a thread, that request fails as in D4.
 
 ## D4. What an error ends
