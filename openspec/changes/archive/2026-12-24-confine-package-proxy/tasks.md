@@ -19,6 +19,6 @@
 - [x] 1.5 The refusal without Landlock and `--proxy-can-change-my-files`. Verify:
   host tests with what the kernel answers given; the flag shows in the output
   and in the audit log, and seccomp still refuses
-- [ ] 1.6 The control step builds through the confined proxy on both
+- [x] 1.6 The control step builds through the confined proxy on both
   architectures. Verify: CI, where the audit log says that the files were
   confined; what starting the proxy takes before and after in the pull request

@@ -261,6 +261,12 @@ Commands:
                              5.13): a proxy that a package or the index takes
                              over could read and change your files, and so
                              run commands as you
+  module review <file> [--files]
+                             What a module file holds, checked: its
+                             manifest, lockfile and wheels, or the memory
+                             of an older one; --files: also what its wheels
+                             install, in a cell of the running VM that
+                             imports nothing
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
