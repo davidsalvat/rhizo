@@ -368,9 +368,10 @@ pub fn release_aside() {
     RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
 }
 
-/// The kernel heap took `count` frames, with the allocator's lock held:
-/// those set aside for the copy this CPU is making are no longer counted
-/// twice, taken and set aside.
+/// The kernel heap took `count` frames: those set aside for the copy this
+/// CPU is making are no longer counted twice, taken and set aside. Called
+/// with the allocator's lock held, or once they are taken: until then
+/// others see less memory than there is, never more.
 #[cfg(feature = "cells")]
 pub fn heap_took(count: usize) {
     let aside = &ASIDE[cpu::index()];

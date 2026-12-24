@@ -8,17 +8,18 @@ proposal gives; the pull request shows both results.
 - [x] 1.1 `rhizo-fs`: the checks of D1 for tables, inodes and objects, `owed` (D2), one walk to create and the last name dropped without a copy (D4). Verify `cargo test -p rhizo-fs` with a property test: over random operations on forks, every copy was asked for first, a refused operation leaves the tree as it was, and what a cell counts never passes what it holds
 - [x] 1.2 `rhizo-abi`: calls ask, give the room and run again; `ENOMEM` and `ENOSPC` as in D1, the memory granted set aside until the operation is over. Verify `cargo test -p rhizo-abi` with a kernel that refuses: every call number on a cell that shares its tables leaves them shared, and `openat`, `mkdirat`, `unlinkat`, `renameat2`, `write`, `ftruncate`, `close`, `dup2`, `bind`, `epoll_ctl` and a pipe
 - [x] 1.3 In-kernel `copies_of_names_cannot_fill_kernel_memory`: 200 forks of a cell with 4,095 names of 255 bytes each remove one; none panics the kernel and every frame comes back. Verify `cargo xtask test --only ktest` on both architectures
-- [ ] 1.4 In-kernel, on 4 CPUs: copies that change a large directory at once leave the kernel's reserve untouched, and a copy with no memory left ends and gives everything back. Verify `cargo xtask test --only ktest-smp` on both architectures
-- [ ] 1.5 `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold, and the table of D4 again with the final code, the tables' check and the counting included; open, create and unlink do not rise
+- [x] 1.4 In-kernel, on 4 CPUs: copies that change a large directory at once leave the kernel's reserve untouched, and a copy with no memory left ends and gives everything back. Verify `cargo xtask test --only ktest-smp` on both architectures
+- [x] 1.5 `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold, and the table of D4 again with the final code, the tables' check and the counting included; open, create and unlink do not rise
 
 - [x] 1.6 A cell's tables are counted for it, and what its limit has set aside covers them (D2). Verify in-kernel `a_reserved_cell_changes_shared_files_beside_a_hog`, a limited cell beside the copies of 1.3, and `reserved_probe_beside_an_unlimited_hog`, on 1 and 4 CPUs on both architectures
 - [x] 1.7 A restored cell's tables count once (D2). Verify the host test `restored_tables_are_counted_once` and in-kernel `tables_count_once_after_a_resume` on both architectures
 
 ## 2. The host and live views
 
-- [ ] 2.1 The host's operations ask (D3). Verify an in-kernel test that puts a file and a handle into copies until refused, on both architectures
+- [ ] 2.1 The host's operations ask, limits wait for a cell's own tables, and a fork's memory is set aside before its copies are made (D3). Verify the host tests `copies_are_asked_for` with the host's operations among the cells', `limits_of_a_copy_wait_for_its_own_tables` and `a_copys_cost_covers_its_handles`, and in-kernel `the_hosts_changes_to_copies_ask_for_memory` and `copies_with_handles_ask_for_their_tables` on both architectures
 - [ ] 2.2 A source's own copies (a directory, a block list, a pipe) are counted for it while a copy of it holds the old ones, or left to D7 of `count-inherited-memory`, whichever is in main first. Verify an in-kernel test of a limited source, forked, beside a cell that took every frame it could
 - [ ] 2.3 A live view's tables and directories (D3). Verify a host test with a lock that fails if memory is asked for while it is held, and an in-kernel test of copies that end while a view is shared, on both architectures
+- [ ] 2.5 Names not counted yet survive a resume in place: `Fs::uncounted` and `Fs::set_uncounted`. Verify the host test `restored_names_stay_uncounted`; `count-inherited-memory` calls them
 - [ ] 2.4 The slot of each block in a file's list counts for the cell (D2). Verify a host test that what a cell counts covers its lists' capacity, and `cargo xtask bench --icount-only`
 
 ## 3. Cheaper copies

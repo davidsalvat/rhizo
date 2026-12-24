@@ -1080,6 +1080,7 @@ impl Tables {
         if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
+        self.may_change(&[dir])?;
         if there.is_some() {
             self.unasked(|t| t.unlink(None, at, true))?;
         }

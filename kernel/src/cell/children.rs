@@ -158,7 +158,7 @@ impl Host {
                 return Err(ENOMEM);
             }
         }
-        let gone = child.fs.rhizo_clear();
+        let gone = change(child, |l| l.fs.rhizo_clear()).map_err(fs_errno)?;
         with_net(|net| {
             for k in gone {
                 if let Kept::Socket(h) = k {
@@ -196,7 +196,9 @@ impl Host {
         let (output, echo) = self
             .with_live(by, |l| (l.output.is_some(), l.echo))
             .ok_or(ENOENT)?;
+        let aside = hold_for_sockets(&fs, 1).ok_or(ENOMEM)?;
         let mut child = self.child_of(cell, fs, wx, output, echo).ok_or(ENOMEM)?;
+        drop(aside);
         child.expire_timers();
         Ok(child)
     }
@@ -227,13 +229,21 @@ impl Host {
             // It sees what its parent sees of the CPU (design D2 of
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
-            let files = fork_files(parent.fs.clone(), id);
+            // Without memory for its files it gets none, and ends below.
+            let files =
+                hold_for_sockets(&parent.fs, 1).map(|_held| fork_files(parent.fs.clone(), id));
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
         self.requeue(parent, wake);
         let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
-        Ok(self.new_live(cell, output, echo, files, 0))
+        let refused = files.is_none();
+        let live = self.new_live(cell, output, echo, files.unwrap_or_default(), 0);
+        if refused {
+            self.discard(&live);
+            return Err(ENOMEM);
+        }
+        Ok(live)
     }
 
     /// Gives `child`, entered under `by` and not yet run, the handles
@@ -322,7 +332,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Cell(by), Object::Cell(id), ask)
         });
         let entry = control.map_err(cap_errno).and_then(|g| {
-            match self.with_live(by, |l| {
+            match self.change_files(by, |l| {
                 l.fs.rhizo_put(Place::Cell(name.as_bytes()), Kept::Grant(g))
             }) {
                 Some(Ok(())) => Ok(()),
@@ -364,7 +374,7 @@ impl Host {
 /// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes
 /// with the child if that fails.
 pub(super) fn put(child: &mut Live, (place, kept): (Place<'_>, Kept)) -> Result<(), u16> {
-    match child.fs.rhizo_put(place, kept) {
+    match change(child, |l| l.fs.rhizo_put(place, kept)) {
         Ok(()) => Ok(()),
         Err(e) => {
             if let Kept::Socket(h) = kept {

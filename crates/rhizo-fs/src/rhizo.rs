@@ -291,6 +291,7 @@ impl Tables {
         if bad {
             return Err(Error::Invalid);
         }
+        self.may_change_rhizo(sub)?;
         self.rhizo_dir()?;
         let rhizo = self.rhizo.expect("made above");
         let dir = match sub {
@@ -326,6 +327,20 @@ impl Tables {
         added
     }
 
+    /// Whether an entry can be put in subdirectory `sub` of `/run/rhizo`, or
+    /// in `/run/rhizo` itself: every directory there is on the way to it is
+    /// asked for at once.
+    fn may_change_rhizo(&mut self, sub: Option<&[u8]>) -> Result<()> {
+        let next = |dir, name| self.step(dir, name).unwrap_or(dir);
+        let (root, run) = match self.rhizo {
+            Some(rhizo) => (rhizo, rhizo),
+            None => (ROOT, next(ROOT, &b"run"[..])),
+        };
+        let rhizo = self.rhizo.unwrap_or_else(|| next(run, b"rhizo"));
+        let dir = sub.map_or(rhizo, |sub| next(rhizo, sub));
+        self.may_change(&[root, run, rhizo, dir])
+    }
+
     /// The kernel takes the entry at `place` away (its handle was revoked
     /// or moved); returns what it held, which the caller now holds
     /// (nothing is handed to [`take_released`](Self::take_released) or
@@ -337,6 +352,7 @@ impl Tables {
             None => rhizo,
             Some(sub) => self.step(rhizo, sub)?,
         };
+        self.may_change(&[rhizo, dir])?;
         let (released, dropped) = (self.released.len(), self.dropped.len());
         let kept = self.remove_kept(dir, name).ok_or(Error::NotFound)?;
         self.released.truncate(released);
@@ -347,12 +363,14 @@ impl Tables {
     /// The kernel takes away every handle entry, those of `chan/`,
     /// `cell/` and `accel/`, `kernel` and `approvals` (a copy that holds only the handles it is given
     /// next, design D13 of `add-cell-hierarchy`); returns what they held,
-    /// which the caller now holds.
-    pub fn rhizo_clear(&mut self) -> Vec<Kept> {
+    /// which the caller now holds. `NoMemory`, with nothing taken, without
+    /// room for the directories it shares.
+    pub fn rhizo_clear(&mut self) -> Result<Vec<Kept>> {
         let mut out = Vec::new();
         let Some(rhizo) = self.rhizo else {
-            return out;
+            return Ok(out);
         };
+        self.may_change(&self.rhizo_dirs(rhizo))?;
         for sub in [&b"chan"[..], b"cell", b"accel"] {
             let names: Vec<Vec<u8>> = match self.step(rhizo, sub).map(|d| &self.inode(d).node) {
                 Ok(Node::Dir { entries, .. }) => entries.keys().cloned().collect(),
@@ -369,7 +387,24 @@ impl Tables {
         }
         out.extend(self.rhizo_take(Place::Kernel).ok());
         out.extend(self.rhizo_take(Place::Approvals).ok());
-        out
+        Ok(out)
+    }
+
+    /// `/run/rhizo`, `rhizo`, and those of its subdirectories there are.
+    fn rhizo_dirs(&self, rhizo: Ino) -> [Ino; 4] {
+        let sub = |name: &[u8]| self.step(rhizo, name).unwrap_or(rhizo);
+        [rhizo, sub(b"chan"), sub(b"cell"), sub(b"accel")]
+    }
+
+    /// Bytes a copy of these files copies if the kernel changes its sockets
+    /// and its `/run/rhizo` before it runs: the tables and those directories.
+    pub fn rhizo_cost(&self) -> u64 {
+        let dirs = self.rhizo.map(|r| self.rhizo_dirs(r)).unwrap_or_default();
+        let names = |(at, i): (usize, &Ino)| match &self.inode(*i).node {
+            Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::names_of(entries),
+            _ => 0,
+        };
+        self.size() + dirs.iter().enumerate().map(names).sum::<u64>()
     }
 
     /// What the `/run/rhizo` entry `path` stands for, to open or connect

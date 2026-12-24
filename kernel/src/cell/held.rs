@@ -160,10 +160,9 @@ impl Host {
                         && r.label == label
                         && r.park == Some((boot, key(net, g, origin, rights)))
                 });
-                let put = named
-                    && fs
-                        .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g))
-                        .is_ok();
+                // Its files were just decoded, with room for a copy of them.
+                let place = Place::Cell(label.as_bytes());
+                let put = named && fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g))).is_ok();
                 if !put && grants.unlink(id, g).is_ok() {
                     net.forget_grant(g);
                 }
@@ -200,7 +199,8 @@ impl Host {
     /// a new channel of the copy's with the messages of the source's, held
     /// as a session under the same handle and forked at the broker; past
     /// the handle's `accel.sessions` it stays reset in the copy. Called
-    /// only once cells have handles, off the path of copies without them.
+    /// only once cells have handles, off the path of copies without them,
+    /// with the memory for the copies' own tables held ([`hold_for_handles`]).
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
@@ -252,12 +252,13 @@ impl Host {
                 // Its copy of the kernel endpoint reads as reset; a new
                 // one takes its place below.
                 if kernel != 0
-                    && let Ok(Kept::Socket(s)) = copy.fs.rhizo_take(Place::Kernel)
+                    && let Ok(Kept::Socket(s)) = copy.fs.unasked(|t| t.rhizo_take(Place::Kernel))
                 {
                     net.release(s);
                 }
                 for label in &held {
-                    let _ = copy.fs.rhizo_take(Place::Cell(label.as_bytes()));
+                    let place = Place::Cell(label.as_bytes());
+                    let _ = copy.fs.unasked(|t| t.rhizo_take(place));
                 }
                 for &(_, _, g) in made.iter().filter(|m| m.1 == id) {
                     // Views are its files' mounts already, no entry.
@@ -268,9 +269,8 @@ impl Host {
                         continue;
                     };
                     let label = x.label().clone();
-                    let _ = copy
-                        .fs
-                        .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g));
+                    let place = Place::Cell(label.as_bytes());
+                    let _ = copy.fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g)));
                 }
                 if viewless {
                     copy.fs = private_files(&copy.fs);
@@ -382,7 +382,8 @@ impl Host {
             let Ok((g, s)) = self.kernel_end(copy.cell.id, kernel) else {
                 continue;
             };
-            if copy.fs.rhizo_put(Place::Kernel, Kept::Socket(s)).is_err() {
+            let put = |t: &mut rhizo_fs::Tables| t.rhizo_put(Place::Kernel, Kept::Socket(s));
+            if copy.fs.unasked(put).is_err() {
                 self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &[(g, s)]));
             }
         }

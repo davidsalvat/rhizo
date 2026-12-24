@@ -476,7 +476,11 @@ impl Host {
             wake,
             limited,
         } = self.copies(id, n, true)?;
-        if !self.enter_copies(id, &mut children) {
+        let aside = match any_handles() {
+            true => hold_for_handles(&children),
+            false => Some(Aside::NONE),
+        };
+        if aside.is_none() || !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
             for child in &children {
                 self.discard(child);
@@ -489,6 +493,7 @@ impl Host {
         if any_handles() {
             self.copy_handles(id, &ends, &mut children);
         }
+        drop(aside);
         let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
         // Copies have their source's egress policy (design D7).
         self.enter_networks(ids.iter().copied());
@@ -528,9 +533,12 @@ impl Host {
             true => parent.fs.sockets().collect(),
             false => Vec::new(),
         };
+        // Each copy names its own sockets in tables of its own (design D3 of
+        // `bound-file-copies`).
+        let aside = hold_for_sockets(&parent.fs, n);
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
-            if !may_copy(&parent.cell) {
+            if aside.is_none() || !may_copy(&parent.cell) {
                 break;
             }
             let Some(child) = self.child_of(
@@ -544,6 +552,7 @@ impl Host {
             };
             children.push(child);
         }
+        drop(aside);
         // The parent lost write access to everything it shares: drop what its
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
@@ -810,10 +819,16 @@ impl Host {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
+        let aside = hold_for_sockets(&fs, 1)?;
         let mut child = self.child_of(cell, fs, wx, capture, echo)?;
+        drop(aside);
         child.expire_timers();
         let mut copies = [child];
-        if !self.enter_copies(id, &mut copies) {
+        let aside = match any_handles() {
+            true => hold_for_handles(&copies),
+            false => Some(Aside::NONE),
+        };
+        if aside.is_none() || !self.enter_copies(id, &mut copies) {
             self.discard(&copies[0]);
             return None;
         }
@@ -823,6 +838,7 @@ impl Host {
         if any_handles() {
             self.copy_handles(id, &ends, &mut copies);
         }
+        drop(aside);
         let [child] = copies;
         let child_id = child.cell.id;
         self.resume_deadline(child_id);
