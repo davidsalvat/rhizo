@@ -4712,6 +4712,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "`/fork 2` makes two branches",
                 "`forked cell N into [A, B]`",
             )?;
+            // More than the VM has: the conversation goes on, as the steps
+            // below show.
+            let said = first.send("/fork 8", "[rhizo] forked");
+            must(
+                said.as_ref().is_err_and(|e| {
+                    e.contains("8 children need 512 MiB, 64 each, and ")
+                        && e.contains(" are left: make fewer branches")
+                        && e.contains("`rhizo up --memory`")
+                }),
+                &format!("a `/fork` that does not fit says what it needs (it said: {said:?})"),
+                "`8 children need 512 MiB, 64 each, and N are left: make fewer branches, ...`",
+            )?;
             let listed = step(&mut first, "/branches", "[rhizo] 3 branches")?;
             must(
                 listed.matches(" running").count() == 3,

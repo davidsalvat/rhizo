@@ -559,7 +559,7 @@ impl Server {
                         self.host.fork(cell, n as usize)
                     }
                 }
-                .ok_or((Error::NoMemory, String::from("the children do not fit")))?;
+                .ok_or_else(|| (Error::NoMemory, self.no_room(target, n)))?;
                 if let (Some((parent, spec)), Some(template)) = (to, template) {
                     // Each copy keeps a number unlike its template's.
                     let skip = self.host.tree().get(template).map_or(0, |n| n.pid());
@@ -1016,6 +1016,27 @@ impl Server {
                 ),
             )),
             Err(cell::Refused::NoTemplate) => refuse(Error::NoCell),
+        }
+    }
+
+    /// Why `n` copies of `target` were refused: the memory their limits
+    /// reserve and what is left, if that is what they do not fit in.
+    fn no_room(&self, target: u32, n: u32) -> String {
+        let one = self
+            .at(target)
+            .and_then(|e| self.host.tree().get(e.cell))
+            .filter(|cell| cell.is_root())
+            .map_or(0, |cell| cell.limits().reservation().memory);
+        let left = memory::free_for_cells() * FRAME_SIZE;
+        let all = one.saturating_mul(n.into());
+        match all > left {
+            true => format!(
+                "{n} children need {} MiB, {} each, and {} are left",
+                all.div_ceil(1 << 20),
+                one.div_ceil(1 << 20),
+                left >> 20
+            ),
+            false => String::from("the children do not fit"),
         }
     }
 
