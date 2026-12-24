@@ -48,4 +48,4 @@ run, waiting for its lock, and finding what it waits for next.
 
 #### Scenario: A timer no thread runs for
 - **WHEN** a cell with a CPU quota ignores `SIGALRM`, asks for it every microsecond and has every thread in `pause`, two threads or 201, on one CPU and on four
-- **THEN** its quota counts at least half of the CPU time the scheduler charges its domain with two threads, and nine tenths with 201
+- **THEN** its quota counts all the CPU time the scheduler charges its domain but at most a fiftieth of a time slice per slice, and with 201 threads at least nine tenths of it

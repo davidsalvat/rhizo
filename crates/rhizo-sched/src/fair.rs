@@ -307,6 +307,9 @@ struct Dom {
     /// The CPU time charged to it, exactly (in-kernel tests).
     #[cfg(any(test, feature = "ktest"))]
     charged: u64,
+    /// The slices that made it up.
+    #[cfg(any(test, feature = "ktest"))]
+    slices: u64,
 }
 
 /// A capped node: its budget per period and what it used in the current
@@ -803,6 +806,13 @@ impl Fair {
         Some(self.domains[at].charged)
     }
 
+    /// The slices charged so far to `domain`.
+    #[cfg(any(test, feature = "ktest"))]
+    pub fn domain_slices(&self, domain: u32) -> Option<u64> {
+        let at = self.domains.binary_search_by_key(&domain, |d| d.id).ok()?;
+        Some(self.domains[at].slices)
+    }
+
     /// The longest slice charged so far (in-kernel tests bound by it what
     /// runs past a cap).
     #[cfg(any(test, feature = "ktest"))]
@@ -998,6 +1008,7 @@ impl Fair {
             #[cfg(any(test, feature = "ktest"))]
             {
                 d.charged += ns;
+                d.slices += 1;
             }
         }
     }
@@ -1075,6 +1086,8 @@ impl Fair {
                     stamp: 0,
                     #[cfg(any(test, feature = "ktest"))]
                     charged: 0,
+                    #[cfg(any(test, feature = "ktest"))]
+                    slices: 0,
                 };
                 self.domains.insert(at, dom);
                 self.dirty = true;

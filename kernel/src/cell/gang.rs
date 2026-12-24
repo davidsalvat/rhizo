@@ -16,7 +16,9 @@ pub(super) struct Gang {
     /// Whether its CPU profile hides features (design D3 of
     /// `add-cpu-profile`): `CPUID` faults on the CPUs running it.
     hides: bool,
-    /// Its CPU time counts against a quota.
+    /// Its CPU time counts against a quota: the same for as long as the gang
+    /// lasts, as a quota only changes in a cell every CPU gave back
+    /// (`Host::with_live`, checked in [`leave_gang`]).
     counted: bool,
     /// [`Live::clean`], read as CPUs enter the cell's code.
     clean: AtomicU32,
@@ -644,10 +646,16 @@ fn leave_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
     // last CPU counted in `Shared::gangs` for it: removed from there under
     // the lock, no other CPU can reach it any more.
     let gang = unsafe { Box::from_raw(ptr.0.as_ptr()) };
-    let Gang { cell, clean, .. } = *gang;
+    let Gang {
+        cell,
+        clean,
+        counted,
+        ..
+    } = *gang;
     let GangCell {
         mut live, ending, ..
     } = cell.into_inner();
     live.clean = clean.into_inner();
+    debug_assert_eq!(counted, live.cell.quota.cpu_ns != u64::MAX);
     give_back(shared, cpu, live, ending.map_or(Back::File, Back::End));
 }

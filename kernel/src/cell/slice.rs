@@ -155,8 +155,10 @@ pub(super) fn run_slice(
     // The CPU time of a cell with a CPU quota counts from here: looking for
     // a thread to run grows with its threads. Its end is added in
     // `check_cpu_quota`, so nothing stays in a register across the slice
-    // (design D2 of `add-cell-quotas`).
-    if live.cell.quota.cpu_ns != u64::MAX {
+    // (design D2 of `add-cell-quotas`). No quota comes or goes in between:
+    // it only changes in a cell its CPU gave back (`Host::with_live`).
+    let counted = live.cell.quota.cpu_ns != u64::MAX;
+    if counted {
         live.cpu_ticks = live.cpu_ticks.wrapping_sub(Counter.cycles());
     }
     if !live.cell.threads.next(now) {
@@ -349,6 +351,7 @@ pub(super) fn run_slice(
     // CPU time counts for the whole slice, its calls included; a cell past
     // its quota ends at the end of the slice that used it up (design D2 of
     // `add-cell-quotas`). Without a quota, the ticks are only added up.
+    debug_assert_eq!(counted, live.cell.quota.cpu_ns != u64::MAX);
     let back = if live.cell.quota.cpu_ns == u64::MAX {
         back
     } else {
