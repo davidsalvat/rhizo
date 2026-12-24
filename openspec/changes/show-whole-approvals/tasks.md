@@ -7,6 +7,6 @@
   in-kernel tests: the limits shown are those of the child made; an answer with
   another request's contents makes no child and leaves it waiting; an approval
   sent twice, or followed by the same add, makes one child.
-- [ ] 1.3 `rhizo approvals`, `approve` and `deny`. Verify with host tests of what
+- [x] 1.3 `rhizo approvals`, `approve` and `deny`. Verify with host tests of what
   is printed and of the code, and the `control` test step.
 - [ ] 1.4 No gated count worse. Verify with the instruction counts of CI.
