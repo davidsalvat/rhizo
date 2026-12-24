@@ -591,6 +591,35 @@ fn volume_o_sync_count_at_a_signal_is_durable() {
     assert!(r.after_power_loss("/v/a") == data(moved as usize));
 }
 
+/// A write with `O_SYNC` that moved a part and waits for room; returns the
+/// two threads, where its call ends and the bytes it moved.
+fn half_written(r: &mut Rig) -> (u32, u32, u64, usize) {
+    let (me, other) = r.two_threads();
+    let fd = r.open_beside("/v/a", O_CREAT | O_SYNC);
+    let pc = r.w.cell.regs().pc;
+    assert_eq!(r.w.call(WRITE, &[fd, FROM, BIG as u64]).1, Outcome::Block);
+    let moved = r.w.cell.threads.current().done as usize;
+    assert!(moved > 0, "the cache is full");
+    (me, other, pc, moved)
+}
+
+/// A handler never sees a count of bytes that a power loss takes back: it
+/// comes between the wake of an `O_SYNC` write and the call made again.
+#[test]
+fn volume_o_sync_count_is_durable_at_a_signal_after_the_wake() {
+    let mut r = Rig::big();
+    let (me, other, pc, moved) = half_written(&mut r);
+    while !r.w.cell.threads.get(me).unwrap().wait.is_ready() {
+        assert!(r.answer(), "a wait for nothing");
+        r.w.disk_answered();
+    }
+    r.signal(other, me);
+    let (result, at) = r.handler();
+    assert_eq!(at, pc);
+    let kept = r.after_power_loss("/v/a");
+    assert!(result < 0 || kept.len() >= result as usize, "{result} of {moved}, {} kept", kept.len());
+}
+
 #[test]
 fn lock_requests_fail_on_every_kind_of_file() {
     const ENOSYS: i64 = -38;
