@@ -54,20 +54,23 @@ fn keep_only(given: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
+/// Takes the descriptors `args` name, which the parent gave: the socket of
+/// its orders, the one for connections and the listening one.
+pub fn take(args: &[String]) -> Option<[OwnedFd; 3]> {
+    let given: Vec<RawFd> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    let given: [RawFd; 3] = given.try_into().ok()?;
+    keep_only(&given).ok()?;
+    // SAFETY: the parent gave these three to this process, which closes
+    // them nowhere else.
+    Some(given.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
 /// Serves until the parent ends or says something wrong; `args` are the
 /// descriptors it gave.
 pub fn main(args: &[String]) -> ! {
-    let given: Vec<RawFd> = args.iter().filter_map(|a| a.parse().ok()).collect();
-    let [orders, asks, listener] = given[..] else {
+    let Some([orders, asks, listener]) = take(args) else {
         std::process::exit(2);
     };
-    if keep_only(&given).is_err() {
-        std::process::exit(2);
-    }
-    // SAFETY: the parent gave these three to this process, which closes
-    // them nowhere else.
-    let [orders, asks, listener] =
-        [orders, asks, listener].map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
     let (orders, asks) = (UnixStream::from(orders), UnixStream::from(asks));
     let Ok(voice) = orders.try_clone() else {
         std::process::exit(2);
@@ -110,7 +113,12 @@ fn serve(
         roots,
         dir,
         offline,
+        confine_files,
     } = start;
+    // Before the first thread, and before it reads a stranger's byte.
+    let cache = dir.join("cache");
+    crate::confine::confine(confine_files.then_some(cache.as_path()))
+        .map_err(|e| format!("it cannot confine itself: {e}"))?;
     let host = |url: &str| origin(url).ok_or("no origin");
     let broker = Broker {
         hosts: [(INDEX, host(&config.index)?), (FILES, host(&config.files)?)],

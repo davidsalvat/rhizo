@@ -46,6 +46,18 @@ use std::time::{Duration, Instant};
 
 /// The hidden command that serves, with the descriptors it is given.
 pub const COMMAND: &str = "__proxy";
+/// The option that lets the proxy go on where its files cannot be confined.
+pub const OPEN_FILES: &str = "--proxy-can-change-my-files";
+
+/// What a proxy was asked by options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// It serves its cache alone.
+    pub offline: bool,
+    /// [`OPEN_FILES`] was given.
+    pub open_files: bool,
+}
+
 /// What the child asks a connection to: the index, or the file host.
 const INDEX: u8 = b'i';
 const FILES: u8 = b'f';
@@ -326,6 +338,8 @@ struct Start {
     roots: Vec<String>,
     dir: PathBuf,
     offline: bool,
+    /// Whether to give up every file but the cache.
+    confine_files: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1005,10 +1019,11 @@ impl Inner {
         if response.body().content_length().is_some_and(|n| n > max) {
             return Err(Fail::Denied(format!("over the size limit of {max} bytes")));
         }
-        let tmp = self
-            .dir
-            .join("cache/tmp")
-            .join(hex(&crate::keys::random::<8>().map_err(Fail::Upstream)?));
+        // Beside its place: Landlock's first version refuses a rename to
+        // another directory. One of a name for each build is enough, since
+        // its files come in turn.
+        let build = hex(&Sha256::digest(token));
+        let tmp = self.cached(&format!("{}.part", &build[..16]));
         let written = (|| {
             let mut out = File::create(&tmp).map_err(|e| Fail::Upstream(format!("cache: {e}")))?;
             let mut reader = response.into_body().into_reader();
@@ -1173,7 +1188,7 @@ pub fn run(
     lock: &Path,
     listen: SocketAddr,
     build: &str,
-    offline: bool,
+    terms: Terms,
 ) -> Result<(), String> {
     let text =
         fs::read_to_string(lock).map_err(|e| format!("cannot read {}: {e}", lock.display()))?;
@@ -1183,8 +1198,11 @@ pub fn run(
         listen,
         &dir.join("proxy"),
         &crate::audit::dir(dir),
-        offline,
+        terms,
     )?;
+    if let Some(accepted) = proxy.accepted() {
+        println!("{accepted}");
+    }
     let token = proxy.register(build, lock)?;
     println!(
         "build {build}: index http://{}/{token}/simple/",
@@ -1202,6 +1220,7 @@ pub fn run(
 
 #[cfg(test)]
 pub mod tests {
+    use super::parent::Host;
     use super::*;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -1358,7 +1377,7 @@ pub mod tests {
             "127.0.0.1:0".parse().unwrap(),
             &dir.join("proxy"),
             &dir.join("audit"),
-            false,
+            Terms::default(),
         )
         .unwrap();
         let lock = Lock::parse(&format!(
@@ -1408,6 +1427,9 @@ pub mod tests {
             let words: Vec<String> = std::env::args().skip(1).collect();
             match &words[..] {
                 [command, given @ ..] if command == COMMAND => child::main(given),
+                [command, args @ ..] if command == crate::confine::tests::COMMAND => {
+                    crate::confine::tests::run(args)
+                }
                 [command, given @ ..] if command.starts_with("__test-") => {
                     faults::run(command, given)
                 }
@@ -1416,6 +1438,20 @@ pub mod tests {
         }
         child
     };
+
+    pub const OFFLINE: Terms = Terms {
+        offline: true,
+        open_files: false,
+    };
+
+    /// This host, the proxy's process running `command`.
+    pub fn host(command: &'static str) -> Host {
+        Host {
+            command,
+            answer: Duration::from_secs(60),
+            keeps_files: crate::confine::keeps_files(),
+        }
+    }
 
     /// Processes that do not do what the proxy's should.
     mod faults {
@@ -1433,13 +1469,30 @@ pub mod tests {
                     listen,
                     dir,
                     &dir.join("audit"),
-                    true,
-                    &given[0],
+                    OFFLINE,
+                    host(if given[0] == COMMAND {
+                        COMMAND
+                    } else {
+                        "__test-deaf"
+                    }),
                 );
                 std::thread::sleep(Duration::from_secs(120));
                 drop(started);
             } else if fault == "deaf" {
+                // As the proxy's: nothing it gives up spares it the signal.
+                crate::confine::confine(None).unwrap();
                 std::thread::sleep(Duration::from_secs(120));
+            } else if fault == "held" {
+                // What it holds, as its last word.
+                let given = child::take(given).unwrap();
+                let held: Vec<String> = fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+                    .map(|to| to.to_string_lossy().into_owned())
+                    .collect();
+                let [orders, _, _] = given;
+                let text = serde_json::to_string(&Say::Failed(held.join(" "))).unwrap();
+                writeln!(UnixStream::from(orders), "{text}").unwrap();
             } else {
                 misbehave(fault, given);
             }
@@ -1460,6 +1513,9 @@ pub mod tests {
             let mut order = || from.read_line(&mut String::new()).unwrap();
             order();
             say("\"Ready\"\n");
+            if fault == "unread" {
+                std::thread::sleep(Duration::from_secs(120));
+            }
             order();
             say("\"Registered\"\n");
             let line = |path: &str, more: &str| {
@@ -1476,7 +1532,11 @@ pub mod tests {
                 "endless" => (0..3).for_each(|_| say(&"x".repeat(1 << 20))),
                 "long" => say(&line(&"x".repeat(MAX_TEXT + 100), "")),
                 "much" => (0..2000).for_each(|_| say(&line("", ""))),
-                "answer" => say("\"Ready\"\n"),
+                "answer" => {
+                    order();
+                    say("\"Ready\"\n");
+                }
+                "unasked" => say(&"\"Ready\"\n".repeat(2)),
                 "file" => {
                     order();
                     say("{\"Ended\":{\"served\":1,\"denied\":0,\"mismatches\":0,\
@@ -1523,7 +1583,7 @@ pub mod tests {
             "127.0.0.1:0".parse().unwrap(),
             &dir.join("proxy"),
             &dir.join("audit"),
-            true,
+            OFFLINE,
         )
         .unwrap();
         let lock = Lock::parse(&format!("demo==1.0 --hash=sha256:{}\n", sha(GOOD))).unwrap();
@@ -1637,7 +1697,7 @@ pub mod tests {
         fs::write(at.with_extension("name"), "demo.whl").unwrap();
         let listen = "127.0.0.1:0".parse().unwrap();
         let (kept, audit) = (dir.join("proxy"), dir.join("audit"));
-        let proxy = Proxy::start(config, listen, &kept, &audit, true).unwrap();
+        let proxy = Proxy::start(config, listen, &kept, &audit, OFFLINE).unwrap();
         let lock = Lock::parse(&format!("demo==1.0 --hash=sha256:{sha}\n")).unwrap();
         let token = proxy.register("demo", lock).unwrap();
         let path = format!("/{token}/files/{sha}/demo.whl");
@@ -1865,7 +1925,7 @@ pub mod tests {
         };
         let listen = "127.0.0.1:0".parse().unwrap();
         let (kept, audit) = (dir.join("proxy"), dir.join("audit"));
-        let proxy = Proxy::start(config, listen, &kept, &audit, false).unwrap();
+        let proxy = Proxy::start(config, listen, &kept, &audit, Terms::default()).unwrap();
         let lock = format!("demo==1.0 --hash=sha256:{}\n", "a".repeat(64));
         let token = proxy.register("demo", Lock::parse(&lock).unwrap()).unwrap();
         (proxy, token, dir, counts)
@@ -1924,7 +1984,7 @@ pub mod tests {
             "0.0.0.0:0".parse().unwrap(),
             &dir,
             &dir.join("audit"),
-            true,
+            OFFLINE,
         );
         assert!(refused.is_err());
         let _ = fs::remove_dir_all(dir);

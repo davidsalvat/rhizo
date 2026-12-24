@@ -14,6 +14,7 @@ mod audit;
 mod build;
 mod chat;
 mod client;
+mod confine;
 mod floor;
 mod hostcheck;
 mod keys;
@@ -130,8 +131,8 @@ fn main() -> ExitCode {
                 lock,
                 listen,
                 build,
-                offline,
-            } => proxy::run(&dir.0, &lock, listen, &build, offline),
+                terms,
+            } => proxy::run(&dir.0, &lock, listen, &build, terms),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines

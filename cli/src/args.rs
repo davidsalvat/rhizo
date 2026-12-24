@@ -248,6 +248,11 @@ Commands:
       --import <m,...>       Modules imported as the warm-up
       --out <dir>            Where the file goes (default .)
       --offline              The proxy serves its cache alone
+      --proxy-can-change-my-files
+                             Go on where the kernel has no Landlock (Linux
+                             5.13): a proxy that a package or the index takes
+                             over could read and change your files, and so
+                             run commands as you
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -269,6 +274,8 @@ Commands:
                              127.0.0.1:0; never all interfaces)
       --build <id>           The build's name in the logs (default build)
       --offline              Serve the cache alone
+      --proxy-can-change-my-files
+                             As for `module build`
   accel ls                   List the accelerators, the handles the host
                              granted on them, their domains, budgets and
                              open sessions (protocol 6)
@@ -383,7 +390,7 @@ pub enum Command {
         lock: PathBuf,
         listen: std::net::SocketAddr,
         build: String,
-        offline: bool,
+        terms: crate::proxy::Terms,
     },
     /// The background server `up` starts (not for users).
     Serve(Up),
@@ -1197,7 +1204,8 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
     const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
                          module unload <name>[@<version>] [--kill], module resign <file> \
                          [--key <id>], module build <lock> --name <n> --version <v> \
-                         [--twice] [--import <m,...>] [--out <dir>] [--offline], \
+                         [--twice] [--import <m,...>] [--out <dir>] [--offline] \
+                         [--proxy-can-change-my-files], \
                          module review <file>, module approve <file> [--key <id>], \
                          or module request";
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1259,13 +1267,14 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
                 twice: false,
                 imports: Vec::new(),
                 out: PathBuf::from("."),
-                offline: false,
+                proxy: crate::proxy::Terms::default(),
             };
             let mut it = rest.iter();
             while let Some(&flag) = it.next() {
                 match flag {
                     "--twice" => o.twice = true,
-                    "--offline" => o.offline = true,
+                    "--offline" => o.proxy.offline = true,
+                    crate::proxy::OPEN_FILES => o.proxy.open_files = true,
                     "--name" | "--version" | "--import" | "--out" => {
                         let value = *it
                             .next()
@@ -1292,14 +1301,19 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
 }
 
 fn parse_proxy(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str =
-        "usage: rhizo proxy --lock <file> [--listen <addr:port>] [--build <id>] [--offline]";
-    let (mut lock, mut listen, mut build, mut offline) =
-        (None, "127.0.0.1:0".to_string(), "build".to_string(), false);
+    const USAGE: &str = "usage: rhizo proxy --lock <file> [--listen <addr:port>] [--build <id>] [--offline] \
+         [--proxy-can-change-my-files]";
+    let (mut lock, mut listen, mut build) = (None, "127.0.0.1:0".to_string(), "build".to_string());
+    let mut terms = crate::proxy::Terms::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        if flag == "--offline" {
-            offline = true;
+        let switch = match flag.as_str() {
+            "--offline" => Some(&mut terms.offline),
+            crate::proxy::OPEN_FILES => Some(&mut terms.open_files),
+            _ => None,
+        };
+        if let Some(switch) = switch {
+            *switch = true;
             continue;
         }
         let value = it
@@ -1318,7 +1332,7 @@ fn parse_proxy(args: &[String]) -> Result<Command, String> {
             .parse()
             .map_err(|_| format!("--listen: `{listen}` is not an address and port"))?,
         build,
-        offline,
+        terms,
     })
 }
 
@@ -1694,7 +1708,7 @@ mod tests {
         assert_eq!(
             m(
                 "module build lock.txt --name demo --version 1.0 --twice --import demo,json \
-               --out mods --offline"
+               --out mods --offline --proxy-can-change-my-files"
             ),
             Module::Build(crate::build::Options {
                 lock: "lock.txt".into(),
@@ -1703,7 +1717,10 @@ mod tests {
                 twice: true,
                 imports: vec!["demo".into(), "json".into()],
                 out: "mods".into(),
-                offline: true,
+                proxy: crate::proxy::Terms {
+                    offline: true,
+                    open_files: true,
+                },
             })
         );
         assert!(parse_words("module build lock.txt --name demo").is_err());
