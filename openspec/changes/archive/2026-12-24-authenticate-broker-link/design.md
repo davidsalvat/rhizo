@@ -116,6 +116,11 @@ requests and with none failing, another domain sends a prompt, and a
 domain that had a slot asks next. That one request may be answered from
 RAM. It also shows the restart, so there is no second one.
 
+Nothing bounds the slots one domain holds. One whose forks share less than
+half of their contexts can take every slot, the one used longest ago each
+time, and the other domains then compute their whole context at each turn.
+That is a cost, and tells nobody what another domain sent (issue #607).
+
 What else a server shares, read in its source at the pinned version
 (b13000):
 

@@ -285,7 +285,9 @@ Commands:
       --mem <size>           The fake engine's device memory (default 1G)
       --server <url>         The llama-server (http://host:port), up, started
                              with --cache-ram 0, and with a slot (-np) for
-                             each domain that works at the same time
+                             each domain that works at the same time. Close
+                             its port to all but this broker, which alone
+                             keeps the domains apart
       --model <file|name>    The GGUF file llama serves, for the
                              fingerprint; the hosted model's name for api
       --api-key-env <var>    The variable holding the API key, which stays
