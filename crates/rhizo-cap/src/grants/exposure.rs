@@ -56,9 +56,14 @@ fn rules(e: &Egress) -> u32 {
     }
 }
 
-/// The work of `a.within(b)`: each rule of `a` against each of `b`.
+/// The work of `a.within(b)`: each rule of `a` against each of `b`, or
+/// each of `b` looked at for one that is as wide as `full`.
 fn within_cost(a: &Egress, b: &Egress) -> u32 {
-    1 + rules(a) * rules(b)
+    let each = match a {
+        Egress::Full => 1,
+        a => rules(a),
+    };
+    1 + each * rules(b)
 }
 
 /// Whether `a` is within `b`, charged first.

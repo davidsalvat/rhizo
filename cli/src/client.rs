@@ -425,8 +425,9 @@ mod tests {
 
     /// An accelerator's key goes only to a kernel that can prove it has it
     /// (design D2 of `authenticate-broker-link`): one of the version
-    /// before gets it, and one of version 10, which could not, is refused
-    /// before `rhizo` so much as connects, saying the kernel must be newer.
+    /// before gets it, and one of version 11, which this `rhizo` does not
+    /// speak, is refused before it so much as connects, saying the kernel
+    /// must be newer.
     #[test]
     fn an_accelerator_needs_a_kernel_that_takes_its_key() {
         let dir = Dir(std::env::temp_dir().join(format!("rhizo-key-{}", std::process::id())));
@@ -439,9 +440,9 @@ mod tests {
             Info::decode(&info).unwrap().write(&dir).unwrap();
             Client::connect(&dir)
         };
-        let why = up(10).map(|_| ()).expect_err("refused");
+        let why = up(11).map(|_| ()).expect_err("refused");
         assert!(
-            why.contains("speaks control protocol 10") && why.contains(UPGRADE),
+            why.contains("speaks control protocol 11") && why.contains(UPGRADE),
             "{why}"
         );
         let none = listener.accept().unwrap_err();

@@ -854,7 +854,7 @@ impl Net {
 
     /// Aborts the connections still closing that [`enforce`](Self::enforce)
     /// denies: what they had left to send is not sent. A cell that ended
-    /// has no policy any more, so a change of the floor (`None`) holds
+    /// has no policy any more, so a change of the floor (`None`) holds its
     /// closing connections to the floor alone.
     pub(crate) fn deny_closing(&mut self, net: Option<u32>) {
         for at in 0..self.wire.as_ref().map_or(0, |w| w.closing.len()) {
@@ -867,7 +867,10 @@ impl Net {
             let IpAddress::Ipv4(ip) = addr;
             let denied = match net {
                 Some(net) => net == of && !self.allows(of, Proto::Tcp, ip.octets(), port),
-                None => self.floored(of, Proto::Tcp, ip.octets(), port),
+                None => {
+                    self.floored(of, Proto::Tcp, ip.octets(), port)
+                        && !self.allows(of, Proto::Tcp, ip.octets(), port)
+                }
             };
             if denied && let Some(wire) = &mut self.wire {
                 wire.tcp(handle).abort();

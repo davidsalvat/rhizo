@@ -280,13 +280,8 @@ pub(super) fn egress_check() -> u64 {
 pub(super) fn egress_opened() -> u64 {
     use rhizo_net::{Proto, Rule};
     let to = [192, 168, 1, 5];
-    let rules: Vec<Rule> = Rule::new(Proto::Tcp, to, 32, 443, 443)
-        .into_iter()
-        .collect();
-    with_net(|net| net.set_floor(&[], &rules)).expect("one rule");
-    let ns = egress_checks(&rules, to);
-    with_net(|net| net.set_floor(&[], &crate::wire::carved())).expect("as at boot");
-    ns
+    let rule = Rule::new(Proto::Tcp, to, 32, 443, 443).and_then(Rule::opening);
+    egress_checks(&[rule.expect("one endpoint")], to)
 }
 
 /// Nanoseconds of one check of TCP to `to`:443, which `rules` allow.
