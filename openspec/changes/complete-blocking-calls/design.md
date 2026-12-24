@@ -66,9 +66,11 @@ one. So delivery to a thread with `done` other than 0 sets its result to
 says.
 
 If another thread closes the descriptor and opens another file under the
-same number during the wait, the rest goes to the new file. Linux keeps the
-first one open. Calls made again already behave so today; this change does
-not alter it.
+same number during the wait, the rest goes to the new file. **That is a
+fault**: Linux keeps the first one open. Every call made again has it, before
+this change too, whether it moved bytes or not. Task 0.1 of
+`bound-long-calls` ends it: the close ends such calls, with their count or
+`EBADF`.
 
 **Small pipe writes stay whole.** A write of at most `PIPE_BUF` (4,096
 bytes) to a pipe waits for room for all of it, so it never has a count and
@@ -136,7 +138,22 @@ which it must not be.
 ## D6. Cost
 
 A write that fits does one more load and compare. `cell.syscall_insns` and
-the pipe and socket round trips must not get worse; the pull request shows
-them before and after on both architectures. A 1 MiB write through a pipe
-should cost less than today, since the program no longer loops: measured,
-not promised.
+the pipe round trip must not get worse. Measured in instructions, against
+main at b86bd61:
+
+| | x86_64 | AArch64 |
+|---|---|---|
+| system call, KPTI on | 350 → 350 | 272 → 272 |
+| pipe round trip | 1,689 → 1,687 | 1,511 → 1,506 |
+| channel round trip | 8,681 → 8,683 | 8,197 → 8,193 |
+| loopback round trip, two sends | 7,350 → 7,361 (+0.15%) | 6,808 → 6,792 |
+
+**The loopback round trip on x86_64 costs 11 instructions more. The
+coordinator accepted a cost of this size** (then 6 per send on x86_64 and 3
+on AArch64). A send that returned short lost data in programs that do not
+look at the count, and the check that everything went is what tells it.
+
+A 1 MiB write through a pipe costs less than before, since the program no
+longer loops: 992,279 → 690,196 on x86_64 and 1,030,613 → 734,551 on
+AArch64. That was measured once, before main was merged, with a benchmark
+that is not in the repository: it is no metric, and nothing gates it.
