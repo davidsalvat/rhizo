@@ -15,17 +15,6 @@ const ETIMEDOUT: u64 = -110i64 as u64;
 /// What a thread waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
-    /// Nothing: it can run.
-    Ready,
-    /// Nothing: woken, it can run, and is back at its system-call
-    /// instruction to make its call again (design D6 of
-    /// `bound-long-calls`). Left when the thread enters the kernel, if the
-    /// cell has other threads: only they ask.
-    Again,
-    /// Nothing: it can run, and the call it makes again is over, as another
-    /// thread closed or replaced its descriptor. The bytes it moved are to
-    /// be durable on the volume mounted as `mount`, if one is given.
-    Closed { mount: Option<u32> },
     /// A sleep, until this monotonic time (nanoseconds); `u64::MAX`: until
     /// a signal ends it (`rt_sigsuspend`, `pause`, `rt_sigtimedwait`
     /// without a timeout; change `add-signals`, design D6).
@@ -55,6 +44,19 @@ pub enum Wait {
         mount: u32,
         number: u64,
     },
+    // The states of a thread that can run come last: `is_ready` is then one
+    // comparison.
+    /// Nothing: it can run.
+    Ready,
+    /// Nothing: woken, it can run, and is back at its system-call
+    /// instruction to make its call again (design D6 of
+    /// `bound-long-calls`). Left when the thread enters the kernel, if the
+    /// cell has other threads: only they ask.
+    Again,
+    /// Nothing: it can run, and the call it makes again is over, as another
+    /// thread closed or replaced its descriptor. The bytes it moved are to
+    /// be durable on the volume mounted as `mount`, if one is given.
+    Closed { mount: Option<u32> },
 }
 
 impl Wait {
@@ -252,17 +254,16 @@ impl Threads {
         1 + self.others.len()
     }
 
-    /// Whether a system call asks [`enter`](Self::enter) first.
+    /// Whether a system call looks at its thread's [`Wait`] first.
     #[inline(always)]
     pub fn look(&self) -> bool {
         self.look
     }
 
-    /// The current thread enters the kernel with a system call: what it was
-    /// at, and nothing from now on.
-    pub fn enter(&mut self) -> Wait {
+    /// The current thread takes its [`Wait::Closed`] into account.
+    pub fn looked(&mut self) {
         self.look = !self.others.is_empty();
-        core::mem::replace(&mut self.current.wait, Wait::Ready)
+        self.current.wait = Wait::Ready;
     }
 
     /// Always false: a cell has at least one thread.
@@ -405,6 +406,9 @@ impl Threads {
     /// one last). Returns whether a thread can run, or the cell's timer is
     /// due (its signal may wake one: design D2 of `add-signals`).
     pub fn next(&mut self, now: u64) -> bool {
+        if self.others.is_empty() && self.current.wait.is_ready() {
+            return true;
+        }
         self.current.expire(now);
         let mut found = None;
         for (i, t) in self.others.iter_mut().enumerate() {

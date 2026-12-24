@@ -1024,9 +1024,11 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
-            if let Wait::Closed { mount } = cell.threads.enter() {
+            let t = cell.threads.current_mut();
+            if let Wait::Closed { mount } = t.wait {
                 return Self::end_closed(cell, cx, mount);
             }
+            t.wait = Wait::Ready;
             Some(cx.fs.changes())
         } else {
             None
@@ -1474,6 +1476,7 @@ impl Abi {
         cx: &mut Context<'_, F, M, T, A, S>,
         mount: Option<u32>,
     ) -> Outcome {
+        cell.threads.looked();
         let t = cell.threads.current_mut();
         let mut result = match core::mem::take(&mut t.done) {
             0 => -EBADF,
