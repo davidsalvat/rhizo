@@ -516,7 +516,7 @@ fn a_child_told_gone_leaves_its_room() {
             while crate::cell::now_ns() < until {
                 core::hint::spin_loop();
             }
-            false
+            live == 1 && h.has_output(asker) // it waits, its children ended
         });
         let promoted = match host.output(asker) {
             Some(b"promoted 0\n") => 0u8,
