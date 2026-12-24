@@ -54,6 +54,19 @@ pub struct FrameAllocator<'a> {
     aged: &'a mut [u64],
     /// Frames freed since the last [`take_reportable`](Self::take_reportable).
     freed: usize,
+    /// One bit per block: the host used a report of it at least once
+    /// (empty: not tracked; [`note_reported`](Self::note_reported)).
+    reported: &'a mut [u64],
+}
+
+/// The free frames in whole free blocks ([`FrameAllocator::free_blocks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeBlocks {
+    /// Frames of blocks whose frames are all free.
+    pub whole: usize,
+    /// Of those, frames of blocks freed since their last report: what a
+    /// report would take next.
+    pub reportable: usize,
 }
 
 impl<'a> FrameAllocator<'a> {
@@ -83,6 +96,7 @@ impl<'a> FrameAllocator<'a> {
             touched: &mut [],
             aged: &mut [],
             freed: 0,
+            reported: &mut [],
         }
     }
 
@@ -101,6 +115,55 @@ impl<'a> FrameAllocator<'a> {
         let (touched, aged) = touched.split_at_mut(touched.len() / 2);
         self.touched = touched;
         self.aged = aged;
+    }
+
+    /// Keeps one bit per 2 MiB block in `reported` (all zeros): set by
+    /// [`note_reported`](Self::note_reported) (design D2 of
+    /// `report-what-stays-free`).
+    ///
+    /// # Panics
+    /// If `reported` holds fewer bits than there are blocks.
+    pub fn track_reported(&mut self, reported: &'a mut [u64]) {
+        assert!(
+            reported.len() * BITS >= self.frames.div_ceil(BLOCK_FRAMES),
+            "reported bitmap too small"
+        );
+        self.reported = reported;
+    }
+
+    /// Notes that the host used a report of the block at `addr`; returns
+    /// whether it had used one before. `false` when not tracked.
+    pub fn note_reported(&mut self, addr: u64) -> bool {
+        let block = (addr / FRAME_SIZE) as usize / BLOCK_FRAMES;
+        self.reported.get_mut(block / BITS).is_some_and(|word| {
+            let before = *word & (1 << (block % BITS)) != 0;
+            *word |= 1 << (block % BITS);
+            before
+        })
+    }
+
+    /// The free frames that lie in whole free blocks, and those of them a
+    /// report would take next: what is free in blocks partly in use is
+    /// [`free_frames`](Self::free_frames) less `whole`.
+    pub fn free_blocks(&self) -> FreeBlocks {
+        let mut counts = FreeBlocks {
+            whole: 0,
+            reportable: 0,
+        };
+        for block in 0..self.frames / BLOCK_FRAMES {
+            let words = block * BLOCK_WORDS..(block + 1) * BLOCK_WORDS;
+            if !self.bitmap[words].iter().all(|&x| x == u64::MAX) {
+                continue;
+            }
+            counts.whole += BLOCK_FRAMES;
+            let (w, bit) = (block / BITS, 1 << (block % BITS));
+            let touched = self.touched.get(w).is_some_and(|&t| t & bit != 0)
+                || self.aged.get(w).is_some_and(|&a| a & bit != 0);
+            if touched {
+                counts.reportable += BLOCK_FRAMES;
+            }
+        }
+        counts
     }
 
     /// Notes that frames `[first, last)` were freed.
@@ -523,6 +586,53 @@ mod tests {
         fa.free(kept);
         assert_eq!(fa.take_reportable(&mut out), 1);
         assert_eq!(out[0], 2 * MIB);
+    }
+
+    /// Design D2 of `report-what-stays-free`: a block the host used a
+    /// report of before counts as reported again, once handed out and
+    /// freed again; the count of whole free blocks leaves out blocks partly
+    /// in use and tells reported blocks from those to report.
+    #[test]
+    fn blocks_reported_again_and_whole_free_blocks_are_counted() {
+        let (mut bits, mut touched, mut reported) = ([0u64; 64], [0u64; 2], [0u64; 1]);
+        let mut fa = tracking(&mut bits, &mut touched);
+        fa.track_reported(&mut reported);
+        let free = |fa: &FrameAllocator<'_>| fa.free_blocks();
+        // 2 to 16 MiB free: 7 whole blocks, none freed yet.
+        let all = free(&fa);
+        assert_eq!(
+            all,
+            FreeBlocks {
+                whole: 7 * BLOCK_FRAMES,
+                reportable: 0
+            }
+        );
+        let kept = fa.alloc().unwrap(); // the block at 2 MiB, partly in use
+        let large = fa.alloc_large().unwrap();
+        fa.free_contiguous(large, BLOCK_FRAMES);
+        assert_eq!(
+            free(&fa),
+            FreeBlocks {
+                whole: 6 * BLOCK_FRAMES,
+                reportable: BLOCK_FRAMES
+            },
+            "one block partly in use, one to report"
+        );
+        assert_eq!(fa.free_frames() - free(&fa).whole, BLOCK_FRAMES - 1);
+        let mut out = [0u64; 8];
+        assert_eq!(fa.take_reportable(&mut out), 1);
+        fa.return_reported(out[0]);
+        assert!(!fa.note_reported(out[0]), "its first report");
+        assert_eq!(free(&fa).reportable, 0, "reported");
+        // Handed out and freed again: reported a second time.
+        let again = fa.alloc_large().unwrap();
+        assert_eq!(again, large);
+        fa.free_contiguous(again, BLOCK_FRAMES);
+        assert_eq!(fa.take_reportable(&mut out), 1);
+        fa.return_reported(out[0]);
+        assert!(fa.note_reported(out[0]), "reported again");
+        fa.free(kept);
+        assert_eq!(free(&fa).whole, 7 * BLOCK_FRAMES);
     }
 
     /// Design D8 of `park-idle-cells`: the reports made as frames are

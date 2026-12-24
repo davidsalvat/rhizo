@@ -405,6 +405,28 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
     }
 }
 
+/// The current thread enters a handler of `action`: the call it has not
+/// made again yet ([`Signals::calls_again`]) ends as if it still waited in
+/// it.
+pub(super) fn made_again(cell: &mut Cell, arch: Arch, action: &signals::Action) {
+    let t = cell.threads.current_mut();
+    let Some(s) = cell.signals.as_deref_mut() else {
+        return;
+    };
+    if s.thread(t.tid)
+        .is_none_or(|s| s.blocking != Blocking::Again)
+    {
+        return;
+    }
+    running_off(s, t.tid);
+    let again = action.flags & SA_RESTART != 0 && restarts(arch, call_number(arch, &t.regs));
+    // One that moved bytes returns their count instead.
+    if !again && t.done == 0 {
+        t.regs.pc += arch.syscall_len();
+        t.regs.gpr[0] = (-EINTR) as u64;
+    }
+}
+
 /// Whether posting `n` into `cell` would end a thread's wait, decided from
 /// the cell's records alone: what [`wake_waiters`] would then do, which
 /// may write the cell's memory (a sleep's time left, a wait's

@@ -77,6 +77,15 @@ const GDT: [u64; 7] = [
     0x00af_fa00_0000_ffff,
 ];
 
+// Every segment a cell can load starts at 0: `prepare_entry` relies on it.
+const _: () = {
+    let mut i = 0;
+    while i < GDT.len() {
+        assert!(GDT[i] & 0xff00_00ff_ffff_0000 == 0, "a segment with a base");
+        i += 1;
+    }
+};
+
 /// A CPU's GDT and TSS: each CPU needs its own TSS (its stacks, and the
 /// busy bit of its descriptor). Zero until the CPU loads them (so they
 /// cost no image space).
@@ -524,11 +533,15 @@ pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
     load_idt();
     // SAFETY: enabling SYSCALL and pointing it at the entry stub below; the
     // selectors match the GDT, and SFMASK clears IF, DF, TF and AC on entry.
+    // The kernel's own GS base is in the other register.
     unsafe {
         wrmsr(EFER, rdmsr(EFER) | 1);
         wrmsr(STAR, (SYSRET_BASE << 48) | ((KERNEL_CODE as u64) << 32));
         wrmsr(LSTAR, rhizo_syscall_entry as *const () as u64);
         wrmsr(SFMASK, 0x4_7700);
+        // The GS base cells run with (`SWAPGS` puts it in place): 0, as a
+        // CPU starts, so that a cell never runs on one left by the VMM.
+        wrmsr(KERNEL_GS_BASE, 0);
     }
 }
 
@@ -536,6 +549,7 @@ pub(super) const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
 const SFMASK: u32 = 0xC000_0084;
+const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// # Safety
 /// `msr` must exist on this CPU.

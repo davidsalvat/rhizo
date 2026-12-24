@@ -219,8 +219,9 @@ fn benchmarks(console: &mut impl Console) {
     // run's time limit.
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-shares switch_ns={}",
-        switch_domains_ns()
+        "rhizo-shares switch_ns={} same_pointer_ns={}",
+        switch_domains_ns(),
+        switch_same_pointer_ns()
     );
     let (cold, warm) = workload();
     let _ = writeln!(
@@ -463,20 +464,41 @@ fn benchmarks(console: &mut impl Console) {
     }
     // The longest stretch a CPU spent reporting free blocks, from the idle
     // loop and on the running path (task 2.7 of `park-idle-cells`).
+    // And the blocks reported, those of them reported before included
+    // (design D2 of `report-what-stays-free`).
     let (look, due) = crate::balloon::longest_ns();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due}"
+        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due} \
+         reported_blocks={} again_blocks={}",
+        crate::balloon::reported(),
+        crate::balloon::again()
     );
+    // Memory a busy VM keeps backed after a burst (design D3 of
+    // `report-what-stays-free`), in the first pass only, last but one: the
+    // host reads the VMM's memory at its two marks.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && busy_backed(&mut rhizo_hal::ConsoleWriter(console)).is_some()
+    {
+        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-busy marked");
+    }
     // Memory given back to the host (task 3.2 of `park-idle-cells`), in
     // the first pass only, and last: after its full report, a later
     // benchmark would make the host back its memory again in its timings.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
-        && let Some(touched) = returned(&mut rhizo_hal::ConsoleWriter(console))
+        && let Some(r) = returned(&mut rhizo_hal::ConsoleWriter(console))
     {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-returned touched_bytes={touched}"
+            "rhizo-returned touched_bytes={} held_bytes={} heap_bytes={} reported_bytes={} \
+             broken_bytes={} unreported_bytes={} other_bytes={}",
+            r.touched,
+            r.held,
+            r.heap,
+            r.reported,
+            r.broken,
+            r.unreported,
+            r.other()
         );
     }
 }

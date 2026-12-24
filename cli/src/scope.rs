@@ -9,7 +9,7 @@
 //! client's, and its bytes through a descriptor the client passes
 //! ([`transfer`]).
 
-mod transfer;
+pub mod transfer;
 
 use crate::client::upgrade;
 use crate::state::{Dir, Info};

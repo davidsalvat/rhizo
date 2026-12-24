@@ -276,6 +276,10 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
+        // Ends found in the middle of another change of the tree come first
+        // (`Host::gather`), here and before each request: a cell that knows
+        // of an end asks with the budget it gave back.
+        self.settle();
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
         if signals::NOTICES.load(Ordering::Relaxed) {
@@ -291,6 +295,7 @@ impl Host {
         };
         let mut served = 0;
         while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            self.settle();
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
@@ -461,14 +466,10 @@ impl Host {
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
-                // The entry outlives its grant, whose number another
-                // cell's grant may have taken since.
                 let held = self.with_handles(|_, _, grants| {
-                    grants.get(g).is_some_and(|x| {
-                        matches!(x.object(), Object::Cell(_))
-                            && x.holder() == asked.cell
-                            && *x.label() == l
-                    })
+                    grants
+                        .entry(asked.cell, l.as_bytes(), g)
+                        .is_some_and(|x| matches!(x.object(), Object::Cell(_)))
                 });
                 if held { Ok(g) } else { Err(EACCES) }
             }

@@ -495,7 +495,7 @@ fn a_waiting_delegation_shows_what_is_charged() {
     let mut host = Host::new();
     let agent = spawn(&mut host, "asker", &[b"delegator"]);
     let limits = Quota {
-        memory: 128 * MIB,
+        memory: 64 * MIB,
         sockets: 64,
         ..Quota::DEFAULT
     };
@@ -545,7 +545,7 @@ fn a_waiting_delegation_shows_what_is_charged() {
     assert!(m.host, "the operator approves");
     let names: Vec<&[u8]> = m.entries.iter().map(|e| &e.module[..]).collect();
     assert_eq!(names, [&b"python"[..], b"numpy", b"net"]);
-    host.set_modules(agent, policy(64)).expect("a larger one");
+    host.set_modules(agent, policy(48)).expect("a larger one");
     assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
     let child = host.tree().children(agent).next().expect("made");
     let n = host.tree().get(child).expect("made");

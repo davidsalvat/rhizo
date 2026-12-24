@@ -115,6 +115,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use views::set_last_view;
 use views::*;
 #[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use volumes::Binds;
@@ -125,7 +127,7 @@ use volumes::disk_looked;
 #[cfg(feature = "ktest")]
 pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
 #[cfg(feature = "ktest")]
-pub use volumes::{hold_volume_sends, volume_commits};
+pub use volumes::{hold_volume_sends, volume_asked, volume_commits};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
@@ -240,7 +242,8 @@ pub fn init(smp: Option<u16>) -> usize {
         use core::fmt::Write;
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(&mut BootConsole),
-            "rhizo: speculation: this CPU lacks {missing}{}",
+            "{}{missing}{}",
+            rhizo_core::speculation::REPORT,
             missing.remedy()
         );
     }
