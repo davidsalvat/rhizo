@@ -362,22 +362,15 @@ fn grants() -> impl Strategy<Value = Grants> {
 }
 
 pub(crate) fn approval() -> impl Strategy<Value = Approval> {
-    (approval_v11(), grants()).prop_map(|(a, g)| Approval {
-        grants: Some(Box::new(g)),
-        ..a
-    })
-}
-
-/// As version 11 says it: without the rest of what it grants.
-pub(crate) fn approval_v11() -> impl Strategy<Value = Approval> {
-    (any::<u32>(), bytes(), bytes(), bytes(), egress()).prop_map(
-        |(cell, label, module, version, egress)| Approval {
+    let texts = (bytes(), bytes(), bytes());
+    (any::<u32>(), texts, egress(), grants()).prop_map(
+        |(cell, (label, module, version), egress, grants)| Approval {
             cell,
             label,
             module,
             version,
             egress,
-            grants: None,
+            grants,
         },
     )
 }
@@ -508,7 +501,7 @@ fn delegate() -> Modules {
 fn add_before_delegation(message: &[u8]) -> Result<Add, Error> {
     let (kind, _, payload) = frame(message).map_err(|(_, e)| e)?;
     assert_eq!(kind, kind::ADD);
-    let mut r = Reader(payload);
+    let mut r = Reader(payload, true);
     let add = Add {
         module: r.bytes()?,
         version: r.bytes()?,

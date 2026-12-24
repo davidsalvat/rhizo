@@ -235,7 +235,7 @@ impl World {
         self.io = match thread.wait {
             Wait::Io { until } => {
                 assert_eq!(out, Outcome::Block);
-                thread.wait = Wait::Ready;
+                thread.wait = Wait::Again;
                 self.deadline = until;
                 Some(until)
             }
@@ -2043,9 +2043,9 @@ fn a_pipe_write_wakes_the_threads_of_the_cell_waiting_on_descriptors() {
     w.switch_to(main);
     w.poke(DATA + 0x300, b"x");
     assert_eq!(w.call(WRITE, &[1, DATA + 0x300, 1]).0, 1);
-    assert_ne!(w.thread(6).wait, Wait::Ready, "the console is no pipe");
+    assert!(!w.thread(6).wait.is_ready(), "the console is no pipe");
     assert_eq!(w.call(WRITE, &[wr, DATA + 0x300, 1]).0, 1);
-    assert_eq!(w.thread(6).wait, Wait::Ready, "it reads again");
+    assert_eq!(w.thread(6).wait, Wait::Again, "it reads again");
 }
 
 #[test]
@@ -2103,7 +2103,7 @@ fn futex_waits_block_and_wakes_wake() {
         1
     );
     assert_eq!(w.thread(7).wait, Wait::Ready);
-    assert_ne!(w.thread(6).wait, Wait::Ready);
+    assert!(!w.thread(6).wait.is_ready());
     assert_eq!(
         w.call(FUTEX, &[word, FUTEX_WAKE, 0]).0,
         1,

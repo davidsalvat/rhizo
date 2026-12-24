@@ -402,6 +402,11 @@ static TURNS_HELD: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ktest")]
 static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
 
+/// The copies the broker makes are closed, and their cells told that it
+/// refused them, as one with too much to do does (tests).
+#[cfg(feature = "ktest")]
+static FORKS_REFUSED: AtomicBool = AtomicBool::new(false);
+
 /// The link does nothing when the card is polled (tests).
 #[cfg(feature = "ktest")]
 static LINK_HELD: AtomicBool = AtomicBool::new(false);
@@ -630,6 +635,15 @@ impl Link {
     /// One reply from the broker, to each session its request was for.
     fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) {
         let id = header.id;
+        #[cfg(feature = "ktest")]
+        if let Reply::Forked { session, .. } = *reply
+            && FORKS_REFUSED.load(Ordering::Relaxed)
+        {
+            self.made += 1;
+            self.send(header.domain, NOBODY, &Request::Close { session });
+            let failure = Failure::Unavailable;
+            return self.reply(net, header, &Reply::Failed { session, failure });
+        }
         #[cfg(feature = "ktest")]
         match reply {
             Reply::Opened { .. } | Reply::Forked { .. } => self.made += 1,
@@ -1133,6 +1147,13 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn hold_accel_replies(hold: bool) {
         REPLIES_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Has copies refused while `refuse`, as by a broker with too much to
+    /// do (tests).
+    #[cfg(feature = "ktest")]
+    pub fn refuse_accel_forks(refuse: bool) {
+        FORKS_REFUSED.store(refuse, Ordering::Relaxed);
     }
 
     /// Leaves the link alone while `hold`, as when no poll of the card

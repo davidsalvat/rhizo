@@ -23,7 +23,7 @@ use rhizo_net::Type;
 
 pub mod frame;
 mod timer;
-mod waits;
+pub(crate) mod waits;
 
 pub(crate) use rhizo_cell::signals::{
     SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER,
@@ -466,7 +466,12 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: K
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
 ) -> Delivered {
-    let tid = cell.threads.current().tid;
+    let current = cell.threads.current();
+    // Its call ends first, as it makes it again.
+    if let Wait::Closed { .. } = current.wait {
+        return Delivered::Nothing;
+    }
+    let tid = current.tid;
     let mut done = Delivered::Nothing;
     if cell.threads.alarm != u64::MAX {
         timer::fire(cell, cx, arch);
@@ -522,7 +527,12 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A
     if current.done != 0 {
         current.regs.gpr[0] = core::mem::take(&mut current.done).into();
         current.regs.pc += arch.syscall_len();
+    } else if let Wait::Closed { .. } = current.wait {
+        // A fault before it made its call again: over, as there.
+        current.regs.gpr[0] = (-EBADF) as u64;
+        current.regs.pc += arch.syscall_len();
     }
+    current.wait = Wait::Ready;
     let Some(s) = cell.signals.as_deref() else {
         return Err(BadFrame);
     };
@@ -942,7 +952,7 @@ pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
     {
         waits::wake_waiters(cell, cx, arch);
     }
-    cell.threads.iter().any(|t| t.wait == Wait::Ready)
+    cell.threads.iter().any(|t| t.wait.is_ready())
 }
 
 /// See [`Abi::notice_wakes`](crate::Abi::notice_wakes).
@@ -1510,6 +1520,25 @@ mod tests {
         pc
     }
 
+    /// Another thread closed the descriptor of a call, and the thread
+    /// faults before it makes the call again (its code is gone): the call
+    /// is over when the handler runs, whose own calls are others.
+    #[test]
+    fn signals_fault_before_a_closed_call_is_made_again() {
+        let (mut w, me, other) = two_threads(0);
+        handle(&mut w, false, SIGSEGV, 0, 0);
+        let pc = read_empty_pipe(&mut w);
+        let fd = w.cell.regs().gpr[0];
+        assert!(w.cell.threads.make_current(other));
+        assert_eq!(w.call(57, &[fd]).0, 0);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.fault(SIGSEGV, Info::default(), None), Delivered::Handler);
+        let pid = w.cell.pid;
+        assert_eq!(w.call(172, &[]).0, pid.into(), "the handler's call");
+        w.call(139, &[]);
+        assert_eq!(waiting(&w, me), (Wait::Ready, -EBADF, pc), "past its call");
+    }
+
     #[test]
     fn signals_sa_restart_read() {
         // With SA_RESTART the read is made again after the handler.
@@ -1517,7 +1546,7 @@ mod tests {
         let pc = read_empty_pipe(&mut w);
         assert_eq!(send(&mut w, other, me, SIGUSR1), Outcome::Signal);
         let (wait, _, at) = waiting(&w, me);
-        assert_eq!((wait, at), (Wait::Ready, pc - 4), "at its call again");
+        assert_eq!((wait, at), (Wait::Again, pc - 4), "at its call again");
         assert_eq!(w.cell.threads.get(me).unwrap().regs.gpr[8], READ);
         // Without it, the read returns EINTR past its call.
         let (mut w, me, other) = two_threads(0);
