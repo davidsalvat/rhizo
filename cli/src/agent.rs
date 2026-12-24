@@ -39,22 +39,13 @@ pub fn guest_endpoint(url: &str, vmm: Vmm) -> Result<String, String> {
 /// Where an agent goes (spec `control-plane`): a root with egress `model`,
 /// the model endpoint `endpoint` (`IP:PORT`) and nothing else, as `rhizo
 /// chat` and the agent templates pass `--egress model` themselves; the
-/// endpoint is carved out of the deny floor if it is not yet.
+/// rule opens the endpoint in the deny floor for the cell.
 pub fn agent_placement(client: &mut Client, endpoint: &str) -> Result<Placement, String> {
-    let model = model_endpoint(client, endpoint)?;
+    let model = crate::floor::opening(client, endpoint)?;
     Ok(Placement {
         egress: Egress::Rules(vec![model]),
         ..Placement::root()
     })
-}
-
-/// The rule of the model endpoint `endpoint` (`IP:PORT`), carved out of the
-/// deny floor.
-fn model_endpoint(client: &mut Client, endpoint: &str) -> Result<rhizo_control::Rule, String> {
-    let model = crate::tree::endpoint_rule(endpoint)?;
-    let dir = client.dir.clone();
-    crate::floor::carve(client, &dir, model)?;
-    Ok(model)
 }
 
 fn cells(reply: &Reply) -> Result<Vec<u32>, String> {
@@ -106,7 +97,7 @@ pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
     let placement = if run.place.is_default() {
         agent_placement(client, &endpoint)?
     } else {
-        let model = Some(model_endpoint(client, &endpoint)?);
+        let model = Some(crate::floor::opening(client, &endpoint)?);
         run.place.placement(model)?
     };
     let reply = client.call(&Request::Run(Run {

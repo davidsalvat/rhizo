@@ -77,8 +77,7 @@ fn waiting(client: &mut Client) -> Result<(Vec<(u32, Approval)>, String), String
 }
 
 /// Whether what was `given` names add `a`, waiting as `n`; `false`: ask at
-/// the terminal. A kernel of protocol 11 does not say what an approval
-/// grants, so it is answered by number, as it always was (design D7).
+/// the terminal.
 fn named(n: u32, a: &Approval, given: Option<&str>, terminal: bool) -> Result<bool, String> {
     match given {
         Some(given) if given == code(n, a) => Ok(true),
@@ -87,7 +86,6 @@ fn named(n: u32, a: &Approval, given: Option<&str>, terminal: bool) -> Result<bo
              shows it"
         )),
         None if terminal => Ok(false),
-        None if a.grants.is_none() => Ok(true),
         None => Err(format!(
             "approving needs the code that `rhizo approvals` prints with what {n} grants: \
              `rhizo approve {n} CODE`"
@@ -118,15 +116,7 @@ fn block(n: u32, a: &Approval) -> String {
     field("version", &foreign(&a.version));
     field("label", &foreign(&a.label));
     field("egress", &tree::show_egress(&a.egress));
-    let Some(g) = &a.grants else {
-        field(
-            "not shown",
-            "digest, signature, limits and module policy: this VM's kernel (protocol 11) does \
-             not say them",
-        );
-        return out;
-    };
-    grants(g, &mut field);
+    grants(&a.grants, &mut field);
     out
 }
 
@@ -236,7 +226,7 @@ mod tests {
             module: b"net".to_vec(),
             version: b"1".to_vec(),
             egress: Egress::Full,
-            grants: Some(Box::new(Grants {
+            grants: Grants {
                 digest: [0xab; 64],
                 unsigned: true,
                 limits: Limits {
@@ -261,7 +251,7 @@ mod tests {
                         flags: allow::EGRESS_GRANTED,
                     }],
                 })),
-            })),
+            },
         }
     }
 
@@ -311,7 +301,7 @@ mod tests {
     #[test]
     fn a_file_only_module_shows_where_its_files_go() {
         let mut a = add();
-        let g = a.grants.as_mut().unwrap();
+        let g = &mut a.grants;
         (g.files, g.delegate) = (Some(b"python".to_vec()), None);
         let out = block(3, &a);
         assert!(out.contains("no cell: files, read-only in its children of\n"));
@@ -349,14 +339,13 @@ mod tests {
         assert_eq!(first.len(), 32);
         assert_eq!(first, code(3, &add()));
         type Change = fn(&mut Approval);
-        let grants: [Change; 7] = [
-            |a| a.grants.as_mut().unwrap().digest[63] ^= 1,
-            |a| a.grants.as_mut().unwrap().unsigned = false,
-            |a| a.grants.as_mut().unwrap().limits.memory += 1,
-            |a| a.grants.as_mut().unwrap().limits.cells += 1,
-            |a| a.grants.as_mut().unwrap().files = Some(Vec::new()),
-            |a| a.grants.as_mut().unwrap().delegate = None,
-            |a| a.grants = None,
+        let grants: [Change; 6] = [
+            |a| a.grants.digest[63] ^= 1,
+            |a| a.grants.unsigned = false,
+            |a| a.grants.limits.memory += 1,
+            |a| a.grants.limits.cells += 1,
+            |a| a.grants.files = Some(Vec::new()),
+            |a| a.grants.delegate = None,
         ];
         let named: [Change; 5] = [
             |a| a.cell = 8,
@@ -374,8 +363,7 @@ mod tests {
     }
 
     /// Spec `control-plane`, "The code of an approval": a script needs the
-    /// code of what waits; a terminal asks; a kernel of protocol 11 is
-    /// answered by number.
+    /// code of what waits; a terminal asks.
     #[test]
     fn a_script_names_what_it_approves() {
         let a = add();
@@ -389,9 +377,5 @@ mod tests {
         let why = named(3, &a, None, false).unwrap_err();
         assert!(why.contains("`rhizo approvals` prints"), "{why}");
         assert_eq!(named(3, &a, None, true), Ok(false));
-        let old = Approval { grants: None, ..a };
-        assert_eq!(named(3, &old, None, false), Ok(true));
-        assert_eq!(rows(&old, "memory"), [""; 0]);
-        assert!(block(3, &old).contains("not shown:"));
     }
 }

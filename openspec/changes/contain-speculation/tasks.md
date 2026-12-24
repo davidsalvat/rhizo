@@ -51,5 +51,5 @@ without the maintainers' word, asked with the figures.
 
 ## 9. Branch history (D6)
 
-- [ ] 9.1 AArch64: `CLRBHB` or Arm's loop in vectors of their own; verify the scenario, and unchanged `-icount` figures with it off; its text says that CI cannot time it
+- [x] 9.1 AArch64: `CLRBHB` or Arm's loop in vectors of their own; verify the scenario, and unchanged `-icount` figures with it off; its text says that CI cannot time it
 - [ ] 9.2 x86_64, open until somebody runs Rhizo on a machine that shows IBRS without `BHI_DIS_S` (an Ice Lake or Cascade Lake of one's own): Intel's short sequence, timed there first

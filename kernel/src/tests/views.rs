@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_view_number_is_never_used_twice),
     ktest_case!(a_template_loses_a_revoked_view),
     ktest_case!(a_child_has_no_view_of_its_template),
+    ktest_case!(copies_without_a_view_keep_their_limits),
     ktest_case!(copies_of_an_owner_keep_their_own),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
     ktest_case!(renames_do_not_signal),
@@ -335,6 +336,78 @@ fn a_child_has_no_view_of_its_template() {
     });
     let child = host.tree().children(asker).next().expect("the copy");
     assert!(!reaches(&mut host, child, owner), "a view it was not given");
+    assert!(host.drop_template(template));
+}
+
+/// Spec `isolation`, "Descriptor and socket quotas per cell": copies of a cell that holds a view,
+/// whose files are made anew without it, keep its limits on descriptors and
+/// sockets, and so do copies of them: a child from a template that holds
+/// the view, and the copy past the longest chain of grants.
+fn copies_without_a_view_keep_their_limits() {
+    let mut host = Host::new();
+    let owner = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, owner, "idle\n");
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    let holder = spawn(&mut host, "limits", &[b"wait"]);
+    let quota = rhizo_cell::quota::Quota {
+        files: 16,
+        sockets: 3,
+        ..rhizo_cell::quota::Quota::NONE
+    };
+    assert!(host.set_quota(holder, quota));
+    until_printed(&mut host, holder, "ready\n");
+    host.grant_view(v, holder, b"/w", true, b"work")
+        .expect("granted");
+
+    let mut copy = holder;
+    while !host.held(copy).is_empty() {
+        copy = host.fork(copy, 1).expect("forked")[0];
+    }
+    let copies = [copy, host.fork(copy, 1).expect("forked")[0]];
+
+    let template = host.fork(holder, 1).expect("forked")[0];
+    assert!(host.freeze(template));
+    let mut files = rhizo_fs::Fs::new();
+    let hello = crate::cell::test_image("hello");
+    files.put_file(b"/hello", hello).expect("a program");
+    let asker = crate::cell::test_image("asker");
+    let asker = host
+        .spawn_with_files(asker, &[b"asker", b"kinds"], files, true, false)
+        .expect("spawn asker");
+    let budget = rhizo_cell::quota::Quota {
+        memory: 48 << 20,
+        sockets: 64,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 3), "a budget for children");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    // Its fork and `/hello` end, the template's copy waits.
+    host.run(|h| {
+        let said = h.output(asker).unwrap_or_default();
+        let mut lines = said.split_inclusive(|&b| b == b'\n');
+        lines.any(|l| l.starts_with(b"template 0") && l.ends_with(b"\n"))
+            && h.tree().children(asker).count() == 1
+    });
+    let child = host.tree().children(asker).next().expect("the copy");
+    let sockets = host.tree().own(child).expect("live").sockets;
+
+    let mut got = alloc::string::String::new();
+    let mut want = alloc::string::String::new();
+    for (id, sockets) in [(copies[0], 3), (copies[1], 3), (child, sockets)] {
+        assert!(host.write_file(id, b"/go", b""));
+        host.run(|h| h.finished(id).is_some());
+        let (_, out) = ended(&host, id);
+        got.push_str(out.rsplit_once("ready\n").map_or(&*out, |(_, o)| o));
+        // The console's three and `/go`, which it keeps open.
+        let limits = "errno 23 files 12 errno 24";
+        want.push_str(&alloc::format!("nofile 16 sockets {sockets} {limits}\n"));
+    }
+    assert_eq!(got, want);
     assert!(host.drop_template(template));
 }
 

@@ -6,7 +6,8 @@
 While the broker waits for a hosted model's answer on one session, it
 SHALL go on answering every other session, those of the same connection
 among them. A provider's error, a timeout or an answer it cannot read
-SHALL fail only the request that met it, and SHALL end no session.
+SHALL fail only the request that met it, and SHALL end no session. The
+same holds for a local model's server that the broker reaches over HTTP.
 
 #### Scenario: A provider that takes its time
 - **WHEN** a provider holds back its answer to one session's turn and a session of another domain sends a turn on the same connection
@@ -15,6 +16,10 @@ SHALL fail only the request that met it, and SHALL end no session.
 #### Scenario: A provider's error
 - **WHEN** a provider answers one turn with status 500 and answers the next
 - **THEN** the first turn fails, the same session's next turn is answered, and the sessions of other domains never notice
+
+#### Scenario: A local server that does not answer
+- **WHEN** a local model's server fails one domain's turn while a turn of another domain waits for it
+- **THEN** the first turn fails and may be sent again, and the second is answered with its session's context
 
 #### Scenario: Closed while its provider thinks
 - **WHEN** a cell closes a session whose turn is in flight
@@ -58,3 +63,24 @@ it keeps; without them, every later turn on that session SHALL fail with
 #### Scenario: A lost device's context
 - **WHEN** an engine loses its device during a cell's third turn and the cell sends that turn again
 - **THEN** its tokens are those of a cell whose device was never lost
+
+### Requirement: A lost context
+No turn SHALL be answered without its session's context. While the broker
+does not hold it whole, a turn SHALL wait for it or fail, once. A copy of
+the cell SHALL have the same context, and a suspend SHALL NOT wait for it.
+
+#### Scenario: Lost again on its way back
+- **WHEN** the connection breaks while a context is put back, with a turn waiting behind it
+- **THEN** the cell reads one failure, and the same turn sent again is answered with its context
+
+#### Scenario: A context refused
+- **WHEN** a session is loaded on a model that refuses its tokens
+- **THEN** each of its turns fails with the broker's error
+
+#### Scenario: Copied without its context
+- **WHEN** a cell is forked while the broker does not hold its session's context
+- **THEN** the copy's answers are those of a copy whose source lost nothing
+
+#### Scenario: Suspended without its context
+- **WHEN** a cell is suspended while its context is put back
+- **THEN** it is suspended without waiting for the broker, and goes on with its context once resumed

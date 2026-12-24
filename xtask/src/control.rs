@@ -3703,6 +3703,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                         prefix: 33,
                         lo: 9,
                         hi: 9,
+                        opens: false,
                     }]),
                     ..Placement::root()
                 },
@@ -4281,21 +4282,52 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &format!("an `egress-denied` line with `{denied}`"),
         )?;
         // `--egress model` naming another endpoint, as `rhizo chat --llm`
-        // does, carves exactly that one out, audited.
+        // does, opens exactly that one, for that cell: the floor stays
+        // shut for another allowed everywhere while it runs, and unchanged.
         let llm = format!("http://{bind}:{service_port}");
         let out = ok(&[
             "run", "reach", "--egress", "model", "--llm", &llm, "--", &service, &endpoint,
         ])?;
         must(
             out.contains("CD\n"),
-            "`--egress model --llm` carves its endpoint out of the floor, and allows only it",
+            "`--egress model --llm` opens its endpoint in the floor, and allows only it",
             "`CD` (connected, then denied by its policy)",
         )?;
+        let out = ok(&[
+            "run",
+            "idle",
+            "--detach",
+            "--egress",
+            "full,model",
+            "--llm",
+            &llm,
+        ])?;
+        let holder = started(out);
+        let opens = format!("tcp:{host}/32:{service_port} (opens the deny floor)");
+        must(
+            ok(&["ps", "--tree"])?.contains(&opens),
+            "`rhizo ps --tree` shows what a cell opens of the floor",
+            &format!("a row with `{opens}`"),
+        )?;
+        let out = ok(&[
+            "run", "reach", "--egress", "full", "--", &service, &endpoint,
+        ])?;
+        must(
+            out.contains("DC\n"),
+            "another cell's opening opens nothing for a cell with egress `full`",
+            "`DC` (denied by the floor, then connected)",
+        )?;
+        ok(&["kill", &holder])?;
+        let full = started(ok(&["run", "idle", "--detach", "--egress", "full"])?);
+        refused(&[
+            "run", "idle", "--parent", &full, "--egress", "model", "--llm", &llm,
+        ])?;
+        ok(&["kill", &full])?;
         let out = ok(&["audit", "tail", "--kind", "floor"])?;
         must(
-            out.contains(&format!("tcp:{host}/32:{service_port}-{service_port}")),
-            "`rhizo audit tail` shows the floor changed with the endpoint carved out",
-            "a `floor` line naming it",
+            !out.contains(&format!("tcp:{host}/32:{service_port}-{service_port}")),
+            "an endpoint opened for a cell leaves the VM's floor unchanged",
+            "no `floor` line naming it",
         )?;
         // The package proxy (design D5 of `add-cell-modules`): the floor
         // keeps it from every cell but a builder, whose egress is the
@@ -4688,6 +4720,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
                 )?;
             }
+            // Built without `--import`, the first one runs nothing and is
+            // written.
+            let sneaky = files.join("sneaky.txt");
+            let out = ok(&[
+                "module",
+                "build",
+                &sneaky.to_string_lossy(),
+                "--name",
+                "sneaky",
+                "--version",
+                "1.0",
+                "--out",
+                &out_arg,
+                "--offline",
+            ])?;
+            must(
+                out.contains("built ") && files.join("sneaky-1.0.rzmod").exists(),
+                "a package that changes its files when imported builds if nothing imports it",
+                "`built .../sneaky-1.0.rzmod`",
+            )?;
             older_module(&module, &frozen, &files, &ok, &refused_with)
                 .map_err(|e| fail(&e, "a module built before is reviewed and loads"))?;
             let refused = |words: &[&str]| match rhizo_run(words)? {
@@ -4704,6 +4756,66 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "the built module loads into the module table",
                 "a `demo 1.0` row with `(memory made here)` in `rhizo module list`",
             )?;
+            const MIN_LIMITS: &[u8] = b"\n[min_limits]\n";
+            // An agent that asks for no limits gets an answer from it, and
+            // the reason from the same module without least limits (change
+            // `built-modules-answer`).
+            let mut bare = std::fs::read(&module).map_err(|e| e.to_string())?;
+            let start = bare
+                .windows(MIN_LIMITS.len())
+                .rposition(|w| w == MIN_LIMITS)
+                .ok_or("the built manifest has no least limits")?;
+            let len = &bare[bare.len() - 4..];
+            let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+            let text = bare.len() - 4 - len;
+            let top = String::from_utf8_lossy(&bare[text..start])
+                .replace("name = \"demo\"", "name = \"bare\"");
+            bare.truncate(text);
+            bare.extend_from_slice(top.as_bytes());
+            bare.extend_from_slice(&(top.len() as u32).to_le_bytes());
+            let bare_path = files.join("bare-1.0.rzmod");
+            std::fs::write(&bare_path, &bare).map_err(|e| e.to_string())?;
+            ok(&["module", "load", &bare_path.to_string_lossy(), "--unsigned"])?;
+            let _ = std::fs::remove_file(&bare_path);
+            let policy = files.join("built.toml");
+            std::fs::write(
+                &policy,
+                "[budget]\nchildren = 1\nmemory = \"32M\"\nsockets = 4\n\n\
+                 [[allow]]\nmodule = \"demo\"\nunsigned = true\n\n\
+                 [[allow]]\nmodule = \"bare\"\nunsigned = true\n",
+            )
+            .map_err(|e| e.to_string())?;
+            let out = ok(&[
+                "run",
+                "python",
+                "--file",
+                "/app/agent.py=import rhizo_module\n\
+                 for lack in {}, {'memory': 1 << 24}, {'memory': 1 << 24, 'cpu': 9}:\n    \
+                     try: rhizo_module.add('bare', 'bare', **lack)\n    \
+                     except OSError as e: print('bare', e)\n\
+                 demo = rhizo_module.add('demo', 'demo')\n\
+                 print('demo', demo.eval('import rhizo_demo; rhizo_demo.ANSWER'))\n",
+                "--modules",
+                &policy.to_string_lossy(),
+                "--mem",
+                "64M",
+                "--sockets",
+                "8",
+                "--cells",
+                "1",
+                "--",
+                "/app/agent.py",
+            ])?;
+            must(
+                ["`memory`", "`cpu`", "`sockets`"].iter().all(|lack| {
+                    out.lines()
+                        .any(|l| l.starts_with("bare ") && l.contains(&format!("needs {lack}")))
+                }) && out.lines().any(|l| l.starts_with("demo 4")),
+                "a built module answers an agent that asks for no limits, and one without \
+                 least limits is refused with what is missing",
+                "`bare ... needs` `memory`, `cpu` and `sockets`, then `demo 4...`",
+            )?;
+            ok(&["module", "unload", "bare@1.0"])?;
             ok(&["module", "unload", "demo@1.0"])?;
             // `rhizo module review` and `approve` (task 3.2): what the
             // operator sees, read from the module's own files, then the
@@ -4728,6 +4840,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     && shown.contains("/site-packages/rhizo_demo/__init__.py"),
                 "`rhizo module review --files` lists the installed files after the same review",
                 "the same review, then `installed (N files):` and those of `rhizo_demo`",
+            )?;
+            refused_with(
+                &[
+                    "module",
+                    "review",
+                    &module_arg,
+                    "--files",
+                    "--deadline",
+                    "1ms",
+                ],
+                "not done in 1ms (`--deadline` gives it more)",
             )?;
             let pass = "control step passphrase\n";
             let (made, out) = rhizo_with(
@@ -4990,8 +5113,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             up()?;
             let template_path = path(&template_file);
             // A loaded file holds no authority (spec `snapshots`): the host
-            // gives it its egress, which carves the model endpoint out of
-            // the new VM's deny floor.
+            // gives it its egress, which opens the model endpoint for it.
             let model_egress = ["--egress", "model", "--llm", llm.as_str()];
             let mut words = vec!["load", &template_path, "--template"];
             words.extend(model_egress);
@@ -5659,7 +5781,11 @@ fn failing_loads(
         std::fs::write(&*path, joined_module(contents, &text)).map_err(|e| e.to_string())?;
         let load = ["module", "load", &path, "--unsigned", "--deadline", "10s"];
         let out = refused(&load)?;
-        if !out.contains(why) || out.contains("imported odd") != imported {
+        let late = "not done in 10s (`--deadline` gives it more)";
+        if !out.contains(why)
+            || out.contains("imported odd") != imported
+            || out.contains(late) != why.starts_with("took too long")
+        {
             return Err(format!("a load that should say `{why}` said:\n{out}"));
         }
         let ((after, now), modules) = (held()?, ok(&["module", "list"])?);
@@ -5817,6 +5943,41 @@ fn written_wheels(
     match load(&pinned(&wheel)?, &wheel, "early") {
         Err(e) if e.contains("| FAIL early\\ntree abab") => {}
         got => return Err(format!("a file name with line breaks: {got:?}")),
+    }
+    server_finds_no_package()
+}
+
+/// A package cannot stand in for a module that the module server looks for
+/// and the interpreter lacks (change `skip-idle-save`, design D1). This
+/// interpreter lacks none that `rhizo_module.py` looks for, so the script's
+/// `serve` runs here, on the host, with a server that looks for one that only
+/// `site-packages` has: with no package to import, that one does not run.
+fn server_finds_no_package() -> Result {
+    let dir = std::env::temp_dir().join(format!("rhizo-server-{}", std::process::id()));
+    let site = dir.join("site");
+    let server = "try:\n    import rhizo_lacks\nexcept ImportError:\n    pass\n\n\n\
+                  def serve(interface, modules):\n    print(interface, modules)\n";
+    let lacks = "open(__file__ + '.ran', 'w').close()\n";
+    std::fs::create_dir_all(&site)
+        .and_then(|()| std::fs::write(dir.join("rhizo_module.py"), server))
+        .and_then(|()| std::fs::write(site.join("rhizo_lacks.py"), lacks))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let root = crate::cpython::root();
+    let script = "import sys\napp, server, site = sys.argv[1:]\nsys.argv = ['']\n\
+                  sys.path[:0] = [server, app]\nimport rhizo_build\n\
+                  rhizo_build.SITE = site\nrhizo_build.serve([])\n";
+    let out = std::process::Command::new(root.join("usr/bin/python3"))
+        .env_clear()
+        .args(["-B", "-c", script])
+        .args([&root.join("app"), &dir, &site])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let ran = site.join("rhizo_lacks.py.ran").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    if ran || out.stdout != b"repl:python []\n" {
+        return Err(format!(
+            "a package ran though none was to be imported ({ran}): {out:?}"
+        ));
     }
     Ok(())
 }
