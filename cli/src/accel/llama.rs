@@ -17,6 +17,7 @@ use rhizo_accel::frame::{Failure, Params, Request};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// A `llama-server` serving [`Model`].
 #[derive(Debug)]
@@ -73,7 +74,7 @@ impl Llama {
     /// serves `model`. It must be up, and pass [`check`].
     pub fn new(url: &str, model: Model) -> Result<Self, String> {
         let address = http::address(url)?;
-        let slots = check(&address)?;
+        let slots = check(&address, http::in_time())?;
         Ok(Self {
             server: Arc::new(Mutex::new(Server {
                 address,
@@ -97,8 +98,9 @@ impl Llama {
 impl Server {
     /// Its answer to a turn of `owner`, whose whole context is `context`.
     fn turn(&mut self, owner: Owner, mut context: Vec<u32>, params: Params) -> Answer {
+        let until = http::in_time();
         if !self.checked {
-            let slots = check(&self.address).map_err(|e| {
+            let slots = check(&self.address, until).map_err(|e| {
                 eprintln!("broker: {e}");
                 http::Error::NoAnswer
             })?;
@@ -111,7 +113,7 @@ impl Server {
             true => shared(&held, &context),
             false => 0,
         };
-        let reply = post(&self.address, i, &context, params, keeps > 0);
+        let reply = post(&self.address, i, &context, params, keeps > 0, until);
         // One that refuses the request is still the one checked.
         self.checked = matches!(reply, Err(http::Error::Status(400..=499)));
         let reply = reply?;
@@ -139,9 +141,9 @@ const PROBE: usize = 32;
 /// that a slot reuses its own tokens only: a prompt it computed is computed
 /// again once another took its place, in that slot and in another; and it
 /// drafts no tokens, as some ways to do it keep one table for all slots.
-fn check(address: &str) -> Result<usize, String> {
+fn check(address: &str, until: Instant) -> Result<usize, String> {
     let no = |e| format!("http://{address}: no answer of a llama-server ({e:?})");
-    let props = http::get(address, "/props").map_err(no)?;
+    let props = http::get(address, "/props", until).map_err(no)?;
     let slots = props["total_slots"].as_u64();
     let slots = slots.filter(|n| (1..=1024).contains(n));
     let slots = slots.ok_or_else(|| format!("http://{address}: it names no slots"))? as usize;
@@ -163,7 +165,7 @@ fn check(address: &str) -> Result<usize, String> {
         (0, &both),
     ];
     for (slot, prompt) in &tried[..if slots > 1 { 5 } else { 4 }] {
-        let reply = post(address, *slot, prompt, probe, true).map_err(no)?;
+        let reply = post(address, *slot, prompt, probe, true, until).map_err(no)?;
         let done = Completion::read(&reply).ok_or_else(|| no(http::Error::NoAnswer))?;
         if done.drafts {
             return Err(format!(
@@ -210,7 +212,14 @@ impl Completion {
 
 /// Has the server at `address` go on from `prompt` in slot `slot`, from
 /// what that holds if `cached`.
-fn post(address: &str, slot: usize, prompt: &[u32], params: Params, cached: bool) -> Answer {
+fn post(
+    address: &str,
+    slot: usize,
+    prompt: &[u32],
+    params: Params,
+    cached: bool,
+    until: Instant,
+) -> Answer {
     let body = json!({
         "prompt": prompt,
         "n_predict": params.max,
@@ -221,7 +230,7 @@ fn post(address: &str, slot: usize, prompt: &[u32], params: Params, cached: bool
         "n_cache_reuse": 0,
         "return_tokens": true,
     });
-    http::post(address, "/completion", None, &body)
+    http::post(address, "/completion", None, &body, until)
 }
 
 impl Engine for Llama {
@@ -283,9 +292,9 @@ impl Engine for Llama {
         matches!(request, Request::Generate { .. })
     }
 
-    /// One: its server is one device.
-    fn places(&self) -> usize {
-        1
+    /// Its server is one device.
+    fn one_call(&self) -> bool {
+        true
     }
 
     fn close(&mut self, session: u32) -> Result<(), Failure> {
