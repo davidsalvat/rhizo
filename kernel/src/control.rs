@@ -1854,8 +1854,11 @@ impl Server {
             {
                 entry.out = new;
             }
-            if !entry.out.is_empty() {
-                let n = entry.out.len().min(part - FRAMES).min(MAX_OUTPUT);
+            let n = entry.out.len().min(part - FRAMES).min(MAX_OUTPUT);
+            if n > 0 || matches!(entry.place, Place::Ended(_)) {
+                room -= (n + FRAMES) * entry.watchers.len();
+            }
+            if n > 0 {
                 let rest = entry.out.split_off(n);
                 let message = Message::Output {
                     cell: entry.id,
@@ -1864,7 +1867,6 @@ impl Server {
                 for &w in &entry.watchers {
                     send(w, &message);
                 }
-                room -= (n + FRAMES) * entry.watchers.len();
             }
             if entry.out.is_empty() {
                 let id = entry.id;
