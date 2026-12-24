@@ -5391,7 +5391,11 @@ fn written_wheels(
         write("0-0", one)?;
         write("0-1", two)?;
         write("all", b"")?;
-        let before = output.until("tree ")?;
+        let before = output.until("tree ");
+        let before = before.map_err(|e| {
+            let _ = ok(&["kill", &cell.to_string()]); // forget it
+            format!("{e}; it printed:\n{}", log.borrow())
+        })?;
         write("import", b"")?;
         let after = output.until("warm")?;
         ok(&["kill", &cell.to_string()])?;
@@ -5427,18 +5431,28 @@ fn written_wheels(
     }
     files.push(("odd.py".to_string(), b"ODD = '\\d'\n".to_vec()));
     let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let pinned = |wheel: &[u8]| -> Result<String> {
+        let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
+        std::fs::write(&at, wheel).map_err(|e| e.to_string())?;
+        let sha = crate::cpython::sha256(&at);
+        let _ = std::fs::remove_file(&at);
+        Ok(format!("early==1.0 --hash=sha256:{}\n", sha?))
+    };
     let wheel = crate::hostnet::wheel(&files);
-    let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
-    std::fs::write(&at, &wheel).map_err(|e| e.to_string())?;
-    let sha = crate::cpython::sha256(&at);
-    let _ = std::fs::remove_file(&at);
-    let lock = format!("early==1.0 --hash=sha256:{}\n", sha?);
-    let (before, after) = load(&lock, &wheel, "early")?;
+    let (before, after) = load(&pinned(&wheel)?, &wheel, "early")?;
     let early = before.contains("MARK") || before.contains("imported early");
     if early || after != "imported early\nwarm\n" {
         return Err(format!(
             "something of a wheel ran by itself: before the digest:\n{before}after it:\n{after}"
         ));
+    }
+    // The compiler's warnings name the file: this one would print a digest of
+    // the wheel's choice.
+    let name = format!("early\ntree {}\n.py", "ab".repeat(32));
+    let wheel = crate::hostnet::wheel(&[(&name, b"ODD = '\\d'\n")]);
+    match load(&pinned(&wheel)?, &wheel, "early") {
+        Err(e) if e.contains("a file name that cannot be printed") => {}
+        got => return Err(format!("a file name with line breaks: {got:?}")),
     }
     Ok(())
 }

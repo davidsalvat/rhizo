@@ -130,6 +130,10 @@ def entries(wheel):
         packed, plain, name_len, extra, comment = struct.unpack_from("<IIHHH", wheel, at + 20)
         local, = struct.unpack_from("<I", wheel, at + 42)
         name = wheel[at + 46 : at + 46 + name_len].decode()
+        # Names end up in lines the host reads (a warning of the compiler, a
+        # failure below): one with a line break would write a line of its own.
+        if not name.isprintable():
+            fail(f"{name!a}: a file name that cannot be printed")
         at += 46 + name_len + extra + comment
         n, e = struct.unpack_from("<HH", wheel, local + 26)
         start = local + 30 + n + e
