@@ -236,7 +236,11 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         });
         // Its token dies once it is ready, or failed (design D5).
         let ended = proxy.end(&token);
-        let (id, watch, installed) = ready?;
+        let (id, watch, installed) = match (ready, &ended) {
+            // A builder whose proxy failed says only that nobody answers.
+            (Err(e), Err(why)) => return Err(format!("{e}; {why}")),
+            (ready, _) => ready?,
+        };
         ended?;
         // Resumed it is no builder: its warm-up has no network.
         client.call(&Request::Resume(id))?;
