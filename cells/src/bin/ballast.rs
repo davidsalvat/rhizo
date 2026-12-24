@@ -13,7 +13,9 @@
 //! half of each, then prints `checked`, yields, and exits. With `beat` as
 //! argument 1 it maps, writes and unmaps a page every 200 ms, for ever;
 //! with `churn`, argument 2 MiB (default 8) every 50 ms, for ever (design
-//! D3 of `report-what-stays-free`).
+//! D3 of `report-what-stays-free`). With `more` as argument 3, once it
+//! has read its pages back it asks for 1 MiB and prints `refused` if it
+//! gets `ENOMEM` (change `finite-default-limits`).
 #![no_std]
 #![no_main]
 
@@ -122,6 +124,12 @@ fn main() -> i32 {
         }
     }
     print(b"checked\n");
+    if arg(3) == Some(b"more") {
+        let more = [0, 1 << 20, 3, 0x22, usize::MAX, 0];
+        if syscall(nr::MMAP, more) == -12 {
+            print(b"refused\n");
+        }
+    }
     yield_now();
     0
 }

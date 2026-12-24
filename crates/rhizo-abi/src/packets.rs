@@ -431,10 +431,15 @@ pub(crate) fn recvmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S:
                     let counted = mine
                         && fds.len() < room
                         && cx.frames.charge(bytes)
-                        && (reserved || cx.services.can_store(bytes) || {
-                            cx.frames.credit(bytes);
-                            false
-                        });
+                        && (reserved
+                            || {
+                                let holds = cx.frames.metered().map_or(0, |(used, _)| used);
+                                cx.services.can_store(bytes, holds)
+                            }
+                            || {
+                                cx.frames.credit(bytes);
+                                false
+                            });
                     let new = match counted {
                         true => cx.fs.socket_fd(id, false, cloexec).ok(),
                         false => None,

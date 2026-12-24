@@ -242,6 +242,26 @@ fn a_reserved_cell_asks_the_kernel_for_a_shared_list() {
     assert_eq!(w.services.aside, None);
 }
 
+/// A cell without a memory limit is refused the tables it shares with a copy
+/// by what it would hold with their names (design D2 of
+/// `finite-default-limits`), to the frame; one with a limit is not.
+#[test]
+fn a_copy_of_tables_asks_what_the_cell_would_hold() {
+    let no_limit = Quota::NONE.frames();
+    for (limit, more, want) in [(no_limit, 0, 0), (no_limit, 1, -ENOMEM), (1 << 20, 1, 0)] {
+        let mut w = world(Arch::Aarch64);
+        let source = w.fs.clone();
+        let (_, names) = w.fs.own_cost();
+        let used = 500;
+        w.frames.metered = Some((used + more, limit));
+        w.services.most = Some(used + names.div_ceil(FRAME_SIZE));
+        // Close: changes the tables and asks for nothing else.
+        assert_eq!(w.call(57, &[FILE]).0, want, "{limit} {more}");
+        assert_eq!(w.fs.shares_with(&source), want != 0);
+        assert_eq!(w.services.aside, None, "nothing kept");
+    }
+}
+
 /// `bind` makes a name: refused, nothing is left of it.
 #[test]
 fn bind_on_a_shared_directory_is_refused_and_then_works() {
