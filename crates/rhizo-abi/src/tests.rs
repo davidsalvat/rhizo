@@ -47,7 +47,7 @@ impl Services for FakeServices {
     fn random(&mut self, out: &mut [u8]) {
         out.fill(0xa5);
     }
-    fn can_store(&mut self, bytes: u64) -> bool {
+    fn can_store(&mut self, bytes: u64, _holds: u64) -> bool {
         match &mut self.room {
             None => true,
             Some(room) if *room >= bytes => {

@@ -63,7 +63,10 @@ Commands:
                              PROTO:CIDR:PORTS (tcp:140.82.112.0/20:443),
                              several joined by commas
       --ceiling <policy>     Its exposure ceiling (default: its egress)
-      --mem <size>           Memory limit (256M, 2G)
+      --mem <size>           Memory limit (256M, 2G), set aside for the cell.
+                             Without it nothing is: several cells without a
+                             limit can leave too little for a new one or for
+                             each other. Give it to cells you do not trust
       --cpu-time <time>      CPU time limit (90s, 500ms)
       --sockets <n>          Socket limit
       --cells <n>            Descendant limit (its children need one)

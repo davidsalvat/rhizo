@@ -2,7 +2,7 @@
 
 - [ ] 1.1 The boot option and the rule where a cell without a memory limit
   takes a page or kernel memory (D2, D8). Verify with host tests of the meter
-  and with in-kernel tests that fail before: one cell, then four, take all
+  and with in-kernel tests that fail before: one cell, then two, take all
   they can and a new cell runs; without the option nothing changes; a cell
   with a limit still gets all of it; a cell is not refused because a
   balloon report has blocks out, for a page or for kernel memory. The

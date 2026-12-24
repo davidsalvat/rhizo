@@ -74,6 +74,9 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
         summary.page_table_frames,
     );
 
+    #[cfg(feature = "cells")]
+    memory::leave_free(options.leave_free);
+
     let ready = {
         use rhizo_hal::CycleCounter;
         arch::timer::Counter.cycles()

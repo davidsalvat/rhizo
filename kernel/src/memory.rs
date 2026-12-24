@@ -326,12 +326,49 @@ pub fn free_for_cells() -> u64 {
     with_frames(|f| (f.free_frames() as u64).saturating_sub(kept_frames(f))).unwrap_or(0)
 }
 
+/// How many times the frames it leaves free for cells a cell without a
+/// memory limit may hold: 3 where the host asked for it, else no bound
+/// (design D2 of `finite-default-limits`).
+#[cfg(feature = "cells")]
+static TIMES_FREE: AtomicU64 = AtomicU64::new(NO_BOUND);
+
+/// More than the frames of any cell, and small enough that its product with
+/// any count of frames fits 64 bits.
+#[cfg(feature = "cells")]
+const NO_BOUND: u64 = 1 << 32;
+
+/// Turns on or off that cells without a memory limit leave memory free.
+#[cfg(feature = "cells")]
+pub fn leave_free(on: bool) {
+    TIMES_FREE.store(if on { 3 } else { NO_BOUND }, Ordering::Relaxed);
+}
+
+/// Whether a cell without a memory limit may hold `holds` frames and leave
+/// `left` free for cells. One more than `left`, so that without a bound a
+/// cell may take the last.
+#[cfg(feature = "cells")]
+#[inline(always)]
+fn leaves_enough(holds: u64, left: u64) -> bool {
+    holds <= (left + 1) * TIMES_FREE.load(Ordering::Relaxed)
+}
+
 /// Whether cells may take `bytes` more (frames or heap) and still leave the
 /// kernel its reserve and reserved domains what is set aside for them.
 #[cfg(feature = "cells")]
 pub fn cells_may_take(bytes: u64) -> bool {
-    with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
-        .unwrap_or(false)
+    cell_may_hold(bytes, 0)
+}
+
+/// [`cells_may_take`], for a cell without a memory limit that would then
+/// hold `holds` frames.
+#[cfg(feature = "cells")]
+pub fn cell_may_hold(bytes: u64, holds: u64) -> bool {
+    with_frames(|f| {
+        let free = f.free_frames() as u64;
+        let kept = kept_frames(f) + bytes.div_ceil(FRAME_SIZE);
+        free >= kept && leaves_enough(holds, free - kept)
+    })
+    .unwrap_or(false)
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a
@@ -376,12 +413,20 @@ pub fn low() -> bool {
 /// meter took these frames out of it before asking).
 #[cfg(feature = "cells")]
 pub fn alloc_for_cell(count: usize) -> Option<u64> {
+    alloc_unlimited(count, 0)
+}
+
+/// [`alloc_for_cell`], for a cell without a memory limit that then holds
+/// `holds` frames.
+#[cfg(feature = "cells")]
+#[inline(always)]
+pub fn alloc_unlimited(count: usize, holds: u64) -> Option<u64> {
     with_frames(|f| {
         let (free, kept) = (f.free_frames() as u64, kept_frames(f) + count as u64);
         if free < kept + WATERMARK {
             LOW.store(true, Ordering::Relaxed);
         }
-        if free < kept {
+        if free < kept || !leaves_enough(holds, free - kept) {
             return None;
         }
         match count {

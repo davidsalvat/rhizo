@@ -153,7 +153,13 @@ impl Lazy {
     #[inline]
     pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
         match meter.limit() < Quota::NONE.frames() {
-            false => self.restore(pt, &mut cell_frames(meter), addr),
+            false => {
+                let mut frames = Metered::<_, true> {
+                    frames: KernelFrames,
+                    meter,
+                };
+                self.restore(pt, &mut frames, addr)
+            }
             true => self.restore_counted(pt, meter, addr),
         }
     }

@@ -199,6 +199,7 @@ fn laptop(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
     for _ in 0..opts.runs.clamp(1, 3) {
@@ -328,6 +329,7 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let runs = if opts.soak { 1 } else { opts.runs.clamp(1, 3) };
     let mut samples: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();

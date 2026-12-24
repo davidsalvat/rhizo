@@ -197,6 +197,7 @@ pub fn measure(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
@@ -288,6 +289,7 @@ fn icount(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples = Samples::default();
     for guest in [&plain, profiled] {
@@ -570,6 +572,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), opts)?;
     if run.result == VmResult::Failed {

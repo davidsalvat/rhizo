@@ -25,28 +25,42 @@ more than three times what is left free for cells. "Free for cells" is what
 the kernel already checks at each page: free frames, less the kernel's
 reserve, less what is set aside for cells with a limit.
 
-One cell alone stops at 75 %, and `n` cells together at `3n / (3n + 1)`:
-there is always something left, however many there are.
+Each cell that takes all it can gets three quarters of what is left, so `n`
+of them leave `1 / 4^n`. About the third runaway leaves room only for
+something like `hello`. Left free for cells, of 209 MiB (calculated):
+
+| Runaway cells | Factor 3 (chosen) | Factor 2 | Factor 1 |
+|---|---|---|---|
+| 1 | 52 MiB | 70 | 104 |
+| 2 | 13 MiB | 23 | 52 |
+| 3 | 3 MiB | 8 | 26 |
+| 4 | 1 MiB | 3 | 13 |
+
+**Not promised:** several cells without a limit can still leave too little for
+a new program, or for each other. `--mem` is the answer for cells that are not
+trusted.
 
 | | Free before | One cell takes | Left free | A new `hello`, CPython and python-agent |
 |---|---|---|---|---|
 | Today | 208.8 MiB | 197 MiB | 7.9 MiB | All three refused, `OutOfMemory` |
 | The rule | 208.8 MiB | 145 MiB | 58.2 MiB | All three run |
 
-With four such cells one after another, the first three hold 148, 34 and
-5 MiB, the fourth gets too little for its script to say, 13 MiB stay free,
-and a new `hello` runs. A larger program may then be refused: the rule keeps
-the VM usable, it does not promise room.
+Measured with such cells one after another in another run: the first three
+hold 148, 34 and 5 MiB, and 60, 21 and 11 MiB are free in all, 8 of them the
+kernel's reserve.
 
 Alternatives:
 
 | Option | What it leaves |
 |---|---|
-| A fixed cap for each cell (75 % of the VM) | Two cells fill the VM, and a copy is a new cell with a cap of its own |
+| A fixed cap for each cell (75 % of the VM) | Two cells leave nothing, against 13 MiB. A cap of 25 % leaves more after two or three (105 and 52 MiB) and nothing after four, but it is 52 MiB here: Node.js and numpy do not fit, even alone |
 | One cap shared by all cells without a limit | Holds for any number, but the first cell uses it up and every other cell without a limit fails: the same failure, with memory left over. It also needs a counter that every CPU changes at each page. Not measured, as it fails before its cost matters |
 | A default reservation | `rhizo fork N 3` of a cell with 64 MiB or more reserved is refused in this VM (32 and 48 MiB pass), and each reservation lowers the number of cells |
 | Only cells the operator marks as not trusted | The default stays open |
 | A fixed amount kept free for new cells | The first new cell without a limit to need it takes it |
+
+None of these wins with the figures above: each keeps the first failure, or
+refuses honest programs that fit today.
 
 The rule needs no counter: the free frames are already read under the frame
 allocator's lock to give out the page.
@@ -62,7 +76,17 @@ cell takes something, so a cell that asks for nothing new is never ended by
 it, whatever others or the host do. If inflating is ever added, frames it
 takes will not count as free.
 
-**Why three.** The factor is what a cell alone may hold against what it
+**Why three.** The failure to remove is one cell that stops the others, and
+any factor removes it. Two numpy cells must still fit in 256 MiB. And a cell
+cannot multiply itself: without a memory limit it can have no children, and
+only the host makes copies, so it takes the operator to start each runaway.
+Tests hold that: `a_cell_without_a_memory_limit_gets_no_child_by_any_way`
+(the tree: children, modules, moves, promotion) and
+`a_cell_without_a_memory_limit_cannot_multiply` (a cell and a host copy of it
+asking the kernel). Processes (`add-cell-processes`) are child cells, so they
+fall under the same refusal.
+
+The factor is what a cell alone may hold against what it
 leaves. With one instead of three, a cell alone stops at half (98 MiB, 110
 left free). Three costs honest programs least:
 
@@ -74,7 +98,8 @@ left free). Three costs honest programs least:
 | Node.js demo | 54 MiB at its peak |
 | numpy script | 79 MiB at its peak |
 
-numpy needs 26 MiB left free at its peak, or 79 with a factor of one.
+numpy needs 26 MiB left free at its peak, or 79 with a factor of one: two
+such cells would then not fit in this VM, as they do today.
 
 ## D3. Copies
 
@@ -83,7 +108,7 @@ starts at zero. Two things follow.
 
 - **New memory.** A copy gets no allowance of its own to escape with: what
   it takes lowers what is free, which every cell without a limit is measured
-  against. Copying is no way around the rule.
+  against. A copy may take three quarters of what is left, as any new cell.
 - **Pages it shares.** Writing one takes a frame that no meter counts for a
   cell without a limit. So a copy starts with what its source held as
   *inherited*, one number set at the copy. The rule adds it to what the copy

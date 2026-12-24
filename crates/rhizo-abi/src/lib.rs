@@ -416,8 +416,10 @@ pub trait Services: Console {
     fn random(&mut self, out: &mut [u8]);
     /// Whether the cell may take `bytes` more memory (pages, or kernel-held
     /// data such as file blocks, names and thread records) without eating
-    /// into the memory the kernel keeps for itself.
-    fn can_store(&mut self, bytes: u64) -> bool;
+    /// into the memory the kernel keeps for itself; a cell without a memory
+    /// limit would then hold `holds` frames, and may have to leave more free
+    /// (design D2 of `finite-default-limits`). 0 for one with a limit.
+    fn can_store(&mut self, bytes: u64, holds: u64) -> bool;
     /// The cell takes memory its limit has set aside for it: if the kernel
     /// is short, what it holds beyond the limits (connections still
     /// closing) gives way.
@@ -654,7 +656,13 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
             self.services.make_room();
             return true;
         }
-        self.services.can_store(bytes)
+        let holds = self.holds();
+        self.services.can_store(bytes, holds)
+    }
+
+    /// Frames counted for the cell.
+    fn holds(&self) -> u64 {
+        self.frames.metered().map_or(0, |(used, _)| used)
     }
 
     /// Whether the cell has a memory limit, so is in a reserved domain.
@@ -668,13 +676,16 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = match self.frames.metered() {
+        match self.frames.metered() {
             Some((used, limit)) if limit < Quota::NONE.frames() => {
-                limit.saturating_sub(used).saturating_mul(FRAME_SIZE)
+                let room = limit.saturating_sub(used).saturating_mul(FRAME_SIZE);
+                bytes <= room || self.services.can_store(bytes - room, 0)
             }
-            _ => 0,
-        };
-        bytes <= room || self.services.can_store(bytes - room)
+            _ => {
+                let holds = self.holds() + bytes.div_ceil(FRAME_SIZE);
+                self.services.can_store(bytes, holds)
+            }
+        }
     }
 
     /// [`files_hold`] of the cell's files.

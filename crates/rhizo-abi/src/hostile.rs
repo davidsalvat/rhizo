@@ -41,7 +41,7 @@ impl Services for Quiet {
     fn random(&mut self, out: &mut [u8]) {
         out.fill(0x5a);
     }
-    fn can_store(&mut self, bytes: u64) -> bool {
+    fn can_store(&mut self, bytes: u64, _holds: u64) -> bool {
         let ok = bytes <= self.room;
         if ok {
             self.room -= bytes;

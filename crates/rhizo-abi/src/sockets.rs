@@ -196,7 +196,8 @@ fn card_room<F, M, T, A: Frames, S: Services>(
     to: Option<&Addr>,
 ) -> bool {
     let bytes = cx.net.net().card_bytes(h, to);
-    bytes == 0 || cx.reserved() || cx.services.can_store(bytes)
+    let holds = cx.holds();
+    bytes == 0 || cx.reserved() || cx.services.can_store(bytes, holds)
 }
 
 /// A descriptor for new socket `h`, released if none is free
