@@ -106,6 +106,11 @@ pub struct Info {
     /// The speculation protections the kernel said at its start that it does
     /// not see, in its words.
     pub unseen: Option<String>,
+    /// Whether each vCPU has a host core of its own (`up --pin`).
+    pub pinned: bool,
+    /// Whether the VM is for tenants that do not trust each other
+    /// (`up --production`).
+    pub production: bool,
 }
 
 impl Info {
@@ -119,6 +124,11 @@ impl Info {
         }
         if let Some(u) = &self.unseen {
             text += &format!("unseen={u}\n");
+        }
+        for (name, on) in [("pinned", self.pinned), ("production", self.production)] {
+            if on {
+                text += &format!("{name}=1\n");
+            }
         }
         if let Some(f) = &self.floor {
             text += &f.encode();
@@ -145,6 +155,8 @@ impl Info {
             },
             floor: crate::floor::Floor::decode(text),
             unseen: field("unseen").map(String::from),
+            pinned: field("pinned") == Some("1"),
+            production: field("production") == Some("1"),
         })
     }
 
@@ -193,6 +205,8 @@ mod tests {
                 index: Vec::new(),
             }),
             unseen: Some("a predictor barrier; more".into()),
+            pinned: true,
+            production: true,
         };
         assert_eq!(Info::decode(&info.encode()), Some(info.clone()));
         // A version-3 server wrote no protocol.
@@ -200,6 +214,8 @@ mod tests {
             protocol: None,
             floor: None,
             unseen: None,
+            pinned: false,
+            production: false,
             ..info
         };
         assert_eq!(old.encode().lines().count(), 7);

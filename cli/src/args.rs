@@ -22,12 +22,13 @@ Commands:
       --accelerator <spec>   Register an accelerator the VM's broker serves,
                              which `run --accel` gives cells handles on
                              (protocol 6): fake (the deterministic engine)
-      --pin                  Each vCPU on a host core of its own (QEMU,
-                             Cloud Hypervisor), for exclusive CPU sets
+      --pin                  Each vCPU on a host core of its own, for
+                             exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
                              trust each other (open CPU vulnerabilities,
                              shared hyperthreads, merged pages, swap)
-                             instead of warning
+                             instead of warning, and exclusive CPU sets
+                             without --pin
                              The deny floor no egress policy reaches holds
                              the host's own addresses, private networks
                              (10/8, 172.16/12, 192.168/16, 100.64/10),
