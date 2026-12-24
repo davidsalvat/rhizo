@@ -622,8 +622,8 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.attach_ms` | Attach of a volume with 8,192 files and 1 GiB |
 | `volume.load_ms` | A cell loaded from bytes with its volume bound, attached already |
 | `volume.poll_insns` | A poll of the disk beside a commit, 32 volumes attached |
-| `volume.revoke_copies_insns` | A revoke that ends the mounts of 1,000 suspended copies |
-| `volume.suspend_copies_insns` | A suspend beside those copies, which share the volume |
+| `volume.revoke_copies_insns` | A revoke that ends the mounts of 500 suspended copies |
+| `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
 
 ## D11. Hostile inputs
 
