@@ -81,7 +81,7 @@ pub fn run(
             .filter(|&(j, c)| c.cost > cost || (c.cost == cost && j < k))
             .count()
     };
-    let mine = |&(k, c): &(usize, &TestCase)| share_of_rank(rank(k, c.cost), n) == i;
+    let mine = |&(k, c): &(usize, &TestCase)| c.name == "children_from_inside" && share_of_rank(rank(k, c.cost), n) == i;
     let total = all().filter(mine).count();
     let _ = writeln!(ConsoleWriter(console), "running {total} tests");
     for (_, case) in all().filter(mine) {

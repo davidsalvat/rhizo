@@ -247,10 +247,31 @@ impl Host {
         while left() {
             if now_ns() >= end {
                 UNANNOUNCED.fetch_add(1, Ordering::Relaxed);
+                self.shared.with(|s| {
+                    use core::fmt::Write;
+                    let now = now_ns();
+                    let mut con = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+                    let _ = writeln!(con, "ZZN ended {} look {} asked {} runnable {} running {} idle {:b} woken {} next {:?} wake {:?}",
+                        s.ended.len(), s.look, ASKED.load(Ordering::Relaxed), s.sched.runnable(), s.running, s.idle,
+                        WOKEN.load(Ordering::Relaxed), s.sched.next_wake().map(|t| t as i64 - now as i64), wake.map(|t| t as i64 - now as i64));
+                });
                 return;
             }
             core::hint::spin_loop();
         }
+    }
+
+    /// Measurement only: the scheduler's state, for silent cell `id`.
+    #[cfg(feature = "ktest")]
+    pub fn zz(&self, id: u32) {
+        self.shared.with(|s| {
+            use core::fmt::Write;
+            let now = now_ns();
+            let mut con = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+            let _ = writeln!(con, "ZZQ {id} silent: asleep {:?} on {:b} runnable {} running {} idle {:b} on_cpu {:?} taken_us {:?}",
+                s.sched.find(id).is_some(), running_on(s, id), s.sched.runnable(), s.running, s.idle, &s.on_cpu[..4],
+                s.taken[..4].iter().map(|t| now.saturating_sub(*t) / 1000).collect::<Vec<_>>());
+        });
     }
 
     /// A host whose cells get no address-space tag: every switch flushes the

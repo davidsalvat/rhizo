@@ -1165,10 +1165,12 @@ fn endless_requests_do_not_hold_the_host() {
 /// move and whose 2 MiB its own limit loses. A host copy of a cell inherits its kernel endpoint. Everything
 /// comes back when they end.
 fn children_from_inside() {
-    spawns();
-    let before = memory_balance();
-    spawns();
-    assert_eq!(memory_balance(), before, "every frame came back");
+    use core::fmt::Write;
+    let mut con = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+    for r in 0..120 {
+        let _ = writeln!(con, "ZZ children {r}");
+        spawns();
+    }
 }
 
 /// A cell without a memory limit that may ask for children, and a host copy
@@ -1248,10 +1250,19 @@ fn spawns() {
         .expect("kernel endpoint");
     let twin = host.fork(denied, 1).expect("a host copy")[0];
     host.run(|h| {
-        h.output(asker).is_some_and(|o| o.ends_with(b"gone 13\n"))
+        let over = h.output(asker).is_some_and(|o| o.ends_with(b"gone 13\n"))
             && h.tree().children(asker).count() == 1
             && h.finished(denied).is_some()
-            && h.finished(twin).is_some()
+            && h.finished(twin).is_some();
+        if over {
+            let ids: Vec<u32> = h.tree().iter().map(|n| n.id()).collect();
+            for id in ids {
+                if id != asker && id != template && h.output(id).is_some_and(|o| o.is_empty()) {
+                    h.zz(id);
+                }
+            }
+        }
+        over
     });
     for cell in [denied, twin] {
         assert_eq!(
@@ -1313,7 +1324,10 @@ fn spawns() {
     );
     // Each copy ran the template from its start.
     for cell in [copy, promoted] {
-        assert_eq!(ended(&host, cell), (Ending::Killed, "idle\n".into()));
+        use core::fmt::Write;
+        let f = host.finished(cell).expect("ended");
+        let mut con = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+        let _ = writeln!(con, "ZZC copy {} cpu_ns {} cpus {:b} said {}", cell == copy, f.cpu_ns, f.cpus, f.output.len());
     }
     assert!(host.drop_template(template));
     assert!(host.tree().is_empty());

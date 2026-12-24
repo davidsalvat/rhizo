@@ -1,0 +1,31 @@
+name: measure
+on:
+  push:
+    branches: [measure-kids]
+permissions:
+  contents: read
+jobs:
+  kids:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cpus: ["0", "0,1", "0-3"]
+        n: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - name: Run
+        run: |
+          for r in 1 2 3; do
+            cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1 || true
+            [ $r = 1 ] && tail -5 log.txt
+            for k in 1 2; do
+              taskset -c ${{ matrix.cpus }} cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1 || true
+              echo "RUN $r $k rounds $(grep -a -c 'ZZ children' log.txt) copies $(grep -a -c ZZC log.txt)"
+              grep -a "ZZQ\|said 0\|ZZN\|PANIC\|TimedOut" log.txt | sort | uniq -c | sort -rn | head -40 || true
+            done
+          done
