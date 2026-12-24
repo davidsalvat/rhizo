@@ -116,7 +116,10 @@ Commands:
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
-  stats                      Memory and cells of the VM
+  stats                      Memory and cells of the VM. The free memory is
+                             what cells may still take: not the kernel's
+                             reserve, nor what is set aside for cells with a
+                             memory limit
   fork <id> [n] [options]    Fork a running cell into n (default 1), or
                              make n cells of a template, placed as `run`'s
   suspend <id> [--tree]      Suspend a running cell (--tree: its subtree)
@@ -261,12 +264,13 @@ Commands:
                              5.13): a proxy that a package or the index takes
                              over could read and change your files, and so
                              run commands as you
-  module review <file> [--files]
+  module review <file> [--files [--deadline <time>]]
                              What a module file holds, checked: its
                              manifest, lockfile and wheels, or the memory
                              of an older one; --files: also what its wheels
                              install, in a cell of the running VM that
-                             imports nothing
+                             imports nothing (--deadline: within this time,
+                             60s by default)
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -560,10 +564,11 @@ pub enum Module {
     Build(crate::build::Options),
     /// Shows what a built module file holds.
     /// With `files`, the files of a module of wheels too, installed in the
-    /// running VM.
+    /// running VM within `deadline`.
     Review {
         file: PathBuf,
         files: bool,
+        deadline: Duration,
     },
     /// Signs a reviewed module file with `key` (default: the only module
     /// key trusted) into the catalogue.
@@ -1227,7 +1232,7 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
     }
 }
 
-/// How long a module's load may take unless `--deadline` says otherwise.
+/// How long a module's load, or the install of `review --files`, may take unless `--deadline` says otherwise.
 pub const LOAD_TIME: Duration = Duration::from_secs(60);
 
 fn parse_module(args: &[String]) -> Result<Module, String> {
@@ -1236,19 +1241,40 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
                          [--key <id>], module build <lock> --name <n> --version <v> \
                          [--twice] [--import <m,...>] [--out <dir>] [--offline] \
                          [--proxy-can-change-my-files], \
-                         module review <file> [--files], module approve <file> [--key <id>], \
+                         module review <file> [--files [--deadline <time>]], module approve <file> [--key <id>], \
                          or module request";
-    if args.first().is_some_and(|a| a == "load") {
+    if let Some(command @ ("load" | "review")) = args.first().map(String::as_str) {
+        let option = if command == "load" {
+            "--unsigned"
+        } else {
+            "--files"
+        };
         let (rest, deadline) = valued(&args[1..], "--deadline")?;
-        let (unsigned, files): (Vec<_>, Vec<_>) = rest.iter().partition(|a| *a == "--unsigned");
-        let ([file], 0..=1) = (files.as_slice(), unsigned.len()) else {
+        let (given, files): (Vec<_>, Vec<_>) = rest.iter().partition(|a| *a == option);
+        let ([file], 0..=1) = (files.as_slice(), given.len()) else {
             return Err(USAGE.into());
         };
+        if file.starts_with("--") {
+            return Err(format!("unknown option `{file}`; {USAGE}"));
+        }
+        let given = !given.is_empty();
+        if command == "review" && deadline.is_some() && !given {
+            return Err(format!("--deadline needs --files; {USAGE}"));
+        }
         let deadline = deadline.as_deref().map(crate::tree::time).transpose()?;
-        return Ok(Module::Load {
-            file: PathBuf::from(file),
-            unsigned: !unsigned.is_empty(),
-            deadline: deadline.map_or(LOAD_TIME, Duration::from_nanos),
+        let deadline = deadline.map_or(LOAD_TIME, Duration::from_nanos);
+        let file = PathBuf::from(file);
+        return Ok(match command {
+            "load" => Module::Load {
+                file,
+                unsigned: given,
+                deadline,
+            },
+            _ => Module::Review {
+                file,
+                files: given,
+                deadline,
+            },
         });
     }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1282,14 +1308,6 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
         ["resign", file, "--key", key] => Module::Resign {
             file: PathBuf::from(file),
             key: Some(key.to_string()),
-        },
-        ["review", file] => Module::Review {
-            file: PathBuf::from(file),
-            files: false,
-        },
-        ["review", file, "--files"] | ["review", "--files", file] => Module::Review {
-            file: PathBuf::from(file),
-            files: true,
         },
         ["approve", file] => Module::Approve {
             file: PathBuf::from(file),
@@ -1753,6 +1771,12 @@ mod tests {
         ] {
             assert!(parse_words(&format!("module load {bad}")).is_err(), "{bad}");
         }
+        for bad in ["a b", "a --deadline 2m", "a --unsigned"] {
+            assert!(
+                parse_words(&format!("module review {bad}")).is_err(),
+                "{bad}"
+            );
+        }
         assert_eq!(
             m("module load np.rzmod"),
             Module::Load {
@@ -1811,14 +1835,24 @@ mod tests {
             m("module review demo-1.0.rzmod"),
             Module::Review {
                 file: "demo-1.0.rzmod".into(),
-                files: false
+                files: false,
+                deadline: LOAD_TIME
             }
         );
         assert_eq!(
             m("module review demo-1.0.rzmod --files"),
             Module::Review {
                 file: "demo-1.0.rzmod".into(),
-                files: true
+                files: true,
+                deadline: LOAD_TIME
+            }
+        );
+        assert_eq!(
+            m("module review --files --deadline 2m demo-1.0.rzmod"),
+            Module::Review {
+                file: "demo-1.0.rzmod".into(),
+                files: true,
+                deadline: Duration::from_secs(120)
             }
         );
         assert_eq!(

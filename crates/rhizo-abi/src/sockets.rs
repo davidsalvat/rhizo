@@ -273,11 +273,11 @@ pub(crate) fn socketpair<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
 /// its socket counted.
 fn close_fd<F, M, T, A: Frames, S: Services>(cx: &mut Context<'_, F, M, T, A, S>, fd: i64) {
     let before = cx.held();
-    let _ = cx.fs.close(fd as u32);
+    let _ = cx.fs.close(fd as u32); // copies nothing: it is new
     cx.settle(0, before);
 }
 
-pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -296,10 +296,11 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
                     return Err(-EINVAL);
                 }
                 let name = cx.net.net().new_name();
-                cx.fs.bind_name(None, &path, name).map_err(|e| match e {
-                    rhizo_fs::Error::Exists => -EADDRINUSE,
-                    e => err(e),
-                })?;
+                cx.copying(|cx| cx.fs.bind_name(None, &path, name))
+                    .map_err(|e| match e {
+                        rhizo_fs::Error::Exists => -EADDRINUSE,
+                        e => err(e),
+                    })?;
                 if let Err(e) = cx.net.net().bind(
                     h,
                     &Addr::Unix {
@@ -307,7 +308,7 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
                         path: path.clone(),
                     },
                 ) {
-                    let _ = cx.fs.unlink(None, &path, false);
+                    let _ = cx.fs.unasked(|t| t.unlink(None, &path, false)); // made above
                     return Err(net_err(e));
                 }
             }

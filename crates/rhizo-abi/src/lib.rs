@@ -27,7 +27,7 @@ use rhizo_cell::memory::{self, Paged, Pager};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
 use rhizo_cell::threads::{Thread, Wait};
-use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END};
+use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END, USER_START};
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_up};
@@ -200,6 +200,19 @@ enum Sys {
     SchedGetparam,
     SchedGetscheduler,
     IoUringSetup,
+}
+
+impl Sys {
+    /// Whether the call, one of those that [`Abi::handle`] asks about, may
+    /// change the tables of the cell's files with arguments `a`: its files,
+    /// its descriptors or their offsets.
+    fn changes_files(self, a: [u64; 6]) -> bool {
+        match self {
+            Sys::Fcntl => a[1] != 3, // F_GETFL
+            Sys::Ioctl => matches!(a[1], files::FIONBIO | files::FIOCLEX | files::FIONCLEX),
+            _ => true,
+        }
+    }
 }
 
 impl Arch {
@@ -418,6 +431,15 @@ pub trait Services: Console {
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself.
     fn can_store(&mut self, bytes: u64) -> bool;
+    /// Sets memory aside for a copy the cell is about to make, until
+    /// [`release`](Self::release): `bytes`, if the cell may take them
+    /// ([`can_store`](Self::can_store)), asked and held at once, so that no
+    /// other CPU is told yes for the same memory, and `counted` more, which
+    /// its memory limit has set aside for it and the caller counts next.
+    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool;
+    /// The copy is made, or not: what is still [set
+    /// aside](Self::set_aside) for it, if anything, goes back.
+    fn release(&mut self);
     /// The cell takes memory its limit has set aside for it: if the kernel
     /// is short, what it holds beyond the limits (connections still
     /// closing) gives way.
@@ -668,18 +690,124 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = match self.frames.metered() {
-            Some((used, limit)) if limit < Quota::NONE.frames() => {
-                limit.saturating_sub(used).saturating_mul(FRAME_SIZE)
-            }
-            _ => 0,
-        };
+        let room = self.limit_left().unwrap_or(0);
         bytes <= room || self.services.can_store(bytes - room)
+    }
+
+    /// Bytes the cell's memory limit leaves it, set aside for it; `None`
+    /// without one.
+    fn limit_left(&self) -> Option<u64> {
+        match self.frames.metered() {
+            Some((used, limit)) if limit < Quota::NONE.frames() => {
+                Some(limit.saturating_sub(used).saturating_mul(FRAME_SIZE))
+            }
+            _ => None,
+        }
+    }
+
+    /// Counts `counted` against the cell's memory and holds the memory of a
+    /// copy of `bytes`, until `release`. What a cell with a memory limit
+    /// counts is set aside for it already, and so is the room its limit
+    /// leaves, which a longer block `list` of its own file may take: only
+    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
+        let own = match self.limit_left() {
+            Some(left) => (counted + list.min(left)).min(bytes),
+            None => 0,
+        };
+        if own > 0 {
+            self.services.make_room();
+        }
+        if bytes > 0 && !self.services.set_aside(bytes - own, own) {
+            return false;
+        }
+        let charged = self.frames.charge(counted);
+        if !charged {
+            self.services.release();
+        }
+        charged
     }
 
     /// [`files_hold`] of the cell's files.
     fn held(&self) -> u64 {
         files_hold(self.fs)
+    }
+
+    /// Makes the tables of the cell's files its own, which a copy of the cell
+    /// may share, and counts them against its memory, if there is enough
+    /// (change `bound-file-copies`).
+    #[cold]
+    #[inline(never)]
+    fn own_tables(&mut self) -> bool {
+        let (bytes, counted) = self.fs.own_cost();
+        let given = self.take_copy(bytes, counted, 0);
+        if given {
+            self.fs.own();
+            self.services.release();
+        }
+        given
+    }
+
+    /// The error of call `sys`, with arguments `a`, on a cell that shares its
+    /// tables, if it may change them and there is no memory to copy them.
+    #[cold]
+    #[inline(never)]
+    fn without_tables(&mut self, sys: Sys, a: [u64; 6]) -> Option<i64> {
+        if !sys.changes_files(a) || self.own_tables() {
+            return None;
+        }
+        // As a write without memory for a block.
+        let file = self.fs.kind(a[0] as u32) == Ok(rhizo_fs::Kind::File);
+        Some(match sys {
+            Sys::Ftruncate if file => -files::ENOSPC,
+            _ => -ENOMEM,
+        })
+    }
+
+    /// Runs `op` on the cell's files. If it would copy what other cells
+    /// share, the memory is asked for and held, and `op` runs once more;
+    /// without it, `NoMemory`, and nothing changed.
+    #[inline(always)]
+    fn copying<R>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
+    ) -> rhizo_fs::Result<R> {
+        let mut given = false;
+        // One call of `op` in the code, so that it is inlined, and its
+        // success looked at first: most calls copy nothing.
+        loop {
+            match op(self) {
+                Ok(done) if !given => return Ok(done),
+                Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
+                done => {
+                    if given {
+                        self.end_copies();
+                    }
+                    return done;
+                }
+            }
+        }
+    }
+
+    /// What [`give_copies`](Self::give_copies) held and gave is over.
+    #[cold]
+    #[inline(never)]
+    fn end_copies(&mut self) {
+        self.fs.end_grant();
+        self.services.release();
+    }
+
+    /// Holds and counts what the last operation would copy, for its next
+    /// run.
+    #[cold]
+    #[inline(never)]
+    fn give_copies(&mut self) -> bool {
+        let copies = self.fs.copies();
+        let given = self.take_copy(copies.bytes, copies.names, copies.list);
+        if given {
+            self.fs.grant();
+        }
+        given
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -850,6 +978,9 @@ impl Abi {
 
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
+    // Called from one place, on every system call: too large to be inlined
+    // there unasked, which costs a call 17 instructions.
+    #[inline(always)]
     pub fn handle<F, M, T, A, S>(
         &mut self,
         cell: &mut Cell,
@@ -867,7 +998,54 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = (cell.threads.len() > 1).then(|| cx.fs.changes());
+        #[cfg(debug_assertions)]
+        let tables = cx.fs.tables();
         let result = match self.arch.decode(nr) {
+            // The first change after a copy of the cell was made. This is the
+            // one list of the calls that may change the tables: others pay
+            // nothing for it, and one missing here is caught below.
+            // `epoll_wait` asks once it has something to change, and reads
+            // and writes once they know that it is no socket.
+            Some(
+                sys @ (Sys::Openat
+                | Sys::Open
+                | Sys::Close
+                | Sys::Lseek
+                | Sys::Getdents64
+                | Sys::Mkdirat
+                | Sys::Mkdir
+                | Sys::Unlinkat
+                | Sys::Unlink
+                | Sys::Rmdir
+                | Sys::Renameat
+                | Sys::Renameat2
+                | Sys::Rename
+                | Sys::Chdir
+                | Sys::Ftruncate
+                | Sys::Dup
+                | Sys::Dup2
+                | Sys::Dup3
+                | Sys::Fcntl
+                | Sys::Ioctl
+                | Sys::Pipe2
+                | Sys::Pipe
+                | Sys::Eventfd2
+                | Sys::Eventfd
+                | Sys::EpollCreate1
+                | Sys::EpollCreate
+                | Sys::EpollCtl
+                | Sys::Socket
+                | Sys::Socketpair
+                | Sys::Bind
+                | Sys::Connect
+                | Sys::Accept
+                | Sys::Accept4
+                | Sys::Recvmsg),
+            ) if cx.fs.is_shared()
+                && let Some(refused) = cx.without_tables(sys, a) =>
+            {
+                refused
+            }
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {
                 threads::exit_thread(cell, cx);
@@ -1133,6 +1311,11 @@ impl Abi {
                 -ENOSYS
             }
         };
+        #[cfg(debug_assertions)]
+        assert!(
+            !cx.fs.is_shared() || cx.fs.tables() == tables,
+            "call {nr} copied shared tables without asking"
+        );
         // Sockets whose last descriptor the call closed.
         if cx.fs.has_released() {
             for h in cx.fs.take_released() {
@@ -1476,7 +1659,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
         {
             return -EINVAL;
         }
-        if hint < FRAME_SIZE {
+        if hint < USER_START {
             return -EPERM;
         }
         hint
@@ -2159,6 +2342,8 @@ fn arch_prctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 #[cfg(test)]
 mod chan_tests;
+#[cfg(test)]
+mod copies_tests;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]

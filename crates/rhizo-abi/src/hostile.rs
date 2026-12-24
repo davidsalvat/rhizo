@@ -48,6 +48,10 @@ impl Services for Quiet {
         }
         ok
     }
+    fn set_aside(&mut self, bytes: u64, _: u64) -> bool {
+        bytes <= self.room
+    }
+    fn release(&mut self) {}
 }
 
 /// Kernel addresses: the start of the direct map (a 4 KiB page of kernel
@@ -639,6 +643,7 @@ fn pointer_calls(p: u64, n: u64) -> Vec<(u64, u64, [u64; 6])> {
 
 // x86_64 call numbers.
 const X_MMAP: u64 = 9;
+const X_BRK: u64 = 12;
 const X_MPROTECT: u64 = 10;
 const X_MUNMAP: u64 = 11;
 const X_ARCH_PRCTL: u64 = 158;
@@ -702,6 +707,59 @@ fn mmap_never_reaches_the_kv_range() {
     assert_eq!(at as u64, KV_END, "fixed above the range");
     let at = m.call(X_MMAP, [0, 0x1000, 3, anon, u64::MAX, 0]).1 as u64;
     assert!(at + 0x1000 <= KV_BASE, "{at:#x}");
+    m.end();
+}
+
+/// No call maps anything below the lowest address of a cell: a fixed
+/// mapping there is refused whatever it maps, and one just above is not.
+#[test]
+fn nothing_maps_the_lowest_addresses() {
+    const EPERM: i64 = 1;
+    let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+    let (anon, file, none) = (0x32, 0x12, u64::MAX); // MAP_PRIVATE | MAP_FIXED
+    for at in [0, 0x1000, USER_START - 0x1000] {
+        for len in [0x1000, 0x2_0000] {
+            for prot in [0, 3, 5, 7] {
+                let r = m.call(X_MMAP, [at, len, prot, anon, none, 0]).1;
+                assert_eq!(r, -EPERM, "{at:#x} {len:#x} {prot}");
+            }
+            let r = m.call(X_MMAP, [at, len, 1, file, FILE_FD, 0]).1;
+            assert_eq!(r, -EPERM, "{at:#x} {len:#x} a file");
+        }
+        for prot in [0, 3, 7] {
+            m.call(X_MPROTECT, [at, 0x1000, prot, 0, 0, 0]);
+        }
+        assert!(m.pt_translate(at).is_none(), "{at:#x}");
+    }
+    let r = m.call(X_MMAP, [USER_START, 0x1000, 3, anon, none, 0]).1;
+    assert_eq!(r as u64, USER_START);
+    m.end();
+}
+
+/// The extreme heap and mapping cursors a snapshot may bring (`BadState`
+/// refuses any other) let no call map past them: not in the range the
+/// kernel keeps for model state, nor over the stack.
+#[test]
+fn the_last_cursors_a_snapshot_may_have_map_nothing() {
+    use rhizo_cell::{KV_BASE, KV_END};
+    let anon = 0x22; // MAP_PRIVATE | MAP_ANONYMOUS
+    let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+    m.cell.mmap_next = KV_BASE;
+    assert_eq!(m.call(X_MMAP, [0, 0x1000, 3, anon, u64::MAX, 0]).1, -ENOMEM);
+    for at in [KV_BASE, KV_END - 0x1000, KV_END, USER_END - (8 << 20)] {
+        for prot in [1, 3, 7] {
+            let r = m.call(X_MPROTECT, [at, 0x1000, prot, 0, 0, 0]).1;
+            assert_eq!(r, -ENOMEM, "{at:#x} {prot}");
+        }
+        assert!(m.pt_translate(at).is_none(), "{at:#x}");
+    }
+    for heap in [MMAP_BASE, KV_BASE, USER_END] {
+        (m.cell.brk_start, m.cell.brk) = (heap, heap);
+        for want in [0, heap - 0x1000, heap + 0x1000, u64::MAX] {
+            assert_eq!(m.call(X_BRK, [want, 0, 0, 0, 0, 0]).1 as u64, heap);
+        }
+        assert!(m.pt_translate(heap).is_none(), "{heap:#x}");
+    }
     m.end();
 }
 

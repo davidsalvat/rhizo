@@ -524,6 +524,53 @@ fn volume_commit_is_not_ended_by_a_signal() {
     assert!(r.after_power_loss("/v/a") == data(100));
 }
 
+/// A call that moved bytes and waits, when a copy of the cell is made and no
+/// memory is left for the tables they share: it ends with its count, durable
+/// with `O_SYNC`, and the next call starts at its first byte.
+#[test]
+fn volume_wait_ends_with_its_count_without_memory_for_a_copy() {
+    let len = BIG as u64;
+    for (nr, flag) in [(WRITE, 0), (WRITE, O_SYNC), (WRITEV, O_SYNC), (READ, 0)] {
+        let mut r = Rig::big();
+        let mut fd = r.open("/v/a", O_CREAT | flag);
+        let mut args = [fd, FROM, len];
+        if nr == WRITEV {
+            args = [fd, r.vector(&[(FROM, 5000), (FROM + 5000, BIG - 5000)]), 2];
+        }
+        if nr == READ {
+            assert_eq!(r.call(WRITE, &args), BIG as i64);
+            fd = r.again(fd, "/v/a");
+            args = [fd, TO, len];
+        }
+        let pc = r.w.cell.regs().pc;
+        while r.w.cell.threads.current().done == 0 {
+            assert_eq!(r.w.call(nr, &args).1, Outcome::Block);
+            r.w.cell.regs_mut().pc = pc;
+            r.wake();
+        }
+        let moved = i64::from(r.w.cell.threads.current().done);
+        let copy = r.w.fs.clone();
+        r.w.services.room = Some(0);
+        assert_eq!(r.w.call(nr, &args), (moved, Outcome::Resume), "{nr}");
+        if flag == O_SYNC {
+            assert!(r.after_power_loss("/v/a") == data(moved as usize));
+        }
+        drop(copy);
+        r.w.services.room = None;
+        assert_eq!(r.call(LSEEK, &[fd, 0, 1]), moved, "{nr}: what it says");
+        // The next call moves all of its own bytes.
+        if nr == READ {
+            r.w.poke(TO, &[0xee; 100]);
+            assert_eq!(r.call(READ, &[fd, TO, 100]), 100);
+            assert!(r.w.peek(TO, 100) == data(BIG)[moved as usize..][..100]);
+        } else {
+            assert_eq!(r.call(WRITE, &[fd, FROM + 1, 100]), 100);
+            assert_eq!(r.call(PREAD, &[fd, TO, 100, moved as u64]), 100);
+            assert!(r.w.peek(TO, 100) == data(101)[1..]);
+        }
+    }
+}
+
 #[test]
 fn volume_o_sync_count_at_a_signal_is_durable() {
     let mut r = Rig::big();

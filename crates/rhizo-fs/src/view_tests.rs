@@ -354,7 +354,7 @@ fn snapshot_view_needs_room() {
 
 /// A parent with `/work/a` ("A"), `/work/sub/b` ("B") and `/secret`, and
 /// the volume of `/work`.
-fn shared() -> (Fs, Volume) {
+pub(super) fn shared() -> (Fs, Volume) {
     let mut owner = Fs::new();
     owner.put_file(b"/work/a", b"A").unwrap();
     owner.put_file(b"/work/sub/b", b"B").unwrap();

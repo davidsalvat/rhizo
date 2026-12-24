@@ -25,7 +25,7 @@ jobs:
           sources: "true"
       - name: Build both trees
         run: |
-          git fetch --quiet --depth 1 origin c8c88fd779376b74b84373353727b53059ad906e
+          git fetch --quiet --depth 1 origin 9ed433916c2f769122243d32c0e9dbdc4b930421
           git worktree add --detach ../before FETCH_HEAD
           mkdir -p ../before/target
           if [ -d target/cpython ]; then cp -a target/cpython ../before/target/; fi

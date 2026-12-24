@@ -238,13 +238,31 @@ pub fn install(
     })
 }
 
+/// Does `work`, which a cell does until the time it is given: `deadline` from
+/// now. An error once that passed names the option that gives more.
+pub fn in_time<T>(
+    deadline: Duration,
+    work: impl FnOnce(Instant) -> Result<T, String>,
+) -> Result<T, String> {
+    let end = Instant::now() + deadline;
+    work(end).map_err(|e| match end <= Instant::now() {
+        true => format!("not done in {deadline:?} (`--deadline` gives it more): {e}"),
+        false => e,
+    })
+}
+
 /// The files that `what` installs, listed for people: a cell of the running
-/// VM installs them and imports nothing. Refused unless their tree is `tree`.
-pub fn files(dir: &Dir, what: (&[u8], &[&[u8]]), tree: Option<&str>) -> Result<String, String> {
+/// VM installs them within `deadline` and imports nothing. Refused unless
+/// their tree is `tree`.
+pub fn files(
+    dir: &Dir,
+    what: (&[u8], &[&[u8]]),
+    tree: Option<&str>,
+    deadline: Duration,
+) -> Result<String, String> {
     let mut client = Client::connect(dir)?;
     let cells = Unfinished::new(dir);
-    let deadline = Instant::now() + crate::args::LOAD_TIME;
-    let cell = install(&mut client, &cells, what, &[], deadline)?;
+    let cell = in_time(deadline, |end| install(&mut client, &cells, what, &[], end))?;
     client.call(&Request::Suspend(cell.id))?;
     let arch = client.info.arch.clone();
     let mut files = review::snapshot_files(&save(&mut client, cell.id)?, &arch)?;
@@ -379,7 +397,8 @@ fn wheels(
 
 /// Loads what was built once, as `rhizo module load` will, and ends it:
 /// refused if it gives another tree than `tree`, or if its import changes
-/// files. The interpreter's version.
+/// files. Without packages to import none of their code runs, so nothing is
+/// saved again to compare. The interpreter's version.
 fn try_load(
     client: &mut Client,
     cells: &Unfinished,
@@ -389,33 +408,27 @@ fn try_load(
     deadline: Instant,
 ) -> Result<String, String> {
     let imports: Vec<&str> = o.imports.iter().map(String::as_str).collect();
-    lap("write and read the wheels");
     let cell = install(client, cells, what, &imports, deadline)?;
-    lap("install again");
     let arch = client.info.arch.clone();
     client.call(&Request::Suspend(cell.id))?;
-    let kept = save(client, cell.id)?;
-    lap("save before the import");
-    let mut files = review::snapshot_files(&kept, &arch)?;
+    let mut files = review::snapshot_files(&save(client, cell.id)?, &arch)?;
     for its in [&cell.tree, &review::tree_digest(&mut files)?] {
         if its != tree {
             return Err(format!("it gives tree {its}, the builder gave {tree}"));
         }
     }
-    lap("digest of it");
-    let before = review::contents(&mut files)?;
-    lap("contents of it");
+    let before = (!imports.is_empty())
+        .then(|| review::contents(&mut files))
+        .transpose()?;
     client.call(&Request::Resume(cell.id))?;
     import(client, &cell, deadline)?;
-    lap("import and freeze");
-    let kept = save(client, cell.id)?;
-    lap("save after the import");
-    let mut files = review::snapshot_files(&kept, &arch)?;
-    let changed = review::changed(&before, &review::contents(&mut files)?);
-    if !changed.is_empty() {
-        return Err(format!("its warm-up changed files: {}", changed.join(", ")));
+    if let Some(before) = before {
+        let mut files = review::snapshot_files(&save(client, cell.id)?, &arch)?;
+        let changed = review::changed(&before, &review::contents(&mut files)?);
+        if !changed.is_empty() {
+            return Err(format!("its warm-up changed files: {}", changed.join(", ")));
+        }
     }
-    lap("contents of that");
     cells.end(client, cell.id)?;
     Ok(cell.python)
 }
@@ -450,7 +463,6 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let guest = &index[0];
     let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
     let egress = Egress::Rules(index.clone());
-    lap("proxy up");
     let mut built: Option<(BTreeSet<(String, String)>, String)> = None;
     for n in 1..=if o.twice { 2 } else { 1 } {
         let tag = format!("builder {n}");
@@ -465,14 +477,9 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
             bound(&mut client, id, Limits::NONE, deadline)?;
             until(&mut client, id, watch, Some(&tag), "ready", Some(deadline))?;
             client.call(&Request::Suspend(id))?;
-            lap("builder installs");
-            let kept = save(&mut client, id)?;
-            lap("save of the builder");
-            let mut files = review::snapshot_files(&kept, &arch)?;
+            let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
             cells.end(&mut client, id)?;
-            let tree = review::tree_digest(&mut files)?;
-            lap("its digest");
-            Ok((id, tree))
+            Ok((id, review::tree_digest(&mut files)?))
         });
         // Its token dies with it (design D5 of `add-cell-modules`).
         let ended = proxy.end(&token);
@@ -499,7 +506,6 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let deadline = Instant::now() + build_time;
     let python = try_load(&mut client, &cells, (&lock, &wheels), o, &tree, deadline)
         .map_err(|e| format!("it does not load: {e}; nothing written"))?;
-    lap("end");
     let contents = Contents::Wheels {
         lock: &lock,
         wheels,
@@ -509,7 +515,6 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     ModuleFile::parse(&bytes)?;
     let file = file_name(&o.out, &o.name, &o.version);
     crate::private::write(&file, &bytes)?;
-    lap("write the file");
     println!(
         "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
         file.display(),
@@ -792,11 +797,4 @@ mod tests {
             "172.16.0.1:3141".parse().unwrap()
         );
     }
-}
-
-fn lap(what: &str) {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let now = Instant::now();
-    let was = LAST.lock().unwrap().replace(now);
-    println!("LAP {what} {}", was.map_or(0, |w| (now - w).as_millis()));
 }

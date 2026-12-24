@@ -2344,6 +2344,28 @@ fn diff_saves(r: &Restart) -> Result {
     };
     let saved = recorded("host saved", &r.files.join("diff2.rhz"));
     let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    // The CRC-32C of what crossed: the kernel names the one the rebuilt
+    // diff ends in, `rhizo` both that and the one the kernel's diff ended
+    // in (design D3 and D4 of `record-saves-in-the-kernel`).
+    let crc = |of: &Option<(String, String)>| -> Option<String> {
+        let (_, crc) = of.as_ref()?.1.split_once("\"crc\":\"")?;
+        crc.get(..8).map(String::from)
+    };
+    let (sent, taken) = (crc(&saved), crc(&back));
+    let whole = std::fs::read(r.files.join("diff2.rhz")).unwrap_or_default();
+    let ends = (whole.last_chunk()).map(|&c| format!("{:08x}", u32::from_le_bytes(c)));
+    must(
+        taken.as_ref().is_some_and(|crc| {
+            let named = format!("crc {crc}: load a cell, ");
+            out.lines()
+                .any(|l| l.contains(" created ") && l.contains(&named))
+        }) && sent.is_some()
+            && sent != ends
+            && taken != ends,
+        "the kernel's record of a load and `rhizo`'s name one CRC-32C",
+        "a `created` line with the `crc` of the `host loaded` one, and neither \
+         that nor the `host saved` one's the CRC-32C the diff's file ends in",
+    )?;
     must(
         saved.zip(back).is_some_and(|((s, from), (l, to))| {
             s == l
@@ -3598,9 +3620,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         // against its memory, with the agent).
         let domain = || detached(&["--mem", "32M", "--sockets", "2", "--cells", "4"]);
         let (a, b, c) = (domain()?, domain()?, domain()?);
-        // Memory one copy placed under `parent` takes, in MiB.
+        // Memory one copy placed under `parent` takes, in MiB. A copy takes
+        // its frames out of what its parent's limit sets aside, which is not
+        // free already. So both limits are brought down to about what the
+        // cells hold whenever the free memory is read, and at most 2 MiB are
+        // set aside: a limit below what the copy holds is refused.
+        let limit = |cell: &str, mem: &str| ok(&["policy", cell, "--mem", mem]).map(drop);
         let copy_under = |parent: &str| -> Result<(String, f64)> {
+            limit(parent, "64K")?;
             let before = free_mib()?;
+            limit(parent, "32M")?;
             let out = ok(&[
                 "fork",
                 &held,
@@ -3614,6 +3643,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "0",
             ])?;
             let copy = out.split(['[', ']']).nth(1).unwrap_or_default().to_string();
+            if rhizo_run(&["policy", &copy, "--mem", "2M"])?.0 {
+                limit(parent, "2112K")?;
+            } else {
+                limit(&copy, "18M")?;
+                limit(parent, "18496K")?;
+            }
             Ok((copy, before - free_mib()?))
         };
         let before = free_mib()?;
@@ -4653,6 +4688,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
                 )?;
             }
+            // Built without `--import`, the first one runs nothing and is
+            // written.
+            let sneaky = files.join("sneaky.txt");
+            let out = ok(&[
+                "module",
+                "build",
+                &sneaky.to_string_lossy(),
+                "--name",
+                "sneaky",
+                "--version",
+                "1.0",
+                "--out",
+                &out_arg,
+                "--offline",
+            ])?;
+            must(
+                out.contains("built ") && files.join("sneaky-1.0.rzmod").exists(),
+                "a package that changes its files when imported builds if nothing imports it",
+                "`built .../sneaky-1.0.rzmod`",
+            )?;
             older_module(&module, &frozen, &files, &ok, &refused_with)
                 .map_err(|e| fail(&e, "a module built before is reviewed and loads"))?;
             let refused = |words: &[&str]| match rhizo_run(words)? {
@@ -4693,6 +4748,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     && shown.contains("/site-packages/rhizo_demo/__init__.py"),
                 "`rhizo module review --files` lists the installed files after the same review",
                 "the same review, then `installed (N files):` and those of `rhizo_demo`",
+            )?;
+            refused_with(
+                &[
+                    "module",
+                    "review",
+                    &module_arg,
+                    "--files",
+                    "--deadline",
+                    "1ms",
+                ],
+                "not done in 1ms (`--deadline` gives it more)",
             )?;
             let pass = "control step passphrase\n";
             let (made, out) = rhizo_with(
@@ -5072,7 +5138,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         must(
             out.contains("memory:") && out.contains("MiB free"),
             "`rhizo stats` reports memory",
-            "`memory: ... MiB free of ... MiB`",
+            "`memory: ... MiB free for cells of ... MiB`",
         )
     };
     let result = scenario();
@@ -5624,7 +5690,11 @@ fn failing_loads(
         std::fs::write(&*path, joined_module(contents, &text)).map_err(|e| e.to_string())?;
         let load = ["module", "load", &path, "--unsigned", "--deadline", "10s"];
         let out = refused(&load)?;
-        if !out.contains(why) || out.contains("imported odd") != imported {
+        let late = "not done in 10s (`--deadline` gives it more)";
+        if !out.contains(why)
+            || out.contains("imported odd") != imported
+            || out.contains(late) != why.starts_with("took too long")
+        {
             return Err(format!("a load that should say `{why}` said:\n{out}"));
         }
         let ((after, now), modules) = (held()?, ok(&["module", "list"])?);

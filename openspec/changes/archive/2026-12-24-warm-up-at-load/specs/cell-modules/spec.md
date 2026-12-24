@@ -20,7 +20,8 @@ Loading a module of wheels SHALL start the VM's own interpreter in a root
 cell with no network, handle or channel, unpack and compile the wheels there,
 and import the packages its manifest names, within a deadline and the memory
 a cell without a limit may take. It SHALL freeze and enter that cell in the module table only if the
-installed tree has the digest the manifest names.
+installed tree has the digest the manifest names. A load that runs out of
+time SHALL name the option that gives it more.
 
 #### Scenario: Import that leaves memory its files do not explain
 - **WHEN** a package patches one of its functions at random when imported

@@ -50,7 +50,7 @@ def wheels():
     assert hashlib.sha256(data).hexdigest() == sha
     with open(at(name), "wb") as f:
         f.write(data)
-    return {"demo": ("rhizo-demo==1.0", small, "256", ["--import", "rhizo_demo"]),
+    return {"demo": ("rhizo-demo==1.0", small, "256", []),
             "numpy": ("numpy==2.5.4", at(name), "1024", [])}
 
 
@@ -128,14 +128,14 @@ def one(which, package, spec, lap):
 
 
 specs = wheels()
-for which in ("after",):  # builds the kernels and warms the caches
+for which in TREES:  # builds the kernels and warms the caches
     try:
         one(which, "demo", specs["demo"], "warm")
     except Exception as e:
         print("error", which, e, flush=True)
-for lap in range(3):
-    for package in ("numpy",):
-        for which in ("after",):
+for lap in range(4):
+    for package in ("numpy", "demo"):
+        for which in ("before", "after") if lap % 2 == 0 else ("after", "before"):
             try:
                 one(which, package, specs[package], lap)
             except Exception as e:
