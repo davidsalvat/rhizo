@@ -560,7 +560,8 @@ impl Host {
                 return Err(refused);
             }
         }
-        binds.members = members.iter().map(|m| m.1.tree().pid).collect();
+        binds.bundle = true;
+        let had: Vec<u32> = members.iter().map(|m| m.1.tree().pid).collect();
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
         let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
             for (_, _, live) in lives.into_iter().rev() {
@@ -597,8 +598,13 @@ impl Host {
         let ids: Vec<u32> = lives.iter().map(|l| l.2.cell.id).collect();
         let placed: Vec<(Option<u32>, rhizo_cap::Spec)> =
             lives.iter().map(|l| (l.0, l.1.spec.clone())).collect();
-        for (_, _, live) in lives {
-            self.admit(|s| file(s, None, live));
+        // None runs before all are placed. Their signals name each other by
+        // the numbers they had until each has its own here; they wait aside,
+        // as a cell moved alone forgets the others (`Host::sync`).
+        let mut signals = Vec::new();
+        for (_, _, mut live) in lives {
+            signals.push(live.cell.signals.take());
+            self.admit(|s| s.sched.sleep(live, u64::MAX));
         }
         for (k, (parent, spec)) in placed.into_iter().enumerate() {
             let Some(p) = parent else { continue };
@@ -630,6 +636,18 @@ impl Host {
                 }
                 return Err(refused);
             }
+        }
+        let number = |id: &u32| self.tree.get().get(*id).map_or(0, |n| n.pid());
+        let numbers: Vec<(u32, u32)> = had.into_iter().zip(ids.iter().map(number)).collect();
+        for (&id, mut signals) in ids.iter().zip(signals) {
+            let Some((mut live, _)) = self.take_cell(id) else {
+                continue;
+            };
+            if let Some(s) = &mut signals {
+                signals::moved(s, &numbers);
+            }
+            live.cell.signals = signals;
+            self.admit(|s| file(s, None, live));
         }
         Ok(ids)
     }

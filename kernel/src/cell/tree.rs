@@ -682,6 +682,11 @@ impl Host {
             return;
         }
         self.with_live(id, |live| {
+            if live.cell.domain != domain
+                && let Some(s) = live.cell.signals.as_deref_mut()
+            {
+                signals::moved(s, &[(live.cell.pid, pid)]);
+            }
             apply(&mut live.cell);
             let q = live.cell.quota;
             let limited = |frames: u64| frames < Quota::NONE.frames();
