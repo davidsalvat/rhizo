@@ -1059,7 +1059,7 @@ fn split_large<F: EntryFormat>(
 
 /// Probe (#635): the parts of a split page copied with the one written, an
 /// aligned group of them.
-const GROUP: u64 = 16;
+const GROUP: u64 = 8;
 
 /// Probe (#635): makes the other copy-on-write parts of `written`'s group
 /// in the split page's `table` private and writable, as if written: copied
