@@ -827,6 +827,7 @@ fn measure_cells(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
@@ -1513,6 +1514,7 @@ fn measure_runtime(
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
@@ -2131,6 +2133,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         control: false,
         broker: None,
         vsock: None,
+        leave_free: true,
     };
     let mut samples = Samples {
         ready_ms: Vec::new(),

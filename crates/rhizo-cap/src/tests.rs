@@ -68,6 +68,37 @@ fn roots_start_domains_numbered_from_one() {
     t.check().unwrap();
 }
 
+/// A cell without a memory limit, or a copy of one, cannot multiply (design
+/// D2 of `finite-default-limits` counts on it): it gets no child, no module
+/// and no cell moved under it, whoever asks, and what a cell with a limit
+/// promotes keeps its limit.
+#[test]
+fn a_cell_without_a_memory_limit_gets_no_child_by_any_way() {
+    let mut t = Tree::new();
+    let mut f = fresh();
+    t.add_root(1, Spec::default(), 0).unwrap();
+    t.add_copies(1, &[2], &none, &mut |_, _, _| ()).unwrap();
+    t.add_root(3, spec(limits(8 * MIB, 2)), 0).unwrap();
+    t.add_child(4, 3, spec(limits(MIB, 0)), Actor::Cell(3), &none)
+        .unwrap();
+    for open in [1, 2] {
+        let child = || spec(limits(MIB, 0));
+        for by in [Actor::Cell(open), Actor::Host] {
+            let got = t.add_child(9, open, child(), by, &none);
+            assert_eq!(got, Err(Error::Unlimited));
+            let got = t.add_module(9, open, child(), by);
+            assert_eq!(got, Err(Error::Unlimited));
+        }
+        let got = t.reparent(3, open, Actor::Host, &none, 0, &mut f);
+        assert_eq!(got, Err(Error::Unlimited));
+        assert_eq!(t.children(open).count(), 0);
+    }
+    t.reparent(4, HOST, Actor::Cell(3), &none, 0, &mut f)
+        .unwrap();
+    assert_eq!(t.get(4).unwrap().limits().memory, MIB, "promoted");
+    t.check().unwrap();
+}
+
 #[test]
 fn children_need_a_bounded_parent_and_room() {
     let mut t = Tree::new();

@@ -84,12 +84,12 @@ impl Services for KernelServices<'_> {
         self.monotonic_ns()
     }
 
-    fn can_store(&mut self, bytes: u64) -> bool {
-        cells_may_take(bytes)
+    fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
+        cell_may_hold(bytes, holds)
     }
 
-    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool {
-        set_aside(bytes, counted)
+    fn set_aside(&mut self, bytes: u64, counted: u64, holds: u64) -> bool {
+        set_aside(bytes, counted, holds)
     }
 
     fn release(&mut self) {
