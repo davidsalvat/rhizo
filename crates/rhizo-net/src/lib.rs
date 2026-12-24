@@ -770,6 +770,7 @@ impl Net {
     /// the floor (unless carved out of it, or opened by a rule of the
     /// network's policy), then as the policy says. The kernel's network 0
     /// reaches everything.
+    #[inline]
     pub fn allows(&self, net: u32, proto: Proto, ip: [u8; 4], port: u16) -> bool {
         if net == 0 {
             return true;
