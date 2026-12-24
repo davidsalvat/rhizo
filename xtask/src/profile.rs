@@ -57,6 +57,11 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-snapshot", "import_ns", "cell.snapshot_import"),
     ("rhizo-ops", "syscall_ns", "cell.syscall"),
     ("rhizo-shares", "switch_ns", "cell.switch_domains"),
+    (
+        "rhizo-shares",
+        "same_pointer_ns",
+        "cell.switch_same_pointer",
+    ),
     ("rhizo-crowd", "fork_ns", "cell.crowded_fork"),
     ("rhizo-crowd", "kill_ns", "cell.crowded_kill"),
     ("rhizo-crowd", "suspend_ns", "cell.crowded_suspend"),

@@ -219,8 +219,9 @@ fn benchmarks(console: &mut impl Console) {
     // run's time limit.
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-shares switch_ns={}",
-        switch_domains_ns()
+        "rhizo-shares switch_ns={} same_pointer_ns={}",
+        switch_domains_ns(),
+        switch_same_pointer_ns()
     );
     let (cold, warm) = workload();
     let _ = writeln!(

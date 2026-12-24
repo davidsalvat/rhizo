@@ -440,6 +440,38 @@ counted in its quota.
 - **WHEN** a cell with an 8 MiB memory quota, in a domain that keeps 64 file pages, writes new contents into a 64 KiB file and maps them, 1024 times or until refused, keeping every mapping
 - **THEN** the kernel's free memory drops by at most 8 MiB, 64 pages and 1 MiB, and every frame comes back when it ends
 
+### Requirement: Registers hold nothing of another cell
+No register that cell code can write SHALL hold, when another cell runs on
+that CPU, a value the first cell left there: the kernel SHALL load it for
+the thread it enters, reset it when the CPU changes cell, or make writing
+it from a cell fault. This SHALL hold on both architectures, on every CPU,
+and with and without KPTI.
+
+#### Scenario: Reading what others wrote
+- **WHEN** cells that write every register the kernel does not save per thread share the CPUs with cells that only read them, on 1 and on 4 CPUs
+- **THEN** the readers always find them as a program starts with them
+
+#### Scenario: Registers no cell may write
+- **WHEN** a cell writes a register that the kernel does not load or reset
+- **THEN** the cell ends as for any fault
+
+### Requirement: A thread keeps its thread pointer
+A thread SHALL run with its own thread pointer whatever another cell did to
+the register that holds it, also when both have the same value.
+
+#### Scenario: A sibling changes its thread pointer
+- **WHEN** a copy of a template changes its thread pointer without a system call, many times, while other copies with the same thread pointer run on the same CPUs
+- **THEN** each of the others keeps its own thread pointer and finishes
+
+### Requirement: No descriptor table in a cell's memory
+On x86_64 no CPU that runs cells SHALL read a descriptor from memory a cell
+can map, whether or not it has SMAP: its GDT, IDT and TSS SHALL be the
+kernel's, and it SHALL have no local descriptor table.
+
+#### Scenario: A segment of the cell's own
+- **WHEN** cells on every CPU, without SMAP and SMEP, map memory at 0x1000, write a segment descriptor there and load it in FS or GS through the local descriptor table
+- **THEN** every one of them ends as for any fault
+
 ### Requirement: Socket numbers are the cell's own
 The inode number a cell reads for a socket (`fstat`, `newfstatat`,
 `statx`) SHALL NOT depend on the sockets of other cells. It SHALL be the
