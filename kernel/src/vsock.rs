@@ -38,7 +38,7 @@ const _: () = assert!(SECRET_LEN == vsock::SECRET_LEN);
 
 static CHANNEL: Global<Option<Channel>> = Global::new(None);
 
-pub fn report(what: core::fmt::Arguments) {
+fn report(what: core::fmt::Arguments) {
     let _ = writeln!(ConsoleWriter(&mut BootConsole), "vsock: {what}");
 }
 
@@ -223,11 +223,6 @@ pub fn finish(deadline: u64) -> bool {
         }
         core::hint::spin_loop();
     }
-}
-
-/// Temporary: `Gate::fill`.
-pub fn fill() -> (usize, u32, u32, u32) {
-    CHANNEL.with(|c| c.as_ref().map_or((0, 0, 0, 0), |c| c.stream.fill()))
 }
 
 /// Sends `bytes` (a frame) to the host; `false` if it is not connected.

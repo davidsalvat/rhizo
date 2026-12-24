@@ -108,7 +108,7 @@ SHALL give its client no byte of a save whose record is not in the audit log.
 
 #### Scenario: Nobody reads the audit records
 - **WHEN** the host stops reading the control channel, its queue is full, and a save is asked
-- **THEN** the save is refused because the audit log is full and no byte of it leaves, and the same save succeeds once the host reads again
+- **THEN** the save is refused because the audit log is full and no byte of it leaves; once the host reads again the client gets the refusal, and the same save succeeds
 
 #### Scenario: The host's server ends during a save
 - **WHEN** the control connection ends while the kernel waits for a save's record to leave

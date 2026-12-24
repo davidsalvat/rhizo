@@ -169,6 +169,14 @@ refused too, and saves work again as soon as an append does.
 The line is in the file, not yet synced: a crash of the host within a second
 can still lose it.
 
+**What the user sees.** The refusal is a reply like any other: it waits behind
+what the server has not read yet, and reaches the client once the server reads
+again. Until then `rhizo save` waits. The kernel ends no connection for being
+read slowly, only when more than 4 MiB wait for the server; what waited is then
+lost, a save asked meanwhile is refused, and the kernel's frames go over the
+serial line, which the same server reads. A client that reads slowly holds back
+only itself: the server queues for each apart.
+
 **What "left" means.** The record left the VM once the host's side of the
 vsock has taken it from the device. It is then in a buffer of the host, and in
 the log only once `rhizo up`'s server has read and appended it. A server that
