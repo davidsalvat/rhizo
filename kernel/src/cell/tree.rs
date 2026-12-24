@@ -206,20 +206,11 @@ impl Host {
     ) -> bool {
         let parent = self.tree.get().get(source).map_or(0, |n| n.parent());
         let used = self.usage(parent);
-        let ready = match self.enters(ids.len(), true) {
-            true => Ok(None),
-            false => self.ready_copies(source, ids.len(), parent, &used),
-        };
-        let Ok(ready) = ready else {
-            return false;
-        };
-        let entered = self
-            .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
-            .is_ok();
-        if entered {
-            self.reshare(ready);
+        if !self.enters(ids.len(), true) {
+            return self.add_copies_ready(source, ids, parent, used, placed);
         }
-        entered
+        self.tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+            .is_ok()
     }
 
     /// After copies of cell `source`, which has a memory limit, entered
@@ -536,18 +527,20 @@ impl Host {
         })
     }
 
-    /// [`ready`](Self::ready) for `n` copies of `source`, a child of
-    /// `parent`, which uses `used`: past its one test, and out of the way
-    /// of every other fork.
+    /// [`add_copies`](Self::add_copies) when there is something to get
+    /// [`ready`](Self::ready): out of the way of every other fork. `parent`,
+    /// the source's, uses `used`.
     #[cold]
     #[inline(never)]
-    fn ready_copies(
+    fn add_copies_ready(
         &mut self,
         source: u32,
-        n: usize,
+        ids: &[u32],
         parent: u32,
-        used: &Limits,
-    ) -> Result<Option<Box<Ready>>, TreeError> {
+        used: Limits,
+        placed: &mut dyn FnMut(usize, u32, u32),
+    ) -> bool {
+        let n = ids.len();
         let node = self.tree.get().get(source);
         let capped = node.is_some_and(|n| n.cpu_max() != u32::MAX);
         let joins = Joins {
@@ -555,9 +548,18 @@ impl Host {
             to: self.joining(source, n),
             capped: usize::from(capped) * n,
             plain: true,
-            own: self.left(parent, *used),
+            own: self.left(parent, used),
         };
-        self.ready_for(joins)
+        let Ok(ready) = self.ready_for(joins) else {
+            return false;
+        };
+        let entered = self
+            .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+            .is_ok();
+        if entered {
+            self.reshare(ready);
+        }
+        entered
     }
 
     /// `n` cells joining the domain of cell `with`, or making one of their
