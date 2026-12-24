@@ -48,12 +48,7 @@ pub fn bench(console: &mut impl Console) {
         }
         for (kind, look) in [
             ("in-1", false),
-            ("in-2", false),
-            ("in-8", false),
             ("in-1024", false),
-            ("in-1", true),
-            ("in-2", true),
-            ("in-8", true),
             ("in-1024", true),
         ] {
             use rhizo_cap::{HOST, Spec};

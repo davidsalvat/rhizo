@@ -50,15 +50,24 @@ jobs:
           (cd cells && cargo build --release --target x86_64-unknown-none --bin longcall)
           export RHIZO_CELLS_DIR="$PWD/target/x86_64-unknown-none/release"
           mkdir out && cp "$RHIZO_CELLS_DIR/longcall" out/ && export RHIZO_CELLS_DIR="$PWD/out"
-          cargo build -p rhizo-kernel --target x86_64-unknown-none --release --features bench-cell
-          for cpus in 1 4; do for boot in 1 2 3; do
-            echo "== $cpus CPUs, boot $boot"
-            timeout 120 qemu-system-x86_64 -M microvm -cpu host -m 512M -nodefaults -no-user-config -smp $cpus -display none -no-reboot -accel kvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none -kernel target/x86_64-unknown-none/release/rhizo-kernel -append "console=e9 exit=debug-exit" || true
-          done; done | tee long.txt
+          K=target/x86_64-unknown-none/release/rhizo-kernel
+          B="cargo build -p rhizo-kernel --target x86_64-unknown-none --release --features bench-cell"
+          A="-C relocation-model=static -C llvm-args=-align-all-functions=6"
+          $B && cp $K k-new
+          CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="$A" $B && cp $K k-newaligned
+          git apply probe.patch
+          $B && cp $K k-main
+          CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="$A" $B && cp $K k-mainaligned
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for cpus in 1 4; do for boot in 1 2 3; do
-            echo "::notice title=long $cpus/$boot::$(awk -v h="== $cpus CPUs, boot $boot" '$0==h{p=1;next} /^==/{p=0} p&&/^long/' long.txt | cut -d' ' -f2- | tr '\n' ';')"
-          done; done
+          for k in new newaligned main mainaligned; do
+            echo "::notice title=block $k::$(nm -C k-$k | grep 'random::block\|Batched>::fill' | tr '\n' ';')"
+          done
+          for boot in 1 2 3; do for k in main mainaligned new newaligned; do for cpus in 1 4; do
+            timeout 120 qemu-system-x86_64 -M microvm -cpu host -m 512M -nodefaults -no-user-config -smp $cpus -display none -no-reboot -accel kvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none -kernel k-$k -append "console=e9 exit=debug-exit" | grep '^long in' | sed "s/^long/== $k $cpus $boot/" || true
+          done; done; done | tee long.txt
+          for k in main mainaligned new newaligned; do
+            echo "::notice title=long $k::$(grep "^== $k " long.txt | cut -d' ' -f3- | tr '\n' ';')"
+          done
   report:
     # The only job with write access, and only to issues: it runs no code
     # from the repository, only `gh api` on the failed run's metadata.
