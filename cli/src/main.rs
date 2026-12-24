@@ -448,6 +448,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
         .args(up.production.then_some("--production"))
+        .args(up.clear_buffers.then_some("--clear-buffers"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
