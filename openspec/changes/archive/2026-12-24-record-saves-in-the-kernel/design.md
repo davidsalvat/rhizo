@@ -201,7 +201,7 @@ record that way:
 
 The server answering each record once it has appended it would close this. It
 needs a new message, and each save would wait for a round trip to the server
-and for the append. It is left for later: only the operator reaches that
+and for the append. It is left for later (#666): only the operator reaches that
 socket, and the server's death ends the VM's connection, which is not hidden.
 
 *Rejected.* The server refusing the saves of scopes after a failed append: it
