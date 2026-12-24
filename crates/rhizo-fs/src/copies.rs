@@ -15,20 +15,22 @@ use core::cell::Cell;
 pub struct Fs {
     pub(crate) tables: Arc<Tables>,
     /// Whether the tables may be shared: [`OWN`], [`SOURCE`] or [`COPY`].
-    /// A word, moved together with the pointer beside it.
-    shared: Cell<usize>,
-    /// Limits set while the tables may be shared, which would have to be
-    /// copied to hold them: the tables take them once its own.
-    limits: Option<(usize, usize)>,
+    /// And [`LIMITS`] set while they may be, which would have to be copied
+    /// to hold them: the tables take them once its own. All in a word,
+    /// moved together with the pointer beside it, as every cell holds one.
+    shared: Cell<u64>,
 }
 
 /// Its tables are its own.
-const OWN: usize = 0;
+const OWN: u64 = 0;
 /// Copies were made of it since.
-const SOURCE: usize = 1;
+const SOURCE: u64 = 1;
 /// It is a copy that has not asked for tables of its own yet. Holds
 /// [`SOURCE`]'s bit: a copy of it leaves it one.
-const COPY: usize = 3;
+const COPY: u64 = 3;
+/// Limits wait beside the tables: descriptors ([`FD_MAX`] at most) from bit
+/// 16, sockets from bit 32.
+const LIMITS: u64 = 4;
 
 /// Memory an operation needs to change what other cells share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,13 +45,19 @@ pub struct Copies {
     pub list: u64,
 }
 
+/// The [`LIMITS`] in `shared`, if any wait there.
+fn waiting(shared: u64) -> Option<(usize, usize)> {
+    let files = shared >> 16 & 0xffff;
+    (shared & LIMITS != 0).then_some((files as usize, (shared >> 32) as usize))
+}
+
 impl Clone for Fs {
     fn clone(&self) -> Self {
         // A copy not changed yet still has its inherited names to count.
         self.shared.set(self.shared.get() | SOURCE);
         Self {
-            limits: self.limits,
-            ..Self::copy_of(&self.tables)
+            tables: self.tables.clone(),
+            shared: Cell::new(self.shared.get() | COPY),
         }
     }
 }
@@ -64,7 +72,6 @@ impl Fs {
         Self {
             tables: tables.clone(),
             shared: Cell::new(COPY),
-            limits: None,
         }
     }
 
@@ -72,7 +79,6 @@ impl Fs {
         Self {
             tables: Arc::new(tables),
             shared: Cell::new(OWN),
-            limits: None,
         }
     }
 
@@ -80,7 +86,11 @@ impl Fs {
     /// ([`Tables::set_limits`]). Copies nothing.
     pub fn set_limits(&mut self, files: usize, sockets: usize) {
         match self.is_shared() {
-            true => self.limits = Some((files.min(FD_MAX), sockets)),
+            true => {
+                let sockets = u32::try_from(sockets).unwrap_or(u32::MAX);
+                let limits = (files.min(FD_MAX) as u64) << 16 | u64::from(sockets) << 32;
+                self.shared.set(self.shared.get() & COPY | LIMITS | limits);
+            }
             false => Arc::make_mut(&mut self.tables).set_limits(files, sockets),
         }
     }
@@ -88,7 +98,7 @@ impl Fs {
     /// The limits [`set_limits`](Self::set_limits) set
     /// ([`Tables::limits`]).
     pub fn limits(&self) -> (usize, usize) {
-        self.limits.unwrap_or_else(|| self.tables.limits())
+        waiting(self.shared.get()).unwrap_or_else(|| self.tables.limits())
     }
 
     /// Sockets the cell may still open ([`Tables::sockets_left`]).
@@ -107,7 +117,7 @@ impl Fs {
     /// files or descriptors: it was cloned, or is a clone.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        self.shared.get() != OWN
+        self.shared.get() & COPY != OWN
     }
 
     /// Which tables these are: two that differ are different copies.
@@ -130,7 +140,7 @@ impl Fs {
     /// Bytes of these tables counted against this cell's memory
     /// ([`own_cost`](Self::own_cost)).
     pub fn own_bytes(&self) -> u64 {
-        match self.shared.get() {
+        match self.shared.get() & COPY {
             COPY => 0, // by its source
             _ => self.tables.own_bytes,
         }
@@ -152,7 +162,7 @@ impl Fs {
     /// memory, which [`set_uncounted`](Self::set_uncounted) gives its files
     /// again once restored in place.
     pub fn uncounted(&self) -> u64 {
-        match self.shared.get() {
+        match self.shared.get() & COPY {
             COPY => self.names,
             _ => self.owed,
         }
@@ -171,14 +181,14 @@ impl Fs {
     /// would copy anything else other cells share fails with
     /// [`Error::NoMemory`] unless [`grant`](Tables::grant) gave it room.
     pub fn own(&mut self) {
-        let copy = core::mem::replace(self.shared.get_mut(), OWN) == COPY;
+        let was = self.shared.replace(OWN);
         let t = Arc::make_mut(&mut self.tables);
-        if copy {
+        if was & COPY == COPY {
             (t.owed, t.own_bytes) = (t.names, 0);
         }
         t.own_bytes = t.own_bytes.max(t.size());
         t.room = 0;
-        if let Some((files, sockets)) = self.limits.take() {
+        if let Some((files, sockets)) = waiting(was) {
             t.set_limits(files, sockets);
         }
     }
