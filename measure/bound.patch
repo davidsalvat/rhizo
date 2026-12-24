@@ -1,0 +1,63 @@
+diff --git a/kernel/src/cell/asks.rs b/kernel/src/cell/asks.rs
+index ec66126..24e1286 100644
+--- a/kernel/src/cell/asks.rs
++++ b/kernel/src/cell/asks.rs
+@@ -46,6 +46,12 @@ pub(super) static ASKED: AtomicBool = AtomicBool::new(false);
+ /// cells and the host: cells on other CPUs may ask as fast as it answers.
+ pub(super) const SERVED_MAX: usize = rhizo_cap::limits::QUEUE_MESSAGES_MAX as usize;
+ 
++/// Longest the boot CPU goes on taking requests: a tenth of a slice. One
++/// request can take as long as its cell takes to leave a system call on
++/// another CPU, so their number alone bounds no time (change
++/// `bound-request-looks`).
++const SERVE_NS: u64 = rhizo_sched::SLICE_NS / 10;
++
+ /// A call left a request: the boot CPU is told, and woken if another CPU
+ /// made the call (it may be waiting for nothing else).
+ #[cold]
+@@ -230,7 +236,8 @@ impl Host {
+     /// Takes and answers the requests waiting on cells' kernel endpoints,
+     /// one of each asker in turn: each answered with `done` or with the
+     /// error number that refused it, and the endpoints it gives. Past
+-    /// [`SERVED_MAX`] the rest wait for the next look.
++    /// [`SERVED_MAX`] or [`SERVE_NS`] the rest wait for the next look, which
++    /// goes on with the next asker's.
+     #[cold]
+     #[inline(never)]
+     pub(super) fn serve_requests(&mut self) {
+@@ -253,7 +260,9 @@ impl Host {
+             asked
+         };
+         let mut served = 0;
+-        while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
++        let until = now_ns() + SERVE_NS;
++        let mut full = false;
++        while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+             self.settle();
+             served += 1;
+             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
+@@ -265,9 +274,7 @@ impl Host {
+                         self.with_handles(|net, _, _| {
+                             asked.handles.iter().for_each(|&h| net.release(h));
+                         });
+-                        if served == SERVED_MAX {
+-                            break;
+-                        }
++                        full = served == SERVED_MAX || now_ns() >= until;
+                         continue;
+                     }
+                     Err(e) => {
+@@ -294,11 +301,9 @@ impl Host {
+                 // A cell that reads no answers loses those past its queue.
+                 let _ = net.answer(asked.cell, &frame, &give);
+             });
+-            if served == SERVED_MAX {
+-                break;
+-            }
++            full = served == SERVED_MAX || now_ns() >= until;
+         }
+-        if served == SERVED_MAX {
++        if full {
+             ASKED.store(true, Ordering::Release);
+         }
+         if turns {

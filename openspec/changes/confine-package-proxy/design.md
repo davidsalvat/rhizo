@@ -4,12 +4,16 @@
 
 The parent binds the listening socket, reads the configuration, the lockfile
 and the root certificates, and starts `/proc/self/exe` with a hidden command.
-The child gets the listening socket and one end of a socket pair, and every
-other descriptor closed. The lockfile, the tokens, the certificates and the
-configuration come through the pair: arguments show in `ps`.
+The child gets the listening socket and one end of two socket pairs, and every
+other descriptor closed. One pair carries lines of JSON: the lockfile, the
+tokens, the certificates and the configuration (arguments show in `ps`), and
+what the child says. The other carries the connections of D2, so that a
+descriptor never arrives between two lines.
 
 The parent decides: it registers a build, ends it, and reads its summary. If
-the child dies the build fails; it is not started again.
+the child dies the build fails; it is not started again. The parent keeps no
+copy of the listening socket, so a builder is then refused at once instead of
+waiting.
 
 **Its terminal.** The child calls `setsid`, so it has no controlling terminal,
 and its standard input, output and error are `/dev/null`. What it has to say,
@@ -50,11 +54,14 @@ The parent never reads what comes over those sockets. TLS stays in the child,
 so the parent parses nothing but one byte and the lines of D5. A name server's
 answer is parsed by the parent's C library, as in every other `rhizo` command.
 
-**Limits, kept by the parent:** one connection being opened at a time, 30 s to
-open it, 1,000 for each build, none for a build that ended. A child that asks
-past them ends the build. `rhizo proxy` serves many builds through one child
-and cannot tell whose connection it opens, so there the limit is 1,000 in any
-hour, and past it requests upstream fail until the hour is over.
+**Limits, kept by the parent:** one connection being opened at a time; 30 s to
+open it, or a request's time if that is shorter; 1,000 for each build, refused
+ones counted. A child that asks past them ends the build. Between builds it
+gets none, which alone ends nothing: a build may end while its last request
+asks. `rhizo proxy` serves one build, as `rhizo module build` does.
+
+The child checks a request's own deadline before it asks and once it has the
+socket. The parent cannot: it knows no request.
 
 ## D3. `ureq` with a connector of ours
 
@@ -136,8 +143,8 @@ the child confines itself before its first thread and before it accepts.
 
 ## D7. A host without the file rules
 
-`--proxy-can-read-my-files` lets the build go on where Landlock is missing. It
-is named for what is lost first. The proxy could then read and write what the
+`--proxy-can-change-my-files` lets the build go on where Landlock is missing. It
+is named for the worst that is lost. The proxy could then read and write what the
 operator can, terminals under `/dev/pts` included: it could print on them and
 read what is typed. It could not type (`TIOCSTI` is refused), but it could change
 a file the operator's shell runs later, so in the end it could run commands as the

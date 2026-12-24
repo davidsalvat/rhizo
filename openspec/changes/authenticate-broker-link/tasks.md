@@ -18,7 +18,9 @@
 - [x] 1.4 Hosted caches by boot and domain (D4). Verify: the host test of
   "The same prompt in two VMs", which fails without
   the boot in the key.
-- [ ] 2 `llama-server` slots by owner (D4). Verify: a host test of the
-  requests sent as two domains take turns; with `RHIZO_LLAMA`, the server
-  computes the whole prompt for the second domain; the prefill it costs is
-  measured with one, as many and more domains than slots.
+- [x] 2 `llama-server` slots by owner, and a check that the server keeps
+  them apart (D4). Verify: host tests of two domains in turns, of a server
+  that shares prompts or drafts, and of one that restarts; with
+  `RHIZO_LLAMA`, the pinned server computes the whole prompt for the second
+  domain, and is refused as it starts by default; the prefill it costs is
+  in D4.

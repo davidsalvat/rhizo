@@ -289,6 +289,8 @@ impl Host {
             let bytes = (0..snapshot.pages())
                 .map(|i| snapshot.page(i))
                 .filter(|p| matches!(p.data, Data::Bytes(_)))
+                // Those are dropped below.
+                .filter(|p| !rhizo_cell::reaches_kv(p.virt, p.virt + 1))
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
@@ -335,10 +337,9 @@ impl Host {
         // The KV range the kernel mapped for the capture never comes back
         // (design D10 of `add-accelerators`): the cell never runs with it.
         // Only a suspend with sessions open maps it, and they stay open
-        // while the cell is suspended; a snapshot from bytes may hold it
-        // whatever is open here, only if it holds handles.
-        if (origin == 0 || accel::any_session())
-            && lazy.snapshot().has_handles()
+        // while the cell is suspended; a snapshot from bytes may hold
+        // anything there (change `kv-range-stays-empty`).
+        if (origin == 0 || accel::any_session() && lazy.snapshot().has_handles())
             && accel::has_kv_pages(lazy.snapshot())
         {
             lazy.discard(

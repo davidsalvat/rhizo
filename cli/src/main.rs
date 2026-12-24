@@ -104,6 +104,12 @@ fn cmd_keys(dir: &Dir, command: args::Keys) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything is read or opened: what it was given is all it has.
+    if let [command, given @ ..] = &words[..]
+        && command == proxy::COMMAND
+    {
+        proxy::serve(given);
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {

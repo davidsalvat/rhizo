@@ -1,0 +1,22 @@
+# Proposal: bound-request-looks
+
+## Why
+
+The boot CPU answers the requests of cells between two looks of the host, 64
+at most (`SERVED_MAX`). That bounds their number, not their time. To charge or
+label what a cell asks for, the host takes the cell from the CPU that runs it
+and waits until that CPU leaves its system call. On a loaded machine, with
+cells that ask without end on the other CPUs, looks of 15 to 23 s were
+measured (issue #549). Meanwhile the host ends no run on time and serves no
+request of the operator.
+
+## What changes
+
+- A look stops taking requests after 1 ms, and always answers at least one.
+  The rest wait for the next look, which goes on with the next asker.
+
+## Impact
+
+- Spec: `cell-hierarchy`, "Kernel endpoint".
+- Code: `Host::serve_requests` in `kernel/src/cell/asks.rs`.
+- Cost: two clock reads each time requests are served; none without requests.

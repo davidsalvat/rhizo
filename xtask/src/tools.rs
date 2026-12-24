@@ -97,18 +97,19 @@ fn node_artifact(arch: Arch) -> Artifact {
 /// The `node` executable of [`NODE_VERSION`] for the cells' architecture,
 /// unmodified from its archive, with the release's `LICENSE` next to it.
 pub fn node() -> Result<PathBuf> {
-    let dir = dir()?;
+    let tools = Tools::lock(dir()?)?;
+    let dir = &tools.dir;
     let arch = arch::current();
     let binary = dir.join(format!("node-{NODE_VERSION}-{}", arch.id()));
     if !binary.exists() {
         let artifact = node_artifact(arch);
-        let archive = fetch(&artifact)?;
+        let archive = tools.fetch(&artifact)?;
         let top = artifact.file.trim_end_matches(".tar.xz");
         run(Command::new("tar")
             .arg("-xJf")
             .arg(&archive)
             .arg("-C")
-            .arg(&dir)
+            .arg(dir)
             .arg(format!("{top}/bin/node"))
             .arg(format!("{top}/LICENSE")))?;
         fs::rename(
@@ -148,24 +149,9 @@ fn llama_artifact() -> Result<Artifact> {
 /// The `llama-server` of [`LLAMA_VERSION`], unmodified from its archive,
 /// its `LICENSE` next to it.
 pub fn llama_server() -> Result<PathBuf> {
-    let dir = dir()?.join(format!("llama-{LLAMA_VERSION}-{}", std::env::consts::ARCH));
-    let server = dir.join(format!("llama-{LLAMA_VERSION}/llama-server"));
-    if !server.exists() {
-        let archive = fetch(&llama_artifact()?)?;
-        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        run(Command::new("tar")
-            .arg("-xzf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&dir))?;
-    }
-    if !server.exists() {
-        return Err(format!(
-            "unexpected llama.cpp archive layout: no {}",
-            server.display()
-        ));
-    }
-    Ok(server)
+    let name = format!("llama-{LLAMA_VERSION}-{}", std::env::consts::ARCH);
+    let program = format!("llama-{LLAMA_VERSION}/llama-server");
+    Tools::lock(dir()?)?.unpacked(&llama_artifact()?, &name, &program)
 }
 
 /// The tiny GGUF model `llama-server` runs in tests, kept in the repository
@@ -184,9 +170,9 @@ pub struct LlamaServer {
 }
 
 impl LlamaServer {
-    /// Starts the pinned `llama-server` on `model` (one slot, a
-    /// 1024-token context) and waits until it serves.
-    pub fn start(model: &Path) -> Result<Self> {
+    /// Starts the pinned `llama-server` on `model` with `slots` slots of
+    /// 1024 tokens and the arguments `more`, and waits until it serves.
+    pub fn start(model: &Path, slots: u32, more: &[&str]) -> Result<Self> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .map_err(|e| format!("no free port: {e}"))?
@@ -198,7 +184,9 @@ impl LlamaServer {
             .arg("-m")
             .arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(["-c", "1024", "-np", "1", "-t", "2", "--no-webui"])
+            .args(["-c", &(1024 * slots).to_string()])
+            .args(["-np", &slots.to_string(), "-t", "2", "--no-webui"])
+            .args(more)
             .stdout(out)
             .stderr(err)
             .spawn()
@@ -270,8 +258,9 @@ pub fn actionlint() -> Result<PathBuf> {
         return Ok(PathBuf::from("actionlint"));
     }
     let artifact = actionlint_artifact()?;
-    let archive = fetch(&artifact)?;
-    let dir = dir()?.join(artifact.file.trim_end_matches(".tar.gz"));
+    let tools = Tools::lock(dir()?)?;
+    let archive = tools.fetch(&artifact)?;
+    let dir = tools.dir.join(artifact.file.trim_end_matches(".tar.gz"));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     run(Command::new("tar")
         .arg("-xzf")
@@ -294,16 +283,17 @@ pub fn firecracker() -> Result<PathBuf> {
     if let Some(path) = env::var_os("RHIZO_FIRECRACKER") {
         return Ok(PathBuf::from(path));
     }
-    let dir = dir()?;
+    let tools = Tools::lock(dir()?)?;
+    let dir = &tools.dir;
     let arch = arch::current();
     let binary = dir.join(format!("firecracker-{FIRECRACKER_VERSION}-{}", arch.id()));
     if !binary.exists() {
-        let archive = fetch(&firecracker_artifact(arch))?;
+        let archive = tools.fetch(&firecracker_artifact(arch))?;
         run(Command::new("tar")
             .arg("-xzf")
             .arg(&archive)
             .arg("-C")
-            .arg(&dir))?;
+            .arg(dir))?;
         let extracted = dir
             .join(format!("release-{FIRECRACKER_VERSION}-{}", arch.id()))
             .join(format!("firecracker-{FIRECRACKER_VERSION}-{}", arch.id()));
@@ -318,7 +308,7 @@ pub fn cloud_hypervisor() -> Result<PathBuf> {
     if let Some(path) = env::var_os("RHIZO_CLOUD_HYPERVISOR") {
         return Ok(PathBuf::from(path));
     }
-    let binary = fetch(&cloud_hypervisor_artifact(arch::current()))?;
+    let binary = Tools::lock(dir()?)?.fetch(&cloud_hypervisor_artifact(arch::current()))?;
     make_executable(&binary)?;
     Ok(binary)
 }
@@ -328,43 +318,98 @@ pub fn reference_kernel() -> Result<PathBuf> {
     if let Some(path) = env::var_os("RHIZO_REFERENCE_KERNEL") {
         return Ok(PathBuf::from(path));
     }
-    fetch(&reference_kernel_artifact(arch::current()))
+    Tools::lock(dir()?)?.fetch(&reference_kernel_artifact(arch::current()))
 }
 
-/// Downloads `artifact` unless already present, and verifies its checksum.
-fn fetch(artifact: &Artifact) -> Result<PathBuf> {
-    let path = dir()?.join(artifact.file);
-    if !path.exists() {
-        crate::report::text(&format!("[xtask] downloading {}", artifact.url));
-        let partial = path.with_extension("partial");
-        download(artifact.url, &partial)?;
-        fs::rename(&partial, &path).map_err(|e| format!("cannot store download: {e}"))?;
+/// The tools directory, held by one thread of one process at a time: what
+/// is there is whole, and what is missing is downloaded once.
+struct Tools {
+    dir: PathBuf,
+    /// Locked until it is closed.
+    _lock: fs::File,
+}
+
+impl Tools {
+    /// Waits for whoever holds `dir`.
+    fn lock(dir: PathBuf) -> Result<Self> {
+        let path = dir.join(".lock");
+        let lock = fs::File::create(&path).and_then(|f| f.lock().map(|()| f));
+        let _lock = lock.map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        Ok(Self { dir, _lock })
     }
-    let actual = sha256(&path)?;
-    if artifact.sha256.is_empty() {
-        crate::report::text(&format!(
-            "[xtask] {} is not pinned yet; sha256 = {actual} (add it to xtask/src/tools.rs)",
-            artifact.file
-        ));
-        if env::var_os("GITHUB_ACTIONS").is_some() {
-            println!("::notice title=unpinned-sha256::{} {actual}", artifact.file);
+
+    /// Downloads `artifact` unless already present, and verifies its checksum.
+    fn fetch(&self, artifact: &Artifact) -> Result<PathBuf> {
+        let path = self.dir.join(artifact.file);
+        if !path.exists() {
+            crate::report::text(&format!("[xtask] downloading {}", artifact.url));
+            let partial = path.with_extension("partial");
+            download(artifact.url, &partial)?;
+            fs::rename(&partial, &path).map_err(|e| format!("cannot store download: {e}"))?;
         }
-        if env::var_os("RHIZO_ALLOW_UNPINNED").is_none() {
-            return Err(format!(
-                "refusing to run unpinned download {}; check it, then pin its sha256 in \
-                 xtask/src/tools.rs (or set RHIZO_ALLOW_UNPINNED=1 to run it once)",
+        let actual = sha256(&path)?;
+        if artifact.sha256.is_empty() {
+            crate::report::text(&format!(
+                "[xtask] {} is not pinned yet; sha256 = {actual} (add it to xtask/src/tools.rs)",
                 artifact.file
             ));
+            if env::var_os("GITHUB_ACTIONS").is_some() {
+                println!("::notice title=unpinned-sha256::{} {actual}", artifact.file);
+            }
+            if env::var_os("RHIZO_ALLOW_UNPINNED").is_none() {
+                return Err(format!(
+                    "refusing to run unpinned download {}; check it, then pin its sha256 in \
+                     xtask/src/tools.rs (or set RHIZO_ALLOW_UNPINNED=1 to run it once)",
+                    artifact.file
+                ));
+            }
+        } else if actual != artifact.sha256 {
+            let _ = fs::remove_file(&path);
+            return Err(format!(
+                "checksum mismatch for {}: expected {}, got {actual}; the file was deleted, \
+                 re-run to download it again",
+                artifact.file, artifact.sha256
+            ));
         }
-    } else if actual != artifact.sha256 {
-        let _ = fs::remove_file(&path);
-        return Err(format!(
-            "checksum mismatch for {}: expected {}, got {actual}; the file was deleted, \
-             re-run to download it again",
-            artifact.file, artifact.sha256
-        ));
+        Ok(path)
     }
-    Ok(path)
+
+    /// `program` of the archive `artifact`, extracted into the directory
+    /// `name` unless all its files are already there.
+    fn unpacked(&self, artifact: &Artifact, name: &str, program: &str) -> Result<PathBuf> {
+        let dir = self.dir.join(name);
+        // The archive's list of files, written once they are all out. CI's
+        // cache of `target/` keeps directories and links without the files.
+        let whole = fs::read_to_string(dir.join(".files"))
+            .is_ok_and(|files| files.lines().all(|f| dir.join(f).exists()));
+        if !whole {
+            let archive = self.fetch(artifact)?;
+            // Aside, then renamed: a run that is killed leaves no half of it.
+            let partial = self.dir.join(format!("{name}.partial"));
+            let _ = fs::remove_dir_all(&partial);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&partial)
+                .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
+            let files = fs::File::create(partial.join(".files"))
+                .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
+            run(Command::new("tar")
+                .arg("-xzvf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&partial)
+                .stdout(files))?;
+            fs::rename(&partial, &dir)
+                .map_err(|e| format!("cannot store {}: {e}", dir.display()))?;
+        }
+        let program = dir.join(program);
+        if !program.exists() {
+            return Err(format!(
+                "unexpected archive layout: no {}",
+                program.display()
+            ));
+        }
+        Ok(program)
+    }
 }
 
 /// `curl` as every download runs it: a passing error of the network or the
@@ -421,6 +466,82 @@ fn run(cmd: &mut Command) -> Result {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// An archive of a program, a library and a link to it, under `root`,
+    /// and the empty tools directory it is for.
+    fn packed(root: &Path) -> (Artifact, PathBuf) {
+        let _ = fs::remove_dir_all(root);
+        let dir = root.join("tools");
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join("app/program"), vec![1; 4 << 20]).unwrap();
+        fs::write(root.join("app/lib.so.1"), vec![2; 4 << 20]).unwrap();
+        std::os::unix::fs::symlink("lib.so.1", root.join("app/lib.so")).unwrap();
+        let archive = root.join("app.tar.gz");
+        let mut tar = Command::new("tar");
+        run(tar.arg("-czf").arg(&archive).arg("-C").arg(root).arg("app")).unwrap();
+        let artifact = Artifact {
+            file: "stored.tar.gz",
+            url: format!("file://{}", archive.display()).leak(),
+            sha256: sha256(&archive).unwrap().leak(),
+        };
+        (artifact, dir)
+    }
+
+    /// The sizes of the program and of the library its link leads to.
+    fn sizes(dir: &Path, artifact: &Artifact) -> Result<(usize, usize)> {
+        let tools = Tools::lock(dir.to_path_buf())?;
+        let program = tools.unpacked(artifact, "app-1", "app/program")?;
+        drop(tools);
+        let size = |p: &Path| fs::read(p).map_or(0, |b| b.len());
+        Ok((size(&program), size(&program.with_file_name("lib.so"))))
+    }
+
+    const WHOLE: Result<(usize, usize)> = Ok((4 << 20, 4 << 20));
+
+    /// Many threads that need the same archive at once, none of it there:
+    /// each finds the program with what it needs next to it, whole.
+    #[test]
+    fn tools_are_downloaded_once_for_many() {
+        let root = env::temp_dir().join(format!("rhizo-tools-{}", std::process::id()));
+        let (artifact, dir) = packed(&root);
+        let start = std::sync::Barrier::new(16);
+        let one = || {
+            start.wait();
+            sizes(&dir, &artifact)
+        };
+        let got: Vec<_> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..16).map(|_| s.spawn(one)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        fs::remove_dir_all(&root).unwrap();
+        for g in got {
+            assert_eq!(g, WHOLE);
+        }
+    }
+
+    /// What is left of an extracted archive is not taken for all of it: CI's
+    /// cache of `target/` keeps its directories and links without the files.
+    #[test]
+    fn tools_with_files_missing_are_unpacked_again() {
+        let root = env::temp_dir().join(format!("rhizo-left-{}", std::process::id()));
+        let (artifact, dir) = packed(&root);
+        let unpacked = dir.join("app-1");
+        let first = sizes(&dir, &artifact);
+        // The archive goes too, as it does in CI.
+        for path in [&dir, &unpacked, &unpacked.join("app")] {
+            for entry in fs::read_dir(path).unwrap().map(|e| e.unwrap()) {
+                if entry.file_type().unwrap().is_file() {
+                    fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+        let emptied = sizes(&dir, &artifact);
+        let _ = fs::remove_file(unpacked.join("app/lib.so.1"));
+        let without_library = sizes(&dir, &artifact);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!((first, emptied, without_library), (WHOLE, WHOLE, WHOLE));
+    }
 
     /// A server that answers 504 once costs a second try, not the download.
     #[test]

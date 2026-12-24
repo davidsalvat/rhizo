@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [pause, pause-marker]
+        what: [bound, main]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -19,13 +19,10 @@ jobs:
           qemu: qemu-system-x86
       - name: Run
         run: |
-          git apply measure/many.patch
-          case ${{ matrix.what }} in
-            pause) git apply measure/pause.patch ;;
-            pause-marker) git apply measure/pause.patch measure/marker.patch ;;
-          esac
-          for i in 1 2 3 4 5 6 7 8 9 10; do
+          git apply measure/figures.patch
+          [ ${{ matrix.what }} = bound ] || git apply -R measure/bound.patch
+          for i in 1 2 3 4 5; do
             cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1 || true
-            echo "RUN $i reached $(grep -a -c '^test a_child_told' log.txt)"
-            grep -a "FAIL gone\|EXCESS\|^answer\|PANIC\|refused\|TimedOut\|test result\|^error" log.txt | tail -12
+            echo "RUN $i"
+            grep -a -o "LATE.*\|ONE.*\|PANIC.*\|TimedOut\|test result.*\|^error.*" log.txt
           done
