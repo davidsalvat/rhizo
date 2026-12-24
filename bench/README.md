@@ -574,6 +574,12 @@ is a baseline change like any other.
 from the first 5, the later 3 passed, and a run with one metric made 10 %
 slower on every VMM failed (design of `bench-class-gates`).
 
+Four of its metrics were changed by hand when the predictor barrier
+between domains arrived (change `contain-speculation`), which this CPU
+offers: `cell.switch_ns`, `cell.switch_untagged_ns`, `cell.run_us` and
+`cell.spawn_us` hold the medians of three runs (51492762035, 51501434425
+and 51504793977), not the five of a learned class. Their gates stayed.
+
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first
 run that recorded its runner landed on it, an `Intel(R) Xeon(R) 6975P-C`
