@@ -76,6 +76,9 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
+//!   E`), sleeps until the host wakes it, adds the same once more (`again
+//!   0 P`), prints `done` and sleeps until it is ended.
 //! - `files` (task 1.5 of `add-cell-modules`): adds the file-only module
 //!   `words` (`add 0 0`), prints `read M` of its `hello.txt` under
 //!   `/opt/modules/words`, `write E` for opening it to write and `create
@@ -190,7 +193,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 11;
+const VERSION: u8 = 12;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -1040,7 +1043,7 @@ fn modules() -> i32 {
 /// Reads one approval request on `fd`: its number, and prints `asked M V
 /// L C`.
 fn asked(fd: usize) -> u32 {
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 512];
     let n = syscall(
         nr::READ,
         [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
@@ -1412,6 +1415,17 @@ fn root() -> i32 {
     }
 }
 
+fn twice() -> i32 {
+    let k = open_kernel();
+    done(k, b"first", ADD, add(b"net", b"", b"n").get());
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    done(k, b"again", ADD, add(b"net", b"", b"n").get());
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn child_each_wake() -> i32 {
     let k = kernel_now();
     let mut round: u32 = 0;
@@ -1513,6 +1527,7 @@ fn main() -> i32 {
         Some(b"asks") => asks(),
         Some(b"once") => once(),
         Some(b"root") => root(),
+        Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
         Some(b"files") => files(),
         Some(b"requester") => requester(),

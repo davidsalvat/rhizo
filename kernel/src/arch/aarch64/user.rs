@@ -267,22 +267,17 @@ pub fn pan_on() -> bool {
 
 /// Makes the registers EL0 could write and the kernel does not switch trap
 /// at EL0, on this CPU (change `reset-user-registers`): a cell would leave
-/// its value to the next. Their controls have UNKNOWN reset values. And
-/// clears `TPIDRRO_EL0`, which EL0 only reads. The performance counters are
-/// closed in `speculation::init_cpu`.
+/// its value to the next. Their controls have UNKNOWN reset values. The
+/// rest trap by `boot::SCTLR`: `SCXTNUM_EL0` by TSCXT, `TPIDR2_EL0` with
+/// EnTP2 clear and `PSTATE.DAIF` with UMA clear. And clears `TPIDRRO_EL0`,
+/// which EL0 only reads. The performance counters are closed in
+/// `speculation::init_cpu`.
 fn close_registers() {
-    // SAFETY: `SCTLR_EL1.TSCXT` (bit 20) traps EL0's `SCXTNUM_EL0`; with
-    // `EnTP2` (60) clear `TPIDR2_EL0` traps, with `UMA` (9) clear
-    // `PSTATE.DAIF`. `MDSCR_EL1.TDCC` (12) traps the debug channel
-    // (`DBGDTR_EL0`); the kernel uses no other bit there. EL1 uses none of
-    // these registers.
+    // SAFETY: `MDSCR_EL1.TDCC` (12) traps the debug channel
+    // (`DBGDTR_EL0`); the kernel uses no other bit there. EL1 uses neither
+    // register.
     unsafe {
         asm!(
-            "mrs {t}, sctlr_el1",
-            "orr {t}, {t}, #(1 << 20)",
-            "bic {t}, {t}, #(1 << 60)",
-            "bic {t}, {t}, #(1 << 9)",
-            "msr sctlr_el1, {t}",
             "mov {t}, #(1 << 12)",
             "msr mdscr_el1, {t}",
             "msr tpidrro_el0, xzr",
@@ -311,22 +306,6 @@ pub fn init_cpu() {
     // value is UNKNOWN, so every CPU sets it (design D8 of
     // `add-node-workload`). EL1's own use of the timer is unaffected.
     unsafe { asm!("msr cntkctl_el1, {}", "isb", in(reg) 1u64 << 1, options(nostack)) };
-    // SAFETY: SCTLR_EL1.UCT (bit 15) lets EL0 read `CTR_EL0`, and UCI (bit
-    // 26) lets it clean and invalidate caches by address (`DC CVAU`,
-    // `IC IVAU`) on memory it can read, as on Linux: a JIT makes the code
-    // it writes visible this way (design D8 of `node-jit`). Neither gives
-    // a cell any state outside its own memory, nor changes how EL1 runs.
-    unsafe {
-        asm!(
-            "mrs {t}, sctlr_el1",
-            "orr {t}, {t}, #(1 << 15)",
-            "orr {t}, {t}, #(1 << 26)",
-            "msr sctlr_el1, {t}",
-            "isb",
-            t = out(reg) _,
-            options(nostack)
-        );
-    }
     USER_ROOT[index()].store(EMPTY_ROOT.load(Ordering::Relaxed), Ordering::Relaxed);
     if has_e0pd() {
         // SAFETY: TCR_EL1.E0PD1 only makes EL0 accesses to the kernel half

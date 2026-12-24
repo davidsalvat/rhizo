@@ -13,8 +13,9 @@ without giving up the guarantee.
 - The segment selectors are read when a CPU changes cell, and null is
   loaded only if one is not 0.
 - The FS base is not written again for a thread pointer of 0. It still is
-  for the same pointer other than 0: 25 to 63 ns that remain, between
-  copies of one template.
+  for the same pointer other than 0, which costs 22 to 65 ns more: between
+  copies of one template, and between any two runs of one program (design
+  D3).
 - Every CPU sets the GS base that cells run with to 0 as it starts, instead
   of trusting the value it finds.
 - A new metric, `cell.switch_same_pointer_ns`, shows what remains.

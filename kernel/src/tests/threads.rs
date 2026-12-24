@@ -46,6 +46,7 @@ fn spinning_thread_does_not_starve_its_siblings() {
 /// runs the cell, and the thread runs all the same.
 fn spinning_threads_do_not_keep_a_wake_up_from_a_sibling() {
     let mut host = Host::new();
+    host.wait_unwatched();
     let id = spawn(&mut host, "threads", &[b"wake"]);
     host.run_until(now_ns() + 3_000_000_000, |h| h.finished(id).is_some());
     let ending = host.finished(id).map(|f| f.ending);

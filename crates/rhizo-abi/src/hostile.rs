@@ -966,8 +966,8 @@ fn buffer_lengths_that_overflow_their_sum_are_harmless() {
 struct Ranges(WxRanges);
 
 impl<F: EntryFormat> Pager<F, FakePhysicalMemory> for Ranges {
-    fn page_in(&mut self, _: &PageTable<F>, _: &mut FakePhysicalMemory, _: u64, _: bool) -> bool {
-        false
+    fn page_in(&mut self, _: &PageTable<F>, _: &mut FakePhysicalMemory, _: u64, _: bool) -> Paged {
+        Paged::Nothing
     }
 
     fn wx(&mut self) -> Option<&mut WxRanges> {

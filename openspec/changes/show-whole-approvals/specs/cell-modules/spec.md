@@ -24,7 +24,11 @@ An approval SHALL be spent by the one add it answers, whether or not its
 child could be made, and SHALL serve no later add, of that cell or of a copy.
 
 #### Scenario: The same add again
-- **WHEN** an approved add makes its child, the child ends, and the cell asks for the same add
+- **WHEN** an approved add makes no child, as the module was loaded again meanwhile, and the cell asks for the same add
+- **THEN** the add waits for a new approval, which shows the module's new digest
+
+#### Scenario: The same module again
+- **WHEN** an approved add makes its child, and the cell asks for the same module under another label
 - **THEN** the add waits for a new approval
 
 #### Scenario: The same answer again

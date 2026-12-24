@@ -127,6 +127,13 @@ static void expect(const char *what, void (*fn)(void), int sig, int code, uintpt
     printf("%s ok\n", what);
 }
 
+#if defined(__x86_64__)
+static void divide_x87(void) {
+    unsigned short unmask_zero = 0x37b;
+    __asm__ volatile("fninit; fldcw %0; fld1; fldz; fdivrp; fwait" ::"m"(unmask_zero));
+}
+#endif
+
 static void part_faults(void) {
     int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++)
@@ -146,6 +153,10 @@ static void part_faults(void) {
         fail("bus");
     printf("bus ok\n");
     expect("trap", breakpoint, SIGTRAP, SI_KERNEL, 0);
+    // An x87 error a program unmasked (si_code is not checked: 0 in a cell).
+    if (!faults(divide_x87) || seen_signo != SIGFPE)
+        fail("x87");
+    __asm__ volatile("fninit");
     faults(divide);
     expect("fpe", divide, SIGFPE, FPE_INTDIV, seen_pc);
 #else
