@@ -65,8 +65,7 @@ is the file written.
 Today a load runs no code. Now it runs a reviewed package's import on the
 loading host, so:
 
-- it has a deadline for the whole load, 60 s unless the configuration says
-  otherwise;
+- it has a deadline for the whole load, 60 s unless `--deadline` says otherwise;
 - its memory is bounded by the rule of `finite-default-limits` for cells without
   a limit: it cannot take what others need. That rule asks when a cell takes
   memory, and the kernel does not ask it when the *host* writes a file. So

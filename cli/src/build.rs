@@ -1,21 +1,24 @@
 //! `rhizo module build` (task 3.2 of `add-cell-modules`, design D5, "How
 //! `rhizo module build`, `review` and `approve` work"): one builder, or two
 //! independent ones with `--twice`, install a lockfile through the package
-//! proxy this command runs; the first is frozen and saved as an unsigned
-//! module file whose manifest records the lockfile's and the installed
-//! tree's digests. The host computes the tree's from the saved files, and
-//! refuses a build whose warm-up changed any (change
-//! `host-computes-tree-digest`).
+//! proxy this command runs, and end. The unsigned module file holds the
+//! lockfile and the wheels they installed, with a manifest that records the
+//! lockfile's and the installed tree's digests, the latter computed by the
+//! host from the saved files. Before it is written it is loaded once, and
+//! refused if its warm-up changes any file (change `warm-up-at-load`).
 
 use crate::client::Client;
 use crate::module::{self, Contents, Manifest, ModuleFile, Toml, Value};
-use crate::proxy::{Config, Lock, Proxy};
+use crate::proxy::{Config, Lock, Pin, Proxy};
 use crate::review;
 use crate::screen;
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
-use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
+use rhizo_control::{Body, Egress, MAX_PAYLOAD, Message, Placement, Request, Run};
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use xtask::vmm::Vmm;
@@ -27,6 +30,8 @@ const LINE_MAX: usize = 64 << 10;
 /// The time `SOURCE_DATE_EPOCH` fixes: 1980-01-01, the first a wheel's zip
 /// entries can hold.
 const EPOCH: &str = "315532800";
+/// Bytes of a wheel one request writes: its path fits beside them.
+const PART: usize = MAX_PAYLOAD - 4096;
 
 /// What `rhizo module build` was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +69,15 @@ fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
 }
 
 /// The manifest of a module built from `lock` (its bytes) into a tree of
-/// digest `tree`.
-fn manifest(o: &Options, arch: &str, lock: &[u8], tree: &str) -> Result<Manifest, String> {
+/// digest `tree`
+/// by the interpreter `python`.
+fn manifest(
+    o: &Options,
+    arch: &str,
+    lock: &[u8],
+    tree: &str,
+    python: &str,
+) -> Result<Manifest, String> {
     let s = |v: &str| Value::Str(v.into());
     let mut doc = Toml::default();
     for (k, v) in [
@@ -76,6 +88,8 @@ fn manifest(o: &Options, arch: &str, lock: &[u8], tree: &str) -> Result<Manifest
         ("egress_request", "none"),
         ("builder", "rhizo_build.py"),
         ("tree_digest", tree),
+        ("contents", "wheels"),
+        ("python", python),
     ] {
         doc.top.insert(k.into(), s(v));
     }
@@ -84,22 +98,26 @@ fn manifest(o: &Options, arch: &str, lock: &[u8], tree: &str) -> Result<Manifest
     if !o.imports.is_empty() {
         doc.top.insert("warm_up".into(), s(&o.imports.join(",")));
     }
-    doc.top
-        .insert("builds".into(), Value::Int(if o.twice { 2 } else { 1 }));
     Manifest::new(doc)
 }
 
-/// Starts a builder for `url`, its output watched: its cell and the
-/// identifier its output comes with.
+/// Starts a cell that runs `rhizo_build.py` with `args` on `lock`, its
+/// output watched: its number and the identifier its output comes with.
+/// With `index` it is a builder, whose egress that is; without, it reaches
+/// nothing.
 fn start(
     client: &mut Client,
-    egress: &Egress,
-    o: &Options,
+    index: Option<&Egress>,
+    args: &[&str],
     lock: &[u8],
-    url: &str,
 ) -> Result<(u32, u32), String> {
-    let mut argv = vec!["/usr/bin/python3", "/app/rhizo_build.py", url];
-    argv.extend(o.imports.iter().map(String::as_str));
+    let mut argv = vec!["/usr/bin/python3", "/app/rhizo_build.py"];
+    argv.extend(args);
+    let label: &[u8] = if index.is_some() {
+        b"builder"
+    } else {
+        b"module"
+    };
     let request = Request::Run(Run {
         image: b"cpython".to_vec(),
         files_from: b"cpython-files".to_vec(),
@@ -112,12 +130,12 @@ fn start(
         .to_vec(),
         files: vec![(LOCK.as_bytes().to_vec(), lock.to_vec())],
         placement: Placement {
-            label: b"builder".to_vec(),
-            egress: egress.clone(),
+            label: label.to_vec(),
+            egress: index.cloned().unwrap_or_default(),
             ..Placement::root()
         },
         watch: true,
-        builder: true,
+        builder: index.is_some(),
         ..Run::default()
     });
     let reply = client.call(&request)?;
@@ -127,9 +145,86 @@ fn start(
     }
 }
 
-/// Reads builder `id`'s output (watched as `watch`), shown with `tag`
-/// unless it is `None`, until it prints `end`: an error once `deadline`
-/// passed, or if it prints a line longer than [`LINE_MAX`].
+/// A module's memory in the making (change `warm-up-at-load`, design D2):
+/// a cell that installed wheels the host wrote and has imported nothing.
+pub struct Installed {
+    pub id: u32,
+    watch: u32,
+    /// The digest of the installed tree, on the cell's word: its script and
+    /// interpreter are the VM's own, and no code of a package has run.
+    pub tree: String,
+    /// Its interpreter's version.
+    pub python: String,
+}
+
+/// Installs `lock`'s `wheels`, one for each pin in the order of their names,
+/// in a cell of its own that reaches nothing and will import `imports`.
+pub fn install(
+    client: &mut Client,
+    cells: &Unfinished,
+    (lock, wheels): (&[u8], &[&[u8]]),
+    imports: &[&str],
+    deadline: Option<Instant>,
+) -> Result<Installed, String> {
+    // A check, not a bound: another cell may take the memory meanwhile, and
+    // then a write or the cell fails.
+    let Body::Stats(stats) = client.call(&Request::Stats)?.body else {
+        return Err("unexpected reply to stats".into());
+    };
+    let size: u64 = wheels.iter().map(|w| w.len() as u64).sum();
+    if size > stats.memory_free {
+        return Err(format!(
+            "its wheels take {size} bytes and the VM has {} free",
+            stats.memory_free
+        ));
+    }
+    let args = [&["load"], imports].concat();
+    let (id, watch) = cells.start(|| start(client, None, &args, lock))?;
+    let line = |client: &mut Client, end| until(client, id, watch, Some("load"), end, deadline);
+    let python = line(client, "python ")?["python ".len()..].to_string();
+    let mut write = |name: String, data: &[u8]| {
+        let request = Request::WriteFile {
+            cell: id,
+            path: format!("/build/wheels/{name}").into_bytes(),
+            data: data.to_vec(),
+        };
+        let written = client.call(&request).map(drop);
+        written.map_err(|e| format!("cannot write its wheels into cell {id}: {e}"))
+    };
+    for (n, wheel) in wheels.iter().enumerate() {
+        for (part, data) in wheel.chunks(PART).enumerate() {
+            write(format!("{n}-{part}"), data)?;
+        }
+    }
+    write("all".into(), &[])?;
+    let tree = line(client, "tree ")?["tree ".len()..].to_string();
+    Ok(Installed {
+        id,
+        watch,
+        tree,
+        python,
+    })
+}
+
+/// Has `cell` import its packages, and freezes it as the module's template.
+pub fn import(
+    client: &mut Client,
+    cell: &Installed,
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    client.call(&Request::WriteFile {
+        cell: cell.id,
+        path: b"/build/wheels/import".to_vec(),
+        data: Vec::new(),
+    })?;
+    until(client, cell.id, cell.watch, Some("load"), "warm", deadline)?;
+    client.call(&Request::Freeze(cell.id)).map(drop)
+}
+
+/// Reads cell `id`'s output (watched as `watch`), shown with `tag`
+/// unless it is `None`, until it prints the line `end`, or one that begins
+/// so if it ends in a space: that line. An error once `deadline` passed, or
+/// if it prints a line longer than [`LINE_MAX`].
 pub fn until(
     client: &mut Client,
     id: u32,
@@ -137,13 +232,13 @@ pub fn until(
     tag: Option<&str>,
     end: &str,
     deadline: Option<Instant>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let (mut partial, mut last) = (Vec::new(), String::new());
     loop {
         if let Some(deadline) = deadline {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(format!("builder {id} took too long before `{end}`: {last}"));
+                return Err(format!("cell {id} took too long before `{end}`: {last}"));
             }
             client.wait_at_most(Some(left))?;
         }
@@ -165,20 +260,20 @@ pub fn until(
                             screen::line(Some(&format!("[{tag}]")), &line, screen::stdout())
                         );
                     }
-                    if line == end {
-                        return client.wait_at_most(None);
+                    if line == end || end.ends_with(' ') && line.starts_with(end) {
+                        return client.wait_at_most(None).map(|()| line);
                     }
                     last = line;
                 }
                 if partial.len() > LINE_MAX {
-                    return Err(format!("builder {id} prints a line over {LINE_MAX} bytes"));
+                    return Err(format!("cell {id} prints a line over {LINE_MAX} bytes"));
                 }
             }
             (w, Message::Ended { .. }) if w == watch => {
-                return Err(format!("builder {id} ended before `{end}`: {last}"));
+                return Err(format!("cell {id} ended before `{end}`: {last}"));
             }
             (w, Message::Failed { error, .. }) if w == watch => {
-                return Err(format!("builder {id}: {}", error.as_str()));
+                return Err(format!("cell {id}: {}", error.as_str()));
             }
             _ => {}
         }
@@ -188,6 +283,71 @@ pub fn until(
 /// Where the module file goes: `out/<name>-<version>.rzmod`.
 pub fn file_name(out: &Path, name: &str, version: &str) -> PathBuf {
     out.join(format!("{name}-{version}.rzmod"))
+}
+
+/// The wheel the package proxy `served` for each of `pins`, from its
+/// `cache`. Their hashes are checked with the module file.
+fn wheels(
+    pins: &Lock,
+    served: &BTreeSet<(String, String)>,
+    cache: &Path,
+    max: u64,
+) -> Result<Vec<Vec<u8>>, String> {
+    let wheel = |(name, pin): (&String, &Pin)| {
+        let mut its = served.iter().filter(|(_, sha)| pin.hashes.contains(sha));
+        let (Some((_, sha)), None) = (its.next(), its.next()) else {
+            return Err(format!("{name}: the proxy did not serve one file"));
+        };
+        // The proxy's process writes there: no link of its making is
+        // followed, and nothing but a file is read.
+        let read = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = open.open(cache.join(sha))?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("not a file"));
+            }
+            let mut bytes = Vec::new();
+            file.take(max).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        read().map_err(|e| format!("{name}: the proxy's cache, {sha}: {e}"))
+    };
+    pins.pins.iter().map(wheel).collect()
+}
+
+/// Loads what was built once, as `rhizo module load` will, and ends it:
+/// refused if it gives another tree than `tree`, or if its import changes
+/// files. The interpreter's version.
+fn try_load(
+    client: &mut Client,
+    cells: &Unfinished,
+    what: (&[u8], &[&[u8]]),
+    o: &Options,
+    tree: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    let imports: Vec<&str> = o.imports.iter().map(String::as_str).collect();
+    let cell = install(client, cells, what, &imports, deadline)?;
+    let arch = client.info.arch.clone();
+    client.call(&Request::Suspend(cell.id))?;
+    let mut files = review::snapshot_files(&save(client, cell.id)?, &arch)?;
+    for its in [&cell.tree, &review::tree_digest(&mut files)?] {
+        if its != tree {
+            return Err(format!("it gives tree {its}, the builder gave {tree}"));
+        }
+    }
+    let before = review::contents(&mut files)?;
+    client.call(&Request::Resume(cell.id))?;
+    import(client, &cell, deadline)?;
+    let mut files = review::snapshot_files(&save(client, cell.id)?, &arch)?;
+    let changed = review::changed(&before, &review::contents(&mut files)?);
+    if !changed.is_empty() {
+        return Err(format!("its warm-up changed files: {}", changed.join(", ")));
+    }
+    cells.end(client, cell.id)?;
+    Ok(cell.python)
 }
 
 pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
@@ -200,14 +360,15 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     let index = crate::index_rules(&client, "module build")?;
     let vmm = Vmm::parse(&client.info.vmm)?;
-    // Every builder's domain goes, whatever happens.
-    let builders = Unfinished::new(dir);
+    // Every cell's domain goes, whatever happens.
+    let cells = Unfinished::new(dir);
     let config = Config::load()?;
-    let build_time = config.build_time;
+    let (build_time, max_file) = (config.build_time, config.max_file);
+    let proxy_dir = dir.0.join("proxy");
     let proxy = Proxy::start(
         config,
         listen_address(&index[0], vmm),
-        &dir.0.join("proxy"),
+        &proxy_dir,
         &crate::audit::dir(&dir.0),
         o.proxy,
     )
@@ -219,48 +380,34 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let guest = &index[0];
     let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
     let egress = Egress::Rules(index.clone());
-    let mut module: Option<(Vec<u8>, String)> = None;
+    let mut built: Option<(BTreeSet<(String, String)>, String)> = None;
     for n in 1..=if o.twice { 2 } else { 1 } {
         let tag = format!("builder {n}");
         let deadline = Some(Instant::now() + build_time);
         let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
         let url = format!("http://{at}/{token}/simple/");
-        let started = builders.start(|| start(&mut client, &egress, o, &lock, &url));
-        // Its files once it installed, before any code of the packages
-        // runs: it waits for its token to die, so it is suspended first
-        // (`end` below fails if the token died before, of old age).
-        // This save holds the token: it is never written, and dropped here.
+        let started = cells.start(|| start(&mut client, Some(&egress), &[&url], &lock));
+        // Its files once it installed. It ends here: no package is imported
+        // in a cell that had a network. This save holds the token: it is
+        // never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
             until(&mut client, id, watch, Some(&tag), "ready", deadline)?;
             client.call(&Request::Suspend(id))?;
             let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
-            Ok((id, watch, review::contents(&mut files)?))
+            cells.end(&mut client, id)?;
+            Ok((id, review::tree_digest(&mut files)?))
         });
-        // Its token dies once it is ready, or failed (design D5).
+        // Its token dies with it (design D5 of `add-cell-modules`).
         let ended = proxy.end(&token);
-        let (id, watch, installed) = match (ready, &ended) {
+        let (id, tree) = match (ready, &ended) {
             // A builder whose proxy failed says only that nobody answers.
             (Err(e), Err(why)) => return Err(format!("{e}; {why}")),
             (ready, _) => ready?,
         };
-        ended?;
-        // Resumed it is no builder: its warm-up has no network.
-        client.call(&Request::Resume(id))?;
-        until(&mut client, id, watch, Some(&tag), "warm", deadline)?;
-        client.call(&Request::Freeze(id))?;
-        let snapshot = save(&mut client, id)?;
-        let mut files = review::snapshot_files(&snapshot, &arch)?;
-        let changed = review::changed(&installed, &review::contents(&mut files)?);
-        if !changed.is_empty() {
-            return Err(format!(
-                "{tag}: its warm-up changed files: {}; nothing written",
-                changed.join(", ")
-            ));
-        }
-        let tree = review::tree_digest(&mut files)?;
+        let served = ended?.files;
         screen::say(&format!("{tag}: cell {id}, tree {tree}"));
-        match &module {
-            None => module = Some((snapshot, tree)),
+        match &built {
+            None => built = Some((served, tree)),
             Some((_, first)) if *first != tree => {
                 return Err(format!(
                     "the two builds differ: tree {first} and tree {tree}; nothing written"
@@ -269,10 +416,20 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
             Some(_) => {}
         }
     }
-    let (snapshot, tree) = module.expect("one build at least");
-    let manifest = manifest(o, &arch, &lock, &tree)?;
+    let (served, tree) = built.expect("one build at least");
+    let wheels = wheels(&pins, &served, &proxy_dir.join("cache/sha256"), max_file)?;
+    let wheels: Vec<&[u8]> = wheels.iter().map(Vec::as_slice).collect();
+    let deadline = Some(Instant::now() + build_time);
+    let python = try_load(&mut client, &cells, (&lock, &wheels), o, &tree, deadline)
+        .map_err(|e| format!("it does not load: {e}; nothing written"))?;
+    let contents = Contents::Wheels {
+        lock: &lock,
+        wheels,
+    };
+    let bytes = ModuleFile::build(&contents, &manifest(o, &arch, &lock, &tree, &python)?);
+    // As every command that reads it will: each wheel is its pin's.
+    ModuleFile::parse(&bytes)?;
     let file = file_name(&o.out, &o.name, &o.version);
-    let bytes = ModuleFile::build(&Contents::Snapshot(&snapshot), &manifest);
     crate::private::write(&file, &bytes)?;
     println!(
         "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
@@ -300,9 +457,12 @@ mod tests {
             proxy: crate::proxy::Terms::default(),
         };
         let tree = "ab".repeat(32);
-        let m = manifest(&o, "x86_64", b"demo==1.0 --hash=sha256:00\n", &tree).unwrap();
+        let lock = format!("demo==1.0 --hash=sha256:{}\n", module::sha256(b"wheel"));
+        let lock = lock.as_bytes();
+        let m = manifest(&o, "x86_64", lock, &tree, "3.13.5").unwrap();
         let text = m.doc.encode();
-        let back = ModuleFile::parse(&ModuleFile::build(&Contents::Snapshot(b"snapshot"), &m))
+        let wheels = vec![&b"wheel"[..]];
+        let back = ModuleFile::parse(&ModuleFile::build(&Contents::Wheels { lock, wheels }, &m))
             .unwrap()
             .manifest;
         assert_eq!(back, m);
@@ -313,29 +473,175 @@ mod tests {
             "interface = \"repl:python\"",
             "egress_request = \"none\"",
             "warm_up = \"demo,json\"",
-            "builds = 2",
+            "contents = \"wheels\"",
+            "python = \"3.13.5\"",
             &format!("tree_digest = \"{tree}\""),
-            &format!(
-                "lockfile_digest = \"{}\"",
-                module::digest(b"demo==1.0 --hash=sha256:00\n")
-            ),
+            &format!("lockfile_digest = \"{}\"", module::digest(lock)),
         ] {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
-        let one = manifest(
-            &Options {
-                twice: false,
-                imports: Vec::new(),
-                ..o
-            },
-            "x86_64",
-            b"",
-            &tree,
-        )
-        .unwrap()
-        .doc
-        .encode();
-        assert!(one.contains("builds = 1") && !one.contains("warm_up"));
+        // How often it was built is nobody's to check, and would make two
+        // equal modules differ.
+        let once = Options { twice: false, ..o };
+        assert_eq!(manifest(&once, "x86_64", lock, &tree, "3.13.5").unwrap(), m);
+        let plain = Options {
+            imports: Vec::new(),
+            ..once
+        };
+        let plain = manifest(&plain, "x86_64", lock, &tree, "3.13.5").unwrap();
+        assert!(!plain.doc.encode().contains("warm_up"));
+    }
+
+    /// The state directory `name` of a VM that is not there.
+    fn state(name: &str) -> Dir {
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
+        let info = format!("{info}protocol={}\n", rhizo_control::VERSION);
+        crate::state::Info::decode(&info)
+            .unwrap()
+            .write(&dir)
+            .unwrap();
+        dir
+    }
+
+    /// What a load did against a kernel whose cell 7 prints `tree` for the
+    /// wheels and ends at once, with `free` bytes of memory and room for
+    /// `room` writes: the load's result, and what the kernel was asked.
+    fn against(
+        name: &str,
+        free: u64,
+        room: usize,
+        wheel: &[u8],
+    ) -> (Result<(), String>, Vec<String>) {
+        use rhizo_control::{Decoder, Error, Item, State, Stats};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        let dir = state(name);
+        let vm = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            // The load's connection, then the one its cells are ended on.
+            for stream in vm.incoming() {
+                let (mut stream, log) = (stream.unwrap(), Arc::clone(&log));
+                std::thread::spawn(move || {
+                    let (mut decoder, mut writes) = (Decoder::any_version(), 0);
+                    let read = std::io::BufReader::new(stream.try_clone().unwrap());
+                    for byte in read.bytes().map_while(Result::ok) {
+                        let Some(Item::Frame(frame)) = decoder.push(byte) else {
+                            continue;
+                        };
+                        let mut say = |id, m: Message| stream.write_all(&m.encode(id)).unwrap();
+                        let print = |text: &str| Message::Output {
+                            cell: 7,
+                            data: text.into(),
+                        };
+                        let (what, body) = match Request::decode(&frame).unwrap() {
+                            Request::Stats => (
+                                "stats".into(),
+                                Body::Stats(Stats {
+                                    memory_free: free,
+                                    ..Stats::default()
+                                }),
+                            ),
+                            Request::Run(run) => {
+                                assert_eq!(
+                                    (run.placement.egress, run.builder),
+                                    (Egress::None, false)
+                                );
+                                ("run".into(), Body::Cell(7))
+                            }
+                            Request::WriteFile { path, data, .. } => {
+                                writes += 1;
+                                let path = String::from_utf8(path).unwrap();
+                                (format!("{path} {}", data.len()), Body::None)
+                            }
+                            Request::Kill(id) => (format!("kill {id}"), Body::None),
+                            other => panic!("{other:?}"),
+                        };
+                        log.lock().unwrap().push(what.clone());
+                        if writes > room {
+                            let message = b"cannot write the file".to_vec();
+                            let error = Error::Failed;
+                            say(
+                                frame.id,
+                                Message::Failed {
+                                    ns: 1,
+                                    error,
+                                    message,
+                                },
+                            );
+                            continue;
+                        }
+                        say(frame.id, Message::Done { ns: 1, body });
+                        if what == "run" {
+                            say(frame.id, print("python 3.13.5\n"));
+                        } else if what.ends_with("/all 0") {
+                            // The output of the only `run` asked, the second
+                            // request.
+                            say(2, print("tree ab\n"));
+                            let (state, signal) = (State::Exited(0), None);
+                            say(
+                                2,
+                                Message::Ended {
+                                    cell: 7,
+                                    state,
+                                    signal,
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        let mut client = Client::connect(&dir).unwrap();
+        let cells = Unfinished::new(&dir);
+        let deadline = Some(Instant::now() + Duration::from_secs(60));
+        let done =
+            install(&mut client, &cells, (b"lock", &[wheel]), &[], deadline).and_then(|cell| {
+                assert_eq!((cell.tree.as_str(), cell.python.as_str()), ("ab", "3.13.5"));
+                import(&mut client, &cell, deadline)
+            });
+        drop(cells);
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let asked = asked.lock().unwrap().clone();
+        (done, asked)
+    }
+
+    /// Spec `cell-modules`, "Load that fails": wheels that do not fit start
+    /// no cell; memory that is gone by the time they are written, or a cell
+    /// that ends after it printed the digest, is a failed load, and its cell
+    /// is ended.
+    #[test]
+    fn a_load_that_fails_leaves_no_cell() {
+        let wheel = vec![1; PART + 1];
+        let (done, asked) = against("load-large", PART as u64, 9, &wheel);
+        assert!(done.unwrap_err().contains("its wheels take"));
+        assert_eq!(asked, ["stats"]);
+        let whole = format!("/build/wheels/0-0 {PART}");
+        let (done, asked) = against("load-gone", u64::MAX, 1, &wheel);
+        assert!(
+            done.unwrap_err()
+                .contains("cannot write its wheels into cell 7")
+        );
+        assert_eq!(
+            asked,
+            ["stats", "run", &whole, "/build/wheels/0-1 1", "kill 7"]
+        );
+        let (done, asked) = against("load-ended", u64::MAX, 9, &wheel);
+        assert_eq!(done.unwrap_err(), "cell 7 ended before `warm`: ");
+        assert_eq!(
+            asked[2..],
+            [
+                &whole,
+                "/build/wheels/0-1 1",
+                "/build/wheels/all 0",
+                "/build/wheels/import 0",
+                "kill 7"
+            ]
+        );
     }
 
     /// A builder that prints a line without end, or nothing at all, ends the
@@ -344,19 +650,7 @@ mod tests {
     fn a_builder_is_not_waited_for_without_bound() {
         use std::io::{Read, Write};
         let wait = |line: Option<usize>, time: Duration| {
-            let dir = Dir(std::env::temp_dir().join(format!(
-                "rhizo-until-{}-{}",
-                line.is_some(),
-                std::process::id()
-            )));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
-            let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
-            let info = format!("{info}protocol={}\n", rhizo_control::VERSION);
-            crate::state::Info::decode(&info)
-                .unwrap()
-                .write(&dir)
-                .unwrap();
+            let dir = state(&format!("until-{}", line.is_some()));
             let vm = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
             let mut client = Client::connect(&dir).unwrap();
             let (mut kernel, _) = vm.accept().unwrap();

@@ -2,6 +2,7 @@
 
 use crate::tree::Place;
 use std::path::PathBuf;
+use std::time::Duration;
 use xtask::arch::Arch;
 use xtask::vmm::Accel;
 
@@ -221,13 +222,16 @@ Commands:
                              ~/.config/rhizo/signing, the public key trusted
                              in $RHIZO_TRUST (default ~/.rhizo/trust) with
                              its purpose and validity (--days: its end)
-  module load <file> [--unsigned]
+  module load <file> [--unsigned] [--deadline <time>]
                              Verify a module file (<file>.minisig against
                              the trust directory, its revocation list, its
                              architecture and its base) and load it into
                              the kernel's module table (protocol 6);
                              --unsigned: without a signature, matched only
-                             by entries that allow unsigned modules
+                             by entries that allow unsigned modules. A
+                             module of wheels is installed in a cell with
+                             no network and its packages are imported there
+                             (--deadline: within this time, 60s by default)
   module list                The modules loaded, with their children
   module check               Loaded modules the revocation list revokes,
                              and catalogue files refused or whose key
@@ -242,8 +246,8 @@ Commands:
   module build <lock> --name <n> --version <v> [options]
                              Install a lockfile's wheels in a builder (the
                              package proxy `up --index` named, run here),
-                             freeze it and write the unsigned module file
-                             <out>/<n>-<v>.rzmod
+                             load them once and write the unsigned module
+                             file <out>/<n>-<v>.rzmod
       --twice                Two independent builders, whose installed
                              trees must be equal
       --import <m,...>       Modules imported as the warm-up
@@ -523,6 +527,8 @@ pub enum Module {
     Load {
         file: PathBuf,
         unsigned: bool,
+        /// How long making the memory of a module of wheels may take.
+        deadline: Duration,
     },
     List,
     Check,
@@ -1203,24 +1209,32 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
     }
 }
 
+/// How long a module's load may take unless `--deadline` says otherwise.
+const LOAD_TIME: Duration = Duration::from_secs(60);
+
 fn parse_module(args: &[String]) -> Result<Module, String> {
-    const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
+    const USAGE: &str = "usage: rhizo module load <file> [--unsigned] [--deadline <time>], module list, module check, \
                          module unload <name>[@<version>] [--kill], module resign <file> \
                          [--key <id>], module build <lock> --name <n> --version <v> \
                          [--twice] [--import <m,...>] [--out <dir>] [--offline] \
                          [--proxy-can-change-my-files], \
                          module review <file>, module approve <file> [--key <id>], \
                          or module request";
+    if args.first().is_some_and(|a| a == "load") {
+        let (rest, deadline) = valued(&args[1..], "--deadline")?;
+        let (unsigned, files): (Vec<_>, Vec<_>) = rest.iter().partition(|a| *a == "--unsigned");
+        let ([file], 0..=1) = (files.as_slice(), unsigned.len()) else {
+            return Err(USAGE.into());
+        };
+        let deadline = deadline.as_deref().map(crate::tree::time).transpose()?;
+        return Ok(Module::Load {
+            file: PathBuf::from(file),
+            unsigned: !unsigned.is_empty(),
+            deadline: deadline.map_or(LOAD_TIME, Duration::from_nanos),
+        });
+    }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
-        ["load", file] => Module::Load {
-            file: PathBuf::from(file),
-            unsigned: false,
-        },
-        ["load", file, "--unsigned"] | ["load", "--unsigned", file] => Module::Load {
-            file: PathBuf::from(file),
-            unsigned: true,
-        },
         ["list"] => Module::List,
         ["check"] => Module::Check,
         ["request"] => Module::Request,
@@ -1696,14 +1710,32 @@ mod tests {
             m("module load np.rzmod --unsigned"),
             Module::Load {
                 file: "np.rzmod".into(),
-                unsigned: true
+                unsigned: true,
+                deadline: Duration::from_secs(60)
             }
         );
+        assert_eq!(
+            m("module load --deadline 2m np.rzmod"),
+            Module::Load {
+                file: "np.rzmod".into(),
+                unsigned: false,
+                deadline: Duration::from_secs(120)
+            }
+        );
+        for bad in [
+            "a b",
+            "a --unsigned --unsigned",
+            "a --deadline",
+            "a --twice",
+        ] {
+            assert!(parse_words(&format!("module load {bad}")).is_err(), "{bad}");
+        }
         assert_eq!(
             m("module load np.rzmod"),
             Module::Load {
                 file: "np.rzmod".into(),
-                unsigned: false
+                unsigned: false,
+                deadline: Duration::from_secs(60)
             }
         );
         assert_eq!(m("module list"), Module::List);
