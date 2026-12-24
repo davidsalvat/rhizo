@@ -532,7 +532,7 @@ fn long_calls_and_the_host_that_waits() {
             h.pending_pages(id);
             let now = crate::cell::now_ns();
             longest = longest.max(now - last.replace(now).unwrap_or(now));
-            false
+            h.finished(id).is_some()
         });
         let (ending, output) = ended(&host, id);
         assert_eq!(ending, Ending::Exit(0), "{output}");

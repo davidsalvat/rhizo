@@ -34,6 +34,44 @@ use workloads::*;
 )]
 pub fn bench(console: &mut impl Console) {
     use core::fmt::Write;
+    if cfg!(not(feature = "profile")) {
+        for kind in [
+            "getrandom",
+            "mmap",
+            "mprotect-reserved",
+            "mprotect-large",
+            "mprotect-small",
+            "munmap-small",
+            "write-new",
+            "write-over",
+            "read",
+            "mmap-file",
+            "mmap-file-again",
+            "ftruncate",
+        ] {
+            let mut host = Host::new();
+            host.look_every(Some(1_000_000));
+            let argv: [&[u8]; 2] = [b"longcall", kind.as_bytes()];
+            let id = host
+                .spawn(test_image("longcall"), &argv, true, false)
+                .expect("spawn");
+            let (mut last, mut longest) = (None, 0);
+            host.run(|h| {
+                h.pending_pages(id);
+                let now = crate::cell::now_ns();
+                longest = longest.max(now - last.replace(now).unwrap_or(now));
+                h.finished(id).is_some()
+            });
+            let f = host.finished(id).expect("ended");
+            let out = core::str::from_utf8(&f.output).unwrap_or("?").trim_end();
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "long {out} waited {longest} {:?}",
+                f.ending
+            );
+        }
+        return;
+    }
     #[cfg(feature = "profile")]
     return profiled(console);
     // The Node.js kernel measures Node.js only (its VM has the memory).

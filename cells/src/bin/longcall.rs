@@ -58,6 +58,11 @@ fn small_pages() -> usize {
     at
 }
 
+/// Large pages go whole: part of one cannot be unmapped.
+fn unmap_whole(at: usize) {
+    ok(nr::MUNMAP, [at, LEN, 0, 0, 0, 0]);
+}
+
 fn unmap(at: usize) {
     steps(|i| {
         ok(nr::MUNMAP, [at + i, STEP, 0, 0, 0, 0]);
@@ -112,19 +117,19 @@ fn once(kind: &[u8]) -> u64 {
                 nr::MMAP,
                 [0, LEN, READ_WRITE, PRIVATE | ANONYMOUS, usize::MAX, 0],
             );
-            unmap(at);
+            unmap_whole(at);
             ns
         }
         b"mprotect-reserved" => {
             let at = map(0, LEN, 0, 0);
             let (_, ns) = timed(call::MPROTECT, [at, LEN, READ_WRITE, 0, 0, 0]);
-            unmap(at);
+            unmap_whole(at);
             ns
         }
         b"mprotect-large" => {
             let at = map(0, LEN, READ_WRITE, 0);
             let (_, ns) = timed(call::MPROTECT, [at, LEN, 1, 0, 0, 0]);
-            unmap(at);
+            unmap_whole(at);
             ns
         }
         b"mprotect-small" => {

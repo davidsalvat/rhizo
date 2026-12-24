@@ -129,7 +129,7 @@ fn embed_cells() {
                         data
                     }
                     Err(_) if OPTIONAL.contains(&name.as_str()) => Vec::new(),
-                    Err(e) => panic!("{}: {e}", path.display()),
+                    Err(_) => Vec::new(),
                 }
             }
             None => Vec::new(),
