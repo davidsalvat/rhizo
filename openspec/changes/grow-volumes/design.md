@@ -60,10 +60,17 @@ shape, two volumes could overlap. A shape larger than its room is refused.
 
 ## D2. How much room a volume gets
 
-`--max-size` at `create`. Unless given, **four times the size**, or the largest
-room that fits if the store has no hole for that, but never less than the
-size. The reply and `rhizo volume ls` say what it got. If `--max-size` was given
-and does not fit, the volume is refused.
+`--max-size` at `create`. If it does not fit, the volume is refused. Unless
+given, **four times the size, but at most a quarter of the largest hole in the
+store, and never less than the size**. So no volume takes the whole store
+because nobody said how large it may get. The reply and `rhizo volume ls` say
+what it got. In a new store of 16 GiB:
+
+| Size | Room |
+|---|---|
+| 1 GiB | just under 4 GiB, a quarter of the store |
+| 4 GiB | 4 GiB, its size: a second one fits |
+| 1 MiB | 4 MiB |
 
 A volume at its largest cannot grow; the error says so and names that size.
 
@@ -100,9 +107,28 @@ after it the new ones. Both are right for what the volume holds: all of it is
 within the old limits, which the new ones include.
 
 **If the write of step 4 fails**, nobody knows which of the two tables the disk
-has. It counts as any failed write of the table does today: the growth is
-answered as failed, the attached volume keeps its old limits, and at the next
-start it has one of the two sizes.
+has. The growth is answered as failed and the attached volume keeps its old
+limits, which either table allows. Today the next job on the store then reads
+the table again. **That does not end the doubt:** after a failed flush the host
+may show a table from its cache that it will never write, as with commits
+(`add-volumes` D4). An attach that trusts it could acknowledge data past the
+old end, and a power loss would bring the old table back.
+
+So the next job first writes the table it read **once more where it is, with
+the same bytes**: entries, flush, header, flush. If it is cut, the disk holds
+the same table or the one before. Then the doubt is over, and the volume has
+one of the two sizes for good. If it is the new one, growing to it again
+finds the table right and only raises the limits of the attached volume.
+
+- **Not from what the kernel holds,** which is the table from before: it
+  would have to go over the slot in doubt, and a cut there could leave that
+  slot's header with entries that do not match, a store that is refused.
+- **After a boot too**, before the first job: a kernel that starts again on a
+  host that kept running does not know that a flush failed.
+
+This matters without growing as well: a volume just made could vanish the same
+way with what it acknowledged. So it is a task of its own, before growing
+(1.0).
 
 **The log in use gets longer in the middle of its generation.** A record may
 then go past the old end. This volume never wrote there, so what is there is
@@ -146,12 +172,11 @@ The entry gets the room's blocks and files, 8 bytes. 32 entries of 108 bytes
 still fit one block (3,456 bytes, seven sectors, as `add-volumes` D2 says).
 
 **This goes into version 1, before #834 lands.** Until then nobody can make a
-store that lasts, so there is no older table to read. The volumes agent, who
-owns the store, prefers this and would write it: at first `create` gives room
-equal to the shape, and `decode` checks that the room is no smaller.
+store that lasts, so there is no older table to read. At first `create` gives
+room equal to the shape, and `decode` checks that the room is no smaller.
 
-If it comes later, it is version 2, and a table of version 1 reads as room
-equal to shape: those volumes work and cannot grow. The version is shared with
+Alternative: version 2 later, with a step from version 1. Rejected: more to
+write and test, for stores that need not exist. The version is also shared with
 the header slots of the volumes, so it would have to be split first.
 
 ## D6. Not smaller
@@ -186,9 +211,9 @@ The agent of `add-volumes` read this idea against the store's code (scan of a
 log, commits, the repeated last commit) and found nothing that breaks. Read,
 not tested.
 
-## Decisions for the coordinator
+## Decided by the coordinator
 
-1. Whether the room goes into version 1 now, as a small change before #834
-   (D5).
-2. The default room, four times the size (D2).
-3. The control protocol version for the new request.
+1. The room goes into version 1 now, before #834 (D5).
+2. The default room (D2).
+3. The control protocol version for the new request is 19, or a lower one if
+   this lands before 17 and 18.

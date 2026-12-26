@@ -20,6 +20,20 @@ growth, and the refusal SHALL be audited.
 - **WHEN** a client of a scoped socket asks to grow a volume
 - **THEN** it is refused, the refusal is audited and the volume is as it was
 
+### Requirement: Room of a new volume
+Without `--max-size` a volume SHALL be able to grow to four times its size, but
+to no more than a quarter of the largest hole in the store, or to its size if
+that is more. With `--max-size` it SHALL get that room or be refused. The reply
+SHALL say how far it can grow.
+
+#### Scenario: Two of a size
+- **WHEN** a volume of 4 GiB is made in a new store of the default size without `--max-size`, and then another
+- **THEN** both are made
+
+#### Scenario: Largest size that does not fit
+- **WHEN** a volume is made with a `--max-size` larger than any hole in the store
+- **THEN** it is refused and the store is as it was
+
 ### Requirement: Warning of a full host
 `rhizo up`, `rhizo volume create` and `rhizo volume grow` SHALL warn when what
 all volumes of the store may still take is more than its file system has free,

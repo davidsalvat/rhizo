@@ -41,6 +41,15 @@ Once a growth was answered as done, the new size SHALL survive a power loss.
 - **WHEN** a volume grows while a cell writes and calls `fsync`, on a simulated disk whose power is cut at any request
 - **THEN** it attaches with one of the two sizes and equals its state at a commit no older than the last acknowledged
 
+### Requirement: A volume table in doubt
+The kernel SHALL NOT let a cell use a volume by a table of the store that a
+power loss could still undo: after a boot, and after a write of the table that
+failed, it SHALL make the table it read durable first.
+
+#### Scenario: A flush of the table failed
+- **WHEN** the flush of a new table fails, the volume it speaks of is attached all the same, a cell's `fsync` there returns 0, and the power is lost
+- **THEN** the volume attaches with what the cell wrote
+
 ### Requirement: Host disk taken by a volume
 A volume SHALL NOT write more of the store's file than its present limits
 need, whatever it may grow to.

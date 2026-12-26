@@ -2,6 +2,11 @@
 
 ## 1. The store (library)
 
+- [ ] 1.0 The table written once more, with the same bytes, before the first job
+  after a boot or after a failed write of it (D3). Verify: a flush of the table
+  fails and the disk goes on showing it; a volume it names is attached, written
+  and `fsync`ed; the power is cut and what the disk never wrote is gone; the
+  volume attaches with what it acknowledged.
 - [ ] 1.1 The room in the table's entry, the layout by the room and the limits
   by the shape; `create` gives room equal to the shape (D1, D5). Before #834.
   Verify: a volume made with room attaches and reads only the log of its
@@ -20,7 +25,7 @@
   another reads; a growth refused for memory leaves free memory and the store
   as they were; one on a volume that failed is refused.
 - [ ] 2.2 The control protocol, `rhizo volume grow`, `--max-size`, the columns
-  of `ls`, the refusal to a scoped client (D2, D4). Verify: the `control`
+  of `ls`, the refusal to a scoped client, the default room (D2, D4). Verify: the `control`
   step, with a restart of the VM between growth and reading.
 - [ ] 2.3 A store that gets longer, and the warning about the host's disk (D2,
   D4). Verify: tests of the command line, one with less free than the volumes
