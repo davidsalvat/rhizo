@@ -1,5 +1,6 @@
-//! How long a cell waits for the CPU beside requests that never stop (design
-//! D6 of `requests-leave-the-cpu`), through `rhizo up` and `rhizo scope`.
+//! Requests that never stop, through `rhizo up` and `rhizo scope` (change
+//! `requests-leave-the-cpu`): how long a cell waits for the CPU beside them
+//! (design D6), and a scope for a reply beside others' transfers.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,17 +8,56 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Requests one client keeps on their way.
 const ASKED: u32 = 64;
 
-/// Rounds of a second for each figure.
-const ROUNDS: usize = 5;
+/// Rounds of a second for each figure of the benchmark.
+pub(super) const ROUNDS: usize = 5;
 
-/// The longest a cell that computes for a second waited, in microseconds,
-/// beside requests of the operator and of a scope the cell is outside of.
-pub(super) fn waits(
-    vmm: Vmm,
-    kernel: &Path,
-    accel: Accel,
-) -> Result<[(&'static str, Vec<f64>); 2]> {
-    let rhizo = build_rhizo()?;
+/// The longest a cell that computes for a second waited for the CPU, in
+/// microseconds, beside requests of the host itself, which no server limits.
+pub(super) fn host_wait(vm: &mut Vm) -> Result<f64> {
+    let spin = Run {
+        image: b"spin".to_vec(),
+        argv: [&b"spin"[..], b"gap", b"1000"].map(Vec::from).to_vec(),
+        watch: true,
+        ..Run::default()
+    };
+    for _ in 0..ASKED {
+        vm.submit(&Request::List)?;
+    }
+    vm.submit(&Request::Run(spin))?;
+    let (mut asked, mut said, mut ended) = (ASKED, Vec::new(), None);
+    while ended.is_none() || asked > 0 {
+        match vm.next(Duration::from_secs(60)) {
+            Some(Event::Frame(f)) => match Message::decode(&f) {
+                Ok(Message::Done {
+                    body: Body::List(_),
+                    ..
+                }) => match ended {
+                    None => _ = vm.submit(&Request::List)?,
+                    Some(_) => asked -= 1,
+                },
+                Ok(Message::Done { .. } | Message::Audit(_)) => {}
+                Ok(Message::Output { data, .. }) => said.extend(data),
+                Ok(Message::Ended { cell, .. }) => ended = Some(cell),
+                other => return Err(format!("beside a cell that computes: {other:?}")),
+            },
+            Some(Event::Text(t)) => vm.console.extend(t),
+            Some(Event::Exited) | None => return Err("a busy host: no answer".into()),
+            Some(_) => {}
+        }
+    }
+    if let Some(cell) = ended {
+        done(vm, &Request::Kill(cell))?; // it ended: forget it
+    }
+    let said = String::from_utf8_lossy(&said);
+    let longest = said.split_whitespace().next().and_then(|n| n.parse().ok());
+    longest.ok_or_else(|| format!("`spin gap` said {said:?}"))
+}
+
+/// What [`longest_wait`] finds beside the requests of a scope the cell is
+/// outside of, in a VM of its own.
+pub(super) fn scope_waits(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<f64>> {
+    crate::cargo(&["build", "--release", "-p", "rhizo-cli", "--bin", "rhizo"])?;
+    let rhizo = target_dir().join("release").join("rhizo");
     let state = target_dir()
         .join("bench")
         .join(format!("busy-{}", std::process::id()));
@@ -42,26 +82,18 @@ pub(super) fn waits(
     let arch = arch::current().id();
     let up = ["up", "--vmm", vmm.id(), "--arch", arch, "--cpus", "1"];
     command(&[&up[..], &["--accel", accel.id(), "--kernel", &kernel]].concat())?;
-    let measured = beside(&rhizo, &state);
+    let measured = (|| {
+        let operator = UnixStream::connect(socket_in(&state));
+        let mut operator = operator.map_err(|e| e.to_string())?;
+        let root = idle(&mut operator)?;
+        let scope = Scope::start(&rhizo, &state, root)?;
+        (0..ROUNDS)
+            .map(|_| longest_wait(&mut operator, scope.connect()?))
+            .collect()
+    })();
     command(&["down"])?;
     let _ = std::fs::remove_dir_all(&state);
     measured
-}
-
-fn beside(rhizo: &Path, state: &Path) -> Result<[(&'static str, Vec<f64>); 2]> {
-    let operator = || UnixStream::connect(socket_in(state)).map_err(|e| e.to_string());
-    let mut client = operator()?;
-    let root = idle(&mut client)?;
-    let scope = Scope::start(rhizo, state, root)?;
-    let (mut host, mut scoped) = (Vec::new(), Vec::new());
-    for _ in 0..ROUNDS {
-        host.push(longest_wait(&mut client, operator()?)?);
-        scoped.push(longest_wait(&mut client, scope.connect()?)?);
-    }
-    Ok([
-        ("control.busy_host_wait_us", host),
-        ("control.busy_scope_wait_us", scoped),
-    ])
 }
 
 /// Starts a cell that waits, the root of the scope.
@@ -147,4 +179,99 @@ fn gap(client: &mut UnixStream) -> Result<f64> {
     let said = String::from_utf8_lossy(&said);
     let longest = said.split_whitespace().next().and_then(|n| n.parse().ok());
     longest.ok_or_else(|| format!("`spin gap` said {said:?}"))
+}
+
+/// Loads two scopes ask for at once: all the places scoped requests have on
+/// their way to the kernel.
+const LOADS: usize = 16;
+
+/// Lists go on while two scopes have all the loads they can on their way,
+/// from a host that sends nothing: the kernel moves one, lets one of each
+/// scope wait and refuses the others, so the places come back (design D5).
+/// `roots` are the scopes' cells, the last the one that asks for lists.
+/// Returns the longest wait for one.
+pub(super) fn loads_hold_few_places(vmm: Vmm, state: &Path, roots: [u32; 3]) -> Result<Duration> {
+    let scoped = |root, request| Request::Scoped {
+        root,
+        save: true,
+        request: Box::new(request),
+    };
+    let connect = || UnixStream::connect(socket_in(state)).map_err(|e| e.to_string());
+    let (replies, replied) = std::sync::mpsc::channel();
+    let (mut transfers, mut moving) = (Vec::new(), None);
+    let mut loads = Vec::new();
+    for i in 0..LOADS {
+        let transfer = Transfer::new(vmm)?;
+        let root = roots[i % 2];
+        let load = Request::Load {
+            size: 1 << 20,
+            template: false,
+            host: transfer.host,
+            placement: Placement {
+                parent: root,
+                limits: rhizo_control::Limits {
+                    memory: 1 << 20,
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: 0,
+                },
+                ..Placement::root()
+            },
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+        };
+        let mut client = connect()?;
+        client
+            .write_all(&scoped(root, load).encode(1))
+            .map_err(|e| e.to_string())?;
+        let replies = replies.clone();
+        loads.push(thread::spawn(move || {
+            let _ = replies.send(read_reply(&mut client, 1));
+        }));
+        if moving.is_none() {
+            // The others come once the kernel moves it.
+            moving = Some(transfer.accept()?);
+        }
+        transfers.push(transfer);
+    }
+    let next = || {
+        replied
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "a load got no reply")?
+    };
+    // One moves, and each scope has one that waits.
+    for _ in 0..LOADS - 3 {
+        match next()? {
+            Message::Failed {
+                error: rhizo_control::Error::Full,
+                ..
+            } => {}
+            other => return Err(format!("a load past those that wait: {other:?}")),
+        }
+    }
+    let mut client = connect()?;
+    let mut longest = Duration::ZERO;
+    for id in 1..=50 {
+        let t0 = Instant::now();
+        client
+            .write_all(&scoped(roots[2], Request::List).encode(id))
+            .map_err(|e| e.to_string())?;
+        match read_reply(&mut client, id)? {
+            Message::Done { .. } => longest = longest.max(t0.elapsed()),
+            other => return Err(format!("a `list` beside loads: {other:?}")),
+        }
+    }
+    if let Ok(reply) = replied.try_recv() {
+        return Err(format!("a load whose host sends nothing ended: {reply:?}"));
+    }
+    drop((transfers, moving));
+    for _ in 0..3 {
+        if let Message::Done { .. } = next()? {
+            return Err("a load of nothing was done".into());
+        }
+    }
+    for load in loads {
+        load.join().map_err(|_| "a client panicked")?;
+    }
+    Ok(longest)
 }

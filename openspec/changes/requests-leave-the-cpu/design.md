@@ -76,6 +76,21 @@ burst of 64 requests would take 64 slices, 0.64 s. **Considered: only a limit
 in the server.** It is a tool of the host, and the wait would then depend on
 how fast the host refills the queue (D4).
 
+**What the host pays.** Measured on KVM before and after, with one cell that
+computes on one CPU, in ms (median / worst; Firecracker, then Cloud
+Hypervisor):
+
+| | before | after |
+|---|---|---|
+| longest wait of the cell, 64 `list` always on their way | 978 / 4,020; 642 / 2,264 | 2.1 / 2.2; 2.2 / 5.3 |
+| one `list` at a time | 20 / 21; 20 / 24 | 20 / 22; 20 / 23 |
+| one of 64 `list` always on their way | 1.1 / 21; 1.6 / 25 | 19 / 39; 20 / 61 |
+
+One request at a time waits as long as before. One of many waits for the
+slices between those ahead of it, so it can take several slices, and such a
+host is answered about a tenth as often. With no cell ready nothing changes
+(0.11 ms).
+
 ## D3. Its place in the loop
 
 - `rhizo_sched` has `Pace` for bytes: a time owed to the cells, paid by the
@@ -163,9 +178,12 @@ ends a volume's last grant replies before the last commit is for 4.2 to say.
 
 A turn comes only when a place is free, so 16 late replies of one scope would
 stop the others. **One scope holds at most 8 of the 16.** Two scopes that both
-hold 8 late ones still stop a third. All of the list are transfers, and one
-`rhizo scope` runs 4 at once at most, so that takes four of them; a change
-that adds other late replies has to look at this again.
+hold 8 late ones would still stop a third.
+Transfers cannot do it: the kernel moves one, lets one of each scope wait,
+three at most, and refuses the others at once, so they hold 4 places at most
+whatever they take. The `control` step shows it: with 16 loads of two scopes
+whose host sends nothing, a third scope's `list` is answered. A change that
+adds other late replies has to look at this again.
 
 **The operator** is who sends requests without a scope. They take no place
 and wait for no turn. On its way into the kernel's stream such a request

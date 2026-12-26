@@ -707,6 +707,22 @@ pub fn measure(
             Ok(m) => metrics.extend(m),
             Err(e) => skipped.push((format!("control/{}", vmm.id()), e)),
         }
+        // Its VM needs the network card the one before had.
+        match busy::scope_waits(vmm, &kernel, accel) {
+            Ok(mut waits) => {
+                let (median, p90) = summarize(&mut waits);
+                metrics.push(Metric {
+                    name: "control.busy_scope_wait_us".into(),
+                    guest: "rhizo".into(),
+                    vmm: Some(vmm.id().into()),
+                    unit: "us".into(),
+                    median,
+                    p90,
+                    runs: waits.len(),
+                });
+            }
+            Err(e) => skipped.push((format!("control scope/{}", vmm.id()), e)),
+        }
     }
     Ok(())
 }
@@ -759,7 +775,10 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
         }
     }
     samples.extend(first_outputs(&mut vm)?);
-    samples.extend(busy::waits(vmm, kernel, accel)?);
+    let waits: Result<_> = (0..busy::ROUNDS)
+        .map(|_| busy::host_wait(&mut vm))
+        .collect();
+    samples.push(("control.busy_host_wait_us", waits?));
     samples.extend(serial_probes(&mut vm)?);
     let mut waits = Vec::new();
     for _ in 0..WAIT_ROUNDS {
@@ -4898,6 +4917,19 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         ok(&["kill", &other])?;
         waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        let idle = || -> Result<u32> {
+            let limits = ["--mem", "32M", "--cells", "20", "--sockets", "0"];
+            cell_in(&ok(&[&["run", "idle", "--detach"], &limits[..]].concat())?)
+        };
+        let roots = [idle()?, idle()?, idle()?];
+        let longest = busy::loads_hold_few_places(vmm, &state, roots)
+            .map_err(|e| fail(&e, "loads that do not move hold up no other scope"))?;
+        report::text(&format!(
+            "  longest wait for a scoped `list` beside two scopes' loads: {longest:?}"
+        ));
+        for root in roots {
+            ok(&["kill", &root.to_string()])?;
+        }
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
