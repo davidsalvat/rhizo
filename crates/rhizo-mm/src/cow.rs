@@ -569,6 +569,63 @@ impl<F: EntryFormat> PageTable<F> {
         Ok(())
     }
 
+    /// Makes the 2 MiB page around `virt`, if there is one, 512 pages of 4
+    /// KiB (design D6 of `add-bun-workload`), so that part of it can be
+    /// changed or unmapped. Nothing else changes: each part has the page's
+    /// frame, permissions and marks, and a page another hierarchy holds
+    /// stays whole there. It stays split, whatever is written in it.
+    /// `OutOfFrames`, with every mapping as it was, without a frame for the
+    /// table ([`Frames::alloc_table`]), which is asked for before any entry
+    /// changes.
+    ///
+    /// The large entry goes break-before-make, with one flush through `tlb`:
+    /// until it returns no CPU finds the page, and afterwards none holds a
+    /// translation of the whole of it.
+    pub fn split_page(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+        tlb: &mut impl Tlb,
+        virt: u64,
+    ) -> Result<(), MapError> {
+        if !matches!(
+            self.leaf_or_hole(mem, false, virt),
+            Ok((PageSize::Large, _))
+        ) {
+            return Ok(());
+        }
+        let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
+        let flush = || tlb.flush_page(base);
+        let Some((slot, ..)) = self.walk_private(mem, frames, base, flush)? else {
+            return Ok(());
+        };
+        let entry = mem.read_u64(slot);
+        let page = F::address(entry) & !(crate::LARGE_PAGE_SIZE - 1);
+        let table = frames.alloc_table(page).ok_or(MapError::OutOfFrames)?;
+        if !frames.split(page) {
+            frames.free_table(page, table);
+            return Err(MapError::OutOfFrames);
+        }
+        let mut flags = F::flags(entry);
+        if F::is_clean(entry) {
+            flags = flags | PageFlags::CLEAN;
+        }
+        if F::is_kept(entry) {
+            flags = flags | PageFlags::KEPT;
+        }
+        let leaf = F::leaf(page, PageSize::Small, flags);
+        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE));
+        // The address is the entry's low bits from bit 12: the next part's
+        // entry is the word plus 4 KiB.
+        for i in 0..ENTRIES {
+            mem.write_u64(table + i * 8, leaf + i * FRAME_SIZE);
+        }
+        mem.write_u64(slot, 0);
+        tlb.flush_page(base);
+        mem.write_u64(slot, with_copies(F::table(table), COPIES_FULL));
+        Ok(())
+    }
+
     /// The slot of the entry for the last-level table on the way to `virt`,
     /// an address of the user half, if there is one and it still counts
     /// the copies made in it.
@@ -1165,7 +1222,7 @@ fn split_clean<F: EntryFormat>(
 const COPIES_SHIFT: u32 = 52;
 const COPIES_MASK: u64 = 0x7f << COPIES_SHIFT;
 /// A count that no copy changes any more: the page was not promoted, or is
-/// to stay split ([`PageTable::keep_split`]).
+/// to stay split ([`PageTable::keep_split`], [`PageTable::split_page`]).
 const COPIES_FULL: u64 = 0x7f;
 /// The fault at which the rest of a split page is copied too and the page
 /// mapped whole again (design D5 of `cow-small-pages`): from the second

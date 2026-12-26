@@ -496,24 +496,86 @@ fn a_page_still_to_restore_goes_with_the_heap() {
     assert_eq!(w.call(WRITE, &[1, page, 1]).0, -EFAULT);
 }
 
-/// A 2 MiB page cannot be split, and one still in the snapshot of a lazily
-/// resumed cell is no different: what would unmap half of it is refused,
-/// and the page stays.
+/// Half of a 2 MiB page still in the snapshot of a lazily resumed cell goes
+/// as half of any other: the page is brought in and split, and its other
+/// half keeps its bytes.
 #[test]
-fn half_a_page_still_to_restore_is_not_unmapped() {
+fn half_a_page_still_to_restore_is_unmapped() {
     const HALF: u64 = LARGE_PAGE_SIZE / 2;
     let virt = MMAP_BASE + (1 << 30);
     for start in [virt, virt + HALF] {
-        for (nr, args, refused) in [
-            (MUNMAP, [start, HALF, 0, 0, 0, 0], -EINVAL),
-            (MPROTECT, [start, HALF, 0, 0, 0, 0], -ENOMEM),
-            (MMAP, [start, HALF, 3, 0x32, u64::MAX, 0], -ENOMEM),
+        for (nr, args, result) in [
+            (MUNMAP, [start, HALF, 0, 0, 0, 0], 0),
+            (MPROTECT, [start, HALF, 0, 0, 0, 0], 0),
+            (MMAP, [start, HALF, 3, 0x32, u64::MAX, 0], start as i64),
         ] {
             let mut w = World::new(Arch::Aarch64);
-            w.pager.pending = Some((virt, PageSize::Large, 2 << 40));
-            assert_eq!(w.call(nr, &args).0, refused, "call {nr}");
-            assert_eq!(w.call(WRITE, &[1, start, 1]).0, 1, "call {nr}");
+            let frame = w.frames.alloc_large().unwrap();
+            for half in [frame, frame + HALF] {
+                w.mem.write_bytes(half, b"kept");
+            }
+            w.pager.pending = Some((virt, PageSize::Large, frame));
+            assert_eq!(w.call(nr, &args).0, result, "call {nr}");
+            let other = 2 * virt + HALF - start;
+            assert_eq!(w.peek(other, 4), b"kept", "call {nr}");
+            match nr {
+                MMAP => assert_eq!(w.peek(start, 4), [0; 4], "new memory"),
+                _ => assert_eq!(w.call(WRITE, &[1, start, 1]).0, -EFAULT, "call {nr}"),
+            }
         }
+    }
+}
+
+/// Part of a 2 MiB page is made read only, taken away and made a
+/// write-or-execute page, and the rest stays as it was (change
+/// `add-bun-workload`). Without memory for the page table that takes, the
+/// calls are refused and change nothing.
+#[test]
+fn part_of_a_large_page_is_changed_and_unmapped() {
+    const PAGES: u64 = LARGE_PAGE_SIZE / FRAME_SIZE;
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let [mmap, munmap, mprotect] = match arch {
+            Arch::Aarch64 => [MMAP, MUNMAP, MPROTECT],
+            Arch::X86_64 => [9, 11, 10],
+        };
+        let mut w = World::new(arch);
+        let big = w.call(mmap, &[0, LARGE_PAGE_SIZE, 3, anon, u64::MAX, 0]).0 as u64;
+        let size = |w: &World| w.pt().translate(&w.mem, big).unwrap().size;
+        assert_eq!(size(&w), PageSize::Large);
+        w.poke(big + 5 * FRAME_SIZE, b"kept");
+        let held = w.frames.outstanding();
+        let (part, len) = (big + 4 * FRAME_SIZE, 4 * FRAME_SIZE);
+        w.frames.limit = held;
+        for (nr, args) in [
+            (munmap, vec![part, len]),
+            (mprotect, vec![part, len, 1]),
+            (mprotect, vec![part, len, 0]),
+            (mprotect, vec![part, len, 7]),
+            (mmap, vec![part, len, 3, anon | MAP_FIXED, u64::MAX, 0]),
+        ] {
+            assert_eq!(w.call(nr, &args).0, -ENOMEM, "call {nr} {args:x?}");
+            assert_eq!((size(&w), w.frames.outstanding()), (PageSize::Large, held));
+            assert!(w.pager.wx.ranges().is_empty());
+        }
+        w.frames.limit = usize::MAX;
+        let page = |w: &World, i: u64| w.pt().translate(&w.mem, big + i * FRAME_SIZE);
+        assert_eq!(w.call(mprotect, &[part, len, 1]).0, 0);
+        for i in 0..PAGES {
+            let writable = page(&w, i).expect("mapped").flags.is_writable();
+            assert_eq!(writable, !(4..8).contains(&i), "page {i}");
+        }
+        assert_eq!(w.peek(big + 5 * FRAME_SIZE, 4), b"kept");
+        assert_eq!(w.call(munmap, &[big + 10 * FRAME_SIZE, len]).0, 0);
+        assert_eq!(w.call(mprotect, &[big + 20 * FRAME_SIZE, len, 7]).0, 0);
+        for i in 0..PAGES {
+            let t = page(&w, i);
+            assert_eq!(t.is_none(), (10..14).contains(&i), "page {i}");
+            let wx = t.is_some_and(|t| t.flags.contains(PageFlags::WRITE_OR_EXEC));
+            assert_eq!(wx, (20..24).contains(&i), "page {i}");
+        }
+        // The 512 parts less the four unmapped, and the table.
+        assert_eq!(w.frames.outstanding(), held - 1 + 512 - 4 + 1);
     }
 }
 
@@ -2481,12 +2543,9 @@ fn wx_memory_comes_on_first_touch() {
     let t = w.pt().translate(&w.mem, DATA).unwrap();
     assert_eq!((t.phys, t.flags), (frame, space::WX_WRITING));
     assert_eq!(w.peek(DATA, 4), b"code");
-    // Both rights over a hole that is not reserved, or over part of a
-    // 2 MiB page: refused, nothing changed.
-    let big = w.call(MMAP, &[0, 2 << 20, 3, anon, u64::MAX, 0]).0 as u64;
+    // Both rights over a hole that is not reserved: refused, nothing changed.
     let ranges = w.pager.wx.clone();
     assert_eq!(w.call(226, &[0x7000_0000, FRAME_SIZE, 7]).0, -ENOMEM);
-    assert_eq!(w.call(226, &[big, FRAME_SIZE, 7]).0, -EINVAL);
     assert_eq!(w.pager.wx, ranges);
     // MAP_FIXED over a range replaces it.
     let fixed = code + (300 << 20);

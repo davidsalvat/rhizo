@@ -28,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(busy_cpus_do_not_starve_a_cell),
     ktest_case!(cells_in_parallel_stay_isolated),
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
+    ktest_case!(part_of_a_large_page_changes_on_every_cpu),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
@@ -556,6 +557,31 @@ fn unmapped_page_is_gone_on_every_cpu() {
     in_both_table_modes(|| {
         for _ in 0..4 {
             run_expected("shootdown");
+        }
+    });
+    assert_eq!(free_or_in_heap(), before, "every frame returned");
+}
+
+/// Threads write 2 MiB pages on other CPUs while part of each is made read
+/// only and part unmapped: no write is lost or late, and every frame comes
+/// back (spec `linux-abi`, change `add-bun-workload`).
+fn part_of_a_large_page_changes_on_every_cpu() {
+    run_expected("changed_parts");
+    let before = free_or_in_heap();
+    in_both_table_modes(|| {
+        for _ in 0..2 {
+            run_expected("changed_parts");
+            let (ending, out) = crate::cell::run(
+                crate::cell::test_image("changed_parts"),
+                &[b"changed_parts", b"ro"],
+            )
+            .unwrap();
+            assert_eq!(
+                ending,
+                Ending::Fault,
+                "{}",
+                alloc::string::String::from_utf8_lossy(&out)
+            );
         }
     });
     assert_eq!(free_or_in_heap(), before, "every frame returned");

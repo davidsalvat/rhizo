@@ -2086,7 +2086,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
         };
         if fixed
             && (ranges.is_some() && keep_split(cx, addr, end).is_err()
-                || can_unmap(cx, addr, len).is_err())
+                || cut_ends(cx, addr, len).is_err())
         {
             return Turn::Done(-ENOMEM);
         }
@@ -2245,7 +2245,9 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 ) -> Result<Option<u64>, ()> {
     let before = before.unwrap_or(0);
     let mut at = part_start(start, before);
-    let mut back = before & BACK != 0;
+    let mut back = before & BACK != 0
+        // As in `unmap_parts`.
+        || replace && before != 0 && cut_ends(cx, at, end.saturating_sub(at)).is_err();
     while !back {
         let to = part_end(at, end);
         if replace && take_part(cx, at, to).is_err()
@@ -2270,11 +2272,10 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     }
 }
 
-/// [`space::can_unmap`]: a page still in the snapshot that `addr..addr +
-/// len` would split is brought in first, to be refused as any other, or for
-/// lack of memory.
+/// [`space::cut_ends`]: a page still in the snapshot that `addr..addr + len`
+/// splits is brought in first.
 #[inline(always)]
-fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+fn cut_ends<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -2291,7 +2292,7 @@ fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
             }
         }
     }
-    space::can_unmap(&cx.pt, cx.mem, addr, len)
+    space::cut_ends(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)
 }
 
 /// Takes `addr..end` away, also what is still in a lazily resumed cell's
@@ -2305,10 +2306,10 @@ fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F
     end: u64,
     before: Option<u64>,
 ) -> Result<Option<u64>, space::UnmapError> {
-    if before.is_none() {
-        can_unmap(cx, addr, end - addr)?;
-    }
+    // Also when it goes on: a cell resumed meanwhile may have the page at the
+    // end whole again.
     let from = part_start(addr, before.unwrap_or(0));
+    cut_ends(cx, from, end.saturating_sub(from))?;
     let mut at = from;
     while at < end {
         at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
@@ -2746,11 +2747,9 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
     }
     set_wx(cx.pager, ranges);
     if before.is_none() && part_end(addr, end) < end {
-        // Part of a 2 MiB page at either end: refused before any part.
-        match can_unmap(cx, addr, end - addr) {
-            Ok(()) => {}
-            Err(space::UnmapError::OutOfMemory) => return Turn::Done(-ENOMEM),
-            Err(_) => return Turn::Done(-EINVAL),
+        // Part of a 2 MiB page at either end: split before any part changes.
+        if cut_ends(cx, addr, end - addr).is_err() {
+            return Turn::Done(-ENOMEM);
         }
     }
     let mut at = part_start(addr, before.unwrap_or(0));
@@ -2812,7 +2811,6 @@ fn protect_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<
     }
     match space::protect(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr, flags) {
         Ok(()) => Ok(()),
-        Err(space::ProtectError::PartialLargePage(_)) => Err(-EINVAL),
         Err(_) => Err(-ENOMEM),
     }
 }
@@ -2861,11 +2859,7 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F,
                 .pt
                 .translate(cx.mem, at)
                 .map_or(FRAME_SIZE, |t| t.size.bytes());
-            let base = at & !(size - 1);
-            if base < addr || base + size > end {
-                return Err(-EINVAL); // part of a 2 MiB page
-            }
-            at = base + size;
+            at = (at & !(size - 1)) + size;
         }
         if at < end && cx.services.wanted(cell.id) {
             return Ok(Some(parts_from(addr, at)));
@@ -2874,6 +2868,17 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F,
     if before & SECOND == 0 {
         at = addr;
     }
+    // Every page is in memory: split at the ends, also when it goes on, as
+    // in `unmap_parts`.
+    space::cut_ends(
+        &cx.pt,
+        cx.mem,
+        cx.tlb,
+        cx.frames,
+        at,
+        end.saturating_sub(at),
+    )
+    .map_err(|_| -ENOMEM)?;
     while at < end {
         let to = part_end(at, end);
         while at < to {

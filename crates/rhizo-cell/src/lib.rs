@@ -508,6 +508,11 @@ pub mod testing {
         free_large: Vec<u64>,
         /// Live pages: size and number of references.
         live: BTreeMap<u64, (PageSize, u32)>,
+        /// References as a whole to each 2 MiB page that another holder
+        /// split: together one of each part's.
+        wholes: BTreeMap<u64, u32>,
+        /// No 2 MiB block is free.
+        pub no_large: bool,
         /// Allocations fail once this many are outstanding.
         pub limit: usize,
         /// Most references one page may have (sharing past it panics, as
@@ -581,6 +586,8 @@ pub mod testing {
                 free_small: Vec::new(),
                 free_large: Vec::new(),
                 live: BTreeMap::new(),
+                wholes: BTreeMap::new(),
+                no_large: false,
                 limit: usize::MAX,
                 max_refs: u32::MAX,
                 copied: 0,
@@ -591,9 +598,14 @@ pub mod testing {
             }
         }
 
-        /// Pages allocated and not yet freed.
+        /// Pages allocated and not yet freed; one that a holder split
+        /// counts by its parts.
         pub fn outstanding(&self) -> usize {
             self.live.len()
+        }
+
+        fn parts(page: u64) -> impl Iterator<Item = u64> {
+            (page..page + LARGE_PAGE_SIZE).step_by(FRAME_SIZE as usize)
         }
 
         fn take(&mut self, size: PageSize) -> Option<u64> {
@@ -621,10 +633,18 @@ pub mod testing {
         }
 
         fn alloc_large(&mut self) -> Option<u64> {
-            self.take(PageSize::Large)
+            (!self.no_large).then(|| self.take(PageSize::Large))?
         }
 
         fn free(&mut self, phys: u64, size: PageSize) {
+            if let (PageSize::Large, Some(wholes)) = (size, self.wholes.get_mut(&phys)) {
+                *wholes -= 1;
+                if *wholes == 0 {
+                    self.wholes.remove(&phys);
+                    Self::parts(phys).for_each(|p| self.free(p, PageSize::Small));
+                }
+                return;
+            }
             let entry = self
                 .live
                 .get_mut(&phys)
@@ -641,7 +661,11 @@ pub mod testing {
             }
         }
 
-        fn share(&mut self, phys: u64, _: PageSize) {
+        fn share(&mut self, phys: u64, size: PageSize) {
+            if let (PageSize::Large, Some(wholes)) = (size, self.wholes.get_mut(&phys)) {
+                *wholes += 1;
+                return;
+            }
             let refs = &mut self
                 .live
                 .get_mut(&phys)
@@ -651,12 +675,39 @@ pub mod testing {
             *refs += 1;
         }
 
-        fn is_shared(&self, phys: u64, _: PageSize) -> bool {
+        fn split(&mut self, phys: u64) -> bool {
+            let others = match self.wholes.remove(&phys) {
+                // The last one's reference to each part is the caller's now.
+                Some(1) => 0,
+                Some(n) => {
+                    Self::parts(phys).for_each(|p| self.share(p, PageSize::Small));
+                    n - 1
+                }
+                None => {
+                    let (size, refs) = self.live.remove(&phys).expect("split of a free page");
+                    assert_eq!(size, PageSize::Large, "split of a small page");
+                    let part = (PageSize::Small, refs.min(2));
+                    self.live.extend(Self::parts(phys).map(|p| (p, part)));
+                    refs - 1
+                }
+            };
+            if others > 0 {
+                self.wholes.insert(phys, others);
+            }
+            true
+        }
+
+        fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+            if let (PageSize::Large, Some(&wholes)) = (size, self.wholes.get(&phys)) {
+                let shared = |p| self.live.get(&p).is_some_and(|e| e.1 > 1);
+                return wholes > 1 || Self::parts(phys).any(shared);
+            }
             self.live.get(&phys).is_some_and(|e| e.1 > 1)
         }
 
         fn is_shared_run(&self, phys: u64, count: u64) -> bool {
-            (0..count).any(|i| self.is_shared(phys + i * FRAME_SIZE, PageSize::Small))
+            self.wholes.contains_key(&(phys & !(LARGE_PAGE_SIZE - 1)))
+                || (0..count).any(|i| self.is_shared(phys + i * FRAME_SIZE, PageSize::Small))
         }
 
         fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
