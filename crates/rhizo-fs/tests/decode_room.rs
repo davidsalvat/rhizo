@@ -250,6 +250,50 @@ fn a_small_directorys_copy_is_paid_by_the_cell() {
     }
 }
 
+/// A volume's lock is let go between what a change asks for and its next
+/// try: the tables it asked for may be nobody else's by then. Their memory
+/// does not pay for a directory other copies still hold, which it asks for.
+#[test]
+fn memory_asked_for_tables_pays_for_nothing_else() {
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    for i in 0..4000 {
+        let name = format!("/work/{i:0>200}");
+        owner.put_file(name.as_bytes(), b"").unwrap();
+    }
+    let volume = owner.share(b"/work", |t| locked(Tree::new(t))).unwrap();
+    let mut source = owner.clone();
+    let mut last = None;
+    drop(owner.keep_own(&volume, &mut last).unwrap());
+    drop(source.keep_own(&volume, &mut last).unwrap());
+    drop((last, volume, owner));
+
+    let mut copies: Vec<Fs> = (0..3).map(|_| source.clone()).collect();
+    drop(source);
+    for fs in &mut copies {
+        fs.own();
+    }
+    // The first has tables of its own, and still shares the directory.
+    let change = |fs: &mut Fs| fs.unlink(None, b"/work/none", false);
+    assert_eq!(change(&mut copies[0]), Err(Error::NoMemory));
+    copies[0].grant();
+    let _ = copies[0].chdir(b"/work");
+    copies[0].end_grant();
+
+    let mkdir = |fs: &mut Fs| fs.mkdir(None, b"/work/dir");
+    assert_eq!(mkdir(&mut copies[1]), Err(Error::NoMemory));
+    let tables = copies[1].copies().bytes;
+    copies.truncate(2); // the tables are nobody else's now
+    copies[1].grant();
+    let mut done = Ok(());
+    let (most, _) = takes(|| done = mkdir(&mut copies[1]));
+    assert_eq!(done, Err(Error::NoMemory), "took {most} of {tables}");
+    assert!(copies[1].copies().bytes > tables, "the directory");
+    copies[1].end_grant();
+    copies[1].grant();
+    assert_eq!(mkdir(&mut copies[1]), Ok(()));
+}
+
 /// Copies of a cell with a volume of its own share its tree as they share
 /// the cell's tables: reading it copies nothing, a change says what it
 /// copies before it takes it, and neither a close nor the end of a copy
