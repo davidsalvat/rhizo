@@ -449,24 +449,37 @@ fn latencies_count_from_the_first_idle_moment() {
     for round in 0..3000 {
         let mut host = Host::new();
         prof::start();
-        let cells = [(); 2].map(|()| {
-            host.spawn(
-                crate::cell::test_image("yielder"),
-                &[b"yielder"],
-                false,
-                false,
-            )
-            .expect("spawn")
-        });
+        // By turns: one yielder, eight, eight sleepers.
+        let (n, name, arg): (_, _, &[u8]) = match round % 3 {
+            0 => (1, "yielder", b"-"),
+            1 => (8, "yielder", b"-"),
+            _ => (8, "sleeper", b"2"),
+        };
+        let cells: Vec<u32> = (0..n)
+            .map(|_| {
+                host.spawn(
+                    crate::cell::test_image(name),
+                    &[name.as_bytes(), arg],
+                    false,
+                    false,
+                )
+                .expect("spawn")
+            })
+            .collect();
         host.run(|h| cells.iter().all(|&id| h.finished(id).is_some()));
         let report = prof::stop();
         let (sched, requeued) = (report.sched.count(), report.count(Count::Requeued));
-        missed += requeued - sched;
-        if round % 300 == 299 || requeued != sched {
+        let asleep = if name == "sleeper" { n } else { 0 };
+        let requeued = requeued + asleep;
+        let miss = requeued as i64 - sched as i64;
+        missed += miss;
+        if round % 300 >= 297 || miss != 0 {
             use core::fmt::Write;
             let _ = writeln!(
                 rhizo_hal::ConsoleWriter(&mut c),
-                "ZZ round {round} requeued {requeued} sched {sched} missed {missed} early {} max_ns {}",
+                "ZZ {name} {n} wake {} unqueued {} round {round} requeued {requeued} sched {sched} missed {missed} early {} max_ns {}",
+                report.wake.count(),
+                prof::UNQUEUED.load(core::sync::atomic::Ordering::Relaxed),
                 prof::EARLY.load(core::sync::atomic::Ordering::Relaxed),
                 prof::EARLY_NS.load(core::sync::atomic::Ordering::Relaxed)
             );

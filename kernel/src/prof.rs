@@ -79,6 +79,8 @@ static SETTLED_AFTER: AtomicU64 = AtomicU64::new(0);
 
 /// Probe: cells taken at a time before the one they were queued at.
 pub static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Probe: cells woken by an event that joined no queue.
+pub static UNQUEUED: AtomicU64 = AtomicU64::new(0);
 /// Probe: by how much at most.
 pub static EARLY_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -304,6 +306,9 @@ impl Ready {
         let start = STARTED_AT.load(Ordering::Relaxed);
         LATENCY.with(|l| {
             if let Some([sched, wake]) = l.as_deref_mut() {
+                if self.event != 0 && self.queued == 0 {
+                    UNQUEUED.fetch_add(1, Ordering::Relaxed);
+                }
                 if self.queued > now {
                     EARLY.fetch_add(1, Ordering::Relaxed);
                     EARLY_NS.fetch_max(self.queued - now, Ordering::Relaxed);
