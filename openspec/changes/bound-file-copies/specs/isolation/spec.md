@@ -65,6 +65,22 @@ NOT be refused them, whatever other cells took.
 - **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
 - **THEN** what it counts does not grow from one resume to the next
 
+### Requirement: Copies count while others hold the old ones
+What a cell with a memory limit copies of its files' tables, directories,
+block lists, pipes and `epoll` lists because other cells hold them SHALL
+count against its memory as far as its limit leaves room, until no other
+cell holds the old ones. The cell SHALL NOT be refused what fits its limit,
+whatever other cells took, and SHALL have the memory back when it asks for
+more than its limit leaves. File data is not covered.
+
+#### Scenario: A source changes its directories beside a full machine
+- **WHEN** a cell with a memory limit and 1500 directories is forked, a cell without a limit takes every frame it can, and the source makes a directory in each of its own
+- **THEN** every call works, and the source counts 1 KB more for each directory
+
+#### Scenario: The copy ends
+- **WHEN** the copy ends and the source asks for more memory than its limit leaves
+- **THEN** what it counted for the old directories no longer counts
+
 ### Requirement: Block lists count
 What a cell's memory counts for a file SHALL cover the list of its blocks,
 written or not, and so SHALL what a volume's limit counts.

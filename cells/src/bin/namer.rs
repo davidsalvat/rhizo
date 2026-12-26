@@ -7,8 +7,8 @@
 //! prints `ready`, and once the host wakes it makes one directory and one
 //! file, and prints `made`. With `each` it makes 1500 directories, prints
 //! `ready`, makes one in each of them once woken twice, prints `changed`,
-//! and once woken again asks for more memory than there is and prints `full`. Never
-//! run on Linux.
+//! and once woken again asks for more memory than there is and prints
+//! `full`. Never run on Linux.
 #![no_std]
 #![no_main]
 
