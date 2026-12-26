@@ -469,8 +469,9 @@ const EBADF: u64 = -9i64 as u64;
 ///
 /// One that makes its call again and has threads beside it (not `alone`),
 /// which may replace the descriptor meanwhile, or signal state, as a signal
-/// may end the call, waits on descriptors in the format: whoever restores it has it make the call again (design D6 of
-/// `bound-long-calls`). A call a sibling ended already is over in it.
+/// may end the call, waits on descriptors in the format: whoever restores
+/// it has it make the call again (design D6 of `bound-long-calls`). A call a
+/// sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
     machine: Machine,
@@ -1472,7 +1473,10 @@ impl Snapshot {
 
     /// The cell's threads, their deadlines taken as time left after
     /// monotonic time `now`. One waiting for a commit names, for its mount,
-    /// the mount point ([`Fs::sync_again`]).
+    /// the mount point ([`Fs::sync_again`]). Not inlined: a resume, which is
+    /// its only caller in the kernel, would then move them once more (about
+    /// 120 instructions).
+    #[inline(never)]
     pub fn threads(&self, now: u64) -> Threads {
         let thread = |index: usize| {
             let t = record::<THREAD>(&self.bytes, thread_at(index));
