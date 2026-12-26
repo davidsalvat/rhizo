@@ -370,7 +370,7 @@ fn leaves_enough(f: &FrameAllocator<'_>, count: u64, holds: u64) -> bool {
         return true;
     }
     let by = left.map_or(Refused::Full, |_| Refused::Rule);
-    REFUSED[cpu::index()].store(by as u8, Ordering::Relaxed);
+    refuse(by);
     false
 }
 
@@ -382,11 +382,19 @@ pub enum Refused {
     Rule = 1,
     /// Nothing is left for cells.
     Full = 2,
+    /// The cell's own memory limit.
+    Limit = 3,
 }
 
 /// The last [`Refused`] on each CPU, 0 for none.
 #[cfg(feature = "cells")]
 static REFUSED: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+
+/// Notes that a cell was refused memory on this CPU.
+#[cfg(feature = "cells")]
+pub fn refuse(by: Refused) {
+    REFUSED[cpu::index()].store(by as u8, Ordering::Relaxed);
+}
 
 /// Who last refused a cell memory on this CPU since the last call.
 #[cfg(feature = "cells")]
@@ -394,7 +402,8 @@ pub fn refused() -> Option<Refused> {
     match REFUSED[cpu::index()].swap(0, Ordering::Relaxed) {
         0 => None,
         1 => Some(Refused::Rule),
-        _ => Some(Refused::Full),
+        2 => Some(Refused::Full),
+        _ => Some(Refused::Limit),
     }
 }
 

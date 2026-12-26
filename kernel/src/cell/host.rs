@@ -20,14 +20,14 @@ pub struct Finished {
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by the control kernel")
     )]
-    pub short: Option<Box<Short>>,
+    pub short: Option<Short>,
     /// The CPU time it used, while it had a quota on it.
     pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
+    #[cfg(feature = "ktest")]
     pub cpus: u32,
     /// Most CPUs that ran its threads at the same time.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
+    #[cfg(feature = "ktest")]
     pub peak: u32,
     /// The frames its limit and module budget still set aside, until its end
     /// is applied to the tree: never more than the machine has.
@@ -35,6 +35,7 @@ pub struct Finished {
 }
 
 /// Moved as eight registers' worth: larger, every move is a call.
+#[cfg(not(feature = "ktest"))]
 const _: () = assert!(size_of::<Finished>() <= 64);
 
 /// The end of a cell, to be applied to the tree ([`Host::settle`]).

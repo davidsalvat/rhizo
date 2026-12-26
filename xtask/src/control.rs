@@ -7066,20 +7066,52 @@ fn out_of_memory(
     let mut output = Chat::start(rhizo, state, &run, &log)?;
     let cell = cell_in(&output.until("held")?)?.to_string();
     let copy = ok(&["fork", &cell])?;
+    ends_for(why, &cell, &mut output, ok)?;
+    let copy = copy.split(['[', ']']).nth(1).unwrap_or_default();
+    ok(&["kill", copy])?;
+    // At its own limit, with a stack that grows: nested tuples, looked
+    // through in C, allocate nothing else.
+    let source = "/app/deep.py=nest = ()\nfor _ in range(9000): nest = (nest,)\nheld = []\n\
+         for size in (1 << 20, 1 << 17):\n    try:\n        \
+         while True: held.append(bytearray(size))\n    except MemoryError: pass\n\
+         print('held', flush=True)\nisinstance(1, nest)\nprint('still there')\n";
+    let run = [
+        "run",
+        "--mem",
+        "64M",
+        "python",
+        "--file",
+        source,
+        "--",
+        "/app/deep.py",
+    ];
+    let log = std::cell::RefCell::new(String::new());
+    let mut output = Chat::start(rhizo, state, &run, &log)?;
+    let cell = cell_in(&output.until("held")?)?.to_string();
+    ends_for("it reached its own limit of 64 MiB", &cell, &mut output, ok)
+}
+
+/// `output`, of `rhizo run`, ends with `cell` out of memory for `why`, and
+/// so says its audit record.
+fn ends_for(
+    why: &str,
+    cell: &str,
+    output: &mut Chat<'_>,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
     let faulted = format!("[rhizo] cell {cell} faulted");
     let reason = format!("[rhizo] cell {cell} ran out of memory: {why}");
     let said = output
         .until(&faulted)
         .and_then(|_| output.until(&reason))
         .map_err(|e| format!("a cell refused memory: {e}"))?;
-    let record = ok(&["audit", "tail", "--cell", &cell, "--kind", "ended"])?;
+    let record = ok(&["audit", "tail", "--cell", cell, "--kind", "ended"])?;
     if !said.contains("`--mem`") || !record.contains(&format!("out of memory: {why}")) {
         return Err(format!(
             "a cell refused memory: {said}and its record: {record}"
         ));
     }
-    let copy = copy.split(['[', ']']).nth(1).unwrap_or_default();
-    ok(&["kill", copy]).map(|_| ())
+    Ok(())
 }
 
 /// The free memory `rhizo stats` shows, in MiB.

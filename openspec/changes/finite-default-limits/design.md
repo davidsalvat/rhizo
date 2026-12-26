@@ -251,7 +251,7 @@ At the rule the cell gets what it gets today when the machine is full:
 What changes is that this can be told apart:
 
 - The audit record of the cell's end says whether the rule or a full machine
-  refused the page, how much memory counts for the cell and how much it
+  refused the page, or the cell's own limit, how much memory counts for the cell and how much it
   copied of what it shared (a copy inherits what it shares: that counts for
   nobody). The cell asks once more for the page before it ends, off the path
   of the faults that get theirs, so the reason is that of this page and not of

@@ -878,6 +878,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
 fn want_of_memory(detail: &str, own: bool) -> Option<String> {
     let why = detail.strip_prefix("Fault: out of memory: ")?;
     let hint = match own {
+        _ if why.starts_with("it reached its own limit") => "; a larger `--mem` gives it more",
         true => "",
         false => "; `--mem` gives a cell memory of its own",
     };
@@ -1735,6 +1736,9 @@ mod tests {
         let without = said(false).unwrap();
         assert!(without.contains("none left") && without.contains("`--mem`"));
         assert!(!said(true).unwrap().contains("--mem"));
+        let own = "Fault: out of memory: it reached its own limit of 8 MiB; it held 8 MiB";
+        let own = super::want_of_memory(own, true).unwrap();
+        assert!(own.ends_with("held 8 MiB; a larger `--mem` gives it more"));
         assert_eq!(super::want_of_memory("Fault", false), None);
     }
 

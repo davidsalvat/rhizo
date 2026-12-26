@@ -62,7 +62,7 @@ pub(super) struct Live {
     /// `park-idle-cells`, module [`park`]).
     pub(super) parked: Option<rhizo_mm::cow::Parked>,
     /// It ends for want of memory.
-    pub(super) short: Option<Box<Short>>,
+    pub(super) short: Option<Short>,
 }
 
 /// Why a cell that ended for want of memory got none, for the host (change
@@ -70,10 +70,11 @@ pub(super) struct Live {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Short {
     pub by: memory::Refused,
-    /// The memory counted for it, in MiB, which leaves out what it
-    /// inherited, and what it copied of that.
-    pub held: u32,
-    pub copied: u32,
+    /// In MiB, 65,535 for more: the memory counted for it, which leaves out
+    /// what it inherited, what it copied of that, and its limit.
+    pub held: u16,
+    pub copied: u16,
+    pub limit: u16,
 }
 
 impl Live {

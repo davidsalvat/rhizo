@@ -420,6 +420,13 @@ pub(super) fn wx_fault(
 /// Asks once more for the page of `fault`, about to end `live`, and leaves in
 /// [`Live::short`] why it gets none, if that is for want of memory. `true`
 /// if it got it: others gave memory back meanwhile, and the cell goes on.
+///
+/// `true` never sends the cell back to the same fault: each way below says so
+/// only once the very page of the fault is there for the instruction. A
+/// missing page is mapped at its address (from the snapshot, on the stack, in
+/// a write-or-execute range), and the write that was denied finds its page
+/// writable, its old translation flushed. The one instruction that could undo
+/// it, one that writes the running page it lies in, is not tried.
 #[cold]
 #[inline(never)]
 pub(super) fn last_try(
@@ -461,14 +468,13 @@ pub(super) fn last_try(
 }
 
 /// Why the cell of `meter` was just refused memory on this CPU, if it was.
-pub(super) fn short(meter: &Meter) -> Option<Box<Short>> {
-    let mib = |frames: u64| (frames * FRAME_SIZE / (1 << 20)) as u32;
-    memory::refused().map(|by| {
-        Box::new(Short {
-            by,
-            held: mib(meter.used()),
-            copied: mib(meter.copied()),
-        })
+pub(super) fn short(meter: &Meter) -> Option<Short> {
+    let mib = |frames: u64| u16::try_from(frames / (1 << 8)).unwrap_or(u16::MAX);
+    memory::refused().map(|by| Short {
+        by,
+        held: mib(meter.used()),
+        copied: mib(meter.copied()),
+        limit: mib(meter.limit()),
     })
 }
 

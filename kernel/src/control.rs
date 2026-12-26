@@ -1982,11 +1982,17 @@ fn room(most: usize) -> usize {
 /// How a cell ended for want of memory, for people on the host (change
 /// `finite-default-limits`, design D6): the cell is told nothing.
 fn starved(short: &cell::Short) -> String {
+    let (held, copied) = (short.held, short.copied);
     let why = match short.by {
         memory::Refused::Rule => "a cell without a memory limit leaves a quarter free for others",
         memory::Refused::Full => "the VM has none left",
+        memory::Refused::Limit => {
+            return format!(
+                "Fault: out of memory: it reached its own limit of {} MiB; it held {held} MiB",
+                short.limit
+            );
+        }
     };
-    let (held, copied) = (short.held, short.copied);
     format!(
         "Fault: out of memory: {why}; it held {held} MiB of its own and copied {copied} MiB it shared"
     )

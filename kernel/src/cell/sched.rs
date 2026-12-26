@@ -647,7 +647,9 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             lost,
             short: live.short,
             cpu_ns: live.cell.cpu_ns,
+            #[cfg(feature = "ktest")]
             cpus: live.cpus,
+            #[cfg(feature = "ktest")]
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
