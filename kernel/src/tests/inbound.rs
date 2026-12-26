@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cell::{Inbound, Refusal, now_ns};
+use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{End, MAX_PIECE, Piece};
 use rhizo_sched::{PASS_NS, Pace};
@@ -25,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_lost_host_resets_the_cells_side),
     ktest_case!(cells_run_five_times_as_long_as_their_bytes_move),
     ktest_case!(bytes_wait_only_while_a_cell_is_ready),
+    ktest_case!(a_cell_with_a_cpu_of_its_own_does_not_hold_bytes),
 ];
 
 /// Bytes the host takes unread, and the cell's queue.
@@ -529,15 +531,23 @@ fn a_lost_host_resets_the_cells_side() {
     finish(host, inbound);
 }
 
+/// Starts a cell that computes for each CPU, so that one is always ready for
+/// the boot CPU while it runs none itself.
+fn spin_everywhere(host: &mut Host) -> Vec<u32> {
+    (0..crate::smp::count())
+        .map(|_| spawn(host, "spin", &[]))
+        .collect()
+}
+
 /// A cell sends without end to a client that takes everything at once, and
-/// another computes. However soon the first has more, the cells had the CPU
+/// others compute. However soon the first has more, the cells had the CPU
 /// five times as long as its bytes took before they move again. Certain on
 /// a slow machine too: it shows as longer passes, and those count.
 fn cells_run_five_times_as_long_as_their_bytes_move() {
     let (mut host, mut inbound) = (Host::new(), Inbound::new());
     let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
     let mut client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
-    spawn(&mut host, "spin", &[]);
+    spin_everywhere(&mut host);
     let mut pace = Pace::new();
     let mut passes = 0;
     while passes < 20 {
@@ -576,15 +586,39 @@ fn bytes_wait_only_while_a_cell_is_ready() {
         assert!(moves, "no cell is ready");
         true
     });
-    let spin = spawn(&mut host, "spin", &[]);
+    let spins = spin_everywhere(&mut host);
     let mut looks = 0;
     host.run_paced(&mut pace, |h, moves| {
         looks += 1;
         if looks == 4 {
-            assert!(h.kill(spin));
+            assert!(spins.iter().all(|&id| h.kill(id)));
             return false;
         }
         assert_eq!(moves, looks > 4, "look {looks}");
         moves
     });
+}
+
+/// While every ready cell has a CPU of its own, bytes move whatever the
+/// cells are owed: the boot CPU moves them, and no exclusive set holds it.
+fn a_cell_with_a_cpu_of_its_own_does_not_hold_bytes() {
+    if crate::smp::count() < 4 {
+        return;
+    }
+    let mut host = Host::new();
+    let spin = spawn(&mut host, "spin", &[b"ms", b"3600000"]);
+    let spec = Spec {
+        cpus: 0b1100,
+        ..Spec::default()
+    };
+    host.place(spin, HOST, spec, 0).expect("its set");
+    host.look_every(Some(1_000_000));
+    let mut pace = Pace::new();
+    pace.moved(3_600_000_000_000);
+    // Queued for its CPU at first, then computing on it.
+    host.run_paced(&mut pace, |h, moves| {
+        assert!(moves, "the boot CPU has nothing to run");
+        h.take_output(spin).is_some_and(|o| !o.bytes.is_empty())
+    });
+    assert!(host.kill(spin));
 }

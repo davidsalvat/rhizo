@@ -275,6 +275,7 @@ fn may_join(sched: &Scheduler<Box<Live>, Option<Fair>>, cpu: usize, g: GangPtr) 
     sched.allowed(g.1) & 1 << cpu != 0 && !sched.held(g.1)
 }
 
+#[cfg(any(feature = "ktest", feature = "control"))]
 impl Host {
     /// Whether a cell is ready for this CPU, the boot one: queued, or run by
     /// other CPUs with threads left for more.

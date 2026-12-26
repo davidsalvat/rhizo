@@ -64,6 +64,7 @@ mod inbound;
 mod live;
 mod modules;
 mod ops;
+#[cfg(any(feature = "ktest", feature = "control"))]
 mod pace;
 mod pages;
 mod park;

@@ -127,7 +127,7 @@ host SHALL be answered between slices meanwhile.
 - **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
 
 #### Scenario: No cell is ready
-- **WHEN** bytes moved, and every cell waits for something
+- **WHEN** bytes moved, and every cell waits for something or has another CPU
 - **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
 
 ### Requirement: Ports across suspend and copies
