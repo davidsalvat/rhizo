@@ -277,12 +277,42 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// A question at `now` about the CPU time of the entry known by `key`:
     /// what its slices took since the first one, `None` if this is it. The
     /// count, of all entries asked about, goes on for [`KEEP_NS`] after the
-    /// last question.
-    pub fn count(&mut self, key: u32, now: u64) -> Option<Count> {
+    /// last question. An entry not counted yet takes memory; `room`: the
+    /// caller found some. Without it, its time stays unknown.
+    pub fn count(&mut self, key: u32, now: u64, room: bool) -> Option<Count> {
         self.stop_counts(now);
+        if self.counts.is_none() && !room {
+            return None;
+        }
         self.takers |= COUNT;
         let counts = self.counts.get_or_insert_with(|| Counts::new(now));
-        counts.ask(key, now)
+        counts.ask(key, now, room)
+    }
+
+    /// A question at `now` about what somebody else keeps of the counts:
+    /// when they started, if they go on, which tells whether they are the
+    /// same.
+    pub fn counting(&mut self, now: u64) -> Option<u64> {
+        self.stop_counts(now);
+        let counts = self.counts.as_mut()?;
+        counts.asked(now);
+        Some(counts.start)
+    }
+
+    /// When the counts that go on started.
+    pub fn counts_start(&self) -> Option<u64> {
+        self.counts.as_ref().map(|c| c.start)
+    }
+
+    /// From `now` on counts the entry known by `key` too, which nobody asks
+    /// about yet, if the counts that started at `start` go on: whether they
+    /// do.
+    pub fn count_on(&mut self, key: u32, now: u64, start: u64) -> bool {
+        let counts = self.counts.as_mut().filter(|c| c.start == start);
+        counts.is_some_and(|c| {
+            c.add_entry(key, now);
+            true
+        })
     }
 
     /// The entry known by `key` ended: takes its count out.

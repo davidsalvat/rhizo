@@ -800,15 +800,25 @@ impl Tables {
     /// with its parent's. The volumes of its live views it owns count too
     /// (design D11), and views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let own = self.used * BLOCK as u64
-            + self.holes * HOLE_COST
-            + self.names
-            + self.interests * INTEREST_COST
-            + self.place_bytes;
+        let own = self.charged_apart();
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(Tables::charged),
         }
+    }
+
+    /// [`charged`](Self::charged) without its volumes', which takes no lock.
+    pub fn charged_apart(&self) -> u64 {
+        self.used * BLOCK as u64
+            + self.holes * HOLE_COST
+            + self.names
+            + self.interests * INTEREST_COST
+            + self.place_bytes
+    }
+
+    /// Descriptors open.
+    pub fn descriptor_count(&self) -> usize {
+        self.fds.iter().flatten().count()
     }
 
     /// Bytes of file data these tables dropped so far whose memory nobody

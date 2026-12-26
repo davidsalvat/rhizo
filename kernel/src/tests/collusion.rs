@@ -732,7 +732,7 @@ fn changes_with_no_memory_left() {
 /// Runs `f` with every free frame taken, the kernel's reserve too, and
 /// every free block of the kernel heap, then gives them back: whatever `f`
 /// allocates fails.
-fn short_of_memory<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn short_of_memory<T>(f: impl FnOnce() -> T) -> T {
     // The blocks taken are listed in themselves: their next and their size.
     const WORD: usize = core::mem::size_of::<usize>();
     let layout = |size| Layout::from_size_align(size, WORD).expect("a layout");

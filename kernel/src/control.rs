@@ -34,6 +34,7 @@ mod grants;
 mod publish;
 mod signals;
 mod tree;
+mod usage;
 
 use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
@@ -133,6 +134,9 @@ struct Entry {
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
     tracked: u64,
+    /// Its CPU time under the numbers it had before its last suspend, while
+    /// it is counted (design D2 of `show-cell-usage`).
+    counted: Option<cell::Kept>,
     /// The signal that ended it, for its watchers (design D9 of
     /// `add-signals`).
     signal: Option<u8>,
@@ -213,6 +217,8 @@ struct Server {
     /// Saves and loads asked while one moves, not started: they hold
     /// nothing yet.
     waiting: Vec<Waiting>,
+    /// Counts that stopped, freed in parts.
+    old_counts: Option<rhizo_sched::Counts>,
 }
 
 /// Transfers that may wait while one moves, all clients together.
@@ -326,6 +332,7 @@ pub fn serve() {
         opened: None,
         arrived: None,
         waiting: Vec::new(),
+        old_counts: None,
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -380,6 +387,9 @@ pub fn serve() {
             moved += bytes;
         }
         server.reap();
+        server
+            .host
+            .free_counts(&mut server.old_counts, cell::PART_NS);
         server.expire();
         let transfer = server.part();
         if moves {
@@ -759,7 +769,12 @@ impl Server {
                 // operator that looks for what to end needs, and says how
                 // many it leaves out. A whole list cannot say it.
                 let all = match self.adopt_modules(most) {
-                    Err(_) if from.is_some() && *list == Request::List => true,
+                    Err(_)
+                        if from.is_some()
+                            && matches!(list, Request::List | Request::Usage { .. }) =>
+                    {
+                        true
+                    }
                     all => all.map_err(no_memory)?,
                 };
                 if !all {
@@ -771,6 +786,7 @@ impl Server {
                         body: Box::new(match list {
                             Request::List => Body::List(Vec::new()),
                             Request::Grants(_) => Body::Grants(Vec::new()),
+                            Request::Usage { .. } => Body::Usage(Vec::new()),
                             _ => Body::Approvals(Vec::new()),
                         }),
                     });
@@ -970,6 +986,7 @@ impl Server {
             Request::Volumes | Request::VolumeCreate { .. } | Request::VolumeRemove(_) => {
                 refuse(Error::UnknownKind)
             }
+            Request::Usage { from, cell } => self.usage(from, cell, None),
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => Ok(Body::None),
             Request::Input { cell, data } => self.input(cell, Some(&data)),
@@ -1217,6 +1234,11 @@ impl Server {
         self.inbound.resumed(self.kernel_of(target), cell);
         let entry = self.entry(target)?;
         (entry.place, entry.cell) = (Place::Live(cell), cell);
+        let counted = entry.counted;
+        if counted.is_some_and(|before| !self.host.count_on(cell, &before)) {
+            self.entry(target)?.counted = None;
+        }
+        let entry = self.entry(target)?;
         let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
@@ -1661,6 +1683,7 @@ impl Server {
             pending,
             tracked: 0,
             signal: None,
+            counted: None,
         });
         if narrowed {
             audit::caused(
@@ -1913,6 +1936,7 @@ impl Server {
             pending: None,
             tracked: 0,
             signal: None,
+            counted: None,
         });
         id
     }
@@ -1972,6 +1996,11 @@ impl Server {
                 ended(record, finished.id, state);
                 self.ports_ended(finished.id, matches!(finished.ending, Ending::Exit(_)));
                 self.end(id, state);
+            }
+        }
+        for (cell, count) in self.host.left_counts() {
+            if let Some(e) = self.cells.iter_mut().find(|e| e.cell == cell) {
+                e.counted = Some(count.after(e.counted));
             }
         }
         if core::mem::take(&mut self.news.0) {
@@ -2214,6 +2243,7 @@ fn listed(request: &Request) -> Option<(Option<u32>, &Request)> {
         Request::Scoped { request, .. } => listed(request),
         Request::From { from, request } => Some((Some(*from), request)),
         Request::List | Request::Approvals | Request::Grants(_) => Some((None, request)),
+        Request::Usage { from, .. } => Some((Some(*from), request)),
         _ => None,
     }
 }
@@ -2249,6 +2279,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Unwatch { .. } => ("unwatch", 0),
         Request::Connect { cell, .. } => ("connect", *cell),
         Request::Bytes { .. } => ("bytes", 0),
+        Request::Usage { cell, .. } => ("usage", *cell),
         Request::Volumes => ("volumes", 0),
         Request::VolumeCreate { .. } => ("volume create", 0),
         Request::VolumeRemove(_) => ("volume rm", 0),

@@ -608,7 +608,7 @@ impl Server {
 
     /// Whether `e` is `root` (a kernel cell) or below it, as
     /// [`inside`](Self::inside).
-    fn holds(&self, root: u32, e: &Entry) -> bool {
+    pub(super) fn holds(&self, root: u32, e: &Entry) -> bool {
         if let Some(parent) = e.waits_for() {
             // Loaded before the cell, so never the cell itself.
             return self.inside(root, parent);
@@ -664,6 +664,11 @@ impl Server {
                 .is_some_and(|e| e.watchers.len() >= super::SCOPED_WATCHERS)
         {
             checked = Err((Error::Invalid, String::from("too many watchers")));
+        }
+        // Changes nothing: not audited, as a list is not (design D3 of
+        // `show-cell-usage`).
+        if let (Ok(None), Request::Usage { from, cell }) = (&checked, &request) {
+            return self.usage(*from, *cell, Some(top));
         }
         match checked {
             Ok(None) => {
@@ -783,6 +788,11 @@ impl Server {
             Request::Load { bind, .. } => {
                 if let Some(b) = bind.iter().find(|b| !inside(self, b.cell)) {
                     return out(&format!("cell {}", b.cell));
+                }
+            }
+            Request::Usage { cell, .. } => {
+                if *cell != 0 && !inside(self, *cell) {
+                    return out(&format!("cell {cell}"));
                 }
             }
             // The host's server ends its clients' watches, unscoped

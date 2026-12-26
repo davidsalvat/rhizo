@@ -39,6 +39,8 @@ impl PartialOrd for Key {
 pub struct Counts {
     counts: BTreeMap<Key, Count>,
     asked: u64,
+    /// When the first question came: what tells these counts from others.
+    pub(super) start: u64,
 }
 
 impl Counts {
@@ -46,6 +48,7 @@ impl Counts {
         Self {
             counts: BTreeMap::new(),
             asked: now,
+            start: now,
         }
     }
 
@@ -54,15 +57,24 @@ impl Counts {
         now.saturating_sub(self.asked) >= KEEP_NS
     }
 
-    /// A question at `now`: what was counted of the entry known by `key`, or
-    /// `None` if its count starts now.
-    pub(super) fn ask(&mut self, key: u32, now: u64) -> Option<Count> {
+    /// A question at `now`, about no entry yet.
+    pub(super) fn asked(&mut self, now: u64) {
         self.asked = self.asked.max(now);
+    }
+
+    /// What was counted of the entry known by `key`, or `None` if its count
+    /// starts now, where there is `room` for one more.
+    pub(super) fn ask(&mut self, key: u32, now: u64, room: bool) -> Option<Count> {
+        self.asked(now);
         let count = self.counts.get(&Key(key)).copied();
-        if count.is_none() {
-            self.counts.insert(Key(key), Count { ns: 0, since: now });
+        if count.is_none() && room {
+            self.add_entry(key, now);
         }
         count
+    }
+
+    pub(super) fn add_entry(&mut self, key: u32, now: u64) {
+        self.counts.insert(Key(key), Count { ns: 0, since: now });
     }
 
     pub(super) fn add(&mut self, key: u32, ns: u64) {
@@ -134,7 +146,7 @@ mod tests {
                 prop_assert_eq!(with.place(key), without.place(key));
             }
             for (key, _) in asked.iter().enumerate().filter(|(_, a)| **a) {
-                prop_assert_eq!(with.count(key as u32, 0), None);
+                prop_assert_eq!(with.count(key as u32, 0, true), None);
             }
             prop_assert_eq!(with.takes_slices(), weights || asked.contains(&true));
             prop_assert_eq!(without.takes_slices(), weights);
@@ -173,13 +185,48 @@ mod tests {
     #[test]
     fn a_count_leaves_with_its_entry() {
         let mut s: Scheduler<u32, Option<Fair>> = Scheduler::switchable(1);
-        assert_eq!(s.count(1, 5), None);
+        assert_eq!(s.count(1, 5, true), None);
         s.charge(0, 1, 7, 12);
-        assert_eq!(s.count(1, 20), Some(Count { ns: 7, since: 5 }));
+        assert_eq!(s.count(1, 20, true), Some(Count { ns: 7, since: 5 }));
         assert_eq!(s.uncount(1), Some(Count { ns: 7, since: 5 }));
         s.charge(0, 1, 7, 30);
-        assert_eq!(s.count(1, 30), None);
-        assert_eq!(s.count(1, 31), Some(Count { ns: 0, since: 30 }));
+        assert_eq!(s.count(1, 30, true), None);
+        assert_eq!(s.count(1, 31, true), Some(Count { ns: 0, since: 30 }));
+    }
+
+    /// Without room for one more, nothing is added and nothing starts: the
+    /// time of an entry stays unknown, and that of those counted is known.
+    #[test]
+    fn no_count_starts_without_room() {
+        let mut s: Scheduler<u32, Option<Fair>> = Scheduler::switchable(1);
+        assert_eq!(s.count(1, 0, false), None);
+        assert!(!s.takes_slices(), "nobody counts");
+        assert_eq!(s.counting(0), None);
+        assert_eq!(s.count(1, 5, true), None);
+        assert_eq!(s.count(2, 6, false), None);
+        s.charge(0, 1, 7, 12);
+        s.charge(0, 2, 7, 19);
+        assert_eq!(s.count(1, 20, false), Some(Count { ns: 7, since: 5 }));
+        assert_eq!(s.uncount(2), None);
+        assert_eq!(s.counting(20), Some(5));
+    }
+
+    /// An entry known by another number later counts from then on, with no
+    /// question, while the counts it knew are the same ones.
+    #[test]
+    fn a_count_goes_on_under_another_number() {
+        let mut s: Scheduler<u32, Option<Fair>> = Scheduler::switchable(1);
+        assert!(!s.count_on(2, 0, 0), "nobody counts");
+        s.count(1, 5, true);
+        let start = s.counts_start().expect("started");
+        assert!(s.count_on(2, KEEP_NS, start));
+        s.charge(0, 2, 7, KEEP_NS + 4);
+        assert!(s.takes_slices(), "until ten minutes after the question");
+        assert_eq!(s.counting(KEEP_NS + 5), None);
+        assert_eq!(s.counts_start(), None);
+        s.count(1, KEEP_NS + 6, true);
+        assert!(!s.count_on(2, KEEP_NS + 7, start), "others go on");
+        assert_eq!(s.uncount(2), None);
     }
 
     /// Ten minutes without a question stop the count at the next slice, or
@@ -191,10 +238,10 @@ mod tests {
                 true => by_weight(1, 2),
                 false => Scheduler::switchable(1),
             };
-            assert_eq!(s.count(1, 0), None);
+            assert_eq!(s.count(1, 0, true), None);
             s.charge(0, 1, 3, KEEP_NS - 1);
             // A question about another keeps it all.
-            assert_eq!(s.count(0, KEEP_NS - 1), None);
+            assert_eq!(s.count(0, KEEP_NS - 1, true), None);
             s.requeue_charged(0, 1, || (4, 2 * KEEP_NS - 2));
             assert_eq!(s.next(0, 2 * KEEP_NS - 2), Some(1));
             assert!(s.stopped_counts().is_none());
@@ -207,9 +254,9 @@ mod tests {
             assert!(s.stopped_counts().is_none());
 
             // No slice ended since: the question finds out.
-            assert_eq!(s.count(1, 3 * KEEP_NS), None);
+            assert_eq!(s.count(1, 3 * KEEP_NS, true), None);
             s.charge(0, 1, 9, 3 * KEEP_NS + 9);
-            assert_eq!(s.count(1, 4 * KEEP_NS), None);
+            assert_eq!(s.count(1, 4 * KEEP_NS, true), None);
             assert!(s.stopped_counts().is_some());
         }
     }
@@ -219,8 +266,8 @@ mod tests {
     #[test]
     fn stopped_counts_are_never_freed_here() {
         let mut s: Scheduler<u32, Option<Fair>> = Scheduler::switchable(1);
-        s.count(1, 0);
-        s.count(1, KEEP_NS);
+        s.count(1, 0, true);
+        s.count(1, KEEP_NS, true);
         s.charge(0, 1, 9, 2 * KEEP_NS);
         assert_eq!(s.uncount(1).map(|c| c.ns), Some(9));
         assert_eq!(s.stopped_counts().map(Iterator::count), Some(1));
@@ -235,7 +282,7 @@ mod tests {
     fn a_count_looks_at_few_entries() {
         let mut s: Scheduler<u32, Option<Fair>> = Scheduler::switchable(1);
         for key in 0..65_000 {
-            s.count(key * 2, 0);
+            s.count(key * 2, 0, true);
         }
         let looks = |f: &mut dyn FnMut()| {
             LOOKS.set(0);
@@ -246,7 +293,7 @@ mod tests {
             assert!(looks(&mut || s.charge(0, key, 1, 1)) <= 77);
             assert!(looks(&mut || _ = s.uncount(key)) <= 77);
             // Looked up, then put in.
-            assert!(looks(&mut || _ = s.count(key + 1, 1)) <= 2 * 77);
+            assert!(looks(&mut || _ = s.count(key + 1, 1, true)) <= 2 * 77);
         }
         assert_eq!(looks(&mut || s.charge(0, 2, 1, 2 * KEEP_NS)), 0);
         assert!(s.stopped_counts().is_some());
