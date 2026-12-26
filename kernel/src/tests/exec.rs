@@ -220,7 +220,7 @@ fn exec_starts_clean() {
 /// copy that shares its tables: the reader of a pipe gets its end, a port is
 /// free again.
 fn exec_closes() {
-    balanced(|| {
+    let closes = || {
         let mut host = Host::new();
         let cell = start(&mut host, &[b"close", b"/go"], &[]);
         until_printed(&mut host, cell, "ready\n");
@@ -236,7 +236,9 @@ fn exec_closes() {
             let left = "left: 1 1 0 0 0 0\nready: 1, 21, end 1\nthe port again: 1\n";
             assert!(output.ends_with(left), "{output}");
         }
-    });
+    };
+    closes(); // what the kernel makes once, at the first use, is there
+    balanced(closes);
 }
 
 /// What a cell may have learnt stays with it whatever it starts.
