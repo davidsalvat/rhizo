@@ -1090,6 +1090,10 @@ impl Server {
     /// Why `n` copies of `target` were refused: the memory their limits
     /// reserve and what is left, if that is what they do not fit in.
     fn no_room(&self, target: u32, n: u32) -> String {
+        let domain = self.at(target).and_then(|e| self.host.domain(e.cell));
+        if domain.is_some_and(|d| self.host.tree().numbers_left(d) < n) {
+            return String::from(tree::NO_NUMBER);
+        }
         let one = self
             .at(target)
             .and_then(|e| self.host.tree().get(e.cell))

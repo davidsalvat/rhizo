@@ -9,6 +9,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(identifiers_are_per_domain),
     ktest_case!(identifiers_are_never_used_twice),
     ktest_case!(a_cell_leaves_the_host_identifiers),
+    ktest_case!(a_domain_out_of_numbers_keeps_its_cells),
     ktest_case!(a_placed_cell_keeps_its_thread),
     ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
@@ -152,6 +153,113 @@ fn a_cell_leaves_the_host_identifiers() {
     }
     drop(host);
     crate::cell::set_next_id(next);
+}
+
+/// Spec `linux-abi`, "A domain out of numbers": it takes no child, copy or
+/// moved cell, each refusal recorded, and loses none it has. A suspended
+/// one resumes under its number, also after a resume into the domain that
+/// memory could not hold; a copy whose placement is refused goes back where
+/// it was.
+fn a_domain_out_of_numbers_keeps_its_cells() {
+    const LAST: u32 = i32::MAX as u32;
+    // Records of this refusal since the last call.
+    let records = || {
+        let why = |r: &rhizo_control::audit::Record| r.detail.ends_with(b"last cell number");
+        core::iter::from_fn(crate::audit::take).filter(why).count()
+    };
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "asker", &[b"spawn"]);
+    assert!(host.set_limits(asker, quota(64), 4), "room for a child");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    host.set_next_number(asker, LAST + 1);
+    records();
+    host.run(|h| h.finished(asker).is_some());
+    let enomem = (Ending::Exit(1), "kernel 0\nfork 12\n".into());
+    assert_eq!(ended(&host, asker), enomem, "a child");
+    assert_eq!(records(), 1, "why, for the operator");
+
+    // The program sees the number it keeps, resume after resume.
+    let ids = spawn(&mut host, "observer", &[b"ids"]);
+    while host.output(ids) != Some(b"pid 1 tid 1\n") {
+        host.step();
+    }
+    host.set_next_number(ids, LAST);
+    assert!(host.fork(ids, 2).is_none(), "two copies for one number");
+    assert_eq!(records(), 1, "why a copy was refused");
+    let copy = host.fork(ids, 1).expect("the last number")[0];
+    assert_eq!(host.tree().get(copy).map(|n| n.pid()), Some(LAST));
+    assert!(host.fork(ids, 1).is_none(), "a copy");
+    let mut resumed = ids;
+    for _ in 0..2 {
+        let snapshot = host.suspend(resumed).expect("suspended");
+        let back = host.resume(snapshot, Resume::Eager, true, false);
+        resumed = back.unwrap_or_else(|_| panic!("a suspended cell is lost"));
+    }
+    assert!(host.kill(copy));
+    host.run(|h| h.finished(resumed).is_some());
+    assert_eq!(
+        ended(&host, resumed),
+        (Ending::Exit(0), "pid 1 tid 1\n".into())
+    );
+
+    // The same of a copy while roots share the CPUs by weight, which first
+    // gets their shares ready.
+    let heavy = idle(&mut host);
+    let spec = Spec {
+        weight: 200,
+        ..Spec::default()
+    };
+    host.place(heavy, HOST, spec, 0).expect("a heavier root");
+    host.set_next_number(heavy, LAST + 1);
+    records();
+    assert!(host.fork(heavy, 1).is_none(), "a copy by weight");
+    assert_eq!(records(), 1, "why it was refused");
+    assert!(host.kill(heavy));
+
+    // A child suspended, then moved into a domain that gave it its last
+    // number; its pages are shared with its source, in another domain.
+    let source = idle(&mut host);
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(64), 8));
+    let moved = host.fork(source, 1).expect("fork")[0];
+    let snapshot = host.suspend(moved).expect("suspended");
+    host.set_next_number(parent, LAST);
+    host.adopt(moved, parent, child(16, 0), Actor::Host)
+        .expect("the last number");
+    let other = idle(&mut host);
+    let adopted = host.adopt(other, parent, child(16, 0), Actor::Host);
+    assert_eq!(adopted, Err(TreeError::NoNumber));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    while host.output(hog) != Some(b"exhausted\n") {
+        host.step();
+    }
+    let snapshot = match host.resume(snapshot, Resume::Lazy, true, false) {
+        Err(snapshot) => snapshot,
+        Ok(_) => panic!("resumed with no memory for its pages"),
+    };
+    assert_eq!(snapshot.origin(), moved);
+    let at = |host: &Host, id| host.tree().get(id).map(|n| (n.parent(), n.pid()));
+    assert_eq!(
+        at(&host, moved),
+        Some((parent, LAST)),
+        "suspended as before"
+    );
+    assert!(host.kill(hog));
+    let back = host.resume(snapshot, Resume::Lazy, true, false);
+    let back = back.unwrap_or_else(|_| panic!("a suspended cell is lost"));
+    assert_eq!(at(&host, back), Some((parent, LAST)));
+
+    // Refused elsewhere (more memory than that parent has), it stays.
+    let full = idle(&mut host);
+    assert!(host.set_limits(full, quota(8), 1));
+    let placed = host.place(back, full, child(16, 0), 0);
+    assert_eq!(placed, Err(TreeError::Budget));
+    assert_eq!(at(&host, back), Some((parent, LAST)));
+    for id in [back, full, other, parent, source] {
+        assert!(host.kill(id));
+    }
+    assert!(host.tree().is_empty(), "every node went with its cell");
 }
 
 /// Spec `linux-abi`, "Identifiers per domain": `getpid` and the first
