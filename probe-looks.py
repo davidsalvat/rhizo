@@ -16,7 +16,7 @@ ed('/kernel/src/cell/slice.rs',[
 ("            live.clean |= flushed_on(cpu);\n            match trap {","            live.clean |= flushed_on(cpu);\n            {\n                use core::sync::atomic::Ordering::Relaxed;\n                let w = &super::asks::WATCH;\n                if w[0].load(Relaxed) == u64::from(live.cell.id) + 1 {\n                    let now = now_ns();\n                    let _ = w[1].compare_exchange(0, now, Relaxed, Relaxed);\n                    w[2].fetch_add(1, Relaxed);\n                    if let Trap::Interrupt = trap {\n                        let _ = w[3].compare_exchange(0, now, Relaxed, Relaxed);\n                    }\n                }\n            }\n            match trap {"),
 ])
 ed('/kernel/src/cell/sched.rs',[
-("                    s.claimed = Some(live);","                    let _ = super::asks::WATCH[4].compare_exchange(0, now_ns(), Ordering::Relaxed, Ordering::Relaxed);\n                    s.claimed = Some(live);"),
+("                s.claimed = Some(live);","                let _ = super::asks::WATCH[4].compare_exchange(0, now_ns(), Ordering::Relaxed, Ordering::Relaxed);\n                s.claimed = Some(live);"),
 ])
 ed('/kernel/src/cell/host.rs',[
 ("                CLAIM.store(id, Ordering::Relaxed);\n            }","                let w = &super::asks::WATCH;\n                w[1..].iter().for_each(|x| x.store(0, Ordering::Relaxed));\n                w[5].store(now_ns(), Ordering::Relaxed);\n                w[0].store(u64::from(id) + 1, Ordering::Relaxed);\n                CLAIM.store(id, Ordering::Relaxed);\n            }"),
