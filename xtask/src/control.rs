@@ -532,6 +532,12 @@ impl Vm {
         self.hello(vmm, VSOCK_TIMEOUT, "on its vsock")
     }
 
+    /// Whether the frames take the vsock: the kernel gave its secret, and
+    /// admitted the connection that presented it.
+    pub fn over_vsock(&self) -> bool {
+        self.tx.is_none()
+    }
+
     /// Connects to the kernel's vsock again, however long it takes, once
     /// [`Event::Disconnected`] gave `events`.
     pub fn reconnect(&self, events: SyncSender<Event>) {
