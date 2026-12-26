@@ -1321,7 +1321,7 @@ impl Snapshot {
     /// Whether a page record is at address `virt`.
     fn has_page(&self, virt: u64) -> bool {
         let i = self.first_from(virt);
-        i < self.page_count() && self.page(i).virt == virt
+        i < self.page_count() && u64_at(&self.bytes, self.records() + i * RECORD) == virt
     }
 
     fn thread_count(&self) -> usize {
