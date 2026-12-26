@@ -48,7 +48,7 @@ jobs:
       - name: Long calls
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for v in green nocut fromcall copies; do
+          for v in green nocut fromcall green green; do
             git checkout -q -- kernel && python3 probe-mk.py "$PWD" $v
             for s in ktest ktest-smp; do
               [ $s$v = ktest-smpnocut ] || [ $s$v = ktest-smpfromcall ] && continue
