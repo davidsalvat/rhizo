@@ -20,7 +20,7 @@ does not ask. With the report, its cost is the cell's.
 
 - Affected specs: `isolation`.
 - Affected code: the per-CPU set-up of x86_64 and its answer to a cell's debug
-  exception. No system call, switch or page fault of a cell on one CPU does
+  exception; a new kind of wait of a thread, which no snapshot holds. No system call, switch or page fault of a cell on one CPU does
   more than before.
 - AArch64 has no such operation: an atomic off its alignment faults, or stays
   within 16 bytes.
