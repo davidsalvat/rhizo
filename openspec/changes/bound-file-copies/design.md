@@ -124,6 +124,10 @@ inherits is not counted for it today.
   most, and the names of the directory. Its limit then has that much less. It
   is not refused memory it was promised later, because the same frames are no
   longer promised.
+- A copy of a directory takes a node and its records however few names it
+  has: 1.1 KB at most beyond its names, as asked for. In a cell with a
+  memory limit that comes out of the room its limit leaves, held during the
+  call and not counted after it, so its neighbours cannot have it refused.
 - Block lists, pipes and `epoll` lists are asked for and not counted, as
   today.
 - A file that is the cell's own needs a longer block list as it grows. In a

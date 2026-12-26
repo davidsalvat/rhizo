@@ -281,6 +281,36 @@ fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
     }
 }
 
+/// So it does in a directory whose few names, or none, do not pay for its
+/// copy: the room its limit leaves does. Also once it was copied itself.
+#[test]
+fn a_reserved_cell_changes_a_small_directory_when_the_kernel_is_short() {
+    for name in [&b"/small"[..], b"/empty"] {
+        for (limit, works) in [(Some((0, 1024)), true), (Some((0, 0)), false)] {
+            let mut w = world(Arch::Aarch64);
+            w.fs.mkdir(None, b"/small").unwrap();
+            w.fs.put_file(b"/small/a", b"").unwrap();
+            w.fs.mkdir(None, b"/empty").unwrap();
+            let copy = w.fs.clone();
+            let _source = core::mem::replace(&mut w.fs, copy);
+            w.poke(A, &[name, b"/new\0"].concat());
+            w.services.room = Some(0);
+            w.frames.metered = limit;
+            w.frames.kernel_limit = limit.map_or(u64::MAX, |(_, frames)| frames * FRAME_SIZE);
+            let got = w.call(34, &[AT_FDCWD, A, 0o700]).0;
+            assert_eq!(got == 0, works, "{limit:?}: {got}");
+            assert_eq!(w.services.aside, None);
+        }
+    }
+    let mut w = world(Arch::Aarch64);
+    w.fs.mkdir(None, b"/empty").unwrap();
+    let _copy = w.fs.clone();
+    w.poke(A, b"/empty/new\0");
+    w.services.room = Some(0);
+    w.frames.metered = Some((0, 1024));
+    assert_eq!(w.call(34, &[AT_FDCWD, A, 0o700]).0, 0, "a source");
+}
+
 /// The block list of a cell's own long file grows within what its memory
 /// limit leaves, whatever others took; without room there, or a limit, the
 /// kernel is asked.
