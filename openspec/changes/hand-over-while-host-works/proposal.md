@@ -40,6 +40,10 @@ must not work long: the documentation of `Host::run` says so. Handing over
 before each stop condition would wake a CPU each time the boot CPU leaves its
 wait.
 
+A cell that sleeps 1 ms at a time and is read at each pass costs somewhat more
+wake-ups than before, 54 to 75 in 50 passes against 28 to 56, as another CPU
+covers its deadline.
+
 ## Impact
 - Spec: `multi-core` (a requirement changed).
 - Code: `kernel/src/cell/host.rs` (`working`, `hand_over`),

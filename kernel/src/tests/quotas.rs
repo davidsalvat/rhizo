@@ -510,16 +510,17 @@ fn a_cell_comes_back_with_more_than_the_rule_allows() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
-/// The MiB that `of` thousandths of `free` MiB are, up to an even number,
+/// The MiB that `of` thousandths of `free` MiB are at least, an even number,
 /// as cells copy memory they share in pages of 2 MiB.
 fn even_mib(free: u64, of: u64) -> alloc::string::String {
-    alloc::format!("{}", (free * of / 1000).next_multiple_of(2))
+    alloc::format!("{}", (free * of).div_ceil(1000).next_multiple_of(2))
 }
 
 /// Spec `cell-hierarchy`, "Copies write what they share": two holders of
 /// half the memory each write 22.5 % of it that they share with a third.
-/// That would leave 5 % with none of them refused; the second is refused
-/// when it copied three times what is left, so a cell of 10 % still runs.
+/// That would leave 5 % at most (sizes are rounded up) with none of them
+/// refused; the second is refused when it copied three times what is left,
+/// long before its 22.5 %, so a cell of 10 % still runs.
 /// The two are a cell and its copy, or two cells of a template.
 fn copies_that_write_what_they_share_leave_memory_free() {
     let before = memory_balance();
@@ -545,7 +546,11 @@ fn copies_that_write_what_they_share_leave_memory_free() {
             });
             let left = free_for_cells() >> 20;
             let ended = host.finished(id).is_some();
-            assert_eq!(ended, n == 1, "holder {n} of {free} MiB, {left} left");
+            assert_eq!(
+                ended,
+                n == 1,
+                "holder {n} of {free} MiB, {left} left, {some} to copy"
+            );
         }
         let new = spawn(&mut host, "ballast", &[b"all", new.as_bytes()]);
         host.run(|h| h.finished(new).is_some());
