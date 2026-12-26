@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(connections_of_a_template_reset_in_its_cells),
     ktest_case!(a_blocked_cell_survives_suspend),
     ktest_case!(forked_servers_in_their_network),
+    ktest_case!(a_fork_of_a_waiting_server_serves),
     ktest_case!(pipes_and_sockets_of_a_fork),
     ktest_case!(a_cell_reaches_the_host, 31),
     ktest_case!(a_silent_connection_outlasts_the_timeout_and_reconnects_at_once),
@@ -757,6 +758,26 @@ fn a_blocked_cell_survives_suspend() {
     assert!(host.wake(pair));
     host.run(|_| false);
     assert_eq!(ended(&host, pair), (Ending::Exit(0), "paired\n".into()));
+}
+
+/// A live cell whose server thread waits in `accept` is forked while its
+/// client thread sleeps: the copy's server waits on the copy's own listener,
+/// so that each client, once its sleep ends, is served by its own.
+fn a_fork_of_a_waiting_server_serves() {
+    let mut host = Host::new();
+    let args: [&[u8]; 5] = [b"pair", b"7305", b"1", b"wait", b"1000"];
+    let pair = spawn(&mut host, "loopback", &args);
+    step_until_waiting(&mut host);
+    let copy = host.fork(pair, 1).expect("fork")[0];
+    let by = crate::cell::now_ns() + 10_000_000_000;
+    host.run_until(by, |h| {
+        [pair, copy].iter().all(|&c| h.finished(c).is_some())
+    });
+    for id in [pair, copy] {
+        assert!(host.finished(id).is_some(), "cell {id} waits for ever");
+        assert_eq!(ended(&host, id), (Ending::Exit(0), "paired\n".into()));
+    }
+    assert_eq!(crate::cell::open_sockets(), 0);
 }
 
 /// A cell whose server thread waits in `accept` is frozen as a template;

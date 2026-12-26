@@ -9,10 +9,11 @@
 //!   echo, print `pinged`;
 //! - `twice PORT`: as `ping PORT 2`, but print `once` and yield after the
 //!   first echo (where a host suspends it), then `twice` after the second;
-//! - `pair PORT N [wait|yield]`: both in one cell, as two threads (each cell has a
+//! - `pair PORT N [wait [MS]|yield]`: both in one cell, as two threads (each cell has a
 //!   loopback network of its own, design D5 of `add-cell-hierarchy`): a
 //!   server thread does `serve PORT N` while the first thread does `ping
-//!   PORT N` (after sleeping an hour with `wait`, until the host wakes it
+//!   PORT N` (after sleeping `MS` milliseconds, an hour without them, with
+//!   `wait`, until the host wakes it
 //!   or a copy finds its sleep expired; with `yield`, yielding after each
 //!   round trip, where a host may suspend it), then print `paired`;
 //! - `pair PORT twice`: the same, the first thread doing `twice PORT`;
@@ -89,7 +90,7 @@ fn pair(port: u16, n: usize, then: Option<&[u8]>, twice_mode: bool) -> i32 {
         "clone",
     );
     if then == Some(b"wait") {
-        sleep_ns(3_600_000_000_000);
+        sleep_ns(arg(5).map_or(3_600_000, number) as u64 * 1_000_000);
     }
     if twice_mode {
         twice(port);
