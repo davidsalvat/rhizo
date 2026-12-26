@@ -431,11 +431,7 @@ fn volumes_wait_for_the_disk_in_order() {
 /// that floods volume `theirs` beside it: that one ends a round before each
 /// of the probe's, so it is at work all along.
 fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
-<<<<<<< HEAD
     have(name, FEW);
-=======
-    create(name, FEW).expect("a new volume");
->>>>>>> w10-one-tag-pool
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let probe = spawn(&mut host, "volume", &[b"probe"]);
