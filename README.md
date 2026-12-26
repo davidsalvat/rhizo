@@ -149,6 +149,13 @@ runs.
   Firecracker restore, because its bytes cross TCP into the VM at about
   80 to 160 MiB/s. Kept in the VM's memory with no file, a suspend takes
   18 to 29 µs.
+- **The same agent in CPython, against Firecracker**
+  ([comparison](docs/comparison.md#the-same-agent-in-cpython)): a cold
+  start until the answer takes **12 and 38 ms** at 16 and 128 MiB of
+  state, 34 and 23 times faster, and a copy **1.9 and 8.0 ms**, 36 and 47
+  times faster. With one to ten instances Rhizo **takes more host memory**
+  (61 against 34 MiB for one, at 16 MiB); with 100 it takes 1.6 to 2.9
+  times less.
 - **On a laptop**, 50 agents of one template with 45 suspended take
   **6.6 MB** together, down from **60 MB** before snapshots referred to the
   pages they share.
