@@ -4,7 +4,8 @@
 //! `spinning`, spins for `N` milliseconds, reading only the clock, and
 //! sleeps an hour. Given `gap N`, it reads the clock for `N` milliseconds
 //! and prints the longest time between two readings, and all those over
-//! 100 µs together, in microseconds: what it waited for the CPU.
+//! 100 µs together, in microseconds: what it waited for the CPU. Given
+//! `loud`, it prints a dot every millisecond for ever, computing between two.
 #![no_std]
 #![no_main]
 
@@ -38,6 +39,13 @@ fn main() -> i32 {
             print(&digits[at..]);
         }
         return 0;
+    }
+    if arg(1) == Some(b"loud") {
+        loop {
+            print(b".");
+            let end = now_ns() + 1_000_000;
+            while now_ns() < end {}
+        }
     }
     if let Some(ms) = arg(2) {
         print(b"spinning\n");

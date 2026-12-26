@@ -303,15 +303,15 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     Ok(())
 }
 
-/// A save goes on while a cell whose output is watched computes: the kernel
-/// ends a run of cells for that output as often as a slice ends, and a
-/// transfer without its part each time stalls.
+/// A save goes on while a cell computes and prints and its output is
+/// watched: the kernel ends a run of cells for new output, so after each
+/// slice of this one, and a transfer without its part in each run stalls.
 fn moves_beside_watched_output(vm: &mut Vm, vmm: Vmm) -> Result {
     let saved = ballast(vm, 0)?;
     done(vm, &Request::Suspend(saved))?;
     let spin = Request::Run(Run {
         image: b"spin".to_vec(),
-        argv: Vec::from([b"spin".to_vec()]),
+        argv: Vec::from([b"spin".to_vec(), b"loud".to_vec()]),
         ..Run::default()
     });
     let (Body::Cell(spinner), _) = done(vm, &spin)? else {
