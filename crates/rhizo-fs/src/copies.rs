@@ -7,6 +7,7 @@
 use super::*;
 use core::any::Any;
 use core::cell::Cell;
+use core::sync::atomic::{Ordering, fence};
 
 /// The file system and open descriptors of one cell: its [`Tables`], shared
 /// with the cell's forks (and with every cell spawned without files) until
@@ -67,7 +68,8 @@ pub struct Copies {
     pub names: u64,
     /// How many of `bytes` the room a memory limit leaves may pay for
     /// without counting them: a longer block list, whose slots count as they
-    /// are used, or 1 KB of a directory in another cell's volume.
+    /// are used, 1 KB of a directory in another cell's volume, or a record
+    /// that [moves](Holders::Lender), as its old place counts for its lender.
     pub list: u64,
     /// How many of `bytes` a memory limit counts, as far as it leaves room,
     /// until nobody else holds what is copied ([`Fs::lend`]).
@@ -172,9 +174,10 @@ impl Fs {
     /// and bytes of tables this cell has not counted against its memory.
     pub fn own_cost(&self) -> (u64, u64) {
         let size = self.tables.size();
-        let copied = match Arc::strong_count(&self.tables) {
-            1 => 0,
-            _ => size + self.tables.volumes_cost(),
+        let copied = match holders(&self.tables) {
+            Holders::Us => 0,
+            Holders::Lender => size_of::<Tables>() as u64 + COUNTS,
+            Holders::Others => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
     }
@@ -238,20 +241,26 @@ impl Fs {
     /// What [`own`](Self::own) needs.
     pub fn own_copies(&self) -> Copies {
         let (bytes, names) = self.own_cost();
+        let rest = bytes.saturating_sub(names);
+        let lent = match Arc::strong_count(&self.tables) {
+            1 => 0, // what it moves counts for its lender
+            _ => rest,
+        };
         Copies {
             bytes,
             names,
-            list: 0,
-            lent: bytes.saturating_sub(names),
+            list: rest - lent,
+            lent,
         }
     }
 
     /// [`own`](Self::own), `paid` bytes of the copy counted as
     /// [`lend`](Self::lend) says.
     pub fn own_lent(&mut self, paid: u64) {
-        let old = Arc::downgrade(&self.tables);
+        // Without a reason to hold on to the old ones they stay in place.
+        let old = (paid > 0).then(|| Arc::downgrade(&self.tables));
         self.own();
-        if paid > 0 {
+        if let Some(old) = old {
             self.lent.get_or_insert_default().held.push((old, paid));
         }
     }
@@ -351,8 +360,41 @@ impl core::ops::DerefMut for Fs {
 }
 
 /// Bytes the copy of a file's record takes besides its block list, or the
-/// old one while the cell that copied it [counts it](Fs::lend).
-const RECORD: u64 = 128;
+/// old one while the cell that copied it [counts it](Fs::lend). As much as
+/// any record or object takes that [moves](Holders::Lender).
+pub(crate) const RECORD: u64 = 128;
+/// Bytes of the counts of an [`Arc`].
+const COUNTS: u64 = 16;
+const _: () = assert!(size_of::<Inode>() as u64 + COUNTS <= RECORD);
+const _: () = assert!(size_of::<io::Object>() as u64 + COUNTS <= RECORD);
+
+/// Who holds something of a cell's files besides the cell.
+#[derive(PartialEq, Eq)]
+enum Holders {
+    /// Nobody: it changes in place.
+    Us,
+    /// Only a cell that [counts](Fs::lend) for it, and has not looked since
+    /// the others let go: [`Arc::make_mut`] moves it to a new allocation
+    /// and leaves the old one to that cell. What it refers to stays.
+    Lender,
+    /// Others who read it: a change copies it.
+    Others,
+}
+
+#[inline(always)]
+fn holders<T>(held: &Arc<T>) -> Holders {
+    if Arc::strong_count(held) > 1 {
+        return Holders::Others;
+    }
+    // A lender took its weak reference before it let go of its strong one,
+    // which was seen above: with this it is seen too. It may go meanwhile,
+    // which asks for a move that is not made.
+    fence(Ordering::Acquire);
+    match Arc::weak_count(held) {
+        0 => Holders::Us,
+        _ => Holders::Lender,
+    }
+}
 
 /// Bytes of a file's block list of `slots` slots.
 fn list(slots: usize) -> u64 {
@@ -406,11 +448,26 @@ impl Tables {
         // Room given is looked at too: others may have let go of a volume's
         // tables since they were asked for, and not of what is in them.
         let own = self.room == u64::MAX
-            || self.owed == 0 && inos.iter().all(|&i| Arc::strong_count(self.record(i)) == 1);
+            || self.owed == 0 && inos.iter().all(|&i| holders(self.record(i)) == Holders::Us);
         match own {
             true => Ok(()),
             false => self.ask_inodes(inos),
         }
+    }
+
+    /// Whether inode `ino` can get a new record: the old one goes, or there
+    /// is room for both.
+    #[inline]
+    pub(crate) fn may_replace(&mut self, ino: Ino) -> Result<()> {
+        if self.room == u64::MAX || holders(self.record(ino)) == Holders::Us {
+            return Ok(());
+        }
+        let record = Copies {
+            bytes: RECORD,
+            list: RECORD,
+            ..Copies::default()
+        };
+        self.ask(record, &[])
     }
 
     /// As [`may_change`](Self::may_change), for file `ino`, about to have
@@ -421,8 +478,9 @@ impl Tables {
         /// (32 KiB).
         const SMALL: usize = 4096;
         let held = self.record(ino);
-        let own = Arc::strong_count(held) == 1;
-        if own && b < SMALL {
+        let held_by = holders(held);
+        let own = held_by != Holders::Others;
+        if held_by == Holders::Us && b < SMALL {
             return Ok(());
         }
         let Node::File(f) = &held.node else {
@@ -432,13 +490,18 @@ impl Tables {
         // A copy has no slots to spare.
         let slots = if own { f.blocks.capacity() } else { copied };
         let grown = if b >= slots { 2 * (b + 1) } else { 0 };
+        let moved = if held_by == Holders::Lender {
+            RECORD
+        } else {
+            0
+        };
         let lent = if own { 0 } else { RECORD + list(copied) };
         let sharing = [(Held::Inode(ino), lent)];
         self.ask(
             Copies {
-                bytes: lent + list(grown),
+                bytes: lent + moved + list(grown),
                 names: 0,
-                list: list(grown),
+                list: moved + list(grown),
                 lent,
             },
             &sharing,
@@ -492,37 +555,42 @@ impl Tables {
     /// is `gone`, and of the pipes `ends` says.
     fn ask_ends(&mut self, gone: impl Fn(Fd) -> bool, ends: impl Fn(usize) -> bool) -> Result<()> {
         let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
-            let o = o.as_ref().filter(|o| Arc::strong_count(o) > 1)?;
+            let o = o.as_ref().filter(|o| holders(o) != Holders::Us)?;
             let changes = match &**o {
                 io::Object::Epoll(list) => list.iter().any(|e| gone(e.fd)),
                 _ => ends(i),
             };
-            changes.then(|| (Held::Object(i as u32), o.size()))
+            changes.then_some(i as u32)
         };
-        let sharing: Vec<_> = (self.objects.iter().enumerate())
+        let objects: Vec<_> = (self.objects.iter().enumerate())
             .filter_map(copied)
             .collect();
-        self.ask_objects(&sharing)
+        self.ask_objects(&objects)
     }
 
-    fn ask_objects(&mut self, sharing: &[(Held, u64)]) -> Result<()> {
-        let bytes = sharing.iter().map(|(_, bytes)| bytes).sum();
-        let copies = Copies {
-            bytes,
-            lent: bytes,
-            ..Copies::default()
-        };
-        self.ask(copies, sharing)
+    fn ask_objects(&mut self, objects: &[u32]) -> Result<()> {
+        let mut c = Copies::default();
+        let mut sharing = Vec::new();
+        for &i in objects {
+            let Some(o) = &self.objects[i as usize] else {
+                continue;
+            };
+            match holders(o) {
+                Holders::Others => {
+                    sharing.push((Held::Object(i), o.size()));
+                    (c.bytes, c.lent) = (c.bytes + o.size(), c.lent + o.size());
+                }
+                _ => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
+            }
+        }
+        self.ask(c, &sharing)
     }
 
     /// As [`may_change`](Self::may_change), for object `i`.
     #[inline]
     pub(crate) fn may_change_object(&mut self, i: u32) -> Result<()> {
         match &self.objects[i as usize] {
-            Some(o) if Arc::strong_count(o) > 1 => {
-                let sharing = [(Held::Object(i), o.size())];
-                self.ask_objects(&sharing)
-            }
+            Some(o) if holders(o) != Holders::Us => self.ask_objects(&[i]),
             _ => Ok(()),
         }
     }
@@ -552,10 +620,15 @@ impl Tables {
             // copy while others hold the old one.
             let names = names.min(self.owed - c.names);
             c.names += names;
-            if Arc::strong_count(held) > 1 && bytes > 0 {
-                let lent = bytes.saturating_sub(names);
-                sharing.push((Held::Inode(ino), lent));
-                (c.bytes, c.lent) = (c.bytes + bytes, c.lent + lent);
+            match holders(held) {
+                Holders::Us => {}
+                Holders::Lender => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
+                Holders::Others if bytes == 0 => {}
+                Holders::Others => {
+                    let lent = bytes.saturating_sub(names);
+                    sharing.push((Held::Inode(ino), lent));
+                    (c.bytes, c.lent) = (c.bytes + bytes, c.lent + lent);
+                }
             }
         }
         self.ask(c, &sharing)

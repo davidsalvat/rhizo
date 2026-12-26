@@ -1084,6 +1084,7 @@ impl Tables {
             return Err(Error::IsDir);
         }
         if flags.truncate && flags.write {
+            self.may_replace(ino)?;
             let Inode { links, node } = self.inode(ino);
             match node {
                 Node::File(_) => {

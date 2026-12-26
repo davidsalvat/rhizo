@@ -304,6 +304,81 @@ fn what_a_cell_lends_covers_what_it_took() {
     assert!(lent <= 3 * took, "{lent} for {took}");
 }
 
+/// What a cell copied while others held it, and still points to, moves when
+/// the other changes it, though nobody else reads it: the tables, a long
+/// file, a pipe, and a thousand directories, all or some of whose names it
+/// counted before. They ask for no less than they then take, and only once.
+#[test]
+fn what_a_lender_points_to_is_asked_for_too() {
+    const DIRS: usize = 1000;
+    type Change<'a> = &'a dyn Fn(&mut Fs, usize) -> Result<()>;
+    let add: Change<'_> = &|fs, i| match i {
+        DIRS => fs.write(3, b"x", Some(0)).map(drop),
+        i if i > DIRS => fs.write_pipe(5, b"x").map(drop),
+        _ => fs.write_file(format!("/{i}/x").as_bytes(), b""),
+    };
+    let empty: Change<'_> = &|fs, i| match i {
+        DIRS => fs.write_file(b"/long", b""),
+        i if i > DIRS => fs.read_pipe(4, 1, &mut |_| true).map(drop),
+        _ => fs.unlink(None, format!("/{i}/y").as_bytes(), false),
+    };
+    for change in [add, empty] {
+        let mut source = Fs::new();
+        for i in 0..DIRS {
+            source.mkdir(None, format!("/{i}").as_bytes()).unwrap();
+            let y = format!("/{i}/y");
+            source.write_file(y.as_bytes(), b"").unwrap();
+        }
+        source.put_file(b"/long", &vec![1; 1000 * BLOCK]).unwrap();
+        let write = OpenFlags {
+            write: true,
+            ..OpenFlags::default()
+        };
+        source.open(None, b"/long", write, 1).unwrap();
+        source.pipe(false, false).unwrap();
+        source.write_pipe(5, b"y").unwrap();
+        let mut copy = source.clone();
+        source.own_lent(source.own_copies().lent);
+        // Each once, and what they took beyond what was asked and counted:
+        // the cell's own lists as they grow, which nobody shares.
+        const LISTS: i64 = 40 << 10;
+        let all = |fs: &mut Fs, alone: bool| {
+            let mut paid = 0;
+            let (_, took) = takes(|| {
+                for i in 0..DIRS + 2 {
+                    let before = fs.charged();
+                    assert_eq!(change(fs, i), Err(Error::NoMemory), "{i}");
+                    let asked = fs.copies();
+                    assert!(asked.bytes <= asked.names + asked.list + asked.lent);
+                    assert!(!alone || asked.lent == 0, "{i}: nobody else reads it");
+                    fs.grant();
+                    fs.lend(asked.lent);
+                    change(fs, i).unwrap();
+                    fs.end_grant();
+                    let _ = fs.end_lend();
+                    paid += asked.bytes + fs.charged().saturating_sub(before);
+                }
+            });
+            assert!(took <= paid as i64 + LISTS, "{took} of {paid}");
+        };
+        all(&mut source, false);
+        let asked = copy.own_copies();
+        let (took, _) = takes(|| copy.own_lent(asked.lent));
+        assert!(asked.lent == 0 && took as u64 <= asked.bytes, "{took}");
+        all(&mut copy, true);
+        // Its own from now on: at most names are left to count.
+        let (_, took) = takes(|| {
+            for i in 0..DIRS + 2 {
+                if change(&mut copy, i) == Err(Error::NoMemory) {
+                    let asked = copy.copies();
+                    assert_eq!(asked.bytes, 0, "{i}: {asked:?}");
+                }
+            }
+        });
+        assert!(took <= LISTS, "{took}");
+    }
+}
+
 /// A volume's lock is let go between what a change asks for and its next
 /// try: the tables it asked for may be nobody else's by then. Their memory
 /// does not pay for a directory other copies still hold, which it asks for.
