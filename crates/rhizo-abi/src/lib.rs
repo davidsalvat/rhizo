@@ -1601,23 +1601,18 @@ impl Abi {
         end_call(cell, result, was_cut)
     }
 
-    /// Called before `cell` is suspended or becomes a template: a memory call
-    /// cut half way is made again from its start (design D2 of
-    /// `bound-long-calls`). Returns whether there was one. The caller drops
-    /// the cell's translations.
+    /// Called before `cell` is suspended or becomes a template: its memory
+    /// call cut half way, if any, is made again from its start, and what the
+    /// call mapped goes (design D2 of `bound-long-calls`).
     pub fn undo_cut<F: EntryFormat>(
         &self,
         cell: &mut Cell,
         mem: &mut impl PhysicalMemory,
         tlb: &mut impl Tlb,
         frames: &mut impl Frames,
-    ) -> bool {
-        let cut = cell.threads.open != 0;
-        if cut {
-            let pt = PageTable::<F>::from_root(cell.root);
-            undo_cut(cell, self.arch, &pt, mem, tlb, frames);
-        }
-        cut
+    ) {
+        let pt = PageTable::<F>::from_root(cell.root);
+        undo_cut(cell, self.arch, &pt, mem, tlb, frames);
     }
 
     /// The first time a `getrandom` is cut in this cell, or goes on: any

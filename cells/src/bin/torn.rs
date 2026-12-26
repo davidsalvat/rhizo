@@ -3,11 +3,20 @@
 //! the other maps the same 8 MiB anew. Whichever comes first, none of the
 //! new memory is there afterwards, or all of it. Goes on until the host ends
 //! it, or prints `torn` and exits with 1.
+//! `over`: one maps the 8 MiB anew over itself, maps and unmaps others, grows
+//! its heap and changes permissions, while the other reads: it never meets a
+//! hole, and new memory is all zero.
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use rhizo_cells::{check, nr, print, spawn_thread, syscall, yield_now};
+use rhizo_cells::{arg, check, nr, print, spawn_thread, syscall, yield_now};
+
+const MPROTECT: usize = if cfg!(target_arch = "x86_64") {
+    10
+} else {
+    226
+};
 
 const LEN: usize = 8 << 20;
 const PART: usize = 2 << 20;
@@ -49,6 +58,49 @@ extern "C" fn mapper(_: usize) -> usize {
     0
 }
 
+extern "C" fn reader(_: usize) -> usize {
+    let at = RANGE.load(Ordering::Relaxed);
+    loop {
+        for i in (0..LEN).step_by(4096) {
+            // SAFETY: the range is always mapped, or a fault waits until it is.
+            let byte = unsafe { ((at + i) as *const u8).read_volatile() };
+            check(byte <= 1, "read");
+        }
+    }
+}
+
+/// Checks that the 8 MiB at `at` are zero, then writes in each page.
+fn fresh(at: usize) {
+    for i in (0..LEN).step_by(4096) {
+        let page = (at + i) as *mut u8;
+        // SAFETY: mapped, readable and writable, and nobody else writes there.
+        unsafe {
+            check(page.read_volatile() == 0, "not fresh");
+            page.write_volatile(1);
+        }
+    }
+}
+
+/// `over`.
+fn over(at: usize) -> i32 {
+    let brk = |to: usize| syscall(nr::BRK, [to, 0, 0, 0, 0, 0]) as usize;
+    let heap = brk(0).next_multiple_of(4096);
+    loop {
+        map(at, LEN, 3, 0x10);
+        fresh(at);
+        for prot in [1, 7, 3] {
+            let r = syscall(MPROTECT, [at, LEN, prot, 0, 0, 0]);
+            check(r == 0, "mprotect");
+        }
+        let other = map(0, LEN, 3, 0);
+        fresh(other);
+        unmap(other);
+        check(brk(heap + LEN) == heap + LEN, "brk");
+        fresh(heap);
+        check(brk(heap) == heap, "brk");
+    }
+}
+
 /// Whether the kernel can write at `at`.
 fn mapped(at: usize) -> bool {
     syscall(nr::CLOCK_GETTIME, [1, at, 0, 0, 0, 0]) == 0
@@ -59,6 +111,11 @@ fn main() -> i32 {
     let at = map(0, LEN + PART, 0, 0).next_multiple_of(PART);
     RANGE.store(at, Ordering::Relaxed);
     let stack = core::ptr::addr_of_mut!(OTHER) as usize + STACK;
+    if arg(1).is_some() {
+        map(at, LEN, 3, 0x10);
+        check(spawn_thread(reader, 0, stack, 0, &TID) > 0, "clone");
+        return over(at);
+    }
     check(spawn_thread(mapper, 0, stack, 0, &TID) > 0, "clone");
     for round in 1.. {
         // What the last round left, then half a large page at a time: small

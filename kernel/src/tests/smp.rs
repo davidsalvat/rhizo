@@ -30,6 +30,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
     ktest_case!(a_cut_unmapping_is_whole_for_other_threads),
+    ktest_case!(cut_mappings_are_whole_for_other_threads),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -650,11 +651,24 @@ fn long_calls_and_the_host_that_waits() {
 /// behind a cut unmapping" and "A cell saved in the middle"). With one CPU
 /// the unmapping goes on before the other thread and the host come to run.
 fn a_cut_unmapping_is_whole_for_other_threads() {
+    cut_calls_are_whole(&[]);
+}
+
+/// The same with `mmap`, `brk` and `mprotect`: a thread reads memory another
+/// maps anew over itself and changes the permissions of, and never meets a
+/// hole; new memory is whole and zero, also when the cell is saved half way.
+fn cut_mappings_are_whole_for_other_threads() {
+    cut_calls_are_whole(&[b"over"]);
+}
+
+/// Runs `torn` with `args` while the host asks for it, until its calls were
+/// often enough found cut.
+fn cut_calls_are_whole(args: &[&[u8]]) {
     let alone = crate::smp::count() == 1;
     let until = now_ns() + 10_000_000_000;
     let mut host = Host::new();
     host.look_every(Some(200_000));
-    let mut id = spawn(&mut host, "torn", &[]);
+    let mut id = spawn(&mut host, "torn", args);
     let (mut asks, mut cut) = (0u32, 0);
     host.run(|h| {
         asks += 1;
