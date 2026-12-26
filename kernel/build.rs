@@ -18,6 +18,7 @@ const OPTIONAL: [&str; 7] = [
 const TEST_ONLY: [&str; 22] = [
     "big",
     "cpuview",
+    "devices",
     "distro-files",
     "exec",
     "exec_wc",

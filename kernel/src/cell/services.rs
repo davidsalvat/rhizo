@@ -145,7 +145,7 @@ impl Services for KernelServices<'_> {
     }
 
     fn wanted(&mut self, cell: u32) -> bool {
-        let taken = TAKEN[crate::arch::cpu::index()].load(Ordering::Relaxed);
+        let taken = taken(crate::arch::cpu::index());
         claimed(cell) || now_ns().saturating_sub(taken) >= rhizo_sched::SLICE_NS
     }
 

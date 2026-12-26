@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(forked_cells_have_their_own_files),
     ktest_case!(template_files_are_inherited),
     ktest_case!(file_data_takes_its_own_size),
+    ktest_case!(device_files_are_as_on_linux),
 ];
 
 /// A real program using files through glibc prints what it prints on Linux,
@@ -18,6 +19,11 @@ pub(super) const ALL: &[TestCase] = &[
 fn files_behave_as_on_linux_and_return_memory() {
     assert_no_leak("libc_files");
     assert_no_leak("diary");
+}
+
+/// Spec `files`, "Device files": in `/dev` of a cell given no files.
+fn device_files_are_as_on_linux() {
+    assert_no_leak("devices");
 }
 
 fn files_are_private_to_each_cell() {
