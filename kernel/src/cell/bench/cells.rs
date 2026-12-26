@@ -1420,14 +1420,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     // parts, summed over the cells (profile asked by the coordinator).
     // Room per cell: the probe's tight limit (unshare fails, every cell
     // ends), then 256 KiB, for the copies of what it shares (kept).
-    for (mids, leaves, publish, per) in [
-        (8u32, 124u32, false, each),
-        (MIDS, LEAVES, false, each),
-        (8, 124, false, 256 << 10),
-        (8, 1015, false, 256 << 10),
-        (8, 124, true, 256 << 10),
-        (8, 1015, true, 256 << 10),
-    ] {
+    for (mids, leaves, publish, per) in [(8u32, 124u32, false, each), (MIDS, LEAVES, false, each)] {
         room.set(per);
         let n = mids * (leaves + 1);
         if publish && !host.is_published(template) {
@@ -1460,7 +1453,8 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 "rhizo-probe-tree promote n={n} published={publish} room={per} end_ns={} kept={kept} live={live} cells={} ended={} \
                  tree_end_ns={} admit_ns={} subtree_ns={} sync_ns={} public_ns={} take_ns={} \
                  unshare_live_ns={} requeue_ns={} end_node_ns={} refused={} unshare_failed={} \
-                 later_tree_end_ns={} retain_ns={} sync_up_ns={} most_ends={} gone_loop_ns={} later_iters_ns={} tail_ns={}",
+                 later_tree_end_ns={} retain_ns={} sync_up_ns={} most_ends={} gone_loop_ns={} later_iters_ns={} tail_ns={} \
+                 later_pre_ns={} later_mid_ns={} later_count={} first_iter_ns={}",
                 ns(t0, t1),
                 v[9],
                 v[10],
@@ -1481,7 +1475,11 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 v[16],
                 v[17],
                 v[18],
-                v[19]
+                v[19],
+                v[20],
+                v[21],
+                v[22],
+                v[23]
             );
         } else {
             let _ = writeln!(out, "rhizo-probe-tree promote n={n} refused");

@@ -776,6 +776,7 @@ impl Host {
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
             let now = super::budgets::clock();
             let t = clk();
+            p[20].fetch_add(t - t_iter, Relaxed);
             let Ok(ended) = self.tree_mut(|t| t.end(id, now, &mut fresh_domain)) else {
                 continue;
             };
@@ -813,7 +814,8 @@ impl Host {
                     !gone
                 });
             }
-            p[14].fetch_add(clk() - t_retain, Relaxed);
+            let t_mid = clk();
+            p[14].fetch_add(t_mid - t_retain, Relaxed);
             if used > 0 && parent != HOST && !module {
                 self.tree_mut(|t| t.spend(parent, used));
             }
@@ -871,10 +873,16 @@ impl Host {
             }
             // Its parent got its reservation back, less promoted ones.
             let t = clk();
+            if !first {
+                p[21].fetch_add(t - t_mid, Relaxed);
+                p[22].fetch_add(1, Relaxed);
+            }
             let more = self.sync_up(parent);
             memory::RESERVE.add(more);
             p[15].fetch_add(clk() - t, Relaxed);
-            if !first {
+            if first {
+                p[23].fetch_add(clk() - t_iter, Relaxed);
+            } else {
                 p[18].fetch_add(clk() - t_iter, Relaxed);
             }
             first = false;
