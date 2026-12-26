@@ -139,13 +139,16 @@ runs.
   13 µs), against about **880 µs** when every page was copied, and
   resumes eagerly in about **3 µs**, against about **590 µs**. A second
   suspend after one request holds **6.5 KB** beside its frames.
-- **A diff saved as a file** after one request is **38 KiB** with 16 MiB
-  of state and **40 KiB** with 128 MiB, against **523 KiB** and
-  **1.2 MiB** for Firecracker's diff snapshot, measured in the same run
-  ([comparison](docs/comparison.md)). The request changes one byte of the
-  agent's state, so the diff holds the few 4 KiB pages it wrote and the
-  file's records; it was 2.7 MiB while a write dirtied the whole 2 MiB
-  page around it.
+- **Against Firecracker, through files on the host** (the same work on
+  both sides, [comparison](docs/comparison.md)): a diff after one request
+  reaches a file in **1.1 to 1.2 ms**, 4 to 22 times faster than
+  Firecracker's diff snapshot, and is **38 to 40 KiB** against **1.0 to
+  1.3 MiB**; a whole save is 2.5 to 18 times faster (Firecracker writes
+  the VM's 512 MiB). **Loading a whole file loses**: 108 and 855 ms until
+  the answer at 16 and 128 MiB of state, 2.1 to 2.6 times slower than a
+  Firecracker restore, because its bytes cross TCP into the VM at about
+  80 to 160 MiB/s. Kept in the VM's memory with no file, a suspend takes
+  18 to 29 µs.
 - **On a laptop**, 50 agents of one template with 45 suspended take
   **6.6 MB** together, down from **60 MB** before snapshots referred to the
   pages they share.
