@@ -166,7 +166,7 @@ pub(super) fn start(
             let log = of.log.as_ref();
             let record = log.map(|log| Record::new(log, of.root, cell, &host));
             let most = of.memory;
-            spawn(Box::new(move || transfer.save(&listener, record, most)))?;
+            spawn(Box::new(move || transfer.save(listener, record, most)))?;
             to.ask(&of, asked, host, running)
         }
     }
@@ -422,12 +422,12 @@ impl Moving {
     /// kernel's reply, or `None` if the client or the VM is gone.
     fn save(
         mut self,
-        listener: &Transfer,
+        listener: Transfer,
         record: Option<Record>,
         most: u64,
     ) -> Result<Option<Frame>, Failed> {
         let failed = |why: &str| Err((Error::Failed, why.into()));
-        let taken = match self.watched.connection(listener) {
+        let taken = match self.watched.connection(&listener) {
             None => Ok(()),
             Some(_) if !record.is_none_or(|r| r.written()) => {
                 let why = "the audit log did not take the record";
@@ -441,6 +441,7 @@ impl Moving {
                 _ => Ok(()),
             },
         };
+        drop(listener);
         // Its connection is closed: the kernel, which waits for that,
         // replies.
         let Some(reply) = self.replied() else {
