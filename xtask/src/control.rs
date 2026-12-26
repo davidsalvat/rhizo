@@ -12,6 +12,8 @@
 //! process reads the VMM's standard output. The secret is kept in memory
 //! only, and its line never reaches the console text.
 
+mod ports;
+
 use crate::bench::{Metric, summarize};
 use crate::report::Failure;
 use crate::vmm::{self, Accel, Guest, RunOptions, Vmm};
@@ -531,6 +533,12 @@ impl Vm {
         self.hello(vmm, VSOCK_TIMEOUT, "on its vsock")
     }
 
+    /// Whether the frames take the vsock: the kernel gave its secret, and
+    /// admitted the connection that presented it.
+    pub fn over_vsock(&self) -> bool {
+        self.tx.is_none()
+    }
+
     /// Connects to the kernel's vsock again, however long it takes, once
     /// [`Event::Disconnected`] gave `events`.
     pub fn reconnect(&self, events: SyncSender<Event>) {
@@ -750,6 +758,14 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     }
     samples.extend(first_outputs(&mut vm)?);
     samples.extend(serial_probes(&mut vm)?);
+    let mut waits = Vec::new();
+    for _ in 0..WAIT_ROUNDS {
+        waits.extend(ports::longest_wait(&mut vm)?);
+    }
+    if !waits.is_empty() {
+        samples.push(("control.loud_port_wait_us", waits));
+        samples.extend(ports::speeds(&mut vm)?);
+    }
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
     if cpython {
         let [turn, channel, agent] = chat_turns(&mut vm, vmm, false)?;
@@ -778,6 +794,8 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
         .map(|(name, values)| {
             let unit = if name.ends_with("_ns_per_byte") {
                 "ns"
+            } else if name.ends_with("_mib_s") {
+                "MiB/s"
             } else {
                 "us"
             };
@@ -794,6 +812,9 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     }
     Ok(metrics)
 }
+
+/// Seconds a cell computes beside a busy published port.
+const WAIT_ROUNDS: usize = 5;
 
 /// Cells started per boot and timed to their first output.
 const FIRST_OUTPUT_ROUNDS: usize = 20;
@@ -3851,6 +3872,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
     no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    ports::share_the_way(vmm, accel, kernel).map_err(|why| {
+        Failure::new("control", "connections to cells' ports share the channel")
+            .expected("every byte in its place, a third of a loud cell's for another, and replies")
+            .actual(why)
+            .hint("`Server::flush` in `kernel/src/control.rs` and `kernel/src/cell/inbound.rs`")
+            .reproduce(reproduce)
+            .into_error()
+    })?;
     let state = target_dir()
         .join("xtask-test")
         .join(arch::current().id())
@@ -5002,6 +5031,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the revocations",
             &format!("a `revoked` line with `grant {spare}`"),
         )?;
+        ports::through_rhizo(&rhizo_run, &must, &state)?;
         broker_key(&must, &state)?;
         accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels

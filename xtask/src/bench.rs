@@ -24,7 +24,9 @@ const DETERMINISTIC: [&str; 4] = [
 ];
 
 /// Metrics for which higher is better (every other metric: lower is).
-const HIGHER_IS_BETTER: [&str; 4] = [
+const HIGHER_IS_BETTER: [&str; 6] = [
+    "control.published_down_mib_s",
+    "control.published_up_mib_s",
     "density.cells",
     "density.ops_per_s",
     "density.oom_cells",
