@@ -172,6 +172,19 @@ struct CopyFrames<'a> {
 }
 
 impl CopyFrames<'_> {
+    /// Frames for a copy of `size`: for a cell without a memory limit, under
+    /// the rule for such cells by what it copied, whatever else it holds.
+    #[inline(always)]
+    fn copy(&mut self, size: PageSize) -> Option<u64> {
+        let copied = match self.meter.limit() < Quota::NONE.frames() {
+            true => 0,
+            false => self.meter.copied() + size.bytes() / FRAME_SIZE,
+        };
+        let phys = KernelFrames.alloc_unlimited(size, copied)?;
+        self.meter.set_copied(copied);
+        Some(phys)
+    }
+
     /// Whether the page written is the page cache's.
     #[cold]
     #[inline(never)]
@@ -188,12 +201,12 @@ impl Frames for CopyFrames<'_> {
         if self.meter.is_full() && self.copies_kept() {
             return None;
         }
-        KernelFrames.alloc()
+        self.copy(PageSize::Small)
     }
 
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
-        KernelFrames.alloc_large()
+        self.copy(PageSize::Large)
     }
 
     /// A 4 KiB frame given back here is a table ([`alloc_table`]), which
@@ -215,6 +228,9 @@ impl Frames for CopyFrames<'_> {
             if freed.is_none() {
                 meter.set_used(meter.used() + 1);
             }
+            // The copy of a page the kernel keeps counts there instead.
+            let less = freed.unwrap_or(1);
+            meter.set_copied(meter.copied().saturating_sub(less));
         });
     }
 
@@ -233,8 +249,10 @@ impl Frames for CopyFrames<'_> {
 
     fn free_run(&mut self, phys: u64, count: u64) {
         let meter = self.meter;
-        KernelFrames.release_run(phys, count, |counted, _| {
-            meter.set_used(meter.used() + count - counted);
+        KernelFrames.release_run(phys, count, |counted, freed| {
+            let kept = count - counted;
+            meter.set_used(meter.used() + kept);
+            meter.set_copied(meter.copied().saturating_sub(kept + freed));
         });
     }
 

@@ -569,6 +569,11 @@ impl Host {
             };
             children.push(child);
         }
+        if siblings {
+            // The host's fork: a cell must not clear its count by asking
+            // for a copy of itself, even one that is refused.
+            parent.frames.set_copied(0);
+        }
         parent.cell.quota.memory = memory;
         // The parent lost write access to everything it shares: drop what its
         // TLB still caches (on other CPUs, when it next runs there).
