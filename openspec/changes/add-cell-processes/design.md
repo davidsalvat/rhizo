@@ -715,7 +715,7 @@ open there.
   - `proc.shell_us`: `bash -c 'true | true'` from a warm shell, where `bash` is
     packed.
 - `execve` alone, before there is a `fork`, is timed by `proc.exec_us`: a static
-  program that starts itself again in its own place, 100 times over, per time.
+  program that starts itself again in its own place, 10 times over, per time.
 
 ## D15. Workloads checked against Linux
 

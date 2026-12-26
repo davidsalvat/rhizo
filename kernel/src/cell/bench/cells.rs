@@ -978,7 +978,8 @@ pub(super) fn signals() -> [u64; 2] {
 
 /// Robust figure of an `execve` (design D14 of `add-cell-processes`): a
 /// static glibc program that starts itself again in its own place, from its
-/// file, until it does it again, over 100.
+/// file, until it does it again, over 10 (18 ms each where the emulator has to
+/// translate the program anew, and the whole kernel has 60 s).
 pub(super) fn execs() -> u64 {
     let mut host = Host::new();
     let image = test_image("replace");
@@ -996,8 +997,8 @@ pub(super) fn execs() -> u64 {
         assert_eq!(ended, Some(Ending::Exit(7)));
         took
     };
-    let mut samples: Vec<u64> = (0..3 * ROUNDS)
-        .map(|_| run(b"101").saturating_sub(run(b"1")) / 100)
+    let mut samples: Vec<u64> = (0..ROUNDS)
+        .map(|_| run(b"11").saturating_sub(run(b"1")) / 10)
         .collect();
     robust(&mut samples)
 }
