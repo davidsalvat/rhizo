@@ -15,6 +15,7 @@ jobs:
         what: [ktest, ktest-node, ktest-packages]
     env:
       RHIZO_NODE: "1"
+      RHIZO_JOBS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
