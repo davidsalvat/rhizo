@@ -2,44 +2,91 @@
 
 ## ADDED Requirements
 
+### Requirement: Starting a program in place
+`execve`, and `execveat` with `AT_FDCWD` or an empty path and
+`AT_EMPTY_PATH`, SHALL replace the calling cell's program with one from
+its files: an ELF file with its interpreter, or a `#!` script with one
+interpreter line. The call SHALL need no permission. The cell SHALL keep
+its number, the descriptors not marked close-on-exec, its signal mask,
+pending and ignored signals and timer; handlers SHALL return to default.
+
+#### Scenario: Script
+- **WHEN** a cell runs `execve` of an executable `#!/bin/sh` script in its files with two arguments
+- **THEN** the shell runs the script with those arguments, and the cell keeps its number
+
+#### Scenario: Several threads
+- **WHEN** one of the four threads of a cell calls `execve` with success
+- **THEN** the other three end and the new program runs with one thread
+
+### Requirement: Nothing of the old program is left
+A program started by `execve` SHALL find its registers, vector and x87 state,
+flags and thread pointer as in a new cell, and no address SHALL read what the
+old program had there. The cell SHALL keep its handles, limits, egress and the
+mark that it may hold a secret.
+
+#### Scenario: Registers
+- **WHEN** a program fills every register it can set and starts another that prints them first thing
+- **THEN** the second prints what it prints as the first program of a cell
+
+#### Scenario: Same address, other bytes
+- **WHEN** a program reads an address and starts another whose file has other bytes there
+- **THEN** the second reads its own bytes, on every CPU it runs on
+
+### Requirement: A failed start changes nothing
+An `execve` that fails SHALL return its error with the old program whole
+and going on, all its threads and descriptors included.
+
+#### Scenario: Missing program
+- **WHEN** a cell calls `execve` of a path that does not exist
+- **THEN** the call returns `ENOENT` and the program goes on
+
+#### Scenario: No memory for the new program
+- **WHEN** a cell near its memory limit calls `execve` of a program that does not fit beside it
+- **THEN** the call returns `ENOMEM`, the old program goes on, and the cell holds what it held before
+
+### Requirement: Loading gives the CPU back
+`execve` SHALL load a program in pieces, and give the CPU back between two
+when the cell's slice is over or the host waits for the cell. A suspend or
+a copy in the middle SHALL find the old program, whose call starts again.
+
+#### Scenario: A large program next to another cell
+- **WHEN** a cell starts a program that takes several slices to load, on one CPU with another cell that wants to run
+- **THEN** the other cell runs before the load is over
+
+### Requirement: Closing descriptor ranges
+`close_range` SHALL close the caller's descriptors in a range, or mark
+them close-on-exec with `CLOSE_RANGE_CLOEXEC`, as on Linux.
+
+#### Scenario: A range closed
+- **WHEN** a program that holds descriptors 3 to 50 calls `close_range(3, ~0U, 0)`
+- **THEN** only descriptors 0 to 2 are open
+
 ### Requirement: Process children
 In a cell allowed processes, `fork`, `vfork`, `clone` without `CLONE_VM`
-and `clone3` with the same flags SHALL make a child cell in the caller's
-domain: a copy-on-write copy holding only the calling thread, whose
+and `clone3` with the same flags SHALL make a process of the caller's
+crew: a copy-on-write copy holding only the calling thread, whose
 identifier is the child's number, which the parent receives and the
-child reads 0. `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`,
+child reads as 0. `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`,
 `CLONE_PARENT_SETTID`, `CLONE_SETTLS`, a stack and the exit signal SHALL
-behave as on Linux.
+behave as on Linux. A signal with a handler SHALL NOT interrupt the call.
 
 #### Scenario: Fork
 - **WHEN** a C program forks, the child writes to a variable and exits with 3, and the parent waits for it and prints the variable and the status
 - **THEN** it prints what it prints on Linux: the parent's value and status 3
 
+#### Scenario: A signal during a fork
+- **WHEN** a process with a `SIGALRM` handler and a timer that fires all the time forks 100 times
+- **THEN** every call returns a child's number, none returns `EINTR`, and 100 children are reaped
+
 ### Requirement: vfork as a copy
 `vfork`, and `clone` with `CLONE_VM | CLONE_VFORK`, SHALL make the same
 copy as `fork`, and the parent's calling thread SHALL wait until the
-child calls `execve` or ends. The child's writes before then SHALL stay
-in the child.
+child calls `execve` with success or ends. The child's writes before then
+SHALL stay in the child.
 
 #### Scenario: posix_spawn
 - **WHEN** a static glibc program calls `posix_spawn` of a program that prints its arguments, and waits for it
 - **THEN** the child's output appears, `posix_spawn` returned 0 and the status is the child's
-
-### Requirement: Starting a program in place
-`execve` SHALL replace the calling cell's program with one from its
-files (an ELF file with its interpreter, or a `#!` script with one
-interpreter line), keeping its number, parent, descriptors not marked
-close-on-exec, signal mask, pending signals, ignored signals and timer;
-other threads SHALL end and handlers return to default. On failure the
-call SHALL return the error and the old program go on.
-
-#### Scenario: Script
-- **WHEN** a process runs `execve` of an executable `#!/bin/sh` script in its files with two arguments
-- **THEN** the shell runs the script with those arguments, and the process keeps its number
-
-#### Scenario: Missing program
-- **WHEN** a process calls `execve` of a path that does not exist
-- **THEN** the call returns `ENOENT` and the process goes on
 
 ### Requirement: Waiting for children
 `wait4` SHALL wait for the end of a process child (a given one, any, or
@@ -53,8 +100,8 @@ and not at all when the parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`.
 - **THEN** `WIFSIGNALED` holds with `WTERMSIG` 15, and a second `wait4` returns `ECHILD`
 
 ### Requirement: Exit signal
-When a process child ends, its parent SHALL receive the child's exit
-signal (`SIGCHLD` for `fork`), and a parent's thread waiting in `wait4`
+When a process ends, its parent SHALL receive the exit signal it was made
+with (`SIGCHLD` for `fork`), and a parent's thread waiting in `wait4`
 SHALL be woken.
 
 #### Scenario: SIGCHLD handler
@@ -62,30 +109,39 @@ SHALL be woken.
 - **THEN** the handler runs, the sleep returns `EINTR`, and `wait4` with `WNOHANG` returns the child
 
 ### Requirement: Parents of processes
-`getppid` SHALL return the parent's number for a process and 0 for a
-root. A process whose parent ends SHALL become a child of its family
-root, which reaps it; the end of a family root SHALL end every process
-of its family.
+`getppid` SHALL return the parent's number for a process and 0 for any
+other cell. When a process ends, the crew's lead SHALL become the parent
+of its children, live or ended, in the same step, whatever their number.
+The end of the lead SHALL end every process of its crew.
 
 #### Scenario: Orphan
-- **WHEN** a shell started as a family root runs `sh -c 'sleep 1 & echo $!'` and the inner shell exits
-- **THEN** `sleep` keeps running, its `getppid` is the family root's number, and the root's `wait4` reaps it
+- **WHEN** a shell started as a lead runs `sh -c 'sleep 1 & echo $!'` and the inner shell exits
+- **THEN** `sleep` keeps running, its `getppid` is the lead's number, and the lead's `wait4` reaps it
+
+#### Scenario: Orphans of a full crew
+- **WHEN** a crew holds as many processes as its limit allows and one with children ends
+- **THEN** each of its children has the lead as parent and is reported to it once
 
 ### Requirement: Process groups and sessions
 `setpgid`, `getpgid`, `getpgrp`, `setsid` and `getsid` SHALL behave as
-on Linux among the processes of one family, `kill` and `wait4` SHALL
-accept 0 and negative numbers for groups, and no descriptor SHALL be a
-controlling terminal: `TIOCGPGRP`, `TIOCSPGRP` and `TIOCSCTTY` SHALL
-return `ENOTTY`.
+on Linux among the processes of one crew, `wait4` SHALL accept 0 and
+negative numbers for groups, and no descriptor SHALL be a controlling
+terminal: `TIOCGPGRP`, `TIOCSPGRP` and `TIOCSCTTY` SHALL return `ENOTTY`.
 
 #### Scenario: Group kill
 - **WHEN** a process puts two children in a new group with `setpgid` and calls `kill(-pgid, SIGTERM)`
 - **THEN** both children end by `SIGTERM` and the caller does not
 
-### Requirement: Closing descriptor ranges
-`close_range` SHALL close the caller's descriptors in a range, or mark
-them close-on-exec with `CLOSE_RANGE_CLOEXEC`, as on Linux.
+### Requirement: Signals within a crew
+Any process of a crew, its lead included, SHALL be able to signal any
+other by number. In a crew, `kill` SHALL reach with 0 the caller's group,
+with `-pgid` that group of the crew, and with -1 every process of the
+crew but the caller and the lead.
 
-#### Scenario: subprocess closes descriptors
-- **WHEN** CPython's `subprocess.run` starts a program with `close_fds=True` while the parent holds descriptors 3 to 50
-- **THEN** the program sees only descriptors 0 to 2 open
+#### Scenario: A subshell signals its shell
+- **WHEN** a shell with a trap for `SIGUSR1` runs `(kill -USR1 $$)`
+- **THEN** the trap runs, as on Linux
+
+#### Scenario: Every process
+- **WHEN** one of four processes under a lead calls `kill(-1, SIGTERM)`
+- **THEN** the other three end by `SIGTERM`, and the caller and the lead go on

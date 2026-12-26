@@ -341,3 +341,26 @@ Task 4.2:
   so every diff writes the read-only and executable pages whole. How
   much of the 2.7 MiB they make up has not been measured apart. A
   smaller file is a later change, and `docs/comparison.md` says so.
+
+## Corrected at archive
+
+The deltas were corrected when the change was archived, decided by the
+coordinator: by then main spoke control protocol 15 and kept snapshot
+format 22, and `smaller-diffs` had changed which pages a tracked save
+marks. Folded in as written, the deltas would have put requirements
+into the specs that the code no longer meets.
+- **"Host protocol versions 6 and 7" dropped.** "Protocol versions on
+  both sides" already says which versions the host speaks: the current
+  one and the one before.
+- **"Save flags in protocol 7" became "Save flags".** Its scenario
+  encoded for version 6, which no side speaks any more. The scenario now
+  is what `save_flags_have_one_encoding` shows.
+- **"CPU profile at run" says no version.** The profile takes a byte
+  whenever it is not `host`. The "Older protocol" scenario keeps its name (the
+  specs' check refuses a modified requirement that drops one) and now
+  says what `cpu_profile_shares_the_builder_byte` shows: a `run` with
+  the `host` profile has the bytes it had before the field existed.
+- **"Tracked pages" marks writable pages only.** `smaller-diffs` gives
+  the other pages their own requirement ("Unchanged read-only pages"),
+  and write-or-execute pages are never marked (`export_tracked`).
+

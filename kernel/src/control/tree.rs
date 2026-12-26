@@ -62,6 +62,10 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         cap::Error::Exists => (Error::Failed, "the cell is in the tree already"),
         cap::Error::NoMemory => (Error::NoMemory, "the tree's records do not fit"),
         cap::Error::NoNumber => (Error::NoMemory, NO_NUMBER),
+        cap::Error::Closing => (
+            Error::Failed,
+            "closing: its subtree is being killed, suspended or ended; try again once it is done",
+        ),
         // Refusals of handles and channels, which tree requests never make.
         cap::Error::TooManyHandles
         | cap::Error::Full
