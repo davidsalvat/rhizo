@@ -30,12 +30,18 @@ Commands:
                              shared hyperthreads, merged pages, swap)
                              instead of warning, and exclusive CPU sets
                              without --pin
-                             The deny floor no egress policy reaches holds
-                             the host's own addresses, private networks
-                             (10/8, 172.16/12, 192.168/16, 100.64/10),
-                             loopback, link-local 169.254/16, 0/8 and
-                             240/4 (behind NAT, a host does not know its
-                             public address: add it with --deny):
+      --clear-buffers        Clear the CPU's internal buffers before every
+                             return to a cell, on a CPU that leaks them and
+                             whose clearing the hypervisor hides. For the
+                             whole VM. Nothing there can confirm that it has
+                             an effect, and it makes a bare system call 4 to
+                             5 times slower on the AMD CPUs measured (about
+                             0.2 us more). Without effect on other CPUs
+
+      The deny floor no egress policy reaches holds the host's own addresses,
+      private networks (10/8, 172.16/12, 192.168/16, 100.64/10), loopback,
+      link-local 169.254/16, 0/8 and 240/4 (behind NAT, a host does not know
+      its public address: add it with --deny). These change it:
       --model <host:port>    The model endpoint, carved out of the floor:
                              every cell whose policy allows it gets there,
                              those with egress `full` too (and what
@@ -149,13 +155,16 @@ Commands:
                              the pages written since its tracked save
                              <base>, a diff that names <base> and is
                              tracked in turn)
-  load <file> [--template] [--bind <label>=<id>]...
+  load <file> [--template] [--bind <label>=<id>[:<r,..>]]...
        [--bind-accel <label>=<accelerator>]... [options]
                              Load a saved file as a suspended cell, or as a
                              template, into this VM, placed as `run`'s;
                              --bind gives the cell handle it recorded as
                              <label> again, on cell <id>, when it resumes
-                             (a loaded cell holds no handle otherwise);
+                             (a loaded cell holds no handle otherwise), with
+                             the rights given that the file asks for too:
+                             those of `grant cell`, observe by default
+                             (protocol 14);
                              --bind-accel <label>=<accelerator> gives its
                              model sessions opened under <label> a handle
                              on that accelerator (right infer, reserving
@@ -211,15 +220,20 @@ Commands:
   policy <id> [--egress <p>] [--ceiling <p>] [--mem ...] [--net-rate ...]
                              Narrow or set a cell's egress, limits, network
                              budget and deadline
-  scope <id> --socket <path> Serve on <path> requests limited to the cell's
-                             subtree, until interrupted
+  scope <id> --socket <path> [--save]
+                             Serve on <path> requests limited to the cell's
+                             subtree, until interrupted; its clients may save
+                             the cells, their memory and files, only with
+                             --save (always, on a kernel before protocol 14).
+                             Without it they still drive the cells and read
+                             what they print
   audit tail [--cell <id>] [--domain <id>] [--kind <k>] [--follow]
                              Show the audit log: what the kernel refused and
                              what was administered (kinds: egress-denied,
                              scope-denied, tree-denied, load-narrowed,
                              publish-refused, auth-refused, created, ended,
                              moved, policy, limits, publish-attested,
-                             scoped, granted, revoked, approval-asked,
+                             scoped, saved, granted, revoked, approval-asked,
                              approved, approval-refused, delegated,
                              module-loaded, module-unloaded,
                              module-requested, expired)
@@ -348,6 +362,9 @@ pub struct Up {
     /// Refuse a host unfit for tenants that do not trust each other
     /// (design D2 of `contain-speculation`).
     pub production: bool,
+    /// Clear the CPU's buffers although it does not show that it can
+    /// (design D5 of `contain-speculation`).
+    pub clear_buffers: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -464,7 +481,7 @@ pub enum Command {
         base: Option<PathBuf>,
         place: Place,
         /// Labels of its recorded cell handles bound to cells (`--bind`).
-        bind: Vec<(String, u32)>,
+        bind: Binds,
         /// Accelerator handles its model sessions take under their labels
         /// (`--bind-accel`, protocol 6).
         bind_accel: Vec<rhizo_control::AccelGrant>,
@@ -513,6 +530,8 @@ pub enum Command {
     Scope {
         id: u32,
         socket: PathBuf,
+        /// Its clients may save the cells.
+        save: bool,
     },
     Down,
     /// `audit tail`: shows the records `filter` keeps, then, with
@@ -840,7 +859,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 },
                 _ => {
                     return Err(
-                        "usage: rhizo load <file> [--template] [--bind <label>=<id>]... \
+                        "usage: rhizo load <file> [--template] [--bind <label>=<id>[:<r,..>]]... \
                          [--bind-accel <label>=<accelerator>]... [options]"
                             .into(),
                     );
@@ -946,13 +965,21 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
         }
-        "scope" => match args {
-            [id, flag, path] if flag == "--socket" => Command::Scope {
+        "scope" => {
+            let (args, socket) = valued(args, "--socket")?;
+            let (id, save, socket) = match (args.as_slice(), socket) {
+                ([id], Some(path)) => (id, false, path),
+                ([id, flag], Some(path)) | ([flag, id], Some(path)) if flag == "--save" => {
+                    (id, true, path)
+                }
+                _ => return Err("usage: rhizo scope <id> --socket <path> [--save]".into()),
+            };
+            Command::Scope {
                 id: number("cell", id)?,
-                socket: PathBuf::from(path),
-            },
-            _ => return Err("usage: rhizo scope <id> --socket <path>".into()),
-        },
+                socket: PathBuf::from(socket),
+                save,
+            }
+        }
         "down" => Command::Down,
         "audit" => parse_audit(args)?,
         "snapshot" => match args {
@@ -973,7 +1000,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// Labels of a loaded cell's recorded cell handles bound to cells.
-type Binds = Vec<(String, u32)>;
+type Binds = Vec<rhizo_control::Bind>;
 
 /// `args` without option `name` and its value, and the value, given once.
 fn valued(args: &[String], name: &str) -> Result<(Vec<String>, Option<String>), String> {
@@ -992,7 +1019,8 @@ fn valued(args: &[String], name: &str) -> Result<(Vec<String>, Option<String>), 
     Ok((rest, value))
 }
 
-/// `args` without its `--bind <label>=<id>` options, and those.
+/// `args` without its `--bind <label>=<id>[:<rights>]` options, and those:
+/// `observe` where no rights are given.
 fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
     let (mut rest, mut bind) = (Vec::new(), Vec::new());
     let mut it = args.iter();
@@ -1005,8 +1033,16 @@ fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
         let (label, id) = value
             .split_once('=')
             .filter(|(label, _)| !label.is_empty())
-            .ok_or_else(|| format!("--bind {value}: expected LABEL=ID"))?;
-        bind.push((label.to_string(), number("--bind", id)?));
+            .ok_or_else(|| format!("--bind {value}: expected LABEL=ID[:RIGHTS]"))?;
+        let (id, given) = match id.split_once(':') {
+            Some((id, given)) => (id, rights("--bind", "cell", given)?),
+            None => (id, rhizo_control::rights::OBSERVE),
+        };
+        bind.push(rhizo_control::Bind {
+            label: label.into(),
+            cell: number("--bind", id)?,
+            rights: given,
+        });
     }
     Ok((rest, bind))
 }
@@ -1053,27 +1089,22 @@ fn accel_binds(args: &[String]) -> Result<(Vec<String>, Vec<rhizo_control::Accel
     Ok((rest, bind))
 }
 
-/// Rights by name, those of `kind` (`cell`, `channel` or `accelerator`)
-/// only.
-fn rights(kind: &str, value: &str) -> Result<u16, String> {
-    use rhizo_control::rights::*;
-    let names: &[(&str, u16)] = match kind {
-        "cell" => &[
-            ("observe", OBSERVE),
-            ("input", INPUT),
-            ("message", MESSAGE),
-            ("control", CONTROL),
-            ("signal", SIGNAL),
-        ],
-        "accelerator" => &[("infer", INFER), ("compute", COMPUTE), ("stats", STATS)],
-        _ => &[("send", SEND), ("receive", RECEIVE), ("carry", CARRY)],
+/// Rights by name, given to option `flag`: those of `kind` (`cell`,
+/// `channel` or `accelerator`) only.
+fn rights(flag: &str, kind: &str, value: &str) -> Result<u16, String> {
+    use rhizo_control::rights::{ACCEL, CELL, CHANNEL, NAMES};
+    let of = match kind {
+        "cell" => CELL,
+        "accelerator" => ACCEL,
+        _ => CHANNEL,
     };
+    let names = NAMES.iter().filter(|(_, bit)| of & bit != 0);
     let mut bits = 0;
     for name in value.split(',') {
-        let Some(&(_, bit)) = names.iter().find(|(n, _)| *n == name) else {
-            let known: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
+        let Some((_, bit)) = names.clone().find(|(n, _)| *n == name) else {
+            let known: Vec<&str> = names.map(|(n, _)| *n).collect();
             return Err(format!(
-                "--rights: no {kind} right `{name}` (rights: {})",
+                "{flag}: no {kind} right `{name}` (rights: {})",
                 known.join(", ")
             ));
         };
@@ -1136,7 +1167,7 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
         );
     }
     let rights = match (given, kind) {
-        (Some(r), _) => rights(kind, &r)?,
+        (Some(r), _) => rights("--rights", kind, &r)?,
         (None, "channel") => rhizo_control::rights::SEND | rhizo_control::rights::RECEIVE,
         (None, _) => return Err(format!("--rights is needed for a handle on a {kind}")),
     };
@@ -1493,6 +1524,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         kernel: None,
         pin: false,
         production: false,
+        clear_buffers: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1504,6 +1536,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         }
         if flag == "--production" {
             up.production = true;
+            continue;
+        }
+        if flag == "--clear-buffers" {
+            up.clear_buffers = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1623,7 +1659,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
                     .split_once(':')
                     .filter(|(name, _)| !name.is_empty())
                     .ok_or_else(|| format!("--accel {spec}: expected NAME:RIGHTS"))?;
-                accel = Some((name.to_string(), rights("accelerator", r)?));
+                accel = Some((name.to_string(), rights("--accel", "accelerator", r)?));
             }
             "--accel-label" => label = value("--accel-label")?,
             flag @ ("--accel-mem" | "--accel-sessions" | "--accel-time" | "--accel-kv") => {
@@ -1737,7 +1773,11 @@ mod tests {
         let Command::Up(strict) = command("up --production") else {
             panic!("not up");
         };
-        assert!(strict.production);
+        assert!(strict.production && !strict.clear_buffers);
+        let Command::Up(clears) = command("up --clear-buffers --cpus 2") else {
+            panic!("not up");
+        };
+        assert!(clears.clear_buffers && clears.cpus == 2);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };
@@ -2098,7 +2138,7 @@ mod tests {
         else {
             panic!("not a load");
         };
-        assert_eq!(bind, [("tools".to_string(), 3)]);
+        assert_eq!(bind, [bound("tools", 3, OBSERVE)]);
         let budget = rhizo_control::AccelBudget {
             mem: 1 << 30,
             kv_host: 64 << 20,
@@ -2512,10 +2552,26 @@ mod tests {
             command("scope 3 --socket ./agent3.sock"),
             Command::Scope {
                 id: 3,
-                socket: "./agent3.sock".into()
+                socket: "./agent3.sock".into(),
+                save: false,
             }
         );
+        for words in [
+            "scope 3 --socket a.sock --save",
+            "scope --save 3 --socket a.sock",
+        ] {
+            assert_eq!(
+                command(words),
+                Command::Scope {
+                    id: 3,
+                    socket: "a.sock".into(),
+                    save: true,
+                }
+            );
+        }
         assert!(parse_words("scope 3").is_err());
+        assert!(parse_words("scope 3 --save").is_err());
+        assert!(parse_words("scope 3 --socket a.sock --saves").is_err());
         let Command::Policy { id: 7, place } =
             command("policy 7 --egress allow:tcp:140.82.112.0/20:443 --mem 128M")
         else {
@@ -2665,19 +2721,40 @@ mod tests {
         assert!(parse_words("grants 1 2").is_err());
     }
 
+    use rhizo_control::rights::{MESSAGE, OBSERVE, SIGNAL};
+
+    fn bound(label: &str, cell: u32, rights: u16) -> rhizo_control::Bind {
+        rhizo_control::Bind {
+            label: label.into(),
+            cell,
+            rights,
+        }
+    }
+
     #[test]
     fn load_binds_labels() {
         let Command::Load { bind, place, .. } =
-            command("load a.rhz --bind server=4 --parent 2 --bind db=9")
+            command("load a.rhz --bind server=4:message,signal --parent 2 --bind db=9")
         else {
             panic!("not a load");
         };
-        assert_eq!(bind, [("server".into(), 4), ("db".into(), 9)]);
+        // `observe` unless rights are given.
+        assert_eq!(
+            bind,
+            [
+                bound("server", 4, MESSAGE | SIGNAL),
+                bound("db", 9, OBSERVE)
+            ]
+        );
         assert_eq!(place.parent, Some(2));
         for bad in [
             "load a.rhz --bind server",
             "load a.rhz --bind =4",
             "load a.rhz --bind server=x",
+            "load a.rhz --bind server=4:",
+            "load a.rhz --bind server=4:everything",
+            "load a.rhz --bind server=4:observe,send",
+            "load a.rhz --bind server=:observe",
             "load a.rhz --bind",
             "load a.rhz --template --bind server=4",
         ] {

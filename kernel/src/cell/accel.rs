@@ -272,7 +272,7 @@ struct Session {
     restore: VecDeque<Vec<u8>>,
     refill: bool,
     eager: bool,
-    /// Tokens the imports put back.
+    /// Tokens put back so far.
     imported: usize,
     /// The restoring request in flight: its identifier, whether it is an
     /// import, and the tokens it puts back.
@@ -402,14 +402,30 @@ static TURNS_HELD: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ktest")]
 static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
 
+/// The replies are left until so many requests are answered, then taken as
+/// if the broker had answered the last one first (tests); 0: as they come.
+#[cfg(feature = "ktest")]
+static LAST_FIRST: AtomicU32 = AtomicU32::new(0);
+
 /// The copies the broker makes are closed, and their cells told that it
 /// refused them, as one with too much to do does (tests).
 #[cfg(feature = "ktest")]
 static FORKS_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// The next part of a context put back, not its first, is sent as one that
+/// the broker refuses (tests).
+#[cfg(feature = "ktest")]
+static PART_REFUSED: AtomicBool = AtomicBool::new(false);
+
 /// The link does nothing when the card is polled (tests).
 #[cfg(feature = "ktest")]
 static LINK_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Most token ids in one `Append` of a context put back, which leaves room
+/// for the other sessions' frames between two: those of a cell's longest
+/// turn.
+const PART: usize = rhizo_cap::limits::MESSAGE_MAX as usize / 4;
+const _: () = assert!(PART <= frame::TOKENS_MAX);
 
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
@@ -504,7 +520,6 @@ impl Link {
             return;
         }
         let mut sends = Vec::new();
-        let mut refilled = 0;
         for s in &mut self.sessions {
             if s.busy || s.opening || s.hold {
                 continue;
@@ -542,11 +557,22 @@ impl Link {
                             (Request::Import { session, block }, Sent::Restore(true, n))
                         }
                         None => {
-                            s.refill = false;
                             let rest = s.tokens.as_deref().and_then(|t| t.get(s.imported..));
-                            let tokens = rest.unwrap_or_default().to_vec();
-                            refilled += tokens.len() as u64;
-                            (Request::Append { session, tokens }, Sent::Restore(false, 0))
+                            let rest = rest.unwrap_or_default();
+                            let n = rest.len().min(PART);
+                            s.refill = n < rest.len();
+                            let tokens = rest[..n].to_vec();
+                            let append = Request::Append { session, tokens };
+                            #[cfg(feature = "ktest")]
+                            let append = match s.imported > 0 && Host::refuse_accel_part(false) {
+                                // No block at all.
+                                true => Request::Import {
+                                    session,
+                                    block: Vec::new(),
+                                },
+                                false => append,
+                            };
+                            (append, Sent::Restore(false, n))
                         }
                     };
                     s.busy = true;
@@ -581,7 +607,6 @@ impl Link {
                 }
             }
         }
-        self.reprefilled += refilled;
         for (sent, domain, end, r) in sends {
             let id = self.send(domain, end, &r);
             let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
@@ -696,11 +721,14 @@ impl Link {
             }
             Reply::Charge { mem, .. } => {
                 s.held = mem;
-                if let Some((r, _, n)) = s.restoring
+                if let Some((r, import, n)) = s.restoring
                     && r == id
                 {
                     (s.busy, s.restoring) = (false, None);
                     s.imported += n;
+                    if !import {
+                        self.reprefilled += n as u64;
+                    }
                 } else if s.append == Some(id) {
                     let _ = net.answer_turn(end, &Answer::Tokens(Vec::new()).encode());
                     (s.busy, s.append, s.before) = (false, None, None);
@@ -844,6 +872,10 @@ impl Link {
                 Err(_) => return false,
             }
         }
+        #[cfg(feature = "ktest")]
+        if self.proved && !self.last_first() {
+            return true;
+        }
         loop {
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
@@ -861,6 +893,35 @@ impl Link {
                 Err(_) => return false,
             }
         }
+    }
+
+    /// Once as many requests are answered as [`LAST_FIRST`] says, puts the
+    /// replies to the last one first, each request's in their order; `false`
+    /// until then.
+    #[cfg(feature = "ktest")]
+    fn last_first(&mut self) -> bool {
+        let asked = LAST_FIRST.load(Ordering::Relaxed);
+        if asked == 0 {
+            return true;
+        }
+        let (mut at, mut done) = (0, 0);
+        let mut answers = Vec::<(u32, Vec<u8>)>::new();
+        while let Ok((header, reply, used)) = Reply::decode(&self.inbound[at..]) {
+            done += u32::from(!matches!(reply, Reply::Tokens { .. }));
+            let frame = &self.inbound[at..at + used];
+            match answers.iter_mut().find(|a| a.0 == header.id) {
+                Some((_, frames)) => frames.extend_from_slice(frame),
+                None => answers.push((header.id, frame.to_vec())),
+            }
+            at += used;
+        }
+        if done < asked {
+            return false;
+        }
+        LAST_FIRST.store(0, Ordering::Relaxed);
+        let frames = answers.iter().rev().flat_map(|a| a.1.iter().copied());
+        self.inbound.splice(..at, frames.collect::<Vec<u8>>());
+        true
     }
 
     /// Starts the proof on a new connection to `port` (design D1 of
@@ -1149,6 +1210,19 @@ impl Host {
         REPLIES_HELD.store(hold, Ordering::Relaxed);
     }
 
+    /// Leaves the replies to the next `requests` until all are there, and
+    /// takes them as from a broker that answers the last one first (tests).
+    #[cfg(feature = "ktest")]
+    pub fn reverse_accel_replies(requests: u32) {
+        LAST_FIRST.store(requests, Ordering::Relaxed);
+    }
+
+    /// Whether they were taken so (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_replies_reversed() -> bool {
+        LAST_FIRST.load(Ordering::Relaxed) == 0
+    }
+
     /// Has copies refused while `refuse`, as by a broker with too much to
     /// do (tests).
     #[cfg(feature = "ktest")]
@@ -1224,6 +1298,13 @@ impl Host {
                 l.send(domain, NOBODY, &Request::Close { session });
             }
         });
+    }
+
+    /// Has the broker refuse the next part of a context put back that is not
+    /// its first, or not; whether one was still to be refused (tests).
+    #[cfg(feature = "ktest")]
+    pub fn refuse_accel_part(refuse: bool) -> bool {
+        PART_REFUSED.swap(refuse, Ordering::Relaxed)
     }
 
     /// The connection to the broker breaks (tests).

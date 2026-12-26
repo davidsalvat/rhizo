@@ -206,8 +206,10 @@ pub fn read_byte(connection: u32) -> Option<u8> {
 
 /// Sends what is still queued for the host, polling the device, until the
 /// device took every packet or `deadline` (monotonic nanoseconds) passes:
-/// before the power off, so the last reply reaches the host.
-pub fn finish(deadline: u64) {
+/// before the power off, so the last reply reaches the host, and before a
+/// save, so its record does. Returns whether the device took it all, or
+/// the connection is gone with what it held.
+pub fn finish(deadline: u64) -> bool {
     loop {
         let done = CHANNEL.with(|c| {
             let Some(c) = c.as_mut() else {
@@ -217,20 +219,28 @@ pub fn finish(deadline: u64) {
             !c.stream.sending() && c.dev.sent_all()
         });
         if done || crate::cell::now_ns() >= deadline {
-            return;
+            return done;
         }
         core::hint::spin_loop();
     }
 }
 
-/// Sends `bytes` (a frame) to the host; `false` if it is not connected.
+/// Bytes of frames that wait for the host to read; `None` once its
+/// connection ended, until it makes another.
+pub fn queued() -> Option<usize> {
+    CHANNEL.with(|c| c.as_ref().map_or(Some(0), |c| c.stream.queued()))
+}
+
+/// Sends `bytes` (a frame) to the host, or drops them if its connection
+/// ended; `false` if it never made one.
 pub fn write(bytes: &[u8]) -> bool {
     CHANNEL.with(|c| {
         let Some(c) = c.as_mut() else {
             return false;
         };
-        let sent = c.stream.write(bytes);
+        // Before the pump, which may find the host's first connection.
+        let taken = c.stream.write_or_drop(bytes);
         pump(c);
-        sent
+        taken
     })
 }

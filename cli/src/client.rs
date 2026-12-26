@@ -71,8 +71,9 @@ pub fn duration(ns: u64) -> String {
 /// How to move cells to a kernel of the current protocol (design D20 of
 /// `add-cell-hierarchy`).
 pub const UPGRADE: &str = "To upgrade: suspend each cell (`rhizo suspend`) and `rhizo save` \
-     it, `rhizo down`, `rhizo up` with the new kernel, `rhizo snapshot upgrade` the files two \
-     format versions old, then `rhizo load` them.";
+     it, both with the rhizo that started the VM, `rhizo down`, `rhizo up` with the new \
+     kernel, `rhizo snapshot upgrade` the files two format versions old, then `rhizo load` \
+     them.";
 
 /// The refusal of a kernel of protocol `found`, which this `rhizo` does
 /// not speak.
@@ -90,9 +91,49 @@ pub fn upgrade(found: u8) -> String {
     }
 }
 
+/// Whether this `rhizo` speaks `protocol`.
+fn spoken(protocol: u8) -> bool {
+    protocol == VERSION || protocol == PREVIOUS
+}
+
+/// Longest `rhizo down` waits for the answer of a kernel whose protocol it
+/// does not speak.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
 impl Client {
     /// Connects to the VM `rhizo up` started.
     pub fn connect(dir: &Dir) -> Result<Self, String> {
+        let (info, protocol) = Self::vm(dir)?;
+        if !spoken(protocol) {
+            return Err(upgrade(protocol));
+        }
+        Self::reach(dir, info, protocol)
+    }
+
+    /// Asks the VM of `dir` for the power off, whatever protocol its
+    /// kernel speaks: the request has no fields, and but for its version
+    /// has been the same frame since the first protocol. Returns the VM,
+    /// and the reply if this `rhizo` can read it.
+    pub fn power_off(dir: &Dir) -> Result<(Info, Option<Reply>), String> {
+        let (info, protocol) = Self::vm(dir)?;
+        let mut client = Self::reach(dir, info, protocol)?;
+        if spoken(protocol) {
+            let reply = client.call(&Request::Shutdown)?;
+            return Ok((client.info, Some(reply)));
+        }
+        let mut frame = Request::Shutdown.encode(1);
+        frame[2] = protocol;
+        let sent = client.stream.write_all(&frame);
+        sent.map_err(|e| format!("cannot reach the VM: {e}"))?;
+        // Its answer, or the end of the connection: not read before, the
+        // frame could be lost with it.
+        let wait = client.stream.set_read_timeout(Some(ANSWER_WAIT));
+        let _ = wait.and_then(|()| client.stream.read(&mut [0; 64]));
+        Ok((client.info, None))
+    }
+
+    /// The VM of `dir` and the protocol its kernel speaks.
+    fn vm(dir: &Dir) -> Result<(Info, u8), String> {
         let info = Info::read(dir).ok_or_else(|| {
             format!(
                 "no Rhizo VM is up (state {}): start one with `rhizo up`",
@@ -101,9 +142,10 @@ impl Client {
         })?;
         // A state without one is a server's older than version 4.
         let protocol = info.protocol.unwrap_or(3);
-        if protocol != VERSION && protocol != PREVIOUS {
-            return Err(upgrade(protocol));
-        }
+        Ok((info, protocol))
+    }
+
+    fn reach(dir: &Dir, info: Info, protocol: u8) -> Result<Self, String> {
         let stream = UnixStream::connect(dir.socket())
             .map_err(|e| format!("cannot reach the VM at {}: {e}", dir.socket().display()))?;
         Ok(Client {
@@ -448,6 +490,37 @@ mod tests {
             assert_eq!(reply.body, Body::List(rows(1..=2)));
             let whole = served.join().unwrap() == Request::List;
             assert!(!whole, "protocol {protocol}");
+        }
+    }
+
+    /// Spec `control-plane`, "Old kernel": a VM of a protocol this `rhizo`
+    /// does not speak is refused with what to do, and still powered off.
+    #[test]
+    fn a_vm_of_another_protocol_is_powered_off() {
+        for protocol in [PREVIOUS - 1, VERSION + 1] {
+            let name = format!("rhizo-down-{}-{protocol}", std::process::id());
+            let dir = Dir(std::env::temp_dir().join(name));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+            let info = format!(
+                "pid={}\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n\
+                 protocol={protocol}\n",
+                std::process::id()
+            );
+            Info::decode(&info).unwrap().write(&dir).unwrap();
+            let why = Client::connect(&dir).map(|_| ()).expect_err("refused");
+            assert!(why.contains(&format!("protocol {protocol}")), "{why}");
+            let vm = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut frame = [0; 12];
+                stream.read_exact(&mut frame).unwrap();
+                frame
+            });
+            let (info, reply) = Client::power_off(&dir).unwrap();
+            assert_eq!((info.vmm_pid, reply.is_none()), (1, true));
+            let frame = [1, b'Z', protocol, 0x0a, 1, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(vm.join().unwrap(), frame);
+            let _ = std::fs::remove_dir_all(&dir.0);
         }
     }
 

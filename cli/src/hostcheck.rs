@@ -191,7 +191,9 @@ pub fn unseen_warnings(unseen: &str) -> Vec<String> {
         warnings.push(
             "this CPU leaks its internal buffers, and the hypervisor does not show that it can \
              clear them, so the kernel does not: a cell may read what the kernel or another cell \
-             left there. Give tenants that do not trust each other a VM each"
+             left there. Give tenants that do not trust each other a VM each, or start with \
+             --clear-buffers, which clears them anyway: nothing here can confirm that it has an \
+             effect, and system calls take longer"
                 .into(),
         );
     }
@@ -388,6 +390,7 @@ mod tests {
             }
         }
         assert!(unseen_warnings(&predictions.to_string())[0].contains("another VMM"));
+        assert!(unseen_warnings(&clearing.to_string())[0].contains("--clear-buffers"));
     }
 
     #[test]

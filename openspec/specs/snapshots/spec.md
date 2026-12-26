@@ -291,15 +291,26 @@ otherwise an endpoint reads as reset and other handles are dropped.
 A snapshot loaded from bytes SHALL be placed where the host says, SHALL
 get the intersection of its egress and ceiling with its new parent's and
 limits that fit its new parent's free budget, and SHALL hold no handle but
-those the host binds by label to objects of this kernel.
+those the host binds by label to objects of this kernel. A handle so bound
+SHALL have the rights the host states that the file also records, `observe`
+if the host states none, and a load that would bind one with no right SHALL
+be refused.
 
 #### Scenario: Forged authority
 - **WHEN** a snapshot file is changed to claim egress `full`, a 4 GiB limit and handles with every right, and is loaded under a parent with egress `none`
 - **THEN** the cell has egress `none`, limits within its parent's budget, and no handle
 
 #### Scenario: Bound at load
-- **WHEN** a cell holding a handle labelled `server` is saved, then loaded once without a binding and once with `rhizo load --bind server=S`, and each is resumed
+- **WHEN** a cell holding a handle labelled `server` is saved, then loaded once without a binding and once with `rhizo load --bind server=S:message`, and each is resumed
 - **THEN** the first holds no handle, and the second reaches cell `S` through `/run/rhizo/cell/server`
+
+#### Scenario: A file that asks for more
+- **WHEN** a file is changed to record every right under `server`, and is loaded once with `--bind server=S:message` and once with `--bind server=S`, and each is resumed
+- **THEN** the first holds `message` on `S` and nothing else, the second `observe` and nothing else, and each `rhizo load` prints the rights the file asked for, by name, and those granted, which are the ones `rhizo grants` then lists
+
+#### Scenario: No right left
+- **WHEN** a file that records only `message` under `server` is loaded with `--bind server=S`
+- **THEN** the load is refused, naming what the file asked for and what was given, and no cell is loaded
 
 ### Requirement: Suspend copies no page
 Suspending a live cell SHALL capture every page it maps, other than its
@@ -464,6 +475,17 @@ The members of a bundle SHALL be held to the same.
 #### Scenario: A mapping cursor at 0
 - **WHEN** a snapshot whose next mapping would be at address 0 is loaded
 - **THEN** it is refused
+
+### Requirement: Pages in the KV range of a file
+A cell loaded from bytes SHALL have no page in the address range kept for a
+suspended cell's model KV, whatever its file holds there and whether or not
+the file holds handles. Those pages SHALL be mapped neither at the load nor
+at a later touch, and SHALL NOT count in the memory the load asks for nor in
+the cell's.
+
+#### Scenario: A forged page
+- **WHEN** a file without handles is changed to hold a page in that range, and is loaded eagerly, lazily and as a template
+- **THEN** the cell's access there is a fault, as it is without the page, and the cell counts the same memory as without it
 
 ### Requirement: Bytes name no parked socket
 The record of a parked socket SHALL lead to it only in the snapshot the
