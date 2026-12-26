@@ -635,6 +635,23 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         }
     }
 
+    /// A family's 2 MiB page counts its table already ([`LARGE_COUNT`]),
+    /// whose frame comes out of the pot. Any other cell's table counts as
+    /// a frame of its own, but never its last one: a copy it needs next of
+    /// a page nobody counts (a page of the page cache) is not refused for
+    /// it. Without one, the page is not split.
+    #[inline(always)]
+    fn alloc_table(&mut self, page: u64) -> Option<u64> {
+        if self.counts(page) {
+            return self.alloc_shared(PageSize::Small);
+        }
+        let (used, limit) = (self.meter.used(), self.meter.limit());
+        if limit < Quota::NONE.frames() && used + 2 > limit {
+            return None;
+        }
+        self.alloc()
+    }
+
     /// In a family, frames that no one else holds any more go back to the
     /// pot: the copy was for nothing.
     #[inline(always)]
@@ -700,6 +717,10 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         self.frames.is_shared(phys, size)
+    }
+
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        self.frames.is_shared_run(phys, count)
     }
 
     /// Not counted: the page's frames stay the same.
@@ -790,6 +811,9 @@ mod tests {
         fn free(&mut self, _: u64, _: PageSize) {}
         fn share(&mut self, _: u64, _: PageSize) {}
         fn is_shared(&self, _: u64, _: PageSize) -> bool {
+            false
+        }
+        fn is_shared_run(&self, _: u64, _: u64) -> bool {
             false
         }
     }
