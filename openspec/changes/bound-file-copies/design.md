@@ -226,6 +226,21 @@ and D4's two), against main just before it:
   renames costs 1.8 % more than today (accepted by the coordinator, within
   the gate).
 
+As built, against the code just before it (the last line asks for the
+memory, as a cell's call does):
+
+| | before | after |
+|---|---|---|
+| open and close | 1,871 | 1,876 |
+| create, close, remove | 6,923 | 6,990 |
+| put a file, remove | 9,190 | 9,249 |
+| rename there and back | 10,533 | 10,637 |
+| fork, then remove a file | 45,785 | 23,616 |
+
+The longest names now take 17 % more memory to hold: 16 bytes more put them
+in the heap's next size. What a name counts (`NAME_COST`) covers it. The
+kernel is still asked for the names' bytes too, more than a copy takes.
+
 ## D5. Other memory a cell sizes in `rhizo-fs`
 
 | Allocation | Size | State |
