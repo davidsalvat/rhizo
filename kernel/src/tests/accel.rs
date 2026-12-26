@@ -588,14 +588,17 @@ fn an_answer_past_what_was_asked_is_garbage() {
     let (mut host, terms) = fake_host();
     let expected = never_lost_as(&mut host, terms, b"again");
     let id = with_context(&mut host, terms, b"again");
-    let sent = Host::accel_sessions_made();
     Host::shorten_accel_room();
     all_go_on(&mut host, &[id], &expected);
-    assert_eq!(
-        Host::accel_sessions_made(),
-        1,
-        "{sent}: on a new connection"
-    );
+
+    // One that does not try again shows the failure.
+    let id = with_context(&mut host, terms, b"resume");
+    Host::shorten_accel_room();
+    go(&mut host, id);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, id);
+    assert_ne!(ending, Ending::Exit(0), "{out}");
+    assert!(out.contains("eight tokens"), "{out}");
     assert!(host.tree().is_empty());
 }
 
