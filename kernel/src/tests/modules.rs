@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(approvals_are_of_the_module_shown),
     ktest_case!(an_approval_names_what_was_shown_and_holds_once),
     ktest_case!(a_waiting_delegation_shows_what_is_charged),
+    ktest_case!(channels_of_ended_modules_count_in_the_budget),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
     ktest_case!(a_delegated_modules_adds_wait_for_the_operator),
@@ -1019,6 +1020,70 @@ fn approvals_are_of_the_module_shown() {
     assert!(host.kill(agent));
     assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "Channels of modules that ended": a module makes
+/// channels for another cell and ends. The same `add` is refused while they
+/// live (`EDQUOT`), the agent's own memory untouched, and succeeds once they
+/// ended.
+fn channels_of_ended_modules_count_in_the_budget() {
+    use crate::tests::handles::handles_in;
+    use rhizo_cap::Rights;
+    use rhizo_control::cell::kernel;
+    for (closed, answer) in [(false, &b"again 122\n"[..]), (true, b"again 0 ")] {
+        let mut host = Host::new();
+        let host = &mut host;
+        let agent = spawn(host, "asker", &[b"twice", b"m"]);
+        assert!(host.set_limits(agent, limit(48), 4));
+        let budget = Budget {
+            memory: 12 * MIB,
+            ..TWO
+        };
+        let policy = Policy::new(budget, Approver::Host, &[entry(b"net", b"", None)]);
+        host.set_modules(agent, policy.expect("a policy"))
+            .expect("its policy");
+        host.grant_kernel(agent, kernel::MODULES)
+            .expect("kernel endpoint");
+        let args: &[&[u8]] = &[b"await", b"chan/carry", b"leaves", b"to", b"carry", b"10"];
+        let maker = handles_in(host, args);
+        assert!(host.freeze(maker));
+        let least = Limits {
+            memory: 8 * MIB,
+            ..MIN
+        };
+        host.load_module(maker, b"net", b"1", &[1; 64], false, Egress::None, least)
+            .expect("a module");
+        let holder = handles_in(host, &[b"await", b"chan/carry", b"fills", b"carry", b"10"]);
+        host.run(|h| h.tree().children(agent).next().is_some());
+        let module = host.tree().children(agent).next().expect("a module");
+        host.run_until(now_ns() + 60_000_000_000, |h| h.asleep(agent));
+        let own = |host: &mut Host| (host.tree().own(agent), host.charged_frames(agent));
+        let before = own(host);
+        let kept = || memory::RESERVE.frames() - memory::RESERVE.promised();
+        let (aside, queues) = (memory::RESERVE.frames(), kept());
+        let used = host.charged_frames(module).expect("live");
+        host.grant(Actor::Host, module, holder, Rights::MESSAGE, b"to")
+            .expect("a handle");
+        let carry = Rights::SEND | Rights::RECEIVE | Rights::CARRY;
+        host.grant_channel(module, holder, carry, b"carry")
+            .expect("a channel");
+        host.run(|h| h.output(holder) == Some(b"made 10\n") && h.finished(module).is_some());
+        assert_eq!(own(host), before, "the agent's own");
+        let rooms = (10 * rhizo_cap::ROOM).div_ceil(FRAME_SIZE);
+        assert_eq!(memory::RESERVE.frames(), aside + used, "its limit is back");
+        assert_eq!(kept(), queues + rooms, "for queues");
+        if closed {
+            assert!(host.kill(holder));
+        }
+        assert!(host.wake(agent));
+        host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+        let out = host.output(agent).expect("live");
+        assert!(out.windows(answer.len()).any(|w| w == answer));
+        assert!(host.kill(agent));
+        assert_eq!(memory::RESERVE.frames(), 0, "all of it back");
+        host.kill(holder);
+        assert!(host.drop_template(maker));
+    }
 }
 
 /// Spec `cell-modules`, "The operator's answer names what was shown" and

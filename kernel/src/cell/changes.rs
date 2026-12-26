@@ -29,7 +29,7 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Op
     let (counted, own, holds) = match limited(live) {
         true => {
             let (counted, list) = c.paid(left(live));
-            (counted, (counted + list).min(bytes), 0)
+            (counted, (counted + c.queue + list).min(bytes), 0)
         }
         false => {
             let holds = live.frames.used() + c.names.div_ceil(FRAME_SIZE);
@@ -49,7 +49,7 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Op
 /// memory `aside` was asked for, and nothing changed. `adds` says what `op`
 /// adds at most, the memory and what of it is counted, for a change that
 /// counts against the cell's memory as its own calls do.
-fn change_with<R>(
+pub(super) fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64) -> bool,
     adds: impl Fn(&Fs) -> Option<(u64, u64)>,

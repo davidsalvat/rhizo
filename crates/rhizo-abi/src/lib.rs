@@ -617,23 +617,6 @@ pub trait Sockets {
     }
 }
 
-/// Moves the input waiting for cell `cell` in endpoints the kernel holds
-/// (`rhizo_net::Net::take_input`, task 2.5 of `add-cell-hierarchy`) into
-/// its standard input from the host, `fs`'s, each message whole and as
-/// far as they fit; a cell without that input, or that closed it, takes
-/// none, and the endpoints sending it close. Returns whether `fs` changed:
-/// the cell's threads waiting on descriptors look again.
-pub fn deliver_input(net: &mut rhizo_net::Net, cell: u32, fs: &mut rhizo_fs::Fs) -> bool {
-    let room = fs.input_room().unwrap_or(usize::MAX);
-    let mut moved = false;
-    net.take_input(cell, room, &mut |bytes| {
-        let ok = fs.push_input(bytes).is_ok();
-        moved |= ok;
-        ok
-    });
-    moved
-}
-
 /// Drops from the grant table the grants whose last socket closed
 /// (`rhizo_net::Net::take_dropped`): what was derived from each stays,
 /// derived from its source (design D9 of `add-cell-hierarchy`). The
@@ -770,6 +753,60 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         }
     }
 
+    /// [`store`](Self::store) of `bytes` for a queue, taken only as it
+    /// fills: they stay set aside for a cell with a memory limit.
+    fn store_queue(&mut self, bytes: u64) -> bool {
+        if !self.frames.recount(bytes as i64, bytes as i64) {
+            return false;
+        }
+        let stored = self.has_counted(bytes);
+        if !stored {
+            self.credit_queue(bytes);
+        }
+        stored
+    }
+
+    /// [`settle`](Self::settle) for a queue made, or not, after
+    /// [`store_queue`](Self::store_queue) counted `most`.
+    fn settle_queue(&mut self, most: u64, was: Held) {
+        self.recount(most, most, was, self.held());
+    }
+
+    /// Counts what the cell's files `is` instead of what they `was`, and of
+    /// `most` bytes, `queues` of them for queues, that were counted before.
+    #[cold]
+    #[inline(never)]
+    fn recount(&mut self, most: u64, queues: u64, was: Held, is: Held) {
+        let heap = is.all as i64 - was.all as i64 - most as i64;
+        let queues = is.queues as i64 - was.queues as i64 - queues as i64;
+        if !self.frames.recount(heap, queues) {
+            // More than asked, and past the limit.
+            self.frames.recount(-(most as i64), queues);
+        }
+    }
+
+    /// Gives back what [`store_queue`](Self::store_queue) counted.
+    fn credit_queue(&mut self, bytes: u64) {
+        self.frames.recount(-(bytes as i64), -(bytes as i64));
+    }
+
+    /// Holds `bytes` a queue is about to take, until `release`: set aside
+    /// already if the queue is `counted` and the cell has a memory limit,
+    /// else asked of the kernel, and `false` if it has them not.
+    #[cold]
+    #[inline(never)]
+    fn hold_queue(&mut self, bytes: u64, counted: bool) -> bool {
+        let holds = match self.reserved() {
+            true => 0, // has no part in what the others leave free
+            false => self.holds(),
+        };
+        if self.reserved() && counted {
+            self.services.make_room();
+            return self.services.set_aside(0, bytes, 0);
+        }
+        self.services.set_aside(bytes, 0, holds)
+    }
+
     /// Frames counted for the cell.
     fn holds(&self) -> u64 {
         self.frames.metered().map_or(0, |(used, _)| used)
@@ -821,9 +858,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
 
     /// Holds the memory of the copies `c` until `release`, and counts what a
     /// cell counts of them against its memory. What a cell with a memory
-    /// limit counts is set aside for it already, and so is the room its limit
-    /// leaves: only the rest is asked of the kernel (design D2 of
-    /// `bound-file-copies`). Returns the bytes counted that others hold, or
+    /// limit counts is set aside for it already, a pipe's longer buffer with
+    /// the pipe, and so is the room its limit leaves: only the rest is asked
+    /// of the kernel (design D2 of `bound-file-copies`). Returns the bytes counted that others hold, or
     /// `None` without the memory.
     fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<u64> {
         let bytes = c.bytes;
@@ -834,7 +871,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         let (counted, own, holds) = match self.limit_left() {
             Some(left) => {
                 let (counted, list) = c.paid(left);
-                (counted, (counted + list).min(bytes), 0)
+                (counted, (counted + c.queue + list).min(bytes), 0)
             }
             None => (c.names, 0, self.copied_with(bytes)),
         };
@@ -853,19 +890,22 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         charged.then_some(counted - c.names)
     }
 
-    /// [`files_hold`] of the cell's files, and without a memory limit what
-    /// they gave back that others hold: it freed nothing, so it is not
-    /// credited (design D3 of `finite-default-limits`). The volumes the cell
-    /// owns count too, and no call takes one from it: only the host does,
-    /// between calls.
-    fn held(&self) -> u64 {
+    /// [`files_hold`] of the cell's files, how much of it is for queues, and
+    /// without a memory limit what they gave back that others hold: it freed
+    /// nothing, so it is not credited (design D3 of
+    /// `finite-default-limits`). The volumes the cell owns count too, and no
+    /// call takes one from it: only the host does, between calls.
+    fn held(&self) -> Held {
         // Most cells have none: looked at before the limit.
-        files_hold(self.fs)
-            + match self.fs.kept() {
-                0 => 0,
-                _ if self.reserved() => 0,
-                kept => kept,
-            }
+        let kept = match self.fs.kept() {
+            0 => 0,
+            _ if self.reserved() => 0,
+            kept => kept,
+        };
+        Held {
+            all: files_hold(self.fs) + kept,
+            queues: queues_hold(self.fs),
+        }
     }
 
     /// What a cell without a memory limit is asked by for `bytes` it copies
@@ -987,10 +1027,14 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// After a change to the cell's files for which [`store`](Self::store)
     /// counted `most` (0 for none) when they held `before`: only what they
     /// hold more, or less, stays counted.
-    fn settle(&mut self, most: u64, before: u64) {
-        let after = self.held();
+    fn settle(&mut self, most: u64, was: Held) {
+        let is = self.held();
+        let (before, after) = (was.all, is.all);
         if after == before && most == 0 {
             return; // most calls: nothing to count
+        }
+        if is.queues != was.queues {
+            return self.recount(most, 0, was, is);
         }
         if after < before {
             self.frames.credit(most + (before - after));
@@ -1033,9 +1077,21 @@ pub const PIPE_BYTES: u64 = rhizo_fs::PIPE_CAP as u64;
 /// each socket it holds at its full size (`rhizo_net::SOCKET_BYTES`) and
 /// each pipe at its capacity ([`PIPE_BYTES`]).
 pub fn files_hold(fs: &rhizo_fs::Fs) -> u64 {
-    fs.charged()
-        + u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES
-        + u64::from(fs.pipe_count()) * PIPE_BYTES
+    fs.charged() + queues_hold(fs)
+}
+
+/// The part of [`files_hold`] that is for queues, which take it only as they
+/// fill.
+#[inline(always)]
+pub fn queues_hold(fs: &rhizo_fs::Fs) -> u64 {
+    u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES + u64::from(fs.pipe_count()) * PIPE_BYTES
+}
+
+/// What a cell's files hold ([`files_hold`]).
+#[derive(Clone, Copy)]
+struct Held {
+    all: u64,
+    queues: u64,
 }
 
 /// `AT_FDCWD` as a system-call argument.

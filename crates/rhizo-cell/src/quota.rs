@@ -109,6 +109,12 @@ pub struct Meter {
     /// Frames set aside beside the limit, which the cell itself may not
     /// take: what is left of its module budget.
     budget: Counter<u64>,
+    /// Those of `budget` for channels of its modules that ended, which queues
+    /// take as they fill.
+    rooms: Counter<u64>,
+    /// Of `heap`, the bytes counted for queues, which the kernel takes only
+    /// as they fill ([`charge_queue`](Self::charge_queue)).
+    queues: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
 }
@@ -131,6 +137,12 @@ const LARGE_COUNT: u64 = LARGE_PAGE_SIZE / FRAME_SIZE + 1;
 /// `add-cell-hierarchy`): what the limits of every live [`Meter`] leave
 /// unused, and what the kernel holds for suspended cells. The kernel's
 /// caches and cells without a limit may not take it.
+///
+/// What limited cells count for their queues stays here for as long as they
+/// have them: counted, but taken only as they fill, it would look free
+/// meanwhile. It also says how much that is ([`Reserve::promised`]), because
+/// a queue that filled is then both taken and here, which must not refuse a
+/// limited cell its own frames.
 pub static RESERVE: Reserve = Reserve::new();
 
 /// The frames a meter with `used` and `limit` sets aside in the
@@ -160,6 +172,8 @@ impl Meter {
             restoring: Counter::new(false),
             copied: Counter::new(0),
             budget: Counter::new(0),
+            rooms: Counter::new(0),
+            queues: Counter::new(0),
             pot: None,
         }
     }
@@ -215,6 +229,8 @@ impl Meter {
             restoring: Counter::new(false),
             copied: Counter::new(0),
             budget: Counter::new(0),
+            rooms: Counter::new(0),
+            queues: Counter::new(0),
             pot: Some(pot.clone()),
         })
     }
@@ -321,7 +337,11 @@ impl Meter {
     /// the pot. Returns the change of the [`RESERVE`] this makes.
     fn give_up(&self, shared: u64) -> i64 {
         let mut less = held(self.used(), self.limit()) + self.budget.get();
+        let queued = Reserve::queued(self.queued(self.limit()) as i64);
+        let queued = queued + Reserve::marked(self.rooms.get() as i64);
         self.budget.set(0);
+        self.rooms.set(0);
+        self.queues.set(0);
         if let Some(pot) = &self.pot {
             pot.0.fetch_sub(shared as i64, Ordering::Relaxed);
             less += shared;
@@ -330,7 +350,7 @@ impl Meter {
         self.heap.set(0);
         self.ahead.set(0);
         self.put_limit(0);
-        -(less as i64)
+        -(less as i64) - queued
     }
 
     /// Frames of the count that are pages and page tables.
@@ -389,8 +409,9 @@ impl Meter {
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
         let was = held(self.used(), self.limit());
+        let queued = self.queued(limit) as i64 - self.queued(self.limit()) as i64;
         self.put_limit(limit);
-        held(self.used(), limit) as i64 - was as i64
+        held(self.used(), limit) as i64 - was as i64 + Reserve::queued(queued)
     }
 
     /// Frames set aside for the cell's modules.
@@ -398,14 +419,25 @@ impl Meter {
         self.budget.get()
     }
 
-    /// Sets aside `frames` for the cell's modules, beside its limit.
+    /// Sets aside `frames` for the cell's modules, beside its limit, `rooms`
+    /// of them for channels of those that ended.
     /// Returns the change of the [`RESERVE`] this makes, for the caller to
     /// add as [`move_limit`](Self::move_limit)'s.
     #[must_use]
-    pub fn move_budget(&self, frames: u64) -> i64 {
-        let was = self.budget.get();
+    pub fn move_budget(&self, frames: u64, rooms: u64) -> i64 {
+        let was = (self.budget.get(), self.rooms.get());
         self.budget.set(frames);
-        frames as i64 - was as i64
+        self.rooms.set(rooms);
+        frames as i64 - was.0 as i64 + Reserve::marked(rooms as i64 - was.1 as i64)
+    }
+
+    /// The frames kept in the [`RESERVE`] for its queues, with a limit of
+    /// `limit` frames.
+    fn queued(&self, limit: u64) -> u64 {
+        match limit < Quota::NONE.frames() {
+            true => self.queues.get().div_ceil(FRAME_SIZE),
+            false => 0,
+        }
     }
 
     #[inline(always)]
@@ -434,12 +466,14 @@ impl Meter {
     /// What a cell of no family is credited for `counted` frames it gives
     /// back, of which `freed` had no other holder: all of them against a
     /// limit; without one only those, or a copy would trade what it shares
-    /// for new memory (design D3 of `finite-default-limits`).
+    /// for new memory (design D3 of `finite-default-limits`). Never more
+    /// than its pages count: what it inherited was not counted for it, and
+    /// kernel memory it still holds stays counted.
     #[inline(always)]
     fn back(&self, counted: u64, freed: u64) -> u64 {
         match self.limit() < Quota::NONE.frames() {
-            true => counted,
-            false => freed,
+            true => counted.min(self.pages()),
+            false => freed.min(self.pages()),
         }
     }
 
@@ -512,11 +546,77 @@ impl Meter {
         }
     }
 
+    /// Bytes counted for its queues.
+    pub fn queues(&self) -> u64 {
+        self.queues.get()
+    }
+
+    /// Counts `heap` bytes of kernel memory more, or fewer, and `queues` of
+    /// them for queues, which take them only as they fill: those stay set
+    /// aside if it has a limit. `false`, changing nothing, past the limit.
+    /// One change of the [`RESERVE`], so no other CPU sees them free
+    /// meanwhile, or set aside twice.
+    #[cold]
+    pub fn recount(&self, heap: i64, queues: i64) -> bool {
+        let left = self.queues.get().saturating_add_signed(queues);
+        let bytes = self.heap.get().saturating_add_signed(heap).max(left);
+        let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
+        if used > self.used() && used > self.cap.get() {
+            return false;
+        }
+        self.put_heap(bytes, queues);
+        true
+    }
+
+    /// The change [`recount`](Self::recount) makes, whatever the limit.
+    fn put_heap(&self, bytes: u64, queues: i64) {
+        RESERVE.add(self.move_heap(bytes, queues));
+    }
+
+    /// Counts `bytes` more for queues, past the limit if need be: they were
+    /// counted within the limit of a cell that ended, which goes back to this
+    /// one. Returns the change of the [`RESERVE`] this makes, for the caller
+    /// to add as [`move_limit`](Self::move_limit)'s.
+    #[must_use]
+    pub fn take_on(&self, bytes: u64) -> i64 {
+        self.move_heap(self.heap.get() + bytes, bytes as i64)
+    }
+
+    /// [`put_heap`](Self::put_heap), returning the change of the
+    /// [`RESERVE`].
+    fn move_heap(&self, bytes: u64, queues: i64) -> i64 {
+        let limit = self.limit();
+        let was = (held(self.used(), limit), self.queued(limit));
+        let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
+        self.heap.set(bytes);
+        self.used.set(used);
+        self.queues
+            .set(self.queues.get().saturating_add_signed(queues));
+        let queued = self.queued(limit) as i64 - was.1 as i64;
+        held(used, limit) as i64 - was.0 as i64 + Reserve::queued(queued)
+    }
+
+    /// [`charge`](Self::charge) of `bytes` for a queue.
+    pub fn charge_queue(&self, bytes: u64) -> bool {
+        self.recount(bytes as i64, bytes as i64)
+    }
+
+    /// Gives back what [`charge_queue`](Self::charge_queue) counted.
+    pub fn credit_queue(&self, bytes: u64) {
+        self.recount(-(bytes as i64), -(bytes as i64));
+    }
+
+    /// [`bring`](Self::bring) of `bytes`, of which `queues` are for queues.
+    pub fn bring_queues(&self, bytes: u64, queues: u64) {
+        self.put_heap(self.heap.get().saturating_add(bytes), queues as i64);
+    }
+
     /// Gives back `bytes` counted by [`charge`](Self::charge), never more
-    /// than were (what a cell inherited was never counted for it).
+    /// than were (what a cell inherited was never counted for it), nor any
+    /// of its queues'.
     pub fn credit(&self, bytes: u64) {
         let heap = self.heap.get();
-        let less = heap.saturating_sub(bytes);
+        let less = heap.saturating_sub(bytes).max(self.queues.get().min(heap));
         let frames = heap.div_ceil(FRAME_SIZE) - less.div_ceil(FRAME_SIZE);
         self.heap.set(less);
         self.set_used(self.used().saturating_sub(frames));
@@ -526,8 +626,10 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         match self.pot {
-            None => RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0),
-            Some(_) => RESERVE.add(self.leave()),
+            None if self.queues.get() == 0 && self.rooms.get() == 0 => {
+                RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0)
+            }
+            _ => RESERVE.add(self.leave()),
         }
     }
 }
@@ -545,7 +647,40 @@ impl Reserve {
     /// page short for a moment.
     #[inline]
     pub fn frames(&self) -> u64 {
-        (self.0.load(Ordering::Relaxed) as i64).max(0) as u64
+        Self::both(self.0.load(Ordering::Relaxed)).0.max(0) as u64
+    }
+
+    /// Those of [`frames`](Self::frames) that no filled queue may have taken
+    /// already: a cell with a limit is refused none of its own for them.
+    #[inline]
+    pub fn promised(&self) -> u64 {
+        let (frames, queued) = Self::both(self.0.load(Ordering::Relaxed));
+        (frames - queued).max(0) as u64
+    }
+
+    /// The change to [`add`](Self::add) for `frames` more, or fewer, kept
+    /// for queues. The two counts are one word, so no CPU sees one changed
+    /// without the other.
+    const fn queued(frames: i64) -> i64 {
+        frames + Self::marked(frames)
+    }
+
+    /// The change for `frames` more, or fewer, of those already set aside to
+    /// be for queues.
+    const fn marked(frames: i64) -> i64 {
+        frames << Self::QUEUED_AT
+    }
+
+    /// Where the frames kept for queues are counted: above 128 TiB of
+    /// memory, and up to 1 TiB of queues.
+    const QUEUED_AT: u32 = 36;
+
+    /// The frames set aside, and how many of them are for queues.
+    #[inline(always)]
+    fn both(word: u64) -> (i64, i64) {
+        const UP: u32 = u64::BITS - Reserve::QUEUED_AT;
+        let frames = (word << UP) as i64 >> UP;
+        (frames, (word as i64 - frames) >> Self::QUEUED_AT)
     }
 
     /// Sets `more` frames aside, or as many fewer if negative.
@@ -745,7 +880,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             let used = meter.used();
             if meter.pot.is_none() {
                 let count = size.bytes() / FRAME_SIZE;
-                return meter.set_used(used.saturating_sub(meter.back(count, freed)));
+                return meter.set_used(used - meter.back(count, freed));
             }
             let count = match size {
                 PageSize::Small => 1,
@@ -760,7 +895,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.frames.release_run(phys, count, |counted, freed| {
             let used = meter.used();
             match meter.pot {
-                None => meter.set_used(used.saturating_sub(meter.back(counted, freed))),
+                None => meter.set_used(used - meter.back(counted, freed)),
                 Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
             }
         });
@@ -808,6 +943,10 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.meter.credit(bytes);
     }
 
+    fn recount(&mut self, bytes: i64, queues: i64) -> bool {
+        self.meter.recount(bytes, queues)
+    }
+
     fn copied(&mut self, frames: u64) -> u64 {
         let copied = self.meter.copied() + frames;
         self.meter.set_copied(copied);
@@ -817,6 +956,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
 
 #[cfg(test)]
 mod family_tests;
+
+#[cfg(test)]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {
@@ -925,6 +1067,37 @@ mod tests {
         assert_eq!(used.used(), 3);
     }
 
+    /// Channels of a cell that ended count for its parent, or in its module
+    /// budget: what is set aside for them stays so, for queues.
+    #[test]
+    fn channels_of_a_cell_that_ended_count_above_it() {
+        let _alone = serial();
+        const ROOM: u64 = 3 * FRAME_SIZE;
+        let both = || (RESERVE.frames(), RESERVE.promised());
+        let parent = Meter::new(0, u64::MAX);
+        RESERVE.add(parent.move_limit(50) + parent.move_budget(30, 0));
+        let child = Meter::new(5, 20);
+        assert!(child.charge_queue(ROOM));
+        assert_eq!(both(), (95, 92));
+        let aside = child.end();
+        RESERVE.add(parent.move_limit(70) + parent.take_on(ROOM) - aside as i64);
+        assert_eq!((both(), parent.used()), ((100, 97), 3));
+        // Past its limit, it keeps them and is refused more.
+        parent.set_limit(2);
+        assert_eq!((both(), parent.charge_queue(1)), ((33, 30), false));
+        parent.set_limit(70);
+        parent.credit_queue(ROOM);
+        assert_eq!((both(), parent.used()), ((100, 100), 0));
+        // A module's: the sum stays, and what is its own.
+        RESERVE.add(parent.move_budget(30, 3));
+        assert_eq!((both(), parent.used()), ((100, 97), 0));
+        RESERVE.add(parent.move_budget(30, 0));
+        assert_eq!(both(), (100, 100));
+        RESERVE.add(parent.move_budget(30, 3));
+        drop(parent);
+        assert_eq!(both(), (0, 0));
+    }
+
     /// Frames that go from one meter's limit to another's stay set aside once.
     #[test]
     fn moved_limits_change_the_reserve_at_once() {
@@ -946,13 +1119,13 @@ mod tests {
     fn a_module_budget_is_set_aside_with_its_cell() {
         let _serial = serial();
         let agent = Meter::new(10, 100);
-        RESERVE.add(agent.move_limit(60) + agent.move_budget(40));
+        RESERVE.add(agent.move_limit(60) + agent.move_budget(40, 0));
         assert_eq!((agent.limit(), RESERVE.frames()), (60, 90));
         let module = Meter::new(0, u64::MAX);
-        RESERVE.add(module.move_limit(30) + agent.move_budget(10));
+        RESERVE.add(module.move_limit(30) + agent.move_budget(10, 0));
         assert_eq!((agent.budget(), RESERVE.frames()), (10, 90));
         drop(module);
-        RESERVE.add(agent.move_budget(40));
+        RESERVE.add(agent.move_budget(40, 0));
         assert_eq!(RESERVE.frames(), 90);
         drop(agent);
         assert_eq!(RESERVE.frames(), 0);
@@ -1129,7 +1302,7 @@ mod tests {
         };
         let page = m.alloc().expect("within quota");
         assert!(m.charge(1));
-        RESERVE.add(used.move_budget(5));
+        RESERVE.add(used.move_budget(5, 0));
         assert_eq!(RESERVE.frames(), 1 + 5);
         m.free(page, PageSize::Small);
         assert_eq!(used.end(), 4 + 5);

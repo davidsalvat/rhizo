@@ -11,7 +11,7 @@ reason the proposal gives; the pull request shows both results.
 - [x] 1.3 Kernel: `RESERVE` changed with the frames a cell takes, gives back or copies, under the allocator's lock (D5). Verify the in-kernel `reserved_cells_take_large_pages_at_once` on 4 CPUs with `cargo xtask test --only ktest-smp` on both architectures
 
 - [x] 1.4 Kernel: the counts of 2 MiB pages in pieces (D2), the size in `share`, `try_share` and `is_shared`. Verify the in-kernel `parts_of_a_split_page_come_back_one_by_one` with `cargo xtask test --only ktest` on both architectures and `cell.large_write_bytes` unchanged
-- [ ] 1.6 Kernel: admission of a root, of a host's copies and of a volume checks and sets aside at once (D5). Verify an in-kernel test on 4 CPUs in which a cell without a limit takes frames while the host admits roots
+- [x] 1.6 Kernel: admission of a root, of a host's copies and of a volume checks and sets aside at once (D5). Verify an in-kernel test on 4 CPUs in which a cell without a limit takes frames while the host admits roots
 
 ## 2. Forks and templates
 

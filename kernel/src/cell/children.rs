@@ -408,6 +408,7 @@ impl Host {
     pub(super) fn abandon(&mut self, child: &Live) {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
+        shut_channels(&[id]);
         Self::discard(child);
         self.leave_child(child);
     }

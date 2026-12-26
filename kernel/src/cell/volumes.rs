@@ -107,11 +107,10 @@ impl Aside {
     fn take(needs: u64, others: u64) -> Result<Self, VolumeError> {
         let frames = needs.div_ceil(FRAME_SIZE);
         let left = (memory::shared_frames() / 4).saturating_sub(others);
-        if frames > left || !cells_may_take(needs) {
+        if frames > left || !image::admit(needs) {
             let left = left.min(memory::free_for_cells()) * FRAME_SIZE;
             return Err(VolumeError::NoMemory { needs, left });
         }
-        memory::RESERVE.hold(frames);
         Ok(Self {
             frames,
             kept: frames,

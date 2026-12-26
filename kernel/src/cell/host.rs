@@ -58,6 +58,8 @@ pub(super) struct Suspended {
     pub(super) frames: u64,
     /// The bytes of kernel memory counted for it, their frames in `frames`.
     pub(super) heap: u64,
+    /// How many of them are for queues (`Meter::queue`).
+    pub(super) queues: u64,
     /// The sockets it holds.
     pub(super) sockets: u32,
     /// Its limits changed since: the snapshot has the old ones.
@@ -165,6 +167,9 @@ pub struct Host {
     /// cell table (design D4 of `add-cell-hierarchy`), counted in
     /// [`RESERVED_SOCKETS`] and [`RESERVED_CELLS`].
     pub(super) reserved: rhizo_cap::Limits,
+    /// Frames set aside for reserved roots by [`admits`](Self::admits) until
+    /// their meters do ([`put_aside`](Self::put_aside)).
+    pub(super) admitted: i64,
     /// The meters of cells with a memory limit that do not run (suspended,
     /// children frozen into templates, copies being restored): what their
     /// limits leave stays set aside (design D4).
@@ -247,6 +252,7 @@ impl Host {
             ends: Vec::new(),
             settling: false,
             reserved: rhizo_cap::Limits::ZERO,
+            admitted: 0,
             held_aside: Vec::new(),
             held_signals: rhizo_cell::signals::Held::new(),
             published: Published::default(),
@@ -889,6 +895,9 @@ impl Host {
         if let Some((due, _)) = self.late {
             wake = Some(wake.map_or(due, |w| w.min(due)));
         }
+        if let Some(due) = super::handles::input_due() {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
         // Never past the run's time limit: another CPU's timer may hold the
         // cells' deadline, and nothing else may wake this CPU.
         #[cfg(feature = "ktest")]
@@ -941,6 +950,7 @@ impl Drop for Host {
         self.refresh_reserved();
         self.held_aside.clear();
         for end in self.ends.drain(..) {
+            shut_channels(&[end.id]);
             memory::RESERVE.release(end.aside);
         }
         self.drop_held();

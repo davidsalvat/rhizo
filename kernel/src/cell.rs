@@ -117,6 +117,8 @@ use frames::*;
 #[cfg(feature = "ktest")]
 pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
 use gang::*;
+#[cfg(feature = "ktest")]
+pub use handles::input_waits;
 use handles::*;
 pub use host::*;
 pub use image::*;
@@ -142,6 +144,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use tree::reserved;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use usage::{Asked, Usages};
 #[cfg(feature = "control")]

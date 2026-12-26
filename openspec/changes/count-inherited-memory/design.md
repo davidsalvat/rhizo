@@ -252,9 +252,9 @@ That is one CPU model and one case: `RESERVE` and the allocator are global, so
 cells of one domain and of several take the same path.
 
 It is built in two parts. Task 1.3 does the first two points, for every
-frame a cell takes, gives back or copies. Until task 1.6 does the third,
-admission checks first and sets aside when the cell's meter gets its limit;
-a cell without a limit on another CPU can take those frames in between.
+frame a cell takes, gives back or copies. Task 1.6 does the third: the host
+keeps what it admitted aside until the meters that count it do, in one change
+with them, or until the root, copy or volume is refused for another reason.
 
 Changes that move no frame (a page given back that another cell maps, D4)
 leave `RESERVE` as it is and need no lock.

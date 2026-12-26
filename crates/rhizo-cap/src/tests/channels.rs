@@ -168,7 +168,7 @@ static GIVEN: AtomicU64 = AtomicU64::new(0);
 
 /// A queue asks before it grows, and only then; refused, the message is not
 /// sent and nothing changes. A channel counted in its creator's limit asks
-/// nothing until its creator ended, and one of the host's nothing at all.
+/// nothing, under its creator's next number too, and one of the host's neither.
 #[test]
 fn queues_ask_before_they_grow() {
     fn take(bytes: u64, holds: u64) -> bool {
@@ -202,13 +202,44 @@ fn queues_ask_before_they_grow() {
         assert_eq!(got, Recv::Message { len: 5, handles: 1 });
     }
     assert_eq!(GIVEN.load(Relaxed), 1, "asked once");
-    // Its creator resumed under another number, then ended.
+    // Its creator resumed under another number.
     LEFT.store(0, Relaxed);
     let big = [0; 4096];
     ch.rekey(1, 2);
     assert_eq!(ch.send(2 * counted, &big, &[]), Ok(()));
-    ch.rekey(2, HOST);
-    assert_eq!(ch.send(2 * counted, &[0; 9000], &[]), Err(Error::NoMemory));
+    // It ended, and its parent counts it.
+    assert_eq!(ch.hand_on(2, 3, false), 2);
+    assert_eq!(ch.send(2 * counted, &[0; 9000], &[]), Ok(()));
+}
+
+/// Spec `cell-hierarchy`, "Channels nobody counts any more": no message goes
+/// in on either end, what waits comes out, then end of file.
+#[test]
+fn a_shut_channel_only_delivers() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(limits(8 * ROOM, 4)), 0).unwrap();
+    let mut ch = Channels::new();
+    let [one, other] = [0; 2].map(|_| ch.create(&t, Actor::Cell(1), &none).unwrap());
+    let [a, b] = Channels::endpoints(one);
+    ch.send(a, b"waits", &[7]).unwrap();
+    let mut told = Vec::new();
+    ch.shut(1, &mut |c| told.push(c));
+    assert_eq!(told, [one, other]);
+    for end in [a, b] {
+        assert_eq!(ch.send(end, b"late", &[]), Err(Error::Pipe));
+        assert!(ch.is_over(end) && ch.is_open(end) == Some(true));
+    }
+    let mut hs = [0; H];
+    let first = ch.recv(b, &mut [0; 8], &mut hs);
+    assert_eq!(first, Ok(Recv::Message { len: 5, handles: 1 }));
+    assert_eq!(ch.recv(b, &mut [0; 8], &mut hs), Ok(Recv::End));
+    assert_eq!(ch.recv(a, &mut [0; 8], &mut hs), Ok(Recv::End));
+    assert_eq!((ch.owned(1), ch.owned(HOST)), (0, 2));
+    // The next channel in its place is a new one.
+    ch.close(a, &mut |_| {});
+    assert_eq!(ch.close(b, &mut |_| {}), Some(HOST));
+    assert_eq!(ch.create(&t, Actor::Cell(1), &none), Ok(one));
+    assert_eq!(ch.send(a, b"new", &[]), Ok(()));
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +354,90 @@ proptest! {
                 let (m, b) = ch.queued(a + s as u32).unwrap();
                 prop_assert_eq!(m, q.len());
                 prop_assert!(m <= QUEUE_MESSAGES_MAX as usize && b <= QUEUE_BYTES_MAX as usize);
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Each cell is told once of each channel it counts that ended, under
+    /// the number it has by then, and the host of none; a channel ends
+    /// without asking for memory (issue #741). Those of a cell that ended
+    /// count for the cell they are handed to, in its module budget or not,
+    /// or take no more messages (issue #742).
+    #[test]
+    fn ended_channels_are_told_to_their_creators(
+        ops in prop::collection::vec((0u8..11, 1u32..=8, any::<prop::sample::Index>()), 1..200),
+    ) {
+        FAIL_IN.with(|f| f.set(None));
+        let mut t = Tree::new();
+        for cell in 1..=8 {
+            t.add_root(cell, spec(limits(64 << 20, 1)), 0).unwrap();
+        }
+        let mut ch = Channels::new();
+        // Each channel, who counts it, and whether in a module budget.
+        let mut live: Vec<(u32, u32, bool)> = Vec::new();
+        let mut told = [0u32; 9];
+        for (op, cell, pick) in ops {
+            match op {
+                0..=3 => {
+                    live.push((ch.create(&t, Actor::Cell(cell), &none).unwrap(), cell, false));
+                }
+                4 | 5 if !live.is_empty() => {
+                    let (c, owner, budget) = live.swap_remove(pick.index(live.len()));
+                    let [a, b] = Channels::endpoints(c);
+                    FAIL_IN.with(|f| f.set(Some(0)));
+                    prop_assert_eq!(ch.close(a, &mut |_| {}), None);
+                    prop_assert_eq!(ch.close(b, &mut |_| {}), Some(owner));
+                    FAIL_IN.with(|f| f.set(None));
+                    told[owner as usize] += u32::from(!budget);
+                }
+                6 => {
+                    let n = core::mem::take(&mut told[cell as usize]);
+                    prop_assert_eq!(ch.take_ended(cell), n);
+                }
+                // Resumed under another number.
+                4 | 5 | 7 => {
+                    let new = 1 + pick.index(8) as u32;
+                    ch.rekey(cell, new);
+                    for c in live.iter_mut().filter(|c| c.1 == cell) {
+                        c.1 = new;
+                    }
+                    let n = core::mem::take(&mut told[cell as usize]);
+                    told[new as usize] += n;
+                }
+                // It ended: a child, a module, or without anyone to count.
+                _ => {
+                    let to = pick.index(9) as u32;
+                    if to == cell {
+                        continue;
+                    }
+                    let mut n = 0;
+                    for c in live.iter_mut().filter(|c| c.1 == cell) {
+                        *c = (c.0, to, to != HOST && op == 8);
+                        n += 1;
+                    }
+                    told[cell as usize] = 0;
+                    match to {
+                        HOST => ch.shut(cell, &mut |_| n -= 1),
+                        _ => n -= ch.hand_on(cell, to, op == 8),
+                    }
+                    prop_assert_eq!(n, 0, "each of them");
+                }
+            }
+            told[HOST as usize] = 0;
+            for cell in 0..=8 {
+                prop_assert_eq!(ch.has_ended(cell), told[cell as usize] > 0);
+                let of = |budget: bool| live.iter().filter(|c| c.1 == cell && (!budget || c.2)).count();
+                prop_assert_eq!(ch.owned(cell) as usize, of(false));
+                prop_assert_eq!(ch.in_budget(cell) as usize, of(true));
+            }
+            prop_assert_eq!(ch.none_ended(), told == [0; 9]);
+            for &(c, owner, _) in &live {
+                let sent = ch.send(2 * c, b"", &[]);
+                prop_assert_eq!(sent == Err(Error::Pipe), owner == HOST);
             }
         }
     }

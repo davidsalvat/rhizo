@@ -44,7 +44,8 @@ mod budget;
 use budget::Budgets;
 pub use budget::{Budget, Dir};
 mod endpoints;
-pub use endpoints::Request;
+use endpoints::NOW;
+pub use endpoints::{Input, Request};
 mod record;
 mod wire;
 
@@ -81,10 +82,39 @@ pub const SOCKETS_MAX: usize = 4096;
 /// through the card both ways.
 pub const SOCKET_BYTES: u64 = (STREAM_BUF + size_of::<Socket>()) as u64;
 const _: () = assert!(STREAM_BUF >= 2 * wire::TCP_BUF && DGRAM_BUF <= STREAM_BUF);
-/// What a queued datagram counts of [`DGRAM_BUF`]: its bytes, and at least
-/// its place in the queue, so that empty ones fill it too.
+/// What a queued datagram counts of [`DGRAM_BUF`]: its bytes and its place
+/// in the queue.
 fn dgram_cost(data: &[u8]) -> usize {
-    data.len().max(size_of::<(Addr, Vec<u8>)>())
+    data.len() + PLACE
+}
+
+/// A datagram's place in its queue.
+const PLACE: usize = size_of::<(Addr, Vec<u8>)>();
+
+/// The memory a queue needs to grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Growth {
+    pub bytes: u64,
+    /// Whether a cell counts the queue's socket, so has it set aside if it
+    /// has a memory limit.
+    pub counted: bool,
+}
+
+impl Growth {
+    const NONE: Self = Self {
+        bytes: 0,
+        counted: false,
+    };
+}
+
+/// How long to make queue `q` for `n` more items: twice as long, never past
+/// `max`; 0 if it has room.
+#[inline(always)]
+fn longer<T>(q: &VecDeque<T>, n: usize, max: usize) -> usize {
+    match q.capacity() - q.len() < n {
+        true => (2 * q.capacity()).max(q.len() + n).min(max),
+        false => 0,
+    }
 }
 
 /// Most connections of one network that wait to be accepted though their
@@ -344,6 +374,17 @@ struct Socket {
 }
 
 impl Socket {
+    /// The places its queue is to have for datagram `data`, which fits, if
+    /// not those it has: twice as many, but never so many that with the data
+    /// they take more than [`DGRAM_BUF`]. Fewer than now once data takes
+    /// what unused places did: half of those there is room for, so that the
+    /// next datagrams do not move the queue again.
+    fn places_for(&self, data: &[u8]) -> Option<usize> {
+        let (now, need) = (self.dgrams.capacity(), self.dgrams.len() + 1);
+        let spare = (DGRAM_BUF - self.dgram_bytes - dgram_cost(data)) / PLACE;
+        (!(need..=need + spare).contains(&now)).then(|| (2 * now).clamp(need, need + spare / 2))
+    }
+
     /// Whether it is a connection through the card that never opened.
     fn is_connecting(&self) -> bool {
         matches!(
@@ -496,6 +537,8 @@ pub struct Net {
     /// Sockets kept for the cells of reserved domains, which no other
     /// cell's call may take ([`set_reserved`](Self::set_reserved)).
     reserved: usize,
+    /// What [`take_growth`](Self::take_growth) returns.
+    growth: Growth,
     /// The sockets the current call looked at: its waiter joins their wait
     /// queues if it blocks ([`end_call`](Self::end_call)).
     looked: RefCell<Vec<Handle>>,
@@ -528,11 +571,9 @@ pub struct Net {
     turns: Vec<u32>,
     /// Sessions held since boot: the last one's serial.
     serials: u64,
-    /// The creators of cells' channels that ended, one entry per channel:
-    /// their reserved room comes back to them.
-    refunds: Vec<u32>,
-    /// The kernel has something to do after the call ([`Net::take_after`]).
-    after: bool,
+    /// What the kernel has to do after the call ([`Net::take_after`]):
+    /// [`NOW`] and [`ROOM`].
+    after: u8,
     /// The calling cell received from another cell ([`Net::take_received`]).
     received: bool,
 }
@@ -649,6 +690,7 @@ impl Net {
             builders: Vec::new(),
             card_draws: 0,
             reserved: 0,
+            growth: Growth::NONE,
             channels: Channels::new(),
             ends: Vec::new(),
             by_grant: Vec::new(),
@@ -661,8 +703,7 @@ impl Net {
             asked: Vec::new(),
             turns: Vec::new(),
             serials: 0,
-            refunds: Vec::new(),
-            after: false,
+            after: 0,
             received: false,
         }
     }
@@ -1152,7 +1193,7 @@ impl Net {
             } => {
                 rhizo_cap::take(&mut self.by_grant, (grant, h));
                 self.dropped.push(grant);
-                self.after = true;
+                self.after |= NOW;
                 self.leave_end(h, end, next);
                 #[cfg(test)]
                 self.check().expect("the sockets by grant");
@@ -1165,7 +1206,7 @@ impl Net {
     fn reset(&mut self, h: Handle) {
         if let Ok(s) = self.get_mut(h) {
             s.state = State::Reset { pending: true };
-            s.rx.clear();
+            s.rx = VecDeque::new(); // its memory too: nobody may count it
             s.eof = true;
             self.touch(h);
         }
@@ -1390,7 +1431,10 @@ impl Net {
             });
         let gone = |&&q: &&Handle| {
             let state = self.get(q).map(|q| &q.state);
-            matches!(state, Ok(State::Connected { peer: None }))
+            matches!(
+                state,
+                Ok(State::Connected { peer: None } | State::Reset { .. })
+            )
         };
         queues.flatten().filter(gone).count()
     }
@@ -1610,10 +1654,25 @@ impl Net {
     // (`cell.loopback_rtt_insns`).
     #[inline(always)]
     pub fn send(&mut self, h: Handle, data: &[u8], to: Option<&Addr>) -> Result<usize> {
+        self.send_within(h, data, to, u64::MAX)
+    }
+
+    /// [`send`](Self::send), with leave for a loopback queue to take `room`
+    /// bytes of memory if it has to grow: `NoMemory`, changing nothing, if
+    /// it needs more ([`take_growth`](Self::take_growth)) or the kernel has
+    /// none.
+    #[inline(always)]
+    pub fn send_within(
+        &mut self,
+        h: Handle,
+        data: &[u8],
+        to: Option<&Addr>,
+        room: u64,
+    ) -> Result<usize> {
         self.look(h);
         let s = self.get_mut(h)?;
         if s.ty == Type::Dgram {
-            return self.send_datagram(h, data, to);
+            return self.send_datagram(h, data, to, room);
         }
         if s.shut_wr {
             return Err(Error::Pipe);
@@ -1648,18 +1707,63 @@ impl Net {
             }
             _ => return Err(Error::NotConn),
         };
-        let p = self.get_mut(peer)?;
-        let room = STREAM_BUF - p.rx.len();
-        if room == 0 {
+        let mut p = self.get_mut(peer)?;
+        let left = STREAM_BUF - p.rx.len();
+        if left == 0 {
             return Err(Error::Again);
         }
-        let n = room.min(data.len());
+        let n = left.min(data.len());
+        if p.rx.capacity() - p.rx.len() < n {
+            p = self.grow(peer, n, room)?;
+        }
         p.rx.extend(&data[..n]);
         self.touch(peer);
         Ok(n)
     }
 
-    fn send_datagram(&mut self, h: Handle, data: &[u8], to: Option<&Addr>) -> Result<usize> {
+    /// Socket `h` with room for `n` more bytes to read, taking at most
+    /// `room` bytes of memory.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, h: Handle, n: usize, room: u64) -> Result<&mut Socket> {
+        let s = self.get(h)?;
+        let need = Growth {
+            bytes: longer(&s.rx, n, STREAM_BUF) as u64,
+            // Not before a cell accepts it.
+            counted: s.refs != 0,
+        };
+        self.within(need, room)?;
+        let want = need.bytes as usize;
+        let s = self.get_mut(h)?;
+        s.rx.try_reserve_exact(want - s.rx.len())
+            .map_err(|_| Error::NoMemory)?;
+        Ok(s)
+    }
+
+    /// `NoMemory` if `need`, noted for the caller to ask for, is more than
+    /// `room`.
+    fn within(&mut self, need: Growth, room: u64) -> Result<()> {
+        if need.bytes <= room {
+            return Ok(());
+        }
+        self.growth = need;
+        Err(Error::NoMemory)
+    }
+
+    /// The memory a queue needs to grow for the
+    /// [`send_within`](Self::send_within) that just failed, none if it
+    /// failed for something else.
+    pub fn take_growth(&mut self) -> Growth {
+        core::mem::replace(&mut self.growth, Growth::NONE)
+    }
+
+    fn send_datagram(
+        &mut self,
+        h: Handle,
+        data: &[u8],
+        to: Option<&Addr>,
+        room: u64,
+    ) -> Result<usize> {
         let s = self.get(h)?;
         if s.shut_wr {
             return Err(Error::Pipe);
@@ -1710,8 +1814,26 @@ impl Net {
             && r.dgram_bytes + dgram_cost(data) <= DGRAM_BUF
             && !r.shut_rd
         {
+            let places = r.places_for(data);
+            let need = Growth {
+                bytes: (data.len() + places.unwrap_or(0) * PLACE) as u64,
+                counted: true,
+            };
+            self.within(need, room)?;
+            let (mut kept, mut moved) = (Vec::new(), VecDeque::new());
+            if kept.try_reserve_exact(data.len()).is_err()
+                || moved.try_reserve_exact(places.unwrap_or(0)).is_err()
+            {
+                return Err(Error::NoMemory);
+            }
+            kept.extend_from_slice(data);
+            let r = self.get_mut(i)?;
+            if places.is_some() {
+                moved.append(&mut r.dgrams);
+                r.dgrams = moved;
+            }
             r.dgram_bytes += dgram_cost(data);
-            r.dgrams.push_back((from, data.to_vec()));
+            r.dgrams.push_back((from, kept));
             self.touch(i);
         }
         Ok(data.len())

@@ -26,6 +26,13 @@ pub(super) static RESERVED_SOCKETS: AtomicU32 = AtomicU32::new(0);
 /// descendant limit, at most `rhizo_cap::limits::CELLS_MAX`.
 pub(super) static RESERVED_CELLS: AtomicU32 = AtomicU32::new(0);
 
+/// Sockets and cells the reserved roots hold.
+#[cfg(feature = "ktest")]
+pub fn reserved() -> (u32, u32) {
+    let now = |n: &AtomicU32| n.load(Ordering::Relaxed);
+    (now(&RESERVED_SOCKETS), now(&RESERVED_CELLS))
+}
+
 /// Most sockets the reserved roots may hold together.
 const RESERVED_SOCKETS_MAX: u64 = (rhizo_net::SOCKETS_MAX / 2) as u64;
 
@@ -128,8 +135,11 @@ impl Host {
     /// less what is set aside for other reserved domains (the kernel's
     /// caches dropped if need be), sockets within half of the kernel's and
     /// cells within its cell table, beside the roots without a memory limit
-    /// in it.
-    fn admits(&self, more: Limits) -> bool {
+    /// in it. The memory is set aside at once, until
+    /// [`put_aside`](Self::put_aside), which the caller calls whatever
+    /// comes of it.
+    fn admits(&mut self, more: Limits) -> bool {
+        debug_assert_eq!(self.admitted, 0, "admitted, and never put aside");
         let sockets = u64::from(RESERVED_SOCKETS.load(Ordering::Relaxed)) + u64::from(more.sockets);
         let cells = u64::from(RESERVED_CELLS.load(Ordering::Relaxed))
             + u64::from(self.tree.get().unreserved())
@@ -138,8 +148,19 @@ impl Host {
             && cells <= u64::from(rhizo_cap::limits::CELLS_MAX)
             && (more.memory == 0 || {
                 closing_gives_way(more.memory);
-                cells_may_take(more.memory)
+                let fits = admit(more.memory);
+                if fits {
+                    self.admitted += more.memory.div_ceil(FRAME_SIZE) as i64;
+                }
+                fits
             })
+    }
+
+    /// Adds `more`, what meters set aside from now on, to the
+    /// [`RESERVE`](memory::RESERVE), in one step with giving back what an
+    /// [admission](Self::admits) set aside for them. 0: nothing came of it.
+    pub(super) fn put_aside(&mut self, more: i64) {
+        memory::RESERVE.add(more - core::mem::take(&mut self.admitted));
     }
 
     /// The tree of this host's cells.
@@ -204,6 +225,9 @@ impl Host {
         module: bool,
     ) -> Result<(), TreeError> {
         let id = child.cell.id;
+        if module {
+            self.count_module_rooms(parent);
+        }
         let used = self.usage(parent);
         let by = Actor::Cell(parent);
         let capped = usize::from(spec.cpu_max != u32::MAX);
@@ -238,7 +262,7 @@ impl Host {
         (q.memory, q.cpu_ns, q.sockets) = (own.memory, own.cpu_ns, own.sockets);
         let q = cell.quota;
         let more =
-            child.frames.move_limit(q.frames()) + child.frames.move_budget(budget / FRAME_SIZE);
+            child.frames.move_limit(q.frames()) + child.frames.move_budget(budget / FRAME_SIZE, 0);
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
@@ -259,28 +283,18 @@ impl Host {
     /// Gives `parent` back, in one step, what is set aside for `child`, which
     /// the tree does not have.
     pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
-        let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
+        let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0, 0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets
-    /// aside beside its limit.
-    pub(super) fn module_frames(&self, id: u32) -> u64 {
+    /// aside beside its limit, and those of them for channels of its ended
+    /// modules.
+    pub(super) fn module_frames(&self, id: u32) -> (u64, u64) {
         let tree = self.tree.get();
-        tree.own_with_modules(id).map_or(0, |o| o.1) / FRAME_SIZE
-    }
-
-    /// Frames each copy of root `id`, whose own limit is `memory`, holds
-    /// beside that limit: what `id` gave its modules and its children, as a
-    /// copy has neither. They are set aside from the admission of the copies
-    /// until their meters have them ([`copies_entered`](Self::copies_entered)):
-    /// nobody takes them while the copies are made. Nothing for other cells.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn copy_holds(&self, id: u32, memory: u64) -> i64 {
-        let root = self.tree.get().get(id).filter(|n| n.is_root());
-        root.map_or(0, |n| (n.limits().memory - memory) / FRAME_SIZE) as i64
+        let budget = tree.own_with_modules(id).map_or(0, |o| o.1) / FRAME_SIZE;
+        (budget, tree.module_rooms(id).div_ceil(FRAME_SIZE))
     }
 
     /// Whether cell `id` is a root of the tree.
@@ -336,9 +350,9 @@ impl Host {
     /// kernel's reservations count, with what the source gave its children
     /// back in their own limits; copies of a child are carved from its
     /// parent, which may then use that much less. Out of line: copies of
-    /// cells without a memory limit never come here. A child's copies wipe
-    /// their ranges now, within their own limits: without memory for that
-    /// all are gone again, and `false`.
+    /// cells without a memory limit never come here. The copies wipe their
+    /// ranges now, within their own limits: without memory for that all are
+    /// gone again, and `false`.
     #[cold]
     #[inline(never)]
     pub(super) fn copies_entered(&mut self, source: u32, copies: &mut [Box<Live>]) -> bool {
@@ -346,26 +360,22 @@ impl Host {
         let mut more = 0;
         for copy in copies.iter_mut() {
             if let Some((own, budget)) = self.tree.get().own_with_modules(copy.cell.id) {
-                // A root's has held the rest since it was admitted.
-                more -= self.copy_holds(copy.cell.id, copy.cell.quota.memory);
                 copy.cell.quota.memory = own.memory;
                 more += copy.frames.move_limit(copy.cell.quota.frames());
-                more += copy.frames.move_budget(budget / FRAME_SIZE);
+                more += copy.frames.move_budget(budget / FRAME_SIZE, 0);
             }
         }
-        if parent == HOST {
-            memory::RESERVE.add(more);
-            self.refresh_reserved();
-            return true;
-        }
         more += self.sync(parent);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         let whole = (copies.iter()).all(|c| c.demand.wx.is_empty() || snapshot::wipe_copy(c));
         if !whole {
             for copy in copies {
                 self.leave_child(copy);
                 Self::discard(copy);
             }
+        }
+        if parent == HOST {
+            self.refresh_reserved();
         }
         whole
     }
@@ -381,9 +391,10 @@ impl Host {
         let (own, budget) = tree.own_with_modules(id).unwrap_or((Limits::ZERO, 0));
         let meter = Meter::new(0, u64::MAX);
         let more =
-            meter.move_limit(own.memory / FRAME_SIZE) + meter.move_budget(budget / FRAME_SIZE);
+            meter.move_limit(own.memory / FRAME_SIZE) + meter.move_budget(budget / FRAME_SIZE, 0);
         self.held_aside.push((id, meter));
-        memory::RESERVE.add(more + self.sync_up(parent));
+        let more = more + self.sync_up(parent);
+        self.put_aside(more);
         self.refresh_reserved();
         own.memory
     }
@@ -395,7 +406,7 @@ impl Host {
     /// line: only cells with a memory limit come here.
     #[cold]
     #[inline(never)]
-    pub(super) fn admits_copies(&self, source: u32, n: usize) -> bool {
+    pub(super) fn admits_copies(&mut self, source: u32, n: usize) -> bool {
         let Some(node) = self.tree.get().get(source).filter(|n| n.is_root()) else {
             return true;
         };
@@ -430,11 +441,14 @@ impl Host {
             .filter(|n| n.is_root())
             .map_or(Limits::ZERO, |n| n.limits().reservation());
         // Its old limit is whole already, in use or set aside for it, its
-        // modules and its children; without one, only what it uses is.
-        let used = match self.held_by(id) {
-            Some(used) => used,
-            None => (self.with_live(id, |live| live.frames.used())).unwrap_or(0),
+        // modules and its children; without one, only what it uses is, and
+        // its queues are not until they fill.
+        let (used, queues) = match self.held_by(id) {
+            Some(held) => held,
+            None => (self.with_live(id, |live| (live.frames.used(), live.frames.queues())))
+                .unwrap_or_default(),
         };
+        let used = used - queues.div_ceil(FRAME_SIZE);
         let has = used.max(old.memory / FRAME_SIZE);
         let more = (new.memory / FRAME_SIZE).saturating_sub(has);
         // A root without a memory limit leaves the count of those as it
@@ -566,8 +580,12 @@ impl Host {
             });
             (cell.pid, cell.domain) = at;
             cell.cpu_ns = 0; // as a fork's
-            if entered && limited {
+            if !entered {
+                self.put_aside(0);
+            } else if limited {
                 cell.quota.memory = self.hold_copy(cell.id);
+            } else if self.is_root(origin) {
+                self.refresh_reserved();
             }
             return entered;
         }
@@ -582,9 +600,6 @@ impl Host {
         };
         let plain = super::shares::plain_root(&spec);
         let reserved = spec.limits.reservation() != Limits::ZERO;
-        if reserved && !self.admits_root(cell.id, spec.limits) {
-            return false;
-        }
         let capped = usize::from(spec.cpu_max != u32::MAX);
         let ready = self.ready(1, plain, move |_| Joins {
             capped,
@@ -594,7 +609,11 @@ impl Host {
         let Ok(ready) = ready else {
             return false;
         };
+        if reserved && !self.admits_root(cell.id, spec.limits) {
+            return false;
+        }
         let Ok(pid) = self.tree_mut(|t| t.add_root(cell.id, spec, source)) else {
+            self.put_aside(0);
             return false;
         };
         (cell.pid, cell.domain) = (pid, cell.id);
@@ -613,17 +632,20 @@ impl Host {
         (own.memory, own.cpu_ns, own.sockets)
     }
 
-    /// The frames set aside for cell `id` while it was suspended.
+    /// The frames set aside for cell `id`, suspended or a copy being
+    /// restored.
     pub(super) fn aside(&self, id: u32) -> u64 {
         let of = self.held_aside.iter().find(|h| h.0 == id);
         // A template's is not its copies'.
-        let of = of.filter(|_| self.is_suspended(id));
+        let of = of.filter(|_| self.templates.iter().all(|(c, ..)| c.id != id));
         of.map_or(0, |(_, m)| m.limit().saturating_sub(m.used()))
     }
 
-    /// The frames counted for suspended cell `id`.
-    fn held_by(&self, id: u32) -> Option<u64> {
-        self.suspended.iter().find(|s| s.id == id).map(|s| s.frames)
+    /// The frames counted for suspended cell `id`, and the bytes of them
+    /// for its queues.
+    fn held_by(&self, id: u32) -> Option<(u64, u64)> {
+        let s = self.suspended.iter().find(|s| s.id == id)?;
+        Some((s.frames, s.queues))
     }
 
     /// Whether cell `id` waits suspended.
@@ -655,13 +677,14 @@ impl Host {
     /// [`enter_restored`]: Self::enter_restored
     pub(super) fn leave_restored(&mut self, cell: &Cell, origin: u32) {
         if cell.domain == cell.id || self.tree.get().get(origin).is_some() {
-            // A new root or a copy.
+            // A new root or a copy: what was set aside for it is its
+            // parent's again, or nobody's.
             let parent = self.tree.get().get(cell.id).map_or(HOST, |n| n.parent());
             let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain));
-            if let Some(meter) = self.take_aside(cell.id) {
-                memory::RESERVE.add(self.sync_up(parent) - meter.end() as i64);
-                self.refresh_reserved();
-            }
+            let held = self.take_aside(cell.id).map_or(0, |m| m.end());
+            let more = self.sync_up(parent) - held as i64;
+            self.put_aside(more);
+            self.refresh_reserved();
         } else {
             self.tree_mut(|t| {
                 if t.rekey(cell.id, origin).is_some() {
@@ -836,6 +859,7 @@ impl Host {
                 "a walk's cell gives nothing back yet"
             );
             let Ok(ended) = ended else {
+                shut_channels(&[id]);
                 memory::RESERVE.release(aside);
                 continue;
             };
@@ -924,7 +948,10 @@ impl Host {
             }
             // Its parent got its reservation back, less promoted ones: what
             // was still set aside for those that ended goes in the same step.
-            let more = self.sync_up(parent);
+            let more = match any_handles() {
+                true => self.sync_up_with_channels((id, &ended.gone), (parent, module)),
+                false => self.sync_up(parent),
+            };
             // A parent that ended too got nothing: its own end, whose record
             // `sync_up` found, gives all of it to the next one up.
             if aside != 0
@@ -944,6 +971,56 @@ impl Host {
         }
     }
 
+    /// [`sync_up`](Self::sync_up) for `to.0`, to whose limit those of cell
+    /// `ended.0` and its descendants `ended.1` went back, or to its module
+    /// budget (`to.1`): it counts from the same step on the channels they
+    /// made (design D1 and D5 of `channels-outlive-their-creator`). Without
+    /// anybody to count them they take no more messages.
+    #[inline(never)]
+    fn sync_up_with_channels(&mut self, ended: (u32, &[u32]), (to, module): (u32, bool)) -> i64 {
+        let all = || ended.1.iter().copied().chain([ended.0]);
+        let mut hand_on = || {
+            with_net(|net| {
+                let channels = net.channels_mut();
+                all().map(|c| channels.hand_on(c, to, module)).sum::<u32>()
+            })
+        };
+        if to == HOST || self.templates.iter().any(|(c, ..)| c.id == to) {
+            all().for_each(|c| shut_channels(&[c]));
+        } else if module {
+            // Without memory to note them, as without a parent.
+            let live = self.tree.get().module_rooms(to) != 0 || {
+                let made = with_net(|net| all().any(|c| net.channels().owned(c) != 0));
+                made && self.tree_mut(|t| t.set_module_rooms(to, 1)).is_ok()
+            };
+            match live {
+                true => {
+                    hand_on();
+                    self.count_module_rooms(to);
+                }
+                false => all().for_each(|c| shut_channels(&[c])),
+            }
+        } else {
+            let more = self.sync_with(to, Some(&mut hand_on));
+            // It ended too: they go on with its own end.
+            hand_on();
+            let above = self.tree.get().get(to).map_or(HOST, |n| n.parent());
+            return more + self.sync_up(above);
+        }
+        self.sync_up(to)
+    }
+
+    /// Counts again what the channels of cell `id`'s ended modules hold of its
+    /// module budget: one that ends tells nobody.
+    pub(super) fn count_module_rooms(&mut self, id: u32) {
+        if self.tree.get().module_rooms(id) != 0 {
+            let n = with_net(|net| net.channels().in_budget(id));
+            let rooms = u64::from(n) * rhizo_cap::ROOM;
+            // It is noted already: that takes no memory.
+            let _ = self.tree_mut(|t| t.set_module_rooms(id, rooms));
+        }
+    }
+
     /// The most frames free for cells after any of the ends applied since
     /// the last call: what another CPU may have seen between two of them.
     #[cfg(feature = "ktest")]
@@ -959,12 +1036,22 @@ impl Host {
     /// the other cells of the same change return.
     #[must_use]
     fn sync(&mut self, id: u32) -> i64 {
+        self.sync_with(id, None)
+    }
+
+    /// [`sync`](Self::sync), the cell counting besides, for its queues, the
+    /// room of as many channels as `more` says. It is called while the cell
+    /// does not run, which so takes back no room of a channel that ends
+    /// before that room is counted for it; not at all if the cell ended.
+    fn sync_with(&mut self, id: u32, more: Option<&mut dyn FnMut() -> u32>) -> i64 {
+        let rooms = || more.map_or(0, |more| u64::from(more()) * rhizo_cap::ROOM);
         let tree = self.tree.get();
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             return 0;
         };
         let (pid, domain) = (n.pid(), n.domain());
         let budget = budget / FRAME_SIZE;
+        let held = tree.module_rooms(id).div_ceil(FRAME_SIZE);
         let apply = |cell: &mut Cell| {
             (cell.pid, cell.domain) = (pid, domain);
             let q = &mut cell.quota;
@@ -973,24 +1060,38 @@ impl Host {
         let still = if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             apply(cell);
             // A root's pages are the host's, also once it is a child.
-            Some((0, n.is_root()))
+            Some((0, 0, n.is_root()))
         } else if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
-            Some((s.frames, false))
+            Some((s.frames, s.queues, false))
         } else {
             None
         };
-        if let Some((used, root_template)) = still {
+        if let Some((used, queues, root_template)) = still {
             let limit = own.memory / FRAME_SIZE;
-            return match self.held_aside.iter().find(|h| h.0 == id) {
-                Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
+            let moved = match self.held_aside.iter().find(|h| h.0 == id) {
+                Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget, held),
                 None if limit < Quota::NONE.frames() && !root_template => {
                     let meter = Meter::new(used, u64::MAX);
-                    let more = meter.move_limit(limit) + meter.move_budget(budget);
+                    meter.bring_queues(0, queues);
+                    let more = meter.move_limit(limit) + meter.move_budget(budget, held);
                     self.held_aside.push((id, meter));
                     more
                 }
                 None => 0,
+            };
+            let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) else {
+                return moved;
+            };
+            let bytes = rooms();
+            (s.heap, s.queues) = (s.heap + bytes, s.queues + bytes);
+            return match self.held_aside.iter().find(|h| h.0 == id) {
+                Some((_, meter)) if bytes != 0 => {
+                    let more = meter.take_on(bytes);
+                    s.frames = meter.used();
+                    moved + more
+                }
+                _ => moved,
             };
         }
         let bundling = self.bundling;
@@ -1011,7 +1112,12 @@ impl Host {
                 let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
                 live.frames.expect(ahead);
             }
-            let more = live.frames.move_limit(q.frames()) + live.frames.move_budget(budget);
+            let mut more =
+                live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
+            match rooms() {
+                0 => {}
+                bytes => more += live.frames.take_on(bytes),
+            }
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
             if has_policies() {
                 let left = live.fs.sockets_left();
@@ -1047,8 +1153,11 @@ impl Host {
         };
         // What it holds already stays (spec `isolation`): only its children
         // count against the new limits.
-        let root = n.is_root();
-        let used = self.usage(n.parent());
+        let (root, module, parent) = (n.is_root(), n.is_module(), n.parent());
+        if module {
+            self.count_module_rooms(parent);
+        }
+        let used = self.usage(parent);
         if root && !self.admits_root(id, limits) {
             return false;
         }
@@ -1057,10 +1166,11 @@ impl Host {
             .tree_mut(|t| t.set_limits(id, limits, Actor::Host, &usage))
             .is_err()
         {
+            self.put_aside(0);
             return false;
         }
         let more = self.sync_up(id);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         if root {
             self.refresh_reserved();
         }
@@ -1177,9 +1287,6 @@ impl Host {
             };
         }
         let plain = parent == HOST && super::shares::plain_root(&spec);
-        if parent == HOST && !self.admits_root(id, spec.limits) {
-            return Err(TreeError::Budget);
-        }
         let used = self.usage(parent);
         let capped = usize::from(spec.cpu_max != u32::MAX);
         let ready = self.ready(0, plain, move |h| Joins {
@@ -1189,7 +1296,14 @@ impl Host {
             plain,
             own: h.left(parent, used),
         })?;
-        self.tree_mut(|t| t.end(id, 0, &mut fresh_domain))?; // a leaf: allocates nothing
+        if parent == HOST && !self.admits_root(id, spec.limits) {
+            return Err(TreeError::Budget);
+        }
+        // A leaf: allocates nothing.
+        if let Err(e) = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)) {
+            self.put_aside(0);
+            return Err(e);
+        }
         let placed = if parent == HOST {
             self.tree_mut(|t| t.add_root(id, spec, skip)).map(|_| ())
         } else {
@@ -1214,7 +1328,7 @@ impl Host {
                 self.tree_mut(|t| t.add_child_back(id, old, saved, &|_| used, old_pid))
             };
             let more = self.sync(id);
-            memory::RESERVE.add(more);
+            self.put_aside(more);
             self.sync_networks(id);
             return Err(e);
         }
@@ -1223,7 +1337,7 @@ impl Host {
         self.sync_networks(id);
         more += self.sync_up(parent);
         more += self.sync_up(old);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         self.refresh_reserved();
         // A cell that never ran (placed before its first slice): its thread
         // takes its new number. One that ran, here or before a snapshot or
@@ -1255,9 +1369,12 @@ impl Host {
         }
         let (own, theirs) = (self.usage(id), self.usage(parent));
         let usage = |c: u32| if c == id { own } else { theirs };
-        self.tree_mut(|t| t.set_limits(id, limits, by, &usage))?;
+        if let Err(e) = self.tree_mut(|t| t.set_limits(id, limits, by, &usage)) {
+            self.put_aside(0);
+            return Err(e);
+        }
         let more = self.sync(id) + self.sync_up(parent);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         self.refresh_reserved();
         Ok(())
     }
@@ -1410,16 +1527,10 @@ impl Host {
         if to == HOST && by == Actor::Host && old != HOST && !self.admits(limits.reservation()) {
             return Err(TreeError::Budget);
         }
-        // Leaving its domain, its subtree first takes private copies of
-        // what it shares there, or the move is refused (design D21).
-        self.handles_room_to_move()?;
         let leaves = match to {
             HOST => old != HOST,
             _ => self.tree.get().domain(to) != self.tree.get().domain(id),
         };
-        if leaves {
-            self.unshare_subtree(id)?;
-        }
         // The memory of the cell that asks; for the host, of the one moved.
         let whose = match by {
             Actor::Cell(cell) => cell,
@@ -1430,17 +1541,33 @@ impl Host {
             && cpus == 0
             && !change.splits_weight()
             && super::shares::plain_as_root(self.tree.get(), id);
-        let ready = self.ready(0, plain, move |h| {
-            let holds = h.usage(whose);
-            let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
-            Joins {
-                enter: 0,
-                to: h.joining(to, moved),
-                capped: 0,
-                plain,
-                own: h.left(whose, holds),
+        // Leaving its domain, its subtree first takes private copies of
+        // what it shares there, or the move is refused (design D21).
+        let room = self.handles_room_to_move();
+        let ready = match leaves {
+            true => room.and_then(|()| self.unshare_subtree(id)),
+            false => room,
+        }
+        .and_then(|()| {
+            self.ready(0, plain, move |h| {
+                let holds = h.usage(whose);
+                let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
+                Joins {
+                    enter: 0,
+                    to: h.joining(to, moved),
+                    capped: 0,
+                    plain,
+                    own: h.left(whose, holds),
+                }
+            })
+        });
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(e) => {
+                self.put_aside(0);
+                return Err(e);
             }
-        })?;
+        };
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));
         if !sub.is_empty() {
@@ -1465,7 +1592,7 @@ impl Host {
         self.sync_networks_of(&sub);
         more += self.sync_up(old);
         more += self.sync_up(to);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         self.refresh_reserved();
         Ok(())
     }

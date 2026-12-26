@@ -119,13 +119,26 @@ impl PartialEq for Memory {
 
 impl Eq for Memory {}
 
-/// A channel: its creator, charged its [`ROOM`] ([`HOST`] for the host),
-/// whether its queues ask before they grow (no memory limit counts their
-/// room), the queue of each endpoint, and which endpoints are still open.
+/// Who counts the room of a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counts {
+    /// No memory limit: its queues ask before they grow.
+    Asks,
+    /// Its owner's memory limit, or nobody for the host's.
+    Owner,
+    /// Its owner's module budget: a module made it and ended.
+    Budget,
+    /// Nobody can since its creator ended: it takes no more messages.
+    Shut,
+}
+
+/// A channel: the cell charged its [`ROOM`], its creator until that one ends
+/// ([`HOST`] for the host), how it is counted, the queue of each endpoint,
+/// and which endpoints are still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Channel {
     owner: u32,
-    asks: bool,
+    counts: Counts,
     queues: [Queue; 2],
     open: [bool; 2],
 }
@@ -161,6 +174,11 @@ pub struct Channels {
     /// cell's channels cost their number, not the table's (change
     /// `index-grants-per-cell`).
     by_owner: Vec<(u32, u32)>,
+    /// How many channels each cell made that ended since it last asked
+    /// ([`take_ended`](Self::take_ended)), sorted by cell. It has room for
+    /// the creator of every live channel, so that one ends without asking
+    /// for memory.
+    ended: Vec<(u32, u32)>,
     memory: Memory,
 }
 
@@ -176,6 +194,7 @@ impl Channels {
             slots: Vec::new(),
             free: NIL,
             by_owner: Vec::new(),
+            ended: Vec::new(),
             memory: Memory {
                 take: |_, _| true,
                 done: || (),
@@ -195,7 +214,7 @@ impl Channels {
     /// queues need not ask, whatever other domains took.
     pub fn counted(&mut self, ch: u32) {
         if let Some(c) = self.get_mut(ch) {
-            c.asks = false;
+            c.counts = Counts::Owner;
         }
     }
 
@@ -241,12 +260,16 @@ impl Channels {
         };
         let channel = Channel {
             owner,
-            asks: owner != HOST,
+            counts: match owner {
+                HOST => Counts::Owner,
+                _ => Counts::Asks,
+            },
             queues: Default::default(),
             open: [true; 2],
         };
+        reserve(&mut self.by_owner, 1)?;
+        reserve(&mut self.ended, self.by_owner.len() + 1)?;
         let ch = if self.free != NIL {
-            reserve(&mut self.by_owner, 1)?;
             let ch = self.free;
             let Slot::Free(next) = self.slots[ch as usize] else {
                 unreachable!("the free list holds free slots");
@@ -259,7 +282,6 @@ impl Channels {
             if self.slots.len() >= (NIL >> 1) as usize {
                 return Err(Error::NoMemory);
             }
-            reserve(&mut self.by_owner, 1)?;
             reserve(&mut self.slots, 1)?;
             self.slots.push(Slot::Used(channel));
             (self.slots.len() - 1) as u32
@@ -272,7 +294,8 @@ impl Channels {
     /// handles `handles` (numbers the kernel gives the handles in flight).
     /// Refused, changing nothing: over [`MESSAGE_MAX`] bytes
     /// ([`Error::TooBig`]) or [`MESSAGE_HANDLES_MAX`] handles
-    /// ([`Error::TooManyRefs`]), to a closed peer ([`Error::Pipe`]), into
+    /// ([`Error::TooManyRefs`]), to a closed peer or on a channel that is
+    /// [`shut`](Self::shut) ([`Error::Pipe`]), into
     /// a peer's queue that cannot take it ([`Error::Full`]), or one that has
     /// to grow and may not ([`Error::NoMemory`]).
     pub fn send(&mut self, end: u32, bytes: &[u8], handles: &[u32]) -> Result<(), Error> {
@@ -287,7 +310,7 @@ impl Channels {
         if handles.len() > MESSAGE_HANDLES_MAX as usize {
             return Err(Error::TooManyRefs);
         }
-        if !c.open[side ^ 1] {
+        if !c.open[side ^ 1] || c.counts == Counts::Shut {
             return Err(Error::Pipe);
         }
         let mut q = &mut c.queues[side ^ 1];
@@ -317,7 +340,7 @@ impl Channels {
         let memory = self.memory;
         let c = self.get(end >> 1).ok_or(Error::NotFound)?;
         let more = c.queues[(end & 1) as usize].more(bytes, handles);
-        let (asks, owner) = (c.asks, c.owner);
+        let (asks, owner) = (c.counts == Counts::Asks, c.owner);
         let holds = u64::from(self.owned(owner)) * ROOM;
         if asks && !(memory.take)(more, holds) {
             return Err(Error::NoMemory);
@@ -362,7 +385,7 @@ impl Channels {
         if !c.open[side] {
             return Err(Error::NotFound);
         }
-        let peer_open = c.open[side ^ 1];
+        let peer_open = c.open[side ^ 1] && c.counts != Counts::Shut;
         let q = &mut c.queues[side];
         let Some(m) = q.messages.pop_front() else {
             return Ok(if peer_open { Recv::Empty } else { Recv::End });
@@ -386,6 +409,13 @@ impl Channels {
     /// Whether endpoint `end` is open (`None`: no such channel).
     pub fn is_open(&self, end: u32) -> Option<bool> {
         Some(self.get(end >> 1)?.open[(end & 1) as usize])
+    }
+
+    /// Whether nothing more comes to endpoint `end` and what it sends is
+    /// refused: its peer closed, or the channel is [`shut`](Self::shut).
+    pub fn is_over(&self, end: u32) -> bool {
+        self.get(end >> 1)
+            .is_none_or(|c| !c.open[(end & 1 ^ 1) as usize] || c.counts == Counts::Shut)
     }
 
     /// Whether the queue of endpoint `end` has room for another message
@@ -455,6 +485,15 @@ impl Channels {
         if old == new {
             return;
         }
+        self.give(old, new, &mut |_, _| {});
+        let n = self.take_ended(old);
+        self.add_ended(new, n);
+    }
+
+    /// Makes `new` the owner of each channel of `old`, another cell, and
+    /// hands it to `told` with its number. Returns how many they were.
+    fn give(&mut self, old: u32, new: u32, told: &mut dyn FnMut(&mut Channel, u32)) -> u32 {
+        let mut n = 0;
         // Each entry out of the index and back under `new`: it has the
         // room.
         while let Some(&(_, ch)) = under(&self.by_owner, old).first() {
@@ -462,10 +501,72 @@ impl Channels {
             put(&mut self.by_owner, (new, ch));
             if let Some(c) = self.get_mut(ch) {
                 c.owner = new;
-                // Its creator ended, and its limit with it.
-                c.asks |= new == HOST;
+                told(c, ch);
             }
+            n += 1;
         }
+        n
+    }
+
+    /// Cell `old` ended, and its limit goes back to cell `to`, which counts
+    /// its live channels from now on: within its module budget if `budget`
+    /// ([`in_budget`](Self::in_budget)), or else among its own (change
+    /// `channels-outlive-their-creator`). Returns how many they are. Nobody
+    /// counts any more those that ended before.
+    pub fn hand_on(&mut self, old: u32, to: u32, budget: bool) -> u32 {
+        self.take_ended(old);
+        self.give(old, to, &mut |c, _| {
+            c.counts = match budget {
+                true => Counts::Budget,
+                false => Counts::Owner,
+            }
+        })
+    }
+
+    /// Cell `old` ended and nobody can count its channels: they take no more
+    /// messages, and what waits can be read. Each is told to `told`.
+    pub fn shut(&mut self, old: u32, told: &mut dyn FnMut(u32)) {
+        self.take_ended(old);
+        self.give(old, HOST, &mut |c, ch| {
+            c.counts = Counts::Shut;
+            told(ch);
+        });
+    }
+
+    /// How many live channels count in the module budget of cell `cell`.
+    pub fn in_budget(&self, cell: u32) -> u32 {
+        let of = under(&self.by_owner, cell).iter();
+        of.filter(|&&(_, ch)| self.get(ch).is_some_and(|c| c.counts == Counts::Budget))
+            .count() as u32
+    }
+
+    /// `n` channels of cell `cell` ended. The host takes nothing back.
+    fn add_ended(&mut self, cell: u32, n: u32) {
+        if cell == HOST || n == 0 {
+            return;
+        }
+        match self.ended.binary_search_by_key(&cell, |e| e.0) {
+            Ok(at) => self.ended[at].1 += n,
+            Err(_) => put(&mut self.ended, (cell, n)),
+        }
+    }
+
+    /// How many channels cell `cell` made have ended since the last call.
+    pub fn take_ended(&mut self, cell: u32) -> u32 {
+        match self.ended.binary_search_by_key(&cell, |e| e.0) {
+            Ok(at) => self.ended.remove(at).1,
+            Err(_) => 0,
+        }
+    }
+
+    /// Whether channels cell `cell` made have ended since it last asked.
+    pub fn has_ended(&self, cell: u32) -> bool {
+        !under(&self.ended, cell).is_empty()
+    }
+
+    /// Whether no cell has channels that ended to ask about.
+    pub fn none_ended(&self) -> bool {
+        self.ended.is_empty()
     }
 
     /// Closes endpoint `end` (its last holder let it go): the messages
@@ -486,10 +587,12 @@ impl Channels {
         if c.open[side ^ 1] {
             return None;
         }
-        let owner = c.owner;
+        let (owner, budget) = (c.owner, c.counts == Counts::Budget);
         self.slots[(end >> 1) as usize] = Slot::Free(self.free);
         self.free = end >> 1;
         take(&mut self.by_owner, (owner, end >> 1));
+        // Its module budget is looked at when it is needed.
+        self.add_ended(owner, u32::from(!budget));
         Some(owner)
     }
 }
