@@ -267,8 +267,11 @@ impl Host {
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
             // Without memory for its files it gets none, and ends below.
-            let files = hold_for_copies(&parent.fs, false, 1)
-                .map(|_held| fork_files(parent.fs.clone(), id));
+            let files = hold_for_copies(&parent.fs, false, 1).map(|_held| {
+                let mut files = parent.fs.clone();
+                files.set_program(path);
+                fork_files(files, id)
+            });
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
