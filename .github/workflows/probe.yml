@@ -1,0 +1,32 @@
+name: Probe
+on:
+  push:
+    branches: [probe-uploads-fixed]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      - run: |
+          git fetch -q --depth 1 origin probe-uploads
+          cp -r . ../base
+          cd ../base && git checkout -q FETCH_HEAD -- kernel crates cells
+          P_BUILD=1 cargo xtask --arch x86_64 test --only control --vmm microvm
+          cp target/x86_64-unknown-none/release/rhizo-kernel $GITHUB_WORKSPACE/old-kernel
+      - if: always()
+        run: |
+          for vmm in firecracker cloud-hypervisor; do
+            P_OLD=$PWD/old-kernel cargo xtask --arch x86_64 test --only control --vmm $vmm
+          done

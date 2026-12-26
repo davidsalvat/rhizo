@@ -3857,7 +3857,19 @@ fn modules_part(p: &ModulesPart) -> Result {
 /// CPython agent against the host's fake model, its transcript checked.
 /// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
+    if std::env::var("P_BUILD").is_ok() {
+        let k = build_kernel(Profile::Release, &["control"])?;
+        report::text(&format!("BUILT {}", k.display()));
+        return Ok(());
+    }
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
+    if let Ok(old) = std::env::var("P_OLD") {
+        let new = build_kernel(Profile::Release, &["control"])?;
+        report::text("PROBE-CASE old");
+        ports::probe_uploads(vmm, accel, Path::new(&old))?;
+        report::text("PROBE-CASE new");
+        return ports::probe_uploads(vmm, accel, &new);
+    }
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
     let fail = |why: String| {
         Failure::new("control", "the kernel records each save before it sends it")

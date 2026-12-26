@@ -655,3 +655,106 @@ fn closes(at: SocketAddr) -> bool {
     }
     true
 }
+
+/// Probe: what uploads take from another cell on one CPU.
+pub(super) fn probe_uploads(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
+    for round in 0..4 {
+        for k in [0usize, 1, 8, 64] {
+            for sink in ["take", "flood"] {
+                if k == 0 && sink == "flood" {
+                    continue;
+                }
+                let mut l = Link::new(&mut vm);
+                let cell = l.server(sink)?;
+                let mut numbers = Vec::new();
+                for _ in 0..k {
+                    numbers.push(if sink == "take" {
+                        l.connected(cell, false)?
+                    } else {
+                        l.flooded(cell)?
+                    });
+                }
+                let up = sink == "take";
+                let run = |l: &mut Link, words: &[&str]| -> Result<(u32, f64)> {
+                    let (_, watch) = l.start(words)?;
+                    let t0 = Instant::now();
+                    let deadline = t0 + Duration::from_secs(90);
+                    while !l.ended.contains(&watch) {
+                        if Instant::now() > deadline {
+                            return Err("probe: no end".into());
+                        }
+                        if up {
+                            l.upload(&numbers)?;
+                        }
+                        l.step(Instant::now() + Duration::from_millis(5))?;
+                    }
+                    Ok((watch, t0.elapsed().as_secs_f64()))
+                };
+                let moved = |l: &Link| -> u64 {
+                    let of = |c: &Open| u64::from(if up { c.read } else { c.got });
+                    l.open.values().map(of).sum()
+                };
+                let (w, _) = run(&mut l, &["spin", "gap", "1500"])?;
+                let gap = String::from_utf8_lossy(&l.output.remove(&w).unwrap_or_default())
+                    .trim()
+                    .to_string();
+                let mut lists = Vec::new();
+                for _ in 0..if up { 10 } else { 0 } {
+                    l.upload(&numbers)?;
+                    let (_, w) = l.start(&["spin", "20"])?;
+                    let t0 = Instant::now();
+                    let id = l.vm.submit(&Request::List)?;
+                    while !l.replies.contains_key(&id) {
+                        l.upload(&numbers)?;
+                        l.step(Instant::now() + Duration::from_millis(1))?;
+                    }
+                    lists.push(format!("{:.1}", t0.elapsed().as_secs_f64() * 1e3));
+                    l.replies.remove(&id);
+                    l.until("spin", |l| l.ended.contains(&w))?;
+                }
+                let before = moved(&l);
+                let (_, took) = run(&mut l, &["spin", "1000"])?;
+                let mibs = (moved(&l) - before) as f64 / took / f64::from(1 << 20);
+                report::text(&format!(
+                    "PROBE {round} {} k={k} gap_us={gap} spin_s={took:.3} mib_s={mibs:.1} lists={}",
+                    if up { "up" } else { "down" },
+                    lists.join(",")
+                ));
+                l.kill(cell)?;
+            }
+        }
+    }
+    for k in [1usize, 8] {
+        for _ in 0..4 {
+            let mut l = Link::new(&mut vm);
+            let cell = l.server("take")?;
+            let mut numbers = Vec::new();
+            for _ in 0..k {
+                numbers.push(l.connected(cell, false)?);
+            }
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(2) {
+                l.upload(&numbers)?;
+                l.step(Instant::now() + Duration::from_millis(5))?;
+            }
+            let got: u64 = l.open.values().map(|c| u64::from(c.read)).sum();
+            let mibs = got as f64 / t0.elapsed().as_secs_f64() / f64::from(1 << 20);
+            report::text(&format!("PROBE-ALONE k={k} mib_s={mibs:.1}"));
+            l.kill(cell)?;
+        }
+    }
+    vm.shutdown();
+    Ok(())
+}
+
+impl Link<'_> {
+    fn kill(&mut self, cell: u32) -> Result {
+        let kill = self.vm.submit(&Request::Kill(cell))?;
+        self.reply(kill, "a reply to `kill`")?;
+        self.until("the resets of a killed cell's connections", |l| {
+            l.open.values().all(|c| c.cell != cell)
+        })
+    }
+}
