@@ -55,84 +55,69 @@ pub(super) struct Shared {
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
-/// The slice each CPU runs and what came before it. Only CPU `n` writes and
-/// reads entry `n` (those that run a gang each have their own), so relaxed
-/// accesses are enough.
-pub(super) static SLICES: [Slice; MAX_CPUS] = [const { Slice::new() }; MAX_CPUS];
+/// When each CPU took the cell it runs, past which the cell's long calls give
+/// up the CPU (design D1 of `bound-long-calls`). Once the slice is counted,
+/// the complement of when it ended. Only CPU `n` writes and reads entry `n`
+/// (those that run a gang each have their own), so relaxed accesses are
+/// enough.
+static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// One CPU's slice: charged to the cell while cells share by weight and
-/// against its CPU quota, which count the same (change `charge-slices-whole`).
-pub(super) struct Slice {
-    /// When the CPU took the cell, past which the cell's long calls give up
-    /// the CPU (design D1 of `bound-long-calls`). Once the slice is counted,
-    /// when it ended, with [`COUNTED`].
-    taken: AtomicU64,
-    /// `taken` of the slice before: the next counts from its end if that was
-    /// counted, so that putting a cell back and taking one count too. Once
-    /// this slice is counted, when it started, marked too.
-    before: AtomicU64,
+/// [`TAKEN`] of each CPU's slice before: the next counts from its end if that
+/// was counted, so that putting a cell back and taking one count too (change
+/// `charge-slices-whole`). Once the slice is counted, the complement of when
+/// it started.
+static BEFORE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// `cpu` takes a cell at `now`.
+#[inline(always)]
+pub(super) fn start_slice(cpu: usize, now: u64) {
+    let before = TAKEN[cpu].load(Ordering::Relaxed);
+    BEFORE[cpu].store(before, Ordering::Relaxed);
+    TAKEN[cpu].store(now, Ordering::Relaxed);
 }
 
-/// The mark of the times of a counted slice.
-const COUNTED: u64 = 1 << 63;
+/// When `cpu` took the cell it runs.
+pub(super) fn taken(cpu: usize) -> u64 {
+    TAKEN[cpu].load(Ordering::Relaxed)
+}
 
-impl Slice {
-    const fn new() -> Self {
-        Self {
-            taken: AtomicU64::new(0),
-            before: AtomicU64::new(0),
-        }
+/// The length and end of the slice `cpu` ran, ending now, from the end of the
+/// one before it; the same again if asked again. Charged to the cell while
+/// cells share by weight and against its CPU quota.
+#[inline(always)]
+pub(super) fn slice(cpu: usize) -> (u64, u64) {
+    let taken = TAKEN[cpu].load(Ordering::Relaxed);
+    let before = BEFORE[cpu].load(Ordering::Relaxed);
+    // From the end of the one before, whose complement this is, to `taken`.
+    if taken.wrapping_add(before).wrapping_add(1) > GAP_NS {
+        return slice_apart(cpu, taken, before);
     }
+    end_slice(cpu, !before)
+}
 
-    /// The CPU takes a cell at `now`.
-    #[inline(always)]
-    pub(super) fn start(&self, now: u64) {
-        let before = self.taken.load(Ordering::Relaxed);
-        self.before.store(before, Ordering::Relaxed);
-        self.taken.store(now, Ordering::Relaxed);
+/// [`slice`] when the one before did not end just before: long before, or not
+/// counted; or when this one is counted already.
+#[cold]
+#[inline(never)]
+fn slice_apart(cpu: usize, taken: u64, before: u64) -> (u64, u64) {
+    let counted = |time: u64| time >> 63 != 0;
+    if counted(taken) {
+        return (!taken - !before, !taken);
     }
+    let start = match counted(before) {
+        true => slice_start(!before, taken),
+        false => taken,
+    };
+    BEFORE[cpu].store(!start, Ordering::Relaxed);
+    end_slice(cpu, start)
+}
 
-    /// When the CPU took the cell it runs.
-    pub(super) fn taken(&self) -> u64 {
-        self.taken.load(Ordering::Relaxed)
-    }
-
-    /// The length and end of the slice, ending now, from the end of the one
-    /// before it; the same again if asked again.
-    #[inline(always)]
-    pub(super) fn count(&self) -> (u64, u64) {
-        let taken = self.taken.load(Ordering::Relaxed);
-        let ended = self.before.load(Ordering::Relaxed) ^ COUNTED;
-        if taken.wrapping_sub(ended) > GAP_NS {
-            return self.count_apart(taken, ended);
-        }
-        self.end(ended)
-    }
-
-    /// [`count`](Self::count) when the slice before did not end just before:
-    /// long before, or not counted; or when this one is counted already.
-    #[cold]
-    #[inline(never)]
-    fn count_apart(&self, taken: u64, ended: u64) -> (u64, u64) {
-        if taken & COUNTED != 0 {
-            let end = taken ^ COUNTED;
-            return (end - ended, end);
-        }
-        let start = match ended & COUNTED {
-            0 => slice_start(ended, taken),
-            _ => taken,
-        };
-        self.end(start)
-    }
-
-    /// The slice, which started at `start`, ends now: its length and end.
-    #[inline(always)]
-    fn end(&self, start: u64) -> (u64, u64) {
-        let end = now_ns();
-        self.before.store(start | COUNTED, Ordering::Relaxed);
-        self.taken.store(end | COUNTED, Ordering::Relaxed);
-        (end.saturating_sub(start), end)
-    }
+/// The slice of `cpu`, which started at `start`, ends now: its length and end.
+#[inline(always)]
+fn end_slice(cpu: usize, start: u64) -> (u64, u64) {
+    let end = now_ns();
+    TAKEN[cpu].store(!end, Ordering::Relaxed);
+    (end.wrapping_sub(start), end)
 }
 
 /// Whether a host operation waits for cell `id`.
@@ -260,7 +245,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
-            SLICES[cpu].start(now);
+            start_slice(cpu, now);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now, before);
@@ -269,7 +254,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         }
         if !oldest && let Some(gang) = join(s, cpu, now) {
             s.on_cpu[cpu] = gang.1;
-            SLICES[cpu].start(now); // the last CPU to leave gives the cell back
+            start_slice(cpu, now); // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now, before);
@@ -507,7 +492,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             } else if filed {
                 file(s, Some(cpu), live);
             } else {
-                s.sched.requeue_charged(cpu, live, || SLICES[cpu].count());
+                s.sched.requeue_charged(cpu, live, || slice(cpu));
             }
         }
         s.running -= 1;
@@ -562,7 +547,7 @@ pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
 /// the run queues until its period ends. Only while cells share by weight.
 #[inline(never)]
 fn charge(s: &mut Shared, cpu: usize, id: u32) {
-    let (ns, now) = SLICES[cpu].count();
+    let (ns, now) = slice(cpu);
     s.sched.charge(cpu, id, ns, now);
 }
 
@@ -633,8 +618,8 @@ fn looked(s: &mut Shared, cpu: Option<usize>, live: &mut Live) {
     };
     if live.cell.quota.cpu_ns != u64::MAX {
         // Counted up to its end so far.
-        let (counted, end) = SLICES[cpu].count();
-        let (whole, _) = SLICES[cpu].end(end - counted);
+        let (counted, end) = slice(cpu);
+        let (whole, _) = end_slice(cpu, end - counted);
         live.cell.charge_cpu(whole - counted);
     }
     charge_if_shared(s, cpu, live.cell.id);

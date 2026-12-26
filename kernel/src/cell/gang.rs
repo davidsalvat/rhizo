@@ -529,7 +529,7 @@ fn run_gang(
     let gang = unsafe { ptr.0.as_ref() };
     // As in `run_slice`: the first tick may predate the slice.
     let mut ticks = 0;
-    let taken = SLICES[cpu].taken();
+    let taken = taken(cpu);
     let mut next = first;
     user::cpu_view(|| gang.hides);
     while let Some(tid) = next.take() {
@@ -605,7 +605,7 @@ fn run_gang(
     // included (design D2 of `add-cell-quotas`): only against a quota.
     if gang.counted {
         gang.cell.with(|cell| {
-            let used = SLICES[cpu].count().0;
+            let used = slice(cpu).0;
             if !cell.charge_cpu(gang, cpu, used) {
                 cell.offer(shared, ptr); // nothing any more
             }

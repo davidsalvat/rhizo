@@ -385,7 +385,7 @@ fn signaled(sig: u8) -> Back {
 #[cold]
 #[inline(never)]
 fn check_cpu_quota(live: &mut Live, cpu: usize, back: Back) -> Back {
-    if !live.cell.charge_cpu(SLICES[cpu].count().0) && !matches!(back, Back::End(_)) {
+    if !live.cell.charge_cpu(slice(cpu).0) && !matches!(back, Back::End(_)) {
         out_of_cpu(live);
         return Back::End(Ending::OutOfCpu);
     }
