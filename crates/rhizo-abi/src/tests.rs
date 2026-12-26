@@ -30,6 +30,10 @@ pub(crate) struct FakeServices {
     pub(crate) aside: Option<u64>,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
+    /// Random bytes given.
+    pub(crate) random: u64,
+    /// Whether every piece of a long call is told to give up the CPU.
+    pub(crate) wanted: bool,
 }
 
 impl Console for FakeServices {
@@ -50,6 +54,10 @@ impl Services for FakeServices {
     }
     fn random(&mut self, out: &mut [u8]) {
         out.fill(0xa5);
+        self.random += out.len() as u64;
+    }
+    fn wanted(&mut self, _cell: u32) -> bool {
+        self.wanted
     }
     fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
         if self.most.is_some_and(|most| holds > most) {
@@ -102,7 +110,7 @@ impl Services for FakeServices {
 /// its heap starting at `HEAP`.
 pub(crate) struct World {
     pub(crate) cell: Cell,
-    abi: Abi,
+    pub(crate) abi: Abi,
     pub(crate) mem: FakePhysicalMemory,
     tlb: RecordingTlb,
     pub(crate) frames: CountingFrames,
