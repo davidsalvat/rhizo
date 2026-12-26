@@ -119,7 +119,8 @@ cells.
   (`host-ops-per-cell` D1). The boot CPU first gives the cells it left to a
   CPU that idles. If none still wants the boot CPU, the part takes its 2 ms
   and counts as time the cells ran, so requests get their turn; if one does,
-  the rule above holds.
+  the rule above holds. The part comes before what may end the run: a
+  cell's watched output ends one as often as a slice ends.
 - **A waiting transfer holds nothing.** A save or load asked while
   another moves waits in a queue. Its checks, export, memory reservation
   and record all happen when it starts. So a save's file is the cell as
