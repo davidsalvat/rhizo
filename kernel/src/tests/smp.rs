@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
+    ktest_case!(a_cell_that_ends_as_the_host_waits_for_it),
     ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
@@ -503,6 +504,39 @@ fn host_operations_leave_other_cells_running() {
     }
     assert!(host.kill(spinner));
     assert!(host.kill(watcher));
+    assert_eq!(host.live(), 0);
+}
+
+/// The host forks short cells over and over while other CPUs run them to
+/// their end, so some end while the host waits for them: it then finds
+/// their record, and every cell exits as if nobody had asked (spec
+/// `multi-core`, cells stopped before host operations). Needs a second CPU
+/// to run them.
+fn a_cell_that_ends_as_the_host_waits_for_it() {
+    if crate::smp::count() < 2 {
+        return;
+    }
+    let mut host = Host::new();
+    let mut started = false;
+    host.run(|h| {
+        // Asked once before the other CPUs start.
+        if !core::mem::replace(&mut started, true) {
+            return false;
+        }
+        for round in 0..200 {
+            let id = spawn(h, "spin", &[b"0"]);
+            while let Some(children) = h.fork(id, 1) {
+                assert!(h.kill(children[0]));
+                // For a CPU to take the cell.
+                let next = crate::cell::now_ns() + 10_000;
+                while crate::cell::now_ns() < next {
+                    core::hint::spin_loop();
+                }
+            }
+            assert_eq!(ended(h, id).0, Ending::Exit(0), "round {round}");
+        }
+        true
+    });
     assert_eq!(host.live(), 0);
 }
 
