@@ -719,12 +719,11 @@ const NEAR: usize = 16;
 const _: () = assert!(DEPTH_MAX < GONE);
 
 /// Trees are equal when they hold the same cells, wherever their gone
-/// nodes are.
+/// nodes are and whatever their cells asked for.
 impl PartialEq for Tree {
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
             && self.domains == other.domains
-            && self.families == other.families
             && self.default == other.default
             && self.extras == other.extras
     }

@@ -61,7 +61,7 @@ impl Host {
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
     /// limits it cannot run in ([`can_run`]), an identifier past its domain's
-    /// part ([`takes_id`](Self::takes_id)), a label or handle the request
+    /// part ([`taking_id`](Self::taking_id)), a label or handle the request
     /// names badly, a control handle under that label already (`EEXIST`), a
     /// template it holds no control handle
     /// on or a source that cannot start, and as the tree and the
@@ -103,18 +103,18 @@ impl Host {
             None => return Err(ENOENT),
         }
         let name = spec.label.clone();
-        self.takes_id(by).map_err(cap_errno)?;
-        let (mut child, fresh, template) = match &s.source {
-            Source::Fork => match self.copies(by, 1, false) {
-                Some(mut c) => (c.lives.pop().expect("one copy"), false, None),
-                None => return Err(ENOMEM),
+        let made = self.taking_id(by, |h| match &s.source {
+            Source::Fork => match h.copies(by, 1, false) {
+                Some(mut c) => Ok((c.lives.pop().expect("one copy"), false, None)),
+                None => Err(ENOMEM),
             },
-            Source::Program { path, argv } => (self.program_of(by, path, argv)?, true, None),
+            Source::Program { path, argv } => Ok((h.program_of(by, path, argv)?, true, None)),
             Source::Template(l) => {
-                let t = self.controlled(asked, l)?;
-                (self.template_copy(by, t)?, false, Some(t))
+                let t = h.controlled(asked, l)?;
+                Ok((h.template_copy(by, t)?, false, Some(t)))
             }
-        };
+        });
+        let (mut child, fresh, template) = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
             self.discard(&child);
             return Err(cap_errno(e));

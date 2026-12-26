@@ -31,6 +31,13 @@ fn none(_: u32) -> Limits {
     Limits::ZERO
 }
 
+/// Cell `by` asks for an identifier, `left` being left, and takes it.
+fn ask(t: &mut Tree, by: u32, left: u32) -> Result<(), Error> {
+    let family = t.may_ask(by, left)?;
+    t.took(family, 1);
+    Ok(())
+}
+
 /// A source of fresh domain identifiers from 1000 up.
 fn fresh() -> impl FnMut() -> u32 {
     let mut next = 1000;
@@ -579,14 +586,14 @@ fn a_domain_asks_for_a_part_of_what_is_left() {
     t.add_root(1, spec(limits(64 * MIB, 8)), 0).unwrap();
     t.add_root(9, Spec::default(), 0).unwrap();
     assert_eq!(
-        (t.asked_most(), t.ask(7, 160)),
+        (t.asked_most(), ask(&mut t, 7, 160)),
         (None, Err(Error::NotFound))
     );
     for _ in 0..10 {
-        t.ask(1, 160).unwrap();
+        ask(&mut t, 1, 160).unwrap();
     }
     for _ in 0..2 {
-        assert_eq!(t.ask(1, 160 + 15), Err(Error::Budget));
+        assert_eq!(ask(&mut t, 1, 160 + 15), Err(Error::Budget));
     }
     let ten = Asked {
         root: 1,
@@ -596,16 +603,21 @@ fn a_domain_asks_for_a_part_of_what_is_left() {
     assert_eq!(t.asked_most(), Some(ten));
     // Another root still gets some, down to the last ones left; and with
     // more left the first one would too.
-    t.ask(9, 16).unwrap();
-    t.ask(1, 160 + 16).unwrap();
+    ask(&mut t, 9, 16).unwrap();
+    ask(&mut t, 1, 160 + 16).unwrap();
     let mut new = Tree::new();
     new.add_root(1, Spec::default(), 0).unwrap();
     for left in [0, 1, 15] {
-        assert_eq!(new.ask(1, left), Err(Error::Budget), "{left} left");
+        assert_eq!(ask(&mut new, 1, left), Err(Error::Budget), "{left} left");
     }
     FAIL_IN.with(|f| f.set(Some(0)));
-    assert_eq!(new.ask(1, 16), Err(Error::NoMemory));
+    assert_eq!(ask(&mut new, 1, 16), Err(Error::NoMemory));
     FAILED.with(|f| f.set(false));
+    assert_eq!(new.asked_most(), None);
+    // What takes none is not counted, however often it is asked for.
+    for _ in 0..100 {
+        assert_eq!(new.may_ask(1, 16), Ok(1));
+    }
     assert_eq!(new.asked_most(), None);
     // The count goes with its domain.
     t.end(1, 0, &mut fresh()).unwrap();
@@ -629,22 +641,22 @@ fn domains_that_part_share_their_count() {
             .unwrap();
     }
     let all = |t: &Tree| t.asked_most().map_or(0, |a| a.all);
-    t.ask(1, 160).unwrap();
+    ask(&mut t, 1, 160).unwrap();
     t.reparent(2, HOST, Actor::Cell(1), &none, 0, &mut f)
         .unwrap();
     t.reparent(3, HOST, Actor::Host, &none, 0, &mut f).unwrap();
     // Four asked: of the first, a promoted cell, one the host moved out.
-    t.ask(2, 160).unwrap();
-    t.ask(3, 160).unwrap();
+    ask(&mut t, 2, 160).unwrap();
+    ask(&mut t, 3, 160).unwrap();
     t.end(1, 0, &mut f).unwrap();
     assert_eq!(all(&t), 4, "the domain born as its parent ended counts");
     for id in [2, 3, 4] {
-        assert_eq!(t.ask(id, 4 * 16), Err(Error::Budget), "cell {id}");
+        assert_eq!(ask(&mut t, id, 4 * 16), Err(Error::Budget), "cell {id}");
     }
-    t.ask(9, 4 * 16).unwrap();
+    ask(&mut t, 9, 4 * 16).unwrap();
     // Moved into the other's domain, on whose count it asks from then on.
     t.reparent(4, 9, Actor::Host, &none, 0, &mut f).unwrap();
-    t.ask(4, 4 * 16).unwrap();
+    ask(&mut t, 4, 4 * 16).unwrap();
     assert_eq!(all(&t), 6);
     t.end(2, 0, &mut f).unwrap();
     assert_eq!(all(&t), 6, "one domain is still on it");
@@ -1293,7 +1305,7 @@ proptest! {
                     let Some(&by) = ids.get(i % ids.len().max(1)) else { continue };
                     let n = asked.entry(family[&t.domain(by).unwrap()]).or_default();
                     let fits = *n < left / 16;
-                    prop_assert_eq!(t.ask(by, left).is_ok(), fits, "{} of {}", n, left);
+                    prop_assert_eq!(ask(&mut t, by, left).is_ok(), fits, "{} of {}", n, left);
                     *n += u32::from(fits);
                     left -= u32::from(fits);
                 }

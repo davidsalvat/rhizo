@@ -8,7 +8,8 @@ use crate::{Error, reserve};
 /// A domain asks for less than one part in this many of what is left.
 const SHARE: u32 = 16;
 
-/// The count of a family. It is made at the family's first request or its
+/// The count of a family: identifiers taken for what its cells asked. It is
+/// made at the family's first request or its
 /// second domain; until then its count is 0 and its one domain gives it its
 /// identifier. It goes with its last domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,10 +31,11 @@ pub struct Asked {
 }
 
 impl Tree {
-    /// Counts a request of cell `by` that takes an identifier, `left` of
-    /// those cells may ask for being left: [`Error::Budget`], with nothing
-    /// counted, once its family asked for a sixteenth of them.
-    pub fn ask(&mut self, by: u32, left: u32) -> Result<(), Error> {
+    /// Whether cell `by` may ask for what takes an identifier, `left` of
+    /// those cells may ask for being left: its family, whose count
+    /// [`took`](Self::took) raises once one is taken, or [`Error::Budget`]
+    /// if that is a sixteenth of them already.
+    pub fn may_ask(&mut self, by: u32, left: u32) -> Result<u32, Error> {
         let domain = self.domain(by).ok_or(Error::NotFound)?;
         let family = self.family_of(domain);
         let at = self.family_at(family);
@@ -43,15 +45,22 @@ impl Tree {
         }
         if at.is_err() {
             self.family_room()?;
+            self.count_of(family);
         }
-        let at = self.count_of(family);
-        self.families[at].asked += 1;
-        Ok(())
+        Ok(family)
+    }
+
+    /// Counts `ids` identifiers taken for what a cell of `family` asked.
+    pub fn took(&mut self, family: u32, ids: u32) {
+        if let Ok(at) = self.family_at(family) {
+            self.families[at].asked += ids;
+        }
     }
 
     /// The living count that asked for most; `None` if no cell asked.
     pub fn asked_most(&self) -> Option<Asked> {
-        let most = self.families.iter().max_by_key(|f| f.asked)?;
+        let some = self.families.iter().filter(|f| f.asked > 0);
+        let most = some.max_by_key(|f| f.asked)?;
         let of = |id| self.family_of(id) == most.id;
         let root = self.iter().find(|n| n.is_root() && of(n.domain))?;
         Some(Asked {

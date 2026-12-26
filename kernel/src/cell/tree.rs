@@ -62,17 +62,30 @@ fn told(e: TreeError, at: u32) {
 }
 
 impl Host {
-    /// Counts what cell `by` asks for that takes an identifier: refused, and
-    /// recorded, once its domain and those it shares its count with asked for
-    /// their part of what is left ([`Tree::ask`]).
-    pub(super) fn takes_id(&mut self, by: u32) -> Result<(), TreeError> {
+    /// Runs `f`, which takes the identifiers of what cell `by` asked for, and
+    /// counts those it took, whether it then failed or not: what fails
+    /// before it takes one can be asked for without end and uses up nothing.
+    /// Not run, and the refusal recorded, once the cell's domain and those it
+    /// shares its count with have their part of what is left
+    /// ([`Tree::may_ask`]).
+    pub(super) fn taking_id<R>(
+        &mut self,
+        by: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, TreeError> {
         let given = NEXT_ID.load(Ordering::Relaxed);
         let left = ASKED_IDS.saturating_sub(given);
-        let got = self.tree_room(|t| t.ask(by, left));
-        if got == Err(TreeError::Budget) {
+        let family = self.tree_room(|t| t.may_ask(by, left));
+        if family == Err(TreeError::Budget) {
             let detail = b"refused: its domain asked for its part of the identifiers left";
             crate::audit::caused(Kind::Tree, by, 0, detail);
         }
+        let got = family.map(|family| {
+            let r = f(self);
+            let took = NEXT_ID.load(Ordering::Relaxed) - given;
+            self.tree_room(|t| t.took(family, took));
+            r
+        });
         if given >= ASKED_IDS / 4 * 3 && !ASKED_TOLD.load(Ordering::Relaxed) {
             self.tell_asked(given);
         }
@@ -1200,12 +1213,6 @@ impl Host {
         if by != asked && to != HOST && !self.controls(asked, to) {
             return Err(TreeError::Denied);
         }
-        // So can a cell's, which is refused as its children are.
-        if let Actor::Cell(cell) = asked
-            && to == HOST
-        {
-            self.takes_id(cell)?;
-        }
         // The move is checked whole first, the exposure check of the
         // handles included (design D8: a promoted cell's former ancestors
         // no longer count as its trusted base), so a refused move takes no
@@ -1215,8 +1222,14 @@ impl Host {
         // until the move is made.
         let used = self.usage(to);
         let now = super::budgets::clock();
-        let planned =
-            self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain));
+        let plan = |h: &mut Self| {
+            h.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain))
+        };
+        // A cell's move to a root is refused as its children are.
+        let planned = match asked {
+            Actor::Cell(cell) if to == HOST => self.taking_id(cell, plan)?,
+            _ => plan(self),
+        };
         // A cell's promotion refused by a limit names it (design D7 of
         // `bound-promotion`).
         if to == HOST && by != Actor::Host {

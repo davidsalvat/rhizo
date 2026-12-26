@@ -620,10 +620,8 @@ fn spawn() -> i32 {
 }
 
 /// Asks with nothing left of its memory limit, each time the host says so.
-fn full() -> i32 {
-    let k = open_kernel();
-    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
-    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+/// Takes all the memory the cell may.
+fn fill() {
     loop {
         let page = syscall(nr::MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
         if page < 0 {
@@ -633,6 +631,26 @@ fn full() -> i32 {
         unsafe { (page as *mut u8).write_volatile(1) };
     }
     print(b"full\n");
+}
+
+/// Full of memory, asks for a child each time it is woken.
+fn retry() -> i32 {
+    let k = kernel_now();
+    fill();
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let mut p = Payload::new();
+        p.u8(0);
+        child(&mut p, b"kid", 1, 0, false, false, false);
+        line(b"spawn", ask(k, SPAWN, p.get(), &[]).0);
+    }
+}
+
+fn full() -> i32 {
+    let k = open_kernel();
+    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
+    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+    fill();
     let mut under = Payload::new();
     under.bytes(b"copy2").u8(1).bytes(b"copy");
     let mut copy2 = Payload::new();
@@ -1621,6 +1639,7 @@ fn main() -> i32 {
         Some(b"flood") => flood(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
+        Some(b"retry") => retry(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
         Some(b"promoter") => promoter(false),

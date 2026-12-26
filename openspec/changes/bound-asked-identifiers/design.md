@@ -12,8 +12,11 @@ the count of its domain holds (D2). This takes the place of the check against T:
 T used up L is 0, and every request is refused. A move within a domain takes no
 identifier and is not refused any more.
 
-The count goes up by one where the identifier is taken, whether the request then
-succeeds or not. Domains born as a parent ends cannot be refused; each of them is
+The count goes up by the identifiers the request took, once it took them, whether it
+then succeeds or not. One refused before it took any (no right to it, no memory yet)
+is not counted: else a cell at its memory limit could use up its family's part by
+asking alone, faster than by making children. One refused after (a copy takes its
+identifier before its page tables) is, as it used one up. Domains born as a parent ends cannot be refused; each of them is
 counted too. What the host makes is not counted, but lowers L as today.
 
 The rule compares with what is left now, so an honest domain can be refused

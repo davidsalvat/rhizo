@@ -185,7 +185,7 @@ const CELL_IDS: u32 = u32::MAX - 2 * rhizo_cap::limits::CELLS_MAX;
 const _: () = assert!(MAX_CPUS < rhizo_cap::limits::CELLS_MAX as usize);
 /// Where they stop for what a cell asks for (children, modules, moves to a
 /// root), so that no cell leaves the host without. A domain gets a part of
-/// what is left before it ([`Host::takes_id`]).
+/// what is left before it ([`Host::taking_id`]).
 const ASKED_IDS: u32 = 1 << 31;
 /// Whether the operator was told that three quarters of those are used.
 static ASKED_TOLD: AtomicBool = AtomicBool::new(false);
@@ -200,6 +200,12 @@ fn ids_below(limit: u32) -> bool {
 /// used twice would give a cell what was another's.
 fn new_id() -> Option<u32> {
     ids_below(CELL_IDS).then(|| NEXT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// How many identifiers were given, and one.
+#[cfg(feature = "ktest")]
+pub fn next_id() -> u32 {
+    NEXT_ID.load(Ordering::Relaxed)
 }
 
 /// Makes `next` the next identifier, as if nobody was told yet that they run
