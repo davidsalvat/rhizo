@@ -2,7 +2,8 @@
 //! refuses (`ENOSPC`: its limit on files, or memory), then prints
 //! `names full` and exits. With the argument `change` it waits instead, and
 //! each copy of it, once the host wakes it, removes one of them, says
-//! whether the kernel had memory for that, and sleeps. With `make`, it
+//! whether the kernel had memory for that, and sleeps. `room` does the
+//! same with 16 names given back first. With `make`, it
 //! prints `ready`, and once the host wakes it makes one directory and one
 //! file, and prints `made`. Never run on Linux.
 #![no_std]
@@ -56,6 +57,14 @@ fn main() -> i32 {
             break;
         }
     }
+    let at = name.as_ptr() as usize;
+    if arg(1) == Some(b"room") {
+        for i in 16..32 {
+            number(&mut name, i);
+            let r = syscall(UNLINKAT, [AT_FDCWD, at, AT_REMOVEDIR, 0, 0, 0]);
+            check(r == 0, "rmdir works");
+        }
+    }
     // Read before the host is told to copy the cell.
     let pid = || syscall(nr::GETPID, [0; 6]);
     let source = pid();
@@ -69,7 +78,6 @@ fn main() -> i32 {
         number(&mut name, 5);
         print(b"ready\n");
         sleep_ns(3_600_000_000_000);
-        let at = name.as_ptr() as usize;
         let r = syscall(UNLINKAT, [AT_FDCWD, at, AT_REMOVEDIR, 0, 0, 0]);
         check(r == 0 || r == ENOMEM, "rmdir works or fails with ENOMEM");
         print(if r == 0 { b"removed\n" } else { b"refused\n" });

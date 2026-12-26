@@ -274,7 +274,7 @@ impl Host {
             Some(false) => {}
         }
         let (g, s) = self.kernel_end(id, rights)?;
-        let put = self.with_live(id, |l| l.fs.rhizo_put(Place::Kernel, Kept::Socket(s)));
+        let put = self.change_files(id, |l| l.fs.rhizo_put(Place::Kernel, Kept::Socket(s)));
         if put == Some(Ok(())) {
             return Ok(g);
         }
@@ -671,7 +671,7 @@ impl Host {
             return Ok(s);
         };
         let kept = s.map_or(Kept::Grant(d), Kept::Socket);
-        match self.with_live(cell, |live| live.fs.rhizo_put(p, kept)) {
+        match self.change_files(cell, |live| live.fs.rhizo_put(p, kept)) {
             Some(Ok(())) => Ok(None),
             put => {
                 self.with_handles(|net, tree, grants| {
