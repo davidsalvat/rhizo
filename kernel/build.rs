@@ -17,6 +17,7 @@ const OPTIONAL: [&str; 7] = [
 /// runs, but for `signals`.
 const TEST_ONLY: [&str; 21] = [
     "cpuview",
+    "devices",
     "distro-files",
     "exec",
     "exec_wc",

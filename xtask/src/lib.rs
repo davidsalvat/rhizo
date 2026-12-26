@@ -618,6 +618,7 @@ fn cmd_test(args: &RunArgs) -> Result {
                     network: true,
                     cpus: NODE_CPUS,
                     memory_mib: NODE_MEMORY_MIB,
+                    leave_free: true,
                     ..opts
                 },
                 Check::Ktest {
@@ -641,6 +642,7 @@ fn cmd_test(args: &RunArgs) -> Result {
                     network: true,
                     cpus: PACKAGES_CPUS,
                     memory_mib: PACKAGES_MEMORY_MIB,
+                    leave_free: true,
                     ..opts
                 },
                 Check::Ktest {
