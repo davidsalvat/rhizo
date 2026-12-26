@@ -465,7 +465,12 @@ pub fn ab(
         beside_a_spinner(&mut vm, vmm, mib, samples)?;
         vm.shutdown();
     }
-    for (i, (_, kernel)) in kernels.into_iter().enumerate() {
+    for (i, (_, kernel)) in kernels
+        .into_iter()
+        .enumerate()
+        .chain(kernels.into_iter().enumerate())
+        .chain(kernels.into_iter().enumerate())
+    {
         let mut vm = Vm::start(
             vmm,
             kernel,
