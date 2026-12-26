@@ -12,10 +12,10 @@ const FRAME_GAP_NS: u64 = 1_000_000_000;
 /// that returns `false` or no more are there.
 pub type Link<'a> = dyn FnMut(&mut dyn FnMut(u8) -> bool) + 'a;
 
-/// Reads the frames the host sent, whole, into `items`. Those with cells'
-/// bytes are read only if `moves`, and for half a pass at most, so that the
-/// other way has its half; the first that waits holds all behind it. Returns
-/// the time they took.
+/// Reads the frames the host sent into `items`. Those with cells' bytes are
+/// read only if `moves`, as far as they came, and for half a pass at most, so
+/// that the other way has its half; the first that waits holds all behind
+/// it. Any other is read to its end. Returns the time cells' bytes took.
 pub fn read_frames(
     decoder: &mut Decoder,
     items: &mut Vec<Item>,
@@ -45,6 +45,9 @@ pub fn read_frames(
         }
         if came {
             last = now;
+        } else if inside {
+            // The cells run meanwhile.
+            return spent + (now - from);
         } else if decoder.in_frame() && now - last < FRAME_GAP_NS {
             core::hint::spin_loop();
         } else {
@@ -53,21 +56,26 @@ pub fn read_frames(
     }
 }
 
-/// Looks for a frame from the host while cells run: whether it is to be read
-/// now. One with cells' bytes is only if `moves`.
+/// Looks for frames from the host while cells run: whether there is something
+/// to read now. Cells' bytes are only if `moves`.
 pub fn frame_waits(
     decoder: &mut Decoder,
     items: &mut Vec<Item>,
     link: &mut Link,
     moves: bool,
 ) -> bool {
-    if items.is_empty() && !decoder.in_bytes() {
+    let mut came = false;
+    if !decoder.in_bytes() || moves {
         link(&mut |byte| {
+            came = true;
             items.extend(decoder.push(byte));
             items.is_empty() && !decoder.in_bytes()
         });
     }
-    !items.is_empty() || decoder.in_frame() && (moves || !decoder.in_bytes())
+    match decoder.in_bytes() {
+        true => moves && came || !items.is_empty(),
+        false => !items.is_empty() || decoder.in_frame(),
+    }
 }
 
 impl Host {

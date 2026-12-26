@@ -1864,6 +1864,11 @@ impl Server {
     fn flush(&mut self, most: u64) {
         let start = now_ns();
         self.pass(start + most);
+        // The VMM takes 64 KiB at a time: the rest of cells' bytes leaves in
+        // the time of this pass, not one part after each slice.
+        if self.ahead.waiting(crate::vsock::left()) > 0 {
+            crate::vsock::finish(start + most);
+        }
         self.pace.moved(now_ns() - start);
     }
 
