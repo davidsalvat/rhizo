@@ -47,6 +47,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(loaded_sessions_resume_without_prefill),
     ktest_case!(turns_queued_at_capture_come_back_after_a_load),
     ktest_case!(a_failed_turn_leaves_nothing),
+    ktest_case!(an_answer_no_message_carries_is_refused),
     ktest_case!(a_copy_of_a_failing_turn_goes_on),
     ktest_case!(loaded_sessions_need_a_binding),
     ktest_case!(a_late_answer_reaches_no_other_session),
@@ -701,7 +702,7 @@ fn save_and_load(
     let terms = AccelTerms {
         models: 1,
         budget: AccelBudget {
-            mem: 1 << 20,
+            mem: OVER_MEM,
             kv_host: 1 << 20,
             ..HANDLE
         },
@@ -845,6 +846,20 @@ fn a_failed_turn_leaves_nothing() {
     }
 }
 
+/// Spec `accelerators`, "More than an answer carries": such a turn fails
+/// in its place and leaves nothing, and the longest answer arrives whole.
+fn an_answer_no_message_carries_is_refused() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = roomy_host();
+    let id = mode_cell(&mut host, copied(terms), b"most");
+    // An answer that never comes is a failure, not a hang.
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    assert_eq!(last_line(&host, id), "most 16383");
+    assert!(host.tree().is_empty());
+}
+
 /// A cell forked while its turn is in flight, and the turn then fails:
 /// neither keeps its tokens, and the turn each sends next gives the
 /// tokens of a cell whose turn never failed.
@@ -857,6 +872,7 @@ fn a_copy_of_a_failing_turn_goes_on() {
     let terms = AccelTerms {
         budget: AccelBudget {
             sessions: 2,
+            mem: OVER_MEM,
             ..terms.budget
         },
         ..terms
@@ -1016,7 +1032,7 @@ fn late_replies_miss_a_session_not_used_yet() {
         return;
     }
     let (mut host, mut terms) = fake_host();
-    terms.budget.sessions = 2;
+    (terms.budget.sessions, terms.budget.mem) = (2, OVER_MEM);
     let expected = opened_alone(&mut host, terms);
     for mode in [b"resume".as_slice(), b"append", b"over"] {
         let second = opened_after_an_ended(&mut host, terms, mode);
@@ -1396,6 +1412,10 @@ fn a_context_refused_is_put_back_again() {
     all_go_on(&mut host, &[id], &expected);
     assert!(host.tree().is_empty());
 }
+
+/// Room for a context of 4,096 of the fake's tokens and its turns, but not
+/// for the 16,000 more that the cell's `refused` and `over` ask for.
+const OVER_MEM: u64 = 256 << 10;
 
 /// [`fake_host`]'s, for contexts of some megabytes.
 fn roomy_host() -> (Host, AccelTerms) {
