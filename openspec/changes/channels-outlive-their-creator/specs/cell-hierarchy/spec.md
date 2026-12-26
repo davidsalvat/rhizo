@@ -19,9 +19,13 @@ suspended cell SHALL go on counting the channels it made.
 - **WHEN** a cell that made a channel two others use is suspended, one of them sends, and both close their ends
 - **THEN** the message arrives before that, and the cell has the channel's room back once it is resumed
 
+#### Scenario: The host takes a channel back
+- **WHEN** a channel counts against a cell because its child ended, cells outside its subtree hold both ends, and the host revokes their handles on it
+- **THEN** the ends are closed and the cell has the channel's room back
+
 ### Requirement: Channels nobody counts any more
 A channel whose creator ended SHALL take no more messages if the creator was
-a root or a module, or if the ancestor that would count it is a template: a
+a root, or if the ancestor that would count it is a template: a
 send, one that waits for room included, SHALL fail with `EPIPE`. The messages
 that wait SHALL still be delivered, followed by end of file.
 

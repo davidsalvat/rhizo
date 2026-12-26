@@ -13,15 +13,17 @@ queues outside its own limit and theirs, up to 32 MiB for each cell that holds
 
 - The channels of a cell that ends pass to its parent, whose memory they count
   against, in the same step in which the parent gets the cell's limit back.
-- Where no parent can take them (the cell was a root or a module, or its parent
-  is a template), their queues take no more messages: a send fails with `EPIPE`.
-  What waits is still delivered.
+- Those of a module pass to its parent's module budget, where its limit goes too.
+- Where nobody can count them (the cell was a root, or its parent is a template),
+  their queues take no more messages: a send fails with `EPIPE`. What waits is
+  still delivered.
 
 ## Capabilities
 
 ### Modified Capabilities
 
 - `cell-hierarchy`: what becomes of a channel whose creator ended.
+- `cell-modules`: what channels of modules that ended take from the budget.
 
 ## Impact
 
