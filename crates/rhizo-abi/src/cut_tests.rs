@@ -37,6 +37,12 @@ fn call(w: &mut World, nr: u64, a: &[u64]) -> (i64, Outcome) {
 
 /// The call from start to end, and how often it gave up the CPU.
 fn whole(w: &mut World, nr: u64, a: &[u64]) -> (i64, u32) {
+    whole_saved(w, nr, a, 0)
+}
+
+/// [`whole`], with the cell saved and loaded back at the first `saves` cuts:
+/// no snapshot holds the progress of a memory call (design D2).
+fn whole_saved(w: &mut World, nr: u64, a: &[u64], saves: u32) -> (i64, u32) {
     let pc = w.cell.regs().pc;
     let mut cuts = 0;
     loop {
@@ -44,6 +50,10 @@ fn whole(w: &mut World, nr: u64, a: &[u64]) -> (i64, u32) {
             (_, Outcome::Yield) => {
                 assert_eq!(w.cell.regs().pc, pc, "back at its call");
                 cuts += 1;
+                if cuts <= saves {
+                    w.cell.threads.current_mut().done = 0;
+                    w.cell.threads.open = 0;
+                }
             }
             (result, out) => {
                 assert_eq!((out, w.cell.regs().pc), (Outcome::Resume, pc + 4));
@@ -73,6 +83,7 @@ proptest! {
         from in 0u64..1500,
         len in 1u64..3000,
         none in any::<bool>(),
+        saves in 0u32..4,
     ) {
         let args = [BASE + from * FRAME_SIZE, len * FRAME_SIZE, 0];
         let nr = if none { MPROTECT } else { MUNMAP };
@@ -80,13 +91,15 @@ proptest! {
         let before = pages(&cut, end);
         cut.services.wanted = true;
         let (expected, _) = whole(&mut uncut, nr, &args);
-        let (result, cuts) = whole(&mut cut, nr, &args);
+        let (result, cuts) = whole_saved(&mut cut, nr, &args, saves);
         prop_assert_eq!(result, expected);
         prop_assert_eq!(pages(&cut, end), pages(&uncut, end));
         prop_assert_eq!(cut.frames.outstanding(), uncut.frames.outstanding());
         if result == 0 {
             let last = args[0] + args[1] - 1;
-            prop_assert_eq!(u64::from(cuts), last / LARGE - args[0] / LARGE);
+            let parts = last / LARGE - args[0] / LARGE;
+            prop_assert!((parts..=parts * 4).contains(&cuts.into()), "{}", cuts);
+            prop_assert!(saves != 0 || u64::from(cuts) == parts);
         } else {
             prop_assert_eq!((cuts, pages(&cut, end)), (0, before));
         }
