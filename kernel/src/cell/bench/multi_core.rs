@@ -140,13 +140,23 @@ pub(super) fn host_op_stall() -> (u64, u64) {
 /// How long the host waits for a cell that another CPU runs (design D4 of
 /// `bound-request-looks`): the 99th percentile of 1000 takes of a spinning
 /// cell from the run's stop condition, each long enough after the last for
-/// a CPU to run the cell again.
+/// a CPU to run the cell again. Cells that ask for channels without end run
+/// on the other CPUs but one.
 pub(super) fn host_wait() -> u64 {
     const TAKES: usize = 1000;
     let mut host = Host::new();
-    let spinner = host
-        .spawn(test_image("spin"), &[b"spin".as_slice()], false, false)
-        .expect("spawn spin");
+    let mut start = |name, argv: &[&[u8]]| {
+        let id = host.spawn(test_image(name), argv, false, false);
+        id.expect("spawn")
+    };
+    let spinner = start("spin", &[b"spin"]);
+    let askers: Vec<u32> = (2..crate::smp::count())
+        .map(|_| start("asker", &[b"asker", b"flood"]))
+        .collect();
+    for &id in &askers {
+        host.grant_kernel(id, rhizo_control::cell::kernel::ALL)
+            .expect("kernel endpoint");
+    }
     let mut waits = Vec::new();
     let mut started = false;
     host.run(|h| {
@@ -167,7 +177,9 @@ pub(super) fn host_wait() -> u64 {
         }
         true
     });
-    assert!(host.kill(spinner));
+    for id in askers.into_iter().chain([spinner]) {
+        assert!(host.kill(id));
+    }
     waits.sort_unstable();
     waits[TAKES * 99 / 100]
 }
