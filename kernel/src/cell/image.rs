@@ -143,6 +143,15 @@ pub(super) fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
     }
 }
 
+/// Sets memory aside for a root or a volume, dropping the images kept loaded if
+/// that is what it takes ([`memory::admit`]).
+pub(super) fn admit(bytes: u64) -> bool {
+    memory::admit(bytes) || {
+        drop_images();
+        memory::after_report(|| memory::admit(bytes).then_some(())).is_some()
+    }
+}
+
 /// Whether cells may take `bytes` more, dropping the images kept loaded if
 /// that is what it takes (design D4 of `add-image-cache`). Not inlined:
 /// its callers keep the shape they had before the wait for a report.

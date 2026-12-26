@@ -424,17 +424,14 @@ impl Host {
         // Lazily, each page comes back on its first touch: a frame given
         // back is mapped then, without a copy (design D3 of
         // `incremental-suspend`).
-        let mut used = 1; // the root
-        if mode == Resume::Eager {
-            let meter = Meter::new(used, u64::MAX);
-            // Short of frames, what is left stays pending, restored lazily.
-            let _ = lazy.finish(&pt, &meter);
-            used = meter.used();
+        let limit = core::mem::replace(&mut cell.quota.memory, u64::MAX);
+        let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
+        if limit != u64::MAX || !self.held_aside.is_empty() {
+            self.limit_resumed(&mut live, limit, origin);
         }
-        let memory = core::mem::replace(&mut cell.quota.memory, u64::MAX);
-        let mut live = self.new_live(cell, capture, echo, fs, used);
-        if memory != u64::MAX || !self.held_aside.is_empty() {
-            self.limit_resumed(&mut live, memory, origin);
+        if mode == Resume::Eager {
+            // Short of frames, what is left stays pending, restored lazily.
+            let _ = lazy.finish(&pt, &live.frames);
         }
         if heap != 0 {
             live.frames.bring_queues(heap, queues);
@@ -504,10 +501,7 @@ impl Host {
         } = self.copies(id, n, true)?;
         if !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
-            if limited && let Some(child) = children.first() {
-                let own = child.cell.quota.memory;
-                memory::RESERVE.add(-self.copy_holds(id, own) * n as i64);
-            }
+            self.put_aside(0);
             for child in &children {
                 self.discard(child);
             }
@@ -541,20 +535,15 @@ impl Host {
         let (mut parent, wake) = self.take_cell(id)?;
         let memory = parent.cell.quota.memory;
         let limited = memory != u64::MAX;
-        let mut wipe = siblings;
         if limited {
             if siblings && !self.admits_copies(id, n) {
                 self.requeue(parent, wake);
                 return None;
             }
-            if !siblings || !self.is_root(id) {
-                // The copies' limits come out of its parent's (a cell's own
-                // copy: out of its own) once they are in the tree.
-                parent.cell.quota.memory = u64::MAX;
-                wipe = false;
-            } else {
-                memory::RESERVE.add(self.copy_holds(id, memory) * n as i64);
-            }
+            // The copies get their limits once they are in the tree: set
+            // aside by now (a root's), or out of its parent's (a cell's own
+            // copy: out of its own).
+            parent.cell.quota.memory = u64::MAX;
         }
         let pt = PageTable::<Format>::from_root(parent.cell.root);
         // Pages still pending from a lazy resume come back first; short of
@@ -562,9 +551,7 @@ impl Host {
         if let Some(lazy) = parent.demand.lazy.as_mut()
             && !lazy.finish(&pt, &parent.frames)
         {
-            if limited && wipe {
-                memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
-            }
+            self.put_aside(0);
             parent.cell.quota.memory = memory;
             self.requeue(parent, wake);
             return None;
@@ -588,7 +575,7 @@ impl Host {
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 (parent.output.is_some(), parent.echo),
-                wipe,
+                siblings && !limited,
             ) else {
                 break;
             };
@@ -607,9 +594,7 @@ impl Host {
         parent.shares = true;
         self.requeue(parent, wake);
         if children.len() < n {
-            if limited && wipe {
-                memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
-            }
+            self.put_aside(0);
             for child in &children {
                 self.discard(child);
             }
@@ -634,7 +619,7 @@ impl Host {
         let more = live.frames.move_limit(live.cell.quota.frames())
             + live.frames.move_budget(self.module_frames(live.cell.id));
         let aside = self.take_aside(origin).map_or(0, |m| m.end());
-        memory::RESERVE.add(more - aside as i64);
+        self.put_aside(more - aside as i64);
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
@@ -879,7 +864,7 @@ impl Host {
         // One check for most copies. It names all that a copy may hold and
         // memory is asked for: a memory limit, handles and sockets.
         match cell.quota.memory == u64::MAX && !any_handles() && !fs.has_sockets() {
-            true => self.copy_template(id, index, None, (capture, echo)),
+            true => self.copy_template(id, index, false, (capture, echo)),
             false => self.copy_held(id, index, (capture, echo)),
         }
     }
@@ -889,53 +874,47 @@ impl Host {
     /// (design D3 of `bound-file-copies`).
     #[inline(never)]
     fn copy_held(&mut self, id: u32, index: usize, out: (bool, bool)) -> Option<u32> {
-        let memory = self.templates[index].0.quota.memory;
-        let limited = memory != u64::MAX;
+        let limited = self.templates[index].0.quota.memory != u64::MAX;
         if limited && !self.admits_copies(id, 1) {
             return None;
         }
-        let held = Held::new(match limited {
-            true => self.copy_holds(id, memory),
-            false => 0,
-        });
         let handles = any_handles() && self.holds_handles(id);
-        let _aside = hold_for_copies(&self.templates[index].1, handles, 1)?;
-        self.copy_template(id, index, Some(held), out)
+        let aside = hold_for_copies(&self.templates[index].1, handles, 1);
+        let copy = (aside.is_some())
+            .then(|| self.copy_template(id, index, true, out))
+            .flatten();
+        self.put_aside(0); // if no copy took it
+        copy
     }
 
-    /// A new cell from template `id`, at `index`, with what it holds beside
-    /// its limit: `None` for a plain copy, which has no memory limit and in
-    /// which the kernel changes nothing. Inlined, so that plain copies carry
-    /// nothing of the others.
+    /// A new cell from template `id`, at `index`: not `held` for a plain
+    /// copy, which has no memory limit and in which the kernel changes
+    /// nothing. Inlined, so that plain copies carry nothing of the others.
     #[inline(always)]
     fn copy_template(
         &mut self,
         id: u32,
         index: usize,
-        held: Option<Held>,
+        held: bool,
         out: (bool, bool),
     ) -> Option<u32> {
         let (cell, fs, wx) = &self.templates[index];
         let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
-        let limited = held.is_some() && cell.quota.memory != u64::MAX;
-        let handles = held.is_some() && any_handles();
+        let limited = held && cell.quota.memory != u64::MAX;
+        let handles = held && any_handles();
         let ends: Vec<u32> = match handles {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
-        let carved = limited && !self.is_root(id);
-        if carved {
+        if limited {
             cell.quota.memory = u64::MAX; // until it is in the tree
         }
-        let mut child = self.child_of(cell, fs, wx, out, !carved)?;
+        let mut child = self.child_of(cell, fs, wx, out, !limited)?;
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
             self.discard(&copies[0]);
             return None;
-        }
-        if let Some(held) = held {
-            held.entered();
         }
         if limited && !self.copies_entered(id, &mut copies) {
             return None;
@@ -949,28 +928,6 @@ impl Host {
         self.enter_networks(core::iter::once(child_id));
         self.admit(|s| file(s, None, child));
         Some(child_id)
-    }
-}
-
-/// Frames held in [`memory::RESERVE`] for a copy of a root beside its limit
-/// ([`Host::copy_holds`]) from its admission on. Given back when dropped.
-struct Held(i64);
-
-impl Held {
-    fn new(frames: i64) -> Self {
-        memory::RESERVE.add(frames);
-        Self(frames)
-    }
-
-    /// The copy is in the tree: [`Host::copies_entered`] takes them over.
-    fn entered(self) {
-        core::mem::forget(self);
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        memory::RESERVE.add(-self.0);
     }
 }
 

@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_leaves_the_host_identifiers),
     ktest_case!(a_domain_leaves_identifiers_to_the_others),
     ktest_case!(a_domain_out_of_numbers_keeps_its_cells),
+    ktest_case!(a_limit_refused_after_its_admission_sets_nothing_aside),
     ktest_case!(a_placed_cell_keeps_its_thread),
     ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
@@ -1040,6 +1041,41 @@ fn cpu_time_limited_while_suspended_holds() {
     });
     let ending = host.finished(cell).map(|f| f.ending);
     assert_eq!(ending, Some(Ending::OutOfCpu));
+}
+
+/// Spec `cell-hierarchy`, reserved roots: a limit the kernel has memory for,
+/// refused for another reason, leaves nothing set aside: limits below what
+/// the children reserved, and copies the domain has no number for.
+fn a_limit_refused_after_its_admission_sets_nothing_aside() {
+    let mut host = Host::new();
+    let root = idle(&mut host);
+    assert!(host.set_limits(root, quota(16), 2));
+    let kid = idle(&mut host);
+    host.place(kid, root, child(8, 1), 0).expect("placed");
+    let aside = memory::RESERVE.frames();
+    let old = host.tree().get(root).expect("a cell").limits();
+    let limits = Limits {
+        memory: 24 * MIB,
+        cells: 0,
+        ..old
+    };
+    let changed = host.set_tree_limits(root, limits, Actor::Host);
+    assert!(changed.is_err(), "its child stays");
+    assert_eq!(memory::RESERVE.frames(), aside, "limits");
+    host.set_next_number(root, i32::MAX as u32 + 1);
+    assert!(host.fork(root, 2).is_none(), "no numbers");
+    assert_eq!(memory::RESERVE.frames(), aside, "copies");
+    assert!(host.kill(kid));
+    assert!(host.freeze(root));
+    // A template has no meter.
+    let none = memory::RESERVE.frames();
+    assert!(host.spawn_from_template(root, false, false).is_none());
+    assert_eq!(memory::RESERVE.frames(), none, "a copy of a template");
+    let snapshot = host.template_snapshot(root).expect("its snapshot");
+    let restored = host.resume(snapshot, Resume::Lazy, false, false);
+    assert!(restored.is_err(), "no number");
+    assert_eq!(memory::RESERVE.frames(), none, "a template restored");
+    assert!(host.drop_template(root));
 }
 
 /// Spec `cell-hierarchy`, "Limits changed while suspended": a suspended

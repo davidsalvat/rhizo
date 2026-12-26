@@ -41,6 +41,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(reserved_cells_take_large_pages_at_once),
     ktest_case!(a_limit_given_to_a_copy_is_set_aside_once),
     ktest_case!(copies_do_not_silence_another_cell),
+    ktest_case!(a_limit_is_set_aside_as_it_is_admitted),
 ];
 
 /// The current stack pointer, roughly: the address of a local.
@@ -1282,4 +1283,143 @@ fn copies_do_not_silence_another_cell() {
     }
     drop(host);
     give_back(held);
+}
+
+/// The memory a limit asks for, what is free beside it, and the 2 MiB pages
+/// [`take_at_once`] takes: more than both the latter and the kernel's
+/// reserve.
+const ASKED: u64 = (24 << 20) / FRAME_SIZE;
+const BESIDE: u64 = (2 << 20) / FRAME_SIZE;
+const TAKEN: usize = 9;
+
+/// How far what is set aside is above what is free, if it is.
+fn missing() -> u64 {
+    memory::with_frames(|f| {
+        memory::RESERVE
+            .frames()
+            .saturating_sub(f.free_frames() as u64)
+    })
+    .expect("memory is set up")
+}
+
+/// How often [`take_at_once`] had all its pages.
+static TAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Takes pages as a cell without a limit does, many at once, and gives them
+/// back, until the step is 1; returns the most frames set aside that were
+/// not free meanwhile.
+fn take_at_once(_: u64) -> u64 {
+    let mut most = 0;
+    while STEP.load(Ordering::SeqCst) == 0 {
+        let (mut pages, mut count) = (0, 0);
+        while count < TAKEN
+            && let Some(page) = memory::alloc_for_cell(512)
+        {
+            chain(&mut pages, page);
+            count += 1;
+        }
+        TAKES.fetch_add(u64::from(count == TAKEN), Ordering::Relaxed);
+        for _ in 0..4 {
+            most = most.max(missing());
+            pause(200);
+        }
+        while let Some(page) = unchain(&mut pages) {
+            memory::with_frames(|f| f.free_contiguous(page, 512));
+        }
+        pause(2_000);
+    }
+    most
+}
+
+fn pause(spins: u32) {
+    for _ in 0..spins {
+        core::hint::spin_loop();
+    }
+}
+
+/// Has `admit` take a limit of 24 MiB 100 times, with little free beside
+/// it, while the other CPUs take what they can: at no moment is more set
+/// aside than there is.
+fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host) -> bool) {
+    let mut held = 0;
+    while memory::free_for_cells() > ASKED + BESIDE {
+        chain(&mut held, memory::alloc_for_cell(1).expect("free"));
+    }
+    STEP.store(0, Ordering::SeqCst);
+    TAKES.store(0, Ordering::SeqCst);
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, take_at_once, 0);
+    }
+    let (mut given, mut most) = (0, 0);
+    let end = now_ns() + 60_000_000_000;
+    while given < 100 && now_ns() < end {
+        given += u32::from(admit(host));
+        most = most.max(missing());
+        pause(500);
+    }
+    STEP.store(1, Ordering::SeqCst);
+    let theirs = (1..crate::smp::count()).map(crate::smp::join).max();
+    give_back(held);
+    let takes = TAKES.load(Ordering::SeqCst);
+    assert_eq!(given, 100, "{what}: taken from it {takes} times");
+    assert!(
+        takes > 0 || crate::smp::count() == 1,
+        "{what}: nothing taken"
+    );
+    let most = most.max(theirs.unwrap_or(0));
+    assert_eq!(most, 0, "{what}: frames set aside that were not free");
+}
+
+/// Spec `cell-hierarchy`, reserved roots: the memory of a limit is set aside
+/// under the lock that found it free, so no cell without a limit takes it
+/// before the root has it, however the root comes to be.
+fn a_limit_is_set_aside_as_it_is_admitted() {
+    let limit = Quota {
+        memory: ASKED * FRAME_SIZE,
+        sockets: 8,
+        ..Quota::DEFAULT
+    };
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "idle", &[]);
+    admitted_beside_others("a limit", &mut host, |h| {
+        let given = h.set_limits(cell, limit, 0);
+        assert!(h.set_limits(cell, Quota::DEFAULT, 0));
+        given
+    });
+    admitted_beside_others("a root", &mut host, |h| {
+        let spec = Spec {
+            limits: rhizo_cap::Limits {
+                memory: limit.memory,
+                cpu_ns: u64::MAX,
+                sockets: 8,
+                cells: 0,
+            },
+            ..Spec::default()
+        };
+        let given = h.place(cell, HOST, spec, 0).is_ok();
+        assert!(h.set_limits(cell, Quota::DEFAULT, 0));
+        given
+    });
+    assert!(host.set_limits(cell, limit, 0));
+    admitted_beside_others("a copy", &mut host, |h| match h.fork(cell, 1) {
+        Some(copy) => h.kill(copy[0]),
+        None => false,
+    });
+    assert!(host.freeze(cell));
+    admitted_beside_others("a copy of a template", &mut host, |h| {
+        match h.spawn_from_template(cell, false, false) {
+            Some(copy) => h.kill(copy),
+            None => false,
+        }
+    });
+    admitted_beside_others("a template restored", &mut host, |h| {
+        let Some(snapshot) = h.template_snapshot(cell) else {
+            return false;
+        };
+        match h.resume(snapshot, Resume::Eager, false, false) {
+            Ok(copy) => h.kill(copy),
+            Err(_) => false,
+        }
+    });
+    assert!(host.drop_template(cell));
 }

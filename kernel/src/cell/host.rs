@@ -158,6 +158,9 @@ pub struct Host {
     /// cell table (design D4 of `add-cell-hierarchy`), counted in
     /// [`RESERVED_SOCKETS`] and [`RESERVED_CELLS`].
     pub(super) reserved: rhizo_cap::Limits,
+    /// Frames set aside for reserved roots by [`admits`](Self::admits) until
+    /// their meters do ([`put_aside`](Self::put_aside)).
+    pub(super) admitted: i64,
     /// The memory of suspended cells with a limit on it, whose unused part
     /// stays set aside (design D4).
     pub(super) held_aside: Vec<(u32, Meter)>,
@@ -235,6 +238,7 @@ impl Host {
             ends: Vec::new(),
             settling: false,
             reserved: rhizo_cap::Limits::ZERO,
+            admitted: 0,
             held_aside: Vec::new(),
             held_signals: rhizo_cell::signals::Held::new(),
             published: Published::default(),
