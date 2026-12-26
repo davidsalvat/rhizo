@@ -59,9 +59,26 @@ fn suspended<F: EntryFormat>(
     frames: &mut ByFrame,
     swap: bool,
 ) -> (Snapshot, u64) {
-    let mut taken: Vec<u64> = (0..2 * PAGES).map(|_| frames.alloc().unwrap()).collect();
+    neighbours::<F>(mem, frames, swap, 1)
+}
+
+/// [`suspended`] with `n` 2 MiB pages from `BIG` on, each on the next
+/// 2 MiB of frames: a run of neighbours, as an allocator hands them out.
+fn neighbours<F: EntryFormat>(
+    mem: &mut FakePhysicalMemory,
+    frames: &mut ByFrame,
+    swap: bool,
+    n: usize,
+) -> (Snapshot, u64) {
+    let mut taken: Vec<u64> = (0..(n + 1) * PAGES)
+        .map(|_| frames.alloc().unwrap())
+        .collect();
     let start = taken.iter().position(|&f| f % LARGE == 0).unwrap();
-    let run: Vec<u64> = taken.drain(start..start + PAGES).collect();
+    let run: Vec<u64> = taken.drain(start..start + n * PAGES).collect();
+    assert!(
+        run.windows(2).all(|w| w[1] == w[0] + FRAME_SIZE),
+        "in order"
+    );
     taken
         .into_iter()
         .for_each(|f| frames.free(f, PageSize::Small));
@@ -129,7 +146,7 @@ fn resumed<F: EntryFormat>(
         snap.restore_page(i, &pt, mem, frames).unwrap();
         done[i] = true;
     }
-    for i in 0..PAGES as u64 {
+    for i in 0..snap.pages() as u64 {
         let t = pt.translate(mem, BIG + i * FRAME_SIZE).unwrap();
         assert_eq!(mem.read_u64(t.phys), i + 1, "page {i}");
     }
@@ -138,6 +155,47 @@ fn resumed<F: EntryFormat>(
     // Joined, it is written: writable and unmarked.
     assert!(!whole || (t.flags.is_writable() && !t.flags.contains(PageFlags::CLEAN)));
     (pt, whole)
+}
+
+/// The 2 MiB pages from `BIG` on that `snap` marks as joined.
+fn joined_pages(snap: &Snapshot) -> Vec<bool> {
+    (0..snap.pages() / PAGES)
+        .map(|k| snap.bytes[snap.records + k * PAGES * RECORD + CLEAN_AT] & JOINED != 0)
+        .collect()
+}
+
+/// Neighbouring 2 MiB pages, on neighbouring frames: each written densely
+/// joins and comes back whole, whatever its neighbours; one written below
+/// `JOIN` does not, and its written pages do not count for the next.
+fn neighbours_join_each<F: EntryFormat>() {
+    let all = [PAGES; 3];
+    let second = [JOIN - 1, JOIN, 0];
+    for written in [all, second] {
+        let (mut mem, mut frames) = (
+            FakePhysicalMemory::new(),
+            ByFrame(CountingFrames::new(4096), false),
+        );
+        let (mut snap, _) = neighbours::<F>(&mut mem, &mut frames, false, 3);
+        snap.tracked = true;
+        for i in 0..snap.pages() {
+            let at = snap.records + i * RECORD + CLEAN_AT;
+            snap.bytes[at] = u8::from(i % PAGES >= written[i / PAGES]);
+        }
+        drop(snap.export_tracked(&mem, crc32c, Some(2), Some(1)));
+        let want: Vec<bool> = written.iter().map(|&w| w >= JOIN).collect();
+        assert_eq!(joined_pages(&snap), want, "{written:?}");
+        snap.give_back();
+        let (pt, _) = resumed::<F>(&mut snap, &mut mem, &mut frames, None);
+        for (k, &whole) in want.iter().enumerate() {
+            let t = pt
+                .translate(&mem, BIG + (k * PAGES) as u64 * FRAME_SIZE)
+                .unwrap();
+            assert_eq!(t.size == PageSize::Large, whole, "page {k} of {written:?}");
+        }
+        drop(snap);
+        space::destroy(pt, &mut mem, &mut frames);
+        assert_eq!(frames.0.outstanding(), 0, "every frame back once");
+    }
 }
 
 /// Marks pages `written` of the first save's run as written since it,
@@ -345,6 +403,7 @@ fn a_lost_save_loses_only_the_hint<F: EntryFormat>() {
 #[test]
 fn joins_aarch64() {
     dense_runs_join::<Aarch64>();
+    neighbours_join_each::<Aarch64>();
     joined_stays_in_the_kernel::<Aarch64>();
     the_resume_checks_the_run::<Aarch64>();
     a_run_refused_comes_back_page_by_page::<Aarch64>();
@@ -354,6 +413,7 @@ fn joins_aarch64() {
 #[test]
 fn joins_x86_64() {
     dense_runs_join::<X86_64>();
+    neighbours_join_each::<X86_64>();
     joined_stays_in_the_kernel::<X86_64>();
     the_resume_checks_the_run::<X86_64>();
     a_run_refused_comes_back_page_by_page::<X86_64>();

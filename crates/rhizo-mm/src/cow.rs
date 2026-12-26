@@ -154,9 +154,10 @@ pub trait Frames {
     /// MiB page counts its table already (a family's), else as a frame
     /// of its own. A table still splitting a page goes back as any other,
     /// with [`free`](Self::free) (`promote`, a teardown); one that splits
-    /// none any more, with [`free_table`](Self::free_table). The default is [`alloc_copy`](Self::alloc_copy), through
-    /// the implementor's own: a wrapper that does not override it counts
-    /// the table as its copies, never as what it wraps would.
+    /// none any more, with [`free_table`](Self::free_table). The default
+    /// is [`alloc_copy`](Self::alloc_copy), through the implementor's own:
+    /// a wrapper that does not override it counts the table as its copies,
+    /// never as what it wraps would.
     fn alloc_table(&mut self, page: u64) -> Option<u64> {
         self.alloc_copy(page, PageSize::Small)
     }

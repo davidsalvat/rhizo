@@ -177,7 +177,14 @@ Every reader of bits 52 to 58 of an entry, checked:
     none in a wipe range (D22 of `add-cell-hierarchy`), and at least `N`
     of them written. The loop keeps the first record of the current run
     and its count of written records; each record costs a few
-    comparisons with the previous one.
+    comparisons with the previous one. A record at a 2 MiB-aligned
+    address on a 2 MiB-aligned frame always starts a new run, even when
+    it also continues the last one (the next 2 MiB of addresses on the
+    next 2 MiB of frames, as an allocator hands out neighbours); a record
+    inside a run is never aligned. Without that, only the first of a
+    stretch of neighbouring dense pages joined (host test
+    `neighbours_join_each`: three neighbours, each dense, all join; only
+    the second dense, only it joins).
   - **What a join is.** The run's first record gets bit 1 of its
     `CLEAN_AT` byte (`JOINED`, in memory only, as the clean bit: a file
     has 0 there), and none of its records is marked clean. `restore_page`
@@ -250,7 +257,10 @@ Every reader of bits 52 to 58 of an entry, checked:
     under QEMU with `-icount` give the times in emulated time, which
     follows instruction counts, not wall time. Each entry is the sum over
     saves 2 to 7: diff KiB / the cell's run between saves, µs / eager
-    resume, µs. `never` is `N` above 512. The `N` at 32, 128, 256 and
+    resume, µs. `never` is `N` above 512. Only the first 2 MiB page of
+    the mapping is written after the first save, so the fault of
+    neighbouring runs fixed below did not touch these figures: its
+    second page, written once, never had a run to join. The `N` at 32, 128, 256 and
     never runs come from one tree (main at d086ddf, #593); the `K`
     127 and 255 runs and the "once" runs at 128, 256 and never come from
     main at b8f59db: the resume column moved

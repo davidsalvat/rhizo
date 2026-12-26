@@ -837,13 +837,16 @@ impl Snapshot {
             let at = self.records + i * RECORD;
             let page = self.page(i);
             let was = self.bytes[at + CLEAN_AT];
+            // An aligned record starts a run, even one that continues the
+            // last on the next 2 MiB of frames: a record inside a run is
+            // never aligned.
             len = match joins(&page, self.bytes[at + REFERS]) {
-                Some((virt, phys)) if len > 0 && self.continues(first, len, i, virt, phys) => {
-                    len + 1
-                }
                 Some((virt, phys)) if (virt | phys) % LARGE == 0 => {
                     (first, written) = (i, 0);
                     1
+                }
+                Some((virt, phys)) if len > 0 && self.continues(first, len, i, virt, phys) => {
+                    len + 1
                 }
                 _ => 0,
             };
