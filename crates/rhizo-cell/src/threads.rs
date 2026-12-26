@@ -219,11 +219,9 @@ impl Threads {
         })
     }
 
-    /// The cell is a copy of one that may have stopped in the middle of a
-    /// `getrandom`: the copy makes that call from its start, or the bytes
-    /// given before it was made would be the same in every copy (design D2
-    /// of `bound-long-calls`).
-    pub fn copied(&mut self) {
+    /// Every thread in the middle of a `getrandom` makes it from its start
+    /// (design D2 of `bound-long-calls`).
+    pub fn forget_cuts(&mut self) {
         for t in self.iter_mut() {
             if t.done & Thread::CUT != 0 {
                 t.done = 0;
