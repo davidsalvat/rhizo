@@ -19,9 +19,10 @@ too. Measured on KVM, cells outside its subtree waited up to 0.4 s, against
   answered; then cells that are ready have the CPU for a slice before the next.
   What did not fit waits, in order.
 - **Server:** all the scopes together have at most 16 requests on their way
-  to the kernel, and take turns. The rest waits in the server, unread from
-  the clients' sockets, and nothing is refused for it. The operator's own
-  requests do not count towards the 16 and do not wait for a turn.
+  to the kernel, one scope at most 8, and take turns. The rest waits in the
+  server, unread from the clients' sockets, and nothing is refused for it.
+  The operator's own requests do not count towards the 16 and do not wait
+  for a turn.
 - **`rhizo scope`:** at most 64 connections at once; one more is refused with
   the reason.
 
@@ -36,5 +37,6 @@ tool to be modest.
   version.
 - Order: the code goes after `publish-ports` (#788), whose pace of bytes runs
   in the same loop, and after #774.
-- Not here: a single long request (design D2), and the time cells' own
+- Not here: a single long request, a `save` or `load` first of all
+  (`speed-up-snapshot-transfers`, design D5), and the time cells' own
   requests take (`bound-request-looks`).

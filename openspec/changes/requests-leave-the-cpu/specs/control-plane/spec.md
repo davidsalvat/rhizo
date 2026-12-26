@@ -5,7 +5,8 @@
 ### Requirement: Requests leave the CPU to cells
 However many requests of the host arrive, the kernel SHALL answer them for at
 most 2 ms, and the one it is at, before cells that are ready have the CPU for
-the length of a slice. A cell whose wait ended SHALL count as ready at once.
+the length of a slice. A cell whose wait ended,
+or whose deadline passed, SHALL count as ready at once.
 Requests that wait SHALL be answered in the order they came. While no cell is
 ready on any CPU, requests SHALL be answered without that limit.
 
@@ -20,6 +21,10 @@ ready on any CPU, requests SHALL be answered without that limit.
 #### Scenario: A cell a request woke
 - **WHEN** every cell waits, and among requests that never stop one ends a cell's wait
 - **THEN** that cell runs once requests took 2 ms
+
+#### Scenario: A sleep that ends meanwhile
+- **WHEN** the only cell sleeps, and its sleep ends among requests that never stop
+- **THEN** the cell runs once requests took 2 ms, though no other cell was ready
 
 #### Scenario: Cells on other CPUs only
 - **WHEN** the only ready cell has CPUs of its own, and there is always one more request
@@ -44,7 +49,11 @@ their way to the kernel, those of all scopes together. As one is answered, the
 next SHALL be of the scope whose turn it is among those that wait, in the
 order that scope's requests came. A request that waits SHALL NOT be refused
 for it, and the server SHALL read no more from its client's connection until
-it was sent.
+it was sent. One scope SHALL have at most 8 of the 16.
+
+#### Scenario: A scope whose requests are answered late
+- **WHEN** a scope's clients have sent all the requests they can, the kernel answers none of them yet, and a client of another scope sends a `list`
+- **THEN** the `list` is sent and answered at once
 
 #### Scenario: A scope that asks once
 - **WHEN** one scope keeps more requests waiting than fit, over several connections, and a client of another scope sends one
