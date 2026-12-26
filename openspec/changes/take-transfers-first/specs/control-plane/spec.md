@@ -40,9 +40,10 @@ request.
 A scoped transfer SHALL end, and its listener, its thread and the client's
 descriptor with it, when the client disconnects, when the kernel closes its
 connection or replies before the relay has moved every byte, and when the
-relay has answered the client, whatever the client's descriptor does. A `load` whose descriptor ends before the announced size SHALL fail
-with an error that says so. One `rhizo scope` SHALL run at most 4
-transfers at once and refuse more.
+relay has answered the client, whatever the client's descriptor does. A
+`load` whose descriptor ends before the announced size SHALL fail with an
+error that says so. One `rhizo scope` SHALL run at most 4 transfers at once
+and refuse more.
 
 #### Scenario: A pipe that never gives a byte
 - **WHEN** a scoped client loads from a pipe nobody writes to, then disconnects

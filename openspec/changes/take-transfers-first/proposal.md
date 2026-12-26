@@ -4,9 +4,8 @@
 
 A `save` or a `load` over a scoped socket goes through `rhizo scope`, which
 copies between the kernel's connection and the descriptor its client passed
-(`scoped-transfers`). The two sides are tied: the kernel, which answers a
-transfer whole before it takes the next request, goes at the pace of the
-client's descriptor.
+(`scoped-transfers`). The two sides are tied, and each goes at the pace of
+the other.
 
 ## What changes
 
@@ -23,7 +22,8 @@ client's descriptor.
 
 - Spec: `control-plane`, two requirements more, and "Scoped transfers end".
 - Code: `cli/src/scope.rs`, `cli/src/scope/transfer.rs`. The kernel, the
-  protocol and what a client sends and gets do not change.
+  protocol and what a client sends and gets do not change,
+  but for what a failed `save` leaves and the order of replies (design D1).
 - Disk: up to 4 files for each `rhizo scope` (its limit of transfers), each
   as large as the VM's memory at most, while the transfers last.
 - Not here: a transfer at full speed still stops the cells while it lasts

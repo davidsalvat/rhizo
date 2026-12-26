@@ -38,8 +38,8 @@ that cannot store it fails that request with the system's reason.
 - The audit record of a `save` is in the log before the client gets a byte.
   It is looked for as the kernel connects, as before.
 - A transfer ends when the client leaves, when the VM goes, and when the
-  kernel closes or replies before the relay has moved every byte. While a regular file of the client's is read, the
-  thread waits for the system.
+  kernel closes or replies before the relay has moved every byte. While a
+  regular file of the client's is read, the thread waits for the system.
 - The copy to and from the client has **no limit of time**. A client that
   gives or takes nothing keeps one of the 4 places of its own scope until it
   leaves: it holds up itself and the other clients of that socket, nobody
