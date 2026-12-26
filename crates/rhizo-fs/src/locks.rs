@@ -115,7 +115,7 @@ impl Tables {
         had
     }
 
-    /// The first range that keeps `holder` from locking `range` of the file
+    /// The range, first in the file, that keeps `holder` from locking `range` of the file
     /// of `fd` (`F_GETLK`).
     pub fn lock_on(&self, fd: Fd, holder: Holder, range: Range) -> Result<Option<(Holder, Range)>> {
         let (d, ino) = self.lockable(fd)?;
@@ -130,12 +130,13 @@ impl Tables {
     }
 
     fn excluding(&self, ino: Ino, by: Option<u32>, range: Range) -> Option<&Lock> {
-        self.locks.iter().find(|l| {
+        let excluding = self.locks.iter().filter(|l| {
             l.ino == ino
                 && l.by != by
                 && l.range.overlaps(&range)
                 && (l.range.exclusive || range.exclusive)
-        })
+        });
+        excluding.min_by_key(|l| l.range.first)
     }
 
     /// `F_SETLK`: `holder` locks `range` of the file of `fd` in place of what

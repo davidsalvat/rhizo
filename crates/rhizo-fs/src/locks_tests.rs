@@ -196,6 +196,10 @@ proptest! {
                     prop_assert_eq!(fs.lock(fd, holder, asked), Err(Error::Again));
                     let (_, held) = fs.lock_on(fd, holder, asked).unwrap().unwrap();
                     prop_assert!(held.first <= asked.last && asked.first <= held.last);
+                    let first = model.iter().find(|&(&(at, by), &excl)| {
+                        by != who && bytes.contains(&at) && (excl || asked.exclusive)
+                    });
+                    prop_assert_eq!(held.first.max(asked.first), first.unwrap().0.0);
                 }
                 Some(exclusive) => {
                     prop_assert_eq!(fs.lock_on(fd, holder, asked), Ok(None));
