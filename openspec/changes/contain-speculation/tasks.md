@@ -47,7 +47,7 @@ without the maintainers' word, asked with the figures.
 
 ## 8. Documentation
 
-- [ ] 8.1 `docs/security.md`: *Speculation*, O3 and the inventory's row on predictors say what is closed and what D10 leaves open; `docs/cell-hierarchy.md`: one VM per tenant for tenants hostile to each other; verify the links check
+- [x] 8.1 `docs/security.md`: *Speculation*, O3 and the inventory's row on predictors say what is closed and what D10 leaves open; `docs/cell-hierarchy.md`: one VM per tenant for tenants hostile to each other; verify the links check
 
 ## 9. Branch history (D6)
 
