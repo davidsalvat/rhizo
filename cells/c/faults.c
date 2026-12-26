@@ -18,8 +18,8 @@
 // and, on x86_64, `step_entry K` (it steps the instruction K of `entry`
 // without a handler: the program ends by it), `bus_locks N` (N atomic
 // additions across two cache lines in each of two threads, with a system
-// call after each), `few_bus_locks N` (it computes, with N of them on the
-// way) and `step_bus_lock` (it steps one).
+// call after each), `few_bus_locks` (it makes some two milliseconds apart,
+// which take no time) and `step_bus_lock` (it steps one).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -280,14 +280,24 @@ static void bus_locks(long n) {
     printf("bus locks ok\n");
 }
 
-static void few_bus_locks(int n) {
-    volatile unsigned long sum = 0;
-    for (int part = 0; part < 32; part++) {
-        for (unsigned long i = 0; i < 1000000; i++)
-            sum += i;
-        if (part < n)
-            __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
+static long now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+
+static void few_bus_locks(void) {
+    int slow = 0;
+    for (int i = 0; i < 16; i++) {
+        long start = now_us();
+        __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
+        slow += now_us() - start > 500;
+        while (now_us() - start < 2000) {
+        }
     }
+    // The CPU may have gone to another cell at one of them.
+    if (slow > 4)
+        fail("few bus locks");
     printf("bus locks ok\n");
 }
 
@@ -434,8 +444,8 @@ int main(int argc, char **argv) {
         bus_locks(atol(argv[2]));
         return 0;
     }
-    if (strcmp(part, "few_bus_locks") == 0 && argc > 2) {
-        few_bus_locks(atoi(argv[2]));
+    if (strcmp(part, "few_bus_locks") == 0) {
+        few_bus_locks();
         return 0;
     }
     if (strcmp(part, "step_bus_lock") == 0) {
