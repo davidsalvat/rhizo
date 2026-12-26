@@ -561,7 +561,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::user::set_kpti(crate::arch::user::turn() != 5);
+    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 5 | 7));
     crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
     #[cfg(target_arch = "x86_64")]
     {

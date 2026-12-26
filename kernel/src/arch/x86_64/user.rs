@@ -280,17 +280,35 @@ pub fn fp_load(state: &FpState) {
     }
 }
 
-/// Enables UMIP, SMEP and SMAP, and PCIDs when the CPU has them; returns
-/// the highest tag cells may use (4095), or 0 without PCIDs (every switch
-/// flushes). Call once, on the boot CPU, before the others start.
+/// Whether this CPU has PCIDs and cells take them as tags
+/// ([`X86::takes_tags`](rhizo_core::speculation::X86::takes_tags)).
+pub(super) fn takes_tags() -> bool {
+    let leaf = core::arch::x86_64::__cpuid(1);
+    let cpu = rhizo_core::speculation::X86 {
+        amd: amd_like(),
+        signature: leaf.eax,
+        ..Default::default()
+    };
+    leaf.ecx & (1 << 17) != 0 && cpu.takes_tags(leaf.ecx & (1 << 31) != 0)
+}
+
+/// Enables UMIP, SMEP and SMAP, and PCIDs where cells take tags
+/// ([`takes_tags`]); returns the highest tag cells may use (4095), or 0
+/// without PCIDs (every switch flushes). Call once, on the boot CPU, before
+/// the others start.
 pub fn init_tags() -> u16 {
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);
     init_cpu_features();
-    if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
-        return 0;
-    }
-    if turn() == 2 {
+    #[cfg(feature = "ktest")]
+    let takes = match turn() {
+        2 => false,
+        6 | 7 => takes_tags(),
+        _ => core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0,
+    };
+    #[cfg(not(feature = "ktest"))]
+    let takes = takes_tags();
+    if !takes {
         return 0;
     }
     enable_pcid();
@@ -301,7 +319,7 @@ pub fn init_tags() -> u16 {
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
 /// 1 without reports of free memory, 2 without tags, 3 with everything
 /// flushed at a cell's first entry on a CPU, 4 with a cell's tag flushed at
-/// its every entry, 5 without KPTI.
+/// its every entry, 5 without KPTI, 6 and 7 as 0 and 5 with the change.
 #[cfg(feature = "ktest")]
 pub fn turn() -> u64 {
     static TURN: AtomicU64 = AtomicU64::new(0);

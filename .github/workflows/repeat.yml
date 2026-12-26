@@ -11,11 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3]
         on: ["firecracker --only ktest"]
+        include:
+          - { n: 5, on: "firecracker --only ktest-smp" }
     env:
       RHIZO_JOBS: "1"
-      RHIZO_TURNS: "0223"
       RHIZO_SHARDS: "1"
     steps:
       - id: cpu
@@ -24,7 +25,7 @@ jobs:
           echo "cpu is$cpu"
           uname -r; lscpu | grep -i 'hyperv\|virtual\|stepping\|model:'; grep -m1 microcode /proc/cpuinfo
           grep . /sys/module/kvm_amd/parameters/* /sys/module/kvm/parameters/* 2>/dev/null || true
-          case "$cpu" in *EPYC*) echo go=1 >> "$GITHUB_OUTPUT" ;; esac
+          case "$cpu" in *) echo go=1 >> "$GITHUB_OUTPUT" ;; esac
       - if: steps.cpu.outputs.go
         uses: actions/checkout@v4
       - if: steps.cpu.outputs.go
@@ -35,14 +36,15 @@ jobs:
       - if: steps.cpu.outputs.go
         run: |
           set -o pipefail
-          ok=0; bad=0; n=0; end=$((SECONDS + 900)); grep -q 9V45 /proc/cpuinfo || end=$((SECONDS + 420))
+          ok=0; bad=0; n=0; end=$((SECONDS + 1000)); export RHIZO_TURNS=0567676767
+          grep -q 9V45 /proc/cpuinfo || { end=$((SECONDS + 700)); export RHIZO_TURNS=5; }
           while [ $SECONDS -lt $end ]; do
             n=$((n + 1)); from=$SECONDS
             [ $n = 1 ] && limit=600 || limit=150
-            if timeout -k 5 $limit cargo xtask --arch x86_64 test --vmm ${{ matrix.on }} 2>&1 | tee log | grep -a --line-buffered '^cpuid \|begins at\|^look\|^given\|^turn=\|^silent\| held$\|zeros=\|CHANGED\|seen=\|a mode\|PANIC\|FAILED'; [ ${PIPESTATUS[0]} = 0 ]; then
+            if timeout -k 5 $limit cargo xtask --arch x86_64 test --vmm ${{ matrix.on }} > log 2>&1; then
               ok=$((ok + 1)); how=passed
             else
-              bad=$((bad + 1)); how=failed; tail -c 3000 log | sed 's/^/tail: /'
+              bad=$((bad + 1)); how=failed; grep -a '^PANIC\|FAILED' log | head -2 | cut -c1-90
             fi
             echo "boot $n $how in $((SECONDS - from)) s; $(grep -a -o 'turn=[0-9]' log | head -1); passed $ok, failed $bad"
           done

@@ -68,6 +68,13 @@ impl X86 {
         (family, model)
     }
 
+    /// Whether cells run with address-space tags on this CPU, where it has
+    /// them: not on AMD's family 1Ah under a hypervisor (change
+    /// `tags-off-on-family-1ah`), where every table load flushes instead.
+    pub fn takes_tags(self, hypervisor: bool) -> bool {
+        !(self.amd && hypervisor && self.family_model().0 == 0x1a)
+    }
+
     fn capable(self, bit: u32) -> bool {
         self.capabilities & (1 << bit) != 0
     }
@@ -308,6 +315,29 @@ mod tests {
 
     /// Intel's SPEC_CTRL (26), STIBP (27) and ARCH_CAPABILITIES (29) bits.
     const INTEL: u32 = 1 << 26 | 1 << 27 | X86::HAS_CAPABILITIES;
+
+    #[test]
+    fn tags_stay_off_on_amd_family_1ah_under_a_hypervisor_only() {
+        // Turin, its dense and desktop kin; Milan, Genoa; Granite Rapids.
+        let cpus = [
+            (true, 0x00b0_0f21, false),
+            (true, 0x00b1_0f10, false),
+            (true, 0x00b4_0f40, false),
+            (true, 0x00a0_0f11, true),
+            (true, 0x00a1_0f11, true),
+            (false, 0x000a_06d1, true),
+            (false, 0x00b0_0f21, true),
+        ];
+        for (amd, signature, virtualized) in cpus {
+            let cpu = X86 {
+                amd,
+                signature,
+                ..X86::default()
+            };
+            assert_eq!(cpu.takes_tags(true), virtualized, "{signature:#x}");
+            assert!(cpu.takes_tags(false), "{signature:#x} on bare metal");
+        }
+    }
 
     /// Sapphire Rapids, Granite Rapids.
     #[test]

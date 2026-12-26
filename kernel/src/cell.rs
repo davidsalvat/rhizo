@@ -264,7 +264,15 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         );
     }
     irq::init(SLICE_NS);
-    MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
+    let tags = user::init_tags();
+    MAX_TAG.store(tags, Ordering::Relaxed);
+    if tags == 0 {
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut BootConsole),
+            "rhizo: address-space tags: off on this CPU"
+        );
+    }
     let mut missing = crate::arch::speculation::init_cpu();
     if missing.clearing && clear_buffers {
         user::set_clearing(true);
