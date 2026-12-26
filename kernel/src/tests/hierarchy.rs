@@ -1249,9 +1249,7 @@ fn spawns() {
         .expect("kernel endpoint");
     let twin = host.fork(denied, 1).expect("a host copy")[0];
     // Until each copy ran the template from its start, however late the
-    // machine runs the CPU woken for it. Without the regular look and with
-    // the asker asleep for an hour: a copy left runnable while every CPU
-    // idles hangs it.
+    // machine runs the CPU woken for it.
     host.run(|h| {
         let nodes: alloc::vec::Vec<u32> = h.tree().iter().map(|n| n.id()).collect();
         let mut copies = nodes
