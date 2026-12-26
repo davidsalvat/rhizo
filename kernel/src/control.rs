@@ -291,6 +291,9 @@ pub fn serve() {
     loop {
         server.read();
         let busy = !server.items.is_empty();
+        if busy {
+            cell::trace(4, server.items.len() as u64);
+        }
         for item in core::mem::take(&mut server.items) {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.

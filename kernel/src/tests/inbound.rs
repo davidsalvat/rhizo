@@ -8,6 +8,7 @@ use rhizo_control::{End, MAX_PIECE, Piece};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
+    ktest_case!(probe_turns),
     ktest_case!(connections_reach_their_cells_port_only),
     ktest_case!(a_connections_number_is_its_own_until_it_ends),
     ktest_case!(pieces_out_of_bounds_reset_their_connection),
@@ -23,6 +24,58 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_connection_wakes_a_parked_cell),
     ktest_case!(a_lost_host_resets_the_cells_side),
 ];
+
+fn probe_turns() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let loud = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let one = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let mut got = [0u32; 66];
+    let mut drain = |host: &mut Host, inbound: &mut Inbound, cell| {
+        let mut n = 0;
+        while let Some((number, piece)) = inbound.next(host, cell, 1 << 20) {
+            n += piece.data.len();
+            got[number as usize] += piece.data.len() as u32;
+            let taken = Piece {
+                taken: got[number as usize],
+                end: End::Open,
+                data: Vec::new(),
+            };
+            let _ = inbound.receive(host, number, &taken);
+        }
+        n
+    };
+    for number in 49..=65 {
+        let cell = if number == 65 { one } else { loud };
+        loop {
+            host.step();
+            drain(&mut host, &mut inbound, loud);
+            drain(&mut host, &mut inbound, one);
+            if inbound.connect(&mut host, number, cell, 7320).is_ok() {
+                break;
+            }
+        }
+    }
+    let mut line = alloc::string::String::new();
+    for _ in 0..40 {
+        let t = crate::cell::now_ns();
+        host.look_every(Some(50_000));
+        let mut slices = 0;
+        host.run(|h| {
+            slices += 1;
+            slices > 1 && (inbound.is_ready(loud) || inbound.is_ready(one) || h.has_finished())
+        });
+        let ms = (crate::cell::now_ns() - t) / 100_000;
+        let a = drain(&mut host, &mut inbound, loud) >> 10;
+        let b = drain(&mut host, &mut inbound, one) >> 10;
+        line += &alloc::format!("[{slices} {}.{}ms {a} {b}] ", ms / 10, ms % 10);
+    }
+    {
+        use rhizo_hal::Console;
+        crate::arch::console::BootConsole
+            .write_bytes(alloc::format!("\nTURNS {line}\n").as_bytes());
+    }
+    finish(host, inbound);
+}
 
 /// Bytes the host takes unread, and the cell's queue.
 const WINDOW: usize = 256 << 10;

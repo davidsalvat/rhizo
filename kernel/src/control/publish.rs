@@ -138,7 +138,10 @@ impl Server {
         let queued = crate::vsock::queued().unwrap_or(0) as u64;
         let now = crate::cell::now_ns();
         self.probe.order.clear();
+        crate::cell::trace(2, queued >> 10);
         self.flush_really();
+        let sent: u64 = self.probe.order.iter().map(|o| o.1).sum();
+        crate::cell::trace(3, sent >> 10);
         let p = &mut self.probe;
         let dt = now - p.last;
         p.last = now;
@@ -211,6 +214,15 @@ impl Server {
                 ms(cpu.saturating_sub(s.cpu)),
             );
         }
+        let trace = crate::cell::TRACE.with(core::mem::take);
+        let mut last = trace.first().map_or(0, |t| t.0);
+        out += "\n  PROBE trace";
+        for (at, what, n) in trace {
+            let us = (at - last) / 1000;
+            last = at;
+            out += &format!(" {us}{}{n}", ["r", "w", "f", "s", "q"][what as usize]);
+        }
+        crate::cell::TRACE.with(|t| t.reserve_exact(700));
         for cell in self.inbound.cells() {
             let cpu = self.host.cpu_ns(cell).unwrap_or(0);
             self.probe.cells.entry(cell).or_default().cpu = cpu;
