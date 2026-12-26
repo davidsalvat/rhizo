@@ -280,14 +280,14 @@ pub fn fp_load(state: &FpState) {
     }
 }
 
-/// Enables UMIP, SMEP and SMAP, and PCIDs when the CPU has them; returns
-/// the highest tag cells may use (4095), or 0 without PCIDs (every switch
-/// flushes). Call once, on the boot CPU, before the others start.
-pub fn init_tags() -> u16 {
+/// Enables UMIP, SMEP and SMAP, and PCIDs if `asked` and the CPU has them;
+/// returns the highest tag cells may use (4095), or 0 without PCIDs (every
+/// switch flushes, as always but in measurements: change `untag-x86-cells`). Call once, on the boot CPU, before the others start.
+pub fn init_tags(asked: bool) -> u16 {
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);
     init_cpu_features();
-    if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
+    if !asked || core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
         return 0;
     }
     enable_pcid();

@@ -289,13 +289,13 @@ fn own_state(_: u64) -> u64 {
     use super::cpu::{CR0, CR4, EFER, EFER_BITS, rdmsr};
     const LMA: u64 = 1 << 10; // set by the CPU: long mode is active
     const TS: u64 = 1 << 3;
-    const PCIDE: u64 = 1 << 17;
     let (cr0, cr4): (u64, u64);
     // SAFETY: reading control registers has no side effects.
     unsafe { core::arch::asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4) };
     assert_eq!(cr0 & !TS, u64::from(CR0), "CR0");
     let guards = super::user::user_guards();
-    assert_eq!(cr4 & !PCIDE, u64::from(CR4) | guards, "CR4");
+    // PCIDs among the rest off (spec `cells`, "No identifiers on x86_64").
+    assert_eq!(cr4, u64::from(CR4) | guards, "CR4");
     // SAFETY: EFER exists on every CPU with long mode.
     let efer = unsafe { rdmsr(EFER) };
     let auto_ibrs = super::speculation::auto_ibrs();
