@@ -116,6 +116,7 @@ fn a_cell_cannot_change_dev() {
         ),
         (fs.put_file(b"/dev/x", b"y"), readonly),
         (fs.write_file(b"/dev/x", b"y"), readonly),
+        (fs.write_file(b"/dev/null", b"y"), readonly),
         (fs.write_file(b"/dev/null/x", b"y"), readonly),
         (fs.snapshot(b"/dev").map(drop), Err(Error::Busy)),
     ] {
@@ -184,4 +185,14 @@ fn fchdir_goes_where_the_descriptor_is() {
     fs.chdir(b"/").unwrap();
     fs.unlink(None, b"/d", true).unwrap();
     assert_eq!(fs.fchdir(d), Err(Error::NotFound));
+}
+
+/// Errors as on Linux where a device is no regular file.
+#[test]
+fn a_device_is_no_regular_file() {
+    let mut fs = Fs::new();
+    let null = fs.open(None, b"/dev/null", RW, 2).unwrap();
+    assert_eq!(fs.truncate(null, 0), Err(Error::Invalid));
+    let ep = fs.epoll_create(false).unwrap();
+    assert_eq!(fs.epoll_ctl(ep, EpollOp::Add, null, 1, 0), Err(Error::Perm));
 }

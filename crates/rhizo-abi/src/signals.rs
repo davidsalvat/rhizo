@@ -1700,6 +1700,18 @@ mod tests {
             let iov = [BUFFER, LONG].map(u64::to_le_bytes).concat();
             w.poke(DATA, &iov);
             assert_eq!(w.call(65 /* readv */, &[fd, DATA, 1]).0, 16 * 1024);
+            // Of many small buffers too, and it leaves no count, with which a
+            // copy would go on after bytes its source has.
+            let small: Vec<u8> = (0..1024u64)
+                .flat_map(|i| [BUFFER + i * 100, 100].map(u64::to_le_bytes).concat())
+                .collect();
+            w.poke(BUFFER + LONG - 16 * 1024, &small);
+            let (n, out) = w.call(65 /* readv */, &[fd, BUFFER + LONG - 16 * 1024, 1024]);
+            assert!(
+                out == Outcome::Resume && n < 20 * 1024,
+                "{n} bytes in one go"
+            );
+            assert_eq!(w.cell.threads.current().done, 0);
             // Closed by another thread between two pieces.
             assert_eq!(read(&mut w).1, Outcome::Yield);
             assert!(w.cell.threads.make_current(other));

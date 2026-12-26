@@ -1742,6 +1742,9 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         let len = (len - skipped).min(files::MAX_COUNT.saturating_sub(total as u64));
         let n = if read {
             match files::read(cx, thread, fd, base, len, None) {
+                // Ends short, never to be gone on with: a copy would share
+                // the random bytes given.
+                DEVICE if total >= devices::PIECE as i64 && cx.services.wanted(cell) => break,
                 DEVICE => devices::read_some(cx, cell, fd, base, len),
                 n => n,
             }

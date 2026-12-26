@@ -1252,6 +1252,7 @@ impl Tables {
         };
         match &self.inode(ino).node {
             Node::File(f) => Ok((ino, f, desc)),
+            Node::Device(_) => Err(Error::Invalid),
             _ => Err(Error::IsDir),
         }
     }

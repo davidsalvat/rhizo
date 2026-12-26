@@ -7,7 +7,7 @@ use super::*;
 use rhizo_fs::{Device, Kind};
 
 /// Bytes made between two looks at whether the CPU is wanted.
-const PIECE: u64 = 16 * 1024;
+pub(crate) const PIECE: u64 = 16 * 1024;
 
 /// What a cut call left in [`Thread::done`]: the bytes it gave.
 pub(crate) fn given(done: u32) -> u64 {
