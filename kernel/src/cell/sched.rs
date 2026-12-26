@@ -455,24 +455,37 @@ fn wake_woken(s: &mut Shared, cpu: usize, now: impl FnOnce() -> u64) {
 /// and giving back a cell carry none of it.
 #[inline(never)]
 fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
-    let wake = |s: &mut Shared, id| {
-        let waited = s.sched.wake(cpu, id, |live| {
-            live.cell.threads.wake_io();
-            live.ready = live.ready.net_change(now);
-            live.io_woken = prof::on();
-        });
-        if !waited {
-            s.nudged.insert(id);
-        }
-    };
     // Lock order: the host's, then the sockets.
     NET.with(|net| {
         // Input sent to a cell wakes it: it is in its standard input first.
         deliver_waiting(s, net);
-        net.drain_woken(|id| wake(s, id))
+        net.drain_woken(|id| wake_one(s, cpu, now, id))
     });
+    if any_freed() {
+        wake_freed(s, cpu, now);
+    }
+}
+
+/// Wakes cell `id`, or nudges it.
+#[inline(always)]
+fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
+    let waited = s.sched.wake(cpu, id, |live| {
+        live.cell.threads.wake_io();
+        live.ready = live.ready.net_change(now);
+        live.io_woken = prof::on();
+    });
+    if !waited {
+        s.nudged.insert(id);
+    }
+}
+
+/// [`wake_all`] of the cells that wait for a file lock. Out of line: a
+/// socket's wake-up carries none of it.
+#[cold]
+#[inline(never)]
+fn wake_freed(s: &mut Shared, cpu: usize, now: u64) {
     for id in take_freed() {
-        wake(s, id);
+        wake_one(s, cpu, now, id);
     }
 }
 

@@ -338,12 +338,15 @@ fn a_copy_asks_for_what_its_source_points_to() {
     for lends in [true, false] {
         let mut host = Host::new();
         let source = with_many_names(&mut host);
+        let copy = host.fork(source, 1).expect("fork namer")[0];
+        // Not before: the copy would have the limit too.
         if lends {
             assert!(host.set_quota(source, reserved(16, 1)));
         }
-        let copy = host.fork(source, 1).expect("fork namer")[0];
         host.run(|h| h.asleep(copy) && h.output(copy).is_some_and(|o| o.ends_with(b"ready\n")));
         assert!(host.write_file(source, b"/new", b""), "the source changes");
+        // It asks for little: images kept loaded would give way for it.
+        crate::cell::drop_images();
         assert!(host.wake(copy));
         with_spare(0, || host.run(|h| h.asleep(copy)));
         let said: &[u8] = if lends { b"refused\n" } else { b"removed\n" };

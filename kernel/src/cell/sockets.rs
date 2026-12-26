@@ -113,14 +113,27 @@ pub(super) static WOKEN: AtomicBool = AtomicBool::new(false);
 /// it once, in memory of the kernel's reserve, as `nudged` is.
 static FREED: Global<BTreeSet<u32>> = Global::new(BTreeSet::new());
 
+/// Whether there are any: a wake-up by a socket, as most are, takes no lock
+/// for them.
+static ANY_FREED: AtomicBool = AtomicBool::new(false);
+
 /// Cell `cell` is one of them ([`rhizo_fs::Lock::freed`]).
 pub(super) fn lock_freed(cell: u32) {
     FREED.with(|f| f.insert(cell));
+    ANY_FREED.store(true, Ordering::Release);
     WOKEN.store(true, Ordering::Release);
+}
+
+/// Whether there may be any.
+#[inline(always)]
+pub(super) fn any_freed() -> bool {
+    ANY_FREED.load(Ordering::Acquire)
 }
 
 /// Takes them out.
 pub(super) fn take_freed() -> BTreeSet<u32> {
+    // Unset first: one that comes meanwhile is taken now or next time.
+    ANY_FREED.swap(false, Ordering::AcqRel);
     FREED.with(core::mem::take)
 }
 
