@@ -56,7 +56,9 @@ pub const FD_MAX: usize = 1024;
 /// Sockets a cell may hold until the kernel sets its quota
 /// (`rhizo_cell::quota::SOCKETS_DEFAULT`, finding S21).
 pub const SOCKETS_DEFAULT: usize = 256;
-/// Most file data a cell may hold, and the largest file size (bytes).
+/// Most file data a cell may hold, and the largest file size (bytes). One
+/// call frees it whole: raising this makes the longest call longer (design D5
+/// of `bound-long-calls`).
 pub const DATA_MAX: u64 = 256 << 20;
 /// Most files and directories a cell may have (the root included): bounds
 /// the kernel memory its names take, and so how deep a path can nest.

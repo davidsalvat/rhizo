@@ -21,14 +21,14 @@ of a large file.
   on when the cell runs again. The program sees one whole call.
 - **One mechanism**, the progress in `Thread::done` that blocking and
   volume writes already use, marked so that a signal does not end the call.
-- **Freeing in parts.** The blocks of a file that lost its last name are
-  freed in pieces too.
+- **Freeing whole.** The blocks of a file that lost its last name are freed in
+  one go: 3.1 ms at most, as a cell's files hold 256 MiB at most.
 
 ## Impact
 
 - Affected specs: `scheduling`.
 - Affected code: `rhizo-abi` (the calls, delivery of signals), `rhizo-cell`
-  (`space`, choosing threads), `rhizo-fs` (blocks to free), the kernel's
-  slices and gangs, suspend. The snapshot format stays as it is.
+  (`space`, choosing threads), the kernel's slices and gangs, suspend. The
+  snapshot format stays as it is.
 - Not covered: #549, whose fix stays with its owner; the end of a cell with
   much memory (#628) and the first copy of one loaded from a file (#629).
