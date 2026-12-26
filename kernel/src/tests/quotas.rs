@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
     ktest_case!(refused_forks_do_not_clear_what_a_cell_copied),
+    ktest_case!(a_cell_forked_often_goes_on),
     ktest_case!(copies_given_back_do_not_count),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
@@ -548,6 +549,30 @@ fn refused_forks_do_not_clear_what_a_cell_copied() {
     host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"wrote\n")));
     assert_eq!(ended(&host, id).0, Ending::Fault);
     assert!(host.finished(copy).is_none(), "it copied little");
+}
+
+/// A cell the host forks 400 times, each copy killed, writes its stack after
+/// each fork with half a MiB left: each fork starts its count anew, so it
+/// goes on.
+fn a_cell_forked_often_goes_on() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "hog", &[b"wait"]); // looks for a file each ms
+    let some_looks = |host: &mut Host| {
+        let until = crate::cell::now_ns() + 3_000_000;
+        host.run(|h| crate::cell::now_ns() > until || h.finished(id).is_some());
+    };
+    some_looks(&mut host);
+    let aside = memory::free_for_cells() - 128;
+    memory::RESERVE.hold(aside);
+    let ended = (0..400).find(|_| {
+        let copy = host.fork(id, 1).expect("forked")[0];
+        some_looks(&mut host);
+        host.kill(copy);
+        host.finished(id).is_some()
+    });
+    memory::RESERVE.release(aside);
+    assert_eq!(ended, None, "the fork after which it was ended");
 }
 
 /// A cell with 4 MiB left writes and unmaps 16 MiB of private mappings of
