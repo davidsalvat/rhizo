@@ -204,7 +204,7 @@ fn approvals_is_a_handle_entry() {
         fs.rhizo_entry(None, b"/run/rhizo/approvals"),
         Ok(Kept::Socket(12))
     );
-    let gone = fs.rhizo_clear();
+    let gone = fs.rhizo_clear().unwrap();
     assert!(gone.contains(&Kept::Socket(12)));
     assert_eq!(
         fs.rhizo_entry(None, b"/run/rhizo/approvals"),
@@ -456,7 +456,7 @@ fn rhizo_clear_takes_every_handle() {
     fs.rhizo_put(Place::Chan(b"more"), Kept::Socket(8)).unwrap();
     fs.rhizo_put(Place::Kernel, Kept::Socket(11)).unwrap();
     fs.rhizo_put(Place::Accel(b"chat"), Kept::Grant(6)).unwrap();
-    let mut held = fs.rhizo_clear();
+    let mut held = fs.rhizo_clear().unwrap();
     held.sort_by_key(|k| format!("{k:?}"));
     assert_eq!(
         held,
@@ -474,7 +474,7 @@ fn rhizo_clear_takes_every_handle() {
     );
     assert_eq!(fs.sockets().collect::<Vec<_>>(), [9], "the inbox's");
     assert!(!fs.has_dropped(), "nothing handed back twice");
-    assert!(fs.rhizo_clear().is_empty());
+    assert!(fs.rhizo_clear().unwrap().is_empty());
     fs.rhizo_put(Place::Cell(b"peer"), Kept::Grant(4)).unwrap();
     assert_eq!(
         fs.rhizo_entry(None, b"/run/rhizo/cell/peer"),
@@ -522,7 +522,7 @@ fn rhizo_clear_leaves_files_that_are_no_entries() {
     fs.mkdir(None, b"/run/rhizo/cell").unwrap();
     fs.mkdir(None, b"/run/rhizo/cell/dir").unwrap();
     fs.rhizo_put(Place::Chan(b"up"), Kept::Socket(3)).unwrap();
-    assert_eq!(fs.rhizo_clear(), [Kept::Socket(3)]);
+    assert_eq!(fs.rhizo_clear().unwrap(), [Kept::Socket(3)]);
     assert_eq!(fs.rhizo_take(Place::Chan(b"file")), Err(Error::NotFound));
     assert_eq!(
         names(&mut fs, b"/run/rhizo/chan"),

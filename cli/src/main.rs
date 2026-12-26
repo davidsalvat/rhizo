@@ -115,8 +115,8 @@ fn main() -> ExitCode {
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
-            Command::Help => {
-                print!("{}", args::USAGE);
+            Command::Help(text) => {
+                print!("{text}");
                 Ok(())
             }
             Command::Up(up) => cmd_up(&dir, &up),
@@ -1186,15 +1186,6 @@ fn load(
     place: &tree::Place,
     (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
 ) -> Result<(), String> {
-    if !bind.is_empty() && client.protocol != rhizo_control::VERSION {
-        return Err(format!(
-            "the VM's kernel speaks control protocol {}, which gives a bound handle every right \
-             its file asks for: --bind needs protocol {}. {}",
-            client.protocol,
-            rhizo_control::VERSION,
-            client::UPGRADE
-        ));
-    }
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
     let (placement, asked) = held(placement, place);
     let recorded = match bind.is_empty() {

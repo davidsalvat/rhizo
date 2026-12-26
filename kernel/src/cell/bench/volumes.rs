@@ -1,6 +1,7 @@
 //! `bench-cell`: what the kernel does for volumes on nobody's account (task
 //! 3.4b of `add-volumes`): the boot CPU's poll beside a commit, and a revoke
-//! that ends the mounts of suspended copies.
+//! that ends the mounts of suspended copies; and what a commit waits beside a
+//! busy cell (task 3.4c).
 
 use super::*;
 use rhizo_fs::store::attach::TableError;
@@ -126,4 +127,28 @@ pub(super) fn volumes() -> Option<[u64; 3]> {
     drop(host);
     no_handles_left();
     Some([poll, revoke, suspend])
+}
+
+/// `volume.fsync_busy`: a 4 KiB write, its `fsync`, a read and a sleep of up
+/// to 0.2 ms beside a cell that never stops, on one CPU: the mean of 40, once
+/// [`volumes`] made the volume. It depends on when the disk answers: for
+/// timed runs only. `None` without a disk.
+pub(super) fn fsync_busy() -> Option<u64> {
+    crate::disk::blocks()?;
+    let before = crate::memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cell = volume_cell(&mut host, &[b"volume", b"rounds", b"41"]);
+    grant(&mut host, b"bench0", cell, true);
+    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+    let beside = host
+        .spawn(test_image("spin"), &[b"spin"], false, false)
+        .expect("spawn");
+    let t0 = bench_clock();
+    host.run(|h| h.finished(cell).is_some());
+    let round = bench_ns(bench_clock() - t0).unwrap_or(0) / 40;
+    assert!(host.kill(beside));
+    run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
+    drop(host);
+    no_handles_left();
+    Some(round)
 }

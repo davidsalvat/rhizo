@@ -517,6 +517,31 @@ fn held_endpoints_take_input_for_a_cell() {
     assert_eq!(net.send_message(writer, b"m", &[]), Err(Error::Pipe));
 }
 
+/// A channel outlives the cell that made it while the kernel or another cell
+/// holds an end: when it ends, nobody is left to take its room back, and
+/// nothing stays to be done after every later call of every cell.
+#[test]
+fn a_channel_of_an_ended_cell_leaves_no_refund() {
+    let mut net = Net::new();
+    // Input the kernel holds for cell 5, sent by cell 6, which ends first.
+    let [a, b] = cell_channel(&mut net, 6);
+    let writer = net.endpoint(a, 1, Rights::SEND).unwrap();
+    net.hold(b, 5, 40, false, true).unwrap();
+    net.send_message(writer, b"waits", &[]).unwrap();
+    net.release(writer);
+    // And an end cell 7 holds.
+    let [c, d] = cell_channel(&mut net, 6);
+    let mine = net.endpoint(c, 2, Rights::SEND).unwrap();
+    let theirs = net.endpoint(d, 3, Rights::RECEIVE).unwrap();
+    net.cell_ended(6, b"");
+    net.release(mine);
+    net.cell_ended(5, b"");
+    net.release(theirs);
+    assert!(!net.has_refunds(), "a refund nobody takes");
+    net.take_after();
+    assert!(!net.take_after(), "nothing left to do after a call");
+}
+
 /// Design D13 (task 2.6): a suspended cell keeps its inbox, where channels
 /// opened to it wait, while the streams of its observers end without a
 /// last word; resumed under a new identifier, its inbox and the room of
@@ -868,6 +893,28 @@ fn restored_sessions_take_their_kept_turns() {
     let [_, closed] = channel(&mut net);
     net.drop_channel(closed >> 1);
     assert_eq!(net.restore_session(closed, 5, 42), Err(Error::Invalid));
+}
+
+/// Each session is found as others end and move, wherever it was before,
+/// and one that ended is not, whoever took its place.
+#[test]
+fn sessions_are_found_where_they_moved() {
+    let mut net = Net::new();
+    let mut open: Vec<_> = (0..8)
+        .map(|i| {
+            let [a, b] = channel(&mut net);
+            let cell = net.endpoint(a, i, ALL).unwrap();
+            (cell, net.hold_session(b, i, 40 + i).unwrap(), i, 0)
+        })
+        .collect();
+    for ends in [0, 3, 5, 0, 1] {
+        for (_, end, i, near) in &mut open {
+            assert_eq!(net.session_near(*end, near), Some((*i, 40 + *i)));
+        }
+        let (cell, end, _, mut near) = open.remove(ends);
+        net.release(cell);
+        assert_eq!(net.session_near(end, &mut near), None);
+    }
 }
 
 /// A session that takes the end number of one that ended is another one:

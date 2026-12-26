@@ -13,6 +13,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(differential_colluders, 60),
     ktest_case!(reserved_probe_beside_an_unlimited_hog),
     ktest_case!(a_reserved_cell_changes_shared_files_beside_a_hog),
+    ktest_case!(the_hosts_changes_to_copies_ask_for_memory),
+    ktest_case!(copies_with_handles_ask_for_their_tables),
     ktest_case!(colluders_on_loopback),
     ktest_case!(fork_bomb_in_a_subtree),
     ktest_case!(copies_leave_the_reserved_cells),
@@ -222,7 +224,6 @@ fn a_reserved_cell_changes_shared_files_beside_a_hog() {
     let mut host = Host::new();
     let aside = memory::RESERVE.frames();
     let source = spawn(&mut host, "namer", &[b"make"]);
-    // Before the fork: the host setting a limit makes a cell's tables its own.
     assert!(host.set_quota(source, reserved(4, 1)));
     let id = host.fork(source, 1).expect("fork namer")[0];
     host.run(|h| h.asleep(id) && h.asleep(source));
@@ -234,6 +235,100 @@ fn a_reserved_cell_changes_shared_files_beside_a_hog() {
     assert!(host.kill(source) && host.kill(hog));
     host.run(|_| false);
     assert_eq!(memory::RESERVE.frames(), aside, "nothing still set aside");
+}
+
+/// A cell with nearly all the names it may have, waiting for the host to
+/// copy it: each copy's tables take 66 KB.
+fn with_many_names(host: &mut Host) -> u32 {
+    let id = spawn(host, "namer", &[b"room"]);
+    until_said(host, id, b"names full\n");
+    id
+}
+
+/// Runs `f` with `spare` bytes left for cells, the rest set aside, and
+/// checks that it left what is set aside alone, but for the kernel's own
+/// small needs.
+pub(super) fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
+    let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
+    memory::RESERVE.hold(held);
+    let r = f();
+    let (free, kept) = memory::with_frames(|m| (m.free_frames() as u64, memory::kept_frames(m)))
+        .expect("memory is set up");
+    memory::RESERVE.release(held);
+    let short = kept.saturating_sub(free) * FRAME_SIZE;
+    assert!(
+        short <= 512 << 10,
+        "{short} bytes of what is set aside taken"
+    );
+    r
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
+/// host gives a handle to each copy of a cell with nearly all the names it
+/// may have, which makes each copy's tables its own, with little memory left.
+/// Those that do not fit are refused, with nothing granted, and the rest
+/// have theirs.
+fn the_hosts_changes_to_copies_ask_for_memory() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = with_many_names(&mut host);
+    let ids = host.fork(source, 100).expect("fork namer");
+    let target = spawn(&mut host, "namer", &[b"make"]);
+    let give = |host: &mut Host, c| host.grant(Actor::Host, c, target, Rights::CONTROL, b"target");
+    let given: Vec<bool> = with_spare(2 << 20, || {
+        let one = |&c: &u32| match give(&mut host, c) {
+            Ok(_) => true,
+            Err(TreeError::NoMemory) => false,
+            Err(e) => panic!("{e:?}"),
+        };
+        ids.iter().map(one).collect()
+    });
+    let refused = given.iter().filter(|&&ok| !ok).count();
+    assert!((1..100).contains(&refused), "{refused} of 100 refused");
+    for (&c, ok) in ids.iter().zip(given) {
+        assert_eq!(host.held(c).len(), usize::from(ok));
+        if !ok {
+            give(&mut host, c).expect("there is memory now");
+        }
+    }
+    drop(ids);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Hostile (the same requirement): copies of a cell that holds a handle
+/// have tables of their own before they run. All of them fit, or the fork
+/// is refused and leaves nothing. Copies of a cell without one share its
+/// tables and ask for none, whatever other cells hold.
+fn copies_with_handles_ask_for_their_tables() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = with_many_names(&mut host);
+    let target = spawn(&mut host, "namer", &[b"make"]);
+    let other = spawn(&mut host, "namer", &[b"make"]);
+    host.grant(Actor::Host, other, target, Rights::CONTROL, b"target")
+        .expect("another's handle");
+    let ids = with_spare(4 << 20, || host.fork(source, 100)).expect("they fit");
+    assert!(ids.into_iter().all(|id| host.kill(id)));
+    host.grant(Actor::Host, source, target, Rights::CONTROL, b"target")
+        .expect("a control handle");
+    let (mut made, mut refused) = (0, 0);
+    for mib in (1..16).step_by(2) {
+        let cells = host.tree().len();
+        match with_spare(mib << 20, || host.fork(source, 100)) {
+            Some(ids) => {
+                made += 1;
+                for id in ids {
+                    assert!(host.kill(id));
+                }
+            }
+            None => refused += 1,
+        }
+        assert_eq!(host.tree().len(), cells);
+    }
+    assert!(made > 0 && refused > 0, "{made} made, {refused} refused");
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// Hostile (spec `networking`, "Echo between two cells", design D5): a

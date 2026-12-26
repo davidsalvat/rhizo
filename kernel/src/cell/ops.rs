@@ -27,7 +27,7 @@ impl Host {
         let found = self.with_live(id, |live| {
             live.output.as_ref().map(|o| {
                 copy.clear();
-                copy.extend_from_slice(o);
+                copy.extend_from_slice(&o.bytes);
             })
         });
         self.peeked = copy;
@@ -41,7 +41,7 @@ impl Host {
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
     )]
-    pub fn take_output(&mut self, id: u32) -> Option<Vec<u8>> {
+    pub fn take_output(&mut self, id: u32) -> Option<Captured> {
         self.with_live(id, |live| live.output.as_mut().map(core::mem::take))
             .flatten()
     }
@@ -94,8 +94,7 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        self.with_live(id, |l| l.fs.put_file(path, data).is_ok())
-            .unwrap_or(false)
+        self.change_files(id, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 
     /// The contents of file `path` in live cell `id`'s files, as the cell
@@ -136,8 +135,8 @@ impl Host {
         let result = match data {
             // The bytes wait in the kernel heap, as a cell's own pipe writes.
             Some(data) if !cells_may_take(data.len() as u64) => Err(rhizo_fs::Error::NoSpace),
-            Some(data) => live.fs.push_input(data),
-            None => live.fs.close_input(),
+            Some(data) => change(&mut live, |l| l.fs.push_input(data)),
+            None => change(&mut live, |l| l.fs.close_input()),
         };
         // Filed back from outside the scheduler, its threads waiting on
         // descriptors make their calls again.
@@ -155,7 +154,8 @@ impl Host {
     pub fn has_output(&self, id: u32) -> bool {
         self.shared.with(|s| {
             s.sched.find(id).is_some_and(|l| {
-                !l.cell.threads.is_runnable() && l.output.as_ref().is_some_and(|o| !o.is_empty())
+                !l.cell.threads.is_runnable()
+                    && l.output.as_ref().is_some_and(|o| !o.bytes.is_empty())
             })
         })
     }

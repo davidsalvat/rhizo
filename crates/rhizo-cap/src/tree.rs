@@ -6,8 +6,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 mod budgets;
+mod families;
 use budgets::Extra;
 pub use budgets::{NetBudget, OnDeadline};
+pub use families::Asked;
+use families::Family;
 
 /// The parent of a root: the host, which is not a cell.
 pub const HOST: u32 = 0;
@@ -611,6 +614,19 @@ impl<'a> Shape<'a> for After<'a> {
     }
 }
 
+/// One past the last number a domain gives: numbers are positive `pid_t`s
+/// (change `bound-domain-numbers`).
+const NUMBERS_END: u32 = 1 << 31;
+
+/// The number a cell gets in the domain it joins.
+#[derive(Clone, Copy)]
+enum Number {
+    /// The next, never the one given (0: any).
+    Unlike(u32),
+    /// The one given, which it had there before.
+    Again(u32),
+}
+
 /// A domain's numbering: the number the next cell to join it gets, and
 /// how many cells it has (it goes with its last).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,6 +634,9 @@ struct Domain {
     id: u32,
     next_pid: u32,
     members: u32,
+    /// The first of the domains it shares its count of requests with
+    /// ([`Family`]).
+    family: u32,
 }
 
 /// The ownership tree of a kernel's cells (design D1), ordered by
@@ -633,6 +652,9 @@ pub struct Tree {
     nodes: Vec<Node>,
     /// Every domain with a cell, by identifier.
     domains: Vec<Domain>,
+    /// What their cells asked for, by family: only of those with a request
+    /// or a second domain.
+    families: Vec<Family>,
     /// Gone nodes among `nodes`.
     gone: usize,
     /// The default policies, shared by every cell that has them.
@@ -697,7 +719,7 @@ const NEAR: usize = 16;
 const _: () = assert!(DEPTH_MAX < GONE);
 
 /// Trees are equal when they hold the same cells, wherever their gone
-/// nodes are.
+/// nodes are and whatever their cells asked for.
 impl PartialEq for Tree {
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
@@ -729,6 +751,7 @@ impl Tree {
         Self {
             nodes: Vec::new(),
             domains: Vec::new(),
+            families: Vec::new(),
             gone: 0,
             default: Arc::new(Policy::DEFAULT),
             extras: Vec::new(),
@@ -941,6 +964,13 @@ impl Tree {
     /// What cell `id` reserved from its limits: its module budget whole,
     /// and the sum of its other children's charges.
     fn reserved_by(&self, id: u32) -> Limits {
+        self.reserved_with_modules(id).0
+    }
+
+    /// [`reserved_by`](Self::reserved_by), and the memory of the module
+    /// budget its module children took, both in one walk of its children.
+    #[inline]
+    fn reserved_with_modules(&self, id: u32) -> (Limits, u64) {
         // One look for the cell and one for each child: the tree holds
         // thousands of cells, and every move and quota sync sums this.
         let n = self.node(id);
@@ -948,15 +978,17 @@ impl Tree {
             true => n.modules().budget().as_limits(),
             false => Limits::ZERO,
         };
+        let mut modules = 0u64;
         let mut at = n.first_child;
         while at != HOST {
             let c = self.node(at);
-            if !c.module {
-                sum = sum.add(c.limits.charge());
+            match c.module {
+                true => modules = modules.saturating_add(c.limits.charge().memory),
+                false => sum = sum.add(c.limits.charge()),
             }
             at = c.next_sibling;
         }
-        sum
+        (sum, modules)
     }
 
     /// What cell `id`'s module children took: the sum of their charges.
@@ -1017,6 +1049,20 @@ impl Tree {
     /// reservations.
     pub fn own(&self, id: u32) -> Option<Limits> {
         self.get(id).map(|n| n.limits.left(self.reserved_by(id)))
+    }
+
+    /// [`own`](Self::own), and the memory left of its module budget, which
+    /// the kernel sets aside for the modules to come (spec
+    /// `cell-hierarchy`, reserved roots).
+    pub fn own_with_modules(&self, id: u32) -> Option<(Limits, u64)> {
+        self.get(id).map(|n| {
+            let (reserved, modules) = self.reserved_with_modules(id);
+            let budget = match n.moduled {
+                true => n.modules().budget().memory,
+                false => 0,
+            };
+            (n.limits.left(reserved), budget.saturating_sub(modules))
+        })
     }
 
     /// The free budget of cell `id`, which uses `used` itself (design D4):
@@ -1125,7 +1171,7 @@ impl Tree {
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.unreserved += free;
-        self.open(id, next_pid, 1);
+        self.open(id, next_pid, 1, id);
         Ok(pid)
     }
 
@@ -1134,9 +1180,9 @@ impl Tree {
         self.domains.binary_search_by_key(&id, |d| d.id)
     }
 
-    /// Opens domain `id` with `members` cells, numbering from `next_pid`
-    /// (room reserved).
-    fn open(&mut self, id: u32, next_pid: u32, members: u32) {
+    /// Opens domain `id` of family `family` with `members` cells, numbering
+    /// from `next_pid` (room reserved).
+    fn open(&mut self, id: u32, next_pid: u32, members: u32, family: u32) {
         if let Err(at) = self.domain_at(id) {
             self.domains.insert(
                 at,
@@ -1144,6 +1190,7 @@ impl Tree {
                     id,
                     next_pid,
                     members,
+                    family,
                 },
             );
         }
@@ -1160,7 +1207,8 @@ impl Tree {
         let at = self.domain_at(id).expect("an open domain");
         self.domains[at].members -= 1;
         if self.domains[at].members == 0 {
-            self.domains.remove(at);
+            let closed = self.domains.remove(at);
+            self.family_left(closed.family);
         }
     }
 
@@ -1185,7 +1233,15 @@ impl Tree {
     /// budget, its module policy is within the parent's, and a cell may not
     /// move it elsewhere.
     pub fn add_module(&mut self, id: u32, parent: u32, spec: Spec, by: Actor) -> Result<(), Error> {
-        self.insert_child(id, parent, spec, by, &|_| Limits::ZERO, 0, true)
+        self.insert_child(
+            id,
+            parent,
+            spec,
+            by,
+            &|_| Limits::ZERO,
+            Number::Unlike(0),
+            true,
+        )
     }
 
     /// [`add_child`](Self::add_child), never numbering the cell `skip` in
@@ -1200,12 +1256,27 @@ impl Tree {
         usage: Usage,
         skip: u32,
     ) -> Result<(), Error> {
-        self.insert_child(id, parent, spec, by, usage, skip, false)
+        self.insert_child(id, parent, spec, by, usage, Number::Unlike(skip), false)
+    }
+
+    /// Adds cell `id`, which just left its place under `parent`, there
+    /// again for the host, with the number `pid` it had: as
+    /// [`add_child`](Self::add_child), but not refused for want of a number.
+    pub fn add_child_back(
+        &mut self,
+        id: u32,
+        parent: u32,
+        spec: Spec,
+        usage: Usage,
+        pid: u32,
+    ) -> Result<(), Error> {
+        let number = Number::Again(pid);
+        self.insert_child(id, parent, spec, Actor::Host, usage, number, false)
     }
 
     /// [`add_child_unlike`](Self::add_child_unlike), as a module child or
     /// not.
-    #[allow(clippy::too_many_arguments, reason = "the two callers above name them")]
+    #[allow(clippy::too_many_arguments, reason = "the callers above name them")]
     fn insert_child(
         &mut self,
         id: u32,
@@ -1213,7 +1284,7 @@ impl Tree {
         spec: Spec,
         by: Actor,
         usage: Usage,
-        skip: u32,
+        number: Number,
         module: bool,
     ) -> Result<(), Error> {
         let p = self.get(parent).ok_or(Error::NotFound)?;
@@ -1253,11 +1324,16 @@ impl Tree {
         let mut node = self.made(id, parent, domain, spec)?;
         node.module = module;
         let i = self.insert_at(id)?;
+        node.pid = match number {
+            Number::Unlike(skip) => self.enroll(domain, skip, 1)?,
+            Number::Again(pid) => {
+                self.join(domain);
+                pid
+            }
+        };
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.link(id, parent);
-        let pid = self.enroll(domain, skip);
-        self.node_mut(id).pid = pid;
         Ok(())
     }
 
@@ -1416,29 +1492,40 @@ impl Tree {
         n.module = false;
     }
 
-    /// A cell joins domain `domain` and takes its next number there, never
-    /// `skip`: one look in the domains.
-    fn enroll(&mut self, domain: u32, skip: u32) -> u32 {
+    /// `count` cells join domain `domain` and take its next numbers, the
+    /// first never `skip`: one look in the domains. Returns the first, or
+    /// [`Error::NoNumber`], with nothing changed, if it has not that many
+    /// left.
+    fn enroll(&mut self, domain: u32, skip: u32, count: u32) -> Result<u32, Error> {
         let at = self.domain_at(domain).expect("an open domain");
-        self.domains[at].members += 1;
-        self.next_number(at, skip)
+        let first = self.next_numbers(at, skip, count)?;
+        self.domains[at].members += count;
+        Ok(first)
     }
 
-    /// The next number in domain `domain`, never `skip`.
-    fn number(&mut self, domain: u32, skip: u32) -> u32 {
-        let at = self.domain_at(domain).expect("an open domain");
-        self.next_number(at, skip)
-    }
-
-    /// The next number in the domain at `at`, never `skip`.
-    fn next_number(&mut self, at: usize, skip: u32) -> u32 {
+    /// The next `count` numbers in the domain at `at`, as
+    /// [`enroll`](Self::enroll) gives them.
+    fn next_numbers(&mut self, at: usize, skip: u32, count: u32) -> Result<u32, Error> {
         let d = &mut self.domains[at];
-        let mut pid = d.next_pid;
-        if pid == skip {
-            pid += 1;
+        let first = d.next_pid + u32::from(d.next_pid == skip);
+        // `first` is one past the end at most, when the last was skipped.
+        if (NUMBERS_END + 1 - first) <= count {
+            return Err(Error::NoNumber);
         }
-        d.next_pid = pid + 1;
-        pid
+        d.next_pid = first + count;
+        Ok(first)
+    }
+
+    /// How many numbers domain `id` still has to give; 0 if it is none.
+    pub fn numbers_left(&self, id: u32) -> u32 {
+        let at = self.domain_at(id);
+        at.map_or(0, |at| NUMBERS_END - self.domains[at].next_pid)
+    }
+
+    /// Makes `next` the next number of domain `id`, for tests.
+    pub fn set_next_number(&mut self, id: u32, next: u32) {
+        let at = self.domain_at(id).expect("an open domain");
+        self.domains[at].next_pid = next;
     }
 
     /// Adds the cells `ids` as copies of `source` (design D13): siblings of
@@ -1459,7 +1546,7 @@ impl Tree {
     ) -> Result<(), Error> {
         let si = self.index(source).ok_or(Error::NotFound)?;
         let s = &self.nodes[si];
-        let (parent, pid) = (s.parent, s.pid);
+        let (parent, pid, domain) = (s.parent, s.pid, s.domain);
         let count = u32::try_from(ids.len()).map_err(|_| Error::Invalid)?;
         // Copies of a root without a memory limit are such roots too.
         let free = if unreserved(s) { count } else { 0 };
@@ -1496,6 +1583,7 @@ impl Tree {
             })?),
             false => None,
         };
+        let first = self.enroll(domain, pid, count)?;
         // Nothing fails from here. Each copy is made in its place.
         self.unreserved += free;
         let mut si = si;
@@ -1513,13 +1601,11 @@ impl Tree {
                 n.policy = p.clone();
             }
             self.policed.tally(&self.nodes[i].policy, true);
-            let n = &self.nodes[i];
-            let domain = n.domain;
+            let p = first + k as u32;
+            self.nodes[i].pid = p;
             if parent != HOST {
                 self.link(id, parent);
             }
-            let p = self.enroll(domain, pid);
-            self.node_mut(id).pid = p;
             self.copy_extra(source, id);
             placed(k, p, domain);
         }
@@ -1529,8 +1615,9 @@ impl Tree {
     /// Gives cell `old` the identifier `new` (a resume gives the cell a new
     /// kernel identifier); its place and domain stay. A resume is a copy
     /// (design D22): the cell takes a new number in its domain, never its
-    /// old one. Returns its node, or `None` if `old` was not in the tree or
-    /// `new` was.
+    /// old one, unless its domain has none left: then it keeps the one it
+    /// had, which no other cell got meanwhile. Returns its node, or `None`
+    /// if `old` was not in the tree or `new` was.
     pub fn rekey(&mut self, old: u32, new: u32) -> Option<&Node> {
         if new == HOST {
             return None;
@@ -1572,8 +1659,10 @@ impl Tree {
             n.parent = new;
             c = n.next_sibling;
         }
-        let pid = self.number(self.nodes[at].domain, 0);
-        self.nodes[at].pid = pid;
+        let d = self.domain_at(self.nodes[at].domain);
+        if let Ok(pid) = self.next_numbers(d.expect("an open domain"), 0, 1) {
+            self.nodes[at].pid = pid;
+        }
         self.rekey_extra(old, new);
         if self.gone > self.len() {
             self.tidy();
@@ -1624,6 +1713,7 @@ impl Tree {
     ) -> Result<Change, Error> {
         if to == HOST {
             reserve(&mut self.domains, 1)?; // room for its new domain
+            self.family_room()?; // and the count it will share
             reserve(&mut self.extras, 1)?; // and its budget, deadline and lender
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
@@ -1717,6 +1807,10 @@ impl Tree {
         } else {
             None
         };
+        // Each cell takes a number in the domain it moves to.
+        if to != HOST && domain.is_some_and(|d| self.numbers_left(d) < sub.len() as u32) {
+            return Err(Error::NoNumber);
+        }
         let places = places(&sub, &narrowed)?;
         Ok(Change {
             top: id,
@@ -1925,19 +2019,24 @@ impl Tree {
     }
 
     /// Puts the cells `sub` (a subtree, its top first) in domain `domain`
-    /// and numbers them again there; with `fresh`, the domain is new and
-    /// its top is its root.
+    /// and numbers them again there; with `fresh`, the domain is new, its
+    /// top is its root and it shares the count of the one they leave (room
+    /// reserved).
     fn renumber(&mut self, sub: &[u32], domain: u32, fresh: bool) {
         if fresh {
-            self.open(domain, 1, 0);
+            let family = self.family_of(self.node(sub[0]).domain);
+            self.family_joined(family);
+            self.open(domain, 1, 0, family);
         }
         for &c in sub {
             let old = core::mem::replace(&mut self.node_mut(c).domain, domain);
             self.leave(old);
             self.join(domain);
         }
-        for &c in sub {
-            let pid = self.number(domain, 0);
+        let at = self.domain_at(domain).expect("an open domain");
+        let first = self.next_numbers(at, 0, sub.len() as u32);
+        let first = first.expect("numbers left, as the move was checked");
+        for (pid, &c) in (first..).zip(sub) {
             self.node_mut(c).pid = pid;
         }
     }
@@ -2151,6 +2250,7 @@ impl Tree {
                 reserve(&mut self.extras, ended.promoted.len())?;
             }
             reserve(&mut self.domains, ended.promoted.len())?;
+            self.family_room()?;
             reserve(&mut domains, ended.promoted.len())?;
             domains.extend(ended.promoted.iter().map(|_| fresh()));
         }
@@ -2179,7 +2279,10 @@ impl Tree {
                 self.node_mut(c).depth -= shift;
             }
             match to {
-                HOST => self.renumber(&subs[k], domains[k], true),
+                HOST => {
+                    self.renumber(&subs[k], domains[k], true);
+                    self.family_born(domains[k]);
+                }
                 _ => self.link(p, to),
             }
             self.unreserved += u32::from(unreserved(self.node(p)));
@@ -2224,7 +2327,9 @@ impl Tree {
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
-        if n.children > 0 && !limits.bounded() {
+        // As `set_modules`: no budget without limits to carve it from.
+        let budgeted = n.moduled && n.modules().budget() != modules::Budget::ZERO;
+        if (n.children > 0 || budgeted) && !limits.bounded() {
             return Err(Error::Unlimited);
         }
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
@@ -2433,6 +2538,9 @@ impl Tree {
             if d.is_ok_and(|d| n.pid >= d.next_pid) {
                 return Err("a number not below its domain's counter");
             }
+            if n.pid >= NUMBERS_END {
+                return Err("a number that is no positive `pid_t`");
+            }
             if self
                 .iter()
                 .any(|m| m.id != n.id && m.domain == n.domain && m.pid == n.pid)
@@ -2477,7 +2585,8 @@ impl Tree {
             if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
                 return Err("a cell that may leave a module budget");
             }
-            if count > 0 && !n.limits.bounded() {
+            let budgeted = n.modules().budget() != modules::Budget::ZERO;
+            if (count > 0 || budgeted) && !n.limits.bounded() {
                 return Err("children under unbounded limits");
             }
             if n.depth == 0 || n.depth > DEPTH_MAX || (n.is_root() != (n.depth == 1)) {
@@ -2509,6 +2618,7 @@ impl Tree {
                 return Err("a domain's cells miscounted");
             }
         }
+        self.check_families()?;
         self.check_extras()
     }
 }
