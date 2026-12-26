@@ -39,7 +39,7 @@ jobs:
           git fetch --depth 1 origin 622d580b51e8ea006232106348d48af96817d9a8
           git worktree add ../before FETCH_HEAD
       - name: Compare
-        run: RHIZO_BEFORE=$PWD/../before cargo xtask --arch x86_64 compare --output compare-results.json
+        run: RHIZO_BEFORE=$PWD/../before cargo xtask --arch x86_64 compare --sizes 16 --output compare-results.json
       - name: Publish the table
         if: always()
         run: |

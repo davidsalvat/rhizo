@@ -319,3 +319,8 @@ pub fn wait_ns(ns: u64) {
     acknowledge();
     tick();
 }
+
+/// Measurement only: the timer's vector entry, initial and current count.
+pub fn timer_state() -> [u32; 3] {
+    [read(LVT_TIMER), read(INITIAL_COUNT), read(CURRENT_COUNT)]
+}

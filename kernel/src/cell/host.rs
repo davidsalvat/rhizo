@@ -778,10 +778,16 @@ impl Host {
         }
         loop {
             self.poll_wire(now_ns());
+            let t0 = now_ns();
+            let mut what = (0, 0);
             match take(&self.shared, 0, false) {
-                Take::Run(live, now) => run_slice(&self.shared, 0, live, now, cpus > 1),
+                Take::Run(live, now) => {
+                    what = (1, now);
+                    run_slice(&self.shared, 0, live, now, cpus > 1)
+                }
                 Take::Join(gang, nudged) => join_gang(&self.shared, 0, gang, nudged),
                 Take::Wait(wake) => {
+                    what = (2, wake.unwrap_or(7));
                     self.wait_or_poll(wake, false);
                 }
                 Take::Look => {}
@@ -791,6 +797,17 @@ impl Host {
                     }
                 }
                 Take::Stop => break,
+            }
+            let t1 = now_ns();
+            if t1 - t0 > 100_000_000 {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    rhizo_hal::ConsoleWriter(&mut BootConsole),
+                    "PROBE turn from {t0} to {t1}: {what:?}, waits {:?}, looks {:?}, lapic {:?}",
+                    LAST_WAIT.each_ref().map(|w| w.load(Ordering::Relaxed)),
+                    self.look_every,
+                    crate::arch::irq::timer_state()
+                );
             }
             self.collect();
             self.looks_after = cpus > 1;
@@ -872,6 +889,8 @@ impl Host {
         // cells' deadline, and nothing else may wake this CPU.
         #[cfg(feature = "ktest")]
         let wait = |wake| self.watched_wait(wake);
+        LAST_WAIT[0].store(now, Ordering::Relaxed);
+        LAST_WAIT[1].store(wake.unwrap_or(7), Ordering::Relaxed);
         match wake {
             Some(at) => {
                 wait(Some(self.until.map_or(at, |until| at.min(until))));
@@ -919,3 +938,6 @@ impl Drop for Host {
         self.drop_held();
     }
 }
+
+/// Measurement only: when the boot CPU last waited, and until when.
+static LAST_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
