@@ -144,6 +144,11 @@ impl Services for KernelServices<'_> {
         volumes::send(now_ns(), Some(fs));
     }
 
+    fn wanted(&mut self, cell: u32) -> bool {
+        let taken = TAKEN[crate::arch::cpu::index()].load(Ordering::Relaxed);
+        claimed(cell) || now_ns().saturating_sub(taken) >= rhizo_sched::SLICE_NS
+    }
+
     fn random(&mut self, out: &mut [u8]) {
         self.random
             .get_or_insert_with(|| RANDOM.with(Batched::split))

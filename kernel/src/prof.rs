@@ -296,10 +296,13 @@ impl Ready {
         if !on() {
             return;
         }
+        // Another CPU may have queued it, and the two clock reads, not
+        // ordered by the lock, may be some nanoseconds the wrong way round.
+        let now = now.max(self.queued);
         let start = STARTED_AT.load(Ordering::Relaxed);
         LATENCY.with(|l| {
             if let Some([sched, wake]) = l.as_deref_mut() {
-                if self.queued >= start.max(1) && self.queued <= now {
+                if self.queued >= start.max(1) {
                     sched.record(now - self.queued);
                 }
                 if self.event >= start.max(1) && self.event <= now {

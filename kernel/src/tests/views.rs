@@ -7,6 +7,7 @@
 
 use super::handles::until_printed;
 use super::*;
+use alloc::string::String;
 use rhizo_cap::{Actor, Error as CapError, Object};
 
 /// This area's tests, in execution order.
@@ -16,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_loses_a_revoked_view),
     ktest_case!(a_child_has_no_view_of_its_template),
     ktest_case!(copies_without_a_view_keep_their_limits),
+    ktest_case!(a_child_without_views_asks_for_its_files),
     ktest_case!(copies_of_an_owner_keep_their_own),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
     ktest_case!(renames_do_not_signal),
@@ -339,9 +341,9 @@ fn a_child_has_no_view_of_its_template() {
     assert!(host.drop_template(template));
 }
 
-/// Spec `isolation`, "Descriptor and socket quotas per cell": copies of a cell that holds a view,
-/// whose files are made anew without it, keep its limits on descriptors and
-/// sockets, and so do copies of them: a child from a template that holds
+/// Spec `isolation`, "Descriptor and socket quotas per cell": copies of a
+/// cell that holds a view, whose files are made anew without it, keep its
+/// limits on descriptors and sockets, and so do copies of them: a child from a template that holds
 /// the view, and the copy past the longest chain of grants.
 fn copies_without_a_view_keep_their_limits() {
     let mut host = Host::new();
@@ -396,8 +398,8 @@ fn copies_without_a_view_keep_their_limits() {
     let child = host.tree().children(asker).next().expect("the copy");
     let sockets = host.tree().own(child).expect("live").sockets;
 
-    let mut got = alloc::string::String::new();
-    let mut want = alloc::string::String::new();
+    let mut got = String::new();
+    let mut want = String::new();
     for (id, sockets) in [(copies[0], 3), (copies[1], 3), (child, sockets)] {
         assert!(host.write_file(id, b"/go", b""));
         host.run(|h| h.finished(id).is_some());
@@ -409,6 +411,53 @@ fn copies_without_a_view_keep_their_limits() {
     }
     assert_eq!(got, want);
     assert!(host.drop_template(template));
+}
+
+/// A live view on a directory of a new cell, granted to `holder` at `/w`,
+/// and an asker with a control handle on it as its template; returns the
+/// asker.
+fn asks_for_a_copy(host: &mut Host, holder: u32) -> u32 {
+    let owner = spawn(host, "idle", &[]);
+    until_printed(host, owner, "idle\n");
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    host.grant_view(v, holder, b"/w", true, b"work")
+        .expect("granted");
+    assert!(host.freeze(holder));
+    let asker = spawn(host, "asker", &[b"kinds"]);
+    let budget = rhizo_cell::quota::Quota {
+        memory: 48 << 20,
+        sockets: 64,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 3), "a budget for children");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, holder, control, b"tpl")
+        .expect("a control handle on the template");
+    asker
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
+/// files of such a child are copies, contents included: without memory for
+/// them it is refused.
+fn a_child_without_views_asks_for_its_files() {
+    let mut host = Host::new();
+    let holder = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, holder, "idle\n");
+    assert!(host.write_file(holder, b"/big", &alloc::vec![7; 8 << 20]));
+    let asker = asks_for_a_copy(&mut host, holder);
+    super::collusion::with_spare(6 << 20, || {
+        host.run(|h| {
+            let said = String::from_utf8_lossy(h.output(asker).unwrap_or_default());
+            let answer = said.split_once("template ").map(|(_, rest)| rest);
+            answer.is_some_and(|rest| rest.ends_with('\n'))
+        });
+    });
+    let said = String::from_utf8_lossy(host.output(asker).unwrap_or_default()).into_owned();
+    assert!(said.ends_with("template 12\n"), "it was given: {said:?}");
+    assert_eq!(host.tree().children(asker).count(), 0);
 }
 
 /// Design D11 of `add-cell-hierarchy`, "as built": copies of a view's owner

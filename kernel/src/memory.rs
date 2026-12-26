@@ -409,7 +409,8 @@ pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
         let fits = bytes == 0 || leaves_plenty(f, bytes) || leaves_enough(f, bytes, holds);
         if fits {
             RESERVE.hold(bytes + counted);
-            ASIDE[cpu::index()].store(bytes + counted, Ordering::Relaxed);
+            let held = ASIDE[cpu::index()].swap(bytes + counted, Ordering::Relaxed);
+            debug_assert_eq!(held, 0, "set aside before");
         }
         fits
     })
@@ -423,9 +424,10 @@ pub fn release_aside() {
     RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
 }
 
-/// The kernel heap took `count` frames, with the allocator's lock held:
-/// those set aside for the copy this CPU is making are no longer counted
-/// twice, taken and set aside.
+/// The kernel heap took `count` frames: those set aside for the copy this
+/// CPU is making are no longer counted twice, taken and set aside. Called
+/// with the allocator's lock held, or once they are taken: until then
+/// others see less memory than there is, never more.
 #[cfg(feature = "cells")]
 pub fn heap_took(count: usize) {
     let aside = &ASIDE[cpu::index()];

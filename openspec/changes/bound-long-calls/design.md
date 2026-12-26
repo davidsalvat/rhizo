@@ -84,10 +84,29 @@ A call with a long range works in pieces. After each piece that is not the
 last it looks once:
 
 - **the host wants the cell:** `CLAIM` holds its number (one load), or
-- **the slice is over:** the clock has passed the end of the slice.
+- **its slice is over:** 10 ms have passed since this CPU took the cell. The
+  scheduler writes that time already, to charge the cell for its slice, so a
+  switch of cells pays nothing for the look.
 
-The second is needed as much as the first. On a VM with one CPU the host
-runs on that CPU, so it claims nothing: it waits for the slice to end.
+The second is needed as much as the first. The CPU the host runs on runs
+cells too, and there it claims nothing: it waits for the slice to end.
+
+**The bound** depends on where the cell runs:
+
+- **On another CPU, claimed by the host: one piece.** The 5 ms of #619 is
+  for this case.
+- **On the host's own CPU: a slice.** No cut can make it 5 ms, as the host
+  has no way to ask.
+
+A slice ends at its second timer tick, so a cell that only computes keeps its
+CPU for two ticks at most, 20 ms. Long calls add one piece to that, however
+many come in a row and however short of a slice each one ends. A tick that
+comes during a call is pending, and taken on the way back to the cell, before
+its next call. Past 10 ms, every call gives up the CPU after its first piece.
+
+Measuring from the call's own start, instead, was tried: a slice could then
+hold the rest of one call and 10 ms of the next, 16.8 ms measured on KVM, and
+by reading up to two ticks and two such calls, about 41 ms.
 
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
@@ -105,8 +124,8 @@ the host asks.
 | freeing a file's blocks (D5) | 512 blocks | 0.1 M |
 
 The bound: **1.5 M instructions between two looks, 0.3 to 0.6 ms** on KVM,
-a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console steps
-also write to a device, whose time is the VMM's.
+a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console
+steps also write to a device, whose time is the VMM's.
 
 **Nothing is added to a short call.** Both questions, the clock's included,
 sit between two pieces, so a call of one piece asks neither. `syscall`,
@@ -119,13 +138,14 @@ ask for the CPU at any piece.
 
 `Thread::done` holds the progress. Two kinds of call use it:
 
-- **Calls that count bytes** (`read`, `write` and their variants,
-  `getrandom`, the console): the bytes moved, as blocking and volume writes
+- **Calls that count bytes** (`read`, `write` and their variants, the
+  console): the bytes moved, as blocking and volume writes
   have it today.
-- **Memory calls**: 2 MiB units of address space done, as they stop only at
-  a 2 MiB boundary, with **bit 31** set. Counts end at `0x7fff_f000`, so the
-  bit is free. A memory call goes on only from a value with the bit; any
-  other it takes as 0.
+- **Calls with no count to end with**: the pieces done, with **bit 31** set
+  (`Thread::CUT`): 2 MiB units of address space for memory calls, as they
+  stop only at a 2 MiB boundary, and pieces of 16 KiB for `getrandom`.
+  Counts end at `0x7fff_f000`, so the bit is free. Such a call goes on only
+  from a value with the bit; any other it takes as 0.
 
 **Signals.** Today a signal turns `done` into the result of the call. That
 is right for a write that waits, and wrong here: Linux does not end a
@@ -133,6 +153,8 @@ is right for a write that waits, and wrong here: Linux does not end a
 result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
+- a thread that faults between two pieces (its code page is gone) enters its
+  handler with the call not made: it is made from its start after it;
 - any other leaves a thread that is *runnable* with progress to go on. When
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
@@ -153,8 +175,19 @@ where it wants to map. The suspend unmaps the part first. Nobody was told
 its address, and its pages are zero, so nothing is lost. That costs almost
 nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
 pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
-known (#628). A copy of a running cell needs none of this: it keeps the
-progress.
+known (#628).
+
+**Copies of a live cell, or of a template.** A memory call keeps its
+progress in a copy, which has the same tables: none of the above is needed.
+`getrandom` does not: each copy makes it again from its first byte, and the
+cell copied goes on. Kept, the bytes given before the copy would be the same
+in the cell and in all its copies, in a call that returns after it. A
+program that reseeds because it was copied would trust them, and those in a
+wipe-on-fork range would read as zero. The cut call pays for this, not the
+copy: a copy starts, as every cell, with a handler of its own (`Abi`), which
+says whether a `getrandom` was cut in this cell. The first time one is cut
+or goes on there, whatever progress its threads have is another cell's, and
+is dropped.
 
 An older kernel reads such a file rightly, as it holds nothing new.
 
@@ -201,7 +234,10 @@ the call.
 progress is only a count. (For the two on files, once a descriptor that is
 replaced ends the calls pending on it: D6.) Siblings make calls and take page faults between
 two pieces, so a thread that asks for seconds of random bytes no longer
-stops them for seconds.
+stops them for seconds. The thread gives up the CPU with the cell's lock
+free, its progress in its own record: other threads change anything they
+like, the buffer included. If they unmap it, the call ends with the bytes
+given so far.
 
 **Others wait:**
 
@@ -222,7 +258,8 @@ While such a call is cut:
   It is not looked into first, as the hole it met may be the call's.
 
 This is looked at only where a cell has several threads and takes its lock
-already. A cell with one thread pays nothing.
+already. A cell with one thread pays nothing. It comes with the memory calls
+(task 2.1), the first to need it.
 
 ## D5. What is not cut by a piece of the range
 
