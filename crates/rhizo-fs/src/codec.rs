@@ -429,7 +429,7 @@ impl Tables {
             .flat_map(|v| v.mounts.iter().flatten())
         {
             if let Some(live) = m.live.as_ref().filter(|l| l.owner) {
-                let tree = live.volume.with(|t| t.inodes.clone());
+                let tree = live.volume.read(|t| t.inodes.clone());
                 let first = next;
                 next += tree.len() as Ino - 1;
                 owned.push((m.at, tree, first));

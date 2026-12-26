@@ -1040,13 +1040,13 @@ pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>
     }
 }
 
-pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> i64 {
     let mut run = || -> Result<i64, i64> {
         let name = path(cx, addr)?;
-        cx.fs.chdir(&name).map_err(err)?;
+        cx.copying(|cx| cx.fs.chdir(&name)).map_err(err)?;
         Ok(0)
     };
     run().unwrap_or_else(|e| e)

@@ -132,7 +132,7 @@ impl Fs {
         let size = self.tables.size();
         let copied = match Arc::strong_count(&self.tables) {
             1 => 0,
-            _ => size,
+            _ => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
     }

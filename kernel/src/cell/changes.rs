@@ -40,18 +40,18 @@ fn change_with<R>(
         live.fs.own();
         memory::release_aside();
     }
-    match op(live) {
-        Err(Error::NoMemory) => {}
-        done => return done,
+    let mut done = op(live);
+    // A volume's tables come first, then what is in them.
+    while matches!(done, Err(Error::NoMemory)) {
+        let c = live.fs.copies();
+        if !take(live, (c.bytes, c.names), &aside) {
+            break;
+        }
+        live.fs.grant();
+        done = op(live);
+        live.fs.end_grant();
+        memory::release_aside();
     }
-    let c = live.fs.copies();
-    if !take(live, (c.bytes, c.names), &aside) {
-        return Err(Error::NoMemory);
-    }
-    live.fs.grant();
-    let done = op(live);
-    live.fs.end_grant();
-    memory::release_aside();
     done
 }
 

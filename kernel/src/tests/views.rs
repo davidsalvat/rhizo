@@ -19,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_without_a_view_keep_their_limits),
     ktest_case!(a_child_without_views_asks_for_its_files),
     ktest_case!(copies_of_an_owner_keep_their_own),
+    ktest_case!(a_lost_view_is_copied_within_memory),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
     ktest_case!(renames_do_not_signal),
     ktest_case!(climb_out_of_a_view),
@@ -524,6 +525,48 @@ fn copies_of_an_owner_keep_their_own() {
         assert_eq!(read(&mut host, id, "/work/b").is_ok(), id != alone);
     }
     assert!(host.drop_template(template));
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
+/// copies of an owner that lost its view share its files until each changes
+/// them. With little memory left those that do not fit are refused, reading
+/// them needs none, and neither does the end of a copy.
+fn a_lost_view_is_copied_within_memory() {
+    const COPIES: usize = 200;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let owner = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, owner, "idle\n");
+    for i in 0..1000 {
+        let name = alloc::format!("/work/{i:0>200}");
+        assert!(host.write_file(owner, name.as_bytes(), b""));
+    }
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    host.share_view(owner, b"/work", MIB).expect("shared");
+    let ids = host.fork(owner, COPIES).expect("forked");
+    let own = host.held(owner)[0].0;
+    host.revoke(Actor::Host, own).expect("revoked");
+    let mut refused = Vec::new();
+    super::collusion::with_spare(2 << 20, || {
+        for &c in &ids {
+            assert_eq!(read(&mut host, c, "/work/a"), Ok(b"A".to_vec()));
+            if !host.write_file(c, b"/work/a", b"changed") {
+                refused.push(c);
+            }
+        }
+        for &c in refused.iter().step_by(2) {
+            assert!(host.kill(c));
+        }
+    });
+    let n = refused.len();
+    assert!((1..COPIES).contains(&n), "{n} of {COPIES} refused");
+    for &c in refused.iter().skip(1).step_by(2) {
+        assert_eq!(read(&mut host, c, "/work/a"), Ok(b"A".to_vec()));
+        assert!(host.write_file(c, b"/work/a", b"changed"));
+    }
+    drop((ids, refused));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// A copy restored from the snapshot of a template that owns two views

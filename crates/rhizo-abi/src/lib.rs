@@ -851,7 +851,11 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
                     if given {
                         self.end_copies();
                     }
-                    return done;
+                    // The volume's tables come first, then what is in them.
+                    let more = given && matches!(done, Err(rhizo_fs::Error::NoMemory));
+                    if !more || !self.give_copies() {
+                        return done;
+                    }
                 }
             }
         }

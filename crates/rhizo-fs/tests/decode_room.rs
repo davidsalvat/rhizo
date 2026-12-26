@@ -6,7 +6,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rhizo_fs::{BLOCK, DATA_MAX, EpollOp, FD_MAX, Fs, INODES_MAX, OpenFlags};
+use rhizo_fs::{
+    BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Lock, OpenFlags, Result, Tables, Tree,
+};
 
 /// Counts the bytes this thread holds, and the most it held.
 struct Counting;
@@ -139,6 +141,124 @@ fn a_copied_directory_shares_its_names() {
     copy.end_grant();
     let took = HELD.get().1 - start;
     assert!(took < 256 << 10, "{took} bytes");
+}
+
+/// A volume's lock, under which nothing asks for memory.
+struct Locked(std::sync::Mutex<Tree>);
+
+fn locked(tree: Tree) -> Box<dyn Lock> {
+    Box::new(Locked(tree.into()))
+}
+
+impl Lock for Locked {
+    fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+        f(self.0.try_lock().expect("never locked twice").tables());
+    }
+    fn tree(&self, f: &mut dyn FnMut(&mut Tree)) -> bool {
+        f(&mut self.0.try_lock().expect("never locked twice"));
+        true
+    }
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        Some(locked(self.0.try_lock().ok()?.copy()))
+    }
+}
+
+/// What `f` takes at most, and leaves held.
+fn takes(f: impl FnOnce()) -> (i64, i64) {
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    f();
+    (HELD.get().1 - start, HELD.get().0 - start)
+}
+
+/// Copies of a cell with a volume of its own share its tree as they share
+/// the cell's tables: reading it copies nothing, a change says what it
+/// copies before it takes it, and neither a close nor the end of a copy
+/// takes any memory.
+#[test]
+fn a_kept_volume_is_asked_for() {
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    for i in 0..2000 {
+        owner
+            .put_file(format!("/work/{i:0>200}").as_bytes(), b"text")
+            .unwrap();
+    }
+    let volume = owner.share(b"/work", |t| locked(Tree::new(t))).unwrap();
+    let path = format!("/work/{:0>200}", 7).into_bytes();
+    let read = OpenFlags {
+        read: true,
+        ..Default::default()
+    };
+    let fd = owner.open(None, &path, read, 0).unwrap();
+    let mut source = owner.clone();
+    let mut last = None;
+    drop(owner.keep_own(&volume, &mut last).unwrap());
+    drop(source.keep_own(&volume, &mut last).unwrap());
+    drop((last, volume, owner));
+
+    let mut copies: Vec<Fs> = (0..8).map(|_| source.clone()).collect();
+    for fs in &mut copies {
+        fs.own();
+    }
+    let small = 4 << 10;
+    let (most, left) = takes(|| {
+        for fs in &mut copies {
+            assert!(fs.charged() > 2000 * 256);
+            assert_eq!(fs.stat(None, &path).unwrap().size, 4);
+            assert_eq!(fs.read(fd, &mut [0; 8], Some(0)), Ok(4));
+            assert!(fs.fstat(fd).unwrap().is_some());
+        }
+    });
+    assert!(
+        most < small && left == 0,
+        "reading took {most}, left {left}"
+    );
+
+    let new = OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    type Change<'a> = &'a dyn Fn(&mut Fs) -> Result<()>;
+    let changes: [(&str, Change<'_>); 6] = [
+        ("open", &|fs| fs.open(None, &path, read, 0).map(drop)),
+        ("create", &|fs| {
+            fs.open(None, b"/work/new", new, 1).map(drop)
+        }),
+        ("mkdir", &|fs| fs.mkdir(None, b"/work/dir")),
+        ("unlink", &|fs| fs.unlink(None, &path, false)),
+        ("rename", &|fs| fs.rename(None, &path, None, b"/work/moved")),
+        ("chdir", &|fs| fs.chdir(b"/work")),
+    ];
+    for ((what, change), fs) in changes.iter().zip(&mut copies) {
+        let mut asked = 0;
+        let mut asks = 0;
+        loop {
+            let mut done = Ok(());
+            let (most, left) = takes(|| done = change(fs));
+            fs.end_grant();
+            assert!(most < small + asked, "{what}: {most} of {asked}");
+            match done {
+                Err(Error::NoMemory) => asks += 1,
+                done => {
+                    assert_eq!(done, Ok(()), "{what}");
+                    break;
+                }
+            }
+            assert!(asks < 3, "{what} asks on");
+            assert!(left <= asked, "{what}: left {left}");
+            asked = fs.copies().bytes as i64;
+            assert!(asked > 0, "{what}");
+            fs.grant();
+        }
+        assert!(asks > 0, "{what} did not ask");
+    }
+    let (most, _) = takes(|| {
+        copies[7].close(fd).unwrap();
+        drop(copies);
+    });
+    assert!(most < small, "ending took {most}");
 }
 
 /// Files' blocks and holes.

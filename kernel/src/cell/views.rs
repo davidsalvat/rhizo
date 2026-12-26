@@ -41,6 +41,11 @@ impl Lock for Spin {
         self.0.with(|t| f(t.tables()));
     }
 
+    fn tree(&self, f: &mut dyn FnMut(&mut Tree)) -> bool {
+        self.0.with(f);
+        true
+    }
+
     fn copy(&self) -> Option<Box<dyn Lock>> {
         let tree = self.0.with(Tree::copy);
         Some(Box::new(Spin(Global::new(tree))))
