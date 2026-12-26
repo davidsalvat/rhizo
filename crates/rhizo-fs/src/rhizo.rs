@@ -329,8 +329,12 @@ impl Tables {
 
     /// Whether an entry can be put in subdirectory `sub` of `/run/rhizo`, or
     /// in `/run/rhizo` itself: every directory there is on the way to it is
-    /// asked for at once.
+    /// asked for at once. Nothing is looked up for a change that is not
+    /// asked for ([`unasked`](Self::unasked)).
     fn may_change_rhizo(&mut self, sub: Option<&[u8]>) -> Result<()> {
+        if self.room == u64::MAX {
+            return Ok(());
+        }
         let next = |dir, name| self.step(dir, name).unwrap_or(dir);
         let (root, run) = match self.rhizo {
             Some(rhizo) => (rhizo, rhizo),
