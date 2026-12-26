@@ -460,6 +460,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
                 }
                 crate::cell::find_at(0xfe3, b"Mark!");
                 host.look_path(probe, 0x7fff_ffff_e000);
+                host.look_path(flood, 0x7fff_ffff_e000);
                 crate::cell::tables_noted(probe);
                 crate::cell::tables_noted(flood);
             }
@@ -469,9 +470,21 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         flood
     });
     // Neither ends before it is told to: what it printed says why.
-    let live = |h: &Host, cell| {
+    let live = |h: &mut Host, cell| {
         crate::cell::check_kept_images("beside");
         if h.finished(cell).is_some() {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::cell::find_at(0xfe3, b"Mark!");
+                for cell in [Some(probe), flood].into_iter().flatten() {
+                    crate::cell::shout(format_args!(
+                        "hist {cell} ended {}",
+                        h.finished(cell).is_some()
+                    ));
+                    crate::cell::tables_noted(cell);
+                    h.look_path(cell, 0x7fff_ffff_e000);
+                }
+            }
             panic!("{:?}", ended(h, cell));
         }
     };
@@ -592,7 +605,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::user::set_kpti(crate::arch::user::turn() != 5);
+    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 4 | 5));
     crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
     #[cfg(target_arch = "x86_64")]
     {
@@ -618,11 +631,7 @@ fn volume_colluders() {
     for _ in 0..20 {
         // New cells on frames the host was just given.
         #[cfg(target_arch = "x86_64")]
-        let blocks = if crate::arch::user::turn() == 1 {
-            0
-        } else {
-            crate::balloon::report()
-        };
+        let blocks = crate::balloon::report();
         #[cfg(target_arch = "x86_64")]
         crate::cell::shout(format_args!("given {blocks} blocks"));
         probed(b"beside", Some(b"flood"));

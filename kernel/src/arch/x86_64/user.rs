@@ -316,11 +316,11 @@ pub fn init_tags() -> u16 {
 }
 
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
-/// 1 without reports of free memory, 2 without tags, 3 with everything
-/// flushed at a cell's first entry on a CPU, 4 with a cell's tag flushed at
-/// its every entry, 5 without KPTI, 6 with CR4 written as
-/// it is at a flushing entry, 7 with everything dropped by `INVPCID` there, 8
-/// with the tag dropped by it, 9 with no tag given twice.
+/// 1 without KPTI and with a cell's tag dropped by `INVPCID` right after its
+/// flushing load of CR3, 2 without tags, 3 with everything flushed (CR4) at
+/// a flushing entry, 4 the same without KPTI, 5 without KPTI, 6 with CR4
+/// written as it is at a flushing entry, 7 with everything dropped by
+/// `INVPCID` there, 8 with the tag dropped by it, 9 with no tag given twice.
 #[cfg(feature = "ktest")]
 pub fn turn() -> u64 {
     static TURN: AtomicU64 = AtomicU64::new(0);
@@ -454,8 +454,6 @@ fn load_cr3(value: u64) {
 /// before the cell's translations shrank on another CPU, can be used
 /// (design D6 of `add-scheduler`, D5 of `add-smp-scheduling`).
 pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Trap {
-    #[cfg(feature = "ktest")]
-    let flush = flush || turn() == 4;
     let cr3 = root | tag as u64;
     let cpu = index();
     // One test of what this CPU needs on the way (design D2 of `add-kpti`,
@@ -474,23 +472,13 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
             _ => None,
         };
         if let Some(drops) = drops.filter(|_| flush && tag != 0) {
-            let what: [u64; 2] = [tag as u64, 0];
-            // SAFETY: INVPCID only drops translations; the CPUs these boots
-            // run on have it.
-            unsafe {
-                asm!(
-                    "invpcid {}, [{}]",
-                    in(reg) drops,
-                    in(reg) what.as_ptr(),
-                    options(nostack, readonly, preserves_flags)
-                )
-            };
+            drop_by_invpcid(drops, tag);
         }
         if flush && turn() == 6 {
             // SAFETY: CR4 keeps its value.
             unsafe { asm!("mov {t}, cr4", "mov cr4, {t}", t = out(reg) _, options(nostack)) };
         }
-        if flush && turn() == 3 {
+        if flush && matches!(turn(), 3 | 4) {
             super::cpu::flush_all();
         }
     }
@@ -645,6 +633,22 @@ fn switched(cpu: usize, cr3: u64, tag: u16, flush: bool) {
     }
 }
 
+/// `INVPCID` of type `drops`: 1 the translations of `tag`, 2 everything.
+#[cfg(feature = "ktest")]
+fn drop_by_invpcid(drops: u64, tag: u16) {
+    let what: [u64; 2] = [tag as u64, 0];
+    // SAFETY: INVPCID only drops translations; the CPUs these boots run on
+    // have it.
+    unsafe {
+        asm!(
+            "invpcid {}, [{}]",
+            in(reg) drops,
+            in(reg) what.as_ptr(),
+            options(nostack, readonly, preserves_flags)
+        )
+    };
+}
+
 /// Loads the cell's tables, without KPTI, and says whether `SYSRETQ` can
 /// return to it.
 #[inline(always)]
@@ -659,6 +663,10 @@ fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> b
         }
         let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
         load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
+        #[cfg(feature = "ktest")]
+        if flush && turn() == 1 && tag != 0 {
+            drop_by_invpcid(1, tag);
+        }
     }
     prepare_entry(cpu, other, regs)
 }
