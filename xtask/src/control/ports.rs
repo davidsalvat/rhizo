@@ -210,10 +210,119 @@ impl<'a> Link<'a> {
     }
 
     fn connected(&mut self, cell: u32, echo: bool) -> Result<u32> {
-        match self.connect(cell, echo)? {
-            (number, Message::Done { .. }) => Ok(number),
-            (_, other) => Err(format!("`connect`: {other:?}")),
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.connect(cell, echo)? {
+                (number, Message::Done { .. }) => return Ok(number),
+                // Its cell accepts them one by one.
+                (
+                    _,
+                    Message::Failed {
+                        error: Error::Full, ..
+                    },
+                ) if Instant::now() < deadline => {}
+                (_, other) => return Err(format!("`connect`: {other:?}")),
+            }
         }
+    }
+
+    /// Sends on each of `numbers` all its window lets.
+    fn upload(&mut self, numbers: &[u32]) -> Result {
+        for &n in numbers {
+            let Some(c) = self.open.get_mut(&n) else {
+                return Err(format!("connection {n} was reset"));
+            };
+            let (from, to) = (c.sent, c.read.saturating_add(WINDOW));
+            c.sent = to;
+            for at in (from..to).step_by(MAX_PIECE) {
+                let len = MAX_PIECE.min((to - at) as usize);
+                self.send(n, 0, End::Open, vec![b'u'; len])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets a cell compute for a second beside uploads on `numbers`: the
+    /// longest it waited for the CPU, and all it waited, in microseconds.
+    fn waits_beside(&mut self, numbers: &[u32]) -> Result<[f64; 2]> {
+        let (_, watch) = self.start(&["spin", "gap", "1000"])?;
+        self.upload_until_end(numbers, watch)?;
+        let said = self.output.remove(&watch).unwrap_or_default();
+        let said = String::from_utf8_lossy(&said);
+        let mut us = said.split_whitespace().map(str::parse);
+        match (us.next(), us.next()) {
+            (Some(Ok(longest)), Some(Ok(all))) => Ok([longest, all]),
+            _ => Err(format!("`spin gap` said {said:?}")),
+        }
+    }
+
+    /// Uploads on `numbers` until the cell watched as `watch` ends.
+    fn upload_until_end(&mut self, numbers: &[u32], watch: u32) -> Result {
+        let deadline = Instant::now() + WAIT;
+        while !self.ended.contains(&watch) {
+            if Instant::now() > deadline {
+                return Err(format!("a cell that computes: no end in {WAIT:?}"));
+            }
+            self.upload(numbers)?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        Ok(())
+    }
+
+    /// Scenario "An upload before a cell computes": what moved while no cell
+    /// was ready holds nothing back later. Returns the bytes that moved
+    /// beside the cell once it ran.
+    fn upload_goes_on(&mut self, number: u32) -> Result<u32> {
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            self.upload(&[number])?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        let (_, watch) = self.start(&["spin", "gap", "2000"])?;
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            self.upload(&[number])?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        let before = self.open[&number].read;
+        self.upload_until_end(&[number], watch)?;
+        match self.open[&number].read - before {
+            0 => Err("an upload stopped beside a cell that computes".into()),
+            moved => Ok(moved),
+        }
+    }
+
+    /// Scenario "Sixty-four uploads".
+    fn uploads(&mut self) -> Result<String> {
+        let had = |[_, waited]: [f64; 2]| 1.0 - waited / 1e6;
+        let alone = self.waits_beside(&[])?;
+        let sink = self.server("take")?;
+        let numbers: Vec<u32> = (0..PER_CELL)
+            .map(|_| self.connected(sink, false))
+            .collect::<Result<_>>()?;
+        let one = self.upload_goes_on(numbers[0])?;
+        let beside = self.waits_beside(&numbers)?;
+        let read = |l: &Self| -> u64 { numbers.iter().map(|n| u64::from(l.open[n].read)).sum() };
+        let bytes = read(self);
+        let list = self.list()?;
+        let said = format!(
+            "an upload moved {one} bytes beside a cell that computes; beside {PER_CELL}, of which \
+             their cell read {bytes} bytes, it had \
+             {:.0} % of the CPU ({:.0} % alone) and waited {:.1} ms at most; `list` answered in \
+             {list:?}",
+            100.0 * had(beside),
+            100.0 * had(alone),
+            beside[0] / 1e3,
+        );
+        if had(beside) * 2.0 < had(alone) || bytes == 0 {
+            return Err(said);
+        }
+        let kill = self.vm.submit(&Request::Kill(sink))?;
+        self.reply(kill, "a reply to `kill`")?;
+        self.until("the resets of the uploads", |l| {
+            numbers.iter().all(|n| l.reset.contains(n))
+        })?;
+        Ok(said)
     }
 
     /// A connection to `cell`, a flood, that sends already. Asked for the
@@ -243,22 +352,6 @@ impl<'a> Link<'a> {
             Message::Done { .. } => Ok(t0.elapsed()),
             other => Err(format!("`list`: {other:?}")),
         }
-    }
-
-    /// Sends on each of `numbers` all its window lets, up to `each` bytes.
-    fn upload(&mut self, numbers: &[u32], each: u32) -> Result {
-        for &n in numbers {
-            let Some(c) = self.open.get_mut(&n) else {
-                return Err(format!("connection {n} was reset"));
-            };
-            let from = c.sent;
-            c.sent = each.min(c.read.saturating_add(WINDOW));
-            for at in (from..c.sent).step_by(MAX_PIECE) {
-                let len = MAX_PIECE.min((self.open[&n].sent - at) as usize);
-                self.send(n, 0, End::Open, vec![b'u'; len])?;
-            }
-        }
-        Ok(())
     }
 
     fn kill(&mut self, cell: u32) -> Result {
@@ -408,16 +501,9 @@ pub(super) fn longest_wait(vm: &mut Vm) -> Result<Option<f64>> {
     let mut link = Link::new(vm);
     let loud = link.server("flood")?;
     link.flooded(loud)?;
-    let (_, watch) = link.start(&["spin", "gap", "1000"])?;
-    link.until("the end of a cell that computes", |l| {
-        l.ended.contains(&watch)
-    })?;
+    let [longest, _] = link.waits_beside(&[])?;
     link.kill(loud)?;
-    let said = link.output.remove(&watch).unwrap_or_default();
-    let said = String::from_utf8_lossy(&said);
-    let us = said.trim().parse();
-    us.map(Some)
-        .map_err(|e| format!("`spin gap` said {said:?}: {e}"))
+    Ok(Some(longest))
 }
 
 /// Connections timed for each figure of [`speeds`].
@@ -459,15 +545,16 @@ pub(super) fn speeds(vm: &mut Vm) -> Result<[(&'static str, Vec<f64>); 3]> {
         let cell = l.server("take")?;
         let t0 = Instant::now();
         let n = l.connected(cell, false)?;
-        while l.open[&n].read < TRANSFER {
-            l.upload(&[n], TRANSFER)?;
-            let read = l.open[&n].read;
+        let mut read = 0;
+        while read < TRANSFER {
+            // More than is timed: the kernel tells what the cell read only
+            // once it is a quarter of the window.
+            l.upload(&[n])?;
             l.until("room for more bytes", |l| {
                 l.open.get(&n).is_none_or(|c| c.read > read)
             })?;
-            if !l.open.contains_key(&n) {
-                return Err("an upload was reset".into());
-            }
+            let c = l.open.get(&n).ok_or("an upload was reset")?;
+            read = c.read;
         }
         up.push(speed(t0));
         l.kill(cell)?;
@@ -489,7 +576,7 @@ pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let mut link = Link::new(&mut vm);
     let said = if over_vsock {
         link.echoes()?;
-        link.shares()?
+        format!("{}; {}", link.shares()?, link.uploads()?)
     } else if vsock_required(vmm, accel) {
         return Err(format!(
             "the frames take no vsock on a CI runner that has it: {}",

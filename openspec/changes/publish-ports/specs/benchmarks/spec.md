@@ -4,8 +4,8 @@
 
 ### Requirement: Published port metrics
 `cargo xtask bench` SHALL report, where the control channel is vsock,
-`control.published_rtt_us` (connect to a published port, send 100 bytes and
-read the answer) and `control.published_down_mib_s` and
+timed at the frames of a published connection,
+`control.published_rtt_us` (connect, send 100 bytes and read the answer) and `control.published_down_mib_s` and
 `control.published_up_mib_s` (64 MiB from a cell, and to it), and
 `control.loud_port_wait_us` (the longest a cell that computes for a second
 waits for the CPU beside a connection its cell sends on without pause).

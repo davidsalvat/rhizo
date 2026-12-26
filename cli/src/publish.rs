@@ -8,9 +8,9 @@
 //! is made, [`NAME`] gives them the cell, on the same connection. `rhizo
 //! scope` lets neither through.
 //!
-//! **Order of locks:** the way to the kernel, then the ports, then one
-//! connection. Who reads what the kernel sends takes the last two only, so
-//! it waits neither for the kernel nor for a client.
+//! **Order of locks:** the turn of the connections, the way to the kernel,
+//! then the ports, then one connection. Who reads what the kernel sends takes
+//! the last two only, so it waits neither for the kernel nor for a client.
 
 use crate::client::{Client as Vm, upgrade};
 use crate::floor::Floor;
@@ -210,6 +210,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The published ports of a VM and the connections to them.
 pub struct Ports {
     kernel: Writer,
+    /// Held by the one connection that sends to the kernel or waits to: a
+    /// request waits behind it, and not behind all of them.
+    turn: Mutex<()>,
     watches: Arc<Mutex<Watches>>,
     /// Whether the kernel is reached over vsock: over a serial line each
     /// byte of a connection would stop the VM's CPU (design D8).
@@ -264,6 +267,7 @@ impl Ports {
     ) -> Arc<Self> {
         Arc::new(Self {
             kernel,
+            turn: Mutex::new(()),
             watches,
             vsock,
             dir,
@@ -613,6 +617,7 @@ impl Ports {
     /// returns whether the connection goes on. The count is read with the
     /// way to the kernel held, so that it never goes back there.
     fn send(&self, conn: &Conn, end: End, data: Vec<u8>) -> bool {
+        let turn = lock(&self.turn);
         let sent = self.kernel.with(|send| {
             let taken = {
                 let mut f = lock(&conn.flow);
@@ -625,6 +630,7 @@ impl Ports {
             };
             send(&piece(conn.number, taken, end, data)).is_ok()
         });
+        drop(turn);
         if !sent {
             conn.cut(Cut::Lost);
         }

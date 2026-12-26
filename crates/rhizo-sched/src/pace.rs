@@ -22,9 +22,10 @@ impl Pace {
         Self { owed: 0 }
     }
 
-    /// A pass took `ns`.
+    /// A pass took `ns`. What was owed before it is not any more: the cells
+    /// had it, or none was ready to.
     pub fn moved(&mut self, ns: u64) {
-        self.owed += ns * CELLS;
+        self.owed = ns * CELLS;
     }
 
     /// The cells had the CPU for `ns`.
@@ -42,6 +43,20 @@ impl Pace {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Bytes move without a limit while no cell is ready: the first that is
+    /// waits for the last pass only, and so do the bytes behind it.
+    #[test]
+    fn passes_no_cell_waited_for_are_not_owed() {
+        let mut pace = Pace::new();
+        for _ in 0..1000 {
+            pace.moved(PASS_NS);
+        }
+        pace.ran(CELLS * PASS_NS - 1);
+        assert!(!pace.is_due());
+        pace.ran(1);
+        assert!(pace.is_due());
+    }
 
     proptest! {
         /// Whatever the lengths of passes and slices, moving never took more

@@ -229,14 +229,13 @@ with Firecracker and Cloud Hypervisor, 30 runs of each:
 One busy connection alone is as fast with each, within the runs' spread. 512
 KiB does not hold the third the spec asks for in every run.
 
-From the host, the kernel reads frames to their end while no cell runs on
-that CPU, a byte at a time. The 16 KiB limit of D4 bounds each stop, and the
-window bounds them together: a client gets to send more only when the cell
-read what it sent. Task 3.2 measures what an upload takes from the other
-cells of a VM with one CPU. If it is more than an equal part, the reader
-takes the bytes in slices before this merges.
+**From the host.** The window bounds what a client sends before the cell read
+it, but not the CPU that reading takes: read to their end, as requests are,
+the frames of 64 uploads left another cell of a VM with one CPU 2 to 12 % of
+it, and it waited up to a second (task 3.2). So reading them is moving bytes
+too, under the rule below.
 
-**How long moving may take.** Moving bytes of cells to the host is the boot
+**How long moving may take.** Moving bytes of cells, either way, is the boot
 CPU's work and belongs to no cell's slice. Ports made it a loop: the host
 answers what it got with `bytes` frames, and a frame that waits ends the
 cells' run before its first slice. Measured on KVM before this rule: up to
@@ -247,11 +246,16 @@ print without end, 7 ms with the rule.
 So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
 
 - A pass stops 2 ms after it began, checked after each piece and each cell,
-  and the next one starts at the cell where it stopped.
+  and the next one starts at the cell where it stopped. It reads first, for
+  1 ms at most and the piece it is at, so that the other way has its half.
+  Inside a frame it waits 100 µs for more, and goes on where it was in the
+  next pass.
 - Bytes move again only once cells had the boot CPU for five times what the
   pass took, whatever the length of their slices, or when none is ready
   there, which is asked anew after each slice. While cells want the CPU,
-  moving takes at most a sixth of it.
+  moving both ways together takes at most a sixth of it. A pass is owed for
+  once: those made while no cell was ready are not, or a cell that starts
+  after a second of transfer would hold the bytes for five.
 - A cell is ready as soon as something it waits for happened. A pass makes
   room in the connections it empties, and so wakes cells: they count before
   the scheduler looked at them. Without that, a pass followed a pass for as
@@ -260,9 +264,31 @@ So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
   cell with one connection less than its third, down to a fiftieth, and its
   cell as little as one slice in 2 s. With it, 40 of 40 runs gave at least
   1 to 1.7.
-- Requests are answered between slices, and the host's frames read, as
-  before: they free the queue. Only cells' bytes wait. (A host that keeps
-  requests on their way still keeps cells waiting, as before this change.)
+- Requests are answered between slices, as before, and so are frames that
+  say how far a client got and carry no data: they free the queue. Only
+  cells' bytes wait. (A host that keeps requests on their way still keeps
+  cells waiting, as before this change.)
+- Frames come in one stream, so the first with data that waits holds what is
+  behind it, requests too. That is not a window for each connection: the
+  server lets one connection at a time send or wait to, so a request that
+  comes to the way to the kernel waits for that one and not for all. Ahead
+  of it is then what the way holds: the 256 KiB the kernel lets the host
+  send on the vsock, and what the VMM and the host's socket hold. A second
+  queue in the kernel would let it pass those too, for a queue more to bound.
+
+Uploads beside a cell that computes, release kernel, one CPU, on KVM: five
+machines of two processors, 20 runs of each on each VMM (Firecracker, then
+Cloud Hypervisor). The share is what the cell's own clock says it had.
+
+| Uploads | Longest wait before (median, worst) | With the rule | Share with the rule (median) |
+|---|---|---|---|
+| none | 0.1, 0.5 / 1.9, 2.6 ms | 0.1, 0.4 / 1.8, 3.0 ms | 100 / 100 % |
+| 1 | 5.1, 8.2 / 12.9, 20.4 ms | 2.4, 5.6 / 2.7, 8.8 ms | 96 / 95 % |
+| 8 | 82, 85 / 111, 156 ms | 4.1, 4.7 / 3.9, 6.8 ms | 89 / 89 % |
+| 64 | 701, 711 / 685, 790 ms | 4.4, 4.6 / 4.1, 8.0 ms | 87 / 88 % |
+
+The price is what uploads carry meanwhile: 4.2 MiB/s instead of 6.3 with one,
+12 instead of 20 with eight, 19 instead of 24 with 64.
 
 A slice is not cut short for this, so bytes may wait for one slice more than
 they have to: in practice moving takes about a ninth. A cell with CPUs of its own (`--cpus`) is not concerned: the
@@ -335,8 +361,9 @@ before version 15, `--publish` fails with the message for old kernels.
 
 ## D9. Metrics
 
-Taken with the control kernel, like `control.roundtrip_us`, against a cell
-that echoes:
+Taken with the control kernel, like `control.roundtrip_us`. The host times
+the frames of a connection itself: the server of `rhizo up`, its threads and
+its client's socket are not in the figures.
 
 - `control.published_rtt_us`: a client connects, sends 100 bytes and reads
   the answer.
@@ -345,9 +372,9 @@ that echoes:
 - `control.loud_port_wait_us`: the longest a cell that computes for a second
   waits for the CPU beside a connection its cell sends on without pause.
 
-The direction to the cell is the slower one by its code: each byte is taken
-from the vsock queue and put through the decoder by itself. That is the
-number that decides about D1's stream per connection.
+The direction to the cell was the slower one until its bytes were taken from
+the vsock a run at a time (D6). These two numbers decide about D1's stream
+per connection.
 
 ## Later
 
