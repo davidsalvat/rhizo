@@ -9,21 +9,23 @@ its files: an ELF file with its interpreter, or a `#!` script with one
 interpreter line. The call SHALL need no permission. The cell SHALL keep
 its number, the descriptors not marked close-on-exec, its signal mask,
 pending and ignored signals and timer; handlers SHALL return to default.
-`/proc/self/exe` SHALL then be the file the new program was loaded from, held
-as the first one was, and none if that file changed during the load or a
-descriptor may write to it.
 
 #### Scenario: Script
 - **WHEN** a cell runs `execve` of an executable `#!/bin/sh` script in its files with two arguments
 - **THEN** the shell runs the script with those arguments, and the cell keeps its number
 
-#### Scenario: The program's own file
-- **WHEN** a cell starts another program and that one opens `/proc/self/exe`
-- **THEN** it reads the new program's file, which cannot be written, and the old program's file can
-
 #### Scenario: Several threads
 - **WHEN** one of the four threads of a cell calls `execve` with success
 - **THEN** the other three end and the new program runs with one thread
+
+### Requirement: The new program's own file
+After `execve`, `/proc/self/exe` SHALL be the file the new program was loaded
+from, held as the first one was, and none if that file changed during the load
+or a descriptor may write to it.
+
+#### Scenario: The program's own file
+- **WHEN** a cell starts another program and that one opens `/proc/self/exe`
+- **THEN** it reads the new program's file, which cannot be written, and the old program's file can
 
 ### Requirement: Nothing of the old program is left
 A program started by `execve` SHALL find its registers, vector and x87 state,
