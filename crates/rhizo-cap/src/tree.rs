@@ -395,6 +395,9 @@ pub struct Ended {
     /// The cells that were to be kept and ended (their subtrees are in
     /// `gone`), with why.
     pub unfit: Vec<(u32, &'static str)>,
+    /// Of each cell that was to be kept below capped ones that ended: such a
+    /// capped cell, the kept one, and how many share what the first owes.
+    pub owed: Vec<(u32, u32, u32)>,
     /// Empty, with room for as many cells as `promoted`, made before the
     /// tree changed: for the kernel to list those of `promoted` it refuses
     /// without allocating once the cells ended.
@@ -2043,9 +2046,15 @@ impl Tree {
 
     /// The CPU cap each of the cells `kept` gets when the cells `gone` above
     /// them end (design D3 of `bound-promotion`): the smaller of its own
-    /// and its even part of every cap that ends above it.
-    fn caps_left(&self, gone: &[u32], kept: &[u32]) -> Result<Vec<u32>, Error> {
-        let mut caps = Vec::new();
+    /// and its even part of every cap that ends above it; and
+    /// [`Ended::owed`].
+    #[allow(clippy::type_complexity, reason = "the two lists of `Ended`")]
+    fn caps_left(
+        &self,
+        gone: &[u32],
+        kept: &[u32],
+    ) -> Result<(Vec<u32>, Vec<(u32, u32, u32)>), Error> {
+        let (mut caps, mut owed) = (Vec::new(), Vec::new());
         reserve(&mut caps, kept.len())?;
         caps.extend(kept.iter().map(|&p| self.node(p).cpu_max()));
         // The capped cells that end and how many are kept below each.
@@ -2057,7 +2066,7 @@ impl Tree {
             }
         }
         if capped.is_empty() {
-            return Ok(caps);
+            return Ok((caps, owed));
         }
         capped.sort_unstable();
         let find = |capped: &[(u32, u32)], g: u32| capped.binary_search_by_key(&g, |c| c.0).ok();
@@ -2076,11 +2085,13 @@ impl Tree {
             while at != end {
                 if let Some(i) = find(&capped, at) {
                     *cap = (*cap).min(self.node(at).cpu_max() / capped[i].1);
+                    reserve(&mut owed, 1)?;
+                    owed.push((at, p, capped[i].1));
                 }
                 at = self.node(at).parent;
             }
         }
-        Ok(caps)
+        Ok((caps, owed))
     }
 
     /// Ends cell `id` (design D3): each child whose policy is `Promote`
@@ -2144,7 +2155,8 @@ impl Tree {
         // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
         let to = self.cpu_holder(parent).unwrap_or(HOST);
-        let mut caps = self.caps_left(&ended.gone, &ended.promoted)?;
+        let (mut caps, owed) = self.caps_left(&ended.gone, &ended.promoted)?;
+        ended.owed = owed;
         // As roots, they take their parts of their root's weight: of the
         // domain's CPU time, or once the root itself ends and uses none, of
         // what those kept had of it.

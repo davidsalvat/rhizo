@@ -3,7 +3,7 @@
 //! domains have exclusive CPU sets (design D17).
 
 use super::*;
-use crate::cell::now_ns;
+use crate::cell::{Posted, now_ns};
 use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::audit::Kind;
@@ -16,6 +16,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
+    ktest_case!(a_cap_holds_over_time, 45),
+    ktest_case!(a_suspended_cell_keeps_its_debt),
+    ktest_case!(a_stopped_cell_ends_at_once),
     ktest_case!(short_slices_are_charged_whole),
     ktest_case!(what_comes_before_a_slice_weighs_little),
     ktest_case!(timers_no_thread_runs_for_are_charged),
@@ -288,6 +291,119 @@ pub(super) fn capped_gang(looks_hold: fn(u64, u64)) {
         for id in [gang, root] {
             assert!(host.kill(id));
         }
+    }
+}
+
+/// Root `idle` with a child, `name` run with `args`, capped at `cpu_max`
+/// thousandths of a CPU, for a test of what runs past the cap.
+fn capped_under_idle(host: &mut Host, name: &str, args: &[&[u8]], cpu_max: u32) -> [u32; 2] {
+    let root = spawn(host, "idle", &[]);
+    parent(host, root, 1);
+    let cell = spawn(host, name, args);
+    host.adopt(cell, root, child(8, 1 << 60, 0, cpu_max), Actor::Host)
+        .expect("placed");
+    [cell, root]
+}
+
+/// Spec `cell-hierarchy`, "A small cap on many CPUs" (design D1 of
+/// `owe-cap-overrun`): over 20 periods and more, a subtree under a cap of
+/// 0.05 or 0.5 CPU, with a cell per CPU (up to 4) that spins or makes calls
+/// longer than a slice, uses its cap's CPU time, plus one period's budget
+/// and the slices in progress.
+fn a_cap_holds_over_time() {
+    const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
+    let cells = crate::smp::count().min(4) as u32;
+    let long: &[&[u8]] = &[b"fill", b"4194304", b"1000000000"];
+    for (name, args) in [("spin", &[][..]), ("longcall", long)] {
+        for cpu_max in [50, 500] {
+            let mut host = Host::new();
+            host.wait_unwatched();
+            let root = spawn(&mut host, "idle", &[]);
+            let quota = Quota {
+                memory: 48 * MIB,
+                cpu_ns: u64::MAX - 1,
+                ..Quota::DEFAULT
+            };
+            assert!(host.set_limits(root, quota, cells + 1));
+            let top = spawn(&mut host, "idle", &[]);
+            let spec = child(8 * u64::from(cells) + 2, 1 << 62, cells, cpu_max);
+            host.adopt(top, root, spec, Actor::Host).expect("placed");
+            let busy: Vec<u32> = (0..cells)
+                .map(|_| {
+                    let id = spawn(&mut host, name, args);
+                    let spec = child(8, 1 << 58, 0, u32::MAX);
+                    host.adopt(id, top, spec, Actor::Host).expect("placed");
+                    id
+                })
+                .collect();
+            let t0 = now_ns();
+            host.run_until(t0 + 20 * PERIOD, |_| false);
+            let (time, used) = (now_ns() - t0, cpu_of(&mut host, &busy));
+            let slice = host.longest_slice_ns().expect("shared by weight");
+            let cap = time / 1000 * u64::from(cpu_max);
+            let most = cap + PERIOD / 1000 * u64::from(cpu_max) + u64::from(cells) * slice;
+            assert!(
+                used <= most,
+                "{name}, cap {cpu_max}: {used} ns in {time} ns (at most {most}, slices to {slice})"
+            );
+            assert!(used >= cap / 2, "{name}, cap {cpu_max}: only {used} ns");
+            for id in busy.into_iter().chain([top, root]) {
+                assert!(host.kill(id));
+            }
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "Suspended to forget": a cell capped at 0.05 CPU,
+/// suspended and resumed over and over, owes what it ran past its cap all
+/// the same.
+fn a_suspended_cell_keeps_its_debt() {
+    let mut host = Host::new();
+    host.wait_unwatched();
+    let [mut cell, root] = capped_under_idle(&mut host, "spin", &[], 50);
+    let t0 = now_ns();
+    for _ in 0..40 {
+        host.run_until(now_ns() + 30_000_000, |_| false);
+        let snapshot = host.suspend(cell).expect("suspended");
+        cell = host
+            .resume(snapshot, Resume::Eager, false, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+    }
+    let (time, used) = (now_ns() - t0, cpu_of(&mut host, &[cell]));
+    let slice = host.longest_slice_ns().expect("shared by weight");
+    let most = time / 20 + rhizo_sched::fair::PERIOD_NS / 20 + slice;
+    assert!(used > 0, "it ran");
+    assert!(used <= most, "{used} ns in {time} ns (at most {most})");
+    for id in [cell, root] {
+        assert!(host.kill(id));
+    }
+}
+
+/// Design D4 of `owe-cap-overrun`: a cell its cap holds is ended by a
+/// signal, killed and suspended at once, not when it may run again.
+fn a_stopped_cell_ends_at_once() {
+    for how in 0..3 {
+        let mut host = Host::new();
+        let [cell, root] = capped_under_idle(&mut host, "spin", &[], 1);
+        while cpu_of(&mut host, &[cell]) == 0 {
+            host.step();
+        }
+        assert!(host.asleep(cell), "its cap holds it");
+        match how {
+            0 => {
+                assert_eq!(host.signal(cell, 15), Posted::Live);
+                let ended = host.finished(cell).map(|f| f.ending);
+                assert_eq!(ended, Some(Ending::Signal(15)));
+            }
+            1 => assert!(host.kill(cell)),
+            _ => {
+                let snapshot = host.suspend(cell).expect("suspended");
+                host.drop_snapshot(&snapshot);
+            }
+        }
+        assert!(host.tree().get(cell).is_none(), "gone");
+        assert!(host.kill(root));
+        assert!(host.tree().is_empty());
     }
 }
 

@@ -961,6 +961,19 @@ impl Fair {
                 at
             }
         };
+        // Out from under a stopped node, it does not wait for its end.
+        let stop = |node: u32| {
+            let at = self.caps.binary_search_by_key(&node, |c| c.node).ok()?;
+            self.caps[at].until
+        };
+        for &node in &self.cells[at].capped {
+            if !capped.contains(&node)
+                && let Some(until) = stop(node)
+                && !self.sooner.contains(&until)
+            {
+                self.sooner.push(until);
+            }
+        }
         let member = &mut self.cells[at];
         if member.domain != domain {
             member.account.vtime = 0;
@@ -995,10 +1008,23 @@ impl Fair {
     }
 
     /// Forgets the cells and capped nodes whose identifier `keep` refuses
-    /// (they left the tree), and the domains none of the others is in.
+    /// (they left the tree), and the domains none of the others is in;
+    /// [`Scheduler::unhold`] follows.
+    ///
+    /// [`Scheduler::unhold`]: crate::Scheduler::unhold
     pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
         self.cells.retain(|m| keep(m.key));
-        self.caps.retain(|c| keep(c.node));
+        let sooner = &mut self.sooner;
+        self.caps.retain(|c| {
+            let kept = keep(c.node);
+            if !kept
+                && let Some(until) = c.until
+                && !sooner.contains(&until)
+            {
+                sooner.push(until);
+            }
+            kept
+        });
         self.stamp = self.stamp.wrapping_add(1);
         for m in &self.cells {
             if let Ok(at) = self.domains.binary_search_by_key(&m.domain, |d| d.id) {
@@ -1049,23 +1075,79 @@ impl Fair {
         self.dirty = true;
     }
 
-    /// `to` owes an even part, one of `parts`, of what `from` owes at `now`,
-    /// if it owes less itself: a resumed cell what it owed under its old
-    /// identifier, a cell promoted what the capped cells above it that ended
-    /// owed (design D3 of `owe-cap-overrun`). Nothing if either has no cap.
-    pub fn take_debt(&mut self, from: u32, to: u32, parts: u32, now: u64) {
-        let at = |node| self.caps.binary_search_by_key(&node, |c| c.node);
-        let (Ok(from), Ok(to)) = (at(from), at(to)) else {
-            return;
-        };
-        self.caps[from].pay(now / PERIOD_NS);
-        let owed = self.caps[from].used / u64::from(parts.max(1));
-        let cap = &mut self.caps[to];
-        cap.pay(now / PERIOD_NS);
-        if owed > cap.used {
-            cap.used = owed;
-            cap.stop();
+    /// The cap of node `old` is that of `new`, which the same cell is now
+    /// (suspended and resumed), with what it owes. Takes no memory.
+    pub fn rekey_cap(&mut self, old: u32, new: u32) {
+        let at = |f: &Self, node| f.caps.binary_search_by_key(&node, |c| c.node);
+        if let Ok(from) = at(self, old) {
+            let cap = Cap {
+                node: new,
+                ..self.caps.remove(from)
+            };
+            let to = at(self, new).unwrap_or_else(|to| to);
+            self.caps.insert(to, cap);
         }
+    }
+
+    /// Capped nodes end and cells below them are kept: of each `(from, to,
+    /// parts, budget)`, `to`, with a cap of `budget` now, owes an even part,
+    /// one of `parts`, of what `from` owes at `now`, or what it owes itself
+    /// if that is more (design D3 of `owe-cap-overrun`). Without memory for
+    /// its record, it owes nothing yet.
+    pub fn hand_down(&mut self, parts: impl Iterator<Item = (u32, u32, u32, u64)>, now: u64) {
+        let (period, known) = (now / PERIOD_NS, self.caps.len());
+        for (from, to, parts, budget) in parts {
+            let at = |caps: &[Cap], node| {
+                let found = caps[..known].binary_search_by_key(&node, |c| c.node);
+                found.ok()
+            };
+            let Some(from) = at(&self.caps, from) else {
+                continue;
+            };
+            self.caps[from].pay(period);
+            let owed = self.caps[from].used / u64::from(parts.max(1));
+            if owed == 0 {
+                continue;
+            }
+            // Those of one cell come together.
+            let last = self.caps.len() - 1;
+            let to = match at(&self.caps, to) {
+                Some(at) => at,
+                None if self.caps[last].node == to => last,
+                None => {
+                    let room = last + 2;
+                    if self.caps.try_reserve(1).is_err()
+                        || self.spent.try_reserve(room).is_err()
+                        || self.sooner.try_reserve(room).is_err()
+                    {
+                        continue;
+                    }
+                    self.caps.push(Cap {
+                        node: to,
+                        budget,
+                        period,
+                        used: 0,
+                        until: None,
+                    });
+                    last + 1
+                }
+            };
+            let cap = &mut self.caps[to];
+            cap.pay(period);
+            if owed > cap.used {
+                cap.used = owed;
+                cap.stop();
+            }
+        }
+        self.caps.sort_unstable_by_key(|c| c.node);
+    }
+
+    /// No node has a cap any more; [`Scheduler::unhold`] follows.
+    ///
+    /// [`Scheduler::unhold`]: crate::Scheduler::unhold
+    pub fn uncap(&mut self) {
+        self.sooner
+            .extend(self.caps.drain(..).filter_map(|c| c.until));
     }
 
     /// [`pick`](Share::pick) from `cpu`'s own queue or one other queue
@@ -1574,6 +1656,34 @@ mod fair_shares {
         assert_eq!(s.runnable(), 1);
     }
 
+    /// A cell out from under a stopped cap, moved or left by its end, runs
+    /// at once; one still under it does not.
+    #[test]
+    fn a_stop_ends_for_who_leaves_it() {
+        let owes = || {
+            let mut s = owing(PERIOD_NS / 10, PERIOD_NS, PERIOD_NS);
+            s.shares().set_cell(2, 0, WHOLE, alloc::vec![7]);
+            s.place(2);
+            assert_eq!(s.runnable(), 0, "both held");
+            s
+        };
+        let mut s = owes();
+        s.shares().set_cell(2, 0, WHOLE, Vec::new());
+        s.unhold();
+        assert_eq!(s.next(0, PERIOD_NS), Some(2));
+        assert_eq!(s.next(0, PERIOD_NS), None);
+        let mut s = owes();
+        s.shares().set_cell(2, 0, WHOLE, Vec::new());
+        s.remove(1);
+        s.shares().retain(|id| id == 2);
+        s.unhold();
+        assert_eq!(s.next(0, PERIOD_NS), Some(2));
+        let mut s = owes();
+        s.shares().uncap();
+        s.unhold();
+        assert_eq!(s.runnable(), 2, "no caps left");
+    }
+
     /// One cell under cap 7 of `budget`, which just ran for `ns` up to `now`.
     fn owing(budget: u64, ns: u64, now: u64) -> Scheduler<u32, Fair> {
         let mut s = Scheduler::fair(1);
@@ -1633,20 +1743,20 @@ mod fair_shares {
     fn a_debt_moves() {
         let budget = PERIOD_NS / 10;
         let mut s = owing(budget, PERIOD_NS, PERIOD_NS);
-        s.shares().set_cap(8, Some(budget), PERIOD_NS);
-        s.shares().take_debt(7, 8, 1, 4 * PERIOD_NS);
+        s.shares().rekey_cap(7, 8);
+        s.shares().set_cap(8, Some(budget), 4 * PERIOD_NS);
         s.shares().set_cell(2, 0, WHOLE, alloc::vec![8]);
         s.place(2);
         assert_eq!(s.remove(2), Some((2, Some(10 * PERIOD_NS))), "all of it");
-        s.shares().set_cap(9, Some(budget / 2), PERIOD_NS);
-        s.shares().take_debt(7, 9, 2, 4 * PERIOD_NS);
-        s.shares().set_cell(3, 0, WHOLE, alloc::vec![9]);
-        s.place(3);
-        assert_eq!(
-            s.remove(3),
-            Some((3, Some(10 * PERIOD_NS))),
-            "half and half"
-        );
+        s.shares().set_cap(4, Some(budget / 2), 0);
+        let half = [4, 3].map(|to| (8, to, 2, budget / 2));
+        s.shares().hand_down(half.into_iter(), 4 * PERIOD_NS);
+        for id in [3, 4] {
+            s.shares().set_cell(id, 0, WHOLE, alloc::vec![id]);
+            s.place(id);
+            let until = s.remove(id).expect("there").1;
+            assert_eq!(until, Some(10 * PERIOD_NS), "half and half");
+        }
     }
 
     /// A cell running on several CPUs is in no queue: once its cap is used

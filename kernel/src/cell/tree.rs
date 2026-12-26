@@ -509,6 +509,7 @@ impl Host {
                 let q = &mut cell.quota;
                 (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
             }
+            self.rekey_cap(origin, id);
             self.reshare(ready);
             return true;
         }
@@ -618,6 +619,7 @@ impl Host {
                     signals::retarget(cell.id, origin);
                 }
             });
+            self.rekey_cap(cell.id, origin);
         }
     }
 
@@ -792,6 +794,10 @@ impl Host {
                 } else if let Some((live, _)) = self.take_to_end(gone) {
                     self.end(live, Ending::Killed);
                 }
+            }
+            // With their last slices.
+            if self.by_weight && !ended.owed.is_empty() {
+                self.hand_down(&ended.owed);
             }
             // Those live until now, and those that ended before their
             // parent and were not looked at yet.
