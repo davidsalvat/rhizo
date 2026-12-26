@@ -2295,7 +2295,7 @@ const CROWD_KEYS: [&str; 6] = [
 const VIEW_KEYS: [&str; 4] = ["grant_ns", "read_ns", "own_read_ns", "end_ns"];
 
 /// Memory of the cell benchmark VM, in MiB.
-pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 256;
+pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 8192;
 
 /// Allowed regression, in percent, for `m` in `env`: instructions counted
 /// under QEMU's `-icount` are exact, so their threshold is narrow (spec

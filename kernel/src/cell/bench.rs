@@ -109,6 +109,10 @@ pub fn bench(console: &mut impl Console) {
         );
         return; // the other metrics are measured with one CPU
     }
+    tree_probe(&mut rhizo_hal::ConsoleWriter(console));
+    if true {
+        return; // probe only
+    }
     benchmarks(console);
     // Again in retired instructions and in core cycles where the PMU counts
     // them (spec `profiling`): the same code measures, so the figures
