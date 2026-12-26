@@ -397,7 +397,9 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-files write_read_ns={write_read} fork_ns={fork_files}"
     );
     // After the figures the instruction counts gate, which they could move.
-    let [raise, rtt] = signals();
+    let [_, rtt] = signals();
+    let exec = execs();
+    let raise = DBG.load(Ordering::Relaxed);
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
@@ -405,7 +407,7 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-proc exec_ns={}",
-        execs()
+        exec
     );
     // By the cell's own clock, so in timed runs only.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {

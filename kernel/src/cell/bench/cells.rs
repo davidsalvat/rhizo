@@ -999,8 +999,11 @@ pub(super) fn execs() -> u64 {
     let mut samples: Vec<u64> = (0..3 * ROUNDS)
         .map(|_| run(b"101").saturating_sub(run(b"1")) / 100)
         .collect();
+    let mut alone: Vec<u64> = (0..3 * ROUNDS).map(|_| run(b"0")).collect();
+    DBG.store(robust(&mut alone), Ordering::Relaxed);
     robust(&mut samples)
 }
+pub(super) static DBG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The time from `sig`, sent to the first of `cells` once all wait, to the
 /// end of all.
