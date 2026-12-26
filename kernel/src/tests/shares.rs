@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
+    ktest_case!(timers_no_thread_runs_for_are_charged),
     ktest_case!(an_ended_cell_is_charged),
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
@@ -280,6 +281,47 @@ pub(super) fn capped_gang(looks_hold: fn(u64, u64)) {
         );
         looks_hold(looks, periods * cpus * 20);
         for id in [gang, root] {
+            assert!(host.kill(id));
+        }
+    }
+}
+
+/// Spec `isolation`, "A timer no thread runs for": every thread in `pause`,
+/// two or many, and an ignored `SIGALRM` every microsecond, so all the
+/// cell's CPU time is the kernel's. The scheduler counts it from when a CPU
+/// takes the cell to when it files it; the quota misses only taking and
+/// filing, a fixed work per slice. With two threads it must still count more
+/// than it misses; with many, whose looks weigh most, nine tenths: on one
+/// CPU only, as on several the host may wait seconds for the cell's lock.
+fn timers_no_thread_runs_for_are_charged() {
+    let all = [(&b"1"[..], 5), (b"200", 9)];
+    let here = if crate::smp::count() == 1 { 2 } else { 1 };
+    for (extra, tenths) in &all[..here] {
+        let mut host = Host::new();
+        let root = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 48 * MIB, // the many threads' stacks
+            cpu_ns: u64::MAX - 1,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(root, quota, 1), "limits of {root}");
+        let storm = spawn(&mut host, "signals", &[b"timer-storm", extra]);
+        let spec = child(40, 1 << 60, 0, u32::MAX);
+        host.adopt(storm, root, spec, Actor::Host).expect("placed");
+        host.run(|h| h.output(storm) == Some(b"storming\n"));
+        host.run_until(now_ns() + 50_000_000, |_| false); // all in `pause`
+        let counts = |host: &mut Host| {
+            let charged = host.charged_ns(root).expect("shared by weight");
+            (cpu_of(host, &[storm]), charged)
+        };
+        let before = counts(&mut host);
+        host.run_until(now_ns() + 1_000_000_000, |_| false);
+        let after = counts(&mut host);
+        let (used, charged) = (after.0 - before.0, after.1 - before.1);
+        assert!(charged > 0, "it ran");
+        let least = charged / 10 * tenths;
+        assert!(used >= least, "{used} ns of {charged} ns counted");
+        for id in [storm, root] {
             assert!(host.kill(id));
         }
     }
@@ -748,7 +790,7 @@ fn cells_kept_stay_within_the_cap() {
     };
     let middle = spinner_under(&mut host, root, child(12, 1 << 52, 1, 500));
     let low = spinner_under(&mut host, middle, kept(0));
-    let _ = core::iter::from_fn(crate::audit::take).count();
+    crate::audit::forget();
     assert_eq!(
         host.reparent(low, HOST, Actor::Cell(middle)),
         Err(TreeError::Denied)
@@ -841,7 +883,7 @@ fn promoted_copies_weigh_no_more() {
     };
     host.place(least, HOST, spec, 0).expect("the least weight");
     let id = spinner_under(&mut host, least, child(1, 1 << 50, 0, u32::MAX));
-    let _ = core::iter::from_fn(crate::audit::take).count();
+    crate::audit::forget();
     assert_eq!(
         host.reparent(id, HOST, Actor::Cell(least)),
         Err(TreeError::Budget)

@@ -9,12 +9,14 @@
 //!   echo, print `pinged`;
 //! - `twice PORT`: as `ping PORT 2`, but print `once` and yield after the
 //!   first echo (where a host suspends it), then `twice` after the second;
-//! - `pair PORT N [wait|yield]`: both in one cell, as two threads (each cell has a
-//!   loopback network of its own, design D5 of `add-cell-hierarchy`): a
-//!   server thread does `serve PORT N` while the first thread does `ping
-//!   PORT N` (after sleeping an hour with `wait`, until the host wakes it
-//!   or a copy finds its sleep expired; with `yield`, yielding after each
-//!   round trip, where a host may suspend it), then print `paired`;
+//! - `pair PORT N [wait [MS]|spin MS|yield]`: both in one cell, as two
+//!   threads (each cell has a loopback network of its own, design D5 of
+//!   `add-cell-hierarchy`): a server thread does `serve PORT N` while the
+//!   first thread does `ping PORT N` (with `wait`, after sleeping `MS`
+//!   milliseconds, an hour without them, unless the host wakes it or a copy
+//!   finds its sleep expired; with `spin`, after running for `MS`; with
+//!   `yield`, yielding after each round trip, where a host may suspend it),
+//!   then print `paired`;
 //! - `pair PORT twice`: the same, the first thread doing `twice PORT`;
 //! - `sibling PORT`: connect to 127.0.0.1:PORT once, expecting
 //!   `ECONNREFUSED` (another cell's listener is not in this cell's
@@ -28,8 +30,8 @@
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use rhizo_cells::{
-    arg, check, join, local_port, loopback, nr, number, print, read_full, sleep_ns, spawn_thread,
-    syscall, tcp_connect, tcp_listen, tcp_socket, write_all, yield_now,
+    arg, check, join, local_port, loopback, now_ns, nr, number, print, read_full, sleep_ns,
+    spawn_thread, syscall, tcp_connect, tcp_listen, tcp_socket, write_all, yield_now,
 };
 
 const ECONNREFUSED: isize = -111;
@@ -88,8 +90,14 @@ fn pair(port: u16, n: usize, then: Option<&[u8]>, twice_mode: bool) -> i32 {
         spawn_thread(server_thread, 0, top, 0, &SERVER_TID) > 0,
         "clone",
     );
+    if then == Some(b"spin") {
+        let end = now_ns() + arg(5).map_or(0, number) as u64 * 1_000_000;
+        while now_ns() < end {
+            core::hint::spin_loop();
+        }
+    }
     if then == Some(b"wait") {
-        sleep_ns(3_600_000_000_000);
+        sleep_ns(arg(5).map_or(3_600_000, number) as u64 * 1_000_000);
     }
     if twice_mode {
         twice(port);
