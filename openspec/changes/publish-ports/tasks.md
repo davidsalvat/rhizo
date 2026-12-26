@@ -1,0 +1,25 @@
+# Tasks
+
+Order: 1, 2 and 3 are a pull request each, and 3.2 is known before 2 merges.
+1.1 takes control protocol version 16 (reserved). 2.x starts after `reconnect-
+the-server` (#686) is merged: both change `serve.rs`.
+
+## 1. Protocol and kernel
+
+- [ ] 1.1 Protocol version 16 (D4): the frames and their checked decoding. Verify with host tests: round trips, hostile bytes, 16 KiB plus one refused, version 15 read and written as before
+- [ ] 1.2 `rhizo-net`: reset a connection from the kernel's end. Verify with a host test: the cell's end reads `ECONNRESET`, with and without unread bytes
+- [ ] 1.3 `kernel/src/control/publish.rs` (D1, D5, D7, D8): `connect`, `bytes` both ways, windows, the cell's meter and mark, resets when the host's connection changes. Verify with in-kernel tests on both architectures: echo; suspend and resume with bytes on the way; fork; kill; a cell with no room; the 65th connection; a client that reads nothing; a parked cell woken; a late frame of a closed connection
+- [ ] 1.4 Room by cell (D6). Verify in the `control` step: one cell with 64 connections that send without pause beside a watched cell that prints one line: `list` is answered and the line arrives, within the bounds the step has for #670
+- [ ] 1.5 `cell.loopback_rtt_insns` and `cell.syscall_insns` unchanged on both architectures. Verify with CI's counts before and after, in the pull request
+
+## 2. The host
+
+- [ ] 2.1 `Watches`: identifiers skip those in use; `connect` and `bytes` of clients refused, scoped or not. Verify with host tests, one that wraps the counter over an open connection
+- [ ] 2.2 `cli/src/publish.rs` (D2, D3, D5): listen, windows, limits, resets. Verify with host tests against a fake kernel: a busy port starts no cell; a client that goes before naming a cell; a client that reads nothing holds 256 KiB and stops no other; a link lost inside a frame resets
+- [ ] 2.3 `--publish` and `--publish-beyond-this-host` on `run` and `load`, `ps`, the help and the audit records (D2, D3, D8). Verify with host tests of the arguments and refusals, and the `control` step: a page fetched through the port on QEMU and Firecracker, and the refusal without vsock
+
+## 3. Figures and documents
+
+- [ ] 3.1 The metrics of D9, reported and not gated until there are ten runs. Verify with a `bench` run
+- [ ] 3.2 What an upload takes from another cell on one CPU (D6), in the pull request; the reader takes slices if it is more than an equal part
+- [ ] 3.3 README and `docs/security.md`: the port as a way out of the cell, the browser, what is left
