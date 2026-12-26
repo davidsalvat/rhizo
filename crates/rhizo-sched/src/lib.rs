@@ -6,7 +6,11 @@
 //! and how domains and cells share the CPUs by weight, within caps
 //! ([`fair`], design D23 of `add-cell-hierarchy`); and which CPUs each
 //! domain may run on ([`Sets`], design D17 there); and the cells that walks
-//! over a subtree stopped ([`Stopped`], design D3 of `tree-in-parts`).
+//! over a subtree stopped ([`Stopped`], design D3 of `tree-in-parts`); and
+//! how long cells run between two passes of their bytes to the host
+//! ([`Pace`], design D6 of `publish-ports`); and
+//! the CPU time of the cells asked about ([`Counts`], design D2 of
+//! `show-cell-usage`).
 //!
 //! The scheduler never reads a clock and never asks which CPU runs it:
 //! every operation that depends on time takes `now` in nanoseconds, and
@@ -21,19 +25,35 @@ extern crate alloc;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
+mod counts;
 pub mod fair;
 mod gangs;
 mod idle;
+mod pace;
 mod sets;
 mod stopped;
+pub use counts::{Count, Counts, KEEP_NS};
 pub use fair::{Fair, Share};
 pub use gangs::Gangs;
 pub use idle::IdleTimer;
+pub use pace::{ASKS_NS, PASS_NS, Pace, Turn};
 pub use sets::Sets;
 pub use stopped::Stopped;
 
 /// Length of a time slice: how long a cell runs before it is preempted.
 pub const SLICE_NS: u64 = 10_000_000;
+
+/// Most of the time before a slice that counts as part of it: putting the
+/// last cell back and taking the next takes under 5 us on hardware, and what
+/// the host does for itself between two slices must not weigh on a cell
+/// (design D2 of `charge-slices-whole`).
+pub const GAP_NS: u64 = 20_000;
+
+/// When a slice taken at `now` starts for its cell's account, on a CPU where
+/// the last one counted ended at `ended`: there, but at most [`GAP_NS`] ago.
+pub fn slice_start(ended: u64, now: u64) -> u64 {
+    ended.max(now.saturating_sub(GAP_NS)).min(now)
+}
 
 /// What the scheduler knows an entry by: a key unique among its entries
 /// (a cell's identifier), read once as the entry is added and kept next to
@@ -65,6 +85,11 @@ struct Hint {
 /// The first [`Hint::order`] of queued entries, one for each of 64 CPUs;
 /// sleepers are numbered below.
 const QUEUED: u32 = u32::MAX - 63;
+
+/// Bits of [`Scheduler::takers`]: entries share by weight; the CPU time of
+/// some is counted.
+const SHARE: u8 = 1;
+const COUNT: u8 = 2;
 
 /// Where to find an entry by its key without searching (design D2 of
 /// `heap-caches-cell-index`): at the slot of the key's low bits, where the
@@ -206,6 +231,13 @@ pub struct Scheduler<T, F = ()> {
     deadlines: BTreeSet<(u64, u32)>,
     /// How entries share the CPUs (design D23 of `add-cell-hierarchy`).
     share: F,
+    /// Who takes the length of each slice: [`SHARE`] and [`COUNT`], in one
+    /// word so that a slice nobody takes costs one test (design D2 of
+    /// `show-cell-usage`).
+    takers: u8,
+    counts: Option<Counts>,
+    /// Counts that stopped, until the caller frees them.
+    stopped: Option<Counts>,
     /// Which CPUs each entry may run on (design D17 there); `None`: all.
     sets: Option<Sets>,
 }
@@ -234,9 +266,64 @@ impl<T: Keyed> Scheduler<T, Option<Fair>> {
 }
 
 impl<T: Keyed, F: Share> Scheduler<T, F> {
-    /// The weights and caps, to set when the tree changes.
+    /// The weights and caps, to set when the tree changes. Another share
+    /// is put in by [`set_shares`](Self::set_shares).
     pub fn shares(&mut self) -> &mut F {
         &mut self.share
+    }
+
+    /// Entries share the CPUs as `share` says from now on.
+    pub fn set_shares(&mut self, share: F) {
+        self.share = share;
+        self.takers &= !SHARE;
+        self.takers |= if self.share.by_weight() { SHARE } else { 0 };
+    }
+
+    /// Whether [`charge`](Self::charge) has anyone to tell: entries share by
+    /// weight, or the CPU time of some is counted.
+    #[inline(always)]
+    pub fn takes_slices(&self) -> bool {
+        self.takers != 0
+    }
+
+    /// A question at `now` about the CPU time of the entry known by `key`:
+    /// what its slices took since the first one, `None` if this is it. The
+    /// count, of all entries asked about, goes on for [`KEEP_NS`] after the
+    /// last question.
+    pub fn count(&mut self, key: u32, now: u64) -> Option<Count> {
+        self.stop_counts(now);
+        self.takers |= COUNT;
+        let counts = self.counts.get_or_insert_with(|| Counts::new(now));
+        counts.ask(key, now)
+    }
+
+    /// The entry known by `key` ended: takes its count out.
+    pub fn uncount(&mut self, key: u32) -> Option<Count> {
+        self.counts.as_mut()?.remove(key)
+    }
+
+    /// Counts that stopped, for the caller to free where it holds no lock.
+    pub fn stopped_counts(&mut self) -> Option<Counts> {
+        self.stopped.take()
+    }
+
+    /// Moves the counts aside if nobody asked for long, and the last ones
+    /// are gone.
+    fn stop_counts(&mut self, now: u64) {
+        if self.stopped.is_none() && self.counts.as_ref().is_some_and(|c| c.is_over(now)) {
+            self.stopped = self.counts.take();
+            self.takers &= !COUNT;
+        }
+    }
+
+    /// Counts the slice of `ns` the entry known by `key` ran until `now`.
+    #[cold]
+    #[inline(never)]
+    fn count_slice(&mut self, key: u32, ns: u64, now: u64) {
+        self.stop_counts(now);
+        if let Some(counts) = &mut self.counts {
+            counts.add(key, ns);
+        }
     }
 
     /// Charges `ns` of CPU time on `cpu`, ending at `now`, to the entry
@@ -245,6 +332,13 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// period ends, the ones in queues at once and this one when it is put
     /// back.
     pub fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
+        if self.takers & COUNT != 0 {
+            self.count_slice(key, ns, now);
+        }
+        self.charge_share(cpu, key, ns, now);
+    }
+
+    fn charge_share(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         self.refresh();
         if self.share.charge(cpu, key, ns, now) {
             while let Some(node) = self.share.spent() {
@@ -329,6 +423,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
 
     fn with(cpus: usize) -> Self {
         let cpus = cpus.max(1);
+        let share = F::new(cpus);
         Self {
             queues: (0..cpus).map(|_| VecDeque::new()).collect(),
             arrivals: 0,
@@ -338,7 +433,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             hints: Hints::default(),
             waiting: BTreeMap::new(),
             deadlines: BTreeSet::new(),
-            share: F::new(cpus),
+            takers: if share.by_weight() { SHARE } else { 0 },
+            share,
+            counts: None,
+            stopped: None,
             sets: None,
         }
     }
@@ -532,8 +630,9 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     }
 
     /// [`requeue`](Self::requeue) after [`charge`](Self::charge): the slice
-    /// `entry` just ran, whose length and end `slice` gives, asked only
-    /// while entries share by weight. One test of how they share for both.
+    /// `entry` just ran, whose length and end `slice` gives, asked
+    /// only if somebody takes it ([`takes_slices`](Self::takes_slices)).
+    /// One test of how they share for both.
     pub fn requeue_charged(
         &mut self,
         cpu: usize,
@@ -541,7 +640,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         slice: impl FnOnce() -> (u64, u64),
     ) -> usize {
         let key = entry.key();
-        if self.share.by_weight() {
+        debug_assert_eq!(self.takers & SHARE != 0, self.share.by_weight());
+        if self.takers != 0 {
             return self.requeue_by_weight(cpu, key, entry, slice());
         }
         let to = self.back_to(cpu, key);
@@ -549,8 +649,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         to
     }
 
-    /// [`requeue_charged`](Self::requeue_charged) while entries share by
-    /// weight: charged and queued in one call to the share when no cap
+    /// [`requeue_charged`](Self::requeue_charged) while somebody takes the
+    /// slices: charged and queued in one call to the share when no cap
     /// counts the entry.
     #[inline(never)]
     fn requeue_by_weight(
@@ -560,13 +660,21 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         entry: T,
         (ns, now): (u64, u64),
     ) -> usize {
+        if self.takers & COUNT != 0 {
+            self.count_slice(key, ns, now);
+            if !self.share.by_weight() {
+                let to = self.back_to(cpu, key);
+                self.queue(to, key, entry);
+                return to;
+            }
+        }
         self.refresh();
         let to = self.back_to(cpu, key);
         if self.share.charge_queued(cpu, to, key, ns, self.arrivals) {
             self.queue(to, key, entry);
             return to;
         }
-        self.charge(cpu, key, ns, now);
+        self.charge_share(cpu, key, ns, now);
         let to = self.back_to(cpu, key);
         self.enqueue(to, key, entry);
         to
@@ -611,6 +719,16 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             self.compact();
         }
         let at = self.sleeping.partition_point(|e| e.0 <= wake_at);
+        // A hole right before its place, as an entry taken out and put back
+        // at once leaves: it fills it, behind every sleeper that wakes at
+        // that time, with nothing to shift.
+        if let Some(e) = at.checked_sub(1).and_then(|i| self.sleeping.get_mut(i))
+            && e.3.is_none()
+        {
+            (e.0, e.2, e.3) = (wake_at, key, Some(entry));
+            self.holes -= 1;
+            return self.hints.set(key, wake_at, e.1);
+        }
         let order = self.order;
         self.sleeping.insert(at, (wake_at, order, key, Some(entry)));
         self.order = order + 1;
@@ -874,6 +992,28 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
     }
 
+    /// Whether an entry `cpu` may take is queued.
+    pub fn is_wanted(&self, cpu: usize) -> bool {
+        let class = self.peers(cpu);
+        let queues = self.queues.iter().enumerate();
+        queues
+            .filter(|(c, _)| class & 1 << c != 0)
+            .any(|(_, q)| !q.is_empty())
+    }
+
+    /// How many times an entry joined a queue: between two reads, how many
+    /// did.
+    pub fn arrivals(&self) -> u64 {
+        self.arrivals
+    }
+
+    /// Whether an entry is queued anywhere: [`runnable`](Self::runnable) is
+    /// not 0, found at the first queue that holds one.
+    #[inline]
+    pub fn has_runnable(&self) -> bool {
+        self.queues.iter().any(|q| !q.is_empty())
+    }
+
     /// Number of runnable entries, in every queue.
     pub fn runnable(&self) -> usize {
         self.queues.iter().map(VecDeque::len).sum()
@@ -980,6 +1120,13 @@ pub struct TagPool {
 }
 
 impl TagPool {
+    /// No tags: every cell gets 0.
+    pub const NONE: Self = Self {
+        used: Vec::new(),
+        max: 0,
+        next: 1,
+    };
+
     /// Tags `1..=max` (`max` = 0: no tags, every cell gets 0).
     pub fn new(max: u16) -> Self {
         Self {
@@ -1025,6 +1172,20 @@ impl TagPool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Design D2 of `charge-slices-whole`: slices taken one after another on
+    /// a CPU leave nothing between them uncounted, a long gap weighs at most
+    /// `GAP_NS` on the slice after it, and none starts after it was taken.
+    #[test]
+    fn a_slice_starts_where_the_last_one_ended() {
+        let now = 1_000_000;
+        assert_eq!(slice_start(now - 700, now), now - 700);
+        assert_eq!(slice_start(now - GAP_NS, now), now - GAP_NS);
+        assert_eq!(slice_start(now - GAP_NS - 1, now), now - GAP_NS);
+        assert_eq!(slice_start(3, now), now - GAP_NS);
+        assert_eq!(slice_start(now + 5, now), now);
+        assert_eq!(slice_start(3, 10), 3, "soon after boot");
+    }
 
     impl Keyed for usize {
         fn key(&self) -> u32 {
@@ -1367,6 +1528,7 @@ mod tests {
                 match op {
                     Op::Take(c) if c < cpus && running[c].is_none() => {
                         let due = s.next_wake().is_some_and(|t| t <= now);
+                        prop_assert_eq!(s.has_runnable(), s.runnable() > 0);
                         let work = s.runnable() > 0 || due;
                         running[c] = s.next(c, now);
                         prop_assert_eq!(running[c].is_some(), work);
@@ -1831,7 +1993,8 @@ mod tests {
             Some(3),
             "next fit: the search goes on after the last tag handed out"
         );
-        assert_eq!(TagPool::new(0).alloc(), None, "no tags at all");
+        let mut none = TagPool::NONE;
+        assert_eq!(none.alloc(), None, "no tags at all");
     }
 
     #[test]
@@ -1956,24 +2119,38 @@ mod tests {
         /// Sleepers removed in any order, from the middle too, leave the
         /// others in their order: they wake by time, equal times in the
         /// order they went to sleep, and the count and the next wake agree
-        /// throughout (design D3 of `tree-in-parts`).
+        /// throughout (design D3 of `tree-in-parts`). Some are put back at
+        /// once at their time, as a cell taken out and put back is: each
+        /// then wakes behind the others of its time, as a sleeper that
+        /// came last. Checked against a plain sorted list.
         #[test]
         fn removed_sleepers_leave_the_others_in_order(
             wakes in proptest::collection::vec(0u64..8, 1..300),
-            gone in proptest::collection::vec(any::<prop::sample::Index>(), 0..300),
+            gone in proptest::collection::vec((any::<prop::sample::Index>(), any::<bool>()), 0..300),
             later in proptest::collection::vec(0u64..8, 0..20),
         ) {
             let mut s = Scheduler::new(1);
             for (id, &t) in wakes.iter().enumerate() {
                 s.sleep(id as u32, t);
             }
-            let mut model: Vec<(u64, usize)> = wakes.iter().copied().zip(0..).collect();
-            for g in gone {
+            // (wake time, when it went to sleep, id), in waking order.
+            let mut model: Vec<(u64, usize, usize)> =
+                wakes.iter().enumerate().map(|(id, &t)| (t, id, id)).collect();
+            model.sort();
+            let mut slept = wakes.len();
+            for (g, back) in gone {
                 if model.is_empty() {
                     break;
                 }
-                let (t, id) = model.remove(g.index(model.len()));
+                let (t, _, id) = model.remove(g.index(model.len()));
                 prop_assert_eq!(s.remove(id as u32), Some((id as u32, Some(t))));
+                if back {
+                    s.sleep(id as u32, t);
+                    let at = model.partition_point(|e| e.0 <= t);
+                    model.insert(at, (t, slept, id));
+                    slept += 1;
+                    prop_assert_eq!(s.find(id as u32), Some(&(id as u32)));
+                }
                 prop_assert_eq!(s.len(), model.len());
                 prop_assert_eq!(s.next_wake(), model.iter().map(|e| e.0).min());
             }
@@ -1981,7 +2158,8 @@ mod tests {
             for (i, &t) in later.iter().enumerate() {
                 let id = wakes.len() + i;
                 s.sleep(id as u32, t);
-                model.push((t, id));
+                model.push((t, slept, id));
+                slept += 1;
             }
             model.sort();
             let mut woke = Vec::new();
@@ -1990,9 +2168,9 @@ mod tests {
                     woke.push((now, id as usize));
                 }
             }
-            let want: Vec<usize> = model.iter().map(|e| e.1).collect();
+            let want: Vec<usize> = model.iter().map(|e| e.2).collect();
             prop_assert_eq!(woke.iter().map(|e| e.1).collect::<Vec<_>>(), want);
-            prop_assert!(woke.iter().all(|&(now, id)| model.iter().any(|e| e.1 == id && e.0 == now)));
+            prop_assert!(woke.iter().all(|&(now, id)| model.iter().any(|e| e.2 == id && e.0 == now)));
             prop_assert!(s.is_empty());
         }
 

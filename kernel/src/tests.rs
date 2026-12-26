@@ -33,12 +33,14 @@ mod cpython;
 mod density;
 mod disk;
 mod dynamic;
+mod exec;
 mod files;
 mod fork;
 mod handles;
 mod hierarchy;
 mod hostile;
 mod images;
+mod inbound;
 mod isolation;
 mod jit;
 mod leaks;
@@ -84,6 +86,7 @@ const AREAS: &[&[TestCase]] = &[
     stack::ALL,
     libc::ALL,
     cpu::ALL,
+    exec::ALL,
     files::ALL,
     disk::ALL,
     volumes::ALL,
@@ -104,6 +107,7 @@ const AREAS: &[&[TestCase]] = &[
     budgets::ALL,
     micropython::ALL,
     net::ALL,
+    inbound::ALL,
     cpython::ALL,
     dynamic::ALL,
     wasm::ALL,

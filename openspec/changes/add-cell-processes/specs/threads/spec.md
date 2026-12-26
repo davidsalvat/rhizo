@@ -9,7 +9,7 @@ shares memory without `CLONE_VFORK` or `CLONE_THREAD`. Flags of neither
 a thread nor a process (spec `linux-abi`), a `clone3` size below 64
 bytes or unsupported nonzero `clone3` fields SHALL return `-EINVAL`; an
 unmapped `clone3` argument block `-EFAULT`; no room for one more thread
-`-EAGAIN`.
+or process `-EAGAIN`.
 
 #### Scenario: Process clone
 - **WHEN** a cell not allowed processes calls `clone` without `CLONE_VM`

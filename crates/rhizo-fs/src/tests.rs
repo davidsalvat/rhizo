@@ -2,7 +2,7 @@ use super::*;
 use proptest::prelude::*;
 use std::collections::BTreeMap as Map;
 
-const RW: OpenFlags = OpenFlags {
+pub(crate) const RW: OpenFlags = OpenFlags {
     read: true,
     write: true,
     create: true,
@@ -11,7 +11,7 @@ const RW: OpenFlags = OpenFlags {
     append: false,
     directory: false,
 };
-const RDONLY: OpenFlags = OpenFlags {
+pub(crate) const RDONLY: OpenFlags = OpenFlags {
     read: true,
     write: false,
     create: false,
@@ -21,7 +21,7 @@ const RDONLY: OpenFlags = OpenFlags {
     directory: false,
 };
 
-fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
     let fd = fs.open(None, path, RDONLY, 0)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 1000];
@@ -36,7 +36,7 @@ fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
     let dir = OpenFlags {
         directory: true,
         ..RDONLY
@@ -52,32 +52,27 @@ fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// A page's name knows whether anything still holds its block, and holds
-/// none itself: once the files dropped it, nothing has those bytes. The key
-/// stays taken: the file's new block has another.
+/// A page's name keeps its key taken without holding its bytes: whatever
+/// the files write next, no block of theirs has that key.
 #[test]
-fn a_page_knows_whether_its_block_is_held_elsewhere() {
+fn a_page_name_keeps_the_key_taken() {
     let mut fs = Fs::new();
     fs.put_file(b"/f", &[1u8; 100]).unwrap();
     let (ino, _) = fs.file_at(b"/f").unwrap();
     let page = fs.page(ino, 0).unwrap();
-    let (key, name) = (page.key(), page.name().unwrap());
+    let (key, _name) = (page.key(), page.name().unwrap());
     drop(page);
-    assert!(name.is_held(), "the file holds it");
     let fork = fs.clone();
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     fs.write(fd, b"!", Some(0)).unwrap();
-    assert!(name.is_held(), "the fork still holds it");
     drop(fork);
-    assert!(!name.is_held(), "written over in the only file");
     assert_ne!(fs.page(ino, 0).unwrap().key(), key);
     // Changed by the only file that holds it, with only the name left.
-    let (key, name) = {
+    let (key, _name) = {
         let page = fs.page(ino, 0).unwrap();
         (page.key(), page.name().unwrap())
     };
     fs.write(fd, b"?", Some(0)).unwrap();
-    assert!(!name.is_held(), "nothing kept the old bytes");
     let page = fs.page(ino, 0).unwrap();
     assert_ne!(page.key(), key, "other bytes, another key");
     assert_eq!(page.bytes()[..2], [b'?', 1]);
@@ -337,7 +332,7 @@ fn unnamed_data_reads_back_and_goes_on_close() {
     assert_eq!(buf[..8], 7u64.to_le_bytes());
     assert_eq!(fs.read(fd, &mut buf, None), Ok(0));
     assert_eq!(fs.write(fd, b"x", Some(0)), Err(Error::BadFd));
-    assert_eq!(names(&mut fs, b"/"), [b".".to_vec(), b"..".to_vec()]);
+    assert_eq!(names(&mut fs, b"/"), [&b"."[..], b"..", b"dev"]);
     fs.close(fd).unwrap();
     assert_eq!(fs.data_bytes(), 0);
 }
@@ -467,7 +462,7 @@ fn rename_replaces_and_refuses_cycles() {
     fs.rename(None, b"/d/e", None, b"/e").unwrap();
     fs.chdir(b"/e").unwrap();
     assert_eq!(fs.getcwd(), b"/e");
-    assert_eq!(fs.stat(None, b"..").unwrap().links, 4);
+    assert_eq!(fs.stat(None, b"..").unwrap().links, 5);
 }
 
 #[test]
@@ -804,7 +799,7 @@ proptest! {
             let mut holes = 0;
             for name in self::names(&mut fs, b"/dir").into_iter().skip(2) {
                 let fd = fs.open(None, &[b"/dir/", &name[..]].concat(), RDONLY, 0).unwrap();
-                let cost: Vec<u64> = (0..8).map(|b| fs.write_cost(fd, b * BLOCK as u64)).collect();
+                let cost: Vec<u64> = (0..8).map(|b| fs.write_cost(fd, b * BLOCK as u64).0).collect();
                 let end = cost.iter().rposition(|&c| c == 0).unwrap_or(0);
                 holes += cost[..end].iter().filter(|&&c| c > 0).count() as u64;
                 fs.close(fd).unwrap();
@@ -1093,17 +1088,17 @@ fn metered_holes() {
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     let (named, block) = (fs.charged(), BLOCK as u64);
     let last = DATA_MAX / block - 1;
-    assert_eq!(fs.write_cost(fd, DATA_MAX - 1), block + last * HOLE_COST);
+    assert_eq!(fs.write_cost(fd, DATA_MAX - 1).0, block + last * HOLE_COST);
     assert_eq!(fs.write(fd, b"x", Some(DATA_MAX - 1)), Ok(1));
     assert_eq!(fs.charged(), named + block + last * HOLE_COST);
     assert!(last * HOLE_COST >= 512 << 10, "what the list takes");
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     assert_eq!(Fs::decode(&bytes).unwrap().charged(), fs.charged());
-    assert_eq!(fs.write_cost(fd, 0), block, "a hole filled");
+    assert_eq!(fs.write_cost(fd, 0).0, block, "a hole filled");
     assert_eq!(fs.write(fd, b"x", Some(0)), Ok(1));
     assert_eq!(fs.charged(), named + 2 * block + (last - 1) * HOLE_COST);
-    assert_eq!(fs.write_cost(fd, 1), 0, "a block it has");
+    assert_eq!(fs.write_cost(fd, 1).0, 0, "a block it has");
     // A write refused half way leaves nothing counted.
     fs.truncate(fd, 1).unwrap();
     assert_eq!(fs.charged(), named + block);

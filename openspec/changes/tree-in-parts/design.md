@@ -20,8 +20,9 @@ this happens in one hold.
 | one move of a single cell | about 27 k instructions (`crowded_move`, CI) |
 | a cell with 65,000 cascading descendants exits | 185 to 194 ms of ends, in one hold (task 1.0) |
 | a cell with 1,024 single-cell `promote` children exits | 2.7 to 3.0 ms (task 1.0) |
-| a cell whose one `promote` child has 65,023 below exits | 5.1 to 5.2 s, in one hold (task 1.0) |
-| a cell with 64 `promote` children of 1,015 cells each exits | 5.0 s, in one hold (task 1.0) |
+| a cell whose one `promote` child has 65,023 below exits, every promoted cell ended for want of memory to unshare (D21) | 4.9 to 5.5 s, in one hold (task 1.0) |
+| the same, every promoted cell kept | 49 to 54 ms at 8,129 cells, 5.3 to 6.3 ms at 1,000; about 0.45 s at 65,024, extrapolated (task 1.0) |
+| a cell with 64 `promote` children of 1,015 cells each exits, every promoted cell ended | 5.0 s, in one hold (task 1.0) |
 
 Task 1.0 measured these on main (run 51889348435: x86_64,
 `qemu-microvm` with `-m 8192M`, an EPYC 9V74 runner, two rounds; the
@@ -30,9 +31,37 @@ allow at that depth: 64 children of one cell, each with 1,015 leaves,
 65,024 cells in all (`CHILDREN_MAX` is 1,024). Building it takes about
 800 s, 12 ms a cell; that is the probe's own cost (each cell is forked
 and run into its sleep through the host), and it is not counted in any
-figure. A promotion costs about 76 to 79 µs a cell of the promoted subtree:
-it is the promotion of a large subtree, not the number of children,
-that holds the CPU for seconds.
+figure.
+
+**What the promotions measured.** The first figures (run 51889348435)
+were taken as the cost of keeping a promoted subtree, about 76 to 79 µs
+a cell. They were not: the probe's template was not published and its
+cells had 28 KiB each, so not one promoted cell could take private
+copies of what it shared (D21), and each one ended. Counted since (runs
+51904625788 and 51910917876 on a Xeon 6975P-C, 51921514029 on an EPYC
+9V74; the handles' check refused none, `unshare` refused all), the 5 s
+is the host held while it ended 65,025 promoted cells one by one, each
+in its own turn of `settle`'s loop:
+
+| Part of that end, 65,025 cells (EPYC 9V74) | Time | A cell, at 1,000 and at 65,025 |
+|---|---|---|
+| the promotion's own step: unshares tried, syncs, requeues | about 0.45 s | flat |
+| `Tree::end` of each ended cell | 1.5 s | 1.6 µs, 23 µs: each removal moves the node vector |
+| `sync_up` of its parent | 1.6 s | 1.8 µs, 24 µs: `Scheduler::find_mut` scans every sleeper on a miss (#532) |
+| the rest of that cell's turn | 1.3 s | grows; not placed yet |
+| `retain` of the pending ends | 0.6 ms | not the cause |
+
+Both cases are real, and both are bounded by D2 and D6: cells kept
+(published template, or room for the copies) and cells ended for want
+of memory. With room (256 KiB a cell) every cell is kept: 4.6 µs a cell
+to unshare, 0.3 µs to sync, 0.5 to 1.1 µs for `public_frames` (it grows
+with the published template, not with the tree), about 6 µs a cell in
+all. The one step that grows with the subtree is the tree's: one
+`Tree::end` promoting one child with 65,023 below takes 51 ms on the
+host (`rhizo-cap`, release), of which 18 ms is `subtree` of the
+promoted child, 9 ms the narrowing of its cells' policies and 22 ms
+their depth, domain and numbers; the cells that end with it take 2 ms.
+D2 takes all of that out of the step.
 
 There are three kinds of walk:
 
@@ -109,28 +138,76 @@ walk keeps only `cursor`, the next node to act on, and `top`.
 
 | `c` | kill | suspend | end |
 |---|---|---|---|
-| live cell | end it, remove its node | suspend it, keep its node | end it, remove its node |
-| dead node | remove it | apply its children's policies (below), then remove it | remove it |
+| live cell | end it, remove its node | suspend it, keep its node | end it, keep its node dead |
+| dead node | remove it | apply its children's policies (below), then remove it | the top: remove it (below); any other: pass |
 
-**Promotion in an end walk.** An end walk decides on the way down. A
-child with the policy `promote`, whose parent is ending, is promoted
-instead of descended into:
+An end walk does not go into a `promote` child, live or dead: its
+subtree is promoted whole.
 
-- The tree move is one step. It is rhizo-cap's `make`, linear in the
-  child's subtree: the same cost as today's promotion, and measured in
-  task 1.0.
-- The cells of the promoted subtree stay under the walk's mark: the
-  promoted child carries the mark until the walk has synced and
-  unshared each of its cells. The walk does that with a second cursor
-  over the promoted subtree, one cell per step, counted in the part like
-  any other cell.
-- Then it puts those cells back (D4) and clears the child's mark.
-- No subtree's promotion is therefore one hold any more.
-- Today, a promoted subtree is moved and unshared in one hold: 5.1 to
-  5.2 s for one child with 65,023 cells below (task 1.0). Many small
-  promotions cost little (1,024 single-cell children: about 3 ms, as a
-  cell has at most `CHILDREN_MAX` children), so the second cursor is
-  what bounds a promotion: it is kept.
+**Promotion in an end walk (decided by the coordinator).** Promotion
+is not split by child. A promoted cell's weight is its part of every
+sibling's along its path (`Tree::part`), and caps, room and `unfit` are
+decided for all the children promoted together: a walk that removed
+cascade siblings first would give other shares. So an end walk ends its
+cascade cells and keeps their nodes dead, with their charges and what
+they set aside (`End::aside`), and its last act removes its top: one
+`Tree::end` over the same nodes, which gives today's tree and today's
+`Ended` by construction. That step:
+
+- **does at once only what needs every node or can refuse**: who goes,
+  who is promoted, weights, caps and what is unfit, each promoted top
+  unlinked and linked, its domain opened, its charges taken, and the
+  numbers of its subtree reserved (a first pid and a count, so that no
+  `join` can fail later). Nothing that can refuse or widen comes later.
+- **leaves to the promoted subtree's own walk** what is fixed by then
+  and per cell: the depth shift, the domain and the number of each cell,
+  and the narrowing of each one's policy. A pending record on the
+  promoted top holds them, so the step grows with the tops, not with
+  their subtrees. `subtree` of the promoted child (18 ms of the 51) is
+  not taken there either: the second walk goes over it.
+- **seals and marks each promoted top**: the top of the walk that goes
+  on over its subtree, one cell per step, counted in the part like any
+  other cell. That walk applies the pending record to each cell, syncs
+  and unshares it, and ends a cell that cannot take its copies, with
+  those under it, as `unshare` failing does today; the same for a cell
+  found unfit there. Each dead node that moved with the subtree (a cell
+  that died there under the seal) keeps its charges until that walk
+  comes to it and ends what is below it. Then it puts the cells back
+  (D4) and clears the mark.
+
+**What lags, and its one reader.** Until its walk passes, the depth,
+domain, number and policy of a cell under a pending top are read
+through one function that applies the record (at most 16 steps up). The
+raw fields are private to `rhizo-cap`, so a new reader cannot read them
+wrong. Every reader from outside the sealed subtree either goes through
+that function or is refused with `Closing`: `ps`, grants and the
+exposure check with a cell in it as target, signals and notices to it,
+the card's egress check and frames for its connections, the
+accelerator's domain, the charges of its suspended cells, audit
+records. For a policy, the stricter of old and new holds while it lags.
+An `end`, `promote` or `reparent` that meets a pending top is refused
+with `Closing`, as for an open walk, and never forgotten. The property
+test checks, at every part and for every cell, that the function's
+answer is what one `Tree::end` gives at once, and at the end the fields
+themselves.
+
+**How long promoted cells stand still.** They are stopped from their
+parent's walk's mark until their own walk passes them: the ends of the
+cascade below their parent first, then their turn. At 65,000 cells that
+is about 127 parts, about 0.33 s on CI (D5); they do not run meanwhile,
+so nothing is refused to them. An in-kernel test checks that a promoted
+child runs again after its parent's end and has lost no wake that came
+meanwhile.
+
+**What stays charged meanwhile.** The frames of the cells the walk ends
+are free at once. Their budgets go back to the parent only when the top
+is removed: for up to that third of a second, a sibling of the top, or
+its parent, may be refused a budget, with the same `EAGAIN` or `EDQUOT`
+as for a full budget today.
+
+**Ended or kept, the part's bound holds.** A part ends when its time is
+up whether its cells were kept or ended for want of memory, so the 5 s
+measured with every cell ended is bounded as well as the kept case.
 
 **Dead nodes in a suspend walk.** When the cursor comes to a dead node
 `d`, every cell under it is already suspended (post-order). Its

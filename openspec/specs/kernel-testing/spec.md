@@ -42,8 +42,10 @@ VM with a status that tells the host whether all tests passed.
 
 ### Requirement: Hung test runs are terminated
 The in-kernel test command SHALL stop a test VM that prints nothing for a
-configured time limit and report the run as failed; a run that keeps
-printing progress is not stopped however long it takes.
+configured time limit, and one that still runs after 20 times that limit in
+all (10 minutes by default), whatever it prints. It SHALL report the run as
+failed, say which of the two limits ended it, and show the console output. A
+VM under a debugger, and one that runs no tests, has no limit in all.
 
 #### Scenario: Kernel hangs during tests
 - **WHEN** a test VM produces no output and no exit status for the time limit
@@ -51,8 +53,13 @@ printing progress is not stopped however long it takes.
 - **AND** the command reports a timeout and exits with a non-zero status
 
 #### Scenario: Long suite
-- **WHEN** a test VM keeps printing test results for longer than the time limit in total
+- **WHEN** a test VM keeps printing test results for longer than the limit on silence, and ends within the limit in all
 - **THEN** it is not stopped
+
+#### Scenario: A hang that goes on printing
+- **WHEN** a test VM still prints when the limit in all has passed
+- **THEN** the VM is terminated
+- **AND** the command names that limit, shows the console output and exits with a non-zero status
 
 ### Requirement: Single developer entry point
 The repository SHALL provide one documented command each to build the kernel,

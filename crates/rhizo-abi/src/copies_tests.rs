@@ -109,7 +109,7 @@ fn no_call_copies_shared_tables_without_memory() {
 #[test]
 fn calls_on_shared_files_are_refused_and_then_work() {
     // Name, number, arguments, and what it returns with memory.
-    let calls: [(&str, u64, &[u64], i64); 14] = [
+    let calls: [(&str, u64, &[u64], i64); 15] = [
         ("openat", 56, &[AT_FDCWD, A, 0o102], 9),
         ("mkdirat", 34, &[AT_FDCWD, A, 0], 0),
         ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
@@ -123,6 +123,7 @@ fn calls_on_shared_files_are_refused_and_then_work() {
         ("epoll_pwait", 22, &[EPOLL, DATA, 4, 0, 0], 1),
         ("close of a pipe's end", 57, &[PIPE_R], 0),
         ("close of a watched event", 57, &[EVENT], 0),
+        ("close_range", 436, &[PIPE_R, EVENT, 0], 0),
         (
             "dup3 over a pipe's end",
             24,
@@ -167,6 +168,84 @@ fn calls_on_shared_files_are_refused_and_then_work() {
     }
 }
 
+/// A volume's lock.
+struct Locked(std::sync::Mutex<rhizo_fs::Tree>);
+
+impl rhizo_fs::Lock for Locked {
+    fn with(&self, f: &mut dyn FnMut(&mut rhizo_fs::Tables)) {
+        f(self.0.lock().unwrap().tables());
+    }
+    fn tree(&self, f: &mut dyn FnMut(&mut rhizo_fs::Tree)) -> bool {
+        f(&mut self.0.lock().unwrap());
+        true
+    }
+    fn copy(&self) -> Option<Box<dyn rhizo_fs::Lock>> {
+        let tree = self.0.lock().unwrap().copy();
+        Some(Box::new(Locked(tree.into())))
+    }
+}
+
+/// The same for the files of a view the cell owned and keeps, whose tree its
+/// copies share too: calls that read them need no memory; each that changes
+/// them is refused for the tree, then for what is in it, and works with
+/// memory.
+#[test]
+fn calls_on_a_kept_volume_are_refused_and_then_work() {
+    let calls: [(&str, u64, &[u64], i64); 8] = [
+        ("openat", 56, &[AT_FDCWD, A, 0o102], 9),
+        ("mkdirat", 34, &[AT_FDCWD, A, 0], 0),
+        ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
+        ("renameat2", 276, &[AT_FDCWD, B, AT_FDCWD, A, 0], 0),
+        ("chdir", 49, &[B], 0),
+        ("write", 64, &[FILE, DATA, 100], 100),
+        ("pwrite64", 68, &[FILE, DATA, 100, 30_000], 100),
+        ("ftruncate", 46, &[FILE, 10_000], 0),
+    ];
+    for (what, nr, args, works) in calls {
+        let mut w = world(Arch::Aarch64);
+        w.fs.rename(None, b"/f", None, b"/d/f").unwrap();
+        for fd in [FILE, DIR] {
+            w.fs.close(fd as u32).unwrap();
+        }
+        let volume =
+            w.fs.share(b"/d", |t| Box::new(Locked(rhizo_fs::Tree::new(t).into())))
+                .unwrap();
+        let rw = OpenFlags {
+            read: true,
+            write: true,
+            ..OpenFlags::default()
+        };
+        let open = |fs: &mut rhizo_fs::Fs| fs.open(None, b"/d/f", rw, 2).map(u64::from);
+        assert_eq!(open(&mut w.fs), Ok(FILE));
+        assert_eq!(open(&mut w.fs), Ok(DIR));
+        drop(w.fs.keep_own(&volume, &mut None).unwrap());
+        drop(volume);
+        let source = w.fs.clone();
+        let kept = encoded(&source);
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        let (before, counted) = (encoded(&w.fs), w.frames.kernel);
+
+        let refused = match what {
+            "write" | "pwrite64" | "ftruncate" => -28, // ENOSPC
+            _ => -ENOMEM,
+        };
+        // The tree is over 1000 bytes, its directory over the rest.
+        w.services.room = Some(1000);
+        assert_eq!(w.call(63, &[FILE, DATA + 0x400, 100]).0, 100, "read");
+        assert_eq!(w.call(79, &[AT_FDCWD, B, DATA + 0x400, 0]).0, 0, "fstatat");
+        assert_eq!(w.call(62, &[FILE, 0, 0]).0, 0, "lseek");
+        assert_eq!(w.call(nr, args).0, refused, "{what}");
+        assert_eq!(w.services.aside, None, "{what}: refused, memory kept");
+        assert_eq!(encoded(&w.fs), before, "{what} changed something");
+        assert_eq!(w.frames.kernel, counted, "{what}: counted, and refused");
+
+        w.services.room = None;
+        assert_eq!(w.call(nr, args).0, works, "{what}: with memory");
+        assert_eq!(w.services.aside, None, "{what}: memory still set aside");
+        assert_eq!(encoded(&source), kept, "{what} changed the source");
+    }
+}
+
 /// A write with room for its bytes and not for the copy of the file's block
 /// list fails as one without room for a block does.
 #[test]
@@ -176,7 +255,7 @@ fn a_write_without_memory_for_the_block_list_is_refused() {
     assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
     w.services.room = Some(1);
     assert_eq!(w.call(64, &[FILE, DATA, 1]).0, -28, "ENOSPC");
-    w.services.room = Some(1000);
+    w.services.room = Some(files::FILE_BLOCK + 1000);
     assert_eq!(w.call(64, &[FILE, DATA, 1]).0, 1);
 }
 
@@ -200,6 +279,36 @@ fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
         assert_eq!(got == 0, works, "{limit:?}: {got}");
         assert_eq!(w.services.aside, None);
     }
+}
+
+/// So it does in a directory whose few names, or none, do not pay for its
+/// copy: the room its limit leaves does. Also once it was copied itself.
+#[test]
+fn a_reserved_cell_changes_a_small_directory_when_the_kernel_is_short() {
+    for name in [&b"/small"[..], b"/empty"] {
+        for (limit, works) in [(Some((0, 1024)), true), (Some((0, 0)), false)] {
+            let mut w = world(Arch::Aarch64);
+            w.fs.mkdir(None, b"/small").unwrap();
+            w.fs.put_file(b"/small/a", b"").unwrap();
+            w.fs.mkdir(None, b"/empty").unwrap();
+            let copy = w.fs.clone();
+            let _source = core::mem::replace(&mut w.fs, copy);
+            w.poke(A, &[name, b"/new\0"].concat());
+            w.services.room = Some(0);
+            w.frames.metered = limit;
+            w.frames.kernel_limit = limit.map_or(u64::MAX, |(_, frames)| frames * FRAME_SIZE);
+            let got = w.call(34, &[AT_FDCWD, A, 0o700]).0;
+            assert_eq!(got == 0, works, "{limit:?}: {got}");
+            assert_eq!(w.services.aside, None);
+        }
+    }
+    let mut w = world(Arch::Aarch64);
+    w.fs.mkdir(None, b"/empty").unwrap();
+    let _copy = w.fs.clone();
+    w.poke(A, b"/empty/new\0");
+    w.services.room = Some(0);
+    w.frames.metered = Some((0, 1024));
+    assert_eq!(w.call(34, &[AT_FDCWD, A, 0o700]).0, 0, "a source");
 }
 
 /// The block list of a cell's own long file grows within what its memory
@@ -244,22 +353,104 @@ fn a_reserved_cell_asks_the_kernel_for_a_shared_list() {
 }
 
 /// A cell without a memory limit is refused the tables it shares with a copy
-/// by what it would hold with their names (design D2 of
+/// by what it copied with them, not by what it holds (design D3 of
 /// `finite-default-limits`), to the frame; one with a limit is not.
 #[test]
-fn a_copy_of_tables_asks_what_the_cell_would_hold() {
+fn a_copy_of_tables_asks_what_the_cell_copied() {
     let no_limit = Quota::NONE.frames();
     for (limit, more, want) in [(no_limit, 0, 0), (no_limit, 1, -ENOMEM), (1 << 20, 1, 0)] {
         let mut w = world(Arch::Aarch64);
         let source = w.fs.clone();
-        let (_, names) = w.fs.own_cost();
-        let used = 500;
-        w.frames.metered = Some((used + more, limit));
-        w.services.most = Some(used + names.div_ceil(FRAME_SIZE));
+        let (bytes, _) = w.fs.own_cost();
+        w.frames.metered = Some((1 << 19, limit));
+        w.frames.copied = 500 + more;
+        let copied = 500 + bytes.div_ceil(FRAME_SIZE);
+        w.services.most = Some(copied + copied / 2);
         // Close: changes the tables and asks for nothing else.
         assert_eq!(w.call(57, &[FILE]).0, want, "{limit} {more}");
         assert_eq!(w.fs.shares_with(&source), want != 0);
         assert_eq!(w.services.aside, None, "nothing kept");
+    }
+}
+
+/// Design D3 of `finite-default-limits`: a cell without a memory limit is
+/// asked for a block that it copies, by all it copied, and counts it; it is
+/// credited for the file data it drops only if no other cell holds it. With
+/// a limit, as before.
+#[test]
+fn shared_file_data_counts_when_copied_and_not_when_dropped() {
+    const BLOCK: u64 = files::FILE_BLOCK;
+    for limit in [Quota::NONE.frames(), 1 << 20] {
+        let free = limit == Quota::NONE.frames();
+        let world = || {
+            let mut w = world(Arch::Aarch64);
+            w.frames.metered = Some((0, limit));
+            w.poke(DATA, b"/f\0");
+            w
+        };
+        // Two blocks of five written, one of them twice.
+        let mut w = world();
+        let source = w.fs.clone();
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        w.frames.copied = 0;
+        for at in [0, 100, BLOCK] {
+            assert_eq!(w.call(68, &[FILE, DATA, 1, at]).0, 1);
+        }
+        assert_eq!(w.frames.copied, if free { 2 } else { 0 });
+        if free {
+            w.services.most = Some(3); // two copied, half as much again
+            assert_eq!(w.call(68, &[FILE, DATA, 1, 2 * BLOCK]).0, -28, "ENOSPC");
+            assert_eq!(w.call(46, &[FILE, 2 * BLOCK + 1]).0, -28, "ENOSPC");
+            assert_eq!(w.call(68, &[FILE, DATA, 1, 0]).0, 1, "a block of its own");
+            w.services.most = None;
+        }
+        // Dropped: two of its own, three of the source's.
+        w.frames.kernel = 100 * BLOCK;
+        assert_eq!(w.call(46, &[FILE, 0]).0, 0, "ftruncate");
+        let left = if free { 98 } else { 95 };
+        assert_eq!(w.frames.kernel, left * BLOCK, "{limit}");
+        drop(source);
+
+        // A whole record shared: opened with `O_TRUNC`, or its last name and
+        // descriptor gone. Alone, all comes back.
+        for (alone, unlink) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut w = world();
+            let source = w.fs.clone();
+            assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+            let _source = (!alone).then_some(source);
+            w.frames.kernel = 100 * BLOCK;
+            let named = rhizo_fs::NAME_COST + 1;
+            let left = if unlink {
+                assert_eq!(w.call(35, &[AT_FDCWD, DATA, 0]).0, 0, "unlinkat");
+                assert_eq!(w.call(57, &[FILE]).0, 0, "close");
+                100 * BLOCK - named
+            } else {
+                assert!(w.call(56, &[AT_FDCWD, DATA, 0o1001, 0]).0 > 0);
+                100 * BLOCK
+            };
+            let back = if free && !alone { 0 } else { 5 * BLOCK };
+            assert_eq!(w.frames.kernel, left - back, "{limit} {alone} {unlink}");
+        }
+    }
+}
+
+/// The other side: a cell without a limit whose files others hold in part
+/// writes, maps and cuts a file of its own 100 times, and holds no more for
+/// it: a mapping, and the page kept for it, are no other holder.
+#[test]
+fn data_mapped_and_dropped_comes_back() {
+    let mut w = world(Arch::Aarch64);
+    let _source = w.fs.clone();
+    w.frames.metered = Some((0, Quota::NONE.frames()));
+    let own = w.call(56, &[AT_FDCWD, A, 0o102, 0o600]).0 as u64;
+    let start = w.frames.kernel;
+    for _ in 0..100 {
+        assert_eq!(w.call(68, &[own, DATA, 100, 0]).0, 100);
+        let p = w.call(222, &[0, 4096, 1, 2, own, 0]).0;
+        assert!(p > 0, "mmap: {p}");
+        assert_eq!(w.call(46, &[own, 0]).0, 0);
+        assert_eq!(w.call(215, &[p as u64, 4096]).0, 0, "munmap");
+        assert_eq!(w.frames.kernel, start);
     }
 }
 

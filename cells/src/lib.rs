@@ -24,6 +24,7 @@ pub mod nr {
     pub const READ: usize = 63;
     pub const PREAD64: usize = 67;
     pub const PWRITE64: usize = 68;
+    pub const FTRUNCATE: usize = 46;
     pub const PIPE2: usize = 59;
     pub const FCNTL: usize = 25;
     pub const SOCKET: usize = 198;
@@ -65,6 +66,7 @@ pub mod nr {
     pub const READ: usize = 0;
     pub const PREAD64: usize = 17;
     pub const PWRITE64: usize = 18;
+    pub const FTRUNCATE: usize = 77;
     pub const PIPE2: usize = 293;
     pub const FCNTL: usize = 72;
     pub const SOCKET: usize = 41;
@@ -195,6 +197,11 @@ pub fn tcp_socket(flags: usize) -> isize {
 
 /// Binds `fd` to 127.0.0.1:`port` (`SO_REUSEADDR` first) and listens.
 pub fn tcp_listen(fd: usize, port: u16) -> isize {
+    tcp_listen_for(fd, port, 16)
+}
+
+/// [`tcp_listen`] with a queue of `backlog`.
+pub fn tcp_listen_for(fd: usize, port: u16, backlog: usize) -> isize {
     let one = 1i32;
     syscall(
         nr::SETSOCKOPT,
@@ -205,7 +212,7 @@ pub fn tcp_listen(fd: usize, port: u16) -> isize {
     if r < 0 {
         return r;
     }
-    syscall(nr::LISTEN, [fd, 16, 0, 0, 0, 0])
+    syscall(nr::LISTEN, [fd, backlog, 0, 0, 0, 0])
 }
 
 /// Connects `fd` to 127.0.0.1:`port`.

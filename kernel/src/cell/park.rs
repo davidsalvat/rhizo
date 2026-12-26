@@ -161,7 +161,7 @@ pub(super) fn release(live: &mut Live) -> bool {
         return false;
     };
     sharing(live.shares, || {
-        list.release::<Format>(&mut DirectMap, &mut KernelFrames)
+        list.release::<Format>(&mut DirectMap, &mut cell_frames(&live.frames))
     });
     true
 }

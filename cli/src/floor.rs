@@ -196,6 +196,16 @@ impl Floor {
         }
     }
 
+    /// Whether cells reach TCP port `port` on one of `addresses` by what it
+    /// opens.
+    pub fn opens(&self, addresses: &[Ipv4Addr], port: u16) -> bool {
+        self.carved.iter().chain(&self.index).any(|r| {
+            r.proto != Proto::Udp
+                && (r.lo..=r.hi).contains(&port)
+                && addresses.iter().any(|a| within(a.octets(), r))
+        })
+    }
+
     /// Its lines in the state file.
     pub fn encode(&self) -> String {
         let list = |rules: &[Rule]| rules.iter().map(text).collect::<Vec<_>>().join(",");

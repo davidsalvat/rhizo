@@ -35,6 +35,8 @@ pub trait Frames {
             _ => self.alloc_large(),
         }
     }
+    /// Told that a cell's own memory limit refused it a page.
+    fn over_limit(&mut self) {}
     /// [`alloc`](Self::alloc) or [`alloc_large`](Self::alloc_large) for a
     /// cell whose memory limit set the frames aside in `aside`, which they
     /// leave as they are taken: an allocator several CPUs use does both in
@@ -201,6 +203,12 @@ pub trait Frames {
     /// Gives back `bytes` counted by [`charge`](Self::charge).
     fn credit(&mut self, bytes: u64) {
         let _ = bytes;
+    }
+    /// Counts `frames` more copied of what whoever these frames are for
+    /// shares; returns all it copied (0 if they are not metered).
+    fn copied(&mut self, frames: u64) -> u64 {
+        let _ = frames;
+        0
     }
 }
 

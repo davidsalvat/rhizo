@@ -17,10 +17,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use rhizo_abi::{
-    Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, Share, own_copy,
-};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use rhizo_abi::{Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, own_copy};
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
 use rhizo_cell::memory::{Paged, Pager};
@@ -36,7 +34,9 @@ use rhizo_mm::paging::{PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 use rhizo_net::Net;
 use rhizo_prof::Part;
-use rhizo_sched::{Fair, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool};
+use rhizo_sched::{
+    Fair, GAP_NS, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool, slice_start,
+};
 use rhizo_snapshot::{Data, Snapshot};
 
 mod accel;
@@ -59,9 +59,13 @@ mod handles;
 mod held;
 mod host;
 mod image;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod inbound;
 mod live;
 mod modules;
 mod ops;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod pace;
 mod pages;
 mod park;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
@@ -75,6 +79,8 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
+#[cfg(feature = "control")]
+pub use transfer::Stream;
 mod tree;
 mod views;
 mod volumes;
@@ -112,7 +118,13 @@ use gang::*;
 use handles::*;
 pub use host::*;
 pub use image::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use inbound::{Inbound, Refusal};
+#[cfg(feature = "control")]
+pub use live::Short;
 use live::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use pace::{frame_waits, read_frames};
 pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
@@ -239,8 +251,17 @@ pub fn random_bytes(out: &mut [u8]) -> bool {
 static WIRE_ADDR: AtomicU32 = AtomicU32::new(0);
 /// Shortest time between two polls of the network card while cells run.
 const WIRE_PERIOD_NS: u64 = 20_000;
-/// Highest address-space tag (set by [`init`]).
-static MAX_TAG: AtomicU16 = AtomicU16::new(0);
+/// The address-space tags of every cell (made by [`init`]): one pool for the
+/// machine, as its TLBs are, whatever host a cell belongs to (change
+/// `one-tag-pool`).
+static TAGS: Global<TagPool> = Global::new(TagPool::NONE);
+
+/// Gives back the tag of a cell that ended or never ran (0: it had none).
+fn free_tag(tag: u16) {
+    if tag != 0 {
+        TAGS.with(|t| t.free(tag));
+    }
+}
 
 /// Sets up preemption and address-space tags on the boot CPU, then starts
 /// the other CPUs, at most `smp` in all (spec `multi-core`), and turns KPTI
@@ -264,7 +285,8 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         );
     }
     irq::init(SLICE_NS);
-    MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
+    let tags = TagPool::new(user::init_tags());
+    TAGS.with(|t| *t = tags);
     let mut missing = crate::arch::speculation::init_cpu();
     if missing.clearing && clear_buffers {
         user::set_clearing(true);
@@ -301,6 +323,8 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         net.set_boot(Counter.cycles());
         let word = |i: usize| u64::from_le_bytes(secret[i..i + 8].try_into().unwrap_or_default());
         net.set_secret([word(0), word(8)]);
+        net.channels_mut()
+            .set_memory(sockets::queue_may_take, crate::memory::release_within);
         crate::wire::init(net, now_ns(), u64::from_le_bytes(seed));
     });
     crate::balloon::init();

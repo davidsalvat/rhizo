@@ -7,6 +7,7 @@ use crate::memory::write_bytes;
 use crate::space::{self, Frames};
 use crate::words::Words;
 use crate::{STACK_ARGS_PAGES, STACK_TOP, USER_END, USER_START};
+use alloc::vec::Vec;
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_down, align_up};
@@ -65,7 +66,11 @@ pub enum ElfError {
     BadEntry(u64),
 }
 
-const MAX_SEGMENTS: usize = 8;
+/// Segments an [`Image`] holds in place, as many as most programs have.
+const INLINE_SEGMENTS: usize = 8;
+/// Most segments a program may have (spec `cells`): `bun compile` makes up
+/// to 64.
+const MAX_SEGMENTS: usize = 128;
 /// Largest segment alignment a bias honors (larger ones get this).
 const LARGE_ALIGN: u64 = rhizo_mm::LARGE_PAGE_SIZE;
 const PT_LOAD: u32 = 1;
@@ -85,16 +90,54 @@ pub struct Segment {
     pub flags: PageFlags,
 }
 
+impl Segment {
+    /// The segment's pages: the first address and the end.
+    fn pages(&self) -> (u64, u64) {
+        (
+            align_down(self.vaddr, FRAME_SIZE),
+            align_up(self.vaddr + self.mem_size, FRAME_SIZE),
+        )
+    }
+
+    fn shares_page(&self, other: &Self) -> bool {
+        let ((a0, a1), (b0, b1)) = (self.pages(), other.pages());
+        a0 < b1 && b0 < a1
+    }
+}
+
+/// Keeps a segment past the first [`INLINE_SEGMENTS`], checked against
+/// those. Out of line: small programs, parsed at every static spawn, do not
+/// pay for it.
+#[cold]
+#[inline(never)]
+fn keep_more(more: &mut Vec<Segment>, segment: Segment) -> Result<(), ElfError> {
+    if more.iter().any(|s| s.shares_page(&segment)) {
+        return Err(ElfError::BadSegment {
+            vaddr: segment.vaddr,
+        });
+    }
+    if INLINE_SEGMENTS + more.len() == MAX_SEGMENTS {
+        return Err(ElfError::TooManySegments);
+    }
+    more.try_reserve(1).map_err(|_| ElfError::OutOfMemory)?;
+    more.push(segment);
+    Ok(())
+}
+
 /// A validated executable. Addresses are the file's own: a
 /// position-independent one ([`relocatable`](Self::relocatable)) is loaded
 /// at a bias added to each of them.
-#[derive(Debug, Clone, Copy)]
+// Not `Clone`: a copy of the list could not say that there is no memory.
+#[derive(Debug)]
 pub struct Image<'a> {
     /// The file, or its first bytes (headers and interpreter path).
     data: &'a [u8],
     /// Entry point.
     pub entry: u64,
-    segments: [Option<Segment>; MAX_SEGMENTS],
+    /// The first segments, the empty places last.
+    segments: [Option<Segment>; INLINE_SEGMENTS],
+    /// The segments after those, each checked before it is kept.
+    more: Vec<Segment>,
     /// Address of the program headers in the loaded image (for `AT_PHDR`).
     pub phdr_addr: u64,
     pub phnum: u64,
@@ -167,7 +210,8 @@ impl<'a> Image<'a> {
             return Err(ElfError::Truncated);
         }
 
-        let mut segments = [None; MAX_SEGMENTS];
+        let mut segments = [None::<Segment>; INLINE_SEGMENTS];
+        let mut more = Vec::new();
         let mut count = 0;
         let mut phdr_addr = None;
         let mut first_load = None;
@@ -209,7 +253,7 @@ impl<'a> Image<'a> {
                         .checked_add(file_size)
                         .ok_or(ElfError::Truncated)?;
                     // A relocatable image's addresses are checked once its
-                    // bias is known (`map_file`).
+                    // bias is known (`fits`).
                     let low = !relocatable && vaddr < USER_START;
                     if end > USER_END
                         || low
@@ -244,24 +288,17 @@ impl<'a> Image<'a> {
                         flags,
                     };
                     // Segments must not share pages: permissions are per page.
-                    for s in segments.iter().flatten() {
-                        let s: &Segment = s;
-                        let (a0, a1) = (
-                            align_down(s.vaddr, FRAME_SIZE),
-                            align_up(s.vaddr + s.mem_size, FRAME_SIZE),
-                        );
-                        let (b0, b1) = (align_down(vaddr, FRAME_SIZE), align_up(end, FRAME_SIZE));
-                        if a0 < b1 && b0 < a1 {
-                            return Err(ElfError::BadSegment { vaddr });
-                        }
+                    let mut kept = segments.iter().map_while(Option::as_ref);
+                    if kept.any(|s| s.shares_page(&segment)) {
+                        return Err(ElfError::BadSegment { vaddr });
                     }
-                    if count == MAX_SEGMENTS {
-                        return Err(ElfError::TooManySegments);
+                    match segments.get_mut(count) {
+                        Some(slot) => *slot = Some(segment),
+                        None => keep_more(&mut more, segment)?,
                     }
                     if file_offset == 0 {
                         first_load = Some(vaddr);
                     }
-                    segments[count] = Some(segment);
                     count += 1;
                 }
                 _ => {}
@@ -274,6 +311,7 @@ impl<'a> Image<'a> {
             data,
             entry,
             segments,
+            more,
             phdr_addr: phdr_addr
                 .or(first_load.map(|v| v.wrapping_add(phoff)))
                 .unwrap_or(0),
@@ -293,7 +331,8 @@ impl<'a> Image<'a> {
 
     /// The loadable segments.
     pub fn segments(&self) -> impl Iterator<Item = &Segment> {
-        self.segments.iter().flatten()
+        let first = self.segments.iter().map_while(Option::as_ref);
+        first.chain(&self.more)
     }
 
     /// End of the highest segment, page aligned: where the heap starts.
@@ -370,26 +409,19 @@ impl<'a> Image<'a> {
         Ok(())
     }
 
-    /// Maps every segment, moved by `bias` (0 unless
-    /// [`relocatable`](Self::relocatable)), from the file's pages as Linux
-    /// does (design D2 of `add-dynamic-linking`): a page of the segment's
-    /// file part is the frame `page(i)` gives for page `i` of the file
-    /// (shared, copy-on-write where writable); the page where the file part
-    /// ends and `.bss` begins is a private copy with the `.bss` zeroed; the
-    /// pages of `.bss` alone are zeroed. `code(phys)` is called for each
-    /// private executable page written here. On failure the caller destroys
-    /// `pt`, which returns every frame.
-    #[allow(clippy::too_many_arguments)]
-    pub fn map_file<F: EntryFormat, M: PhysicalMemory, A: Frames>(
-        &self,
-        bias: u64,
-        pt: &PageTable<F>,
-        mem: &mut M,
-        tlb: &mut impl Tlb,
-        frames: &mut A,
-        page: &mut impl FnMut(u64, &mut M, &mut A) -> Option<u64>,
-        code: &mut impl FnMut(u64),
-    ) -> Result<(), ElfError> {
+    /// The same image without its file's bytes, for a load in pieces: its
+    /// [`interpreter`](Self::interpreter) is no longer known.
+    pub(crate) fn without_file(self) -> Image<'static> {
+        Image {
+            data: &[],
+            interp: None,
+            ..self
+        }
+    }
+
+    /// Whether the image, moved by `bias` (0 unless
+    /// [`relocatable`](Self::relocatable)), lies where cells may have it.
+    pub(crate) fn fits(&self, bias: u64) -> Result<(), ElfError> {
         let span = self.span();
         let fits = span
             .start
@@ -402,89 +434,125 @@ impl<'a> Image<'a> {
         if !fits || moved {
             return Err(ElfError::BadSegment { vaddr: span.start });
         }
-        let error = |vaddr| {
-            move |e| match e {
-                MapError::OutOfFrames => ElfError::OutOfMemory,
-                _ => ElfError::BadSegment { vaddr },
-            }
-        };
-        for s in self.segments() {
-            let start = bias + s.vaddr;
-            let first = align_down(start, FRAME_SIZE);
-            let file_end = start + s.file_size;
-            let end = align_up(start + s.mem_size, FRAME_SIZE);
-            // Page `first` holds file page `first_page`.
-            let first_page = s
-                .file_offset
-                .checked_sub(start - first)
-                .ok_or(ElfError::BadSegment { vaddr: s.vaddr })?
-                / FRAME_SIZE;
-            // Whole file pages: up to the page where `.bss` begins, or to
-            // the end of the last page when there is no `.bss`.
-            let shared_end = if s.file_size == 0 {
-                first
-            } else if s.mem_size > s.file_size {
-                align_down(file_end, FRAME_SIZE)
-            } else {
-                align_up(file_end, FRAME_SIZE)
-            };
-            if shared_end > first {
-                space::map_frames(
-                    pt,
-                    mem,
-                    tlb,
-                    frames,
-                    first,
-                    shared_end - first,
-                    s.flags,
-                    &mut |i, mem, frames| page(first_page + i, mem, frames),
-                )
-                .map_err(error(s.vaddr))?;
-            }
-            let mut zero_from = shared_end;
-            if zero_from < end && !file_end.is_multiple_of(FRAME_SIZE) && s.file_size > 0 {
-                // The page shared by the file's last bytes and `.bss`.
-                let index = first_page + (zero_from - first) / FRAME_SIZE;
-                let source = page(index, mem, frames).ok_or(ElfError::OutOfMemory)?;
-                let copy = frames.alloc();
-                if let Some(copy) = copy {
-                    let mut bytes = [0u8; FRAME_SIZE as usize];
-                    let keep = (file_end - zero_from) as usize;
-                    mem.read_bytes(source, &mut bytes[..keep]);
-                    mem.zero_frame(copy);
-                    write_bytes(mem, copy, &bytes[..keep]);
-                }
-                frames.free(source, PageSize::Small);
-                let copy = copy.ok_or(ElfError::OutOfMemory)?;
-                // `map_frames` frees the copy if it cannot map it, unless it
-                // failed before taking it.
-                let mut left = Some(copy);
-                if let Err(e) = space::map_frames(
-                    pt,
-                    mem,
-                    tlb,
-                    frames,
-                    zero_from,
-                    FRAME_SIZE,
-                    s.flags,
-                    &mut |_, _, _| left.take(),
-                ) {
-                    if let Some(copy) = left {
-                        frames.free(copy, PageSize::Small);
-                    }
-                    return Err(error(s.vaddr)(e));
-                }
-                if s.flags.is_executable() {
-                    code(copy);
-                }
-                zero_from += FRAME_SIZE;
-            }
-            if zero_from < end {
-                space::map_anonymous(pt, mem, tlb, frames, zero_from, end - zero_from, s.flags)
-                    .map_err(error(s.vaddr))?;
-            }
-        }
         Ok(())
+    }
+
+    /// Maps the next piece of the image, moved by a `bias` it
+    /// [`fits`](Self::fits) at, from its file's pages as Linux does (design
+    /// D2 of `add-dynamic-linking`): a page of a segment's file part is the
+    /// frame `page(i)` gives for page `i` of the file (shared, copy-on-write
+    /// where writable); the page where the file part ends and `.bss` begins
+    /// is a private copy with the `.bss` zeroed; the pages of `.bss` alone
+    /// are zeroed. `code(phys)` is called for each private executable page
+    /// written here. A piece lies in one of these three and in one 2 MiB
+    /// region, so it is at most 512 pages and no cut takes a 2 MiB page
+    /// away. `place` is the segment and the bytes of it already mapped,
+    /// `(0, 0)` at first. Returns whether there was a piece left. On failure
+    /// the caller destroys `pt`, which returns every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_piece<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+        &self,
+        place: &mut (usize, u64),
+        bias: u64,
+        pt: &PageTable<F>,
+        mem: &mut M,
+        tlb: &mut impl Tlb,
+        frames: &mut A,
+        page: &mut impl FnMut(u64, &mut M, &mut A) -> Option<u64>,
+        code: &mut impl FnMut(u64),
+    ) -> Result<bool, ElfError> {
+        let (segment, done) = *place;
+        let Some(s) = self.segments().nth(segment) else {
+            return Ok(false);
+        };
+        let error = |e| match e {
+            MapError::OutOfFrames => ElfError::OutOfMemory,
+            _ => ElfError::BadSegment { vaddr: s.vaddr },
+        };
+        let start = bias + s.vaddr;
+        let first = align_down(start, FRAME_SIZE);
+        let file_end = start + s.file_size;
+        let end = align_up(start + s.mem_size, FRAME_SIZE);
+        // Page `first` holds file page `first_page`.
+        let first_page = s
+            .file_offset
+            .checked_sub(start - first)
+            .ok_or(ElfError::BadSegment { vaddr: s.vaddr })?
+            / FRAME_SIZE;
+        // Whole file pages: up to the page where `.bss` begins, or to
+        // the end of the last page when there is no `.bss`.
+        let shared_end = if s.file_size == 0 {
+            first
+        } else if s.mem_size > s.file_size {
+            align_down(file_end, FRAME_SIZE)
+        } else {
+            align_up(file_end, FRAME_SIZE)
+        };
+        let at = first + done;
+        let index = first_page + done / FRAME_SIZE;
+        let cut = align_down(at, LARGE_PAGE_SIZE) + LARGE_PAGE_SIZE;
+        let to = if at < shared_end {
+            let to = shared_end.min(cut);
+            space::map_frames(
+                pt,
+                mem,
+                tlb,
+                frames,
+                at,
+                to - at,
+                s.flags,
+                &mut |i, mem, frames| page(index + i, mem, frames),
+            )
+            .map_err(error)?;
+            to
+        } else if s.file_size > 0 && at < file_end {
+            // The page shared by the file's last bytes and `.bss`.
+            let source = page(index, mem, frames).ok_or(ElfError::OutOfMemory)?;
+            let copy = frames.alloc();
+            if let Some(copy) = copy {
+                let mut bytes = [0u8; FRAME_SIZE as usize];
+                let keep = (file_end - at) as usize;
+                mem.read_bytes(source, &mut bytes[..keep]);
+                mem.zero_frame(copy);
+                write_bytes(mem, copy, &bytes[..keep]);
+            }
+            frames.free(source, PageSize::Small);
+            let copy = copy.ok_or(ElfError::OutOfMemory)?;
+            // `map_frames` frees the copy if it cannot map it, unless it
+            // failed before taking it.
+            let mut left = Some(copy);
+            if let Err(e) = space::map_frames(
+                pt,
+                mem,
+                tlb,
+                frames,
+                at,
+                FRAME_SIZE,
+                s.flags,
+                &mut |_, _, _| left.take(),
+            ) {
+                if let Some(copy) = left {
+                    frames.free(copy, PageSize::Small);
+                }
+                return Err(error(e));
+            }
+            if s.flags.is_executable() {
+                code(copy);
+            }
+            at + FRAME_SIZE
+        } else {
+            let to = end.min(cut);
+            if at < to {
+                space::map_anonymous(pt, mem, tlb, frames, at, to - at, s.flags).map_err(error)?;
+            }
+            to
+        };
+        *place = if to < end {
+            (segment, to - first)
+        } else {
+            (segment + 1, 0)
+        };
+        Ok(true)
     }
 }
 
@@ -530,6 +598,35 @@ impl Aux {
             hwcap: 0,
         }
     }
+
+    /// The vector's pairs, its end included, those this program is not
+    /// [`told`](Self::told) among them.
+    #[inline(always)]
+    pub(crate) fn pairs(&self) -> [(u64, u64); 9] {
+        [
+            (auxv::AT_PHDR, self.phdr),
+            (auxv::AT_PHENT, self.phent),
+            (auxv::AT_PHNUM, self.phnum),
+            (auxv::AT_PAGESZ, FRAME_SIZE),
+            (auxv::AT_BASE, self.base.unwrap_or(0)),
+            (auxv::AT_ENTRY, self.entry),
+            (auxv::AT_HWCAP, self.hwcap),
+            (auxv::AT_RANDOM, STACK_TOP - 16), // on top of the stack
+            (auxv::AT_NULL, 0),
+        ]
+    }
+
+    /// Whether the program gets the pair of `key`: `AT_BASE` only with an
+    /// interpreter (static ones keep the stack they had), `AT_HWCAP` only
+    /// where the machine has one.
+    #[inline(always)]
+    pub(crate) fn told(&self, key: u64) -> bool {
+        match key {
+            auxv::AT_BASE => self.base.is_some(),
+            auxv::AT_HWCAP => self.hwcap != 0,
+            _ => true,
+        }
+    }
 }
 
 /// Writes the initial stack below [`STACK_TOP`]: `argc`, `argv`, `envp`,
@@ -555,24 +652,8 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     if count > string_addrs.len() {
         return Err(ElfError::OutOfMemory);
     }
-    let all = [
-        (auxv::AT_PHDR, aux.phdr),
-        (auxv::AT_PHENT, aux.phent),
-        (auxv::AT_PHNUM, aux.phnum),
-        (auxv::AT_PAGESZ, FRAME_SIZE),
-        (auxv::AT_BASE, aux.base.unwrap_or(0)),
-        (auxv::AT_ENTRY, aux.entry),
-        (auxv::AT_HWCAP, aux.hwcap),
-        (auxv::AT_RANDOM, STACK_TOP - random.len() as u64), // pushed first
-        (auxv::AT_NULL, 0),
-    ];
-    // `AT_BASE` only for a program with an interpreter (static ones keep
-    // the stack they had), `AT_HWCAP` only where the machine has one.
-    let aux = all.iter().copied().filter(|&(key, _)| match key {
-        auxv::AT_BASE => aux.base.is_some(),
-        auxv::AT_HWCAP => aux.hwcap != 0,
-        _ => true,
-    });
+    let all = aux.pairs();
+    let aux = all.iter().copied().filter(|&(key, _)| aux.told(key));
     // Where everything goes, before a page is mapped: the random bytes and
     // the strings from the top down, then argc + argv + NULL + envp + NULL
     // + auxv pairs, as 8-byte words, below them.
@@ -868,6 +949,26 @@ pub(crate) mod tests {
             let _ = Image::parse_file(&bytes, phoff, Machine::Aarch64);
         }
 
+        /// Of a program of many segments with some bytes of its headers
+        /// changed, what parses has no two segments in one page.
+        #[test]
+        fn hostile_headers_of_many_segments_never_overlap(
+            changes in proptest::collection::vec((64usize..64 + 40 * 56, proptest::prelude::any::<u8>()), 0..6),
+        ) {
+            let mut e = elf(183, 2, &many(40));
+            for (at, byte) in changes {
+                e[at] = byte;
+            }
+            if let Ok(image) = Image::parse(&e, Machine::Aarch64) {
+                let mut pages: Vec<_> = image
+                    .segments()
+                    .map(|s| (s.vaddr / FRAME_SIZE, (s.vaddr + s.mem_size).div_ceil(FRAME_SIZE)))
+                    .collect();
+                pages.sort();
+                proptest::prop_assert!(pages.windows(2).all(|w| w[0].1 <= w[1].0));
+            }
+        }
+
         /// The same bytes parse to the same image or error wherever they
         /// lie in memory: program headers are read through a copy (change
         /// `aligned-decode-aarch64`) at every alignment of the file.
@@ -980,6 +1081,46 @@ pub(crate) mod tests {
         assert_eq!(tail, [0; 8], ".bss is zero");
         let t = pt.translate(&mem, 0x41_1000).unwrap();
         assert!(t.flags.is_writable() && !t.flags.is_executable());
+    }
+
+    /// Segments of a page each, with nothing in the file, two pages apart.
+    fn many(n: u64) -> Vec<(u64, u32, &'static [u8], u64)> {
+        (0..n)
+            .map(|i| (0x40_0000 + i * 0x2000, R_W, &b""[..], 0x1000))
+            .collect()
+    }
+
+    #[test]
+    fn programs_of_many_segments_load_up_to_the_bound() {
+        let data = elf(183, 2, &many(MAX_SEGMENTS as u64));
+        let image = Image::parse(&data, Machine::Aarch64).unwrap();
+        let mut mem = FakePhysicalMemory::new();
+        let mut frames = CountingFrames::new(1024);
+        let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
+        image.load(&pt, &mut mem, &mut frames).unwrap();
+        for (vaddr, ..) in many(MAX_SEGMENTS as u64) {
+            assert!(pt.translate(&mem, vaddr).is_some(), "{vaddr:#x}");
+            assert!(pt.translate(&mem, vaddr + 0x1000).is_none(), "{vaddr:#x}");
+        }
+        let more = elf(183, 2, &many(MAX_SEGMENTS as u64 + 1));
+        let refused = Image::parse(&more, Machine::Aarch64);
+        assert_eq!(refused.unwrap_err(), ElfError::TooManySegments);
+    }
+
+    /// Every pair is checked, whichever list each is kept in.
+    #[test]
+    fn segments_past_the_eighth_may_not_overlap_another() {
+        for (a, b) in [(0, 9), (9, 11), (11, 9)] {
+            let mut segments = many(12);
+            let vaddr = segments[a].0;
+            segments[b].0 = vaddr;
+            let data = elf(183, 2, &segments);
+            assert_eq!(
+                Image::parse(&data, Machine::Aarch64).unwrap_err(),
+                ElfError::BadSegment { vaddr },
+                "{a} and {b}"
+            );
+        }
     }
 
     #[test]

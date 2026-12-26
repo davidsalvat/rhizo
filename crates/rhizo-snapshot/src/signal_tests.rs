@@ -129,8 +129,7 @@ fn both(c: &Cell, now: u64) -> [Snapshot; 2] {
 pub(crate) fn resumed(snap: &Snapshot, now: u64) -> Cell {
     let mut cell = snap.cell(5, 0, now);
     if snap.has_signals() {
-        let state = snap.signal_state(now).expect("memory");
-        assert_eq!(state.marks, 0, "no call is made again");
+        let state = snap.signal_state(now);
         (cell.signals, cell.threads.alarm) = (Some(state.signals), state.alarm);
     }
     cell
@@ -176,7 +175,7 @@ fn signals_follow_the_sections_around_them() {
         let tree = snap.tree();
         let mut fs = Fs::new();
         fs.put_file(b"/more", &[1; 9000]).unwrap();
-        snap.set_files(&fs);
+        assert!(snap.set_files(&fs));
         assert_eq!(resumed(&snap, 0).signals, c.signals);
         let handles = Handles {
             handles: vec![Handle {
@@ -189,7 +188,7 @@ fn signals_follow_the_sections_around_them() {
             }],
             ..Handles::default()
         };
-        snap.set_handles(&handles);
+        assert!(snap.set_handles(&handles));
         assert_eq!(snap.handles(), handles);
         assert_eq!(resumed(&snap, 0).signals, c.signals);
         assert_eq!(snap.tree(), tree);
@@ -446,7 +445,6 @@ fn any_signals() -> impl Strategy<Value = Box<Signals>> {
                     0 => Blocking::None,
                     1 => Blocking::Sleep { remaining: mask },
                     2 => Blocking::Suspend,
-                    3 => Blocking::Again,
                     _ => Blocking::TimedWait {
                         set: mask & !UNBLOCKABLE,
                         info: mask,

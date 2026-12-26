@@ -210,14 +210,93 @@ without KVM, for development); Firecracker's side then still needs KVM
 and is listed as skipped where it cannot run. Its results say which VMM
 measured them.
 
+## D17. Snapshots through files on the host (task 7.4)
+
+Rhizo's "Suspend", "Diff snapshot" and "Diff saved as a file" rows stop
+in the Rhizo VM's memory, while Firecracker's write files to the host.
+Their ratios (tens of thousands of times for suspend) compare different
+work. This decision adds rows where both sides do the same work: a
+snapshot written to a file on the host, and an agent brought back from
+that file until it answers.
+
+- **The Rhizo side** is a control kernel (`control` feature) in the
+  same VMM and shape (D9), driven in-process by xtask's control client,
+  as `rhizo` drives it, over the VM's socket device. Snapshots travel
+  over TCP through the VM's network card, as `rhizo save` and
+  `rhizo load` move them. The agent runs with its standard input from
+  the host (`run` with `input`); a request is an `input` of `go\n` and
+  ends when its answer is read from the cell's output.
+- **What is timed,** on the host's monotonic clock (D8):
+  - `file_suspend_us`: from the `suspend` request sent to the whole
+    file written to a file under `target/` (page cache, no `fsync`, as
+    Firecracker's, D12). It covers `suspend`, a tracked `save` and its
+    bytes over TCP, and the write.
+  - `file_diff_us`: after one more request, the same with a `save` since
+    that tracked save: the diff file.
+  - `file_resume_us`: the agent killed; from reading the whole file to
+    the answer. It covers the read, `load` and its bytes over TCP,
+    `resume`, and one request.
+  - `file_snapshot_bytes` and `file_diff_bytes`: the two files' sizes.
+- **Firecracker's figures are the ones it has:** its full snapshot, diff
+  snapshot and restore already write and read files on the host. They
+  are reported again under the new names, so each row puts the same work
+  side by side.
+- **What still differs, stated beside the rows:**
+  - Rhizo's figures include the control channel and TCP through a
+    virtual network card. Firecracker's include an API request over a
+    Unix socket, and for the restore a new process.
+  - Rhizo's whole file holds the agent's pages. Firecracker's holds the
+    VM's 512 MiB of memory (sparse) and its device state.
+  - Rhizo's VM is already running; a Firecracker restore starts one.
+- **Samples:** `SAMPLES` rounds per boot of the control kernel, on
+  `--runs` boots, a new agent each round. The whole file loaded is the
+  round's own. Every answer must carry the agent's digest (D7).
+- **The control kernel** needs the VM's network card. On Firecracker
+  that is a tap device (`sudo -n`), as the `control` test step has on
+  CI. Where none can be made, these rows are listed as skipped with the
+  reason, and the other rows are still reported.
+- **Not a gate,** as all of `compare` (D5). It changes no hotspot: no
+  kernel code, no format or protocol version, no baseline.
+
+## D18. The agent in CPython (task 7.2)
+
+The C agent shows what the two systems cost around a program that does
+almost nothing between requests. An agent written in Python carries an
+interpreter: tens of MiB of executable, standard library and heap
+around the same state. This decision runs it on both sides.
+
+- **The program** is `cells/python/agent_state.py`, in the CPython cell
+  (`add-cpython`): the C agent's protocol and its digests. It writes
+  every word of its state, a page pattern copied over all of it and then
+  the first word of every page set to the word the C agent holds there,
+  so the digest of the first word of every page is the C agent's. Its
+  answers are checked against the C agent's digest of the same size,
+  with no tolerance.
+- **Rhizo** runs it as a cell of the static CPython with its files (the
+  standard library, the scripts in `/app`), from `bench=compare
+  agent=python mib=N`; the operations are the C agent's (D6).
+- **Linux** runs the same static CPython and the same files in the
+  guest's initramfs, with `rdinit=/usr/bin/python3` and the script and
+  its size after `--`: CPython is the first process, as the C agent is.
+- **Names:** `compare.<MiB>mib.python.<operation>`, the same operations;
+  the table has a section per size for it.
+- **Not here:** the rows through files (D17): the control kernel does
+  not carry CPython.
+- **Where CPython is not built** (`RHIZO_CPYTHON_SRC` unset), the rows
+  are listed as skipped with the reason. The workflow fetches the pinned
+  CPython (PSF license) as `bench` does and restores its build from the
+  cache `bench` fills on main; a miss builds it in the job.
+- **Order:** after every row of the C agent, so those are measured as
+  before.
+
 ## D15. Later
 
 - gVisor: `runsc checkpoint` and `runsc restore` of the same program
   (decided by the coordinator: not in the first pass).
-- A CPython variant of the agent, where CPython is built.
+- A CPython variant of the agent, where CPython is built (D18).
 - Firecracker restores launched in parallel, and a Rhizo VM with as many
   vCPUs as the host has cores.
-- A Rhizo snapshot exported to a file, against Firecracker's file.
+- A Rhizo snapshot exported to a file, against Firecracker's file (D17).
 - AArch64, once Firecracker's AArch64 build is pinned on a runner with
   KVM.
 

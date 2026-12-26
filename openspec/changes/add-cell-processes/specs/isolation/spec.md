@@ -2,24 +2,40 @@
 
 ## ADDED Requirements
 
-### Requirement: Processes stay in their family
-`kill`, `wait4`, `setpgid`, `getpgid` and `getsid` SHALL reach only the
-caller's family (and, for signals, its grants), and SHALL answer every
-other number as if no cell had it; no process SHALL be made in another
-domain.
+### Requirement: A crew is one party
+The kernel SHALL keep the memory of each process of a crew apart from the
+others', and SHALL promise no other isolation between them: they share
+files, budget, handles and the right to signal each other. A crew as a
+whole SHALL be isolated as one cell is.
+
+#### Scenario: Memory of a process
+- **WHEN** a process writes to every page it holds after a fork
+- **THEN** no other process of its crew sees a change
+
+### Requirement: Processes stay in their crew
+`wait4`, `setpgid`, `getpgid`, `getsid` and signals to groups SHALL reach
+only the caller's crew, `kill` of a number outside it only what the crew's
+lead may signal, and every other number SHALL be answered as if no cell
+had it. No process SHALL be made in another domain.
 
 #### Scenario: Numbers of others
-- **WHEN** a process in each of two families of one domain, and one in another domain, call `kill`, `wait4`, `setpgid`, `getpgid` and `getsid` on every number from 1 to 1000
-- **THEN** only their own family answers, and nothing outside it changes
+- **WHEN** a process in each of two crews of one domain, and one in another domain, call `kill`, `wait4`, `setpgid`, `getpgid` and `getsid` on every number from 1 to 1000
+- **THEN** only their own crew answers, and nothing outside it changes
 
 ### Requirement: Bounded processes
-A family SHALL never hold more cells, memory, sockets or CPU time than
-its root's reserved limits; a process clone past them SHALL fail with
-`EAGAIN` or `ENOMEM` and change nothing else.
+A crew SHALL never hold more processes, ended ones not reaped included,
+nor more memory or sockets than its lead's limits, copies of pages its
+processes share included, and SHALL pass its limit of CPU time by at most
+one slice for each CPU. A process clone past them SHALL fail with `EAGAIN`
+or `ENOMEM` and change nothing else.
 
-#### Scenario: Fork bomb in a family
-- **WHEN** a family root limited to 8 descendants and 64 MiB forks without end from every process, next to a cell of another domain
-- **THEN** at most 8 processes exist, the rest are refused with `EAGAIN`, the other cell runs undisturbed, and every frame comes back after the root is killed
+#### Scenario: Fork bomb in a crew
+- **WHEN** a lead limited to 8 descendants and 64 MiB forks without end from every process, next to a cell of another domain
+- **THEN** at most 8 processes exist, the rest are refused with `EAGAIN`, the other cell runs undisturbed, and every frame comes back after the lead is killed
+
+#### Scenario: Shared pages written by all
+- **WHEN** a process holding 40 MiB in a crew of 64 MiB forks and both write every page
+- **THEN** the crew never holds more than 64 MiB, and the process refused a page ends as a cell at its limit does
 
 ### Requirement: Hostile process calls
 Process calls with any flags, stacks and argument blocks, and `execve` of
@@ -29,3 +45,7 @@ and other cells unchanged.
 #### Scenario: Clone flags fuzzed
 - **WHEN** a process makes 20000 `clone` and `clone3` calls from a fixed-seed generator next to another cell
 - **THEN** every result is a number or an errno, both cells finish, and every frame comes back
+
+#### Scenario: Hostile programs
+- **WHEN** a cell calls `execve` of malformed ELF files, of a script whose interpreter is a script, and of a file another process rewrites meanwhile
+- **THEN** each call returns its error with the program going on, or starts the file as it was at the call

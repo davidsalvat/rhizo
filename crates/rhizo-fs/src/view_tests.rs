@@ -621,7 +621,10 @@ fn live_view_owner_sees_no_difference() {
     assert_eq!(owner.fstat(file).unwrap().unwrap().ino, now.ino);
     assert_eq!(owner.seek(file, 0, Whence::End), Ok(5));
     assert_eq!(read_all(&mut owner, b"/keep").unwrap(), b"K");
-    assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "keep", "work"]));
+    assert_eq!(
+        names(&mut owner, b"/"),
+        list(&[".", "..", "dev", "keep", "work"])
+    );
     owner.chdir(b"/").unwrap();
     assert_eq!(owner.getcwd(), b"/");
 }
@@ -744,6 +747,43 @@ fn live_view_revoked_by_volume() {
     assert_eq!(receiver.unmount_live(&volume), Err(Error::Invalid));
     assert_eq!(owner.unmount_live(&volume), Err(Error::Busy));
     assert_eq!(read_all(&mut owner, b"/work/a").unwrap(), b"A");
+}
+
+/// Copies that hold none of their source's grants: the volume it owns is
+/// each copy's own, with what was open there, the one it receives is gone,
+/// and the source and the other holders go on as they were.
+#[test]
+fn copies_that_leave_their_views() {
+    let (mut source, volume) = shared();
+    let (mut other, theirs) = shared();
+    source.mount_live(b"/v", &theirs, true).unwrap();
+    source.set_limits(16, 3);
+    let own = source.open(None, b"/work/a", RW, 2).unwrap();
+    let received = source.open(None, b"/v/a", RW, 2).unwrap();
+    source.chdir(b"/work/sub").unwrap();
+    let held = [&volume, &theirs].map(open_in);
+    let charged = source.charged();
+    let mut copies: Vec<Fs> = (0..3).map(|_| source.clone()).collect();
+    copies.iter_mut().for_each(|c| c.unasked(|_| ()));
+    copies.iter_mut().for_each(Fs::leave_views);
+    for (i, c) in copies.iter_mut().enumerate() {
+        assert_eq!((c.limits(), c.charged()), ((16, 3), charged));
+        assert_eq!(c.write(own, &[b'0' + i as u8], Some(0)), Ok(1));
+        assert_eq!(c.read(received, &mut [0], None), Err(Error::Io));
+        assert_eq!(names(c, b"/v"), list(&[".", ".."]));
+        assert_eq!(c.getcwd(), b"/work/sub");
+        assert_eq!(read_all(c, b"b").unwrap(), b"B");
+        write_file(c, b"/work/mine", b"M").unwrap();
+    }
+    for (i, c) in copies.iter_mut().enumerate() {
+        assert_eq!(read_all(c, b"/work/a").unwrap(), [b'0' + i as u8]);
+    }
+    assert_eq!(read_all(&mut source, b"/work/a").unwrap(), b"A");
+    assert!(source.open(None, b"/work/mine", RDONLY, 0).is_err());
+    write_file(&mut source, b"/v/new", b"N").unwrap();
+    assert_eq!(read_all(&mut other, b"/work/new").unwrap(), b"N");
+    drop(copies);
+    assert_eq!([&volume, &theirs].map(open_in), held);
 }
 
 /// A volume's data and names are charged to its owner, whoever writes
@@ -873,7 +913,7 @@ fn live_view_kept_by_its_owners() {
         let mine = [b'a' + i as u8];
         assert_eq!(fs.write(long, &mine, Some(0)), Ok(1));
         write_file(fs, b"/work/mine", &mine).unwrap();
-        assert!(fs.write_cost(long, 1 << 20) > 0, "its memory's to pay");
+        assert!(fs.write_cost(long, 1 << 20).0 > 0, "its memory's to pay");
     }
     for (i, fs) in all.iter_mut().enumerate() {
         let mine = [b'a' + i as u8];
@@ -1154,9 +1194,9 @@ proptest! {
                 Op::Base(from_root) => base = from_root.then_some(root),
             }
             prop_assert_eq!(read_all(&mut owner, b"/secret").unwrap(), b"S");
-            prop_assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "secret", "work"]));
+            prop_assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "dev", "secret", "work"]));
             prop_assert_eq!(read_all(&mut receiver, b"/mine").unwrap(), b"M");
-            prop_assert_eq!(names(&mut receiver, b"/"), list(&[".", "..", "mine", "v"]));
+            prop_assert_eq!(names(&mut receiver, b"/"), list(&[".", "..", "dev", "mine", "v"]));
             prop_assert_eq!(names(&mut owner, b"/work"), names(&mut receiver, b"/v"));
         }
     }
@@ -1203,27 +1243,40 @@ fn live_view_removed_directories_take_no_names() {
     assert_eq!(read_all(&mut back, b"/work/f").unwrap(), b"x");
 }
 
-/// The slots of a volume's tables listed as free, and those that are.
-fn free_slots(volume: &Volume) -> [(Vec<u32>, Vec<u32>); 2] {
+/// The slots of a volume's tables listed as free, and those that are; and
+/// the descriptions counted on each file, and those open on it.
+fn opened(volume: &Volume) -> [(Vec<u32>, Vec<u32>); 3] {
     fn holes<T>(slots: &[Option<T>]) -> Vec<u32> {
         let empty = slots.iter().enumerate().filter(|s| s.1.is_none());
         empty.map(|(i, _)| i as u32).collect()
     }
     volume.with(|t| {
-        let mut free = t.free.as_deref().cloned().expect("a volume's");
-        free.fds.sort_unstable();
-        free.descs.sort_unstable();
-        [(free.fds, holes(&t.fds)), (free.descs, holes(&t.descs))]
+        let mut o = t.opened.as_deref().cloned().expect("a volume's");
+        o.free_fds.sort_unstable();
+        o.free_descs.sort_unstable();
+        o.on.resize(t.inodes.len(), 0);
+        let mut on = vec![0; t.inodes.len()];
+        for desc in t.descs.iter().flatten() {
+            if let Target::Inode(ino) = desc.target {
+                on[ino as usize] += 1;
+            }
+        }
+        [
+            (o.free_fds, holes(&t.fds)),
+            (o.free_descs, holes(&t.descs)),
+            (o.on, on),
+        ]
     })
 }
 
 proptest! {
-    /// Cells open files on a volume, close them, fork and end in any order
-    /// (issue #621): each descriptor stays on its own file, and each slot of
-    /// the volume's tables is in use or listed as free, once.
+    /// Cells open files on a volume, close them, fork and end, and its owner
+    /// removes files, in any order (issues #621, #650): each descriptor stays
+    /// on its own file, each slot of the volume's tables is in use or listed
+    /// as free, once, and a removed file goes once nothing has it open.
     #[test]
-    fn a_volume_keeps_track_of_its_free_slots(
-        ops in prop::collection::vec((0u8..6, any::<usize>(), any::<usize>()), 1..120),
+    fn a_volume_keeps_track_of_what_is_open(
+        ops in prop::collection::vec((0u8..7, any::<usize>(), any::<usize>()), 1..120),
     ) {
         let mut owner = dataset();
         let volume = owner.share(b"/data", lock).unwrap();
@@ -1233,6 +1286,7 @@ proptest! {
             (fs, Vec::<(Fd, u8)>::new())
         };
         let mut cells = vec![cell()];
+        let mut removed = [false; 16];
         for (op, a, b) in ops {
             let n = cells.len();
             let (fs, open) = &mut cells[a % n];
@@ -1241,7 +1295,8 @@ proptest! {
                     let file = (b % 16) as u8;
                     let name = format!("/v/f{file}");
                     let fd = fs.open(None, name.as_bytes(), OpenFlags::default(), 0);
-                    open.push((fd.unwrap(), file));
+                    prop_assert_eq!(fd.is_err(), removed[file as usize]);
+                    open.extend(fd.map(|fd| (fd, file)));
                 }
                 3 if !open.is_empty() => {
                     let (fd, _) = open.swap_remove(b % open.len());
@@ -1257,6 +1312,12 @@ proptest! {
                         cells.push(cell());
                     }
                 }
+                6 => {
+                    let name = format!("/data/f{}", b % 16);
+                    let gone = owner.unlink(None, name.as_bytes(), false).is_err();
+                    prop_assert_eq!(gone, removed[b % 16]);
+                    removed[b % 16] = true;
+                }
                 _ => {}
             }
             for (fs, open) in &mut cells {
@@ -1266,9 +1327,46 @@ proptest! {
                     prop_assert_eq!(byte, [file]);
                 }
             }
-            for (listed, empty) in free_slots(&volume) {
-                prop_assert_eq!(listed, empty);
+            for (kept, found) in opened(&volume) {
+                prop_assert_eq!(kept, found);
             }
+            let held = |f: &u8| !removed[*f as usize] || cells.iter().any(|c| c.1.iter().any(|o| o.1 == *f));
+            let files = volume.with(|t| t.inodes.iter().flatten().filter(|i| matches!(i.node, Node::File(_))).count());
+            prop_assert_eq!(files, 1 + (0..16).filter(held).count());
         }
     }
+}
+
+/// Change `finite-default-limits`: of a file in a live view, a write and a
+/// cut inside a block tell that others hold it, and what is dropped then is
+/// kept, for the owner of the volume; until nobody else holds it.
+#[test]
+fn data_others_hold_is_told_through_a_live_view() {
+    const B: u64 = BLOCK as u64;
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    owner.put_file(b"/work/f", &[1; 3 * BLOCK]).unwrap();
+    let volume = owner.share(b"/work", lock).unwrap();
+    let rw = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let fd = owner.open(None, b"/work/f", rw, 2).unwrap();
+    assert_eq!(owner.write_cost(fd, 0), (0, false));
+    assert!(!owner.truncate_copies(fd, B + 1));
+
+    let held = volume.snapshot().unwrap();
+    assert_eq!(owner.write_cost(fd, 0), (0, true));
+    assert!(owner.truncate_copies(fd, B + 1));
+    assert!(!owner.truncate_copies(fd, B), "only drops blocks");
+    owner.write(fd, &[2; BLOCK], Some(0)).unwrap();
+    assert_eq!(owner.write_cost(fd, 0), (0, false), "its own now");
+    owner.truncate(fd, 0).unwrap();
+    assert_eq!(owner.kept(), 2 * B);
+
+    drop(held);
+    owner.write(fd, &[3; BLOCK], Some(0)).unwrap();
+    owner.truncate(fd, 0).unwrap();
+    assert_eq!(owner.kept(), 2 * B, "given back");
 }

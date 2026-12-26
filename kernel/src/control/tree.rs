@@ -62,6 +62,10 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         cap::Error::Exists => (Error::Failed, "the cell is in the tree already"),
         cap::Error::NoMemory => (Error::NoMemory, "the tree's records do not fit"),
         cap::Error::NoNumber => (Error::NoMemory, NO_NUMBER),
+        cap::Error::Closing => (
+            Error::Failed,
+            "closing: its subtree is being killed, suspended or ended; try again once it is done",
+        ),
         // Refusals of handles and channels, which tree requests never make.
         cap::Error::TooManyHandles
         | cap::Error::Full
@@ -663,12 +667,15 @@ impl Server {
         }
         match checked {
             Ok(None) => {
-                audit::record(
-                    Kind::Scoped,
-                    top,
-                    0,
-                    format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
-                );
+                // A load asked again at its end records only a refusal.
+                if self.arrived.is_none() {
+                    audit::record(
+                        Kind::Scoped,
+                        top,
+                        0,
+                        format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
+                    );
+                }
                 self.scope = Some(root);
                 let outcome = self.execute(id, request);
                 self.scope = None;

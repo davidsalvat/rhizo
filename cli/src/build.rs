@@ -202,25 +202,22 @@ pub fn install(
     imports: &[&str],
     deadline: Instant,
 ) -> Result<Installed, String> {
-    // A quarter of what is free now stays for other cells, until the rule for
-    // cells without a limit (change `finite-default-limits`) does better.
+    // What a cell without a limit may take of it (change
+    // `finite-default-limits`).
     let Body::Stats(stats) = client.call(&Request::Stats)?.body else {
         return Err("unexpected reply to stats".into());
     };
     let size: u64 = wheels.iter().map(|w| w.len() as u64).sum();
-    let limits = Limits {
-        memory: stats.memory_free / 4 * 3,
-        ..Limits::NONE
-    };
-    if size > limits.memory {
+    let most = stats.memory_free / 4 * 3;
+    if size > most {
         return Err(format!(
-            "its wheels take {size} bytes, and it may take {} of the {} the VM has free",
-            limits.memory, stats.memory_free
+            "its wheels take {size} bytes, and it may take {most} of the {} the VM has free",
+            stats.memory_free
         ));
     }
     let args = [&["load"], imports].concat();
     let (id, watch) = cells.start(|| start(client, None, &args, lock))?;
-    bound(client, id, limits, deadline)?;
+    bound(client, id, Limits::NONE, deadline)?;
     let line =
         |client: &mut Client, end| until(client, id, watch, Some("load"), end, Some(deadline));
     let python = line(client, "python ")?["python ".len()..].to_string();
@@ -661,7 +658,8 @@ mod tests {
                             Request::Limits {
                                 limits, budgets, ..
                             } => {
-                                assert_eq!(limits.memory, free / 4 * 3);
+                                // None set aside: other cells keep taking.
+                                assert_eq!(limits, Limits::NONE);
                                 // Whatever becomes of `rhizo`.
                                 let by = budgets.deadline.unwrap().unwrap();
                                 assert!(by.0 <= 70_000_000_000 && by.1 == OnDeadline::Kill);

@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(growths_at_once_share_what_is_spare),
     ktest_case!(copies_of_names_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
+    ktest_case!(cells_of_two_hosts_keep_their_memory_apart),
 ];
 
 fn hostile_pointers_get_efault() {
@@ -356,6 +357,15 @@ fn copies_of_names_cannot_fill_kernel_memory() {
         };
         ids.iter().chain([&reserved]).all(waits)
     });
+    // All but 24 MiB is taken: a copy takes about 200 KiB.
+    let rest = memory::free_for_cells() * FRAME_SIZE - (24 << 20);
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    let own = rhizo_cell::quota::Quota {
+        memory: rest,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_quota(hog, own));
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
     for &c in &ids {
         assert!(host.wake(c));
     }
@@ -381,14 +391,27 @@ fn copies_of_names_cannot_fill_kernel_memory() {
     makes(&mut host, reserved);
     let reserve =
         memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
-    // The kernel's own small needs may take a little of it; a copy is over
-    // 1 MiB.
+    // The kernel's own small needs may take a little of it; a copy takes
+    // more.
     assert!(
-        lowest + (256 << 10) >= reserve,
+        lowest + (128 << 10) >= reserve,
         "{lowest} bytes free, of a reserve of {reserve}"
     );
     drop(ids);
     drop(host); // ends them all, with no memory left
     assert_eq!(memory_balance(), before, "every frame came back");
     run_expected("hello");
+}
+
+/// Two hosts alive at once, a cell of the same executable in each, on one
+/// CPU by turns: each still reads what it wrote (spec `cells`, "Cells of two
+/// hosts").
+fn cells_of_two_hosts_keep_their_memory_apart() {
+    let (mut one, mut other) = (Host::new(), Host::new());
+    let mine = spawn(&mut one, "same_addr", &[b"1"]);
+    let theirs = spawn(&mut other, "same_addr", &[b"2"]);
+    while one.step() | other.step() {}
+    let fine = (Ending::Exit(0), "own value ok\n".into());
+    assert_eq!(ended(&one, mine), fine);
+    assert_eq!(ended(&other, theirs), fine);
 }

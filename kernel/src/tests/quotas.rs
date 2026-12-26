@@ -7,11 +7,13 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
+    ktest_case!(pages_given_up_in_the_snapshot_stop_counting),
     ktest_case!(a_copy_starts_with_no_cpu_time_used),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
     ktest_case!(pipes_count),
-    ktest_case!(kept_file_pages_count),
+    ktest_case!(mapped_file_pages_count),
+    ktest_case!(a_program_of_private_files_counts_in_each_child),
     ktest_case!(file_holes_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
@@ -20,10 +22,12 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
+    ktest_case!(channel_queues_leave_a_limits_memory),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
     ktest_case!(refused_forks_do_not_clear_what_a_cell_copied),
+    ktest_case!(an_end_for_want_of_memory_says_who_refused),
     ktest_case!(a_cell_forked_often_goes_on),
     ktest_case!(giving_back_what_others_hold_gives_nothing),
     ktest_case!(copies_given_back_do_not_count),
@@ -97,29 +101,122 @@ fn pipes_count() {
 }
 
 /// A cell with an 8 MiB memory quota maps new contents of a file of its
-/// own 1024 times, keeping every mapping, with room for 64 or 1024 pages
-/// kept for its domain: the pages it maps beyond them count in its quota,
-/// and a page kept takes its frame only, not the file's old block too
-/// (issue #731).
-fn kept_file_pages_count() {
+/// own 1024 times, keeping every mapping, next to a cell without quota: the
+/// pages it maps count in its quota (issue #731), and the other gets all
+/// it asks for.
+fn mapped_file_pages_count() {
     const QUOTA: u64 = 8 << 20;
     let before = memory_balance();
-    for kept in [64, 1024] {
-        crate::cell::limit_kept_pages(Some(kept));
-        let mut host = Host::new();
-        let free = memory::free_bytes();
-        let hog = spawn(&mut host, "hog", &[b"cache"]);
-        let quota = Quota {
-            memory: QUOTA,
-            ..Quota::NONE
-        };
-        assert!(host.set_quota(hog, quota));
-        let most = QUOTA + kept as u64 * FRAME_SIZE + SLACK;
-        exhausted_within(&mut host, hog, free, most);
-        crate::cell::limit_kept_pages(None);
-        drop(host);
-        assert_eq!(memory_balance(), before, "every frame came back");
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"cache"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    while !host
+        .output(hog)
+        .is_some_and(|o| o.ends_with(b"exhausted\n"))
+    {
+        assert!(host.finished(hog).is_none(), "{:?}", host.finished(hog));
+        host.step();
     }
+    let other = spawn(&mut host, "hog", &[b"shares", b"16", b"1"]);
+    while host.output(other) != Some(b"filled\n") {
+        assert!(host.finished(other).is_none(), "{:?}", ended(&host, other));
+        host.step();
+    }
+    assert!(host.kill(other));
+    host.run(|h| h.finished(other).is_some());
+    exhausted_within(&mut host, hog, free, QUOTA + SLACK);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Children started from one program in their parent's own files each count,
+/// while they run, the pages they map of it (`libc` alone is more than
+/// 1 MiB); of the same program published by the host, none does. Children
+/// with less than the program takes to load, a page or most of it, are
+/// refused and leave nothing. The first round grows the kernel's tables,
+/// which keep their room.
+fn a_program_of_private_files_counts_in_each_child() {
+    let private = programs(false);
+    let least = SLACK / FRAME_SIZE;
+    assert!(private.iter().all(|&n| n > least), "{private:?}");
+    let before = memory_balance();
+    let public = programs(true);
+    assert!(public.iter().all(|&n| n < least / 2), "{public:?}");
+    drop(public);
+    programs(false);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Runs eight children with 4 MiB each of one program in their parent's
+/// files, `published` by the host or not, and returns the frames each
+/// counted while it ran. All along, the memory taken is what the cells
+/// count; it is back once the children ended.
+fn programs(published: bool) -> Vec<u64> {
+    const LIMIT: u64 = 40 << 20;
+    let bytes = crate::cell::test_image("dynamic-files");
+    let mut files = rhizo_fs::Fs::decode(bytes).expect("xtask packs the dynamic hello");
+    let mut argv: Vec<&[u8]> = alloc::vec![b"asker", b"programs"];
+    let mut pages = Vec::new();
+    if published {
+        pages = crate::cell::publish_files(&mut files);
+    } else {
+        argv.push(b"small");
+    }
+    let mut host = Host::new();
+    let image = crate::cell::test_image("asker");
+    let asker = host
+        .spawn_with_files(image, &argv, files, true, false)
+        .expect("spawn asker");
+    let quota = Quota {
+        memory: LIMIT,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, quota, 8));
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    let free = memory::free_bytes();
+    let base = host.charged_frames(asker).expect("live");
+    let mut ran = Vec::new();
+    loop {
+        // What the asker has and what its children do is all it was given.
+        let live: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+        let own = |&id: &u32| host.tree().own(id).expect("live").memory;
+        assert_eq!(live.iter().map(own).sum::<u64>(), LIMIT);
+        let counted: u64 = live.iter().filter_map(|&id| host.charged_frames(id)).sum();
+        let counted = counted.saturating_sub(base) * FRAME_SIZE;
+        let took = free.saturating_sub(memory::free_bytes());
+        assert!(
+            took <= counted + SLACK,
+            "the kernel lost {took} bytes, the cells count {counted}"
+        );
+        for &id in live.iter().filter(|&&id| id != asker) {
+            let frames = host.charged_frames(id).unwrap_or(0);
+            assert!(frames <= (4 << 20) / FRAME_SIZE, "{id}: {frames} frames");
+            if host.output(id) == Some(b"ready\n") && ran.iter().all(|&(r, _)| r != id) {
+                ran.push((id, frames));
+            }
+        }
+        if ran.len() == 8 && live == [asker] {
+            break;
+        }
+        assert!(host.finished(asker).is_none(), "{:?}", ended(&host, asker));
+        host.step();
+    }
+    let kept = free.saturating_sub(memory::free_bytes());
+    assert!(kept <= SLACK, "{kept} bytes stayed when the children ended");
+    let out = alloc::string::String::from_utf8_lossy(host.output(asker).expect("live"));
+    let small = if published { "" } else { "small 12\n" };
+    let wanted = [small.repeat(3), "program 0\n".repeat(8)].concat();
+    assert_eq!(out, wanted);
+    assert!(host.kill(asker));
+    host.run(|h| h.finished(asker).is_some());
+    crate::cell::withdraw_pages(&pages);
+    ran.into_iter().map(|(_, frames)| frames).collect()
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and
@@ -218,6 +315,50 @@ fn quota_refuses_the_hog(args: &[&[u8]]) {
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
     drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with a memory limit that unmaps memory still in its snapshot gives
+/// up what the limit counted for it, and no more; the time of a one-page
+/// call is printed (design D5 of `bound-long-calls`).
+fn pages_given_up_in_the_snapshot_stop_counting() {
+    const MIB: u64 = 1 << 20;
+    const PAGES: u64 = MIB / FRAME_SIZE;
+    let before = memory_balance();
+    for size in [4, 32] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000));
+        let arg = alloc::format!("{size}");
+        let id = spawn(&mut host, "longcall", &[b"pending", arg.as_bytes()]);
+        let quota = Quota {
+            memory: 64 * MIB,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(id, quota));
+        host.run(|h| h.output(id) == Some(b"mapped\n"));
+        let all = host.counted_frames(id).expect("live");
+        assert!(all > size * PAGES, "{all}");
+        let snapshot = host.suspend(id).expect("live");
+        let id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .expect("resumed");
+        assert!(host.pending_pages(id).expect("live") as u64 > size * PAGES);
+        let counted = host.counted_frames(id).expect("live");
+        assert!(counted.abs_diff(all) <= 16, "{counted} of {all}");
+        host.run(|h| h.output(id).is_some_and(|o| o.ends_with(b"unmapped\n")));
+        let gone = counted - host.counted_frames(id).expect("live");
+        let small = (size - 2) * PAGES;
+        // Their page tables too; what the cell touched since came back.
+        assert!(
+            gone >= small && gone <= small + size / 2 + 4,
+            "{gone} for {small}"
+        );
+        let text = alloc::string::String::from_utf8_lossy(host.output(id).expect("live"))
+            .replace('\n', " ");
+        arch::console::BootConsole
+            .write_bytes(alloc::format!("{size} MiB pending, one page: {text}\n").as_bytes());
+        assert!(host.kill(id));
+    }
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
@@ -480,6 +621,79 @@ fn a_limit_is_all_a_cells_own_beside_the_rule() {
     assert!(took >= quota.memory - 2 * SLACK, "took {took} of its own");
 }
 
+/// The queues of channels grow as messages wait, long after the channels
+/// were made, by cells without a limit that live or have ended: they leave a
+/// limited cell all it was promised, the kernel its own memory, and room for
+/// a new cell.
+fn channel_queues_leave_a_limits_memory() {
+    use crate::tests::handles::{go, handles_in};
+    use rhizo_cap::{Actor, Rights};
+    let _rule = LeaveFree::on();
+    for ended_first in [false, true] {
+        let mut host = Host::new();
+        let quota = Quota {
+            memory: free_for_cells() / 4,
+            ..Quota::NONE
+        };
+        let reserved = spawn(&mut host, "hog", &[b"wait", b"hold"]);
+        assert!(host.set_quota(reserved, quota));
+        // Each fills queues of 15 MiB, or of both ends of its channels,
+        // together more than all that is free.
+        let each = if ended_first { 30 << 20 } else { 15 << 20 };
+        let fillers: Vec<u32> = (0..free_for_cells() / each + 6)
+            .map(|_| match ended_first {
+                false => {
+                    let id = handles_in(&mut host, &[b"full", b"self", b"60"]);
+                    host.grant(Actor::Host, id, id, Rights::MESSAGE, b"self")
+                        .expect("a handle on itself");
+                    host.run(|h| h.output(id) == Some(b"made 60\n"));
+                    id
+                }
+                true => {
+                    let id = handles_in(
+                        &mut host,
+                        &[b"await", b"chan/carry", b"fills", b"carry", b"60"],
+                    );
+                    let maker = handles_in(
+                        &mut host,
+                        &[b"await", b"chan/carry", b"leaves", b"to", b"carry", b"60"],
+                    );
+                    host.grant(Actor::Host, maker, id, Rights::MESSAGE, b"to")
+                        .expect("a handle on the filler");
+                    let carry = Rights::SEND | Rights::RECEIVE | Rights::CARRY;
+                    host.grant_channel(maker, id, carry, b"carry")
+                        .expect("a channel");
+                    host.run(|h| h.output(id) == Some(b"made 60\n") && h.finished(maker).is_some());
+                    id
+                }
+            })
+            .collect();
+        fillers.iter().for_each(|&id| go(&mut host, id));
+        host.run(|h| {
+            let kept = memory::with_frames(|f| memory::kept_frames(f)).expect("frames");
+            let free = memory::free_bytes() / rhizo_mm::FRAME_SIZE;
+            assert!(free >= kept, "{free} frames free, {kept} kept");
+            let full = |&id| {
+                h.output(id)
+                    .is_none_or(|o| o.starts_with(b"made 60\nfull "))
+            };
+            fillers.iter().all(full)
+        });
+        for &id in &fillers {
+            assert!(host.finished(id).is_none(), "{:?}", ended(&host, id));
+        }
+        a_new_cell_runs(&mut host);
+        let free = memory::free_bytes();
+        assert!(host.write_file(reserved, b"/go", b""));
+        host.run(|h| {
+            h.output(reserved)
+                .is_none_or(|o| o.ends_with(b"exhausted\n"))
+        });
+        let took = free.saturating_sub(memory::free_bytes());
+        assert!(took >= quota.memory - 2 * SLACK, "took {took} of its own");
+    }
+}
+
 /// Spec `cell-hierarchy`, "Back with more than the rule allows": a cell
 /// that wrote 85 % of the memory without the rule is suspended and resumed
 /// under it, forked, and reads back every page, as its copy does; it is
@@ -510,16 +724,17 @@ fn a_cell_comes_back_with_more_than_the_rule_allows() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
-/// The MiB that `of` thousandths of `free` MiB are, up to an even number,
+/// The MiB that `of` thousandths of `free` MiB are at least, an even number,
 /// as cells copy memory they share in pages of 2 MiB.
 fn even_mib(free: u64, of: u64) -> alloc::string::String {
-    alloc::format!("{}", (free * of / 1000).next_multiple_of(2))
+    alloc::format!("{}", (free * of).div_ceil(1000).next_multiple_of(2))
 }
 
 /// Spec `cell-hierarchy`, "Copies write what they share": two holders of
 /// half the memory each write 22.5 % of it that they share with a third.
-/// That would leave 5 % with none of them refused; the second is refused
-/// when it copied three times what is left, so a cell of 10 % still runs.
+/// That would leave 5 % at most (sizes are rounded up) with none of them
+/// refused; the second is refused when it copied three times what is left,
+/// long before its 22.5 %, so a cell of 10 % still runs.
 /// The two are a cell and its copy, or two cells of a template.
 fn copies_that_write_what_they_share_leave_memory_free() {
     let before = memory_balance();
@@ -545,7 +760,11 @@ fn copies_that_write_what_they_share_leave_memory_free() {
             });
             let left = free_for_cells() >> 20;
             let ended = host.finished(id).is_some();
-            assert_eq!(ended, n == 1, "holder {n} of {free} MiB, {left} left");
+            assert_eq!(
+                ended,
+                n == 1,
+                "holder {n} of {free} MiB, {left} left, {some} to copy"
+            );
         }
         let new = spawn(&mut host, "ballast", &[b"all", new.as_bytes()]);
         host.run(|h| h.finished(new).is_some());
@@ -556,16 +775,22 @@ fn copies_that_write_what_they_share_leave_memory_free() {
 
 /// Hostile (spec `cell-hierarchy`, "Giving back what others hold"): a copy
 /// of a cell of half the memory, or a cell of a template of as much, takes
-/// memory until refused, unmaps as much of what it shares, which frees
-/// nothing, and starts again. A sixteenth is left, as with any other cell.
+/// memory until refused, gives back as much of what it shares, in pages or
+/// in a file, which frees nothing, and starts again; or writes the shared
+/// file anew. A sixteenth is left, as with any other cell.
 fn giving_back_what_others_hold_gives_nothing() {
     let before = memory_balance();
     let _rule = LeaveFree::on();
-    for template in [false, true] {
+    for (what, template) in [
+        (&b"pages"[..], false),
+        (b"pages", true),
+        (b"blocks", false),
+        (b"writes", false),
+    ] {
         let mut host = Host::new();
         let free = free_for_cells();
         let all = even_mib(free >> 20, 500);
-        let source = spawn(&mut host, "hog", &[b"trades", all.as_bytes()]);
+        let source = spawn(&mut host, "hog", &[b"trades", what, all.as_bytes()]);
         host.run(|h| h.output(source) == Some(b"filled\n"));
         let copy = if template {
             assert!(host.freeze(source));
@@ -628,6 +853,57 @@ fn refused_forks_do_not_clear_what_a_cell_copied() {
     host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"wrote\n")));
     assert_eq!(ended(&host, id).0, Ending::Fault);
     assert!(host.finished(copy).is_none(), "it copied little");
+}
+
+/// The host learns whether a cell ended at a page the rule refused it, or
+/// one there was no memory for, and what it copied (design D6 of
+/// `finite-default-limits`): the copy of a cell of 60 % of the memory writes
+/// all of it. A cell that ends at an address it does not have ended for
+/// neither, however little is left.
+/// One whose stack grows past its own limit ended for that.
+fn an_end_for_want_of_memory_says_who_refused() {
+    use memory::Refused;
+    for by in [Refused::Rule, Refused::Full] {
+        let _rule = (by == Refused::Rule).then(LeaveFree::on);
+        let mut host = Host::new();
+        let free = free_for_cells() >> 20;
+        let all = even_mib(free, 600);
+        let args: [&[u8]; 3] = [b"shares", all.as_bytes(), all.as_bytes()];
+        let id = spawn(&mut host, "hog", &args);
+        host.run(|h| h.output(id) == Some(b"filled\n"));
+        let copy = host.fork(id, 1).expect("forked")[0];
+        assert!(host.write_file(copy, b"/go", b""));
+        host.run(|h| h.finished(copy).is_some());
+        assert_eq!(ended(&host, copy).0, Ending::Fault);
+        let short = host.finished(copy).and_then(|f| f.short);
+        let short = short.expect("why it got no page");
+        assert_eq!(short.by, by, "{short:?}");
+        let copied = u64::from(short.copied);
+        // Of the 40 % left, about three quarters by the rule.
+        let least = if by == Refused::Rule { 250 } else { 300 };
+        assert!(copied * 1000 >= free * least, "{copied} MiB of {free}");
+        let left = free - all.parse::<u64>().expect("MiB");
+        assert!(copied <= left, "{copied} MiB of {left}");
+        let wild = spawn(&mut host, "fault_null", &[]);
+        host.run(|h| h.finished(wild).is_some());
+        assert_eq!(ended(&host, wild).0, Ending::Fault);
+        assert!(host.finished(wild).is_some_and(|f| f.short.is_none()));
+    }
+    // At its own limit, once its stack grows past it.
+    let mut host = Host::new();
+    let id = spawn(&mut host, "deep", &[]);
+    host.run_to_pause(id, b"deep", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
+    let memory = host.charged_frames(id).expect("live") * FRAME_SIZE;
+    let quota = Quota {
+        memory: memory.next_multiple_of(1 << 18),
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id).0, Ending::Fault);
+    let short = host.finished(id).and_then(|f| f.short);
+    assert_eq!(short.map(|s| s.by), Some(Refused::Limit));
 }
 
 /// A cell the host forks 400 times, each copy killed, writes its stack after

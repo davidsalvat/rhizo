@@ -12,7 +12,8 @@
 // natively on Linux too (cells/expected.rs).
 //
 // With an argument, one part alone: `restart`, `nanosleep`, `suspend` or
-// `timedwait`.
+// `timedwait`; or `pause` or `poll`, that call alone, to be ended by a signal
+// from outside.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
@@ -289,6 +290,14 @@ static void part_requeue(void) {
     printf("broadcast woke %d\n", done);
 }
 
+// A call that only a SIGUSR1 from outside ends, whatever SA_RESTART says.
+static void part_outside(int polls) {
+    on(SIGUSR1, SA_RESTART);
+    printf("ready\n");
+    int r = polls ? poll(NULL, 0, -1) : pause();
+    printf("%d errno %d hits %d\n", r, errno, (int)hits);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *part = argc > 1 ? argv[1] : "";
@@ -308,6 +317,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(part, "timedwait") == 0) {
         part_timedwait();
+        return 0;
+    }
+    if (strcmp(part, "pause") == 0 || strcmp(part, "poll") == 0) {
+        part_outside(part[1] == 'o');
         return 0;
     }
     part_restart();

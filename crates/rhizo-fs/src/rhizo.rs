@@ -89,9 +89,12 @@ impl Place<'_> {
 const GENERATION: &[u8] = b"generation";
 
 impl Tables {
-    /// Whether directory `dir` is kept by the kernel: `/run/rhizo`, or one
-    /// of its subdirectories (only the kernel makes them).
+    /// Whether directory `dir` is kept by the kernel: `/dev`, `/run/rhizo`,
+    /// or one of its subdirectories (only the kernel makes them).
     pub(crate) fn kept_dir(&self, dir: Ino) -> bool {
+        if dir == dev::DEV {
+            return true;
+        }
         let Some(rhizo) = self.rhizo else {
             return false;
         };
@@ -169,10 +172,7 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return None;
         };
-        entries
-            .iter()
-            .find(|&(_, &i)| i == ino)
-            .map(|(n, _)| n.as_slice())
+        entries.iter().find(|&(_, &i)| i == ino).map(|(n, _)| &**n)
     }
 
     /// Removes entry `name` of kept directory `dir` and hands what it held
@@ -197,7 +197,7 @@ impl Tables {
                 self.kept_sockets -= 1;
                 self.released.push(h);
             }
-            Kept::Grant(g) => self.dropped.push((g, name)),
+            Kept::Grant(g) => self.dropped.push((g, name.to_vec())),
             Kept::Inbox | Kept::Generation => {}
         }
         let empty =
@@ -224,7 +224,7 @@ impl Tables {
 
     /// Names `ino` `name` in directory `dir` again.
     #[cold]
-    fn put_back(&mut self, dir: Ino, name: Vec<u8>, ino: Ino) {
+    fn put_back(&mut self, dir: Ino, name: Arc<[u8]>, ino: Ino) {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
             entries.insert(name, ino);
         }
@@ -377,7 +377,7 @@ impl Tables {
         self.may_change(&self.rhizo_dirs(rhizo))?;
         for sub in [&b"chan"[..], b"cell", b"accel"] {
             let names: Vec<Vec<u8>> = match self.step(rhizo, sub).map(|d| &self.inode(d).node) {
-                Ok(Node::Dir { entries, .. }) => entries.keys().cloned().collect(),
+                Ok(Node::Dir { entries, .. }) => entries.keys().map(|n| n.to_vec()).collect(),
                 _ => continue,
             };
             for n in &names {
@@ -401,14 +401,15 @@ impl Tables {
     }
 
     /// Bytes a copy of these files copies if the kernel changes its sockets
-    /// and its `/run/rhizo` before it runs: the tables and those directories.
+    /// and its `/run/rhizo` before it runs: the tables, those of volumes with
+    /// files open if others share them, and those directories.
     pub fn rhizo_cost(&self) -> u64 {
         let dirs = self.rhizo.map(|r| self.rhizo_dirs(r)).unwrap_or_default();
         let names = |(at, i): (usize, &Ino)| match &self.inode(*i).node {
-            Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::names_of(entries),
+            Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::copy_of(entries),
             _ => 0,
         };
-        self.size() + dirs.iter().enumerate().map(names).sum::<u64>()
+        self.size() + self.volumes_cost() + dirs.iter().enumerate().map(names).sum::<u64>()
     }
 
     /// What the `/run/rhizo` entry `path` stands for, to open or connect

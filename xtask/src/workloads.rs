@@ -183,6 +183,7 @@ fn laptop(
     let run = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT + Duration::from_secs(idle_secs.into()),
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -315,6 +316,7 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
     let run = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT + Duration::from_secs(secs.into()),
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,

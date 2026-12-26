@@ -575,3 +575,20 @@ impl Out {
         }
     }
 }
+
+/// Scenario "The numbers wrap" of `published-ports`: after 4,294,967,295
+/// requests, neither a connection's number nor an open watch's identifier is
+/// given again.
+#[test]
+fn identifiers_in_use_are_skipped_when_the_count_wraps() {
+    let mut w = relay();
+    let number = w.number();
+    let watch = attach(&mut w, 1);
+    assert_eq!((number, watch), (1, 2));
+    w.next = u32::MAX;
+    assert_eq!(ask(&mut w, 1, &Request::List), u32::MAX);
+    assert_eq!(ask(&mut w, 1, &Request::List), 3);
+    w.free(number);
+    w.next = u32::MAX;
+    assert_eq!(w.number(), 1, "free again, and the list is not over");
+}

@@ -55,9 +55,11 @@ Blocks of 4 KiB; integers little endian; every record carries a CRC-32C.
 header (blocks 0 and 1) and its entries (blocks 2 and 3). A header holds
 magic, version, generation, store identity (16 random bytes), how many
 entries there are and their CRC. An entry, of at most 32, holds name,
-volume identity (16 random bytes), start, size, files and cache. The slot
+volume identity (16 random bytes), start, size, files and cache, and its
+room: the size and files it may grow to (`grow-volumes` D1). The slot
 of the highest generation counts. A change writes the other slot: the
-entries, a flush, the header, a flush.
+entries, a flush, the header, a flush. The table is written once more, the
+same way, each time it is read (`grow-volumes` D3).
 
 **Volume region.**
 
@@ -639,6 +641,7 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.fsync_busy_us` | A write, an `fsync`, a read and a short sleep beside a cell that never stops, on one CPU |
 | `volume.revoke_copies_insns` | A revoke that ends the mounts of 500 suspended copies |
 | `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
+| `volume.remove_open_insns` | A removal on a volume with 1,000 files open |
 
 ## D11. Hostile inputs
 
@@ -673,6 +676,14 @@ log and tree, as for snapshots.
   the disk is lost, each of them fails instead. Room for all that a volume
   can have waiting (8 requests) is made as it is attached, so waiting never
   needs memory.
+- A disk that never answers costs the others half slices for at most 30 s,
+  once: the kernel then gives the device up for good, every volume fails,
+  and slices are whole again (`volume_attach_ends_with_the_disk`: a cell
+  without a volume runs to its end while the disk is silent).
+- What a cell sees of its volume (blocks and files until refused, its list
+  of names with their numbers, zeros where it wrote nothing) is the same
+  beside a cell of another domain that fills and empties its own
+  (`volume_colluders`). Time is not: both use one disk.
 - A removed file's blocks, or a removed volume's, are never readable
   again: a block never written reads as zeros without touching the disk.
   The bytes stay in the host's file until overwritten.

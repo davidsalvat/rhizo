@@ -10,8 +10,8 @@
 //! actions  per signal of the set, lowest first: handler, flags, restorer,
 //!          mask                                              (4 x u64)
 //! threads  per entry: tid u32, the call it waits in u8 (0 none of these,
-//!          1 a sleep, 2 `rt_sigsuspend`, 3 `rt_sigtimedwait`, 4 one on
-//!          descriptors not made again since the last resume), 1 if it has
+//!          1 a sleep, 2 `rt_sigsuspend`, 3 `rt_sigtimedwait`, 4 in
+//!          files written before, not read any more), 1 if it has
 //!          a saved mask u8, 1 if it has an alternate stack u8, a zero byte;
 //!          then mask, pending, stack address and size, saved mask, and two
 //!          words of the call: a sleep's `remaining`, or
@@ -102,7 +102,6 @@ fn encode_state(s: &Signals, left: u64, out: &mut Vec<u8>) {
             Blocking::Sleep { remaining } => (1, remaining, 0),
             Blocking::Suspend => (2, 0, 0),
             Blocking::TimedWait { set, info } => (3, set, info),
-            Blocking::Again => (4, 0, 0),
         };
         let on = flags & SS_DISABLE == 0;
         let kinds = call | (saved.is_some() as u64) << 8 | (on as u64) << 16;
@@ -196,11 +195,11 @@ pub(crate) fn decode(
         let at = threads_at + i * ENTRY;
         let w = |n: usize| u64_at(b, at + n * 8);
         let blocking = match (b[at + 4], w(6), w(7)) {
-            (0, 0, 0) => Blocking::None,
+            // 4 marked a call to be made again, which its wait now tells.
+            (0 | 4, 0, 0) => Blocking::None,
             (1, remaining, 0) => Blocking::Sleep { remaining },
             (2, 0, 0) => Blocking::Suspend,
             (3, set, info) if maskable(set) => Blocking::TimedWait { set, info },
-            (4, 0, 0) => Blocking::Again,
             _ => return None,
         };
         let saved = match (b[at + 5], w(5)) {

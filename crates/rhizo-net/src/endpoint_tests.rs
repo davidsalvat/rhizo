@@ -586,6 +586,52 @@ fn a_suspended_cell_keeps_its_inbox() {
     assert_eq!((net.take_refunds(5), net.take_refunds(8)), (0, 1));
 }
 
+/// Change `keep-kernel-endpoint`: a suspended cell's kernel endpoint stays
+/// served, with its rights; a request the kernel had not taken waits for
+/// the resume, and no one is asked meanwhile. It goes with the parked end
+/// if the snapshot is dropped.
+#[test]
+fn a_suspended_cell_keeps_its_kernel_endpoint() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    net.serve(b, 5, 0b101).unwrap();
+    net.send_message(cell, b"early", &[]).unwrap();
+    net.cell_suspended(5);
+    assert!(!net.has_requests() && net.take_request().is_none());
+    net.rekey_cell(5, 8);
+    assert_eq!((net.kernel_rights(5), net.kernel_rights(8)), (0, 0b101));
+    assert!(net.has_requests(), "it waited");
+    let got = net.take_request().unwrap();
+    assert_eq!((got.cell, &got.bytes[..]), (8, &b"early"[..]));
+    net.answer(8, b"done", &[]).unwrap();
+    assert_eq!(take(&mut net, cell), Ok((b"done".to_vec(), vec![])));
+    net.cell_suspended(8);
+    net.rekey_cell(8, 9);
+    assert!(!net.has_requests(), "none waited");
+    net.cell_suspended(9);
+    net.release(cell);
+    assert!(!net.serves(b));
+}
+
+/// Change `keep-kernel-endpoint`: a kernel endpoint whose grant is revoked
+/// while its cell is suspended is gone when the cell is back, and the
+/// request that waited on it is never served.
+#[test]
+fn a_kernel_endpoint_revoked_meanwhile_is_not_kept() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    net.serve(b, 5, 0b101).unwrap();
+    net.send_message(cell, b"early", &[]).unwrap();
+    net.cell_suspended(5);
+    net.grant_gone(1);
+    net.rekey_cell(5, 8);
+    assert_eq!(net.kernel_rights(8), 0);
+    assert!(!net.has_requests() && net.take_request().is_none());
+    assert_eq!(net.send_message(cell, b"late", &[]), Err(Error::Pipe));
+}
+
 /// Keys of cell handles (design D13, finding S15): the same words under
 /// the same secret give the same key, other words or another secret
 /// another.

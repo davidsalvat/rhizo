@@ -422,8 +422,9 @@ fn heap_memory_is_reused() {
 /// still succeeds (mapped from single frames), holds what is written, and
 /// gives every frame back.
 fn large_heap_allocations_survive_fragmentation() {
-    let before = memory::free_bytes();
-    let mut taken: Vec<u64> = Vec::with_capacity((before / FRAME_SIZE) as usize);
+    let (before, tables) = (free_or_in_heap(), crate::heap::window::tables());
+    let free = memory::free_bytes() / FRAME_SIZE;
+    let mut taken: Vec<u64> = Vec::with_capacity(free as usize);
     let mut kept = Vec::with_capacity(taken.capacity() / 2 + 1);
     while let Some(phys) = memory::with_frames(|f| f.alloc()).flatten() {
         taken.push(phys);
@@ -446,10 +447,9 @@ fn large_heap_allocations_survive_fragmentation() {
     for phys in kept {
         memory::with_frames(|f| f.free(phys));
     }
-    // All back, the window's tables included (change `add-heap-trim`):
-    // those its setup left are freed too, the first time.
-    let free = memory::free_bytes();
-    assert!(free >= before, "{} bytes not returned", before - free);
+    // All back, the window's tables included (change `add-heap-trim`).
+    assert_eq!(free_or_in_heap(), before, "every frame came back");
+    assert!(crate::heap::window::tables() <= tables, "none is left over");
 }
 
 /// Between host runs, every CPU can be made to flush its translations and

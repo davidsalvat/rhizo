@@ -2,7 +2,7 @@ name: bench
 
 # Timing benchmarks and their gate (change `faster-ci`, spec `benchmarks`):
 # every metric in full, the timing ones gated at the wide `ci` thresholds,
-# on each push to main and every night. Pull requests are gated on
+# after pushes to main and every night. Pull requests are gated on
 # instruction counts only (ci.yml). A failing gate opens or updates an issue
 # naming the metrics, the run and the commits since the last green run. The
 # README's tables come from this workflow's `bench-results` artifact.
@@ -18,7 +18,8 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  # A merge does not stop the run of the one before it: the newest waits.
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always

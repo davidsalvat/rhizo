@@ -171,6 +171,12 @@ pub struct Handles {
 }
 
 impl Handles {
+    /// The bytes `messages` messages of `bytes` bytes in all take at most
+    /// once here, as [`decode_room`] counts them.
+    pub fn messages_room(messages: usize, bytes: usize) -> u64 {
+        (2 * bytes + messages * MESSAGE_ROOM) as u64
+    }
+
     /// Whether there is nothing: no handle, no message, no session.
     pub fn is_empty(&self) -> bool {
         self.handles.is_empty() && self.messages.is_empty() && self.sessions.is_empty()
@@ -188,9 +194,9 @@ impl Handles {
 /// Bytes of the empty section, its length included.
 pub(crate) const EMPTY: usize = 8 + 8;
 
-/// Appends the section for `h` (its length first) to `out`.
-pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
-    let len = 8
+/// The length of what [`encode`] appends for `h`.
+pub(crate) fn encoded_len(h: &Handles) -> usize {
+    8 + 8
         + h.handles
             .iter()
             .map(|x| RECORD + x.label.as_bytes().len() + x.kind.tail())
@@ -216,9 +222,14 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
                     .map(|m| QUEUED + m.len())
                     .sum::<usize>()
             }
-        };
-    out.reserve(8 + len);
-    out.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+}
+
+/// Appends the section for `h` (its length first) to `out`.
+pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
+    let len = encoded_len(h);
+    out.reserve(len);
+    out.extend_from_slice(&((len - 8) as u64).to_le_bytes());
     out.extend_from_slice(&(h.handles.len() as u32).to_le_bytes());
     for x in &h.handles {
         let label = x.label.as_bytes();

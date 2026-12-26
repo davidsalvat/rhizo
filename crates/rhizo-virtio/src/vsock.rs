@@ -130,6 +130,8 @@ pub struct Stream {
     rx: VecDeque<u8>,
     /// Written, not yet sent.
     tx: VecDeque<u8>,
+    /// Bytes that ever left `tx`, sent or dropped with their connection.
+    left: u64,
     /// Payload bytes sent, and read, on this connection (wrapping).
     tx_cnt: u32,
     fwd_cnt: u32,
@@ -151,6 +153,7 @@ impl Stream {
             peer: None,
             rx: VecDeque::new(),
             tx: VecDeque::new(),
+            left: 0,
             tx_cnt: 0,
             fwd_cnt: 0,
             told: 0,
@@ -240,6 +243,16 @@ impl Stream {
         self.tx.len()
     }
 
+    /// Bytes that ever left the queue, sent or dropped.
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// What [`left`](Self::left) will be once all that is queued left.
+    pub fn end(&self) -> u64 {
+        self.left + self.tx.len() as u64
+    }
+
     /// Whether bytes received wait to be read.
     pub fn has_input(&self) -> bool {
         !self.rx.is_empty()
@@ -290,6 +303,7 @@ impl Stream {
             let n = self.tx.len().min(max).min(self.credit() as usize);
             if n > 0 {
                 out.extend(self.tx.drain(..n));
+                self.left += n as u64;
                 self.tx_cnt = self.tx_cnt.wrapping_add(n as u32);
                 return self.for_peer(op::RW, n as u32);
             }
@@ -362,7 +376,43 @@ impl Stream {
     fn close(&mut self) {
         self.peer = None;
         self.rx.clear();
+        self.left += self.tx.len() as u64;
         self.tx.clear();
+    }
+}
+
+/// The bytes of one kind among those that wait in a [`Stream`]'s queue.
+#[derive(Debug, Default)]
+pub struct Ahead {
+    /// Where runs of them end, as [`Stream::end`] counts, and how many bytes
+    /// each has; first in, first out.
+    runs: VecDeque<(u64, usize)>,
+    waiting: usize,
+}
+
+impl Ahead {
+    /// Runs shorter than this grow, so that small frames take no memory each.
+    const RUN: usize = 4 << 10;
+
+    /// `n` bytes of the kind were written, and the queue now ends at `end`.
+    pub fn add(&mut self, n: usize, end: u64) {
+        self.waiting += n;
+        match self.runs.back_mut() {
+            Some(run) if run.1 < Self::RUN => *run = (end, run.1 + n),
+            _ => self.runs.push_back((end, n)),
+        }
+    }
+
+    /// How many still wait once `left` bytes left the queue; a run counts
+    /// whole until its end did.
+    pub fn waiting(&mut self, left: u64) -> usize {
+        while let Some(&(end, n)) = self.runs.front()
+            && end <= left
+        {
+            self.waiting -= n;
+            self.runs.pop_front();
+        }
+        self.waiting
     }
 }
 
@@ -531,6 +581,16 @@ impl Gate {
             Some(_) => Some(self.stream.queued()),
             None => (!self.served).then_some(0),
         }
+    }
+
+    /// Bytes that ever left the queue ([`Stream::left`]).
+    pub fn left(&self) -> u64 {
+        self.stream.left()
+    }
+
+    /// Where the queue ends ([`Stream::end`]).
+    pub fn end(&self) -> u64 {
+        self.stream.end()
     }
 
     /// Queues `bytes` as [`write`](Self::write), or drops them if a

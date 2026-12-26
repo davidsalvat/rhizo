@@ -598,6 +598,40 @@ fn a_listener_not_parked_here_is_bound_again() {
     assert!(other.accept(l2).is_ok());
 }
 
+#[test]
+fn unread_counts_what_the_other_end_has_not_read() {
+    let mut net = Net::new();
+    let (kernel, cell, _) = connection(&mut net, 21);
+    assert_eq!(net.unread(kernel), Some(0));
+    assert_eq!(net.send(kernel, b"unread", None), Ok(6));
+    assert_eq!((net.unread(kernel), net.unread(cell)), (Some(6), Some(0)));
+    assert_eq!(drain(&mut net, cell).unwrap(), b"unread");
+    assert_eq!(net.unread(kernel), Some(0));
+    net.release(cell);
+    assert_eq!(net.unread(kernel), None);
+}
+
+/// A refusal for a full queue is told from one because nobody listens.
+#[test]
+fn listens_tells_a_full_queue_from_nobody() {
+    let mut net = Net::new();
+    net.enter(Ports::new(1));
+    let to = |port| Addr::Inet { ip: LOOPBACK, port };
+    let l = net.socket(Family::Inet, Type::Stream).unwrap();
+    net.bind(l, &to(80)).unwrap();
+    net.listen(l, 1).unwrap();
+    let mut connect = |port| {
+        let h = net.socket(Family::Inet, Type::Stream).unwrap();
+        (net.connect(h, &to(port)), net.listens(h, &to(port)))
+    };
+    assert_eq!(connect(81), (Err(Error::ConnRefused), false));
+    assert_eq!([connect(80), connect(80)], [(Ok(()), true); 2]);
+    assert_eq!(connect(80), (Err(Error::ConnRefused), true));
+    net.enter(Ports::new(2));
+    let h = net.socket(Family::Inet, Type::Stream).unwrap();
+    assert!(!net.listens(h, &to(80)), "another cell's");
+}
+
 /// [`Net::abort`] resets the other end, whatever either still had to read
 /// and wherever that end is; it closes the caller's.
 #[test]

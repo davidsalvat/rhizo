@@ -152,7 +152,7 @@ fn handles_round_trip() {
     let mut snap = Snapshot::from_bytes(none, Machine::Aarch64, crc32c).unwrap();
     assert!(!snap.has_handles() && snap.handles().is_empty());
     let tree = snap.tree();
-    snap.set_handles(&h);
+    assert!(snap.set_handles(&h));
     assert_eq!(snap.handles(), h);
     assert_eq!(snap.tree(), tree);
     let again = snap.export(&FakePhysicalMemory::new(), crc32c);

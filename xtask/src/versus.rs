@@ -14,6 +14,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+mod files;
+
 /// The agent's state sizes, in MiB (design D2).
 const SIZES: [u16; 2] = [16, 128];
 /// Copies of one saved agent (design D1).
@@ -87,12 +89,21 @@ type Samples = BTreeMap<(String, &'static str), Vec<f64>>;
 /// Runs the comparison.
 pub fn cmd(opts: &Options) -> Result {
     let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
+    // Rhizo through files on the host (design D17): a control kernel,
+    // copied aside, since every build writes the same image.
+    let built = build_kernel(Profile::Release, &["control"])?;
+    let mut control = crate::target_dir().join("compare-control-kernel");
+    if let Some(ext) = built.extension() {
+        control.set_extension(ext);
+    }
+    std::fs::copy(&built, &control).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
     let cells = crate::build_cells()?;
     let guest = Guest::Rhizo(kernel);
     let firecracker_missing = Vmm::Firecracker.unavailable_reason(opts.accel);
+    let mut digests = BTreeMap::new();
     for &mib in &opts.sizes {
-        let digest = match rhizo(opts, &guest, mib) {
+        let digest = match rhizo(opts, &guest, mib, Agent::C) {
             Ok((samples, digest)) => {
                 push(&mut metrics, mib, "rhizo", opts.vmm.id(), samples);
                 Some(digest)
@@ -102,23 +113,92 @@ pub fn cmd(opts: &Options) -> Result {
                 None
             }
         };
+        if let Some(d) = &digest {
+            digests.insert(mib, d.clone());
+        }
         let what = format!("{mib}mib/linux/firecracker");
         if let Some(why) = &firecracker_missing {
             skipped.push((what, why.clone()));
+        } else {
+            let mut samples = Samples::new();
+            match firecracker(
+                opts,
+                mib,
+                &Agent::C.initramfs(&cells)?,
+                Agent::C,
+                digest.as_deref(),
+                &mut samples,
+                &mut skipped,
+            ) {
+                Ok(()) => push(&mut metrics, mib, "linux", "firecracker", samples),
+                Err(why) => skipped.push((what, why)),
+            }
+        }
+        // Last, so the rows above are measured as before (design D17).
+        let dir = crate::target_dir().join(format!("compare-files-{mib}"));
+        match files::measure(
+            opts.vmm,
+            opts.accel,
+            &control,
+            opts.runs,
+            mib,
+            digest.as_deref(),
+            &dir,
+        ) {
+            Ok(samples) => push(&mut metrics, mib, "rhizo", opts.vmm.id(), samples),
+            Err(why) => skipped.push((format!("{mib}mib/rhizo/{} files", opts.vmm.id()), why)),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // The agent in CPython on both sides (design D18), after every row
+    // above, so they are measured as before.
+    let python = Agent::Python.initramfs(&cells);
+    for &mib in &opts.sizes {
+        let what = |side: &str| format!("{mib}mib/python/{side}");
+        let initramfs = match &python {
+            Ok(initramfs) => initramfs,
+            Err(why) => {
+                skipped.push((what("both"), why.clone()));
+                continue;
+            }
+        };
+        let digest = match rhizo(opts, &guest, mib, Agent::Python) {
+            // The C agent's digest at the same size (design D18).
+            Ok((_, digest)) if digests.get(&mib).is_some_and(|c| *c != digest) => {
+                skipped.push((
+                    what("both"),
+                    format!(
+                        "the agent in CPython answered digest {digest}, the C agent {}",
+                        digests[&mib]
+                    ),
+                ));
+                continue;
+            }
+            Ok((samples, digest)) => {
+                push(&mut metrics, mib, "rhizo", opts.vmm.id(), prefixed(samples));
+                Some(digest)
+            }
+            Err(why) => {
+                skipped.push((what(opts.vmm.id()), why));
+                None
+            }
+        };
+        if let Some(why) = &firecracker_missing {
+            skipped.push((what("firecracker"), why.clone()));
             continue;
         }
         let mut samples = Samples::new();
-        let agent = cells.join("agent_state");
         match firecracker(
             opts,
             mib,
-            &agent,
+            initramfs,
+            Agent::Python,
             digest.as_deref(),
             &mut samples,
             &mut skipped,
         ) {
-            Ok(()) => push(&mut metrics, mib, "linux", "firecracker", samples),
-            Err(why) => skipped.push((what, why)),
+            Ok(()) => push(&mut metrics, mib, "linux", "firecracker", prefixed(samples)),
+            Err(why) => skipped.push((what("firecracker"), why)),
         }
     }
     let results = crate::bench::results("compare", metrics, skipped);
@@ -135,6 +215,56 @@ pub fn cmd(opts: &Options) -> Result {
         path.display()
     ));
     Ok(())
+}
+
+/// The agent compared: `cells/c/agent_state.c`, or the same protocol and
+/// digests in CPython (`cells/python/agent_state.py`, design D18).
+#[derive(Clone, Copy, PartialEq)]
+enum Agent {
+    C,
+    Python,
+}
+
+impl Agent {
+    /// The Linux guest's initramfs: the C agent as `/init`; or beside it
+    /// the CPython cell's tree (the static CPython, its standard library,
+    /// the scripts in `/app`).
+    fn initramfs(self, cells: &Path) -> Result<Vec<u8>> {
+        let read =
+            |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+        let agent = read(&cells.join("agent_state"))?;
+        if self == Agent::C {
+            return Ok(refguest::initramfs_with(&agent, &[]));
+        }
+        let root = crate::cpython::root();
+        if !root.join("usr/bin/python3").exists() {
+            return Err("CPython not built (RHIZO_CPYTHON_SRC unset)".into());
+        }
+        let mut files = Vec::new();
+        compare::collect(&root, "", &mut files)?;
+        let entries: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        Ok(refguest::initramfs_with(&agent, &entries))
+    }
+
+    /// What the Linux kernel's command line adds for `mib` MiB: the
+    /// arguments of `/init`, or CPython as the first program instead.
+    fn boot_args(self, mib: u16) -> String {
+        match self {
+            Agent::C => format!("-- {mib}"),
+            Agent::Python => format!("rdinit=/usr/bin/python3 -- /app/agent_state.py {mib}"),
+        }
+    }
+}
+
+/// `samples` under the CPython agent's names (`python.<name>`).
+fn prefixed(samples: Samples) -> Samples {
+    samples
+        .into_iter()
+        .map(|((name, unit), v)| ((format!("python.{name}"), unit), v))
+        .collect()
 }
 
 /// Adds one metric per sampled figure of one side.
@@ -156,10 +286,11 @@ fn push(metrics: &mut Vec<Metric>, mib: u16, guest: &str, vmm: &str, samples: Sa
 /// Rhizo's side: `opts.runs` boots of a `bench-cell` kernel with
 /// `bench=compare mib=N` (design D6, D9); its samples, and the digest the
 /// agent answered.
-fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
+fn rhizo(opts: &Options, guest: &Guest, mib: u16, agent: Agent) -> Result<(Samples, String)> {
     let run = RunOptions {
         stop_at_ready: false,
         timeout: crate::bench::RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -169,7 +300,10 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
         pin: false,
         clear_buffers: false,
         memory_mib: MEMORY_MIB,
-        bench: Some(Bench::Compare { mib }),
+        bench: Some(Bench::Compare {
+            mib,
+            python: agent == Agent::Python,
+        }),
         shard: None,
         selfcheck: None,
         control: false,
@@ -289,27 +423,31 @@ pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -
 fn firecracker(
     opts: &Options,
     mib: u16,
-    agent: &Path,
+    initramfs: &[u8],
+    agent: Agent,
     digest: Option<&str>,
     samples: &mut Samples,
     skipped: &mut Vec<(String, String)>,
 ) -> Result {
     let binary = tools::firecracker()?;
     let kernel = tools::reference_kernel()?;
-    let agent = std::fs::read(agent).map_err(|e| format!("cannot read the agent: {e}"))?;
     // Sockets and snapshots under /tmp: a socket's path has at most 107 bytes.
     let dir = std::env::temp_dir().join(format!("rhizo-versus-{}-{mib}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let initrd = dir.join("initrd.cpio");
-    std::fs::write(&initrd, refguest::initramfs_with(&agent, &[])).map_err(|e| e.to_string())?;
+    std::fs::write(&initrd, initramfs).map_err(|e| e.to_string())?;
     let config = |dirty: bool| {
         format!(
             "{{\"boot-source\": {{\"kernel_image_path\": {:?}, \"boot_args\": {:?}, \
              \"initrd_path\": {:?}}}, \"drives\": [], \"machine-config\": {{\"vcpu_count\": \
              {CPUS}, \"mem_size_mib\": {MEMORY_MIB}, \"track_dirty_pages\": {dirty}}}}}",
             kernel.display().to_string(),
-            format!("{} -- {mib}", vmm::linux_cmdline(Vmm::Firecracker)),
+            format!(
+                "{} {}",
+                vmm::linux_cmdline(Vmm::Firecracker),
+                agent.boot_args(mib)
+            ),
             initrd.display().to_string()
         )
     };
@@ -349,13 +487,17 @@ fn firecracker(
             let t0 = Instant::now();
             vm.pause()?;
             vm.snapshot(&snap, "Full")?;
-            add(samples, "suspend_us", "us", micros(t0));
-            add(
-                samples,
-                "snapshot_bytes",
-                "bytes",
-                snapshot_bytes(&snap)? as f64,
-            );
+            let (took, bytes) = (micros(t0), snapshot_bytes(&snap)? as f64);
+            // Its snapshot is a file already: the same figures face
+            // Rhizo's file (design D17).
+            for (name, unit, value) in [
+                ("suspend_us", "us", took),
+                ("file_suspend_us", "us", took),
+                ("snapshot_bytes", "bytes", bytes),
+                ("file_snapshot_bytes", "bytes", bytes),
+            ] {
+                add(samples, name, unit, value);
+            }
             drop(vm);
             if boot == 0 {
                 rename_snapshot(&snap, &base)?;
@@ -386,10 +528,16 @@ fn firecracker(
                     // figures face Rhizo's diff save (task 4.2 of
                     // `diff-save`).
                     let bytes = snapshot_bytes(&diff)? as f64;
-                    add(samples, "suspend_diff_us", "us", elapsed);
-                    add(samples, "save_diff_us", "us", elapsed);
-                    add(samples, "diff_bytes", "bytes", bytes);
-                    add(samples, "save_diff_bytes", "bytes", bytes);
+                    for (name, unit, value) in [
+                        ("suspend_diff_us", "us", elapsed),
+                        ("save_diff_us", "us", elapsed),
+                        ("file_diff_us", "us", elapsed),
+                        ("diff_bytes", "bytes", bytes),
+                        ("save_diff_bytes", "bytes", bytes),
+                        ("file_diff_bytes", "bytes", bytes),
+                    ] {
+                        add(samples, name, unit, value);
+                    }
                     remove_snapshot(&diff);
                 }
                 Err(why) => {
@@ -405,7 +553,11 @@ fn firecracker(
             let mut vm = Fc::restore(&binary, &dir, &base, 200 + i)?;
             check(vm.request()?)?;
             if i > 0 {
-                add(samples, "resume_us", "us", micros(t0));
+                let took = micros(t0);
+                add(samples, "resume_us", "us", took);
+                // Restored from its file: the same figure faces Rhizo's
+                // load from a file (design D17).
+                add(samples, "file_resume_us", "us", took);
             }
         }
         // Copies: N restores of one snapshot, one after the other, all
@@ -424,11 +576,22 @@ fn firecracker(
                 copies.push(vm);
             }
             add(samples, &format!("fork_{n}_us"), "us", micros(t0));
-            let pss = copies
-                .iter()
-                .map(|vm| vmm::process_pss_bytes(vm.child.id()))
-                .sum::<Option<u64>>()
-                .ok_or("cannot read the PSS of the Firecracker processes")?;
+            let mut pss = 0;
+            for (i, vm) in copies.iter_mut().enumerate() {
+                let pid = vm.child.id();
+                pss += vmm::process_pss_bytes(pid).ok_or_else(|| {
+                    let state = match vm.child.try_wait() {
+                        Ok(Some(status)) => format!("it ended: {status}"),
+                        Ok(None) => std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                            .err()
+                            .map_or("its smaps_rollup has no Pss line".into(), |e| e.to_string()),
+                        Err(e) => e.to_string(),
+                    };
+                    format!(
+                        "cannot read the PSS of Firecracker copy {i} of {n} (pid {pid}): {state}"
+                    )
+                })?;
+            }
             add(
                 samples,
                 &format!("host_bytes_{n}"),
@@ -641,6 +804,23 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
         ),
         ("save_diff_bytes".into(), "Diff file size".into()),
         ("resume_us".into(), "Resume until the answer".into()),
+        (
+            "file_suspend_us".into(),
+            "Suspend to a file on the host".into(),
+        ),
+        ("file_snapshot_bytes".into(), "Snapshot file size".into()),
+        (
+            "file_diff_us".into(),
+            "Diff to a file on the host after one request".into(),
+        ),
+        (
+            "file_diff_bytes".into(),
+            "Diff file size on the host".into(),
+        ),
+        (
+            "file_resume_us".into(),
+            "From a file on the host until the answer".into(),
+        ),
     ];
     for n in COPIES {
         rows.push((
@@ -662,15 +842,21 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
     }
     rows.push(("boot_us".into(), "Rhizo VM boot (once per machine)".into()));
     let mut out = String::new();
-    for &mib in sizes {
-        out += &format!(
-            "\n### {mib} MiB of state\n\n| Operation | Rhizo | Firecracker | Firecracker / Rhizo |\n\
-             |---|---|---|---|\n"
+    let sections = sizes
+        .iter()
+        .map(|&mib| (mib, "", format!("{mib} MiB of state")))
+        .chain(
+            sizes
+                .iter()
+                .map(|&mib| (mib, "python.", format!("CPython agent, {mib} MiB of state"))),
         );
+    for (mib, prefix, title) in sections {
+        let mut body = String::new();
         for (name, label) in &rows {
+            let name = format!("{prefix}{name}");
             let (r, f) = (
-                find(results, mib, name, "rhizo"),
-                find(results, mib, name, "linux"),
+                find(results, mib, &name, "rhizo"),
+                find(results, mib, &name, "linux"),
             );
             if r.is_none() && f.is_none() {
                 continue;
@@ -689,7 +875,13 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
                 (Some(r), Some(f)) if r.median > 0.0 => format!("{:.1}×", f.median / r.median),
                 _ => "—".into(),
             };
-            out += &format!("| {label} | {} | {} | {ratio} |\n", cell(r), cell(f));
+            body += &format!("| {label} | {} | {} | {ratio} |\n", cell(r), cell(f));
+        }
+        if !body.is_empty() {
+            out += &format!(
+                "\n### {title}\n\n| Operation | Rhizo | Firecracker | Firecracker / Rhizo |\n\
+                 |---|---|---|---|\n{body}"
+            );
         }
     }
     if let Some(runner) = &results.runner {
@@ -842,6 +1034,37 @@ mod tests {
             table.contains("| Diff file size | 20 KiB (p90 20 KiB, 1 runs) | 1.0 MiB (p90 1.0 MiB, 1 runs) | 51.2× |"),
             "{table}"
         );
+    }
+
+    /// Both sides through files on the host (design D17) share rows.
+    #[test]
+    fn versus_table_shows_rows_through_files() {
+        let (mut rhizo, mut linux) = (Samples::new(), Samples::new());
+        for (samples, us, bytes) in [(&mut rhizo, 20000.0, 2.0e6), (&mut linux, 2.0e6, 5.0e8)] {
+            add(samples, "file_suspend_us", "us", us);
+            add(samples, "file_snapshot_bytes", "bytes", bytes);
+            add(samples, "file_resume_us", "us", us / 4.0);
+        }
+        let mut metrics = Vec::new();
+        push(&mut metrics, 16, "rhizo", "firecracker", rhizo);
+        push(&mut metrics, 16, "linux", "firecracker", linux);
+        let results = Results {
+            environment: "compare".into(),
+            date: "2026-12-26".into(),
+            kvm: true,
+            metrics,
+            skipped: Vec::new(),
+            runner: None,
+        };
+        let table = table(&results, &[16]);
+        for row in [
+            "| Suspend to a file on the host | 20.0 ms (p90 20.0 ms, 1 runs) | 2000.0 ms (p90 2000.0 ms, 1 runs) | 100.0× |",
+            "| Snapshot file size | 1.9 MiB (p90 1.9 MiB, 1 runs) | 476.8 MiB (p90 476.8 MiB, 1 runs) | 250.0× |",
+            "| From a file on the host until the answer | 5.0 ms (p90 5.0 ms, 1 runs) | 500.0 ms (p90 500.0 ms, 1 runs) | 100.0× |",
+        ] {
+            assert!(table.contains(row), "{row}\n{table}");
+        }
+        assert!(!table.contains("Diff to a file"), "{table}");
     }
 
     #[test]

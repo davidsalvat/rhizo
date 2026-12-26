@@ -257,7 +257,8 @@ fn page_unlimited(holds: u64) -> Option<u64> {
 /// [`page_unlimited`], of 2 MiB.
 fn large_unlimited(holds: u64) -> Option<u64> {
     let _p = cost::scope(Part::Frames);
-    memory::alloc_unlimited((LARGE_PAGE_SIZE / FRAME_SIZE) as usize, holds)
+    let take = || memory::alloc_unlimited((LARGE_PAGE_SIZE / FRAME_SIZE) as usize, holds);
+    take().or_else(|| crate::heap::trimmed_for(take))
 }
 
 impl Frames for KernelFrames {
@@ -286,17 +287,22 @@ impl Frames for KernelFrames {
         ImageFrames.alloc_large()
     }
 
+    fn over_limit(&mut self) {
+        memory::refuse(memory::Refused::Limit);
+    }
+
     /// What the kernel keeps for itself only once nothing else is left.
     fn alloc_set_aside(&mut self, size: PageSize, aside: &AtomicU64) -> Option<u64> {
         let _p = cost::scope(Part::Frames);
         let count = (size.bytes() / FRAME_SIZE) as usize;
         memory::alloc_set_aside(count, aside, true)
             .or_else(|| {
+                let take = || memory::alloc_set_aside(count, aside, true);
                 if size != PageSize::Small {
-                    return None; // as in `alloc_large`
+                    return crate::heap::trimmed_for(take); // as in `alloc_large`
                 }
                 drop_images();
-                memory::alloc_set_aside(count, aside, true)
+                take()
             })
             .or_else(|| {
                 closing_gives_way(0);

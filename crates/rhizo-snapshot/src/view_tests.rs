@@ -260,8 +260,8 @@ fn views_exported_as_snapshot_views() {
             .mount_snapshot(path, &volume.snapshot().unwrap())
             .unwrap();
     }
-    snap.set_files(&files);
-    snap.set_handles(&Handles::default());
+    assert!(snap.set_files(&files));
+    assert!(snap.set_handles(&Handles::default()));
     let out = Snapshot::from_bytes(
         snap.export(&FakePhysicalMemory::new(), crc32c),
         Machine::Aarch64,

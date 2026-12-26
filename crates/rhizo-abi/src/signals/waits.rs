@@ -410,6 +410,7 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: K
                 t.regs.gpr[0] = r as u64;
                 Wait::Ready
             }
+            None if wait == Wait::Volume => Wait::Answered,
             None => Wait::Again,
         };
         if let Some(s) = cell.signals.as_deref_mut() {
@@ -418,23 +419,15 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: K
     }
 }
 
-/// The current thread enters a handler of `action`: the call it has not
-/// made again yet ([`Signals::calls_again`]) ends as if it still waited in
-/// it.
+/// The current thread enters a handler of `action`: the call it was woken
+/// to make again, and has not made yet, ends as if it still waited in it.
 pub(super) fn made_again(cell: &mut Cell, arch: Arch, action: &signals::Action) {
     let t = cell.threads.current_mut();
-    let Some(s) = cell.signals.as_deref_mut() else {
-        return;
-    };
-    if s.thread(t.tid)
-        .is_none_or(|s| s.blocking != Blocking::Again)
-    {
+    // One that moved bytes returns their count instead.
+    if t.wait != Wait::Again || t.done != 0 {
         return;
     }
-    running_off(s, t.tid);
-    let again = action.flags & SA_RESTART != 0 && restarts(arch, call_number(arch, &t.regs));
-    // One that moved bytes returns their count instead.
-    if !again && t.done == 0 {
+    if action.flags & SA_RESTART == 0 || !restarts(arch, call_number(arch, &t.regs)) {
         t.regs.pc += arch.syscall_len();
         t.regs.gpr[0] = (-EINTR) as u64;
     }

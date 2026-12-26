@@ -55,6 +55,11 @@ impl Dir {
     pub fn broker_key(&self) -> PathBuf {
         self.0.join("broker.key")
     }
+    /// The published ports, as the server lists them for `ps`
+    /// (`crate::publish`).
+    pub fn ports(&self) -> PathBuf {
+        self.0.join("ports")
+    }
     /// The kernel image the VM booted (a copy: later builds replace the
     /// original).
     pub fn kernel(&self) -> PathBuf {
@@ -67,6 +72,8 @@ impl Dir {
     pub fn clean(&self) {
         for file in [
             self.0.join("state.new"),
+            self.0.join("ports.new"),
+            self.ports(),
             self.socket(),
             self.kernel(),
             self.log(),
@@ -106,6 +113,9 @@ pub struct Info {
     /// Whether the VM is for tenants that do not trust each other
     /// (`up --production`).
     pub production: bool,
+    /// Whether cells without a memory limit leave memory free (not with
+    /// `up --unlimited`, nor under a server older than the rule).
+    pub leave_free: bool,
 }
 
 impl Info {
@@ -120,7 +130,11 @@ impl Info {
         if let Some(u) = &self.unseen {
             text += &format!("unseen={u}\n");
         }
-        for (name, on) in [("pinned", self.pinned), ("production", self.production)] {
+        for (name, on) in [
+            ("pinned", self.pinned),
+            ("production", self.production),
+            ("leave_free", self.leave_free),
+        ] {
             if on {
                 text += &format!("{name}=1\n");
             }
@@ -152,6 +166,7 @@ impl Info {
             unseen: field("unseen").map(String::from),
             pinned: field("pinned") == Some("1"),
             production: field("production") == Some("1"),
+            leave_free: field("leave_free") == Some("1"),
         })
     }
 
@@ -202,6 +217,7 @@ mod tests {
             unseen: Some("a predictor barrier; more".into()),
             pinned: true,
             production: true,
+            leave_free: true,
         };
         assert_eq!(Info::decode(&info.encode()), Some(info.clone()));
         // A version-3 server wrote no protocol.
@@ -211,6 +227,7 @@ mod tests {
             unseen: None,
             pinned: false,
             production: false,
+            leave_free: false,
             ..info
         };
         assert_eq!(old.encode().lines().count(), 7);

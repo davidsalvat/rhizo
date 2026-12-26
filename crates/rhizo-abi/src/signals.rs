@@ -121,6 +121,9 @@ pub(crate) fn rt_sigaction<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: K
     if size != SIGSET || !(1..=u64::from(signals::NSIG)).contains(&sig) {
         return -EINVAL;
     }
+    // Without signal state, a cell of one thread does not note that a call it
+    // was woken to make again was made: none is left, and a handler ends none.
+    cell.threads.current_mut().wait = Wait::Ready;
     let sig = sig as u8;
     let new = if act == 0 {
         None
@@ -479,7 +482,8 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: K
     drop_ignored(cell, cx, tid);
     // Between two pieces of a call only what ends the cell comes (design D2
     // of `bound-long-calls`).
-    if cell.threads.current().done & Thread::CUT != 0 {
+    let current = cell.threads.current();
+    if current.done & Thread::CUT != 0 || current.wait == Wait::Cut {
         let ends = cell.signals.as_deref().and_then(|s| s.fatal(tid));
         return ends.map_or(Delivered::Nothing, Delivered::Ends);
     }
@@ -489,6 +493,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: K
         };
         let Some(sig) = s.deliverable(tid) else {
             waits::running(s, tid);
+            cell.threads.look_again();
             return done;
         };
         let info = s.take(tid, sig).unwrap_or_default();
@@ -1500,6 +1505,24 @@ mod tests {
         (w, me, other)
     }
 
+    fn one_thread() -> World {
+        let mut w = with_stack(Arch::Aarch64);
+        w.services.return_page = Some(w.frame());
+        w
+    }
+
+    /// Another cell sends `sig` to the current thread.
+    fn notify(w: &mut World, sig: u8) {
+        let notice = Notice {
+            target: w.cell.id,
+            tid: w.cell.threads.current().tid,
+            sig,
+            domain: 0,
+            info: Info::default(),
+        };
+        assert!(w.notice(notice), "a thread runs");
+    }
+
     /// Thread `from` sends `sig` to thread `to` with `tgkill`.
     fn send(w: &mut World, from: u32, to: u32, sig: u8) -> Outcome {
         assert!(w.cell.threads.make_current(from));
@@ -1642,6 +1665,73 @@ mod tests {
         assert_eq!(w.services.random, 2 * LONG, "every byte its own");
     }
 
+    /// Spec `linux-abi`, "Device files": a long read of a device gives up the
+    /// CPU as `getrandom` does, a copy's bytes are its own, and a descriptor
+    /// closed under it ends it with the bytes it gave.
+    #[test]
+    fn signals_a_long_read_of_a_device_is_cut() {
+        for path in [&b"/dev/urandom"[..], b"/dev/zero"] {
+            let (mut w, me, other) = long_call(SIGUSR1);
+            let flags = rhizo_fs::OpenFlags {
+                read: true,
+                ..Default::default()
+            };
+            let fd = u64::from(w.fs.open(None, path, flags, 0).unwrap());
+            let read = |w: &mut World| {
+                w.cell.regs_mut().pc += 4;
+                w.call(63 /* read */, &[fd, BUFFER, LONG])
+            };
+            let pc = w.cell.regs().pc;
+            for _ in 0..4 {
+                assert_eq!(read(&mut w).1, Outcome::Yield);
+                assert_eq!(w.cell.regs().pc, pc, "back at its call");
+            }
+            assert_eq!(read(&mut w).0, LONG as i64);
+            let given = if path == b"/dev/zero" { 0 } else { LONG };
+            assert_eq!(w.services.random, given);
+            // A copy in the middle starts again.
+            assert_eq!(read(&mut w).1, Outcome::Yield);
+            w.abi = crate::Abi::new(Arch::Aarch64);
+            w.services.random = 0;
+            w.services.wanted = false;
+            assert_eq!(read(&mut w).0, LONG as i64);
+            assert_eq!(w.services.random, given, "every byte its own");
+            // `readv` may end short.
+            w.services.wanted = true;
+            let iov = [BUFFER, LONG].map(u64::to_le_bytes).concat();
+            w.poke(DATA, &iov);
+            assert_eq!(w.call(65 /* readv */, &[fd, DATA, 1]).0, 16 * 1024);
+            // Of many small buffers too, and it leaves no count, with which a
+            // copy would go on after bytes its source has.
+            let small: Vec<u8> = (0..1024u64)
+                .flat_map(|i| [BUFFER + i * 100, 100].map(u64::to_le_bytes).concat())
+                .collect();
+            w.poke(BUFFER + LONG - 16 * 1024, &small);
+            let (n, out) = w.call(65 /* readv */, &[fd, BUFFER + LONG - 16 * 1024, 1024]);
+            assert!(
+                out == Outcome::Resume && n < 20 * 1024,
+                "{n} bytes in one go"
+            );
+            assert_eq!(w.cell.threads.current().done, 0);
+            // Closed by another thread between two pieces.
+            assert_eq!(read(&mut w).1, Outcome::Yield);
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(57 /* close */, &[fd]).0, 0);
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(read(&mut w).0, 16 * 1024, "the bytes given");
+            // In a copy, whose own bytes are to come, it gave none yet.
+            let fd = u64::from(w.fs.open(None, path, flags, 0).unwrap());
+            w.cell.regs_mut().pc += 4;
+            assert_eq!(w.call(63, &[fd, BUFFER, LONG]).1, Outcome::Yield);
+            w.abi = crate::Abi::new(Arch::Aarch64);
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(57, &[fd]).0, 0);
+            assert!(w.cell.threads.make_current(me));
+            w.cell.regs_mut().pc += 4;
+            assert_eq!(w.call(63, &[fd, BUFFER, LONG]).0, -9);
+        }
+    }
+
     /// Another thread unmaps the buffer between two pieces.
     #[test]
     fn signals_a_cut_call_loses_its_buffer() {
@@ -1680,6 +1770,40 @@ mod tests {
         assert_eq!(waiting(&w, me), (Wait::Ready, LONG as i64, pc + 4));
     }
 
+    /// The same for a write to the console, which has a count; with one
+    /// thread too, whose calls otherwise look at nothing first.
+    #[test]
+    fn signals_wait_for_the_end_of_a_cut_write() {
+        const LEN: u64 = 3 * 4096 + 5;
+        for alone in [false, true] {
+            let (mut w, me, other) = long_call(SIGUSR1);
+            if alone {
+                assert!(w.cell.threads.make_current(other));
+                assert!(w.cell.threads.exit_current().is_some());
+            }
+            let piece = |w: &mut World| {
+                w.cell.regs_mut().pc += 4;
+                w.call(64, &[1, BUFFER, LEN])
+            };
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            if alone {
+                notify(&mut w, SIGUSR1);
+            } else {
+                send(&mut w, other, me, SIGUSR1);
+            }
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            let regs = *w.cell.regs();
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            assert_eq!(w.cell.regs().pc, regs.pc);
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            assert_eq!(piece(&mut w), (LEN as i64, Outcome::Signal));
+            assert_eq!(w.deliver(), Delivered::Handler);
+            assert_eq!(w.services.console.bytes().len() as u64, LEN);
+        }
+    }
+
     #[test]
     fn signals_that_end_the_cell_come_between_two_pieces() {
         const SIGTERM: u8 = 15;
@@ -1707,6 +1831,30 @@ mod tests {
         assert_eq!(piece(&mut w).0, LONG as i64);
     }
 
+    /// A `munmap` cut half way: a signal for its thread waits for its end,
+    /// also when the kernel goes on with it and not the thread.
+    #[test]
+    fn signals_and_a_cut_unmapping() {
+        const RANGE: u64 = 0x4000_0000;
+        let unmap = |w: &mut World| {
+            w.cell.regs_mut().pc += 4;
+            w.call(215, &[RANGE, 6 << 20])
+        };
+        let (mut w, me, _) = long_call(SIGUSR1);
+        w.map(RANGE, 6 << 20, PageFlags::USER | PageFlags::NO_EXECUTE);
+        assert_eq!(unmap(&mut w).1, Outcome::Yield);
+        assert_eq!(w.cell.threads.open, me);
+        // Not from a thread of the cell, which would wait: from the host.
+        let signals = w.cell.signals.as_deref_mut().unwrap();
+        assert!(signals.post(SIGUSR1, me, Info::default()).is_ok());
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        w.abi.go_on(&mut w.cell);
+        assert_eq!(w.call(215, &[RANGE, 6 << 20]).1, Outcome::Yield);
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        assert_eq!(unmap(&mut w), (0, Outcome::Signal));
+        assert_eq!(w.deliver(), Delivered::Handler);
+    }
+
     /// A count that no call left, as a forged snapshot has it, moves no
     /// part of a call that counts none.
     #[test]
@@ -1719,43 +1867,111 @@ mod tests {
         assert_eq!(w.cell.threads.current().done, 0);
     }
 
-    /// The cell was just restored, or is a copy, before it is filed.
-    fn calls_again(w: &mut World) {
-        let s = w.cell.signals.as_deref_mut().unwrap();
-        assert!(s.calls_again(&w.cell.threads));
-        w.cell.threads.wake_io(); // as the kernel files it
-    }
-
-    /// A restored thread makes its call on descriptors again; a signal that
-    /// comes before it does ends the call as if it still waited in it, so
-    /// that a `poll` or `pause` whose only signal that was does not wait for
-    /// ever.
+    /// A thread woken by something that does not satisfy its call on
+    /// descriptors (or new to the scheduler) is to make the call again. A
+    /// signal that comes before it does ends the call as if it still waited
+    /// in it, so that a `poll` or `pause` whose only signal that was does
+    /// not wait for ever; one that comes later ends nothing.
     #[test]
-    fn signals_interrupt_a_restored_call_not_made_again_yet() {
-        for restart in [false, true] {
-            let (mut w, me, other) = two_threads(if restart { SA_RESTART } else { 0 });
+    fn signals_interrupt_a_call_not_made_again_yet() {
+        for (threads, restart) in [(1, false), (1, true), (2, false), (2, true)] {
+            let flags = if restart { SA_RESTART } else { 0 };
+            let mut w = match threads {
+                1 => one_thread(),
+                _ => two_threads(flags).0,
+            };
+            handle(&mut w, false, SIGUSR1, flags, 0);
             let pc = read_empty_pipe(&mut w);
-            let call = w.cell.threads.current().regs.pc;
-            calls_again(&mut w);
-            send(&mut w, other, me, SIGUSR1);
-            assert_eq!(waiting(&w, me).2, call, "it does not wait");
-            assert!(w.cell.threads.make_current(me));
-            assert_eq!(w.deliver(), Delivered::Handler);
-            w.call(139, &[]);
-            match restart {
-                true => assert_eq!(w.cell.regs().pc, call, "made again"),
-                false => assert_eq!(waiting(&w, me), (Wait::Ready, -EINTR, pc)),
+            let call = w.cell.regs().pc;
+            // It enters its code, but is preempted before the call.
+            for ran in [false, true] {
+                w.cell.threads.current_mut().wait = Wait::Io { until: None };
+                assert!(w.cell.threads.wake_io());
+                if ran {
+                    assert_eq!(w.deliver(), Delivered::Nothing);
+                }
+                notify(&mut w, SIGUSR1);
+                assert_eq!(w.cell.regs().pc, call, "it does not wait");
+                assert_eq!(w.deliver(), Delivered::Handler);
+                w.call(139, &[]);
+                match restart {
+                    true => assert_eq!(w.cell.regs().pc, call, "made again"),
+                    false => {
+                        let tid = w.cell.threads.current().tid;
+                        assert_eq!(waiting(&w, tid), (Wait::Ready, -EINTR, pc));
+                        w.cell.regs_mut().pc = call;
+                    }
+                }
             }
-            // Once made again, a call is over when its thread runs.
+            // Made again, the call is over: the next signal ends nothing.
             w.cell.threads.current_mut().wait = Wait::Io { until: None };
-            calls_again(&mut w);
+            assert!(w.cell.threads.wake_io());
             assert_eq!(w.deliver(), Delivered::Nothing);
+            let pid = w.cell.pid;
+            assert_eq!(w.call(172, &[]).0, pid.into());
             let at = w.cell.regs().pc;
-            send(&mut w, other, me, SIGUSR1);
-            assert!(w.cell.threads.make_current(me));
+            notify(&mut w, SIGUSR1);
             assert_eq!(w.deliver(), Delivered::Handler);
             w.call(139, &[]);
             assert_eq!(w.cell.regs().pc, at, "nothing to end");
+        }
+    }
+
+    /// A write that moved bytes before it waited, and is woken: a signal that
+    /// comes before it goes on ends it with their count, never `EINTR`, and
+    /// they are not written twice.
+    #[test]
+    fn signals_a_woken_call_returns_what_it_moved() {
+        for flags in [0, SA_RESTART] {
+            let mut w = long_call(SIGUSR1).0;
+            handle(&mut w, false, SIGUSR1, flags, 0);
+            let pc = read_empty_pipe(&mut w);
+            let write = w.cell.regs().gpr[0] + 1;
+            w.cell.regs_mut().pc = pc;
+            let made = w.call(64, &[write, BUFFER, 0x12000]);
+            assert_eq!(made.1, Outcome::Block);
+            w.cell.threads.current_mut().wait = Wait::Io { until: None };
+            assert!(w.cell.threads.wake_io());
+            notify(&mut w, SIGUSR1);
+            assert_eq!(w.deliver(), Delivered::Handler);
+            w.call(139, &[]);
+            let tid = w.cell.threads.current().tid;
+            let moved = rhizo_fs::PIPE_CAP as i64;
+            assert_eq!(waiting(&w, tid), (Wait::Ready, moved, pc));
+            assert_eq!(w.cell.threads.current().done, 0);
+        }
+    }
+
+    /// A cell without signal state does not note that its thread made its
+    /// call again: once it has a handler, no signal ends that call.
+    #[test]
+    fn signals_end_no_call_from_before_the_handler() {
+        let mut w = one_thread();
+        read_empty_pipe(&mut w);
+        assert!(w.cell.threads.wake_io());
+        handle(&mut w, false, SIGUSR1, 0, 0);
+        let at = w.cell.regs().pc;
+        notify(&mut w, SIGUSR1);
+        assert_eq!(w.deliver(), Delivered::Handler);
+        w.call(139, &[]);
+        assert_eq!(w.cell.regs().pc, at);
+    }
+
+    /// The disk answered a thread: no signal ends a call that waited for it.
+    #[test]
+    fn signals_end_no_call_the_disk_answered() {
+        let mut w = two_threads(0).0;
+        read_empty_pipe(&mut w);
+        let call = w.cell.regs().pc;
+        for answered in [true, false] {
+            w.cell.threads.current_mut().wait = Wait::Volume;
+            if answered {
+                assert!(w.abi.disk_answered(&mut w.cell, &w.fs));
+            }
+            notify(&mut w, SIGUSR1);
+            assert_eq!(w.deliver(), Delivered::Handler);
+            w.call(139, &[]);
+            assert_eq!(w.cell.regs().pc, call, "made again");
         }
     }
 

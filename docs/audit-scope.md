@@ -336,11 +336,11 @@ Ordered by what we most want answered.
 - Q8. Futexes, `clone3`, `epoll` and blocked calls across suspend, fork
   and `exit_group`: can a wait or a wake reach another cell's thread or a
   freed object?
-- Q9. The page cache shares file pages *by content* between cells. Can a
-  cell learn whether another cell holds a given page (a deduplication side
-  channel), or change a page another cell sees? (Eviction by another cell
-  is closed since S26, except of pages no cell maps under memory
-  pressure; deduplication is known and left to the hierarchy.) More
+- Q9. The page cache shares the pages of files the host published *by
+  content* between cells; any other file page is the mapping cell's own copy.
+  Can a cell change a page another cell sees, or have a page of its own
+  shared? (Eviction by another cell is closed since S26, except of pages no
+  cell maps under memory pressure.) More
   generally, is there kernel state besides those listed in
   [Cross-cell leaks](security.md#cross-cell-leaks) through which one cell
   can signal to another?

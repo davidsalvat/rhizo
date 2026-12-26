@@ -863,14 +863,17 @@ const CARRY: rhizo_cap::Rights = TALK.union(rhizo_cap::Rights::CARRY);
 /// check in a domain of 64 cells. Each ends with its host and every
 /// handle gone, so the figures after these measure what they did before
 /// (see `no_handles_left`). Then [`handle_pass`] in a tree with
-/// policies, where the exposure check walks (`handle_pass_policed`).
-pub(super) fn channels() -> [u64; 5] {
+/// policies, where the exposure check walks (`handle_pass_policed`), and
+/// [`channel_rtt`] while input waits for a cell that runs, among 1,000
+/// cells asleep (`channel_rtt_input`).
+pub(super) fn channels() -> [u64; 6] {
     [
         channel_rtt(),
         handle_pass(),
         revoke(),
         grant(),
         handle_pass_policed(),
+        channel_rtt_input(),
     ]
 }
 
@@ -880,7 +883,8 @@ pub(super) fn channels() -> [u64; 5] {
 /// of that label joins them), each pair run `3 * ROUNDS` times: robust
 /// time per round trip of the [`TRIPS`] the woken cell makes, counted from
 /// the moment the other waits for its first message and the host wakes
-/// it, to the end of both.
+/// it, to the end of both. With `input`, 1,000 cells sleep beside them, and
+/// the woken cell's standard input is full, with more waiting for room.
 fn round_trips(
     waker: &[&[u8]],
     waiter: &[&[u8]],
@@ -888,6 +892,7 @@ fn round_trips(
     rights: rhizo_cap::Rights,
     pass: Option<&[u8]>,
     policed: bool,
+    input: bool,
 ) -> u64 {
     const RUNS: usize = 3 * ROUNDS;
     let image = test_image("handles");
@@ -908,15 +913,35 @@ fn round_trips(
         }
         c
     });
+    let mut asleep = Vec::new();
+    if input {
+        let one = host.spawn(test_image("idle"), &[b"idle"], false, false);
+        asleep.push(one.expect("spawn"));
+        while !host.asleep(asleep[0]) {
+            host.step();
+        }
+        asleep.extend(host.fork(asleep[0], 999).expect("forked"));
+    }
     let base = host.waiting();
     let mut samples = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         host.finished.clear();
-        let a = host.spawn(image, waker, true, false).expect("spawn");
+        let a = match input {
+            true => {
+                let mut files = no_files();
+                files.host_input().expect("standard input");
+                host.spawn_with_files(image, waker, files, true, false)
+            }
+            false => host.spawn(image, waker, true, false),
+        };
+        let a = a.expect("spawn");
         let b = host.spawn(image, waiter, true, false).expect("spawn");
         host.grant_channel(a, b, rights, label).expect("a channel");
         if let Some(other) = pass {
             host.grant_channel(a, b, TALK, other).expect("a channel");
+        }
+        if input {
+            fill_input(&mut host, a);
         }
         // The waiter waits for its first message; the waker sleeps.
         while host.waiting() <= base {
@@ -931,12 +956,97 @@ fn round_trips(
             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
         }
     }
-    if let Some(c) = policed {
+    for c in policed.into_iter().chain(asleep) {
         host.kill(c);
     }
     drop(host);
     no_handles_left();
     robust(&mut samples)
+}
+
+/// Fills the standard input of cell `id`, asleep, and has another cell send
+/// it a line more, which waits for room.
+fn fill_input(host: &mut Host, id: u32) {
+    let full = alloc::vec![b'x'; rhizo_fs::PIPE_CAP];
+    assert!(matches!(host.input(id, Some(&full)), Some(Ok(()))));
+    let argv: [&[u8]; 4] = [b"handles", b"input", b"full", b"more"];
+    let sender = host.spawn(test_image("handles"), &argv, true, false);
+    let sender = sender.expect("spawn");
+    let by = rhizo_cap::Actor::Host;
+    host.grant(by, sender, id, rhizo_cap::Rights::INPUT, b"full")
+        .expect("input right");
+    host.run(|h| h.finished(sender).is_some());
+    let sent = host.finished(sender).expect("ended");
+    assert_eq!(sent.output, b"sent\n");
+}
+
+/// Robust figures of signals (design D12 of `add-signals`): a cell raising
+/// one, to its handler's return, over 1000; and a round trip between two
+/// cells, each of whose handlers signals the other through a cell handle,
+/// over 200. Each from the host's signal that starts it to the end of the
+/// cells.
+pub(super) fn signals() -> [u64; 2] {
+    let mut host = Host::new();
+    let image = test_image("signals");
+    let mut raise = Vec::with_capacity(3 * ROUNDS);
+    let mut rtt = Vec::with_capacity(3 * ROUNDS);
+    for _ in 0..3 * ROUNDS {
+        host.finished.clear();
+        let id = host.spawn(image, &[b"signals", b"bench-raise"], true, false);
+        let id = id.expect("spawn");
+        raise.push(signalled(&mut host, &[id], 12) / 1000);
+        let args: &[&[u8]] = &[b"signals", b"rally", b"/run/rhizo/cell/peer"];
+        let [a, b] = [(); 2].map(|()| {
+            let id = host.spawn(image, args, true, false);
+            id.expect("spawn")
+        });
+        for (from, to) in [(a, b), (b, a)] {
+            host.grant(
+                rhizo_cap::Actor::Host,
+                from,
+                to,
+                rhizo_cap::Rights::SIGNAL,
+                b"peer",
+            )
+            .expect("the signal right");
+        }
+        rtt.push(signalled(&mut host, &[a, b], 10) / 200);
+    }
+    drop(host);
+    no_handles_left();
+    [robust(&mut raise), robust(&mut rtt)]
+}
+
+/// The time from `sig`, sent to the first of `cells` once all wait, to the
+/// end of all.
+fn signalled(host: &mut Host, cells: &[u32], sig: u8) -> u64 {
+    while !cells.iter().all(|&id| host.waits(id)) {
+        host.step();
+    }
+    let t0 = bench_clock();
+    assert_eq!(host.signal(cells[0], sig), signals::Posted::Live);
+    host.run(|h| cells.iter().all(|&id| h.finished(id).is_some()));
+    let took = bench_ns(bench_clock() - t0).unwrap_or(0);
+    for &id in cells {
+        let ended = host.finished(id).map(|f| f.ending);
+        assert_eq!(ended, Some(Ending::Exit(0)));
+    }
+    took
+}
+
+/// How long after a timer of 1 ms is due a cell's `SIGALRM` handler runs, in
+/// ns by the cell's clock, the median of 100.
+pub(super) fn alarm_late() -> u64 {
+    let mut host = Host::new();
+    let args: &[&[u8]] = &[b"signals", b"bench-alarm"];
+    let id = host.spawn(test_image("signals"), args, true, false);
+    let id = id.expect("spawn");
+    host.run(|h| h.finished(id).is_some());
+    let output = &host.finished(id).expect("ended").output;
+    core::str::from_utf8(output)
+        .ok()
+        .and_then(|o| o.trim().strip_prefix("late_ns=")?.parse().ok())
+        .expect("its figure")
 }
 
 /// Round trips of [`round_trips`].
@@ -952,6 +1062,23 @@ fn channel_rtt() -> u64 {
         TALK,
         None,
         false,
+        false,
+    )
+}
+
+/// `cell.channel_rtt_input_us`: [`channel_rtt`] while more input waits for
+/// the first cell than it has room for, and 1,000 cells sleep: a change of a
+/// socket looks at the cells input waits for, and one that runs must not be
+/// looked for among those asleep.
+fn channel_rtt_input() -> u64 {
+    round_trips(
+        &[b"handles", b"rtt", b"peer", b"200"],
+        &[b"handles", b"echoes", b"peer"],
+        b"peer",
+        TALK,
+        None,
+        false,
+        true,
     )
 }
 
@@ -977,6 +1104,7 @@ fn handle_passes(policed: bool) -> u64 {
         CARRY,
         Some(b"data"),
         policed,
+        false,
     )
 }
 

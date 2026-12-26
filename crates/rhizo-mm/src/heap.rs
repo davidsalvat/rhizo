@@ -127,6 +127,8 @@ pub struct Heap<S: PageSource> {
     /// Most live allocations [`trim_if_due`](Self::trim_if_due) saw since
     /// the last trim.
     peak_live: usize,
+    /// Class pages and live allocations after the last trim.
+    trimmed: HeapStats,
 }
 
 // SAFETY: the heap owns every block it hands out through raw pointers; moving
@@ -142,6 +144,7 @@ impl<S: PageSource> Heap<S> {
             stats: HeapStats { pages: 0, live: 0 },
             class_pages: 0,
             peak_live: 0,
+            trimmed: HeapStats { pages: 0, live: 0 },
         }
     }
 
@@ -216,10 +219,14 @@ impl<S: PageSource> Heap<S> {
     /// Trims ([`trim`](Self::trim)) if the class pages hold at least
     /// [`TRIM_AT`] bytes and the live allocations fell to half the most it
     /// saw since the last trim: what was freed since is worth sorting
-    /// (design D2). Cheap otherwise: two comparisons.
+    /// (design D2). Or if the class pages doubled since: one cell's rise and
+    /// fall is over before this sees it (change
+    /// `trim-heap-for-large-pages`). Cheap otherwise: a few comparisons.
     pub fn trim_if_due(&mut self) {
         self.peak_live = self.peak_live.max(self.stats.live);
-        if self.class_pages * PAGE_SIZE >= TRIM_AT && 2 * self.stats.live <= self.peak_live {
+        let fell = 2 * self.stats.live <= self.peak_live;
+        let doubled = self.class_pages >= 2 * self.trimmed.pages;
+        if self.class_pages * PAGE_SIZE >= TRIM_AT && (fell || doubled) {
             self.trim();
         }
     }
@@ -230,6 +237,28 @@ impl<S: PageSource> Heap<S> {
             self.trim_class(class);
         }
         self.peak_live = self.stats.live;
+        self.trimmed = HeapStats {
+            pages: self.class_pages,
+            live: self.stats.live,
+        };
+    }
+
+    /// For whoever found no 2 MiB page free, which a few pages kept here
+    /// may prevent wherever they lie (change `trim-heap-for-large-pages`):
+    /// trims the heap while it is too small for
+    /// [`trim_if_due`](Self::trim_if_due), and returns whether pages went
+    /// back. Not again until its class pages grew by an eighth, or as many
+    /// of its live allocations and at least 16 went: without either there
+    /// is next to nothing to find, and asking costs a few comparisons.
+    pub fn trim_small(&mut self) -> bool {
+        let (pages, last) = (self.class_pages, self.trimmed);
+        let grew = pages > last.pages + last.pages / 8;
+        let emptied = self.stats.live + (last.live / 8).max(16) <= last.live;
+        if pages * PAGE_SIZE >= TRIM_AT || !(grew || emptied) {
+            return false;
+        }
+        self.trim();
+        self.class_pages < pages
     }
 
     /// Sorts the free list of `class` by address, so the free blocks of one
@@ -560,6 +589,20 @@ mod tests {
     }
 
     #[test]
+    fn a_rise_and_fall_between_two_looks_is_due() {
+        let mut heap = Heap::new(HostPages::default());
+        let l = layout(MAX_CLASS_SIZE, 8);
+        let blocks: Vec<_> = (0..TRIM_AT / MAX_CLASS_SIZE)
+            .map(|_| heap.alloc(l))
+            .collect();
+        for p in blocks {
+            free(&mut heap, p, l);
+        }
+        heap.trim_if_due();
+        assert_eq!(heap.stats().pages, 0);
+    }
+
+    #[test]
     fn a_small_heap_is_never_trimmed_when_due() {
         let mut heap = Heap::new(HostPages::default());
         let l = layout(64, 8);
@@ -568,6 +611,48 @@ mod tests {
         free(&mut heap, p, l);
         heap.trim_if_due();
         assert_eq!(heap.stats().pages, 1, "kept below TRIM_AT");
+    }
+
+    #[test]
+    fn a_small_heap_gives_its_idle_pages_back_when_asked() {
+        let mut heap = Heap::new(HostPages::default());
+        let l = layout(MAX_CLASS_SIZE, 8);
+        let take = |heap: &mut Heap<_>, pages: usize| -> Vec<_> {
+            let n = pages * PAGE_SIZE / MAX_CLASS_SIZE;
+            (0..n).map(|_| heap.alloc(l)).collect()
+        };
+        let live = take(&mut heap, 80);
+        for p in take(&mut heap, 20) {
+            free(&mut heap, p, l);
+        }
+        assert!(heap.trim_small());
+        assert_eq!(heap.stats().pages, 80, "all but the live ones");
+        // Nothing to look for until the heap grew by an eighth.
+        for (pages, trims) in [(10, false), (11, true)] {
+            for p in take(&mut heap, pages) {
+                free(&mut heap, p, l);
+            }
+            assert_eq!(heap.trim_small(), trims, "{pages} pages more");
+        }
+        assert_eq!(heap.stats().pages, 80);
+        // Of its 160 live blocks, an eighth: 20.
+        let mut live = live;
+        for (last, trims) in [(141, false), (140, true)] {
+            for p in live.drain(last..) {
+                free(&mut heap, p, l);
+            }
+            assert_eq!(heap.trim_small(), trims, "{last} live blocks");
+        }
+        assert_eq!(heap.stats().pages, 70);
+        // From `TRIM_AT` on, a trim is the end of a cell's.
+        let more = take(&mut heap, TRIM_AT / PAGE_SIZE - 70);
+        assert!(!heap.trim_small());
+        for p in live.into_iter().chain(more) {
+            free(&mut heap, p, l);
+        }
+        assert!(!heap.trim_small());
+        heap.trim_if_due();
+        assert_eq!(heap.stats().pages, 0);
     }
 
     #[test]

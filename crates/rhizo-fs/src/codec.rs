@@ -322,7 +322,7 @@ impl Sink for Count {
 /// Appends a directory's entries, each child numbered by `number`.
 fn encode_entries<'a>(
     out: &mut impl Sink,
-    entries: impl Iterator<Item = (&'a Vec<u8>, &'a Ino)> + Clone,
+    entries: impl Iterator<Item = (&'a Arc<[u8]>, &'a Ino)> + Clone,
     number: &dyn Fn(Ino) -> Ino,
 ) {
     out.extend_from_slice(&(entries.clone().count() as u32).to_le_bytes());
@@ -338,6 +338,7 @@ fn encode_node(out: &mut impl Sink, links: u32, node: &Node) {
     match node {
         Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
         Node::Stored(_) => unreachable!("no cell owns a volume on disk"),
+        Node::Device(_) => unreachable!("/dev is in no table"),
         Node::Kept(kept) => {
             out.push(3);
             out.extend_from_slice(&links.to_le_bytes());
@@ -429,7 +430,7 @@ impl Tables {
             .flat_map(|v| v.mounts.iter().flatten())
         {
             if let Some(live) = m.live.as_ref().filter(|l| l.owner) {
-                let tree = live.volume.with(|t| t.inodes.clone());
+                let tree = live.volume.read(|t| t.inodes.clone());
                 let first = next;
                 next += tree.len() as Ino - 1;
                 owned.push((m.at, tree, first));
@@ -448,7 +449,11 @@ impl Tables {
             )
         };
         for (i, slot) in self.inodes.iter().enumerate() {
-            let Some(inode) = slot.as_deref().filter(|_| !grant(&(i as Ino))) else {
+            // Nor the program's file once it has no name, unless it is open:
+            // nothing in the bytes would refer to it (module `program`).
+            let left_out =
+                |inode: &Inode| grant(&(i as Ino)) || inode.links == 0 && !self.has_open(i as Ino);
+            let Some(inode) = slot.as_deref().filter(|inode| !left_out(inode)) else {
                 out.push(0);
                 continue;
             };
@@ -559,7 +564,9 @@ impl Tables {
             let offset = match (self.place(at as u32), d.target) {
                 (Some(last), Target::Inode(i)) => match &self.inode(i).node {
                     Node::Dir { entries, .. } => {
-                        2 + entries.keys().take_while(|n| n[..] <= *last).count() as u64
+                        let own = entries.keys().map(|n| &n[..]);
+                        let kernel = self.kernel_names(i).iter().map(|n| n.0);
+                        2 + own.chain(kernel).filter(|n| *n <= last).count() as u64
                     }
                     _ => d.offset,
                 },
@@ -705,7 +712,7 @@ impl Tables {
                         if bad {
                             return Err(DecodeError::Corrupt);
                         }
-                        let name = name.to_vec();
+                        let name = name.into();
                         if entries.insert(name, r.u32()?).is_some() {
                             return Err(DecodeError::Corrupt);
                         }
@@ -903,12 +910,14 @@ impl Tables {
             })
             .sum();
         Ok(Tables {
+            program: None,
             inodes,
             descs,
             fds,
             cwd,
             used,
             holes,
+            kept: 0,
             names,
             socket_descs,
             pipes,
@@ -921,7 +930,7 @@ impl Tables {
             rhizo,
             dropped: Vec::new(),
             kept_sockets,
-            free: None,
+            opened: None,
             views: (!views.mounts.is_empty() || !views.detached.is_empty())
                 .then(|| Box::new(views)),
 
@@ -950,10 +959,10 @@ impl Tables {
             )
         };
         if !is_dir(ROOT)
-            || !is_dir(self.cwd)
+            || !(is_dir(self.cwd) || self.cwd == dev::DEV)
             || self.rhizo == Some(ROOT)
             // Neither goes while it is one of these.
-            || self.links(self.cwd) != 1
+            || (self.cwd != dev::DEV && self.links(self.cwd) != 1)
             || self.rhizo.is_some_and(|r| self.links(r) != 1)
             || self.fds.len() > FD_MAX
             || self.used > DATA_MAX / BLOCK as u64
@@ -1001,6 +1010,7 @@ impl Tables {
                 return false;
             }
             match desc.target {
+                Target::Inode(ino) if dev::inode(ino).is_some() => {}
                 Target::Inode(ino) => match self.inodes.get(ino as usize) {
                     Some(Some(i)) if !matches!(i.node, Node::Socket(_) | Node::Kept(_)) => {
                         open[ino as usize] = true;
@@ -1092,6 +1102,7 @@ impl Tables {
                     0 => *parent == ino as Ino && entries.is_empty(),
                     n => n == 1,
                 },
+                Node::Device(_) => false,
                 Node::File(_) | Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {
                     !root && inode.links <= 1
                 }

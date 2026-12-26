@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to ops = [Publish(0)]
+cc 069e1a82a105e12e29158db4fa7b11716061ac9fac9a2c0e2f98f87c6e721bd1 # shrinks to ops = [Write(0, 0, 0), Map(0, 0, 1)]

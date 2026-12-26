@@ -20,7 +20,7 @@
 //! - `neighbour MIB N`: takes and touches MIB MiB, binds N sockets to
 //!   ephemeral ports and closes them, prints `holding` and sleeps, holding
 //!   its memory;
-//! - `page`: maps a page of a file of its own, prints `mapped`, sleeps
+//! - `page`: maps a page of `/page`, given by the host, prints `mapped`, sleeps
 //!   until the host wakes it, reads the page again and prints `page ok`;
 //! - `ids`: prints `pid P tid T` from `getpid` and `gettid`, yields three
 //!   times (the host may fork or suspend it there), and prints them again
@@ -35,7 +35,6 @@ use rhizo_cells::{
 };
 
 const AT_FDCWD: usize = -100isize as usize;
-const O_RDWR_CREAT: usize = 0o102;
 const AT_EMPTY_PATH: usize = 0x1000;
 const STATX_INO: usize = 0x100;
 #[cfg(target_arch = "aarch64")]
@@ -159,26 +158,20 @@ fn neighbour(mib: usize, n: usize) {
 
 fn page() {
     let path = c"/page".as_ptr() as usize;
-    let fd = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR_CREAT, 0o600, 0, 0]);
+    let fd = syscall(nr::OPENAT, [AT_FDCWD, path, 0, 0, 0, 0]);
     check(fd >= 0, "open");
-    let bytes = [b'p'; 4096];
-    let written = syscall(
-        nr::PWRITE64,
-        [fd as usize, bytes.as_ptr() as usize, bytes.len(), 0, 0, 0],
-    );
-    check(written == 4096, "write");
     let at = syscall(nr::MMAP, [0, 4096, 1, 2, fd as usize, 0]);
     check(at > 0, "mmap");
     // SAFETY: a readable page just mapped.
     check(
-        unsafe { (at as *const u8).read_volatile() } == b'p',
+        unsafe { (at as *const u8).read_volatile() } == 0x7f,
         "the page",
     );
     print(b"mapped\n");
     sleep_ns(1000 * 1_000_000_000);
     // SAFETY: as above, still mapped.
     check(
-        unsafe { (at as *const u8).read_volatile() } == b'p',
+        unsafe { (at as *const u8).read_volatile() } == 0x7f,
         "the page",
     );
     print(b"page ok\n");
