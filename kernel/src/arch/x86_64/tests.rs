@@ -295,7 +295,7 @@ fn own_state(_: u64) -> u64 {
     unsafe { core::arch::asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4) };
     assert_eq!(cr0 & !TS, u64::from(CR0), "CR0");
     let guards = super::user::user_guards();
-    let tags = if super::user::takes_tags() { PCIDE } else { 0 };
+    let tags = if super::user::tags_on() { PCIDE } else { 0 };
     assert_eq!(cr4, u64::from(CR4) | guards | tags, "CR4");
     // SAFETY: EFER exists on every CPU with long mode.
     let efer = unsafe { rdmsr(EFER) };
