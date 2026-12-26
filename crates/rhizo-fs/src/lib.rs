@@ -1304,7 +1304,7 @@ impl Tables {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
-            return file.with(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+            return file.read(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
         }
         let Ok((ino, file, _)) = self.file_of(fd) else {
             return false;

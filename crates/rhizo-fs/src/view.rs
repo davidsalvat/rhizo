@@ -260,7 +260,7 @@ impl Volume {
     /// this volume on disk holds now, at least: its cached blocks, its
     /// block maps and its nodes, without their names.
     pub fn held(&self) -> u64 {
-        self.with(|t| t.held())
+        self.read(|t| t.held())
     }
 
     /// Whether `self` and `other` are the same volume.
@@ -1129,7 +1129,7 @@ impl Tables {
                 .iter()
                 .flatten()
                 .filter_map(|m| m.live.as_ref().filter(|l| l.owner))
-                .map(|l| l.volume.with(|t| of(t)))
+                .map(|l| l.volume.read(|t| of(t)))
                 .sum()
         })
     }
