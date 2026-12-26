@@ -88,13 +88,15 @@ pub fn bench(console: &mut impl Console) {
         let timer_error = timer_error();
         let (stall, stall_stopped) = host_op_stall();
         let sets = parallel_sets();
+        let due = due_together();
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
             "rhizo-smp cpus={} serial_ns={serial} parallel_ns={parallel} ipi_wake_ns={wake} \
              threads1_ns={one} threads4_ns={four} shootdown_ns={shootdown} \
              timer_error_ns={timer_error} syscalls_serial_ns={calls_serial} \
              syscalls_parallel_ns={calls_parallel} host_op_stall_ns={stall} \
-             host_op_stall_stopped_ns={stall_stopped} parallel_sets_ns={sets}",
+             host_op_stall_stopped_ns={stall_stopped} parallel_sets_ns={sets} \
+             due_together_ns={due}",
             crate::smp::count()
         );
         // A timing channel between two domains (design D12 of
@@ -145,7 +147,7 @@ const CLOCK_CYCLES: u8 = 2;
 
 /// The benchmarks' clock: the counter, or the PMU's retired instructions or
 /// core cycles.
-fn bench_clock() -> u64 {
+pub(super) fn bench_clock() -> u64 {
     match CLOCK.load(Ordering::Relaxed) {
         CLOCK_TIME => Counter.cycles(),
         clock => crate::arch::pmu::read().map_or(0, |c| {
@@ -160,7 +162,7 @@ fn bench_clock() -> u64 {
 
 /// [`bench_clock`] ticks in the unit the benchmarks print: nanoseconds, or
 /// instructions or cycles as counted.
-fn bench_ns(ticks: u64) -> Option<u64> {
+pub(super) fn bench_ns(ticks: u64) -> Option<u64> {
     match CLOCK.load(Ordering::Relaxed) {
         CLOCK_TIME => timer::cycles_to_ns(ticks),
         _ => Some(ticks),
@@ -249,6 +251,13 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
          egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget}"
     );
+    // What a poll of the card pays for accelerator sessions open and idle.
+    if let Some(look) = super::accel::look_ns() {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-accel-look look_ns={look}"
+        );
+    }
     let s = suspend_resume();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
@@ -321,9 +330,9 @@ fn benchmarks(console: &mut impl Console) {
     // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
     // AArch64 runner.
     let _ = match volumes() {
-        Some([poll, revoke, suspend]) => writeln!(
+        Some([poll, revoke, suspend, remove]) => writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend} remove_open_ns={remove}"
         ),
         None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
     };

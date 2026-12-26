@@ -10,6 +10,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(separate_loopback_networks),
     ktest_case!(a_waiting_cell_uses_no_cpu),
     ktest_case!(only_the_cells_waiting_on_a_socket_wake),
+    ktest_case!(a_cell_taken_before_it_was_queued_counts),
     ktest_case!(latencies_count_from_the_first_idle_moment),
     ktest_case!(sockets_across_suspend_and_resume),
     ktest_case!(loaded_copies_take_no_connection),
@@ -20,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(connections_of_a_template_reset_in_its_cells),
     ktest_case!(a_blocked_cell_survives_suspend),
     ktest_case!(forked_servers_in_their_network),
+    ktest_case!(a_fork_of_a_waiting_server_serves),
     ktest_case!(pipes_and_sockets_of_a_fork),
     ktest_case!(a_cell_reaches_the_host, 31),
     ktest_case!(a_silent_connection_outlasts_the_timeout_and_reconnects_at_once),
@@ -266,7 +268,7 @@ fn egress_levels_against_the_echo_server() {
     ] {
         // Records of earlier tests out of the way: nothing empties the ring
         // in a test build.
-        while crate::audit::take().is_some() {}
+        crate::audit::forget();
         let id = spawn(&mut host, "reach", &argv);
         if let Some(egress) = egress {
             assert!(host.set_egress(id, egress));
@@ -433,6 +435,21 @@ fn only_the_cells_waiting_on_a_socket_wake() {
     assert_eq!(host.waiting(), 1, "the idle server was never woken");
     assert!(host.kill(idle));
     assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// A cell another CPU queued counts though this CPU's clock read is some
+/// nanoseconds before the other's, as happens on some machines: it waited no
+/// time. A deadline still to come does not count.
+fn a_cell_taken_before_it_was_queued_counts() {
+    use crate::prof::{self, Count, Ready};
+    prof::start();
+    let queued = crate::cell::now_ns();
+    Ready::queued(queued).ran(queued - 100);
+    Ready::event(queued + 1_000_000_000).ran(queued);
+    let report = prof::stop();
+    assert_eq!(report.count(Count::Requeued), 1);
+    assert_eq!(report.sched.count(), 1, "the cell queued");
+    assert_eq!(report.wake.count(), 0, "no deadline passed");
 }
 
 /// After `prof::settle`, latencies count from the first moment no cell runs
@@ -757,6 +774,33 @@ fn a_blocked_cell_survives_suspend() {
     assert!(host.wake(pair));
     host.run(|_| false);
     assert_eq!(ended(&host, pair), (Ending::Exit(0), "paired\n".into()));
+}
+
+/// A live cell whose server thread waits in `accept` is forked while its
+/// client thread runs (on another CPU, where there are several), and while
+/// it sleeps: the copy's server waits on the copy's own listener, so that
+/// each client is served by its own. The client's sleep is not cut short.
+fn a_fork_of_a_waiting_server_serves() {
+    const MS: u64 = 1_000_000;
+    for how in [&b"spin"[..], b"wait"] {
+        let mut host = Host::new();
+        let args = [&b"pair"[..], b"7305", b"1", how, b"2000"];
+        let before = crate::cell::now_ns();
+        let pair = spawn(&mut host, "loopback", &args);
+        // The server's wait begins well within the client's two seconds.
+        host.run_until(before + 300 * MS, |_| false);
+        assert!(host.finished(pair).is_none(), "forked while one waits");
+        let copy = host.fork(pair, 1).expect("fork")[0];
+        host.run_until(before + 20_000 * MS, |h| {
+            [pair, copy].iter().all(|&c| h.finished(c).is_some())
+        });
+        for id in [pair, copy] {
+            assert!(host.finished(id).is_some(), "cell {id} waits for ever");
+            assert_eq!(ended(&host, id), (Ending::Exit(0), "paired\n".into()));
+        }
+        assert!(crate::cell::now_ns() - before >= 2_000 * MS);
+        assert_eq!(crate::cell::open_sockets(), 0);
+    }
 }
 
 /// A cell whose server thread waits in `accept` is frozen as a template;

@@ -434,11 +434,20 @@ SHALL fail with `-ENOMEM`.
 The page cache SHALL keep a domain's file page while a cell maps it, so
 the pages a domain's cells map from the cache never exceed the pages kept
 for that domain; a file page with no room SHALL be the cell's own copy,
-counted in its quota.
+counted in its quota. A page kept SHALL take its frame only: once no file
+holds the bytes it was filled from, the kernel keeps no other copy of them.
 
 #### Scenario: New file contents mapped without end
 - **WHEN** a cell with an 8 MiB memory quota, in a domain that keeps 64 file pages, writes new contents into a 64 KiB file and maps them, 1024 times or until refused, keeping every mapping
 - **THEN** the kernel's free memory drops by at most 8 MiB, 64 pages and 1 MiB, and every frame comes back when it ends
+
+#### Scenario: Old contents of a file mapped
+- **WHEN** the same cell runs in a domain that keeps 1024 file pages
+- **THEN** the kernel's free memory drops by at most 8 MiB, 1024 pages and 1 MiB, though the file no longer holds the contents of the pages kept
+
+#### Scenario: A file written after a map
+- **WHEN** a cell maps a page of a file, writes to the file in any way (part of the page, all of it, a cut inside it) and maps the page again
+- **THEN** the new mapping has the new bytes and the first one keeps the old ones
 
 ### Requirement: Registers hold nothing of another cell
 No register that cell code can write SHALL hold, when another cell runs on
@@ -531,7 +540,7 @@ executable, an interpreter or a snapshot.
 The captured output of all cells together SHALL leave the kernel at least
 a quarter of the memory it keeps for itself, and what a cell prints past
 its first 4 KiB at least half of it. Output past these bounds is not
-captured; the cell's call succeeds as if it were. Memory that a report to
+captured but counted; the cell's call succeeds as if it were captured. Memory that a report to
 the balloon device holds SHALL be waited for, as for a cell's frame, before
 output is given up.
 
@@ -542,3 +551,26 @@ output is given up.
 #### Scenario: A cell prints while blocks are under report
 - **WHEN** a cell prints while a report of free blocks holds the memory its capture needs
 - **THEN** what it printed is captured once blocks are back
+
+#### Scenario: More than the kernel keeps
+- **WHEN** a cell prints 64 KiB more than the 1 MiB the kernel keeps of it, and its output is then taken
+- **THEN** what is taken says how many bytes are missing, and the next take says none
+
+### Requirement: Devices hand back only what they hold
+A virtio driver SHALL take a used entry only if it names the first
+descriptor of a buffer offered to that queue and not handed back since.
+Any other entry SHALL free no buffer, deliver no bytes and answer no
+request. The network card, control channel and balloon drivers SHALL pass
+over it; the disk driver SHALL give the device up.
+
+#### Scenario: Transmit buffer still in use
+- **WHEN** every transmit buffer is with the device and it writes used entries that name none of them
+- **THEN** no further frame is accepted, and none is written over one the device holds
+
+#### Scenario: Receive queue
+- **WHEN** a device writes used entries with numbers out of range, or in the middle of a chain, between two frames
+- **THEN** the driver hands on the two frames and nothing else
+
+#### Scenario: Free page report
+- **WHEN** a report is with the device and the device writes a used entry that names another descriptor
+- **THEN** the report counts as not answered, and its blocks are not handed out

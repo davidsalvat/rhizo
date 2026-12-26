@@ -1144,7 +1144,9 @@ fn accel_sessions_open_on_an_accelerator_handle() {
     assert_eq!(ends.len(), 1);
     assert_eq!(c.on(0).write_msg(s, b"turn"), 4);
     let k = c.kernel();
-    assert_eq!(k.net.take_turn(), Some((ends[0], b"turn".to_vec(), true)));
+    assert_eq!(k.net.next_session(), Some(ends[0]));
+    let turn = k.net.take_turn(ends[0], &mut 0, |_| 4);
+    assert_eq!(turn, Ok((b"turn".to_vec(), false)));
     assert_eq!(k.net.session(ends[0]), Some((c.id(0), g)));
     c.kernel().net.answer_turn(ends[0], b"tokens").unwrap();
     assert_eq!(c.on(0).read_msg(s, 64), Ok(b"tokens".to_vec()));

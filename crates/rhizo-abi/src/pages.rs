@@ -7,7 +7,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use rhizo_cell::memory::write_bytes;
 use rhizo_cell::space::Frames;
-use rhizo_fs::Page;
+use rhizo_fs::{Page, PageName};
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::paging::PageSize;
 
@@ -33,11 +33,12 @@ pub trait FilePages<M, A> {
 /// contents ([`Page::key`]).
 type Key = (u32, usize, usize);
 
-/// A page kept: the page itself (so its bytes cannot change), its frame,
-/// with one reference of the cache's, and how many publications pin it.
+/// A page kept: its name (so its key stays its own; the file's block is
+/// not held), its frame, with one reference of the cache's, and how many
+/// publications pin it.
 #[derive(Debug)]
 struct Kept {
-    page: Page,
+    name: PageName,
     phys: u64,
     pins: u32,
 }
@@ -115,11 +116,11 @@ fn drop_from<K: Ord + Copy, A: Frames>(
     pages: &mut BTreeMap<K, Kept>,
     owners: &mut BTreeSet<u64>,
     frames: &mut A,
-    keep: &mut impl FnMut(&K, &Page, u64, &A) -> bool,
+    keep: &mut impl FnMut(&K, &PageName, u64, &A) -> bool,
     gone: &mut impl FnMut(&K),
 ) {
     pages.retain(|key, kept| {
-        let stays = kept.pins > 0 || keep(key, &kept.page, kept.phys, frames);
+        let stays = kept.pins > 0 || keep(key, &kept.name, kept.phys, frames);
         if !stays {
             frames.free(kept.phys, PageSize::Small);
             owners.remove(&kept.phys);
@@ -186,7 +187,7 @@ impl PageCache {
     fn drop_unless<A: Frames>(
         &mut self,
         frames: &mut A,
-        mut keep: impl FnMut(u32, &Page, u64, &A) -> bool,
+        mut keep: impl FnMut(u32, &PageName, u64, &A) -> bool,
     ) -> bool {
         let before = self.len();
         let scopes = &mut self.scopes;
@@ -194,7 +195,7 @@ impl PageCache {
             &mut self.pages,
             &mut self.frames,
             frames,
-            &mut |key: &Key, page, phys, frames| keep(key.0, page, phys, frames),
+            &mut |key: &Key, name, phys, frames| keep(key.0, name, phys, frames),
             &mut |key: &Key| {
                 if let Some(scope) = scopes.get_mut(&key.0) {
                     scope.len -= 1;
@@ -209,7 +210,7 @@ impl PageCache {
             &mut self.public,
             &mut self.public_frames,
             frames,
-            &mut |_, page, phys, frames| keep(PUBLIC, page, phys, frames),
+            &mut |_, name, phys, frames| keep(PUBLIC, name, phys, frames),
             &mut |_| {},
         );
         self.len() != before
@@ -255,8 +256,8 @@ impl PageCache {
             self.scopes.entry(scope).or_default().wait -= 1;
             return false;
         }
-        self.drop_unless(frames, |of, page, phys, frames| {
-            of != scope || page.is_held_elsewhere() || frames.is_shared(phys, PageSize::Small)
+        self.drop_unless(frames, |of, name, phys, frames| {
+            of != scope || name.is_held() || frames.is_shared(phys, PageSize::Small)
         });
         let room = self.kept(scope) < self.limit;
         if !room {
@@ -278,7 +279,7 @@ impl PageCache {
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
     ) -> Share {
-        let Some((block, len)) = page.key() else {
+        let (Some((block, len)), Some(name)) = (page.key(), page.name()) else {
             return Share::Own;
         };
         let public = page
@@ -302,9 +303,8 @@ impl PageCache {
         };
         frames.share(phys, PageSize::Small); // the cache's reference, and the caller's
         self.frames.insert(phys);
-        let page = page.clone();
         let kept = Kept {
-            page,
+            name,
             phys,
             pins: 0,
         };
@@ -325,17 +325,17 @@ impl PageCache {
         frames: &mut impl Frames,
     ) -> Option<(u64, bool)> {
         let key = page.key().filter(|_| page.is_public())?;
+        let name = page.name()?;
         if let Some(kept) = self.public.get_mut(&key) {
             kept.pins = kept.pins.checked_add(1)?;
             return Some((kept.phys, false));
         }
         let phys = own_copy(page, mem, frames)?; // the cache's reference only
         self.public_frames.insert(phys);
-        let page = page.clone();
         self.public.insert(
             key,
             Kept {
-                page,
+                name,
                 phys,
                 pins: 1,
             },
@@ -433,6 +433,71 @@ mod tests {
         }
         assert!(cache.trim(&mut frames));
         assert!(cache.is_empty() && !cache.trim(&mut frames));
+        assert_eq!(frames.outstanding(), 0);
+    }
+
+    /// Issue #731: the cache holds no block of a file, only the page's
+    /// frame. However the file changes, a map after it gets the new bytes in
+    /// another frame, the frame mapped before keeps the old ones, and the
+    /// old block is gone.
+    #[test]
+    fn a_kept_page_holds_no_block_and_never_stale_bytes() {
+        type Change = fn(&mut rhizo_fs::Fs, u32);
+        let changes: [(&str, Change); 5] = [
+            ("part of the page", |fs, fd| {
+                fs.write(fd, b"!", Some(7)).unwrap();
+            }),
+            ("the whole page", |fs, fd| {
+                fs.write(fd, &[8; 4096], Some(0)).unwrap();
+            }),
+            ("cut inside the page and grown again", |fs, fd| {
+                fs.truncate(fd, 100).unwrap();
+                fs.truncate(fd, 4096).unwrap();
+            }),
+            ("emptied and written", |fs, fd| {
+                fs.truncate(fd, 0).unwrap();
+                fs.write(fd, &[9; 4096], Some(0)).unwrap();
+            }),
+            (
+                "by a copy of the files that is then the only one",
+                |fs, fd| {
+                    *fs = fs.clone();
+                    fs.write(fd, b"?", Some(0)).unwrap();
+                },
+            ),
+        ];
+        let rw = rhizo_fs::OpenFlags {
+            write: true,
+            ..Default::default()
+        };
+        let mut mem = FakePhysicalMemory::new();
+        let mut frames = CountingFrames::new(1024);
+        let mut cache = PageCache::new(8);
+        let mut fs = rhizo_fs::Fs::new();
+        fs.put_file(b"/f", &[5u8; 4096]).unwrap();
+        let (ino, _) = fs.file_at(b"/f").unwrap();
+        let fd = fs.open(None, b"/f", rw, 1).unwrap();
+        let mut bytes = [0u8; 4096];
+        for (how, change) in changes {
+            let old = fs.page(ino, 0).unwrap();
+            let (was, name) = (old.bytes().to_vec(), old.name().unwrap());
+            let (first, _) = cache.get(&old, 1, &mut mem, &mut frames).unwrap();
+            drop(old);
+            assert!(name.is_held(), "{how}: the file holds it");
+            change(&mut fs, fd);
+            assert!(!name.is_held(), "{how}: the old block is gone");
+            let new = fs.page(ino, 0).unwrap();
+            let (second, _) = cache.get(&new, 1, &mut mem, &mut frames).unwrap();
+            assert_ne!(first, second, "{how}");
+            mem.read_bytes(second, &mut bytes);
+            assert_eq!(bytes[..], *new.bytes(), "{how}: the new bytes");
+            mem.read_bytes(first, &mut bytes);
+            assert_eq!(bytes[..], was, "{how}: the old bytes stay mapped");
+            for phys in [first, second] {
+                frames.free(phys, PageSize::Small);
+            }
+        }
+        cache.trim(&mut frames);
         assert_eq!(frames.outstanding(), 0);
     }
 
@@ -670,8 +735,8 @@ mod tests {
         /// Domain, file, page.
         Map(u32, usize, u64),
         Unmap(usize),
-        /// A cell of the domain writes the file.
-        Write(u32, usize),
+        /// A cell of the domain writes a byte of the file, or cuts it.
+        Write(u32, usize, u8),
         Publish(usize),
         Withdraw(usize),
         Trim,
@@ -681,7 +746,7 @@ mod tests {
         prop_oneof![
             4 => (1..4u32, 0..3usize, 0..2u64).prop_map(|(d, f, p)| Op::Map(d, f, p)),
             2 => (0..16usize).prop_map(Op::Unmap),
-            1 => (1..4u32, 0..3usize).prop_map(|(d, f)| Op::Write(d, f)),
+            1 => (1..4u32, 0..3usize, any::<u8>()).prop_map(|(d, f, b)| Op::Write(d, f, b)),
             1 => (0..3usize).prop_map(Op::Publish),
             1 => (0..3usize).prop_map(Op::Withdraw),
             1 => Just(Op::Trim),
@@ -736,14 +801,19 @@ mod tests {
                     Op::Unmap(i) if i < mapped.len() => {
                         frames.free(mapped.swap_remove(i), PageSize::Small);
                     }
-                    Op::Write(d, f) => {
+                    Op::Write(d, f, b) => {
                         let fs = &mut cells[d as usize];
                         let flags = rhizo_fs::OpenFlags {
                             write: true,
                             ..Default::default()
                         };
                         let fd = fs.open(None, FILES[f], flags, 1).unwrap();
-                        fs.write(fd, b"!", Some(0)).unwrap();
+                        if b == 0 {
+                            fs.truncate(fd, 1).unwrap();
+                            fs.truncate(fd, 2 * 4096).unwrap();
+                        } else {
+                            fs.write(fd, &[b], Some(0)).unwrap();
+                        }
                     }
                     Op::Publish(f) => {
                         for i in 0..2 {

@@ -910,8 +910,8 @@ impl Job {
 
 /// Runs `jobs` on `parallel` host CPUs (each job takes [`Job::weight`] of
 /// them, so the host is never oversubscribed and timing-sensitive tests see
-/// the speed they would alone), reporting each as it ends; fails with the
-/// first failure (in job order) after all have run.
+/// the speed they would alone), reporting each as it ends; fails with every
+/// failure (in job order) after all have run.
 fn run_jobs(vmm: Vmm, jobs: &[Job], parallel: usize) -> Result {
     if parallel <= 1 {
         for job in jobs {
@@ -960,11 +960,16 @@ fn run_jobs(vmm: Vmm, jobs: &[Job], parallel: usize) -> Result {
             results[i] = Some(result);
         }
     });
-    results
-        .into_iter()
-        .flatten()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+    every_failure(results.into_iter().flatten())
+}
+
+/// Fails with the reports of all that failed: one never hides another.
+fn every_failure(results: impl Iterator<Item = Result>) -> Result {
+    let failures: Vec<String> = results.filter_map(Result::err).collect();
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(failures.join("\n\n")),
+    }
 }
 
 /// On a CI runner with KVM, the egress tests ran against the host's echo
@@ -1842,6 +1847,15 @@ fn check_vm(ok: bool, check: VmCheck, run: &VmRun) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_hides_no_other() {
+        let failed = |what: &str| Err(format!("FAILED {what}"));
+        let results = vec![Ok(()), failed("control"), Ok(()), failed("ktest")];
+        let all = every_failure(results.into_iter());
+        assert_eq!(all, failed("control\n\nFAILED ktest"));
+        assert_eq!(every_failure(vec![Ok(()), Ok(())].into_iter()), Ok(()));
+    }
 
     #[test]
     fn a_split_step_is_reproduced_with_the_same_split() {

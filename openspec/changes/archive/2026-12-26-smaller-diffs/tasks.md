@@ -16,6 +16,11 @@
 ## 2. Large pages (second pull request)
 
 - [x] 2.1 The dense and sparse writers measured on main and with a draft of D1, and `N` chosen; the table in the design
-- [ ] 2.2 `rhizo-mm`: the split of a clean 2 MiB page on its first write, the table frame charged to the cell, and the bound (D1); verify `cargo test -p rhizo-mm`
-- [ ] 2.3 Two threads writing the same clean 2 MiB page, and the one-byte scenario, in the `snapshots` area; verify them on both architectures
-- [ ] 2.4 `cell.save_diff_bytes` re-baselined; `cell.track_fault_insns`, `cell.cow_fault_insns`, `cell.suspend_insns`, `cell.resume_insns` and `cell.crowded_*` within their thresholds; verify `cargo xtask bench --icount-only --check` on both architectures
+- [x] 2.2 `rhizo-mm`: the split of a clean 2 MiB page on its first write, the table frame charged to the cell, and the bound (D1); verify `cargo test -p rhizo-mm`
+- [x] 2.3 Two threads writing the same clean 2 MiB page, and the one-byte scenario, in the `snapshots` area; verify them on both architectures
+- [x] 2.4 `cell.save_diff_bytes` re-baselined; `cell.track_fault_insns`, `cell.cow_fault_insns`, `cell.suspend_insns`, `cell.resume_insns` and `cell.crowded_*` within their thresholds; verify `cargo xtask bench --icount-only --check` on both architectures
+  - As run: #737 re-baselined `cell.save_diff_bytes` to 39,319 bytes (bench run 51896038400 on main d901c7f; it was 2,120,111 on main before #497, and 38,239 against 2,119,031 on AArch64, measured locally). The icount gates of #497 passed on both architectures (CI on 0625be8).
+- [x] 2.5 The coordinator's decision recorded: dense writers joined at the tracked save, not counted on faults (D1, "Dense writers: joined at the save"); the fault-path count and `join` removed
+- [x] 2.6 `rhizo-snapshot`: the run rule in `export_tracked` and the joined restore in `restore_page`, eager and lazy; verify `cargo test -p rhizo-snapshot`
+- [x] 2.7 The dense and one-word-per-save scenarios in the `snapshots` area; verify them on both architectures
+- [x] 2.8 `cell.track_fault_insns` at main's count (334 x86_64, 276 AArch64), `cell.cow_fault_insns` and `cell.fork_insns` too; `cell.suspend_insns`, `cell.save_diff_us` and `cell.save_diff_bytes` before and after, and the dense writer's pause

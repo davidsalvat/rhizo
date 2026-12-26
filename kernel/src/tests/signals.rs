@@ -36,6 +36,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(signal_state_past_the_limit_is_counted),
     ktest_case!(signal_state_counts_once_after_a_resume),
     ktest_case!(a_senders_number_stays_in_its_domain),
+    ktest_case!(an_old_number_names_no_child),
     ktest_case!(addresses_from_a_file_are_checked),
     ktest_case!(calls_a_file_makes_up_harm_only_its_cell),
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
@@ -224,6 +225,19 @@ fn waits_end_as_on_linux() {
     run_expected("waits");
 }
 
+/// What a child gets of its parent, `cells` below it.
+fn child_spec(cells: u32) -> Spec {
+    Spec {
+        limits: Limits {
+            memory: 24 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells,
+        },
+        ..Spec::default()
+    }
+}
+
 /// A `peers target` cell placed under a `peers send 2` cell, once its
 /// handler is in: the target's number in the sender's domain is 2. The
 /// sender waits after sending, to be killed: its children end with it.
@@ -238,16 +252,7 @@ fn sender_and_target(host: &mut Host) -> (u32, u32) {
         ..rhizo_cell::quota::Quota::DEFAULT
     };
     assert!(host.set_limits(sender, quota, 1), "a budget");
-    let spec = rhizo_cap::Spec {
-        limits: rhizo_cap::Limits {
-            memory: 24 << 20,
-            cpu_ns: u64::MAX,
-            sockets: 16,
-            cells: 0,
-        },
-        ..rhizo_cap::Spec::default()
-    };
-    host.place(target, sender, spec, 0)
+    host.place(target, sender, child_spec(0), 0)
         .expect("placed under the sender");
     (sender, target)
 }
@@ -327,9 +332,15 @@ fn state(host: &mut Host) -> (u32, u64) {
 
 /// What the cell prints once `SIGALRM` came: each signal delivered once,
 /// after its mask let it, with its information, `SIGUSR1` on its stack.
-const SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 alt 1\n";
+/// All three it sent itself, and they name it by the number it had then
+/// (`own`), which it still has (`now`).
+const SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 now 3 alt 1\n";
+/// Resumed in place: they name it by the number it had, no cell's now.
+const RESUMED_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 now 0 alt 1\n";
+/// Loaded: they name it by the number it has now.
+const LOADED_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 0 now 3 alt 1\n";
 /// What a copy of it prints: its timer came, its source's signals did not.
-const COPY_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 0 rt 0 own 0 alt 0\n";
+const COPY_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 0 rt 0 own 0 now 0 alt 0\n";
 
 /// Lets `ns` pass without running a cell.
 fn spin(ns: u64) {
@@ -369,7 +380,8 @@ fn signal_state_across_suspend() {
         let resumed = host.resume(snapshot, mode, true, false).expect("resume");
         host.run(|h| h.finished(resumed).is_some());
         let took = now_ns() - start;
-        assert_eq!(ended(&host, resumed), (Ending::Exit(0), SEEN.into()));
+        let seen = if file { LOADED_SEEN } else { RESUMED_SEEN };
+        assert_eq!(ended(&host, resumed), (Ending::Exit(0), seen.into()));
         // Armed after `before`, it had at least this left. Slow hosts only
         // make it later.
         let left = 400_000_000u64.saturating_sub(ran);
@@ -550,10 +562,11 @@ fn signal_state_counts_once_after_a_resume() {
 }
 
 /// Spec `snapshots`, "A sender's number in another domain": a signal sent
-/// by the target's parent (1) and not yet delivered keeps its number where
-/// that number still names the parent, and nowhere else: resumed in place
-/// or loaded in a bundle with it, not loaded alone, nor resumed after the
-/// cell was made a root while suspended, the signal held or recorded.
+/// by the target's parent (1) and not yet delivered names the parent where
+/// it still is in the target's domain, by its number there: resumed in
+/// place or loaded in a bundle with it, not loaded alone, nor once the
+/// cell was made a root, live or while suspended, the signal held or
+/// recorded.
 fn a_senders_number_stays_in_its_domain() {
     #[derive(PartialEq, Debug)]
     enum Back {
@@ -561,13 +574,16 @@ fn a_senders_number_stays_in_its_domain() {
         Alone,
         Bundle,
         Moved { recorded: bool },
+        MovedLive,
     }
     for (back, from) in [
         (Back::InPlace, 1),
         (Back::Alone, 0),
-        (Back::Bundle, 1),
+        // A copy's root never has the number of its source: 2, not 1.
+        (Back::Bundle, 2),
         (Back::Moved { recorded: false }, 0),
         (Back::Moved { recorded: true }, 0),
+        (Back::MovedLive, 0),
     ] {
         let mut host = Host::new();
         let (sender, target) = sender_and_target(&mut host);
@@ -589,12 +605,17 @@ fn a_senders_number_stays_in_its_domain() {
                 if back == Back::Alone {
                     snapshot = through_a_file(&snapshot);
                     host = Host::new();
-                } else if back != Back::InPlace {
+                } else if matches!(back, Back::Moved { .. }) {
                     host.reparent(target, rhizo_cap::HOST, Actor::Host)
                         .expect("a root");
                 }
                 let cell = host.resume(snapshot, Resume::Eager, true, false);
-                cell.expect("resume")
+                let cell = cell.expect("resume");
+                if back == Back::MovedLive {
+                    host.reparent(cell, rhizo_cap::HOST, Actor::Host)
+                        .expect("a root");
+                }
+                cell
             }
         };
         host.run(|h| h.finished(cell).is_some());
@@ -602,6 +623,49 @@ fn a_senders_number_stays_in_its_domain() {
         let want = alloc::format!("SIGTERM from {from} uid 0 code 0");
         assert_eq!(ending, Ending::Exit(0), "{back:?}");
         assert_eq!(out.lines().next(), Some(&*want), "{back:?}");
+    }
+}
+
+/// Spec `snapshots`, "An old number that is a child's now": a cell with
+/// signals it sent itself as number 2 of a domain, loaded alone or made a
+/// root, is another number there, and its first child is number 2. Its
+/// handlers see its own number, 1 again (`now 3`).
+fn an_old_number_names_no_child() {
+    for load in [true, false] {
+        let mut host = Host::new();
+        let (mut id, _) = state(&mut host);
+        let parent = spawn(&mut host, "idle", &[]);
+        let room = Quota {
+            memory: 32 << 20,
+            ..Quota::DEFAULT
+        };
+        assert!(
+            host.set_limits(parent, room, 2),
+            "the first parent's budget"
+        );
+        let number = |host: &Host, id| host.tree().get(id).expect("in the tree").pid();
+        // It sent them as number 1: placed, they name it by its number too.
+        host.place(id, parent, child_spec(1), 0).expect("placed");
+        assert_eq!(number(&host, id), 2);
+        if load {
+            let file = through_a_file(&host.suspend(id).expect("suspend"));
+            host = Host::new();
+            id = host
+                .resume(file, Resume::Eager, true, false)
+                .expect("loads");
+        } else {
+            host.reparent(id, rhizo_cap::HOST, Actor::Host)
+                .expect("a root");
+        }
+        assert_eq!(number(&host, id), 1);
+        assert!(host.set_limits(id, room, 1), "its own budget");
+        let child = spawn(&mut host, "idle", &[]);
+        host.place(child, id, child_spec(0), 0).expect("placed");
+        assert_eq!(number(&host, child), 2, "the old number");
+        host.run(|h| h.finished(id).is_some());
+        let (ending, out) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0));
+        assert!(out.ends_with(SEEN), "{out}");
     }
 }
 

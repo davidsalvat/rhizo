@@ -62,6 +62,55 @@ fn told(e: TreeError, at: u32) {
 }
 
 impl Host {
+    /// Runs `f`, which takes the identifiers of what cell `by` asked for, and
+    /// counts those it took, whether it then failed or not: what fails
+    /// before it takes one can be asked for without end and uses up nothing.
+    /// Not run, and the refusal recorded, once the cell's domain and those it
+    /// shares its count with have their part of what is left
+    /// ([`Tree::may_ask`]).
+    pub(super) fn taking_id<R>(
+        &mut self,
+        by: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, TreeError> {
+        let given = NEXT_ID.load(Ordering::Relaxed);
+        let left = ASKED_IDS.saturating_sub(given);
+        let family = self.tree_room(|t| t.may_ask(by, left));
+        if family == Err(TreeError::Budget) {
+            let detail = b"refused: its domain asked for its part of the identifiers left";
+            crate::audit::caused(Kind::Tree, by, 0, detail);
+        }
+        let got = family.map(|family| {
+            let r = f(self);
+            let took = NEXT_ID.load(Ordering::Relaxed) - given;
+            self.tree_room(|t| t.took(family, took));
+            r
+        });
+        if given >= ASKED_IDS / 4 * 3 && !ASKED_TOLD.load(Ordering::Relaxed) {
+            self.tell_asked(given);
+        }
+        got
+    }
+
+    /// Records, once, that three quarters of the identifiers cells can ask
+    /// for are used, `given` in all, and by whom most.
+    #[cold]
+    #[inline(never)]
+    fn tell_asked(&self, given: u32) {
+        let Some(asked) = self.tree.get().asked_most() else {
+            return;
+        };
+        let rest = u64::from(given).saturating_sub(asked.all);
+        let detail = alloc::format!(
+            "three quarters of the identifiers for what cells ask are used: most by this root and the domains on its count, {}; {rest} by the host and ended domains",
+            asked.most
+        );
+        // Not among what cells cause, which may have filled their part of the
+        // ring: there is one of it. Told again if it was dropped.
+        let told = crate::audit::recorded(Kind::Tree, asked.root, 0, detail.as_bytes());
+        ASKED_TOLD.store(told, Ordering::Relaxed);
+    }
+
     /// Whether the kernel can take reserved roots holding `more` than they
     /// do (design D4, roots and admission): memory that cells can take now,
     /// less what is set aside for other reserved domains (the kernel's
@@ -844,7 +893,14 @@ impl Host {
                 None => 0,
             };
         }
+        let bundling = self.bundling;
         self.with_live(id, |live| {
+            if !bundling
+                && live.cell.domain != domain
+                && let Some(s) = live.cell.signals.as_deref_mut()
+            {
+                signals::moved(s, &[(live.cell.pid, pid)]);
+            }
             apply(&mut live.cell);
             let q = live.cell.quota;
             let limited = |frames: u64| frames < Quota::NONE.frames();
@@ -1164,10 +1220,9 @@ impl Host {
     /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
     /// gives (control protocol version 5).
     pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
-        // A move can take an identifier for a new domain, again and again:
-        // refused where making a cell is.
-        let host = by == Actor::Host;
-        if !ids_below(if host { CELL_IDS } else { ASKED_IDS }) {
+        // The host's move can take an identifier for a new domain, again and
+        // again: refused where making a cell is.
+        if by == Actor::Host && !ids_below(CELL_IDS) {
             return Err(TreeError::NoMemory);
         }
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
@@ -1195,8 +1250,14 @@ impl Host {
         // until the move is made.
         let used = self.usage(to);
         let now = super::budgets::clock();
-        let planned =
-            self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain));
+        let plan = |h: &mut Self| {
+            h.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain))
+        };
+        // A cell's move to a root is refused as its children are.
+        let planned = match asked {
+            Actor::Cell(cell) if to == HOST => self.taking_id(cell, plan)?,
+            _ => plan(self),
+        };
         // A cell's promotion refused by a limit names it (design D7 of
         // `bound-promotion`).
         if to == HOST && by != Actor::Host {

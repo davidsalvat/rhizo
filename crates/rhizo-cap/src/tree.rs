@@ -6,8 +6,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 mod budgets;
+mod families;
 use budgets::Extra;
 pub use budgets::{NetBudget, OnDeadline};
+pub use families::Asked;
+use families::Family;
 
 /// The parent of a root: the host, which is not a cell.
 pub const HOST: u32 = 0;
@@ -676,6 +679,9 @@ struct Domain {
     id: u32,
     next_pid: u32,
     members: u32,
+    /// The first of the domains it shares its count of requests with
+    /// ([`Family`]).
+    family: u32,
 }
 
 /// The ownership tree of a kernel's cells (design D1), ordered by
@@ -691,6 +697,9 @@ pub struct Tree {
     nodes: Vec<Node>,
     /// Every domain with a cell, by identifier.
     domains: Vec<Domain>,
+    /// What their cells asked for, by family: only of those with a request
+    /// or a second domain.
+    families: Vec<Family>,
     /// Gone nodes among `nodes`.
     gone: usize,
     /// The default policies, shared by every cell that has them.
@@ -759,7 +768,7 @@ const NEAR: usize = 16;
 const _: () = assert!(DEPTH_MAX < GONE);
 
 /// Trees are equal when they hold the same cells, wherever their gone
-/// nodes are.
+/// nodes are and whatever their cells asked for.
 impl PartialEq for Tree {
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
@@ -791,6 +800,7 @@ impl Tree {
         Self {
             nodes: Vec::new(),
             domains: Vec::new(),
+            families: Vec::new(),
             gone: 0,
             default: Arc::new(Policy::DEFAULT),
             extras: Vec::new(),
@@ -1210,7 +1220,7 @@ impl Tree {
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.unreserved += free;
-        self.open(id, next_pid, 1);
+        self.open(id, next_pid, 1, id);
         Ok(pid)
     }
 
@@ -1219,9 +1229,9 @@ impl Tree {
         self.domains.binary_search_by_key(&id, |d| d.id)
     }
 
-    /// Opens domain `id` with `members` cells, numbering from `next_pid`
-    /// (room reserved).
-    fn open(&mut self, id: u32, next_pid: u32, members: u32) {
+    /// Opens domain `id` of family `family` with `members` cells, numbering
+    /// from `next_pid` (room reserved).
+    fn open(&mut self, id: u32, next_pid: u32, members: u32, family: u32) {
         if let Err(at) = self.domain_at(id) {
             self.domains.insert(
                 at,
@@ -1229,6 +1239,7 @@ impl Tree {
                     id,
                     next_pid,
                     members,
+                    family,
                 },
             );
         }
@@ -1245,7 +1256,8 @@ impl Tree {
         let at = self.domain_at(id).expect("an open domain");
         self.domains[at].members -= 1;
         if self.domains[at].members == 0 {
-            self.domains.remove(at);
+            let closed = self.domains.remove(at);
+            self.family_left(closed.family);
         }
     }
 
@@ -1843,6 +1855,7 @@ impl Tree {
     ) -> Result<Change, Error> {
         if to == HOST {
             reserve(&mut self.domains, 1)?; // room for its new domain
+            self.family_room()?; // and the count it will share
             reserve(&mut self.extras, 1)?; // and its budget, deadline and lender
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
@@ -2153,11 +2166,14 @@ impl Tree {
     }
 
     /// Puts the cells `sub` (a subtree, its top first) in domain `domain`
-    /// and numbers them again there; with `fresh`, the domain is new and
-    /// its top is its root.
+    /// and numbers them again there; with `fresh`, the domain is new, its
+    /// top is its root and it shares the count of the one they leave (room
+    /// reserved).
     fn renumber(&mut self, sub: &[u32], domain: u32, fresh: bool) {
         if fresh {
-            self.open(domain, 1, 0);
+            let family = self.family_of(self.node(sub[0]).domain);
+            self.family_joined(family);
+            self.open(domain, 1, 0, family);
         }
         for &c in sub {
             let old = core::mem::replace(&mut self.node_mut(c).domain, domain);
@@ -2431,6 +2447,7 @@ impl Tree {
                 reserve(&mut self.extras, ended.promoted.len())?;
             }
             reserve(&mut self.domains, ended.promoted.len())?;
+            self.family_room()?;
             reserve(&mut domains, ended.promoted.len())?;
             domains.extend(ended.promoted.iter().map(|_| fresh()));
         }
@@ -2459,7 +2476,10 @@ impl Tree {
                 self.node_mut(c).depth -= shift;
             }
             match to {
-                HOST => self.renumber(&subs[k], domains[k], true),
+                HOST => {
+                    self.renumber(&subs[k], domains[k], true);
+                    self.family_born(domains[k]);
+                }
                 _ => self.link(p, to),
             }
             self.unreserved += u32::from(unreserved(self.node(p)));
@@ -2811,6 +2831,7 @@ impl Tree {
                 return Err("a domain's cells miscounted");
             }
         }
+        self.check_families()?;
         self.check_extras()
     }
 }
