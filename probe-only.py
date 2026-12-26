@@ -1,10 +1,11 @@
-# <tree> <fixed|base>: only the new test in the kernel's list; base undoes the change
-import sys,re
+# <tree> <fixed|noopen|noundo>: only the tests of cut memory calls
+import sys
 r,v=sys.argv[1:]
-p=r+'/kernel/src/tests/signals.rs'; s=open(p).read(); i=s.index('pub(super) const ALL'); j=s.index('];',i)
-k=[l for l in s[i:j].split('\n') if 'ktest_case!' in l]; n=[x for x,l in enumerate(k) if 'a_handler_reads' in l][0]
+def sub(p,a,b):
+    s=open(r+p).read(); assert s.count(a)==1,(p,a,s.count(a)); open(r+p,'w').write(s.replace(a,b))
+p=r+'/kernel/src/tests/smp.rs'; s=open(p).read(); i=s.index('pub(super) const ALL'); j=s.index('];',i)
+n=[x for x,l in enumerate([l for l in s[i:j].split('\n') if 'ktest_case!' in l]) if 'a_cut_unmapping' in l][0]
 p=r+'/kernel/src/tests.rs'; s=open(p).read(); i=s.index("    boot::ALL,\n"); j=s.index("    prof::ALL,\n")+len("    prof::ALL,\n")
-open(p,'w').write(s[:i]+"    signals::ALL.split_at(%d).1,\n"%n+s[j:])
-if v=='base':
-    p=r+'/kernel/src/cell/signals.rs'; s=open(p).read(); a="if !user::TLB_FLUSH_IS_BROADCAST && (tlb"; assert a in s
-    open(p,'w').write(s.replace(a,"if false && (tlb"))
+open(p,'w').write(s[:i]+"    smp::ALL.split_at(%d).1.split_at(2).0,\n"%n+s[j:])
+if v=='noopen': sub('/crates/rhizo-cell/src/threads.rs',"self.open != 0 && self.open != tid","false && self.open != tid")
+if v=='noundo': sub('/kernel/src/cell/snapshot.rs',"if live.cell.threads.open != 0 {","if false && live.cell.threads.open != 0 {")

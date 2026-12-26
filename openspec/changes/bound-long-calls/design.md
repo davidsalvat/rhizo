@@ -154,7 +154,8 @@ result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
 - a thread that faults between two pieces (its code page is gone) enters its
-  handler with the call not made: it is made from its start after it;
+  handler with the call not made: it is made from its start after it, and
+  what a `mmap` or `brk` mapped goes, as at a suspend;
 - any other leaves a thread that is *runnable* with progress to go on. When
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
@@ -170,15 +171,15 @@ When a cell is suspended between two pieces:
 | `mmap` with `MAP_FIXED` | the same | it unmaps its range first, as it does today |
 | `mmap` elsewhere, `brk` that grows | the same, after the suspend unmapped its part | see below |
 
-The last row is the hard one: made again, the call would find its own pages
+A template is saved too, and has no memory call half way either: a cell that
+becomes one makes it again from its start. The last row is the hard one: made again, the call would find its own pages
 where it wants to map. The suspend unmaps the part first. Nobody was told
 its address, and its pages are zero, so nothing is lost. That costs almost
 nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
 pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
 known (#628).
 
-**Copies of a live cell, or of a template.** A memory call keeps its
-progress in a copy, which has the same tables: none of the above is needed.
+**Copies of a live cell.** A memory call keeps its progress in a copy, which has the same tables: none of the above is needed.
 `getrandom` does not: each copy makes it again from its first byte, and the
 cell copied goes on. Kept, the bytes given before the copy would be the same
 in the cell and in all its copies, in a call that returns after it. A
@@ -213,12 +214,18 @@ These return no count, so a program must not see that they were cut.
   today to refuse part of a 2 MiB page. Only the pages at its two ends can
   lie partly outside, so two translations do. `mprotect` with
   `PROT_WRITE | PROT_EXEC` checks every page: its check is cut like its
-  work, with a second mark, bit 30, for "still checking".
+  work, and a second mark, bit 30, says that the work has begun. Any other
+  `mprotect` finds a missing page where it comes to it, as on Linux.
+- **`mmap` with `MAP_FIXED` goes over its range twice**, as today: it unmaps
+  all of it, sets the ranges, and maps, with bit 30 in the second pass.
 - **A part done is not done again** while the cell stays in memory.
-- **Ranges change at the end**, as now: write-or-execute and wipe ranges
-  are set by the last piece, computed again by it.
+- **Ranges change where they do now**: at the end of `munmap` and of an
+  `mprotect` that makes write-or-execute pages, and at the start of any other
+  `mprotect`, computed again by each turn.
+- **Pages still in the snapshot** go with the part they are in: a copy of the
+  cell brings in every one that is left.
 - **A failure in the middle.** `mmap` undoes what it mapped, also in
-  pieces: bit 30 marks the way back. `munmap` and `mprotect` leave what is
+  pieces: bit 29 marks the way back. `munmap` and `mprotect` leave what is
   done, as Linux's `mprotect` does.
 - **Memory is asked for once**, by the first piece, as `can_map` does now.
   Another cell can still take it before the last, and then the call fails
@@ -255,7 +262,13 @@ While such a call is cut:
   instruction, runnable, and its CPU takes the open call instead;
 - a **page fault** of a sibling does the same: the thread goes back to the
   instruction that faulted, and faults again, or not, once the call ended.
-  It is not looked into first, as the hole it met may be the call's.
+  It is not looked into first, as the hole it met may be the call's;
+- a **signal** for a sibling waits: its frame could be written in the range.
+
+The mark is the thread's identifier, in the cell's threads. A copy has it
+too, as its tables are as far. In a snapshot it is gone with the progress
+(D2). A fault of the thread itself between two pieces ends it, as its call
+is then made from its start.
 
 This is looked at only where a cell has several threads and takes its lock
 already. A cell with one thread pays nothing. It comes with the memory calls

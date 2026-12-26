@@ -530,6 +530,10 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A
     action: Action,
     esr: Option<u64>,
 ) -> Result<(), BadFrame> {
+    // Its memory call is made again from its start: nobody waits for it.
+    if cell.threads.open == cell.threads.current().tid {
+        crate::undo_cut(cell, arch, &cx.pt, cx.mem, cx.tlb, cx.frames);
+    }
     // A call that moved bytes and waited ends with their count, before the
     // handler makes calls of its own (design D2 of `complete-blocking-calls`).
     let current = cell.threads.current_mut();
@@ -1727,6 +1731,38 @@ mod tests {
         assert_eq!(waiting(&w, me), (Wait::Ready, BUFFER as i64, pc));
         w.services.wanted = false;
         assert_eq!(piece(&mut w).0, LONG as i64);
+    }
+
+    /// A `munmap` cut half way: a signal for its thread waits for its end,
+    /// and a fault of that thread leaves nobody waiting for it.
+    #[test]
+    fn signals_and_a_cut_unmapping() {
+        const RANGE: u64 = 0x4000_0000;
+        let unmap = |w: &mut World| {
+            w.cell.regs_mut().pc += 4;
+            w.call(215, &[RANGE, 6 << 20])
+        };
+        for faults in [false, true] {
+            let (mut w, me, _) = long_call(SIGUSR1);
+            handle(&mut w, false, SIGSEGV, 0, 0);
+            w.map(RANGE, 6 << 20, PageFlags::USER | PageFlags::NO_EXECUTE);
+            assert_eq!(unmap(&mut w).1, Outcome::Yield);
+            assert_eq!(w.cell.threads.open, me);
+            // Not from a thread of the cell, which would wait: from the host.
+            let signals = w.cell.signals.as_deref_mut().unwrap();
+            assert!(signals.post(SIGUSR1, me, Info::default()).is_ok());
+            if faults {
+                let fault = w.fault(SIGSEGV, Info::default(), None);
+                assert_eq!(fault, Delivered::Handler);
+                assert_eq!(w.cell.threads.open, 0);
+                continue;
+            }
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            assert_eq!(unmap(&mut w).1, Outcome::Yield);
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            assert_eq!(unmap(&mut w), (0, Outcome::Signal));
+            assert_eq!(w.deliver(), Delivered::Handler);
+        }
     }
 
     /// A count that no call left, as a forged snapshot has it, moves no
