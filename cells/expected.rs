@@ -188,6 +188,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          the last one\n",
         Ending::Exit(7),
     ),
+    ("big", "big 0\n", Ending::Exit(0)),
     (
         "writes",
         "pipe write: wrote 1048576, read 1048576 in order\n\

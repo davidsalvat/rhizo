@@ -29,7 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
 const MIB: u64 = 1 << 20;
 
 /// A reserved root's quota: `mib` MiB and `sockets` sockets.
-fn reserved(mib: u64, sockets: u32) -> Quota {
+pub(super) fn reserved(mib: u64, sockets: u32) -> Quota {
     Quota {
         memory: mib * MIB,
         sockets,
@@ -38,7 +38,7 @@ fn reserved(mib: u64, sockets: u32) -> Quota {
 }
 
 /// A child's limits: `mib` MiB, `sockets` sockets, `cells` descendants.
-fn child(mib: u64, sockets: u32, cells: u32) -> Spec {
+pub(super) fn child(mib: u64, sockets: u32, cells: u32) -> Spec {
     Spec {
         limits: Limits {
             memory: mib * MIB,

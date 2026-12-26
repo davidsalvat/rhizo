@@ -628,8 +628,8 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         }
         // The program an `execve` was loading: it is in no cell's tables.
         sharing(live.shares, || {
-            live.abi
-                .give_up_exec::<Format>(&mut DirectMap, &mut KernelFrames);
+            let frames = &mut cell_frames(&live.frames);
+            live.abi.give_up_exec::<Format>(&mut DirectMap, frames);
         });
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
