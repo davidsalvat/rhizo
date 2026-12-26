@@ -311,28 +311,19 @@ fn a_sleeping_cell_wakes_while_the_host_works() {
     for round in 0..8 {
         let own_timer = round % 2 == 0;
         let mut host = Host::new();
-        // It looks for the file every millisecond.
-        let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
-        let (mut seen, mut own) = (false, false);
+        let mut id = spawn(&mut host, "sleeper", &[b"200"]);
+        let mut seen = false;
         host.run_until(now() + 10_000_000_000, |h| {
-            // After a wait on its own timer the boot CPU runs the cell with
-            // the others asleep all along: no timer covers it then.
-            let held = core::mem::replace(&mut own, h.boot_leaves_sleeper(true));
-            if !(if own_timer {
-                own
-            } else {
-                held && h.boot_leaves_sleeper(false)
-            }) {
-                // Another CPU's timer may cover it time after time. Awake as
-                // it fires, this one takes the cell before that CPU is, and
-                // its own timer is next.
-                if let Some(at) = h.others_timer() {
-                    while now() < at {}
-                }
+            if h.finished(id).is_some() {
+                // Its sleep ended before the others were idle.
+                id = spawn(h, "sleeper", &[b"200"]);
+                return false;
+            }
+            if !h.leave_sleeper_to_boot(own_timer) {
                 return false;
             }
             seen = true;
-            assert!(h.write_file(id, b"/go", b""));
+            assert!(h.charged_frames(id).is_some());
             let t0 = now();
             while !h.end_waits() && now() - t0 < 1_000_000_000 {}
             assert!(h.end_waits(), "own timer {own_timer}: asleep for 1 s");
