@@ -24,8 +24,6 @@ page. This change is about the other half, the frame that is mapped.
   none when the child has a limit (D2).
 - A cell without a limit keeps what it has today, but filling the cache asks
   for a frame as the cell itself would have to (D3).
-- A gated instruction count of one start of a dynamically linked program whose
-  pages are found, the first gated metric that goes through the page cache (D6).
 
 ## Capabilities
 
@@ -33,7 +31,6 @@ page. This change is about the other half, the frame that is mapped.
 
 - `isolation`: who may use the file pages kept for a domain.
 - `cell-hierarchy`: the sentences that said the root pays.
-- `profiling`: the new count.
 
 ## Impact
 

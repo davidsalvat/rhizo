@@ -5,9 +5,8 @@
   memory, with the pages found and with copies; a program that maps the same
   private file twice; one that executes itself 100 times. Verify: the figures
   are in the design (D4), for a decision before task 3 (taken: they are accepted).
-- [ ] 2. The count `cell.dynamic_start_insns` (D6), on its own. Verify: it is
-  the same in two runs on both architectures, is gated by `bench/baseline.json`
-  and is described in `bench/README.md`.
+- [ ] 2. A gated count of a start that finds its pages (D6): the change
+  `count-dynamic-start`. Verify: it is in main, with its baseline key.
 - [ ] 3. The loader is told the domain a child's program is loaded for (D2),
   on its own. Verify in-kernel, failing before: limited children started from
   one private program take no more than their limits, and children without a

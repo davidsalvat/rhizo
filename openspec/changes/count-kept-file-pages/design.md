@@ -239,13 +239,7 @@ less than before it.
 
 ## D6. A gated count for the page cache
 
-No gated metric maps file pages through the cache: the counted CPython is a
-static executable, and `workload.dynamic_run_us` is a time, taken on main only.
-So `cell.dynamic_start_insns` is added: "hello", linked dynamically, from its
-published files, started once so that its pages are kept and then counted from
-its start to its end. The benchmark behind `workload.dynamic_run_us` already
-does that start; the count is one more reading of it. It goes in before the
-code of D1, as a small pull request of its own, so that D1 is measured by it.
-
-Private files and copies get no metric of their own: what they cost is the copy
-of a page, which `cell.cow_fault_insns` already gates.
+No gated metric mapped file pages through the cache. `count-dynamic-start` adds
+one, `workload.dynamic_run_insns`, ahead of the code of D1, so that D1 is measured
+by it. Private files and copies get no metric of their own: what they cost is
+the copy of a page, which `cell.cow_fault_insns` already gates.
