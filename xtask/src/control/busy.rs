@@ -188,6 +188,7 @@ pub(super) fn loads_hold_few_places(vmm: Vmm, state: &Path, roots: [u32; 3]) -> 
             },
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
         };
         let mut client = connect()?;
         client
