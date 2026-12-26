@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long one step may take: a 128 MiB snapshot over TCP included.
-const STEP: Duration = Duration::from_secs(120);
+const STEP: Duration = Duration::from_secs(30);
 
 /// `runs` boots of the control kernel `kernel` on `vmm`, `SAMPLES` agents
 /// of `mib` MiB each: its samples. `digest`: the agent's answer as the
@@ -296,13 +296,9 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
         }) {
             Some(Some(Message::Output { cell, data })) if cell == spinner => out.extend(data),
             Some(Some(Message::Ended { cell, .. })) if cell == spinner => break,
-            Some(e) => report::text(&format!("ab: beside: {e:?}")),
+            Some(_) => {}
             None => {
-                let list = done(vm, &Request::List);
-                return Err(format!(
-                    "the spinner {spinner} did not end: {out:?} {list:?}\n{:?}",
-                    vm.console
-                ));
+                return Err("the spinner did not end".into());
             }
         }
     }
@@ -458,7 +454,7 @@ pub fn ab(
         all.push((format!("{label} 2 CPUs"), Samples::new()));
     }
     let mut expected = None;
-    for boot in 0..2 * runs {
+    for boot in 0..0 * runs {
         let (label, kernel) = kernels[boot % 2];
         report::text(&format!("ab: {label}, {mib} MiB, boot {}", boot / 2 + 1));
         let mut vm = Vm::start(
@@ -474,12 +470,7 @@ pub fn ab(
         beside_a_spinner(&mut vm, vmm, mib, samples)?;
         vm.shutdown();
     }
-    for (i, (_, kernel)) in kernels
-        .into_iter()
-        .enumerate()
-        .chain(kernels.into_iter().enumerate())
-        .chain(kernels.into_iter().enumerate())
-    {
+    for (i, (_, kernel)) in kernels.into_iter().enumerate().cycle().take(12) {
         report::text(&format!("ab: 2 CPUs, kernel {i}"));
         let mut vm = Vm::start(
             vmm,
@@ -487,7 +478,15 @@ pub fn ab(
             run_options(accel, 2, MEMORY_MIB),
             Stdio::null(),
         )?;
-        beside_a_spinner(&mut vm, vmm, mib, &mut all[2 * i + 1].1)?;
+        if let Err(why) = beside_a_spinner(&mut vm, vmm, mib, &mut all[2 * i + 1].1) {
+            report::text(&format!("ab: failed: {why}"));
+        }
+        for l in String::from_utf8_lossy(&vm.console)
+            .lines()
+            .filter(|l| l.contains("PROBE"))
+        {
+            report::text(&format!("ab: {l}"));
+        }
         vm.shutdown();
     }
     for (label, samples) in &all {

@@ -138,15 +138,25 @@ impl Host {
         if !self.others {
             return None;
         }
+        let t = now_ns();
+        let gap = t - stream.p.last_call.max(stream.p.start);
+        stream.p.gap = stream.p.gap.max(gap);
+        stream.p.gaps += gap;
         self.admit(|_| ());
         let wanted = self.wants_cpu();
         let ns = if wanted { turn.left_ns() } else { ASKS_NS };
         if ns == 0 {
+            stream.p.none += 1;
             return None;
         }
         let from = now_ns();
         let end = self.part(stream, from + ns);
         let took = now_ns() - from;
+        stream.p.calls += 1;
+        stream.p.wanted += u64::from(wanted);
+        stream.p.took += took;
+        stream.p.longest = stream.p.longest.max(took);
+        stream.p.last_call = now_ns();
         if wanted {
             turn.moved(took);
         } else {

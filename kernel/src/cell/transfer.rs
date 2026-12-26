@@ -115,6 +115,13 @@ impl Host {
             }
         };
         with_net(|net| net.release(stream.socket));
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut BootConsole),
+            "PROBE end {} {:?}",
+            now_ns(),
+            stream.p
+        );
         Some(end)
     }
 
@@ -155,8 +162,19 @@ impl Host {
         let Some(n) = moved else {
             return Ok(true);
         };
+        stream.p.turns += 1;
         if n == 0 {
+            stream.p.empty += 1;
             core::hint::spin_loop();
+        } else {
+            let still = (now - stream.p.moved_at.min(now), stream.p.bytes, now);
+            if let Some(l) = stream.p.still.iter_mut().min()
+                && still.0 > l.0
+            {
+                *l = still;
+            }
+            stream.p.moved_at = now;
+            stream.p.bytes += n as u64;
         }
         stream.moving += n;
         if stream.moving >= TRANSFER_STEP {
@@ -179,6 +197,27 @@ pub struct Stream {
     last: u64,
     moving: usize,
     way: Way,
+    pub p: Probe,
+}
+
+/// Measurement only.
+#[derive(Debug, Default)]
+pub struct Probe {
+    pub start: u64,
+    pub last_call: u64,
+    pub gap: u64,
+    pub gaps: u64,
+    pub none: u64,
+    pub calls: u64,
+    pub wanted: u64,
+    pub took: u64,
+    pub longest: u64,
+    pub turns: u64,
+    pub empty: u64,
+    pub bytes: u64,
+    pub moved_at: u64,
+    /// The five longest times without a byte, with the bytes before it.
+    pub still: [(u64, u64, u64); 5],
 }
 
 impl Stream {
@@ -235,6 +274,11 @@ impl Stream {
             last: now_ns(),
             moving: 0,
             way,
+            p: Probe {
+                start: now_ns(),
+                moved_at: now_ns(),
+                ..Probe::default()
+            },
         })
     }
 
