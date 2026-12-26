@@ -1,9 +1,10 @@
 //! A TCP server on 127.0.0.1:PORT for up to 64 connections at once, each
 //! served as far as it goes without waiting for the others.
 //!
-//! - `server PORT echo [tell]`: sends each connection what came on it, and
-//!   closes it once its client sends no more; with `tell`, prints `reset`
-//!   for one that was reset;
+//! - `server PORT echo [tell|few]`: sends each connection what came on it,
+//!   and closes it once its client sends no more; with `tell`, prints
+//!   `reset` for one that was reset; with `few`, its listener lets 5 wait
+//!   and not 16;
 //! - `server PORT flood`: reads nothing and sends to every connection
 //!   without pause, byte `i` being `i % 251`;
 //! - `server PORT shut`: closes each connection at once;
@@ -14,7 +15,7 @@
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, number, print, syscall, tcp_listen, tcp_socket, write_all};
+use rhizo_cells::{arg, check, nr, number, print, syscall, tcp_listen_for, tcp_socket, write_all};
 
 #[cfg(target_arch = "aarch64")]
 const PPOLL: usize = 73;
@@ -104,7 +105,9 @@ fn main() -> i32 {
     let port = arg(1).map_or(0, number) as u16;
     let echo = arg(2) == Some(b"echo");
     let l = tcp_socket(0);
-    check(l >= 0 && tcp_listen(l as usize, port) == 0, "listen");
+    let backlog = if arg(3) == Some(b"few") { 5 } else { 16 };
+    let listens = l >= 0 && tcp_listen_for(l as usize, port, backlog) == 0;
+    check(listens, "listen");
     let l = l as usize;
     print(b"listening\n");
     while arg(2) == Some(b"shut") {

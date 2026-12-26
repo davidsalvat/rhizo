@@ -1781,17 +1781,31 @@ fn save_flags_have_one_encoding() {
     }
 }
 
-/// A diff save whose base is not the cell's last tracked save is refused
-/// with its own code, which both sides name.
+/// A diff save whose base is not the cell's last tracked save, and a
+/// `connect` to a listener whose queue is full, are refused with codes of
+/// their own, which both sides name.
 #[test]
-fn not_tracked_has_its_code() {
-    let refused = Message::Failed {
+fn refusals_the_host_acts_on_have_their_codes() {
+    for error in [Error::NotTracked, Error::Full] {
+        let refused = Message::Failed {
+            ns: 1,
+            error,
+            message: b"cell 5".to_vec(),
+        };
+        let found = host_frames(&refused.encode(4));
+        assert_eq!(Message::decode(&found[0]), Ok(refused));
+    }
+    // One this side does not know: the byte after the time.
+    let mut unknown = Message::Failed {
         ns: 1,
-        error: Error::NotTracked,
-        message: b"cell 5".to_vec(),
-    };
-    let found = host_frames(&refused.encode(4));
-    assert_eq!(Message::decode(&found[0]), Ok(refused));
+        error: Error::Full,
+        message: Vec::new(),
+    }
+    .encode(4);
+    let code = unknown.iter().rposition(|&b| b == 15).unwrap();
+    unknown[code] = 0xff;
+    let found = host_frames(&unknown);
+    assert_eq!(Message::decode(&found[0]), Err(Error::Malformed));
 }
 
 /// Bytes of a default placement.

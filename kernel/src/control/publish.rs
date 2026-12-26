@@ -61,6 +61,7 @@ impl Server {
                 String::from("the cell has no room for a connection"),
             )),
             Err(Refusal::TooMany) => failed("too many connections are open"),
+            Err(Refusal::Full) => Err((Error::Full, String::new())),
             Err(Refusal::Net(rhizo_net::Error::ConnRefused)) => {
                 Err((Error::Failed, format!("nobody accepts on port {port}")))
             }

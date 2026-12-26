@@ -461,6 +461,32 @@ pub(super) fn through_rhizo(
         &format!("a `published` and an `unpublished` record of {at}, and a whole log"),
     )?;
 
+    // More at once than its listener lets wait.
+    let (ran, out) = serve(&["echo", "few"])?;
+    let cell = out.split(&line).nth(1).and_then(|l| l.lines().next());
+    must(
+        ran && fetch(at, b"up") == b"up",
+        "a cell whose listener lets 5 wait serves",
+        "an echo",
+    )?;
+    let all = thread::scope(|s| {
+        let clients: Vec<_> = (0..20u8)
+            .map(|i| s.spawn(move || fetch_once(at, &[i; 100]).is_ok_and(|got| got == [i; 100])))
+            .collect();
+        clients
+            .into_iter()
+            .filter_map(|c| c.join().ok())
+            .filter(|&ok| ok)
+            .count()
+    });
+    must(
+        all == 20,
+        "20 clients at once are served by a cell whose listener lets 5 wait",
+        &format!("20 echoes at the first try, not {all}"),
+    )?;
+    run(&["kill", cell.unwrap_or_default()])?;
+    must(closes(at), "its port closes", "connections refused")?;
+
     let (ran, _) = serve(&["send", &page.len().to_string()])?;
     must(
         ran && fetch(at, b"") == page,
@@ -478,31 +504,33 @@ pub(super) fn through_rhizo(
 /// side. A cell that does not listen yet closes it with nothing: asked
 /// again, for as long as [`WAIT`].
 fn fetch(at: SocketAddr, bytes: &[u8]) -> Vec<u8> {
-    let once = || -> std::io::Result<Vec<u8>> {
-        let stream = TcpStream::connect(at)?;
-        stream.set_read_timeout(Some(WAIT))?;
-        let mut got = Vec::new();
-        thread::scope(|s| {
-            let mut to = &stream;
-            let sends = s.spawn(move || {
-                let sent = to.write_all(bytes);
-                sent.and_then(|()| to.shutdown(Shutdown::Write))
-            });
-            let read = (&stream).read_to_end(&mut got);
-            // A cell that does not listen takes none of them.
-            let _ = sends.join();
-            read
-        })?;
-        Ok(got)
-    };
     let deadline = Instant::now() + WAIT;
     loop {
-        match once() {
+        match fetch_once(at, bytes) {
             Ok(got) if !got.is_empty() => return got,
             _ if Instant::now() > deadline => return Vec::new(),
             _ => thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// [`fetch`] at the first try.
+fn fetch_once(at: SocketAddr, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let stream = TcpStream::connect(at)?;
+    stream.set_read_timeout(Some(WAIT))?;
+    let mut got = Vec::new();
+    thread::scope(|s| {
+        let mut to = &stream;
+        let sends = s.spawn(move || {
+            let sent = to.write_all(bytes);
+            sent.and_then(|()| to.shutdown(Shutdown::Write))
+        });
+        let read = (&stream).read_to_end(&mut got);
+        // A cell that does not listen takes none of them.
+        let _ = sends.join();
+        read
+    })?;
+    Ok(got)
 }
 
 /// Whether nobody listens on `at` within ten seconds.

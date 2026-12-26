@@ -115,13 +115,33 @@ others. On 127.0.0.1 and beyond loopback the server refuses a port that the
 floor opens for any address of the host. A later `run --llm` that names a
 published port is the operator's own choice and is not looked at.
 
+**A full queue.** A cell's `connect` to a listener with as many waiting as it
+lets is refused, where Linux would have the client try again. For a published
+port that would lose requests: a browser opens several connections at once,
+and Python's `http.server` lets 5 wait. The kernel says it with a code of its
+own, `full`, and keeps no queue and looks at nothing again. The server holds
+the client and asks again, under the same number, after 10 ms, 20, 40 and so
+on for one second in all; then it closes it. Held, it is one of the 64 of its
+cell and the 256 of the VM, and nothing is read from it. A client that resets
+ends its tries. One that only ends its side does not: it may have sent its
+request whole and wait for the answer, and nothing tells it from one that
+closed. Any other answer, for a cell suspended, ended or no longer
+listening, closes it at once, as `connect`'s first.
+
+The code is part of version 15 and takes no other number: only the reply to
+`connect` has it, which is new in that version, and no released host sends
+one. So it is in main before the first release. **A newer host with an older
+kernel of version 15** gets `failed`, as for a port nobody listens on, and
+closes the client at once, as before this. An older host of version 15 would
+read the reply as malformed; there is none that asks for a connection.
+
 ## D4. The frames
 
 Version 15. To the kernel:
 
 - `connect {cell, port}`. Its identifier is the connection's number from
   then on. The reply says it is open or why not: no such cell, not running,
-  nobody listens, too many, no room in the cell.
+  nobody listens, its listener's queue is full, too many, no room in the cell.
 - `bytes {connection, taken, end, data}`, at most 16 KiB of data. `taken`
   counts the bytes the server handed to its client since the start,
   wrapping. `end`: none, no more bytes this way, or reset.

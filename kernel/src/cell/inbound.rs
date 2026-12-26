@@ -32,8 +32,9 @@ pub enum Refusal {
     NotRunning,
     /// The cell's memory, or the kernel's, has no room for it.
     NoRoom,
-    /// The cell's network refused it: nobody listens on the port, or too
-    /// many wait there already.
+    /// As many wait on the port as its listener lets.
+    Full,
+    /// The cell's network refused it: nobody listens on the port.
     Net(rhizo_net::Error),
 }
 
@@ -231,9 +232,12 @@ impl Inbound {
                 reserved: limited,
                 ..Ports::new(cell)
             });
-            let h = net.socket(Family::Inet, Type::Stream).and_then(|h| {
+            let socket = net.socket(Family::Inet, Type::Stream);
+            let h = socket.map_err(Refusal::Net).and_then(|h| {
                 let done = net.connect(h, &to);
-                done.map(|()| h).inspect_err(|_| net.release(h))
+                let full = done == Err(rhizo_net::Error::ConnRefused) && net.listens(h, &to);
+                let done = done.map(|()| h).inspect_err(|_| net.release(h));
+                done.map_err(|e| if full { Refusal::Full } else { Refusal::Net(e) })
             });
             net.leave();
             net.end_call(|| None); // no cell waits for what the kernel looked at
@@ -258,7 +262,7 @@ impl Inbound {
             }
             Err(e) => {
                 host.credit(cell, SOCKET_BYTES);
-                Err(Refusal::Net(e))
+                Err(e)
             }
         }
     }

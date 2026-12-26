@@ -17,6 +17,38 @@ address, and `rhizo ps` SHALL show the ports of each cell.
 - **WHEN** a client connects to a published port and no program of the cell listens on its port
 - **THEN** the client's connection is closed with nothing received, and a later one is served once a program listens
 
+### Requirement: Clients a listener has no room for yet
+When as many connections wait on the cell's port as its listener lets, the
+server SHALL hold the client and ask again, for at most a second, and then
+close it with nothing received. A held client SHALL count among the
+connections of its cell and of the VM, and nothing SHALL be read from it.
+While nobody listens a client SHALL be closed at once.
+
+#### Scenario: More clients at once than wait
+- **WHEN** 20 clients connect at once to a published port whose listener lets 5 wait, and the cell goes on accepting
+- **THEN** all 20 are served
+
+#### Scenario: A queue that stays full
+- **WHEN** a client connects while the queue is full and the cell accepts nobody
+- **THEN** the client's connection is closed with nothing received after about a second, and counted as open until then
+
+#### Scenario: A held client that sent all it had
+- **WHEN** a client sends its request, closes its sending side and is held, and the cell then accepts it
+- **THEN** the cell gets the whole request and the client the whole answer
+
+#### Scenario: Suspended meanwhile
+- **WHEN** the cell is suspended, ends or stops listening while a client is held
+- **THEN** the client's connection is closed when the server asks next, and the cell stays suspended
+
+### Requirement: A full queue has its error code
+The kernel SHALL refuse a `connect` to a listener whose queue is full with
+the error code `full` (15), and one to a port nobody listens on with `failed`
+(10). A refusal with a code the reader does not know SHALL be malformed.
+
+#### Scenario: Full or nobody
+- **WHEN** the host asks for connections to a listener whose queue is full, and to a port nobody listens on
+- **THEN** the refusals have the codes `full` and `failed`, and neither leaves a socket in the cell
+
 ### Requirement: The port is taken first
 The port SHALL be listened on before the cell is made. If it cannot be, the
 command SHALL fail with the reason and no cell SHALL be made. A port whose

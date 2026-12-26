@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(what_a_cell_sent_arrives_after_its_end),
     ktest_case!(a_killed_cells_connections_are_reset),
     ktest_case!(a_connection_needs_room_in_the_cell),
+    ktest_case!(a_full_queue_is_not_nobody),
     ktest_case!(a_cell_has_64_connections_at_most),
     ktest_case!(a_cell_that_closes_first_has_64_at_most),
     ktest_case!(a_piece_without_memory_lets_the_cells_run),
@@ -43,7 +44,10 @@ impl Client {
         let mut refused = Ok(());
         step_until(host, "a listening server", |h| {
             refused = inbound.connect(h, number, cell, port);
-            refused != Err(Refusal::Net(rhizo_net::Error::ConnRefused))
+            !matches!(
+                refused,
+                Err(Refusal::Full | Refusal::Net(rhizo_net::Error::ConnRefused))
+            )
         });
         assert_eq!(refused, Ok(()));
         Self {
@@ -403,6 +407,35 @@ fn a_connection_needs_room_in_the_cell() {
     step_until(&mut host, "both", |h| {
         deliver(h, &mut inbound, cell, &mut [&mut client, &mut new]);
         (&client.got[..], &new.got[..]) == (b"old", b"new")
+    });
+    finish(host, inbound);
+}
+
+/// A connection its listener has no room for is told from one nobody listens
+/// for, leaves nothing behind, and is taken once the cell accepted others.
+fn a_full_queue_is_not_nobody() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let cell = spawn(&mut host, "server", &[b"7320", b"echo", b"few"]);
+    Client::new(&mut host, &mut inbound, 1, cell, 7320);
+    let nobody = Refusal::Net(rhizo_net::Error::ConnRefused);
+    assert_eq!(inbound.connect(&mut host, 2, cell, 7321), Err(nobody));
+    // No cell runs meanwhile: its queue of five takes one more, as Linux's.
+    let mut number = 1;
+    let refused = loop {
+        let before = (host.charged_heap(cell), crate::cell::open_sockets());
+        number += 1;
+        assert!(number < 10, "its queue has no end");
+        if let Err(e) = inbound.connect(&mut host, number, cell, 7320) {
+            let after = (host.charged_heap(cell), crate::cell::open_sockets());
+            assert_eq!(after, before);
+            break e;
+        }
+    };
+    assert_eq!(refused, Refusal::Full);
+    let mut late = Client::new(&mut host, &mut inbound, number, cell, 7320);
+    assert!(!late.send(&mut host, &mut inbound, b"late", End::Open));
+    run_client(&mut host, &mut inbound, cell, &mut late, |c| {
+        c.got == b"late"
     });
     finish(host, inbound);
 }

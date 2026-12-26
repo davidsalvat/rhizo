@@ -43,6 +43,11 @@ const TELL: u32 = WINDOW / 4;
 /// How long a write to a client that reads nothing goes without looking
 /// whether its connection was cut.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long a client is held while the cell's listener has its queue full,
+/// and the first pause before the kernel is asked again; the next ones
+/// double (design D3).
+const HOLD: Duration = Duration::from_secs(1);
+const PAUSE: Duration = Duration::from_millis(10);
 
 /// A port of the host, and the cell's port behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,7 +476,7 @@ impl Ports {
             return;
         };
         thread::scope(|s| {
-            if conn.opened() {
+            if self.opened(&conn, port.cell) {
                 let up = thread::Builder::new().spawn_scoped(s, || self.upload(&conn));
                 if up.is_err() {
                     conn.cut(Cut::Ours);
@@ -522,6 +527,41 @@ impl Ports {
         })
     }
 
+    /// Waits for the kernel's answer, and asks again while the queue of the
+    /// cell's listener is full: whether the connection opened. The client
+    /// is one of the cell's all the time, and nothing is read from it.
+    fn opened(&self, conn: &Conn, port: u16) -> bool {
+        let (mut pause, mut left) = (PAUSE, HOLD);
+        while let Some(f) = conn.wait(|f| f.opened || f.full) {
+            if f.opened {
+                return true;
+            }
+            drop(f);
+            if left.is_zero() || conn.reset_within(pause) {
+                conn.cut(Cut::Refused);
+                break;
+            }
+            left -= pause;
+            pause = left.min(pause * 2);
+            let request = Request::Connect {
+                cell: conn.cell,
+                port,
+            };
+            let sent = self.kernel.with(|send| {
+                let mut f = lock(&conn.flow);
+                f.full = false;
+                // Over the connection to the kernel it was entered for.
+                let cut = f.cut.is_some();
+                drop(f);
+                cut || send(&request.encode(conn.number)).is_ok()
+            });
+            if !sent {
+                conn.cut(Cut::Lost);
+            }
+        }
+        false
+    }
+
     /// Whether `frame`, of the kernel, was of a connection, which has it now.
     pub fn take(&self, frame: &Frame) -> bool {
         let conn = lock(&self.state).open.get(&frame.id).cloned();
@@ -533,6 +573,12 @@ impl Ports {
         match message {
             Ok(Message::Done { .. }) => {
                 lock(&conn.flow).opened = true;
+                conn.news.notify_all();
+            }
+            Ok(Message::Failed {
+                error: Error::Full, ..
+            }) => {
+                lock(&conn.flow).full = true;
                 conn.news.notify_all();
             }
             Ok(Message::Failed { error, .. }) => {
@@ -721,6 +767,9 @@ impl Drop for Conn {
 #[derive(Default)]
 struct Flow {
     opened: bool,
+    /// The kernel said that the listener's queue is full, and was not asked
+    /// again since.
+    full: bool,
     /// Sent to the kernel, and read by the cell.
     sent: u32,
     read: u32,
@@ -754,9 +803,16 @@ impl Conn {
         f.cut.is_none().then_some(f)
     }
 
-    /// Waits for the kernel's answer: whether it opened the connection.
-    fn opened(&self) -> bool {
-        self.wait(|f| f.opened).is_some()
+    /// Whether the client resets the connection within `time`, which this
+    /// waits. One that only ended its side may still read the answer.
+    fn reset_within(&self, time: Duration) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one entry, of a descriptor `stream` holds open.
+        unsafe { libc::poll(&mut poll, 1, time.as_millis() as i32) > 0 }
     }
 
     /// Waits until the cell has room; how much, or `None` once cut.

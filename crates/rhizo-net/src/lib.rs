@@ -1100,6 +1100,13 @@ impl Net {
         }
     }
 
+    /// Whether a socket listens where stream socket `h` would connect for
+    /// loopback address `addr`: a refusal then says that its queue is full.
+    pub fn listens(&self, h: Handle, addr: &Addr) -> bool {
+        self.get(h)
+            .is_ok_and(|s| self.listener(s.net, s.family, addr).is_ok())
+    }
+
     /// Closes `h`: a connection's peer sees the end of the stream (or a
     /// reset if bytes were left unread), connections never accepted are
     /// reset.

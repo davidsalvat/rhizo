@@ -231,6 +231,9 @@ pub enum Error {
     /// A diff save names an export id other than the cell's last tracked
     /// save (version 7, design D2 of `diff-save`).
     NotTracked,
+    /// The program that listens on a `connect`'s port has its queue full:
+    /// asked again, it may take the connection (version 15).
+    Full,
 }
 
 impl Error {
@@ -250,6 +253,7 @@ impl Error {
             Error::Denied => 12,
             Error::Invalid => 13,
             Error::NotTracked => 14,
+            Error::Full => 15,
         }
     }
 
@@ -269,6 +273,7 @@ impl Error {
             12 => Error::Denied,
             13 => Error::Invalid,
             14 => Error::NotTracked,
+            15 => Error::Full,
             _ => return None,
         })
     }
@@ -290,6 +295,7 @@ impl Error {
             Error::Denied => "not allowed",
             Error::Invalid => "invalid tree request",
             Error::NotTracked => "not the cell's last tracked save",
+            Error::Full => "too many wait to be accepted",
         }
     }
 }

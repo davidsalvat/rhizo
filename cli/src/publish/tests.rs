@@ -448,6 +448,147 @@ fn a_refused_connection_closes_without_a_byte() {
     assert!(closes(at));
 }
 
+/// Scenario "More clients at once than wait": a listener that lets five wait
+/// has twenty clients, each served once.
+#[test]
+fn clients_a_full_queue_refuses_are_all_served_in_the_end() {
+    let w = World::new("burst");
+    let at = w.published();
+    let clients: Vec<_> = (0..20)
+        .map(|_| {
+            let client = TcpStream::connect(at).unwrap();
+            client.set_read_timeout(Some(SOON)).unwrap();
+            client
+        })
+        .collect();
+    let (mut waiting, mut refused, mut served) = (0, 0, HashSet::new());
+    while served.len() < clients.len() {
+        let (number, request) = w.next();
+        assert_eq!(
+            request,
+            Request::Connect {
+                cell: CELL,
+                port: 80
+            }
+        );
+        if waiting < 5 {
+            waiting += 1;
+            w.give(number, &done());
+            w.bytes(number, 0, End::Shut, b"page".to_vec());
+            assert!(served.insert(number), "{number} opened twice");
+        } else {
+            refused += 1;
+            w.give(number, &failed(Error::Full));
+            // The cell accepts five for every ten it refused.
+            waiting = if refused % 10 == 0 { 0 } else { 5 };
+        }
+    }
+    assert!(refused >= 10);
+    for mut client in clients {
+        let mut page = Vec::new();
+        client.read_to_end(&mut page).unwrap();
+        assert_eq!(page, b"page");
+    }
+}
+
+/// Scenario "A queue that stays full": the client is held about a second,
+/// one of its cell's all along, and then closed with nothing; one that goes,
+/// or whose cell stops listening or is suspended, is not asked for again.
+#[test]
+fn a_held_client_is_let_go() {
+    let w = World::new("held");
+    let at = w.published();
+    let started = Instant::now();
+    let mut client = TcpStream::connect(at).unwrap();
+    client.set_read_timeout(Some(SOON)).unwrap();
+    let mut tries = 0;
+    let first = w.next().0;
+    let mut number = first;
+    loop {
+        tries += 1;
+        assert_eq!((number, lock(&w.ports.state).open.len()), (first, 1));
+        w.give(number, &failed(Error::Full));
+        match w.sent.recv_timeout(2 * HOLD) {
+            Ok(frame) => number = frame.id,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        started.elapsed() >= HOLD && (3..=20).contains(&tries),
+        "{tries}"
+    );
+    assert_eq!(client.read(&mut [0; 8]).unwrap(), 0);
+    w.open(0);
+
+    for error in [Error::Failed, Error::NotRunning] {
+        let mut client = TcpStream::connect(at).unwrap();
+        client.set_read_timeout(Some(SOON)).unwrap();
+        w.give(w.next().0, &failed(Error::Full));
+        w.give(w.next().0, &failed(error));
+        assert_eq!(client.read(&mut [0; 8]).unwrap(), 0);
+        w.open(0);
+    }
+    let gone = TcpStream::connect(at).unwrap();
+    let number = w.next().0;
+    reset_on_close(&gone, true).unwrap();
+    drop(gone);
+    w.give(number, &failed(Error::Full));
+    w.open(0);
+    assert!(w.sent.try_recv().is_err(), "asked for a client that went");
+}
+
+/// Scenario "A held client that sent all it had".
+#[test]
+fn a_held_client_that_ended_its_side_is_served() {
+    let w = World::new("held-half");
+    let at = w.published();
+    let mut client = TcpStream::connect(at).unwrap();
+    client.set_read_timeout(Some(SOON)).unwrap();
+    client.write_all(b"GET /").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let number = w.next().0;
+    for _ in 0..3 {
+        w.give(number, &failed(Error::Full));
+        assert!(matches!(w.next(), (n, Request::Connect { .. }) if n == number));
+    }
+    w.give(number, &done());
+    let mut request = Vec::new();
+    loop {
+        let piece = w.piece(number);
+        request.extend(piece.data);
+        if piece.end == End::Shut {
+            break;
+        }
+    }
+    assert_eq!(request, b"GET /");
+    let taken = request.len() as u32;
+    w.bytes(number, taken, End::Open, b"a pa".to_vec());
+    w.bytes(number, taken, End::Shut, b"ge".to_vec());
+    let mut page = Vec::new();
+    client.read_to_end(&mut page).unwrap();
+    assert_eq!(page, b"a page");
+    w.open(0);
+}
+
+/// A link lost while a client is held resets it, and it is not asked for
+/// over the next one.
+#[test]
+fn a_lost_link_resets_a_held_client() {
+    let w = World::new("held-lost");
+    let at = w.published();
+    let mut client = TcpStream::connect(at).unwrap();
+    client.set_read_timeout(Some(SOON)).unwrap();
+    w.give(w.next().0, &failed(Error::Full));
+    w.kernel.close();
+    w.ports.lost();
+    let (next, sent) = link();
+    w.kernel.replace(next);
+    let e = client.read(&mut [0; 8]).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ConnectionReset);
+    w.open(0);
+    assert!(sent.try_recv().is_err());
+}
+
 /// Scenario "One connection too many".
 #[test]
 fn the_65th_connection_of_a_cell_closes_at_once() {
