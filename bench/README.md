@@ -124,6 +124,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `volume.poll_insns/rhizo/<vmm>-icount` | instructions | One poll of the disk by the boot CPU while one of 32 attached volumes commits and the other 31 are idle, the mean of 1,000 with the disk's answers held (task 3.4b of `add-volumes`): what whatever cell that CPU runs pays for volumes |
 | `volume.revoke_copies_insns/rhizo/<vmm>-icount` | instructions | The host revoking a cell's grant on a volume when the cell has 500 suspended copies, each with two files open on it (task 3.4b of `add-volumes`): one turn with interrupts masked |
 | `volume.suspend_copies_insns/rhizo/<vmm>-icount` | instructions | Suspending the last of 1,000 copies like those: what it takes may not grow with the files the others have open on the volume (issue #621) |
+| `volume.remove_open_insns/rhizo/<vmm>-icount` | instructions | Removing a directory from a volume on which 1,000 files are open, the mean of 16: what it takes may not grow with them (issue #650) |
 | `cell.idle_bytes` | deterministic | Memory each of 1000 idle cells costs (forks of a template of `idle`, each run into its sleep): what "thousands of mostly idle cells per node" costs |
 | `cell.suspended_bytes` | deterministic | Snapshot size of one idle cell |
 | `cell.thread_create_us/rhizo/<vmm>` | timing | A thread of the `threads` cell creating a thread (raw `clone`, as `pthread_create` does) that exits at once, and joining it (futex wait on its clear-tid word); measured by the cell with `clock_gettime`, robust figure over 105 runs |
