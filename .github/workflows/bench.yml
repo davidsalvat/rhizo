@@ -51,9 +51,9 @@ jobs:
           for v in base fixed; do
             git checkout -q HEAD -- kernel
             python3 probe-only.py "$PWD" $v
-            for m in firecracker qemu-q35; do for n in ktest ktest-smp; do for k in 1 2 3; do
+            for m in firecracker qemu-q35; do for n in ktest ktest-smp; do for k in 1 2 3 4 5; do
               timeout 900 cargo xtask --arch x86_64 test --only $n --vmm $m > log.txt 2>&1; r=$?
-              grep -a 'PANIC\|actual\|^error\|test result' log.txt | sed "s/^/RESULT $v $m $n $k: $r /"
+              echo "RESULT $v $m $n $k: exit $r";               grep -a 'PANIC\|actual\|^error\|test result' log.txt | sed "s/^/RESULT $v $m $n $k: $r /"
             done; done; done
           done
         shell: bash {0}
