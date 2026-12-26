@@ -1,0 +1,263 @@
+//! Saves and loads go in parts, with cells running between them and other
+//! requests answered (task 2.2 of `speed-up-snapshot-transfers`).
+
+use super::{Event, Transfer, Vm, done, receive, run_options};
+use crate::Result;
+use crate::vmm::{self, Accel, Vmm};
+use rhizo_control::{Body, Limits, Message, Placement, Request, Run};
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// Longest wait for a reply.
+const WAIT: Duration = Duration::from_secs(60);
+/// The ballast a saved cell fills, in MiB: far more than the network holds
+/// while the host reads nothing.
+const BALLAST_MIB: &str = "16";
+
+/// On 1 and 4 CPUs: the operator's `list` and `kill` are answered while a
+/// save and a load wait for the host; the saved cell is resumed, forked
+/// and killed meanwhile, and its file is the cell at the request; a load
+/// whose parent or scope ended meanwhile is refused; and the memory a load
+/// holds is given back on every way out.
+pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    for cpus in [1, 4] {
+        let opts = run_options(accel, cpus, vmm::DEFAULT_MEMORY_MIB);
+        let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
+        let on = |e: String| format!("{cpus} CPUs: {e}");
+        save_in_parts(vm, vmm).map_err(on)?;
+        load_in_parts(vm, vmm).map_err(on)?;
+    }
+    Ok(())
+}
+
+/// A cell of `ballast` that filled its memory, under `parent` (0: a root
+/// that may have children).
+fn ballast(vm: &mut Vm, parent: u32) -> Result<u32> {
+    let request = Request::Run(Run {
+        image: b"ballast".to_vec(),
+        argv: [&b"ballast"[..], b"await", BALLAST_MIB.as_bytes()]
+            .map(<[u8]>::to_vec)
+            .to_vec(),
+        placement: Placement {
+            parent,
+            limits: Limits {
+                memory: 64 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: if parent == 0 { 8 } else { 0 },
+            },
+            ..Placement::root()
+        },
+        ..Run::default()
+    });
+    let (Body::Cell(cell), _) = done(vm, &request)? else {
+        return Err("`run` names no cell".into());
+    };
+    let watch = vm.submit(&Request::Output(cell))?;
+    let mut said = Vec::new();
+    while !String::from_utf8_lossy(&said).contains("filled") {
+        match vm.next(WAIT) {
+            Some(Event::Frame(f)) if f.id == watch => {
+                if let Ok(Message::Output { data, .. }) = Message::decode(&f) {
+                    said.extend(data);
+                }
+            }
+            Some(Event::Frame(f)) => vm.keep_audit(&f),
+            Some(Event::Text(t)) => vm.console.extend(t),
+            other => return Err(format!("`ballast` did not fill its memory: {other:?}")),
+        }
+    }
+    done(
+        vm,
+        &Request::Unwatch {
+            id: watch,
+            cells: Vec::from([cell]),
+        },
+    )?;
+    Ok(cell)
+}
+
+/// The reply to request `id`, which the host has not had yet.
+fn reply_to(vm: &mut Vm, id: u32) -> Result<Message> {
+    loop {
+        match vm.next(WAIT) {
+            Some(Event::Frame(f)) if f.id == id => {
+                return Message::decode(&f).map_err(|e| e.as_str().to_string());
+            }
+            Some(Event::Frame(f)) => vm.keep_audit(&f),
+            Some(Event::Text(t)) => vm.console.extend(t),
+            other => return Err(format!("no reply to request {id}: {other:?}")),
+        }
+    }
+}
+
+/// Bytes cells may still take.
+fn free(vm: &mut Vm) -> Result<u64> {
+    match done(vm, &Request::Stats)? {
+        (Body::Stats(s), _) => Ok(s.memory_free),
+        (other, _) => Err(format!("`stats` replied {other:?}")),
+    }
+}
+
+/// Answered while a transfer waits for the host: `list`, and `kill` of a
+/// cell of its own.
+fn answered(vm: &mut Vm) -> Result {
+    let Body::List(_) = done(vm, &Request::List)?.0 else {
+        return Err("`list` replied no list".into());
+    };
+    let other = ballast(vm, 0)?;
+    done(vm, &Request::Kill(other)).map(drop)
+}
+
+/// A save whose host reads nothing until the cell was resumed, forked and
+/// killed: the file still loads, as the cell was at the request.
+fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
+    let cell = ballast(vm, 0)?;
+    done(vm, &Request::Suspend(cell))?;
+    let transfer = Transfer::new(vmm)?;
+    let host = transfer.host;
+    let (go, gate) = mpsc::channel::<()>();
+    let got = thread::spawn(move || -> Result<Vec<u8>> {
+        let stream = transfer.accept()?;
+        let _ = gate.recv();
+        receive(&stream, 1 << 30, WAIT)
+    });
+    let id = vm.submit(&Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    })?;
+    answered(vm)?;
+    done(vm, &Request::Resume(cell))?;
+    let fork = Request::Fork {
+        cell,
+        n: 1,
+        placement: Placement::root(),
+        watch: false,
+    };
+    let copy = match done(vm, &fork)?.0 {
+        Body::Cell(c) => c,
+        Body::Cells(c) => c.first().copied().ok_or("`fork` made no cell")?,
+        other => return Err(format!("`fork` replied {other:?}")),
+    };
+    done(vm, &Request::Kill(copy))?;
+    done(vm, &Request::Kill(cell))?;
+    let _ = go.send(());
+    let Message::Done {
+        body: Body::Bytes(n),
+        ..
+    } = reply_to(vm, id)?
+    else {
+        return Err("the save failed".into());
+    };
+    let bytes = got.join().map_err(|_| "the transfer panicked")??;
+    if bytes.len() as u64 != n {
+        return Err(format!(
+            "the save said {n} bytes, the host got {}",
+            bytes.len()
+        ));
+    }
+    let (loaded, _) = super::load(vm, vmm, bytes, false)?;
+    done(vm, &Request::Resume(loaded))?;
+    done(vm, &Request::Kill(loaded)).map(drop)
+}
+
+/// How the host ends a load it was asked for.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// All its bytes, after the load's parent was killed.
+    ParentGone,
+    /// All its bytes, after the root of the scope that asked was killed.
+    ScopeGone,
+    /// Half of them, then it closes.
+    Cut,
+}
+
+/// Loads whose host sends nothing until the operator was answered, each
+/// ended one way: refused, and the memory it held given back.
+fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
+    // A file to load: a suspended cell's.
+    let cell = ballast(vm, 0)?;
+    done(vm, &Request::Suspend(cell))?;
+    let (file, _) = super::save(vm, vmm, cell)?;
+    done(vm, &Request::Kill(cell))?;
+    for end in [End::ParentGone, End::ScopeGone, End::Cut] {
+        let on = |e: String| format!("{end:?}: {e}");
+        let before = free(vm)?;
+        let parent = ballast(vm, 0)?;
+        let held = free(vm)?;
+        let transfer = Transfer::new(vmm)?;
+        let (host, size) = (transfer.host, file.len() as u64);
+        let (go, gate) = mpsc::channel::<()>();
+        let bytes = match end {
+            End::Cut => file[..file.len() / 2].to_vec(),
+            _ => file.clone(),
+        };
+        let sent = thread::spawn(move || -> Result {
+            let mut stream = transfer.accept()?;
+            let _ = gate.recv();
+            stream
+                .write_all(&bytes)
+                .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+                .map_err(|e| format!("transfer: {e}"))
+        });
+        let load = Request::Load {
+            size,
+            template: false,
+            host,
+            placement: Placement {
+                parent,
+                limits: Limits {
+                    memory: 32 << 20,
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: 0,
+                },
+                ..Placement::root()
+            },
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+        };
+        let load = match end {
+            End::ScopeGone => Request::Scoped {
+                root: parent,
+                save: true,
+                request: Box::new(load),
+            },
+            _ => load,
+        };
+        let id = vm.submit(&load)?;
+        answered(vm).map_err(on)?;
+        let during = free(vm)?;
+        if during + size > held {
+            return Err(on(format!(
+                "{during} bytes free while a load of {size} holds its room, {held} before"
+            )));
+        }
+        if !matches!(end, End::Cut) {
+            done(vm, &Request::Kill(parent)).map_err(on)?;
+        }
+        let _ = go.send(());
+        if let Message::Done { .. } = reply_to(vm, id).map_err(on)? {
+            return Err(on("the load was not refused".into()));
+        }
+        sent.join()
+            .map_err(|_| "the transfer panicked")?
+            .map_err(on)?;
+        if matches!(end, End::Cut) {
+            done(vm, &Request::Kill(parent)).map_err(on)?;
+        }
+        let after = free(vm)?;
+        if after != before {
+            return Err(on(format!(
+                "{after} bytes free after the load, {before} before"
+            )));
+        }
+    }
+    Ok(())
+}

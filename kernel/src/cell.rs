@@ -77,6 +77,8 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
+#[cfg(feature = "control")]
+pub use transfer::Stream;
 mod tree;
 mod views;
 mod volumes;

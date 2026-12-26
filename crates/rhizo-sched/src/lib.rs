@@ -32,7 +32,7 @@ mod stopped;
 pub use fair::{Fair, Share};
 pub use gangs::Gangs;
 pub use idle::IdleTimer;
-pub use pace::{PASS_NS, Pace};
+pub use pace::{ASKS_NS, PASS_NS, Pace, Turn};
 pub use sets::Sets;
 pub use stopped::Stopped;
 

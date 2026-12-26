@@ -52,7 +52,7 @@ use rhizo_control::{
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
-use rhizo_sched::{PASS_NS, Pace};
+use rhizo_sched::{ASKS_NS, PASS_NS, Pace, Turn};
 use rhizo_snapshot::bundle::BundleError;
 use rhizo_snapshot::{FormatError, Snapshot};
 use rhizo_virtio::vsock::{Ahead, TX_MAX};
@@ -199,6 +199,49 @@ struct Server {
     ahead: Ahead,
     /// When cells' bytes may move again.
     pace: Pace,
+    /// What requests and transfers took against the cells' slices.
+    asks: Turn,
+    /// The save or load whose bytes move in parts, cells running between
+    /// them (task 2.2 of `speed-up-snapshot-transfers`).
+    moving: Option<Moving>,
+    /// The transfer the request at hand opened, and what a save's cut
+    /// records.
+    opened: Option<(cell::Stream, Option<Cut>)>,
+    /// The bytes of the load at hand: its request is asked again with
+    /// them at its end.
+    arrived: Option<Vec<u8>>,
+    /// Saves and loads asked while one moves, not started: they hold
+    /// nothing yet.
+    waiting: Vec<Waiting>,
+}
+
+/// Transfers that may wait while one moves, all clients together.
+const WAITING_MAX: usize = 4;
+
+/// A save or load in progress.
+struct Moving {
+    id: u32,
+    /// When it was asked.
+    since: u64,
+    stream: cell::Stream,
+    /// A save's reply and what its cut records; else the load's request.
+    then: Result<(Body, Cut), Request>,
+}
+
+/// What the record of a cut save names.
+struct Cut {
+    target: u32,
+    cell: u32,
+    n: usize,
+    crc: u32,
+}
+
+/// A save or load asked while another moves; `scope` is the root of the
+/// scope that asked (`None`: the operator).
+struct Waiting {
+    id: u32,
+    scope: Option<u32>,
+    request: Request,
 }
 
 /// The control channel: the serial line until the host connects to the
@@ -278,6 +321,11 @@ pub fn serve() {
         inbound: cell::Inbound::new(),
         ahead: Ahead::default(),
         pace: Pace::new(),
+        asks: Turn::new(),
+        moving: None,
+        opened: None,
+        arrived: None,
+        waiting: Vec::new(),
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -310,6 +358,7 @@ pub fn serve() {
         }
         server.reap();
         server.expire();
+        let transfer = server.part();
         if moves {
             moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
             server.pace.moved(moved);
@@ -319,7 +368,7 @@ pub fn serve() {
             server.forget();
         }
         let now = now_ns();
-        if busy {
+        if busy || transfer {
             fast_until = now + FAST_FOR_NS;
         }
         let every = if now < fast_until {
@@ -350,11 +399,12 @@ pub fn serve() {
             inbound,
             ahead,
             pace,
+            asks,
             ..
         } = &mut server;
         let on = *vsock;
         host.look_every(Some(every));
-        host.run_paced(pace, |h, moves| {
+        host.run_paced(pace, asks, |h, moves, asks| {
             let waits = cell::frame_waits(decoder, items, &mut |take| link::read(on, take), moves);
             if !waits && decoder.in_bytes() {
                 // Nothing is read meanwhile, but what waits to go out goes.
@@ -369,6 +419,7 @@ pub fn serve() {
                         || watched.iter().any(|w| w.has_news(h, inbound, ahead))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
+                || (transfer && (asks.is_due() || !h.wants_cpu()))
         });
     }
 }
@@ -384,6 +435,11 @@ impl Server {
             self.vsock = vsock;
             self.decoder = Decoder::new();
             self.inbound.cut_all(&mut self.host);
+            // Their replies would be lost with the connection that asked.
+            self.waiting.clear();
+            if let Some(m) = self.moving.take() {
+                cut(m, String::from("its connection ended"));
+            }
             if vsock.is_some() {
                 send(0, &Message::Hello { version: VERSION });
             }
@@ -402,6 +458,11 @@ impl Server {
             }
             Item::Frame(frame) => (frame.id, Request::decode(&frame)),
         };
+        self.respond(id, request)
+    }
+
+    /// Answers request `id`; returns whether it is the power off.
+    fn respond(&mut self, id: u32, request: Result<Request, Error>) -> bool {
         let t0 = Counter.cycles();
         self.reap();
         // No reply, whatever becomes of it.
@@ -410,16 +471,113 @@ impl Server {
             return false;
         }
         let shutdown = request == Ok(Request::Shutdown);
+        if let Some(scope) = request.as_ref().ok().and_then(transfer_of)
+            && self.moving.is_some()
+        {
+            if let Ok(request) = request {
+                self.wait(id, scope, request);
+            }
+            return false;
+        }
+        let since = now_ns();
+        // A load is asked again once its bytes came.
+        let again = request.as_ref().ok().filter(|r| is_load(r)).cloned();
         let outcome = match request {
             Ok(request) => self.execute(id, request),
             Err(error) => refuse(error),
         };
         let ns = timer::cycles_to_ns(Counter.cycles() - t0).unwrap_or(0);
-        match outcome {
-            Ok(body) => send(id, &Message::Done { ns, body }),
-            Err((error, why)) => failed(id, ns, error, why),
+        if let Some((stream, cut)) = self.opened.take() {
+            let then = match (outcome, cut, again) {
+                (Ok(body), Some(cut), _) => Ok((body, cut)),
+                (Ok(_), None, Some(again)) => Err(again),
+                (outcome, ..) => {
+                    // Not reached: a request that opens a transfer ends there.
+                    stream.cut();
+                    reply(id, ns, outcome);
+                    return shutdown;
+                }
+            };
+            self.moving = Some(Moving {
+                id,
+                since,
+                stream,
+                then,
+            });
+            return shutdown;
         }
+        reply(id, ns, outcome);
         shutdown
+    }
+
+    /// Moves the transfer in progress for what is left of the requests'
+    /// time, or [`ASKS_NS`] if no cell wants the CPU; then starts the next
+    /// that waits, if it ended. Returns whether one is in progress.
+    fn part(&mut self) -> bool {
+        let Some(m) = &mut self.moving else {
+            return false;
+        };
+        let ns = match self.host.wants_cpu() {
+            true => self.asks.left_ns(),
+            false => ASKS_NS,
+        };
+        if ns == 0 {
+            return true;
+        }
+        let from = now_ns();
+        if let Some(end) = self.host.part(&mut m.stream, from + ns) {
+            let m = self.moving.take().expect("in progress");
+            self.ended(m, end);
+            while self.moving.is_none() && !self.waiting.is_empty() {
+                // The operator's first; in the order they came.
+                let at = self.waiting.iter().position(|w| w.scope.is_none());
+                let w = self.waiting.remove(at.unwrap_or(0));
+                self.respond(w.id, Ok(w.request));
+            }
+        }
+        self.asks.moved(now_ns() - from);
+        self.moving.is_some()
+    }
+
+    /// Replies to transfer `m`, whose bytes all moved or which failed
+    /// (`end`): a load is asked again with its bytes, its authority and
+    /// its placement checked anew; nothing is kept if it is refused.
+    fn ended(&mut self, m: Moving, end: Result<(), cell::Transfer>) {
+        let Moving {
+            id,
+            since,
+            stream,
+            then,
+        } = m;
+        let outcome = match (then, end) {
+            (Ok((body, _)), Ok(())) => Ok(body),
+            (Ok((_, cut)), Err(e)) => {
+                record_cut(&cut, stream.sent());
+                Err(transfer(e))
+            }
+            (Err(request), Ok(())) => {
+                self.arrived = Some(stream.bytes());
+                let outcome = self.execute(id, request);
+                self.arrived = None;
+                outcome
+            }
+            (Err(_), Err(e)) => Err(transfer(e)),
+        };
+        reply(id, now_ns() - since, outcome);
+    }
+
+    /// Puts a save or load asked while another moves in the queue: one of
+    /// a scope at most, [`WAITING_MAX`] in all, refused past that.
+    fn wait(&mut self, id: u32, scope: Option<u32>, request: Request) {
+        let why = if scope.is_some() && self.waiting.iter().any(|w| w.scope == scope) {
+            "a transfer of this scope waits already"
+        } else if self.waiting.len() >= WAITING_MAX {
+            "transfers wait already: ask again later"
+        } else {
+            self.waiting.push(Waiting { id, scope, request });
+            return;
+        };
+        failed(id, 0, Error::Full, String::from(why));
     }
 
     fn entry(&mut self, id: u32) -> Result<&mut Entry, (Error, String)> {
@@ -474,6 +632,8 @@ impl Server {
                     .as_bytes(),
                 )
             }
+            // Audited at its end, when it is asked again.
+            Ok(_) if self.opened.is_some() => {}
             Ok(body) => {
                 if let Some((kind, detail)) = admin {
                     let (cell, detail) = match body {
@@ -816,7 +976,9 @@ impl Server {
                 // A bundle is loaded from here, past `load`'s frame: a
                 // debug build's stack holds the deeper path of its members.
                 self.accel_bindable(template, &bind_accel)?;
-                let bytes = self.fetch(size, template, host, &placement, &bind)?;
+                let Some(bytes) = self.fetch(size, template, host, &placement, &bind)? else {
+                    return Ok(Body::Bytes(0)); // replied to at the end
+                };
                 match bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
                     true => self.load_tree(
                         &bytes,
@@ -1190,8 +1352,9 @@ impl Server {
             }
         };
         let how = if views { "save --with-views" } else { "save" };
-        self.send(how, target, to, &bytes)?;
-        Ok(Body::Bytes(bytes.len() as u64))
+        let n = bytes.len() as u64;
+        self.send(how, target, to, bytes)?;
+        Ok(Body::Bytes(n))
     }
 
     /// Sends the host the `bytes` of a save (`how`) of host cell `target`,
@@ -1203,7 +1366,7 @@ impl Server {
         how: &str,
         target: u32,
         to: rhizo_control::Host,
-        bytes: &[u8],
+        bytes: Vec<u8>,
     ) -> Result<(), (Error, String)> {
         let cell = self.kernel_of(target);
         let n = bytes.len();
@@ -1228,15 +1391,22 @@ impl Server {
                 String::from("the audit log is full: no save goes unrecorded"),
             ));
         }
-        self.host
-            .send_bytes(to.ip, to.port, to.token, bytes)
-            .map_err(|(e, left)| {
-                let detail = format!(
-                    "save of cell {target} cut: at most {left} of {n} bytes left, crc {crc:08x}"
-                );
-                audit::record(Kind::Saved, cell, 0, detail.as_bytes());
-                transfer(e)
-            })
+        let cut = Cut {
+            target,
+            cell,
+            n,
+            crc,
+        };
+        match cell::Stream::sending(to.ip, to.port, to.token, bytes) {
+            Ok(stream) => {
+                self.opened = Some((stream, Some(cut)));
+                Ok(())
+            }
+            Err(e) => {
+                record_cut(&cut, 0);
+                Err(transfer(e))
+            }
+        }
     }
 
     /// A tracked or diff save of suspended cell `target` (design D2 of
@@ -1301,17 +1471,20 @@ impl Server {
             (true, Some(_)) => "save --track --since",
             (false, _) => "save --since",
         };
-        self.send(how, target, to, &bytes)?;
-        let bytes = bytes.len() as u64;
+        let n = bytes.len() as u64;
+        self.send(how, target, to, bytes)?;
         Ok(match id {
-            Some(export_id) => Body::Saved { bytes, export_id },
-            None => Body::Bytes(bytes),
+            Some(export_id) => Body::Saved {
+                bytes: n,
+                export_id,
+            },
+            None => Body::Bytes(n),
         })
     }
 
-    /// Fetches the `size` bytes of a load from the host, once its
-    /// placement and bindings are checked (design D2 of
-    /// `snapshots-on-disk`).
+    /// Opens the transfer of the `size` bytes of a load from the host, once
+    /// its placement and bindings are checked (design D2 of
+    /// `snapshots-on-disk`); its bytes once they came, checked again.
     fn fetch(
         &mut self,
         size: u64,
@@ -1319,7 +1492,7 @@ impl Server {
         from: rhizo_control::Host,
         placement: &Placement,
         bind: &[rhizo_control::Bind],
-    ) -> Result<Vec<u8>, (Error, String)> {
+    ) -> Result<Option<Vec<u8>>, (Error, String)> {
         // A placement is checked before any byte moves; its parent again
         // when it applies. So are the cells labels are bound to.
         if !placement.is_root() {
@@ -1342,18 +1515,21 @@ impl Server {
         if placement.parent != 0 && !template {
             self.may_wait(placement.parent, size, cap::HOST)?;
         }
+        if let Some(bytes) = self.arrived.take() {
+            self.fetched = bytes
+                .last_chunk()
+                .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
+            return Ok(Some(bytes));
+        }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let mut bytes = Vec::new();
         if !cell::cells_may_take(size as u64) || bytes.try_reserve_exact(size).is_err() {
             return Err((Error::NoMemory, format!("{size} bytes do not fit")));
         }
-        self.host
-            .fetch_bytes(from.ip, from.port, from.token, size, &mut bytes)
+        let stream = cell::Stream::fetching(from.ip, from.port, from.token, size, bytes)
             .map_err(transfer)?;
-        self.fetched = bytes
-            .last_chunk()
-            .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
-        Ok(bytes)
+        self.opened = Some((stream, None));
+        Ok(None)
     }
 
     /// Validates the snapshot `bytes` and makes it a suspended cell or a
@@ -1491,8 +1667,9 @@ impl Server {
             self.cells[k].place = Place::Suspended(s);
         }
         let bytes = bytes.ok_or((Error::NoMemory, String::from("the file does not fit")))?;
-        self.send("save --tree", target, to, &bytes)?;
-        Ok(Body::Bytes(bytes.len() as u64))
+        let n = bytes.len() as u64;
+        self.send("save --tree", target, to, bytes)?;
+        Ok(Body::Bytes(n))
     }
 
     /// Loads `bytes`, a bundle, whole or not at all: its members run under
@@ -2196,6 +2373,57 @@ fn rules_text(rules: &[rhizo_control::Rule]) -> String {
         );
     }
     text
+}
+
+/// Ends transfer `m` before its last byte, for `why`.
+fn cut(m: Moving, why: String) {
+    if let Ok((_, cut)) = &m.then {
+        record_cut(cut, m.stream.sent());
+    }
+    m.stream.cut();
+    failed(m.id, 0, Error::Failed, why);
+}
+
+/// Records that a save was cut with at most `left` bytes sent.
+fn record_cut(cut: &Cut, left: usize) {
+    let Cut {
+        target,
+        cell,
+        n,
+        crc,
+    } = cut;
+    let detail =
+        format!("save of cell {target} cut: at most {left} of {n} bytes left, crc {crc:08x}");
+    audit::record(Kind::Saved, *cell, 0, detail.as_bytes());
+}
+
+/// Replies `outcome` to request `id`, which took `ns`.
+fn reply(id: u32, ns: u64, outcome: Outcome) {
+    match outcome {
+        Ok(body) => send(id, &Message::Done { ns, body }),
+        Err((error, why)) => failed(id, ns, error, why),
+    }
+}
+
+/// Whether `request` is a save or a load, and the root of its scope.
+fn transfer_of(request: &Request) -> Option<Option<u32>> {
+    match request {
+        Request::Save { .. }
+        | Request::SaveViews { .. }
+        | Request::SaveTree { .. }
+        | Request::Load { .. } => Some(None),
+        Request::Scoped { root, request, .. } => transfer_of(request).map(|_| Some(*root)),
+        _ => None,
+    }
+}
+
+/// Whether `request` is a load, scoped or not.
+fn is_load(request: &Request) -> bool {
+    match request {
+        Request::Load { .. } => true,
+        Request::Scoped { request, .. } => is_load(request),
+        _ => false,
+    }
 }
 
 fn failed(id: u32, ns: u64, error: Error, why: String) {
