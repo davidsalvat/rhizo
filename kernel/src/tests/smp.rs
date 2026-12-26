@@ -738,6 +738,8 @@ fn reserved_cells_take_large_pages_at_once() {
     beside_a_hog(true);
 }
 
+const PAUSE: u32 = 0;
+
 static LEFT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn look(what: &str, since: u64, takes: u64) {
@@ -792,6 +794,9 @@ fn beside_a_hog(split_blocks: bool) {
     STEP.store(1, Ordering::SeqCst);
     while !all_done() {
         take(&mut last);
+        for _ in 0..PAUSE {
+            core::hint::spin_loop();
+        }
         takes += 1;
         if takes % 64 == 0 && now_ns() - said > 2_000_000_000 {
             said = now_ns();

@@ -19,16 +19,17 @@ jobs:
           RHIZO_TEST_TIMEOUT: 120
         run: |
           nproc
-          cargo xtask --arch aarch64 test --only ktest-smp > log.txt 2>&1 || true
-          tail -40 log.txt
-          for n in 0 4 8; do
-            [ $n = 0 ] || for k in 1 2 3 4; do (while :; do :; done) & done
-            for i in 1 2 3 4 5 6 7 8; do
+          for pause in 100 1000 10000; do for kernel in right late-free early-take; do
+            git checkout -q -- kernel
+            sed -i "s/^const PAUSE: u32 = 0;/const PAUSE: u32 = $pause;/" kernel/src/tests/smp.rs
+            [ $kernel = right ] || python3 measure/break.py $kernel
+            cargo xtask --arch aarch64 test --only ktest-smp > log.txt 2>&1 || true
+            [ $kernel = right ] && runs=8 || runs=4
+            for i in $(seq $runs); do
               s=$(date +%s)
               timeout 200 cargo xtask --arch aarch64 test --only ktest-smp > log.txt 2>&1 || true
-              echo "RUN $i $(($(date +%s) - s)) s beside $n: $(uptime)"
-              grep -a "LOOK\|PANIC\|TimedOut\|test result\|^error" log.txt | tail -60
+              echo "RUN pause $pause kernel $kernel $i $(($(date +%s) - s)) s"
+              grep -a "LOOK done\|PANIC\|TimedOut\|test result\|^error" log.txt | tail -60
               pkill qemu-system || true
             done
-          done
-          kill $(jobs -p)
+          done; done
