@@ -29,7 +29,6 @@ jobs:
             grep "icount " log.txt | awk '{print $1,$2}' | sort -u > k/$v.counts
             grep "channel_rtt\|loopback_rtt\|crowded_kill\|crowded_resume\|handle_pass" k/$v.counts | sed "s/^/COUNT $v /"
             ls -la target/aarch64-unknown-none-softfloat/release/rhizo-kernel*
-            cargo build -q --release -p rhizo-kernel --target aarch64-unknown-none-softfloat --features bench-cell
             cp target/aarch64-unknown-none-softfloat/release/rhizo-kernel k/$v
           done
           for v in head files bench-only; do echo "== main against $v"; python3 measure/sym.py k/main k/$v | grep -v "assert_failed\|OUTLINED\|cell::bench" | sed "s/^/SYM /"; done
