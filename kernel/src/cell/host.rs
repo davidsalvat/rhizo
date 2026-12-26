@@ -126,6 +126,10 @@ pub struct Host {
     /// Whether other CPUs run cells: during a run on several CPUs (see
     /// [`locked`](Self::locked)).
     pub(super) others: bool,
+    /// Whether the boot CPU, in a run's stop condition, still counts among
+    /// the CPUs that look after sleeping and runnable cells
+    /// ([`hand_over`](Self::hand_over)).
+    looks_after: bool,
     /// The members of a bundle are being placed: their signals' senders keep
     /// the numbers they had until each member has its own.
     pub(super) bundling: bool,
@@ -217,6 +221,7 @@ impl Host {
             unwatched: false,
             peeked: Vec::new(),
             others: false,
+            looks_after: false,
             bundling: false,
             by_weight: false,
             late: None,
@@ -313,6 +318,36 @@ impl Host {
         }
     }
 
+    /// [`locked`](Self::locked) for an operation on a cell, for which the
+    /// other CPUs first take over what the boot CPU looked after.
+    fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
+        if self.others {
+            if self.looks_after {
+                self.hand_over();
+            }
+            self.shared.with(f)
+        } else {
+            f(self.shared.get_mut())
+        }
+    }
+
+    /// The boot CPU works for the host until its next look for cells, once
+    /// in each stop condition that operates on one: it is no idle CPU to
+    /// wake for others meanwhile, and an idle CPU takes over the earliest
+    /// deadline, whose timer it may hold or which its last slice left (spec
+    /// `multi-core`, "Host operations do not pause other cells").
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self) {
+        self.looks_after = false;
+        let wake = self.shared.with(|s| {
+            s.idle &= !1;
+            s.timer.leave(0);
+            left_by_host(s)
+        });
+        wake_cpus(wake);
+    }
+
     /// Takes live cell `id` out of the scheduler for a host operation, with
     /// its wake time if it slept. If CPUs run it, only they are interrupted
     /// and give it back, and the host waits for that (design D2 of
@@ -332,7 +367,7 @@ impl Host {
 
     fn take(&mut self, id: u32, tables: bool) -> Option<(Box<Live>, Option<u64>)> {
         let mut kept = false;
-        let (running, idle) = self.locked(|s| {
+        let (running, idle) = self.working(|s| {
             // A parked cell gets its tables back first; short of memory it
             // stays parked and the operation finds no live cell.
             if tables && let Some(l) = s.sched.find_mut(id).filter(|l| l.parked.is_some()) {
@@ -345,7 +380,7 @@ impl Host {
             let found = s.sched.remove(id);
             // This CPU works for the host now, not on the cells it left
             // runnable: an idle CPU takes them.
-            let idle = idle_for_runnable(s);
+            let idle = left_by_host(s);
             if let Some(found) = found {
                 return (Ok(found), idle);
             }
@@ -400,7 +435,7 @@ impl Host {
     /// [`take_cell`]: Self::take_cell
     pub(super) fn with_live<R>(&mut self, id: u32, f: impl FnOnce(&mut Live) -> R) -> Option<R> {
         let mut f = Some(f);
-        let found = self.locked(|s| s.sched.find_mut(id).map(|l| f.take().map(|f| f(l))));
+        let found = self.working(|s| s.sched.find_mut(id).map(|l| f.take().map(|f| f(l))));
         if let Some(r) = found {
             return r;
         }
@@ -426,7 +461,7 @@ impl Host {
     /// around it, not its own.
     #[inline(never)]
     fn admit_running<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
-        let (r, wake) = self.shared.with(|s| (f(s), idle_for_runnable(s)));
+        let (r, wake) = self.working(|s| (f(s), left_by_host(s)));
         wake_cpus(wake);
         r
     }
@@ -721,7 +756,9 @@ impl Host {
     /// cell ends), then waits for the other CPUs to give back theirs.
     /// `stop` may operate on cells (suspend, resume, fork, kill...): the
     /// other CPUs go on running theirs meanwhile (design D1 of
-    /// `host-ops-per-cell`).
+    /// `host-ops-per-cell`). It must not work long before its first operation
+    /// on a cell: until then this CPU may be the only one that looks after a
+    /// sleeping cell.
     pub fn run(&mut self, mut stop: impl FnMut(&mut Self) -> bool) {
         if stop(self) {
             return;
@@ -752,7 +789,10 @@ impl Host {
                 Take::Stop => break,
             }
             self.collect();
-            if stop(self) {
+            self.looks_after = cpus > 1;
+            let over = stop(self);
+            self.looks_after = false; // it looks next, or the run ends
+            if over {
                 break;
             }
         }
