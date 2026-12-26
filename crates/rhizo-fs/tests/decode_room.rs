@@ -317,8 +317,16 @@ fn what_a_lender_points_to_is_asked_for_too() {
         i if i > DIRS => fs.write_pipe(5, b"x").map(drop),
         _ => fs.write_file(format!("/{i}/x").as_bytes(), b""),
     };
+    let write = OpenFlags {
+        write: true,
+        ..OpenFlags::default()
+    };
+    let truncate = OpenFlags {
+        truncate: true,
+        ..write
+    };
     let empty: Change<'_> = &|fs, i| match i {
-        DIRS => fs.write_file(b"/long", b""),
+        DIRS => fs.open(None, b"/long", truncate, 1).map(drop),
         i if i > DIRS => fs.read_pipe(4, 1, &mut |_| true).map(drop),
         _ => fs.unlink(None, format!("/{i}/y").as_bytes(), false),
     };
@@ -330,10 +338,6 @@ fn what_a_lender_points_to_is_asked_for_too() {
             source.write_file(y.as_bytes(), b"").unwrap();
         }
         source.put_file(b"/long", &vec![1; 1000 * BLOCK]).unwrap();
-        let write = OpenFlags {
-            write: true,
-            ..OpenFlags::default()
-        };
         source.open(None, b"/long", write, 1).unwrap();
         source.pipe(false, false).unwrap();
         source.write_pipe(5, b"y").unwrap();
