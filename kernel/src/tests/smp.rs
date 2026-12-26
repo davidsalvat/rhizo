@@ -612,8 +612,12 @@ fn a_cell_beside_long_calls_gets_its_turns() {
     let (ns, _) = fill(&mut host, PROBE, 5, None);
     let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, 32 << 20) & !0xffff;
     let (other, watched) = watched_progress(&mut host);
-    let (_, long) = fill(&mut host, len, CALLS, Some(&watched));
-    let (_, short) = fill(&mut host, len / 16, CALLS * 16, Some(&watched));
+    // In turns, so that a machine that slows down does so for both.
+    let (mut long, mut short) = (0, 0);
+    for _ in 0..CALLS / 2 {
+        long += fill(&mut host, len, 2, Some(&watched)).1;
+        short += fill(&mut host, len / 16, 2 * 16, Some(&watched)).1;
+    }
     let turns = alloc::format!("{long} turns beside long calls, {short} beside short ones");
     arch::console::BootConsole
         .write_bytes(alloc::format!("{turns}: {len} bytes, {ns} ns for 2 MiB\n").as_bytes());
