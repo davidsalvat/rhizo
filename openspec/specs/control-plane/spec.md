@@ -287,10 +287,11 @@ so. `rhizo load <file> [--template]` SHALL send a file and print as
 ### Requirement: Control over vsock
 A control kernel SHALL say hello on its serial line once booted, listen on
 vsock port 1024 of its socket device, and say hello again on each
-connection the host makes there, after which its frames SHALL take that
-connection until it ends. A connection that replaces another between two
-looks of the kernel SHALL be greeted in the same way, and no byte of one
-connection SHALL be read as part of another's frames.
+connection the host makes there. From the first on, its frames SHALL take
+that connection only: between two, audit records and the output of cells
+SHALL wait. A connection that replaces another between two looks of the
+kernel SHALL be greeted in the same way, and no byte of one connection
+SHALL be read as part of another's frames.
 
 #### Scenario: Second hello
 - **WHEN** the host connects to port 1024 of a booted control kernel's socket device
@@ -611,18 +612,17 @@ catalogue modules that are revoked or about to expire), `module unload
 ### Requirement: CPU profile at run
 `rhizo run --cpu-profile host|baseline` SHALL start the cell with that
 CPU profile (default `host`), carried as an optional trailing field of
-`run` in control protocol version 6 that takes no byte when it is
-`host`. Encoding a `run` with another profile in version 5 SHALL fail
-with a version error. A profile the kernel cannot keep SHALL be refused
-with the reason, and no cell made.
+`run` that takes a byte only when the profile is not `host`. A profile
+the kernel cannot keep SHALL be refused with the reason, and no cell
+made.
 
 #### Scenario: Run with the baseline profile
 - **WHEN** `rhizo run --cpu-profile baseline hello` runs on a host that can keep it
 - **THEN** the cell runs with the `baseline` profile and prints as without it
 
 #### Scenario: Older protocol
-- **WHEN** a `run` with the `baseline` profile is encoded for protocol version 5
-- **THEN** encoding fails with a version error, and a `run` with the `host` profile has the bytes it had before
+- **WHEN** a `run` with the `host` profile and one with the `baseline` profile are encoded
+- **THEN** the first has the bytes a `run` had before the field existed, and the second one byte more
 
 ### Requirement: CPU profile refusals at resume and load
 `resume` and `load` of a snapshot whose CPU profile the host cannot keep
@@ -1072,3 +1072,100 @@ SHALL give its client no byte of a save whose record is not in the audit log.
 #### Scenario: The host's server ends during a save
 - **WHEN** the control connection ends while the kernel waits for a save's record to leave
 - **THEN** the save is refused, no byte of it leaves, and the kernel answers the next connection
+
+### Requirement: Cells cannot fill the way to the host
+Over vsock, what cells cause SHALL never end the host's connection: past 2 MiB
+waiting for the host, the output of cells SHALL wait with each cell, at most 2 MiB of it,
+and past 2.5 MiB audit records SHALL wait in their 64 KiB. Watched cells SHALL
+get equal parts of the room there is.
+
+#### Scenario: Cells print without pause
+- **WHEN** one or four watched cells print without pause for a second, over vsock, with the host's server running, slowed down or stopped for 2 seconds
+- **THEN** each client gets its cell's end, and `list` is answered on the same connection
+
+#### Scenario: A quiet cell beside loud ones
+- **WHEN** another watched cell prints one line meanwhile
+- **THEN** its client gets the reply to its `run`, the line and the cell's end
+
+### Requirement: The server connects again
+When its vsock connection to the kernel ends and the VM runs on, the server of
+`rhizo up` SHALL connect again with the kernel's secret, and answer each
+request in flight, a watch too, with an error. It SHALL never send a request
+again by itself. The audit log SHALL then say after which record some may be
+lost, and between which two some are.
+
+#### Scenario: The audit log cannot be written for a while
+- **WHEN** the server waits to write the audit log while replies to a client fill the kernel's queue until the kernel ends the connection, and the log can then be written
+- **THEN** each of the client's requests gets one reply or error, `rhizo ps` answers, and the audit log has a `reconnected` record
+
+#### Scenario: A request while there is no connection
+- **WHEN** a client asks for something before the server is connected again
+- **THEN** it gets an error at once that says nothing was done, and the same request on the same client connection is answered later
+
+#### Scenario: Connections the kernel does not take
+- **WHEN** the kernel ends new connections before its hello, then takes one
+- **THEN** only that one counts as connected, and the audit log has one `reconnected` record
+
+#### Scenario: Records lost with the connection
+- **WHEN** the kernel's first record after a new connection is numbered 8, the last one logged is 2, and it says that 2 were dropped
+- **THEN** the log has a `records-lost` record from 2 to 8 with a count of 3 before it, and `rhizo audit verify` reports 3 missing records
+
+### Requirement: The server's queue is bounded
+The server SHALL keep at most 16 messages read from the kernel and not yet
+handled, and read no more until there is room. What handles them SHALL never
+wait for the kernel to read.
+
+#### Scenario: The kernel reads nothing for a while
+- **WHEN** a client's request is stuck on its way to the kernel and a watch ends
+- **THEN** replies and records the kernel sends are still handled
+
+### Requirement: Lost output is said
+Where the kernel did not keep some of a cell's output, those who watch the cell
+SHALL get a line with the number of bytes lost, after the output they were
+printed with or before the cell's end. A cell can print the same words: the
+line is information for a person, and nothing SHALL rely on it.
+
+#### Scenario: Over 1 MiB with nobody watching
+- **WHEN** a cell prints over 1 MiB and ends, and the host then asks for its output
+- **THEN** the host gets the first 1 MiB, the line `[rhizo: N bytes of output lost, as the kernel had no room for them]` with the number missing, and the cell's end
+
+### Requirement: Diff save
+`rhizo save --track <id> <file>` SHALL save as `rhizo save` does and
+start tracking the cell's pages. `rhizo save --since <base> <id> <file>`
+SHALL send `base`'s export id and write the kernel's diff naming `base`
+by its BLAKE2b-512 digest; a refused base SHALL write no file and say to
+save whole.
+
+#### Scenario: Save, change, diff
+- **WHEN** the `control` test step saves a suspended cell with `--track`, resumes it, makes it write, suspends it and saves it with `--since`
+- **THEN** the diff is smaller than the first file and names it by digest
+
+### Requirement: Diff load
+`rhizo load` of a diff SHALL rebuild the whole file from the base files
+in `--base` or the diff's directory, following a chain of diffs, using
+a file as a base only once its digest is checked to be the one named,
+and SHALL refuse, naming the digest, a diff whose base it cannot find
+and a chain that names a base twice.
+
+#### Scenario: Load a diff
+- **WHEN** the cell saved as a diff is killed and the diff loaded
+- **THEN** the loaded cell answers as the killed one would have
+
+#### Scenario: Missing base
+- **WHEN** a diff is loaded with no file of its base's digest in reach
+- **THEN** `rhizo load` refuses it, naming the digest, and sends nothing
+
+#### Scenario: A chain that loops
+- **WHEN** the bases a chain of diffs names lead back to a base already named
+- **THEN** `rhizo load` refuses it, naming that digest, and sends nothing
+
+### Requirement: Save flags
+`save` SHALL carry its flags (tracked, diff) after a tree flag of 0,
+written only when one is set, and the base's export id only with the
+diff flag; a tracked save's reply SHALL carry the export id after its
+bytes. A diff save naming a base other than the cell's last tracked
+save SHALL be refused with its own error code.
+
+#### Scenario: One encoding of each save
+- **WHEN** a tracked save, a diff save and a tracked diff save are encoded, and frames with no flag set, an unknown flag, a missing export id or an export id without the diff flag are decoded
+- **THEN** each save round-trips through one encoding, a plain `save` keeps the bytes it had without flags, and each malformed frame is refused

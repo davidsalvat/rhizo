@@ -40,6 +40,15 @@ impl Tlb for CellTlb<'_> {
         }
         self.shrank = true;
     }
+
+    /// The parts of a group: the other CPUs held once.
+    fn flush_some(&mut self, virt: u64, parts: u8) {
+        if let Some((gang, cpu)) = self.gang {
+            gang.hold_others(cpu);
+        }
+        CpuTlb.flush_some(virt, parts);
+        self.shrank = true;
+    }
 }
 
 /// The pager of system calls: a lazily resumed cell's pending pages, and
@@ -157,11 +166,13 @@ pub(super) fn grow_live(
         })
 }
 
-/// The frames of a write to a shared page. A copy replaces the cell's
-/// reference to a frame or table it was charged for by its own, so the
-/// meter stays as it is (design D1 of `add-cell-quotas`), but nobody was
-/// charged for a page of the page cache: its copy counts for the cell, and
-/// is refused at the cell's limit.
+/// The frames of a write fault. A copy replaces the cell's reference to a
+/// frame or table it was charged for by its own, so the meter stays as it
+/// is (design D1 of `add-cell-quotas`), but nobody was charged for a page
+/// of the page cache: its copy counts for the cell, and is refused at the
+/// cell's limit. The table that splits a 2 MiB page replaces nothing: it
+/// counts for the cell as any table it holds (design D1 of
+/// `smaller-diffs`), and is credited when given back.
 struct CopyFrames<'a> {
     meter: &'a Meter,
     pt: &'a PageTable<Format>,
@@ -170,6 +181,19 @@ struct CopyFrames<'a> {
 }
 
 impl CopyFrames<'_> {
+    /// Frames for a copy of `size`: for a cell without a memory limit, under
+    /// the rule for such cells by what it copied, whatever else it holds.
+    #[inline(always)]
+    fn copy(&mut self, size: PageSize) -> Option<u64> {
+        let copied = match self.meter.limit() < Quota::NONE.frames() {
+            true => 0,
+            false => self.meter.copied() + size.bytes() / FRAME_SIZE,
+        };
+        let phys = KernelFrames.alloc_unlimited(size, copied)?;
+        self.meter.set_copied(copied);
+        Some(phys)
+    }
+
     /// Whether the page written is the page cache's.
     #[cold]
     #[inline(never)]
@@ -186,28 +210,75 @@ impl Frames for CopyFrames<'_> {
         if self.meter.is_full() && self.copies_kept() {
             return None;
         }
-        KernelFrames.alloc()
+        self.copy(PageSize::Small)
     }
 
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
-        KernelFrames.alloc_large()
+        self.copy(PageSize::Large)
+    }
+
+    /// A part of a group (design D4 of `cow-groups`): counted as a copy
+    /// is, but only above the low mark, and never one the meter's limit
+    /// would refuse a copy of; nothing dropped, nothing waited for.
+    #[inline(always)]
+    fn alloc_spare(&mut self, _of: u64) -> Option<u64> {
+        if self.meter.is_full() {
+            return None;
+        }
+        let copied = match self.meter.limit() < Quota::NONE.frames() {
+            true => 0,
+            false => self.meter.copied() + 1,
+        };
+        let phys = memory::alloc_spare(copied)?;
+        self.meter.set_copied(copied);
+        Some(phys)
+    }
+
+    /// A 4 KiB frame given back here is a table ([`alloc_table`]), which
+    /// the cell was charged for; anything else replaced a reference.
+    ///
+    /// [`alloc_table`]: Frames::alloc_table
+    #[inline(always)]
+    fn free(&mut self, phys: u64, size: PageSize) {
+        match size {
+            PageSize::Small => cell_frames(self.meter).free(phys, size),
+            _ => self.free_copied(phys, size),
+        }
     }
 
     #[inline(always)]
-    fn free(&mut self, phys: u64, size: PageSize) {
+    fn free_copied(&mut self, phys: u64, size: PageSize) {
         let meter = self.meter;
         KernelFrames.release(phys, size, |freed| {
             if freed.is_none() {
                 meter.set_used(meter.used() + 1);
             }
+            // The copy of a page the kernel keeps counts there instead.
+            let less = freed.unwrap_or(1);
+            meter.set_copied(meter.copied().saturating_sub(less));
         });
+    }
+
+    fn undo_copy(&mut self, _of: u64, copy: u64) {
+        self.free_copied(copy, PageSize::Small);
+    }
+
+    /// Counted as the cell's meter counts it.
+    fn alloc_table(&mut self, page: u64) -> Option<u64> {
+        cell_frames(self.meter).alloc_table(page)
+    }
+
+    fn free_table(&mut self, page: u64, table: u64) {
+        cell_frames(self.meter).free_table(page, table);
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
         let meter = self.meter;
-        KernelFrames.release_run(phys, count, |counted, _| {
-            meter.set_used(meter.used() + count - counted);
+        KernelFrames.release_run(phys, count, |counted, freed| {
+            let kept = count - counted;
+            meter.set_used(meter.used() + kept);
+            meter.set_copied(meter.copied().saturating_sub(kept + freed));
         });
     }
 
@@ -219,6 +290,10 @@ impl Frames for CopyFrames<'_> {
     #[inline(always)]
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         KernelFrames.is_shared(phys, size)
+    }
+
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        KernelFrames.is_shared_run(phys, count)
     }
 
     #[inline(always)]
@@ -370,4 +445,175 @@ pub(super) fn writes_own_code(pt: &PageTable<Format>, pc: u64, addr: u64) -> boo
         && pt
             .translate(&DirectMap, addr)
             .is_some_and(|t| t.flags.contains(PageFlags::WRITE_OR_EXEC) && t.flags.is_executable())
+}
+
+#[cfg(feature = "ktest")]
+use rhizo_cell::MMAP_BASE;
+
+/// Design D4 of `cow-groups`: a forked 2 MiB page's second write in its
+/// split table copies the shared parts of its group while memory is above
+/// the low mark, and only the part written below it or with the cell at
+/// its limit; each write resolves, and the parts left shared read the
+/// template's bytes.
+#[cfg(feature = "ktest")]
+pub fn groups_stop_at_the_low_mark() {
+    use rhizo_hal::PhysicalMemory;
+    let write = |pt: &PageTable<Format>, meter: &Meter, at: u64| {
+        assert!(
+            resolve_write(pt, &mut CellTlb::new(None), meter, at),
+            "{at:#x}"
+        );
+    };
+    let template = Meter::new(0, Quota::NONE.frames());
+    for case in ["room", "low", "limit"] {
+        let pt = {
+            let frames = &mut cell_frames(&template);
+            let pt =
+                PageTable::<Format>::new(&mut DirectMap, &mut || frames.alloc()).expect("a root");
+            let page = frames.alloc_large().expect("a 2 MiB page");
+            for i in 0..LARGE_PAGE_SIZE / FRAME_SIZE {
+                DirectMap.write_u64(page + i * FRAME_SIZE, i + 1);
+            }
+            let flags = PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::WRITABLE;
+            pt.map(
+                &mut DirectMap,
+                &mut || frames.alloc(),
+                MMAP_BASE,
+                page,
+                PageSize::Large,
+                flags,
+            )
+            .expect("mapped");
+            pt
+        };
+        let meter = Meter::new(0, Quota::NONE.frames());
+        let child = pt
+            .fork_lower_half(&mut DirectMap, &mut cell_frames(&meter))
+            .expect("forked");
+        write(&child, &meter, MMAP_BASE);
+        if case == "limit" {
+            meter.set_limit(meter.used());
+        }
+        let mut held = u64::MAX;
+        while case == "low" && !memory::low() {
+            let frame = memory::alloc_for_cell(1).expect("a frame");
+            DirectMap.write_u64(frame, held);
+            held = frame;
+        }
+        let before = memory::free_bytes();
+        write(&child, &meter, MMAP_BASE + FRAME_SIZE);
+        let taken = (before - memory::free_bytes()) / FRAME_SIZE;
+        let group = rhizo_mm::cow::GROUP;
+        assert_eq!(taken, if case == "room" { group - 1 } else { 1 }, "{case}");
+        while held != u64::MAX {
+            let next = DirectMap.read_u64(held);
+            memory::with_frames(|f| f.free_contiguous(held, 1));
+            held = next;
+        }
+        memory::low(); // clears the mark
+        for i in 2..group {
+            let t = child
+                .translate(&DirectMap, MMAP_BASE + i * FRAME_SIZE)
+                .expect("mapped");
+            assert_eq!(t.flags.is_writable(), case == "room", "{case}: part {i}");
+            assert_eq!(
+                DirectMap.read_u64(t.phys & !0xfff),
+                i + 1,
+                "{case}: part {i}"
+            );
+        }
+        meter.set_limit(Quota::NONE.frames());
+        child.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
+        pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&template));
+        assert_eq!((meter.used(), template.used()), (0, 0), "{case}");
+    }
+}
+
+/// Frames a hierarchy holds, as its meter should count them: its tables,
+/// root included, and its pages, 512 for a 2 MiB one.
+#[cfg(feature = "ktest")]
+fn held_by(pt: &PageTable<Format>) -> u64 {
+    let mut pages = 0;
+    pt.for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| {
+        pages += size.bytes() / FRAME_SIZE;
+    });
+    pt.lower_half_tables(&DirectMap) as u64 + pages
+}
+
+/// A hierarchy whose meter has `limit` frames, holding one clean 2 MiB
+/// page at `MMAP_BASE`.
+#[cfg(feature = "ktest")]
+fn clean_large_page(meter: &Meter) -> PageTable<Format> {
+    let frames = &mut cell_frames(meter);
+    let pt = PageTable::<Format>::new(&mut DirectMap, &mut || frames.alloc()).expect("a root");
+    let page = frames.alloc_large().expect("a 2 MiB page");
+    let flags = PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN;
+    pt.map(
+        &mut DirectMap,
+        &mut || frames.alloc(),
+        MMAP_BASE,
+        page,
+        PageSize::Large,
+        flags,
+    )
+    .expect("mapped");
+    pt
+}
+
+/// Design D1 of `smaller-diffs`, the meter of a cell with a limit, round
+/// after round: a clean 2 MiB page split by its first write, written
+/// more, forked, copied page by page (`cow-small-pages`), and torn down. After each step the meter counts what a walk of the cell's
+/// tables holds, and it ends at zero. Then, a frame or none from its
+/// limit, the cell's first write to a clean 2 MiB page makes it writable
+/// whole, taking nothing.
+#[cfg(feature = "ktest")]
+pub fn meter_balances_through_splits() {
+    let size_at = |pt: &PageTable<Format>, at| pt.translate(&DirectMap, at).expect("mapped").size;
+    fn write(pt: &PageTable<Format>, meter: &Meter, at: u64) {
+        assert!(
+            resolve_write(pt, &mut CellTlb::new(None), meter, at),
+            "{at:#x}"
+        );
+    }
+    let meter = Meter::new(0, 4096);
+    let other = Meter::new(0, Quota::NONE.frames());
+    for round in 0..3 {
+        let pt = clean_large_page(&meter);
+        let check = |step: &str| assert_eq!(meter.used(), held_by(&pt), "{step}, round {round}");
+        check("mapped");
+        write(&pt, &meter, MMAP_BASE);
+        assert_eq!(size_at(&pt, MMAP_BASE), PageSize::Small);
+        check("split clean");
+        for i in 1..32 {
+            write(&pt, &meter, MMAP_BASE + i * FRAME_SIZE);
+            check("clean fault");
+        }
+        let child = pt
+            .fork_lower_half(&mut DirectMap, &mut cell_frames(&other))
+            .expect("forked");
+        check("forked");
+        for i in 0..12 {
+            write(&pt, &meter, MMAP_BASE + i * FRAME_SIZE);
+            check("copied");
+        }
+        child.destroy_lower_half(&mut DirectMap, &mut cell_frames(&other));
+        check("the child gone");
+        pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
+        assert_eq!(meter.used(), 0, "torn down, round {round}");
+    }
+    assert_eq!(other.used(), 0);
+    for left in [1, 0] {
+        let meter = Meter::new(0, Quota::NONE.frames());
+        let pt = clean_large_page(&meter);
+        let used = meter.used();
+        meter.set_limit(used + left);
+        write(&pt, &meter, MMAP_BASE);
+        let t = pt.translate(&DirectMap, MMAP_BASE).expect("mapped");
+        assert_eq!(t.size, PageSize::Large, "{left} left: whole");
+        assert!(t.flags.is_writable());
+        assert_eq!(meter.used(), used, "{left} left: nothing taken");
+        meter.set_limit(Quota::NONE.frames());
+        pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
+        assert_eq!(meter.used(), 0);
+    }
 }

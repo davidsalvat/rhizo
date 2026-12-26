@@ -62,10 +62,16 @@ impl Host {
     /// Gives the networks of copies `ids` the egress policies of their
     /// nodes (their source's); those with `None` need nothing. While no
     /// network has a policy, no source has one: nothing to look up.
+    #[inline(always)]
     pub(super) fn enter_networks(&self, ids: impl Iterator<Item = u32>) {
-        if !POLICIES.load(Ordering::Acquire) {
-            return;
+        if POLICIES.load(Ordering::Acquire) {
+            self.copy_policies(ids);
         }
+    }
+
+    /// [`enter_networks`](Self::enter_networks) once a network has a policy.
+    #[inline(never)]
+    fn copy_policies(&self, ids: impl Iterator<Item = u32>) {
         let policies: Vec<(u32, rhizo_cap::Egress)> = ids
             .filter_map(|id| Some((id, self.tree.get().get(id)?.egress().clone())))
             .filter(|(_, egress)| *egress != rhizo_cap::Egress::None)
@@ -185,6 +191,25 @@ pub(super) fn fork_files(child: Fs, id: u32) -> Fs {
         true => fork_sockets(child, id),
         false => child,
     }
+}
+
+/// [`fork_files`] for `cell`, a copy with its source's threads. Those that
+/// wait on descriptors make their calls again: the source waits on its own
+/// sockets, and the copy is on the wait queue of none of its new ones. Every
+/// other wait stays as it was, and only a copy with sockets is looked at.
+#[inline]
+pub(super) fn fork_cell_files(child: Fs, cell: &mut Cell) -> Fs {
+    match child.has_sockets() {
+        true => fork_waiting(child, cell),
+        false => child,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fork_waiting(child: Fs, cell: &mut Cell) -> Fs {
+    cell.threads.wake_io();
+    fork_sockets(child, cell.id)
 }
 
 /// Not inlined: most copies have no sockets, and none pays for its frame.

@@ -66,6 +66,13 @@ pub trait Frames {
     /// for a 2 MiB page, one of its 4 KiB frames has (see
     /// [`split`](Self::split)).
     fn is_shared(&self, phys: u64, size: PageSize) -> bool;
+    /// Whether any of the `count` 4 KiB frames from `phys` (at most a 2 MiB
+    /// page's, in one 2 MiB page) has more than one reference, as
+    /// [`is_shared`](Self::is_shared) of each would say, or the 2 MiB page
+    /// holding them is held as a whole by anyone: one query in place of
+    /// `count` (design D1 of `smaller-diffs`). No default: a wrapper must
+    /// ask what it wraps.
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool;
     /// Turns the caller's reference to the shared 2 MiB page at `phys` into
     /// one to each of its 4 KiB frames. From then on each frame goes back
     /// with the last reference to it, as one of its own or to the whole
@@ -137,10 +144,37 @@ pub trait Frames {
     fn free_copied(&mut self, phys: u64, size: PageSize) {
         self.free(phys, size);
     }
+    /// A 4 KiB page for a copy of the shared part at `of` that a group
+    /// copies beside the part written (design D4 of `cow-groups`): as
+    /// [`alloc_copy`](Self::alloc_copy) (the default), but an implementor
+    /// may refuse it where a write's own copy would still be served, for
+    /// the group is never needed. Given back as a copy is.
+    #[inline(always)]
+    fn alloc_spare(&mut self, of: u64) -> Option<u64> {
+        self.alloc_copy(of, PageSize::Small)
+    }
     /// Gives back a 4 KiB `copy` of `of` that replaced nothing.
     fn undo_copy(&mut self, of: u64, copy: u64) {
         let _ = of;
         self.free(copy, PageSize::Small);
+    }
+    /// A page table that takes the place of the 2 MiB page at `page`, to
+    /// map it by its 4 KiB frames: counted as part of the page where a 2
+    /// MiB page counts its table already (a family's), else as a frame
+    /// of its own. A table still splitting a page goes back as any other,
+    /// with [`free`](Self::free) (`promote`, a teardown); one that splits
+    /// none any more, with [`free_table`](Self::free_table). The default
+    /// is [`alloc_copy`](Self::alloc_copy), through the implementor's own:
+    /// a wrapper that does not override it counts the table as its copies,
+    /// never as what it wraps would.
+    fn alloc_table(&mut self, page: u64) -> Option<u64> {
+        self.alloc_copy(page, PageSize::Small)
+    }
+    /// Gives back a table from [`alloc_table`](Self::alloc_table) that
+    /// split `page` and no longer does. The default is
+    /// [`undo_copy`](Self::undo_copy), as above.
+    fn free_table(&mut self, page: u64, table: u64) {
+        self.undo_copy(page, table);
     }
     /// Counts the page at `phys`, whose reference the caller takes over
     /// from a holder these frames never counted (a snapshot giving a frame
@@ -167,6 +201,12 @@ pub trait Frames {
     /// Gives back `bytes` counted by [`charge`](Self::charge).
     fn credit(&mut self, bytes: u64) {
         let _ = bytes;
+    }
+    /// Counts `frames` more copied of what whoever these frames are for
+    /// shares; returns all it copied (0 if they are not metered).
+    fn copied(&mut self, frames: u64) -> u64 {
+        let _ = frames;
+        0
     }
 }
 
@@ -731,7 +771,15 @@ impl<F: EntryFormat> PageTable<F> {
             tlb.flush_page(virt & !(size.bytes() - 1));
             mem.write_u64(slot, new);
             frames.free_copied(page, size);
-        } else {
+            // From a split page's second write on, its group too (design
+            // D1 of `cow-groups`), once the part written is mapped.
+            if copies > 0 {
+                copy_group::<F>(mem, frames, tlb, slot & !(FRAME_SIZE - 1), virt);
+            }
+        } else if size == PageSize::Small
+            || !(F::is_clean(entry) // `split_clean` leaves write-or-execute pages
+                && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
+        {
             mem.write_u64(slot, writable);
         }
         Ok(true)
@@ -1010,7 +1058,8 @@ fn leaf_bytes<F: EntryFormat>(e: u64, level: u32) -> u64 {
 /// holds it any more. This hierarchy holds one reference per entry from
 /// then on ([`Frames::split`]). The large entry goes
 /// break-before-make, as a copy's does. Returns `false`, changing
-/// nothing, if `frames` cannot count the page so.
+/// nothing, with no table ([`Frames::alloc_table`]) or if `frames`
+/// cannot count the page so: the page is then copied whole.
 fn split_large<F: EntryFormat>(
     mem: &mut impl PhysicalMemory,
     frames: &mut impl Frames,
@@ -1021,15 +1070,16 @@ fn split_large<F: EntryFormat>(
     virt: u64,
 ) -> Result<bool, MapError> {
     let page = F::address(entry) & !(crate::LARGE_PAGE_SIZE - 1);
-    let mut alloc = || frames.alloc_copy(page, PageSize::Small);
-    let table = alloc().ok_or(MapError::OutOfFrames)?;
-    let Some(copy) = alloc() else {
-        frames.undo_copy(page, table);
+    let Some(table) = frames.alloc_table(page) else {
+        return Ok(false);
+    };
+    let Some(copy) = frames.alloc_copy(page, PageSize::Small) else {
+        frames.free_table(page, table);
         return Err(MapError::OutOfFrames);
     };
     if !frames.split(page) {
         frames.undo_copy(page, copy);
-        frames.undo_copy(page, table);
+        frames.free_table(page, table);
         return Ok(false);
     }
     let written = index(virt, 0);
@@ -1058,6 +1108,53 @@ fn split_large<F: EntryFormat>(
     Ok(true)
 }
 
+/// Splits the clean 2 MiB page that the large entry at `slot` maps, held by
+/// this hierarchy alone, on its first write, to `virt` (design D1 of
+/// `smaller-diffs`): a table of 512 entries takes its place, each mapping
+/// one of the page's 4 KiB frames, clean, but the one `virt` lies in, which
+/// maps its frame as `writable` says. Nothing is copied: only that frame is
+/// in the next diff. The table is the page's ([`Frames::alloc_table`]);
+/// the large entry goes break-before-make, as
+/// [`split_large`]'s does. Returns `false`, changing nothing, for a
+/// write-or-execute page (left whole, as one that is not clean), with no
+/// frame for the table or if `frames` cannot count the page by its frames.
+#[cold]
+#[inline(never)]
+fn split_clean<F: EntryFormat>(
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+    tlb: &mut impl Tlb,
+    slot: u64,
+    writable: u64,
+    virt: u64,
+) -> bool {
+    // Here, not in the fault's path: `clean` there stays a branch.
+    if F::flags(mem.read_u64(slot)).contains(PageFlags::WRITE_OR_EXEC) {
+        return false;
+    }
+    let page = F::address(writable) & !(crate::LARGE_PAGE_SIZE - 1);
+    let Some(table) = frames.alloc_table(page) else {
+        return false;
+    };
+    if !frames.split(page) {
+        frames.free_table(page, table);
+        return false;
+    }
+    let small = F::leaf(page, PageSize::Small, F::flags(writable));
+    // The address is the entry's low bits from bit 12: the next frame's
+    // entry is the word plus 4 KiB.
+    let clean = F::with_clean(F::with_leaf_writable(small, false), true);
+    for i in 0..ENTRIES {
+        mem.write_u64(table + i * 8, clean + i * FRAME_SIZE);
+    }
+    let written = index(virt, 0);
+    mem.write_u64(table + written * 8, small + written * FRAME_SIZE);
+    mem.write_u64(slot, 0);
+    tlb.flush_page(virt & !(crate::LARGE_PAGE_SIZE - 1));
+    mem.write_u64(slot, with_copies(F::table(table), 1));
+    true
+}
+
 /// Copies made in the table of a split 2 MiB page, counted in bits of the
 /// table entry above it that both architectures ignore (bits 52 to 58 of
 /// a table descriptor on AArch64, of a PDE pointing to a page table on
@@ -1070,9 +1167,16 @@ const COPIES_MASK: u64 = 0x7f << COPIES_SHIFT;
 /// A count that no copy changes any more: the page was not promoted, or is
 /// to stay split ([`PageTable::keep_split`]).
 const COPIES_FULL: u64 = 0x7f;
-/// The copy at which the rest of a split page is copied too and the page
-/// mapped whole again (design D5 of `cow-small-pages`).
-const PROMOTE: u64 = 8;
+/// The fault at which the rest of a split page is copied too and the page
+/// mapped whole again (design D5 of `cow-small-pages`): from the second
+/// on, each fault copies a group, so the page is promoted after 4 groups
+/// (design D2 of `cow-groups`).
+const PROMOTE: u64 = 6;
+/// The parts of a split page a write makes its own together, aligned: 32
+/// KiB (design D2 of `cow-groups`). At most 8: [`Tlb::flush_some`] takes
+/// a bit per part.
+pub const GROUP: u64 = 8;
+const _: () = assert!(GROUP <= 8 && ENTRIES.is_multiple_of(GROUP));
 
 fn copies_in(entry: u64) -> u64 {
     (entry & COPIES_MASK) >> COPIES_SHIFT
@@ -1080,6 +1184,71 @@ fn copies_in(entry: u64) -> u64 {
 
 fn with_copies(entry: u64, copies: u64) -> u64 {
     (entry & !COPIES_MASK) | copies << COPIES_SHIFT
+}
+
+/// Makes the other parts of the group of `virt` in the last-level `table`
+/// of a split page this hierarchy's own, after the part written (design
+/// D1, D5 and D6 of `cow-groups`): a part still shared is copied into a
+/// frame from [`Frames::alloc_spare`], one no one else holds any more is
+/// made writable in place; a part that is invalid, writable already, not
+/// copy-on-write, write-or-execute or clean is left as it is. The first
+/// part refused a frame ends the group: the parts copied so far are
+/// mapped, the rest stay copy-on-write. Copied parts go break-before-make,
+/// with one flush for all of them.
+#[inline(never)]
+fn copy_group<F: EntryFormat>(
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+    tlb: &mut impl Tlb,
+    table: u64,
+    virt: u64,
+) {
+    let written = index(virt, 0);
+    let first = written & !(GROUP - 1);
+    let mut copies = [(0, 0); GROUP as usize];
+    let mut parts = 0u8;
+    for i in first..first + GROUP {
+        let slot = table + i * 8;
+        let e = mem.read_u64(slot);
+        let flags = F::flags(e);
+        if i == written
+            || !F::is_valid(e)
+            || flags.is_writable()
+            || !flags.contains(PageFlags::COPY_ON_WRITE)
+            || flags.contains(PageFlags::WRITE_OR_EXEC)
+            || F::is_clean(e)
+        {
+            continue;
+        }
+        let writable = F::with_cow(F::with_leaf_writable(e, true), false);
+        let frame = F::address(e);
+        if !frames.is_shared(frame, PageSize::Small) {
+            mem.write_u64(slot, writable); // only write permission added
+            continue;
+        }
+        let Some(copy) = frames.alloc_spare(frame) else {
+            break;
+        };
+        mem.copy(frame, copy, FRAME_SIZE);
+        copies[(i - first) as usize] = (F::with_address(writable, copy), frame);
+        parts |= 1 << (i - first);
+    }
+    if parts == 0 {
+        return;
+    }
+    let copied = |k: u64| parts & (1 << k) != 0;
+    for k in (0..GROUP).filter(|&k| copied(k)) {
+        mem.write_u64(table + (first + k) * 8, 0);
+    }
+    tlb.flush_some(
+        (virt & !(crate::LARGE_PAGE_SIZE - 1)) + first * FRAME_SIZE,
+        parts,
+    );
+    for k in (0..GROUP).filter(|&k| copied(k)) {
+        let (new, old) = copies[k as usize];
+        mem.write_u64(table + (first + k) * 8, new);
+        frames.free_copied(old, PageSize::Small);
+    }
 }
 
 /// Copies every 4 KiB part the last-level `table` maps into one private

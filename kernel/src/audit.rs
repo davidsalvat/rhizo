@@ -52,3 +52,12 @@ pub fn take() -> Option<Record> {
     let now = crate::cell::now_ns();
     RING.with(|r| r.take(now))
 }
+
+/// Drops every record, those of the current second held back in a fold too,
+/// which [`take`] would only give once that second is over: for a test that
+/// then counts what it caused, as nothing else empties the ring in a test
+/// build.
+#[cfg(feature = "ktest")]
+pub fn forget() {
+    RING.with(|r| while r.take(u64::MAX).is_some() {});
+}

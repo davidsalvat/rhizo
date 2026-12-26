@@ -27,7 +27,7 @@ use rhizo_hal::index;
 pub const COMMIT_MS: u64 = 5000;
 /// Requests a volume has in flight at most, of the device's 16, and reads
 /// among them while a commit is under way, so that they never hold it up.
-const FLYING_MAX: usize = 8;
+pub(super) const FLYING_MAX: usize = 8;
 const READS_MAX: usize = FLYING_MAX / 2;
 /// Bytes that changed names and sizes may take in memory before a commit
 /// must take them.
@@ -665,7 +665,7 @@ impl Cursor {
                         ino: node,
                         name,
                     });
-                    last = Some(name.clone());
+                    last = Some(name.to_vec());
                 }
                 self.name = last.unwrap_or_default();
                 !self.name.is_empty()
@@ -834,7 +834,7 @@ impl Tables {
             let end = at
                 .checked_add(n as u64)
                 .filter(|&end| end <= most)
-                .ok_or(Error::TooBig)?;
+                .ok_or(Error::NoSpace)?;
             if n == 0 {
                 return Ok(Some(0));
             }
@@ -967,7 +967,7 @@ impl Tables {
                     return None;
                 };
                 let same = d.made[*dir as usize] == *made;
-                let ino = *entries.get(name).filter(|_| same)?;
+                let ino = *entries.get(&name[..]).filter(|_| same)?;
                 Some(d.id_of(ino))
             })
             .collect();

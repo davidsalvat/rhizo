@@ -12,8 +12,6 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use rhizo_hal::index;
 
-use crate::threads::{Thread, Threads, Wait};
-
 /// Number of signals.
 pub const NSIG: u8 = 64;
 /// Most real-time signals queued on a cell (design D8; `EAGAIN` past it).
@@ -164,9 +162,6 @@ pub enum Blocking {
     Suspend,
     /// `rt_sigtimedwait` for `set`, its `siginfo_t` at `info` (0: none).
     TimedWait { set: u64, info: u64 },
-    /// A call on descriptors that a restored cell's or a copy's thread has
-    /// not made again yet: a handler that runs first ends it.
-    Again,
 }
 
 /// One thread's signal entry.
@@ -290,56 +285,13 @@ impl Signals {
         }
     }
 
-    /// Marks those of `threads` that wait on descriptors, in a cell new to
-    /// the scheduler (restored, or a copy): it makes them runnable, to make
-    /// their calls again, and a signal that comes before they do must end
-    /// those calls all the same. `false`, marking none, without memory for
-    /// the marks ([`marks_room`](Self::marks_room)): the cell would wait for
-    /// a signal that already came, so the caller makes none.
-    #[must_use]
-    pub fn calls_again(&mut self, threads: &Threads) -> bool {
-        let waits = |t: &&Thread| matches!(t.wait, Wait::Io { .. });
-        let mut waiting = Vec::new();
-        let count = threads.iter().filter(waits).count();
-        if waiting.try_reserve_exact(count).is_err()
-            || self.threads.try_reserve_exact(count).is_err()
-        {
-            return false;
-        }
-        // Sorted, not each looked up in the other: that would be quadratic.
-        waiting.extend(threads.iter().filter(waits).map(|t| (t.tid, true)));
-        waiting.sort_unstable();
-        for t in &mut self.threads {
-            if let Ok(i) = waiting.binary_search_by_key(&t.tid, |w| w.0) {
-                t.blocking = Blocking::Again;
-                waiting[i].1 = false; // it has an entry
-            }
-        }
-        for &(tid, _) in waiting.iter().filter(|w| w.1) {
-            self.threads.push(ThreadSignals {
-                blocking: Blocking::Again,
-                ..ThreadSignals::new(tid)
-            });
-        }
-        true
-    }
-
-    /// The bytes [`calls_again`](Self::calls_again) asks for at most, in a
-    /// cell of `threads`: their entries, moved to where all fit, and a list
-    /// of them.
-    pub fn marks_room(threads: usize) -> u64 {
-        threads as u64 * (2 * Self::THREAD_BYTES + 8)
-    }
-
-    /// Forgets the senders `keeps` does not name, as those of another domain
-    /// are not shown (0): a sender's number means a cell only in the domain
-    /// it was sent in, and in another it may be some other cell's.
-    pub fn forget_senders(&mut self, keeps: impl Fn(u32) -> bool) {
+    /// Gives the senders the numbers `now` says they have, 0 for those not
+    /// shown: a number means a cell only in the domain it was sent in, and
+    /// in another it may be some other cell's.
+    pub fn rename_senders(&mut self, now: impl Fn(u32) -> u32) {
         let queued = self.queued.iter_mut().map(|q| &mut q.info);
         for info in self.infos.iter_mut().chain(queued) {
-            if !keeps(info.pid) {
-                info.pid = 0;
-            }
+            info.pid = now(info.pid);
         }
     }
 
@@ -542,6 +494,15 @@ impl Signals {
             set &= set - 1;
         }
         None
+    }
+
+    /// The lowest signal thread `tid` can take now that ends the cell, if any.
+    pub fn fatal(&self, tid: u32) -> Option<u8> {
+        let set = self.pending_for(tid) & !(self.mask(tid) & !UNBLOCKABLE);
+        (1..=64).find(|&sig| {
+            let action = self.action(sig);
+            set & bit(sig) != 0 && action.handler == SIG_DFL && !action.ignores(sig)
+        })
     }
 
     /// Takes pending `sig` for thread `tid`: its own first, then the
@@ -774,9 +735,9 @@ mod tests {
         assert_eq!(s.take(1, SIGUSR1), None, "once");
     }
 
-    /// Senders of another domain have no number in this one.
+    /// Senders have the numbers given, pending and queued alike.
     #[test]
-    fn signals_forget_senders_of_another_domain() {
+    fn signals_rename_their_senders() {
         let mut s = Signals::new();
         for (sig, pid) in [
             (SIGUSR1, 3),
@@ -787,10 +748,10 @@ mod tests {
         ] {
             assert_eq!(s.post(sig, 0, from(pid)), Ok(true));
         }
-        s.forget_senders(|pid| pid == 3 || pid == 5);
-        assert_eq!(s.take(1, SIGUSR1), Some(from(3)));
+        s.rename_senders(|pid| if pid == 3 || pid == 5 { pid + 10 } else { 0 });
+        assert_eq!(s.take(1, SIGUSR1), Some(from(13)));
         assert_eq!(s.take(1, SIGTERM), Some(from(0)));
-        for pid in [3, 5, 0] {
+        for pid in [13, 15, 0] {
             assert_eq!(s.take(1, SIGRTMIN), Some(from(pid)));
         }
     }

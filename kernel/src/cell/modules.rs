@@ -274,16 +274,16 @@ impl Host {
         let mut at = b"/opt/modules/".to_vec();
         at.extend_from_slice(name.as_bytes());
         for cell in into {
-            let mounted = self.with_live(cell, |l| {
-                for dir in [&b"/opt"[..], b"/opt/modules"] {
-                    match l.fs.unasked(|t| t.mkdir(None, dir)) {
-                        Ok(()) | Err(rhizo_fs::Error::Exists) => {}
-                        Err(e) => return Err(e),
-                    }
+            for dir in [&b"/opt"[..], b"/opt/modules"] {
+                match self.change_files(cell, |l| l.fs.mkdir(None, dir)) {
+                    Some(Ok(()) | Err(rhizo_fs::Error::Exists)) => {}
+                    Some(Err(e)) => return Err(fs_errno(e)),
+                    None => return Err(ENOENT),
                 }
-                l.fs.mount_snapshot(&at, &files.view)
-            });
-            mounted.ok_or(ENOENT)?.map_err(fs_errno)?;
+            }
+            self.change_files(cell, |l| l.fs.mount_snapshot(&at, &files.view))
+                .ok_or(ENOENT)?
+                .map_err(fs_errno)?;
         }
         Ok(())
     }
@@ -584,10 +584,8 @@ impl Host {
                 ..Spec::default()
             },
         );
-        if !ids_below(ASKED_IDS) {
-            return Err(ENOMEM.into());
-        }
-        let mut child = self.template_copy(by, template)?;
+        let made = self.taking_id(by, |h| h.template_copy(by, template));
+        let mut child = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, false, true) {
             self.discard(&child);
             return Err(cap_errno(e).into());
@@ -610,10 +608,10 @@ impl Host {
                 return Err(e.into());
             }
         };
-        let put = self.with_live(by, |l| l.fs.rhizo_put(chan, Kept::Socket(mine)));
+        let put = self.change_files(by, |l| l.fs.rhizo_put(chan, Kept::Socket(mine)));
         if put != Some(Ok(())) {
             with_net(|net| net.release(mine));
-            let _ = self.with_live(by, |l| l.fs.rhizo_take(cell));
+            let _ = self.change_files(by, |l| l.fs.rhizo_take(cell));
             self.abandon(&child);
             return Err(ENOMEM.into());
         }
@@ -697,10 +695,10 @@ impl Host {
         {
             return Err(EEXIST);
         }
-        if let Some(Ok(Kept::Socket(old))) =
-            self.with_live(by, |l| l.fs.rhizo_take(Place::Approvals))
-        {
-            with_net(|net| net.release(old));
+        match self.change_files(by, |l| l.fs.rhizo_take(Place::Approvals)) {
+            Some(Ok(Kept::Socket(old))) => with_net(|net| net.release(old)),
+            Some(Err(rhizo_fs::Error::NoMemory)) => return Err(ENOMEM),
+            _ => {}
         }
         let made = self.with_handles(|net, tree, grants| {
             let ch = net
@@ -737,7 +735,7 @@ impl Host {
             made
         })?;
         let (g, s, k) = made;
-        let put = self.with_live(by, |l| l.fs.rhizo_put(Place::Approvals, Kept::Socket(s)));
+        let put = self.change_files(by, |l| l.fs.rhizo_put(Place::Approvals, Kept::Socket(s)));
         if put != Some(Ok(())) {
             self.with_handles(|net, tree, grants| {
                 net.release(k);

@@ -678,6 +678,9 @@ impl Frames for Fragmented {
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         self.0.is_shared(phys, size)
     }
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        self.0.is_shared_run(phys, count)
+    }
 }
 
 #[test]
@@ -1013,7 +1016,7 @@ mod hostile {
             assert!(t.regs.pc < USER_END && t.regs.tls < USER_END, "{t:?}");
         }
         if snap.has_signals() {
-            let state = snap.signal_state(1_000).expect("memory");
+            let state = snap.signal_state(1_000);
             super::signal_tests::contained(&state.signals);
         }
         pt.for_each_lower_leaf(&mem, &mut |virt, _, size, flags| {

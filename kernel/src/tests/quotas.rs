@@ -7,6 +7,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
+    ktest_case!(a_copy_starts_with_no_cpu_time_used),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
     ktest_case!(pipes_count),
@@ -14,14 +15,44 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(file_holes_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
+    ktest_case!(the_meter_counts_split_pages),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
+    ktest_case!(copies_that_write_what_they_share_leave_memory_free),
+    ktest_case!(a_big_cell_and_its_copies_go_on),
+    ktest_case!(refused_forks_do_not_clear_what_a_cell_copied),
+    ktest_case!(a_cell_forked_often_goes_on),
+    ktest_case!(giving_back_what_others_hold_gives_nothing),
+    ktest_case!(copies_given_back_do_not_count),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
+    ktest_case!(groups_stop_at_the_low_mark),
 ];
+
+/// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
+/// what its tables hold through splits, copies and promotions, and
+/// at its limit a clean 2 MiB page is written whole. A first round
+/// warms up what the kernel grows on first use (the heap, the tables of
+/// references); the second gives every frame back.
+fn the_meter_counts_split_pages() {
+    crate::cell::meter_balances_through_splits();
+    let before = memory::free_bytes();
+    crate::cell::meter_balances_through_splits();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// Design D4 of `cow-groups`: a group copies its parts only above the
+/// low mark and within the cell's limit, the written part always; run
+/// twice, the second round gives every frame back.
+fn groups_stop_at_the_low_mark() {
+    crate::cell::groups_stop_at_the_low_mark();
+    let before = memory::free_bytes();
+    crate::cell::groups_stop_at_the_low_mark();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
 
 /// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
 /// it: its page tables' tail and what the kernel keeps for it in records.
@@ -66,26 +97,29 @@ fn pipes_count() {
 }
 
 /// A cell with an 8 MiB memory quota maps new contents of a file of its
-/// own 1024 times, keeping every mapping, with room for 64 pages kept
-/// for its domain: the pages it maps beyond them count in its quota.
+/// own 1024 times, keeping every mapping, with room for 64 or 1024 pages
+/// kept for its domain: the pages it maps beyond them count in its quota,
+/// and a page kept takes its frame only, not the file's old block too
+/// (issue #731).
 fn kept_file_pages_count() {
     const QUOTA: u64 = 8 << 20;
-    const KEPT: usize = 64;
     let before = memory_balance();
-    crate::cell::limit_kept_pages(Some(KEPT));
-    let mut host = Host::new();
-    let free = memory::free_bytes();
-    let hog = spawn(&mut host, "hog", &[b"cache"]);
-    let quota = Quota {
-        memory: QUOTA,
-        ..Quota::NONE
-    };
-    assert!(host.set_quota(hog, quota));
-    let most = QUOTA + KEPT as u64 * FRAME_SIZE + SLACK;
-    exhausted_within(&mut host, hog, free, most);
-    crate::cell::limit_kept_pages(None);
-    drop(host);
-    assert_eq!(memory_balance(), before, "every frame came back");
+    for kept in [64, 1024] {
+        crate::cell::limit_kept_pages(Some(kept));
+        let mut host = Host::new();
+        let free = memory::free_bytes();
+        let hog = spawn(&mut host, "hog", &[b"cache"]);
+        let quota = Quota {
+            memory: QUOTA,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(hog, quota));
+        let most = QUOTA + kept as u64 * FRAME_SIZE + SLACK;
+        exhausted_within(&mut host, hog, free, most);
+        crate::cell::limit_kept_pages(None);
+        drop(host);
+        assert_eq!(memory_balance(), before, "every frame came back");
+    }
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and
@@ -211,6 +245,25 @@ fn cpu_quota_ends_the_cell() {
         assert!(out.ends_with("killed: CPU time quota used up\n"), "{out}");
     }
     assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+}
+
+/// The CPU time a cell used is not counted to its copies, by a fork or from
+/// a template, and stays counted to it.
+fn a_copy_starts_with_no_cpu_time_used() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "spin", &[]);
+    let quota = Quota {
+        cpu_ns: 60_000_000_000,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(cell, quota));
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let copy = host.fork(cell, 1).expect("fork")[0];
+    assert_eq!(host.cpu_ns(copy), Some(0));
+    assert!(host.cpu_ns(cell) > Some(0));
+    assert!(host.freeze(cell));
+    let copy = host.spawn_from_template(cell, true, false).expect("copy");
+    assert_eq!(host.cpu_ns(copy), Some(0));
 }
 
 /// Quotas on descriptors and sockets: `getrlimit` reports them, sockets
@@ -455,6 +508,171 @@ fn a_cell_comes_back_with_more_than_the_rule_allows() {
         assert!(out.contains("checked\n"), "{out}");
     }
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// The MiB that `of` thousandths of `free` MiB are, up to an even number,
+/// as cells copy memory they share in pages of 2 MiB.
+fn even_mib(free: u64, of: u64) -> alloc::string::String {
+    alloc::format!("{}", (free * of / 1000).next_multiple_of(2))
+}
+
+/// Spec `cell-hierarchy`, "Copies write what they share": two holders of
+/// half the memory each write 22.5 % of it that they share with a third.
+/// That would leave 5 % with none of them refused; the second is refused
+/// when it copied three times what is left, so a cell of 10 % still runs.
+/// The two are a cell and its copy, or two cells of a template.
+fn copies_that_write_what_they_share_leave_memory_free() {
+    let before = memory_balance();
+    for template in [false, true] {
+        let mut host = Host::new();
+        let free = free_for_cells() >> 20;
+        let [all, some, new] = [490, 225, 100].map(|of| even_mib(free, of));
+        let args: [&[u8]; 3] = [b"shares", all.as_bytes(), some.as_bytes()];
+        let source = spawn(&mut host, "hog", &args);
+        host.run(|h| h.output(source) == Some(b"filled\n"));
+        let copies = if template {
+            assert!(host.freeze(source));
+            [(); 2].map(|()| host.spawn_from_template(source, true, true).expect("made"))
+        } else {
+            [source, host.fork(source, 2).expect("forked")[0]]
+        };
+        let _rule = LeaveFree::on();
+        for (n, id) in copies.into_iter().enumerate() {
+            assert!(host.write_file(id, b"/go", b""));
+            host.run(|h| {
+                h.finished(id).is_some()
+                    || h.output(id).is_some_and(|o| o.ends_with(b"exhausted\n"))
+            });
+            let left = free_for_cells() >> 20;
+            let ended = host.finished(id).is_some();
+            assert_eq!(ended, n == 1, "holder {n} of {free} MiB, {left} left");
+        }
+        let new = spawn(&mut host, "ballast", &[b"all", new.as_bytes()]);
+        host.run(|h| h.finished(new).is_some());
+        assert_eq!(ended(&host, new).0, Ending::Exit(0));
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Hostile (spec `cell-hierarchy`, "Giving back what others hold"): a copy
+/// of a cell of half the memory, or a cell of a template of as much, takes
+/// memory until refused, gives back as much of what it shares, in pages or
+/// in a file, which frees nothing, and starts again; or writes the shared
+/// file anew. A sixteenth is left, as with any other cell.
+fn giving_back_what_others_hold_gives_nothing() {
+    let before = memory_balance();
+    let _rule = LeaveFree::on();
+    for (what, template) in [
+        (&b"pages"[..], false),
+        (b"pages", true),
+        (b"blocks", false),
+        (b"writes", false),
+    ] {
+        let mut host = Host::new();
+        let free = free_for_cells();
+        let all = even_mib(free >> 20, 500);
+        let source = spawn(&mut host, "hog", &[b"trades", what, all.as_bytes()]);
+        host.run(|h| h.output(source) == Some(b"filled\n"));
+        let copy = if template {
+            assert!(host.freeze(source));
+            host.spawn_from_template(source, true, true).expect("made")
+        } else {
+            host.fork(source, 1).expect("forked")[0]
+        };
+        assert!(host.write_file(copy, b"/go", b""));
+        host.run(|h| {
+            h.finished(copy).is_some()
+                || h.output(copy).is_some_and(|o| o.ends_with(b"exhausted\n"))
+        });
+        assert!(host.finished(copy).is_none(), "{:?}", host.finished(copy));
+        let left = free_for_cells();
+        assert!(left >= free / 16, "{left} of {free} left");
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `cell-hierarchy`, "A big cell is forked": of a cell of nearly three
+/// quarters of the memory and its three copies, each writes 2 MiB of what
+/// they share, and all go on.
+fn a_big_cell_and_its_copies_go_on() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let all = even_mib(free_for_cells() >> 20, 720);
+    let id = spawn(&mut host, "hog", &[b"shares", all.as_bytes(), b"2"]);
+    host.run(|h| h.output(id) == Some(b"filled\n"));
+    let mut cells = host.fork(id, 3).expect("forked");
+    cells.push(id);
+    for &id in &cells {
+        assert!(host.write_file(id, b"/go", b""));
+    }
+    host.run(|h| {
+        cells.iter().all(|&id| {
+            h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"exhausted\n"))
+        })
+    });
+    for id in cells {
+        assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
+    }
+}
+
+/// Hostile (spec `cell-hierarchy`, "Asking for copies clears nothing"): a
+/// cell that shares half the memory writes 42 % of it, asking for a fork of
+/// itself at each MiB. The forks are refused and what it copied still
+/// counts: it is refused as one that asks for none.
+fn refused_forks_do_not_clear_what_a_cell_copied() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let free = free_for_cells() >> 20;
+    let [all, some] = [490, 420].map(|of| even_mib(free, of));
+    let args: [&[u8]; 3] = [b"copies", all.as_bytes(), some.as_bytes()];
+    let id = spawn(&mut host, "asker", &args);
+    host.grant_kernel(id, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    host.run(|h| h.output(id) == Some(b"filled\n"));
+    let copy = host.fork(id, 1).expect("forked")[0];
+    assert!(host.write_file(id, b"/go", b""));
+    host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"wrote\n")));
+    assert_eq!(ended(&host, id).0, Ending::Fault);
+    assert!(host.finished(copy).is_none(), "it copied little");
+}
+
+/// A cell the host forks 400 times, each copy killed, writes its stack after
+/// each fork with half a MiB left: each fork starts its count anew, so it
+/// goes on.
+fn a_cell_forked_often_goes_on() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "hog", &[b"wait"]); // looks for a file each ms
+    let some_looks = |host: &mut Host| {
+        let until = crate::cell::now_ns() + 3_000_000;
+        host.run(|h| crate::cell::now_ns() > until || h.finished(id).is_some());
+    };
+    some_looks(&mut host);
+    let aside = memory::free_for_cells() - 128;
+    memory::RESERVE.hold(aside);
+    let ended = (0..400).find(|_| {
+        let copy = host.fork(id, 1).expect("forked")[0];
+        some_looks(&mut host);
+        host.kill(copy);
+        host.finished(id).is_some()
+    });
+    memory::RESERVE.release(aside);
+    assert_eq!(ended, None, "the fork after which it was ended");
+}
+
+/// A cell with 4 MiB left writes and unmaps 16 MiB of private mappings of
+/// a file, 64 KiB at a time: what it gave back does not count as copied.
+fn copies_given_back_do_not_count() {
+    let _rule = LeaveFree::on();
+    let mut host = Host::new();
+    let aside = memory::free_for_cells() - (10 << 20) / rhizo_mm::FRAME_SIZE;
+    memory::RESERVE.hold(aside);
+    let id = spawn(&mut host, "hog", &[b"recopies"]); // takes 6 MiB first
+    host.run(|h| {
+        h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"exhausted\n"))
+    });
+    memory::RESERVE.release(aside);
+    assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
 }
 
 /// However much is free, what reserved domains set aside while the kernel

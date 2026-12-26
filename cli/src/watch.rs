@@ -169,16 +169,25 @@ impl Watches {
     /// A client's request: the frame to send to the kernel, under an
     /// identifier of the relay's, given too, or the refusal to write back. A
     /// client never sends `unwatch`: the identifiers it knows are its own.
+    /// Nor `connect` or `bytes`, which would write into another's connection
+    /// (design D3 of `publish-ports`).
     pub fn request(&mut self, client: Client, frame: &Frame) -> Result<(u32, Vec<u8>), Vec<u8>> {
         let request = Request::decode(frame).ok();
-        if let Some(Request::Unwatch { .. }) = request.as_ref().map(|r| match r {
+        let why = match request.as_ref().map(|r| match r {
             Request::Scoped { request, .. } => request.as_ref(),
             r => r,
         }) {
+            Some(Request::Unwatch { .. }) => Some("unwatch is the relay's"),
+            Some(Request::Connect { .. } | Request::Bytes { .. }) => {
+                Some("published ports are the server's")
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
             let refusal = Message::Failed {
                 ns: 0,
                 error: Error::Invalid,
-                message: b"unwatch is the relay's".to_vec(),
+                message: why.into(),
             };
             return Err(refusal.encode_as(frame.version, frame.id));
         }
@@ -230,9 +239,9 @@ impl Watches {
             self.drop_route(route);
             return Vec::new();
         }
-        if !self.routes.contains_key(&frame.id)
-            && let Ok(Message::Output { .. }) = Message::decode(frame)
-        {
+        // Once: it copies what the frame carries.
+        let message = Message::decode(frame);
+        if !self.routes.contains_key(&frame.id) && matches!(message, Ok(Message::Output { .. })) {
             // Of a start whose reply was lost, which nobody watches now.
             let route = Route {
                 client: 0,
@@ -252,7 +261,7 @@ impl Watches {
         let to_client = |r: &Route| {
             (!r.gone).then(|| {
                 let bytes = encode_frame_as(frame.version, frame.kind, r.id, &frame.payload);
-                match Message::decode(frame) {
+                match message {
                     Ok(Message::Output { cell, .. }) => {
                         Out::Watch(r.client, Chunk::Copy(cell), bytes)
                     }
@@ -261,7 +270,7 @@ impl Watches {
             })
         };
         let mut out: Vec<Out> = to_client(route).into_iter().collect();
-        match (Message::decode(frame), route.ends) {
+        match (message, route.ends) {
             (Ok(Message::Done { .. }), None) => {
                 if let Some((cell, false)) = route.cell
                     && self.ended.remove(&cell)

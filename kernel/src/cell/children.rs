@@ -60,7 +60,8 @@ impl Host {
     /// the requester's domain, and the requester's end of the channel to
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
-    /// limits it cannot run in ([`can_run`]), a label or handle the request
+    /// limits it cannot run in ([`can_run`]), an identifier past its domain's
+    /// part ([`taking_id`](Self::taking_id)), a label or handle the request
     /// names badly, a control handle under that label already (`EEXIST`), a
     /// template it holds no control handle
     /// on or a source that cannot start, and as the tree and the
@@ -73,9 +74,6 @@ impl Host {
         let by = asked.cell;
         if s.kernel & !asked.rights != 0 {
             return Err(EACCES);
-        }
-        if !ids_below(ASKED_IDS) {
-            return Err(ENOMEM);
         }
         let spec = spec_of(s)?;
         can_run(spec.limits, s.channel.is_some())?;
@@ -105,17 +103,18 @@ impl Host {
             None => return Err(ENOENT),
         }
         let name = spec.label.clone();
-        let (mut child, fresh, template) = match &s.source {
-            Source::Fork => match self.copies(by, 1, false) {
-                Some(mut c) => (c.lives.pop().expect("one copy"), false, None),
-                None => return Err(ENOMEM),
+        let made = self.taking_id(by, |h| match &s.source {
+            Source::Fork => match h.copies(by, 1, false) {
+                Some(mut c) => Ok((c.lives.pop().expect("one copy"), false, None)),
+                None => Err(ENOMEM),
             },
-            Source::Program { path, argv } => (self.program_of(by, path, argv)?, true, None),
+            Source::Program { path, argv } => Ok((h.program_of(by, path, argv)?, true, None)),
             Source::Template(l) => {
-                let t = self.controlled(asked, l)?;
-                (self.template_copy(by, t)?, false, Some(t))
+                let t = h.controlled(asked, l)?;
+                Ok((h.template_copy(by, t)?, false, Some(t)))
             }
-        };
+        });
+        let (mut child, fresh, template) = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
             self.discard(&child);
             return Err(cap_errno(e));
@@ -164,7 +163,7 @@ impl Host {
                 return Err(ENOMEM);
             }
         }
-        let gone = child.fs.rhizo_clear();
+        let gone = change(child, |l| l.fs.rhizo_clear()).map_err(fs_errno)?;
         with_net(|net| {
             for k in gone {
                 if let Kept::Socket(h) = k {
@@ -180,7 +179,7 @@ impl Host {
             })
         });
         if views {
-            child.fs = private_files(&child.fs);
+            child.fs = private_files(&child.fs, cells_may_take).ok_or(ENOMEM)?;
             child.disk_answered(); // a call on a volume it has not
         }
         Ok(())
@@ -203,9 +202,11 @@ impl Host {
         let (output, echo) = self
             .with_live(by, |l| (l.output.is_some(), l.echo))
             .ok_or(ENOENT)?;
+        let aside = hold_for_copies(&fs, false, 1).ok_or(ENOMEM)?;
         let mut child = self
             .child_of(cell, fs, wx, (output, echo), false)
             .ok_or(ENOMEM)?;
+        drop(aside);
         child.expire_timers();
         Ok(child)
     }
@@ -236,13 +237,21 @@ impl Host {
             // It sees what its parent sees of the CPU (design D2 of
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
-            let files = fork_files(parent.fs.clone(), id);
+            // Without memory for its files it gets none, and ends below.
+            let files = hold_for_copies(&parent.fs, false, 1)
+                .map(|_held| fork_files(parent.fs.clone(), id));
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
         self.requeue(parent, wake);
         let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
-        Ok(self.new_live(cell, output, echo, files, 0))
+        let refused = files.is_none();
+        let live = self.new_live(cell, output, echo, files.unwrap_or_default(), 0);
+        if refused {
+            self.discard(&live);
+            return Err(ENOMEM);
+        }
+        Ok(live)
     }
 
     /// Gives `child`, entered under `by` and not yet run, the handles
@@ -331,7 +340,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Cell(by), Object::Cell(id), ask)
         });
         let entry = control.map_err(cap_errno).and_then(|g| {
-            match self.with_live(by, |l| {
+            match self.change_files(by, |l| {
                 l.fs.rhizo_put(Place::Cell(name.as_bytes()), Kept::Grant(g))
             }) {
                 Some(Ok(())) => Ok(()),
@@ -373,7 +382,7 @@ impl Host {
 /// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes
 /// with the child if that fails.
 pub(super) fn put(child: &mut Live, (place, kept): (Place<'_>, Kept)) -> Result<(), u16> {
-    match child.fs.rhizo_put(place, kept) {
+    match change(child, |l| l.fs.rhizo_put(place, kept)) {
         Ok(()) => Ok(()),
         Err(e) => {
             if let Kept::Socket(h) = kept {

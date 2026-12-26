@@ -50,6 +50,9 @@
 //!   its parent, `reparent parent E` for moving its parent under itself,
 //!   `control self E` for deriving a control handle on itself, and
 //!   `wider child E` for a child with egress `full`;
+//! - `copies ALL SOME` (change `finite-default-limits`): takes ALL MiB and,
+//!   once it has the file `/go`, writes SOME of them again, asking for a
+//!   fork of itself before each;
 //! - `kinds` (task 4.3): makes a child of each kind, printing `fork E P`
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
@@ -201,7 +204,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 14;
+const VERSION: u8 = 15;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -620,10 +623,8 @@ fn spawn() -> i32 {
 }
 
 /// Asks with nothing left of its memory limit, each time the host says so.
-fn full() -> i32 {
-    let k = open_kernel();
-    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
-    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+/// Takes all the memory the cell may.
+fn fill() {
     loop {
         let page = syscall(nr::MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
         if page < 0 {
@@ -633,6 +634,26 @@ fn full() -> i32 {
         unsafe { (page as *mut u8).write_volatile(1) };
     }
     print(b"full\n");
+}
+
+/// Full of memory, asks for a child each time it is woken.
+fn retry() -> i32 {
+    let k = kernel_now();
+    fill();
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let mut p = Payload::new();
+        p.u8(0);
+        child(&mut p, b"kid", 1, 0, false, false, false);
+        line(b"spawn", ask(k, SPAWN, p.get(), &[]).0);
+    }
+}
+
+fn full() -> i32 {
+    let k = open_kernel();
+    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
+    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+    fill();
     let mut under = Payload::new();
     under.bytes(b"copy2").u8(1).bytes(b"copy");
     let mut copy2 = Payload::new();
@@ -967,6 +988,39 @@ fn kinds() -> i32 {
     done(k, b"program", SPAWN, program(b"/hello", b"p").get());
     done(k, b"template", SPAWN, template(b"t", 8, 0).get());
     // Its children end with it.
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+/// Takes argument 2 MiB and prints `filled`; once it has the file `/go`,
+/// writes the first argument 3 of them again, asking for a fork of itself,
+/// refused, before each; prints `wrote`.
+fn copies() -> i32 {
+    let mib = |n| arg(n).map_or(0, rhizo_cells::number);
+    let p = syscall(nr::MMAP, [0, mib(2) << 20, 3, 0x22, usize::MAX, 0]);
+    check(p > 0, "mmap");
+    let write = |mib: usize| {
+        for page in 0..256 {
+            let at = p as usize + (mib << 20) + page * 4096;
+            // SAFETY: inside the mapping.
+            unsafe { (at as *mut u64).write_volatile(1) };
+        }
+    };
+    (0..mib(2)).for_each(write);
+    print(b"filled\n");
+    let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
+    while syscall(nr::OPENAT, go) < 0 {
+        rhizo_cells::sleep_ns(1_000_000);
+    }
+    let k = kernel_now();
+    for mib in 0..mib(3) {
+        send(k, SPAWN, fork(b"f", false, false, false).get(), &[]);
+        let (_, buf, _, _) = reply_frame(k);
+        check(errno_of(&buf) == 122, "a fork is refused");
+        write(mib);
+    }
+    print(b"wrote\n");
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);
     }
@@ -1628,6 +1682,7 @@ fn main() -> i32 {
         Some(b"flood") => flood(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
+        Some(b"retry") => retry(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
         Some(b"promoter") => promoter(false),
@@ -1635,6 +1690,7 @@ fn main() -> i32 {
         Some(b"refill") => refill(),
         Some(b"secret") => secret(rhizo_cells::arg(2).is_some()),
         Some(b"kinds") => kinds(),
+        Some(b"copies") => copies(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
         Some(b"modules") => {

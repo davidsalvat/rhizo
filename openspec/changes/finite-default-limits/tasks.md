@@ -9,17 +9,21 @@
   benchmarks run with the rule on. `track_fault` on AArch64 has almost no
   margin left (276 of 276.42) and #497 changes the same path: whichever comes
   second is measured on the merged tree, with no change of the baseline.
-- [ ] 1.2 Copies and templates start with what their source held, and copying
-  a shared page goes through the rule (D3). Verify in-kernel, with a test
-  that fails without this part: the source and its copies each write some of what
-  they share, none of them ending, and
-  leave room for a new cell. If no such test can
-  be written, leave this part out and say so.
+- [x] 1.2 Copying a shared page goes through the rule, by what the cell
+  copied, and unmapping one that others hold credits nothing (D3). Verify
+  in-kernel, with tests that fail without each part: the source and its
+  copies each write some of what they share, and a hostile copy trades what
+  it shares for new memory; both leave room for a new cell.
 - [x] 1.3 Restoring goes round the rule (D4, D5). Verify in-kernel: at the
   most it may hold, a cell is suspended, resumed and forked with every page
   as before; a cell resumed with more than the rule allows reads all its pages
   and is refused more. (Loading it from a file is checked in 2.1: the kernel's
   own tests have no files of the host.)
+- [x] 1.4 File data a cell without a memory limit shares with others (D3):
+  what it deletes counts as given back only when no other holds it, and what
+  it copies by writing counts. Verify with a hostile copy that trades a
+  shared file for a new one, and one that writes the shared file again: a
+  sixteenth is left. Before 2.1.
 - [ ] 2.1 `rhizo up` turns the rule on, `--unlimited` leaves it off, prints it
   and records it; `rhizo ps --tree` shows the default (D6). Verify with host
   tests of the options and of what is printed, and the `control` step, which

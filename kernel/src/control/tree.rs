@@ -780,6 +780,14 @@ impl Server {
             Request::Unwatch { .. } => {
                 return Err((Error::Denied, String::from("unwatch is the host's")));
             }
+            // So is a published port's traffic, whichever cell it is for
+            // (design D3 of `publish-ports`).
+            Request::Connect { .. } | Request::Bytes { .. } => {
+                return Err((
+                    Error::Denied,
+                    String::from("published ports are the host's"),
+                ));
+            }
             Request::Grants(0) => return out("the whole grant table"),
             Request::Fork {
                 cell, placement, ..

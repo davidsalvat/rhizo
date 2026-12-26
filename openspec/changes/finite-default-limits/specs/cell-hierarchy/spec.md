@@ -30,17 +30,39 @@ memory aside.
 - **THEN** the cell with the limit still gets all of its own
 
 ### Requirement: Copies under the rule for cells without a limit
-What a copy shares with its source SHALL count as held by the copy, also
-when it writes it. This SHALL hold for copies of a cell and for cells made
-from a template.
+The kernel SHALL count the memory a cell without a memory limit takes to copy
+pages, file data and file tables it shares, and SHALL refuse a copy that would
+take that count past three times what is then left free, or past twice for file
+data and tables. What the cell holds besides SHALL NOT count there. Only the
+host SHALL be able to set the count back to zero.
 
 #### Scenario: Copies write what they share
-- **WHEN** copies of a cell without a memory limit write the pages they share with it, one after another
-- **THEN** a copy is refused a page once what is left free is a third of what it holds, and a new cell still runs
+- **WHEN** a cell without a memory limit and its copy, or two cells of a template, write pages they share, one after another
+- **THEN** one is refused a page once it copied three times what is left free, and a new cell still runs
 
-#### Scenario: Copies set nothing aside
-- **WHEN** a cell at the most the rule lets it hold is forked three times
-- **THEN** the three copies run
+#### Scenario: A big cell is forked
+- **WHEN** a cell at the most the rule lets it hold is forked three times, and each of the four writes a little of what it shares
+- **THEN** all four go on
+
+#### Scenario: Asking for copies clears nothing
+- **WHEN** a cell without a memory limit asks for a copy of itself, which is refused, between its writes to pages it shares
+- **THEN** it is refused a page as if it had not asked
+
+### Requirement: Giving back under the rule for cells without a limit
+A page or file data that a cell without a memory limit gives back SHALL count
+as given back only when no other cell and no view of a cell's files holds it.
+
+#### Scenario: Giving back what others hold
+- **WHEN** a copy of a cell without a memory limit takes memory until refused, unmaps as much of what it shares, and starts again
+- **THEN** a sixteenth of what was free for cells is left
+
+#### Scenario: Trading or rewriting a shared file
+- **WHEN** a copy of a cell without a memory limit shares a file of half the memory and truncates it to write another, or writes it again, until refused
+- **THEN** the write fails with `ENOSPC`, the cell goes on, and a sixteenth of what was free for cells is left
+
+#### Scenario: A file mapped and emptied
+- **WHEN** a cell without a memory limit writes a file of its own, maps it, empties it and unmaps it, many times
+- **THEN** it holds no more for it than before
 
 ### Requirement: Coming back under the rule for cells without a limit
 The rule SHALL NOT keep the kernel from ending, suspending, resuming or

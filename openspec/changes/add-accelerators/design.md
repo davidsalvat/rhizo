@@ -330,15 +330,12 @@ What task 1.4 builds of it:
   cell's kernel endpoint). One message is one turn, `max:u32` then the
   token ids (`u32`, little endian); one message answers it, `0:u32` then
   the tokens, or a Linux error number alone (`EDQUOT` over a budget,
-  `EAGAIN` when the turns it left unanswered would overfill a channel's
-  queue, 64 messages or 256 KiB, `EIO` when the broker is gone or sends
-  garbage). `EAGAIN` is sent when the turn is taken, so it can come before
-  the answers of earlier turns and does not tell which turn it refuses: a
-  program with no more than that unanswered never sees it, and loses no
-  answer if it reads them. Past that bound answers are lost, suspended or
-  not. Turns are taken where
+  `EIO` when the broker is gone or sends garbage). Each turn gets one
+  answer, in order, and stays queued until its answer has room (change
+  `one-answer-per-turn`, which replaced a kernel that took 64 turns at once
+  and lost the answers that did not fit). New turns are noticed where
   kernel-endpoint requests are, between slices, never on the switch
-  path; the broker's replies are read when the card is polled, every
+  path; they are sent, and the broker's replies read, when the card is polled, every
   100 µs while one is owed.
 - **The model** is the first the handle lists, until a turn can name one.
 - **`accel.sessions`** is checked at the open (`EDQUOT`, in `rhizo-abi`);

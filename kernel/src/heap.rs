@@ -32,7 +32,11 @@ impl PageSource for FramePages {
         .flatten();
         #[cfg(feature = "cells")]
         let Some(phys) = phys else {
-            return window::alloc(count);
+            let pages = window::alloc(count);
+            if pages.is_some() {
+                crate::memory::heap_took(count);
+            }
+            return pages;
         };
         #[cfg(not(feature = "cells"))]
         let phys = phys?;
@@ -116,6 +120,14 @@ pub mod window {
 
     pub(super) fn free(ptr: NonNull<u8>, count: usize) {
         unmap(ptr.as_ptr() as u64, count);
+    }
+
+    /// Page tables the window has, neither free nor pages of the heap: two
+    /// from [`init`] go once it is first used and freed (tests).
+    #[cfg(feature = "ktest")]
+    pub fn tables() -> usize {
+        let slot = (BASE >> 39) % 512;
+        memory::kernel_tables().tables_below(&DirectMap, slot..slot + 1)
     }
 
     /// Tables taken out of the window, not yet freed: a list linked through

@@ -239,6 +239,10 @@ impl Frames for ImageFrames {
         KernelFrames.is_shared(phys, size)
     }
 
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        KernelFrames.is_shared_run(phys, count)
+    }
+
     fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
         KernelFrames.try_share(phys, size)
     }

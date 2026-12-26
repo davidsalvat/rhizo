@@ -487,7 +487,7 @@ fn view_ino(m: u32, ino: u64) -> u64 {
 }
 
 /// Bytes the names of a directory's entries take.
-pub(crate) fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
+pub(crate) fn names_of(entries: &Entries) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
 }
 
@@ -866,7 +866,7 @@ impl Tables {
     ) -> Result<Option<usize>> {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
-            match t.write_cost(fd, at) {
+            match t.write_cost(fd, at).0 {
                 0 => {}
                 _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
                 more => Volume::room(t, limit, more)?,
@@ -934,14 +934,14 @@ impl Tables {
         })
     }
 
-    /// Bytes the volumes this cell owns hold.
-    pub(crate) fn owned_volumes(&self) -> u64 {
+    /// The sum of `of` over the volumes this cell owns.
+    pub(crate) fn owned_volumes(&self, of: impl Fn(&Tables) -> u64) -> u64 {
         self.views().map_or(0, |v| {
             v.mounts
                 .iter()
                 .flatten()
                 .filter_map(|m| m.live.as_ref().filter(|l| l.owner))
-                .map(|l| l.volume.charged())
+                .map(|l| l.volume.with(|t| of(t)))
                 .sum()
         })
     }
@@ -960,7 +960,7 @@ impl Tables {
             let name = entries
                 .iter()
                 .find(|&(_, &i)| i == at)
-                .map(|(n, _)| n.clone());
+                .map(|(n, _)| n.to_vec());
             parts.push(name.unwrap_or_default());
             if parent == at {
                 break;
@@ -1083,6 +1083,7 @@ impl Tables {
         if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
+        self.may_change(&[dir])?;
         if there.is_some() {
             self.unasked(|t| t.unlink(None, at, true))?;
         }
@@ -1192,7 +1193,7 @@ impl Tables {
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
         tree.fd_limit = usize::MAX;
-        tree.free = Some(Box::default());
+        tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
         for &ino in &moved {

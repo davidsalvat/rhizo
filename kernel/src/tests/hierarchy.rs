@@ -9,6 +9,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(identifiers_are_per_domain),
     ktest_case!(identifiers_are_never_used_twice),
     ktest_case!(a_cell_leaves_the_host_identifiers),
+    ktest_case!(a_domain_leaves_identifiers_to_the_others),
     ktest_case!(a_domain_out_of_numbers_keeps_its_cells),
     ktest_case!(a_placed_cell_keeps_its_thread),
     ktest_case!(a_restored_cell_keeps_its_thread),
@@ -111,13 +112,15 @@ fn identifiers_are_never_used_twice() {
     crate::cell::set_next_id(next);
 }
 
-/// Hostile, spec `cells`, "A cell leaves the host identifiers": once half
-/// are given, a cell gets no child and moves none, and the host still
-/// makes, forks, resumes and moves cells.
+/// Hostile, spec `cells`, "A cell leaves the host identifiers": a cell gets
+/// the one child that is a sixteenth of what is left, and once half are given
+/// none and moves none, and the host still makes, forks, resumes and moves
+/// cells.
 fn a_cell_leaves_the_host_identifiers() {
     const HALF: u32 = 1 << 31;
-    // The four made below, one child, then none for a cell.
-    let next = crate::cell::set_next_id(HALF - 5);
+    // The four made below leave 16: one child, then none.
+    const FIRST: u32 = HALF - 20;
+    let next = crate::cell::set_next_id(FIRST);
     let mut host = Host::new();
     let asker = spawn(&mut host, "asker", &[b"child"]);
     let [parent, moved, asleep] = [(); 3].map(|()| idle(&mut host));
@@ -139,8 +142,9 @@ fn a_cell_leaves_the_host_identifiers() {
     assert_eq!(children, 1, "one child was made and ended");
     let refused = (Ending::Exit(1), "FAIL a child\n".into());
     assert_eq!(ended(&host, asker), refused, "the second child");
+    crate::cell::set_next_id(HALF);
     let by_cell = host.reparent(moved, HOST, Actor::Cell(parent));
-    assert_eq!(by_cell, Err(TreeError::NoMemory));
+    assert_eq!(by_cell, Err(TreeError::Budget));
 
     let snapshot = host.suspend(asleep).expect("suspended");
     let resumed = host.resume(snapshot, Resume::Eager, true, true);
@@ -149,7 +153,117 @@ fn a_cell_leaves_the_host_identifiers() {
     let forks = host.fork(made, 1).expect("forked by the host");
     assert_eq!(host.reparent(moved, HOST, Actor::Host), Ok(()));
     for id in [parent, moved, resumed, made, forks[0]] {
-        assert!(id >= HALF - 5 && host.kill(id));
+        assert!(id >= FIRST && host.kill(id));
+    }
+    drop(host);
+    crate::cell::set_next_id(next);
+}
+
+/// Hostile, spec `cells`, "A domain leaves identifiers to the others" and
+/// "Identifiers running out are told in time": a domain asks for a sixteenth
+/// of what is left, with those promoted out of it and after a resume; other
+/// roots, one loaded from its bytes and the host still get theirs. A refusal
+/// is recorded, and so is, once, who asked for most when three quarters are
+/// used.
+fn a_domain_leaves_identifiers_to_the_others() {
+    const HALF: u32 = 1 << 31;
+    const THREE_QUARTERS: u32 = HALF / 4 * 3;
+    // The cells of the records whose text has `what`, since the last call.
+    let records = |what: &[u8]| {
+        let mut cells = Vec::new();
+        while let Some(r) = crate::audit::take() {
+            if r.detail.windows(what.len()).any(|w| w == what) {
+                cells.push(r.cell);
+            }
+        }
+        cells
+    };
+    const USED: &[u8] = b"on its count, 2;";
+    const REFUSED: &[u8] = b"part of the identifiers left";
+    let next = crate::cell::set_next_id(THREE_QUARTERS - 64);
+    let mut host = Host::new();
+    let kid = |host: &mut Host, under: u32, mib: u64, cells: u32| {
+        let mut spec = child(mib, cells);
+        spec.limits.sockets = mib as u32;
+        let id = idle(host);
+        host.adopt(id, under, spec, Actor::Host).expect("placed");
+        id
+    };
+    let [a, b] = [(); 2].map(|()| idle(&mut host));
+    for (root, mib) in [(a, 32), (b, 16)] {
+        assert!(host.set_limits(root, quota(mib), 12));
+    }
+    let promoted = kid(&mut host, a, 12, 3);
+    let below = [(); 2].map(|()| kid(&mut host, promoted, 4, 0));
+    let [last, other] = [(); 2].map(|()| kid(&mut host, a, 4, 0));
+    let group = kid(&mut host, a, 8, 1);
+    let of_b = [(); 3].map(|()| kid(&mut host, b, 4, 0));
+    let leave = |host: &mut Host, id, by| host.reparent(id, HOST, Actor::Cell(by));
+
+    assert_eq!(leave(&mut host, promoted, a), Ok(()));
+    assert_eq!(leave(&mut host, below[0], promoted), Ok(()));
+    assert_eq!(records(USED), [], "too early");
+    crate::cell::set_next_id(THREE_QUARTERS);
+    assert_eq!(leave(&mut host, of_b[0], b), Ok(()));
+    let told = records(USED);
+    assert!(told.len() == 1, "one record, not {}", told.len());
+    assert!(
+        [a, promoted, below[0]].contains(&told[0]),
+        "who asked for most"
+    );
+    assert_eq!(leave(&mut host, of_b[1], b), Ok(()));
+    assert_eq!(records(b"three quarters"), [], "told twice");
+
+    // From 48 to 63 left, three for each: one more for `a`, one for `b`.
+    crate::cell::set_next_id(HALF - 60);
+    assert_eq!(leave(&mut host, last, a), Ok(()));
+    let refused = Err(TreeError::Budget);
+    // Those of one second fold, and their count comes out as one more record
+    // once it is over: again until all are made and read within one second.
+    let second = || crate::cell::now_ns() / 1_000_000_000;
+    let told = (0..100).find_map(|_| {
+        crate::audit::forget();
+        let start = second();
+        for _ in 0..3 {
+            assert_eq!(leave(&mut host, other, a), refused);
+        }
+        let told = records(REFUSED);
+        (second() == start).then_some(told)
+    });
+    let told = told.expect("three refusals within a second");
+    assert_eq!(told, [a], "recorded, and folded");
+    assert_eq!(leave(&mut host, below[1], promoted), refused, "promoted");
+    assert_eq!(
+        host.reparent(other, group, Actor::Cell(a)),
+        Ok(()),
+        "within"
+    );
+    let to_b = host.reparent(other, b, Actor::Cell(a));
+    assert_eq!(to_b, Err(TreeError::Denied), "another family's");
+    let snapshot = host.suspend(a).expect("suspended");
+    let a = host.resume(snapshot, Resume::Eager, true, false);
+    let a = a.unwrap_or_else(|_| panic!("not resumed"));
+    assert_eq!(leave(&mut host, group, a), refused, "resumed");
+    assert_eq!(leave(&mut host, of_b[2], b), Ok(()), "another root");
+
+    // The host goes on: a copy there, a move, and a root from bytes, which
+    // has a count of its own.
+    let copy = host.fork(a, 1).expect("a copy by the host")[0];
+    assert_eq!(host.reparent(group, HOST, Actor::Host), Ok(()));
+    let snapshot = host.suspend(copy).expect("suspended");
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let loaded = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+    let loaded = host.resume(loaded, Resume::Eager, true, false);
+    let loaded = loaded.unwrap_or_else(|_| panic!("not loaded"));
+    assert!(host.set_limits(loaded, quota(16), 4));
+    let its = kid(&mut host, loaded, 4, 0);
+    assert_eq!(leave(&mut host, its, loaded), Ok(()), "loaded from bytes");
+    let cells: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+    for id in cells {
+        host.kill(id); // or it ended with its parent
     }
     drop(host);
     crate::cell::set_next_id(next);
@@ -173,7 +287,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
         .expect("kernel endpoint");
     host.set_next_number(asker, LAST + 1);
-    records();
+    crate::audit::forget();
     host.run(|h| h.finished(asker).is_some());
     let enomem = (Ending::Exit(1), "kernel 0\nfork 12\n".into());
     assert_eq!(ended(&host, asker), enomem, "a child");
@@ -212,7 +326,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     };
     host.place(heavy, HOST, spec, 0).expect("a heavier root");
     host.set_next_number(heavy, LAST + 1);
-    records();
+    crate::audit::forget();
     assert!(host.fork(heavy, 1).is_none(), "a copy by weight");
     assert_eq!(records(), 1, "why it was refused");
     assert!(host.kill(heavy));
@@ -1159,7 +1273,7 @@ fn asks() {
     use rhizo_control::cell::kernel;
     // Records of earlier tests out of the way: nothing empties the ring in a
     // test build.
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     let mut host = Host::new();
     let basics = spawn(&mut host, "asker", &[b"basics"]);
     host.grant_kernel(basics, kernel::ALL)

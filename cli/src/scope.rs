@@ -12,11 +12,9 @@
 
 pub mod transfer;
 
-use crate::client::{UPGRADE, upgrade};
+use crate::client::{spoken, upgrade};
 use crate::state::{Dir, Info};
-use rhizo_control::{
-    Decoder, Error, Frame, Item, Message, PREVIOUS, Request, VERSION, encode_frame_as,
-};
+use rhizo_control::{Decoder, Error, Frame, Item, Message, Request, encode_frame_as};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -89,26 +87,11 @@ struct Scope {
     save: bool,
     vmm: Vmm,
     /// The audit log, where the kernel's record of each save is looked for
-    /// before its client gets a byte (design D7): none for a kernel that
-    /// records no save.
+    /// before its client gets a byte (design D7); not looked for if
+    /// `None`.
     log: Option<PathBuf>,
     /// The transfers under way.
     slots: Arc<AtomicUsize>,
-}
-
-/// Whether the kernel of protocol `found` can hold a scope to its save
-/// right `save`.
-fn holds(found: u8, save: bool) -> Result<(), String> {
-    match found {
-        VERSION => Ok(()),
-        PREVIOUS if save => Ok(()),
-        PREVIOUS => Err(format!(
-            "the VM's kernel speaks control protocol {PREVIOUS}, which cannot refuse a scope's \
-             saves: its client could save the cells, their memory and files. Start it with \
-             --save to let it. {UPGRADE}"
-        )),
-        other => Err(upgrade(other)),
-    }
 }
 
 /// Serves cell `root`'s subtree on `socket` until interrupted; its clients
@@ -116,12 +99,14 @@ fn holds(found: u8, save: bool) -> Result<(), String> {
 pub fn serve(dir: &Dir, root: u32, save: bool, socket: &Path) -> Result<(), String> {
     let info = Info::read(dir).ok_or("no Rhizo VM is up: start one with `rhizo up`")?;
     let protocol = info.protocol.unwrap_or(3);
-    holds(protocol, save)?;
+    if !spoken(protocol) {
+        return Err(upgrade(protocol));
+    }
     let of = Arc::new(Scope {
         root,
         save,
         vmm: Vmm::parse(&info.vmm)?,
-        log: (protocol == VERSION).then(|| crate::audit::dir(&dir.0)),
+        log: Some(crate::audit::dir(&dir.0)),
         slots: Arc::default(),
     });
     let listener = listen(socket)?;
