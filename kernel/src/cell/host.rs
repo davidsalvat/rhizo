@@ -173,7 +173,6 @@ impl Watched {
 impl Host {
     /// An empty host for every CPU online.
     pub fn new() -> Self {
-        WEIGHTS.store(false, Ordering::Relaxed);
         Self {
             shared: Global::new(Shared {
                 sched: Scheduler::switchable(crate::smp::count()),
