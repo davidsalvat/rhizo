@@ -123,6 +123,8 @@ pub struct Host {
     unwatched: bool,
     /// Whether its cells get no tag ([`new_untagged`](Self::new_untagged)).
     untagged: bool,
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    own: TagPool,
     /// The output [`output`](Self::output) copied last.
     pub(super) peeked: Vec<u8>,
     /// Whether other CPUs run cells: during a run on several CPUs (see
@@ -222,6 +224,8 @@ impl Host {
             #[cfg(feature = "ktest")]
             unwatched: false,
             untagged: false,
+            #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+            own: TagPool::new(4095),
             peeked: Vec::new(),
             others: false,
             looks_after: false,
@@ -542,7 +546,14 @@ impl Host {
         let tag = if self.untagged {
             None
         } else {
-            TAGS.with(TagPool::alloc)
+            #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+            let tag = match user::turn() {
+                0 | 5 => self.own.alloc(),
+                _ => TAGS.with(TagPool::alloc),
+            };
+            #[cfg(not(all(feature = "ktest", target_arch = "x86_64")))]
+            let tag = TAGS.with(TagPool::alloc);
+            tag
         };
         if tag.is_none() {
             prof::add(Count::Untagged, 1);

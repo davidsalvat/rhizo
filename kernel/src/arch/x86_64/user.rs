@@ -875,3 +875,19 @@ fn set_cpuid_faulting(hide: bool) {
     // bit changes only what `CPUID` does at CPL 3.
     unsafe { wrmsr(MISC_FEATURES_ENABLES, hide as u64) };
 }
+
+/// Temporary: the kind of this boot, by the time stamp counter among the
+/// digits of `RHIZO_TURNS`: 7 as built, 3 the same without KPTI, 0 a pool of
+/// tags for each host, 5 the same without KPTI.
+#[cfg(feature = "ktest")]
+pub fn turn() -> u64 {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let Some(kinds) = option_env!("RHIZO_TURNS") else {
+        return 7;
+    };
+    // SAFETY: reading the time stamp counter has no side effects.
+    let now = unsafe { core::arch::x86_64::_rdtsc() } >> 4;
+    let kind = kinds.as_bytes()[now as usize % kinds.len()] - b'0';
+    let _ = TURN.compare_exchange(0, kind as u64 | 16, Ordering::Relaxed, Ordering::Relaxed);
+    TURN.load(Ordering::Relaxed) & 15
+}
