@@ -72,6 +72,20 @@ impl Host {
         })
     }
 
+    /// Whether live cell `id` waits for a volume's disk (tests and
+    /// benchmarks). Not `waits` and then `asleep`: another CPU may run the
+    /// cell between the two.
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    pub fn waits_on_disk(&mut self, id: u32) -> bool {
+        self.locked(|s| {
+            s.sched.find(id).is_some_and(|l| {
+                let threads = &l.cell.threads;
+                let on_disk = |w: &Wait| matches!(w, Wait::Volume | Wait::Commit { .. });
+                !threads.is_runnable() && threads.iter().any(|t| on_disk(&t.wait))
+            })
+        })
+    }
+
     /// Whether live cell `id` waits: none of its threads can run.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "bench-cell")),
