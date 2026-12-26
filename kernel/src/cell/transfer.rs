@@ -239,14 +239,14 @@ impl Stream {
         })
     }
 
-    /// Lets go of it before its end: its connection is released, and the
-    /// host sees it end before the last byte.
+    /// Lets go of it before its end: its connection is reset, so that it
+    /// holds no memory whatever the host does with its end.
     #[cfg_attr(
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
     )]
     pub fn cut(self) {
-        with_net(|net| net.release(self.socket));
+        with_net(|net| net.abort(self.socket));
     }
 
     /// Its bytes: those that came, or those it was to send.
