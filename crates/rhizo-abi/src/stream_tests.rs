@@ -377,6 +377,83 @@ fn a_write_that_cannot_copy_its_pipe_returns_its_count() {
     }
 }
 
+/// A queue the kernel has no memory to make longer refuses the write and
+/// moves nothing of it, or ends it with the count of what went in; with
+/// memory again, the rest follows and the reader sees every byte once.
+#[test]
+fn a_queue_without_memory_to_grow_ends_the_write_with_its_count() {
+    type Ends = fn(&mut Rig) -> (u64, u64);
+    // `ENOBUFS` without memory for the bytes on their way, too.
+    let refusal = |pipe: bool, n: Option<i64>| match n {
+        Some(-12) => pipe,
+        Some(-105) => true,
+        _ => false,
+    };
+    let kinds: [(Ends, bool); 3] = [(Rig::pipe, true), (Rig::unix, false), (Rig::tcp, false)];
+    for (ends, pipe) in kinds {
+        for room in [0, 20_000, 200_000] {
+            let mut r = Rig::new();
+            let (rd, wr) = ends(&mut r);
+            assert_eq!(r.turn(WRITE, &[wr, FROM, 3_000]), Some(3_000));
+            r.0.services.room = Some(room);
+            let mut sent = 3_000;
+            let refused = loop {
+                let left = BIG - sent;
+                match r.turn(WRITE, &[wr, FROM + sent as u64, left.min(9_000) as u64]) {
+                    Some(n) if n > 0 => sent += n as usize,
+                    end => break end,
+                }
+            };
+            if refused.is_some() {
+                assert!(refusal(pipe, refused), "room for {room}: {refused:?}");
+                let n = r.turn(WRITE, &[wr, FROM + sent as u64, (BIG - sent) as u64]);
+                // What there was room for without growing, if anything.
+                match n {
+                    Some(n) if n > 0 => sent += n as usize,
+                    n => assert!(refusal(pipe, n), "room for {room}: {n:?}"),
+                }
+            } else {
+                sent += r.done();
+                r.0.cell.threads.current_mut().done = 0;
+            }
+            assert_eq!(r.0.services.aside, None);
+            r.0.services.room = None;
+            let got = r.drain(rd, BIG);
+            assert!(got == data(BIG)[..sent], "room for {room}: {sent} sent");
+            let (n, rest) = r.all(
+                WRITE,
+                &[wr, FROM + sent as u64, (BIG - sent) as u64],
+                rd,
+                30_000,
+            );
+            assert_eq!(n as usize, BIG - sent);
+            assert!(rest == data(BIG)[sent..], "room for {room}: the rest");
+        }
+    }
+}
+
+/// A datagram the kernel has no memory to queue is refused whole: the reader
+/// gets those before and after it.
+#[test]
+fn a_datagram_without_memory_is_refused_whole() {
+    let mut r = Rig::new();
+    let w = &mut r.0;
+    let [rd, wr] = [(); 2].map(|()| w.call(SOCKET, &[2, 2, 0]).0 as u64);
+    let at = [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    w.poke(DATA, &at);
+    assert_eq!(w.call(BIND, &[rd, DATA, 16]).0, 0);
+    assert_eq!(w.call(CONNECT, &[wr, DATA, 16]).0, 0);
+    assert_eq!(r.turn(WRITE, &[wr, FROM, 10]), Some(10));
+    r.0.services.room = Some(1_000);
+    assert_eq!(r.turn(WRITE, &[wr, FROM + 10, 60_000]), Some(-105));
+    assert_eq!(r.0.services.aside, None);
+    r.0.services.room = None;
+    assert_eq!(r.turn(WRITE, &[wr, FROM + 10, 60_000]), Some(60_000));
+    assert_eq!(r.drain(rd, BIG), data(10));
+    assert!(r.drain(rd, BIG) == data(60_010)[10..]);
+    assert!(r.drain(rd, BIG).is_empty());
+}
+
 #[test]
 fn an_empty_write_is_refused_by_a_read_end_only() {
     let mut r = Rig::new();

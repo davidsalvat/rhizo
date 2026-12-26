@@ -10,11 +10,15 @@ const TRIES: usize = 4;
 
 /// Counts `counted` bytes against the cell's memory and has `aside` set
 /// memory aside for a copy of `bytes`, as a cell's call does (`rhizo_abi`'s
-/// `take_copy`).
-fn take(live: &Live, (bytes, counted): (u64, u64), aside: impl Fn(u64, u64, u64) -> bool) -> bool {
+/// `take_copy`): `queue` of them were counted with a pipe.
+fn take(
+    live: &Live,
+    (bytes, counted, queue): (u64, u64, u64),
+    aside: impl Fn(u64, u64, u64) -> bool,
+) -> bool {
     let limited = live.frames.limit() < Quota::NONE.frames();
     let (own, holds) = match limited {
-        true => (counted.min(bytes), 0),
+        true => ((counted + queue).min(bytes), 0),
         false => (0, live.frames.used() + counted.div_ceil(FRAME_SIZE)),
     };
     let held = bytes == 0 || aside(bytes - own, own, holds);
@@ -28,13 +32,14 @@ fn take(live: &Live, (bytes, counted): (u64, u64), aside: impl Fn(u64, u64, u64)
 /// Runs `op`, a change to the files of `live`, held by this CPU: once more
 /// with room if it would copy what other cells share. `NoMemory` without the
 /// memory `aside` was asked for, and nothing changed.
-fn change_with<R>(
+pub(super) fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64) -> bool,
     mut op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
-        if !take(live, live.fs.own_cost(), &aside) {
+        let (bytes, counted) = live.fs.own_cost();
+        if !take(live, (bytes, counted, 0), &aside) {
             return Err(Error::NoMemory);
         }
         live.fs.own();
@@ -45,7 +50,7 @@ fn change_with<R>(
         done => return done,
     }
     let c = live.fs.copies();
-    if !take(live, (c.bytes, c.names), &aside) {
+    if !take(live, (c.bytes, c.names, c.queue), &aside) {
         return Err(Error::NoMemory);
     }
     live.fs.grant();

@@ -172,12 +172,14 @@ impl Host {
             snapshot.mark_plain_files();
         }
         let (used, limit) = (live.frames.used(), live.frames.limit());
+        let queues = live.frames.queues();
         self.suspended.push(Suspended {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
             // Its tables are counted as they come back.
             heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
+            queues,
             sockets: live.fs.sockets_held(),
             resized: false,
         });
@@ -386,14 +388,14 @@ impl Host {
                 signals::moved(&mut state.signals, &[own]);
             }
         }
-        let mut heap = 0;
+        let (mut heap, mut queues) = (0, 0);
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
             debug_assert!(
                 held.as_ref().is_some_and(|s| s.id == origin),
                 "another's record"
             );
-            heap = held.map_or(0, |s| s.heap);
+            (heap, queues) = held.map_or((0, 0), |s| (s.heap, s.queues));
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
@@ -435,6 +437,7 @@ impl Host {
             self.limit_resumed(&mut live, memory, origin);
         }
         if heap != 0 {
+            live.frames.queue(queues as i64);
             live.frames.bring(heap);
             if back {
                 accel::credits_follow(origin, id);
@@ -465,6 +468,7 @@ impl Host {
         // Loaded from bytes, its files are its own (a template's copies
         // share the template's).
         if !back && self.tree.get().get(origin).is_none() {
+            live.frames.queue(rhizo_abi::queues_hold(&live.fs) as i64);
             live.frames.bring(rhizo_abi::files_hold(&live.fs));
         }
         if live.frames.limit() < Quota::NONE.frames() {

@@ -79,11 +79,11 @@ pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         return -EINVAL;
     }
     let before = cx.held();
-    if !cx.store(crate::PIPE_BYTES) {
+    if !cx.store_queue(crate::PIPE_BYTES) {
         return -ENOMEM;
     }
     let made = cx.fs.pipe(flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
-    cx.settle(crate::PIPE_BYTES, before);
+    cx.settle_queue(crate::PIPE_BYTES, before);
     let (r, w) = match made {
         Ok(ends) => ends,
         Err(e) => return err(e),

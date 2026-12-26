@@ -404,11 +404,14 @@ impl Host {
             .filter(|n| n.is_root())
             .map_or(Limits::ZERO, |n| n.limits().reservation());
         // Its old limit is whole already, in use or set aside for it, its
-        // modules and its children; without one, only what it uses is.
-        let used = match self.held_by(id) {
-            Some(used) => used,
-            None => (self.with_live(id, |live| live.frames.used())).unwrap_or(0),
+        // modules and its children; without one, only what it uses is, and
+        // its queues are not until they fill.
+        let (used, queues) = match self.held_by(id) {
+            Some(held) => held,
+            None => (self.with_live(id, |live| (live.frames.used(), live.frames.queues())))
+                .unwrap_or_default(),
         };
+        let used = used - queues.div_ceil(FRAME_SIZE);
         let has = used.max(old.memory / FRAME_SIZE);
         let more = (new.memory / FRAME_SIZE).saturating_sub(has);
         // A root without a memory limit leaves the count of those as it
@@ -589,9 +592,11 @@ impl Host {
         of.map_or(0, |(_, m)| m.limit().saturating_sub(m.used()))
     }
 
-    /// The frames counted for suspended cell `id`.
-    fn held_by(&self, id: u32) -> Option<u64> {
-        self.suspended.iter().find(|s| s.id == id).map(|s| s.frames)
+    /// The frames counted for suspended cell `id`, and the bytes of them
+    /// for its queues.
+    fn held_by(&self, id: u32) -> Option<(u64, u64)> {
+        let s = self.suspended.iter().find(|s| s.id == id)?;
+        Some((s.frames, s.queues))
     }
 
     /// Whether cell `id` waits suspended.
@@ -937,6 +942,7 @@ impl Host {
                 Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
                 None if limit < Quota::NONE.frames() => {
                     let meter = Meter::new(used, u64::MAX);
+                    meter.queue(s.queues as i64);
                     let more = meter.move_limit(limit) + meter.move_budget(budget);
                     self.held_aside.push((id, meter));
                     more

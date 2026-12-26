@@ -43,6 +43,9 @@ pub struct Copies {
     /// How many of `bytes` are the longer block list of a file that is the
     /// cell's own, which it needs for what its memory may hold.
     pub list: u64,
+    /// How many of `bytes` are the longer buffer of a pipe, counted against
+    /// the cell's memory with the pipe.
+    pub queue: u64,
 }
 
 /// The [`LIMITS`] in `shared`, if any wait there.
@@ -283,8 +286,8 @@ impl Tables {
         let grown = if b >= slots { 2 * (b + 1) } else { 0 };
         self.ask(Copies {
             bytes: list(copied + grown),
-            names: 0,
             list: if own { list(grown) } else { 0 },
+            ..Copies::default()
         })
     }
 
@@ -362,6 +365,35 @@ impl Tables {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Room for `n` more bytes in pipe `i`, which the caller has made sure
+    /// [`PIPE_CAP`](io::PIPE_CAP) leaves: its own copy of the pipe, and a
+    /// longer buffer, asked for together.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_pipe(&mut self, i: u32, n: usize) -> Result<()> {
+        let object = self.objects[i as usize].as_ref();
+        let copied = object
+            .filter(|o| Arc::strong_count(o) > 1)
+            .map_or(0, |o| o.size());
+        let io::Object::Pipe { data, .. } = self.object(i) else {
+            return Ok(());
+        };
+        if data.capacity() - data.len() >= n {
+            return Ok(());
+        }
+        let want = io::longer(data, n);
+        self.ask(Copies {
+            bytes: copied + want as u64,
+            queue: want as u64,
+            ..Copies::default()
+        })?;
+        if let io::Object::Pipe { data, .. } = self.object_mut(i) {
+            data.try_reserve_exact(want - data.len())
+                .map_err(|_| Error::NoMemory)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn record(&self, ino: Ino) -> &Arc<Inode> {

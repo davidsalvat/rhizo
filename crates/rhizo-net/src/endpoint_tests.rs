@@ -461,6 +461,32 @@ fn held_endpoints_observe_a_cell() {
     );
 }
 
+/// Standard input with room for this many bytes, and what came.
+struct Taken<'a>(usize, &'a mut Vec<Vec<u8>>);
+
+impl Input for Taken<'_> {
+    fn has_room(&mut self, len: usize) -> bool {
+        len <= self.0
+    }
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        self.0 -= bytes.len();
+        self.1.push(bytes.to_vec());
+        true
+    }
+}
+
+/// The input of a cell that takes none.
+struct NoInput;
+
+impl Input for NoInput {
+    fn has_room(&mut self, _: usize) -> bool {
+        true
+    }
+    fn push(&mut self, _: &[u8]) -> bool {
+        false
+    }
+}
+
 /// The kernel holds an endpoint for a cell's input: what its sender
 /// writes wakes the cell and waits there whole, never making the sender
 /// wait (past the queue's bound it is dropped), until the kernel hands it
@@ -479,16 +505,10 @@ fn held_endpoints_take_input_for_a_cell() {
     net.drain_woken(|k| woken.push(k));
     assert_eq!(woken, [5, 5], "the cell, to take its input");
     let mut got: Vec<Vec<u8>> = Vec::new();
-    net.take_input(5, 8, &mut |m| {
-        got.push(m.to_vec());
-        true
-    });
+    net.take_input(5, &mut Taken(8, &mut got));
     assert_eq!(got, [b"first".to_vec()], "only what fits");
     assert!(net.input_for(5), "the rest waits");
-    net.take_input(5, 64, &mut |m| {
-        got.push(m.to_vec());
-        true
-    });
+    net.take_input(5, &mut Taken(64, &mut got));
     assert_eq!(got[1], b"second");
     assert!(!net.has_input());
     for _ in 0..QUEUE_MESSAGES_MAX + 3 {
@@ -508,10 +528,7 @@ fn held_endpoints_take_input_for_a_cell() {
     net.grant_gone(42);
     assert!(net.input_for(5), "a dropped handle closes nothing");
     let mut late = Vec::new();
-    net.take_input(5, 64, &mut |m| {
-        late.push(m.to_vec());
-        true
-    });
+    net.take_input(5, &mut Taken(64, &mut late));
     assert_eq!(late, [b"last words".to_vec()]);
     assert!(net.has_refunds(), "the channel ended");
     assert_eq!(net.take_refunds(6), 1);
@@ -520,7 +537,7 @@ fn held_endpoints_take_input_for_a_cell() {
     let writer = net.endpoint(c, 2, Rights::SEND).unwrap();
     net.hold(d, 5, 41, false, true).unwrap();
     net.send_message(writer, b"lost", &[]).unwrap();
-    net.take_input(5, 64, &mut |_| false);
+    net.take_input(5, &mut NoInput);
     assert!(!net.has_input());
     assert_eq!(net.send_message(writer, b"m", &[]), Err(Error::Pipe));
 }

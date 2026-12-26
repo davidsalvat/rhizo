@@ -581,9 +581,9 @@ pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         Err(e) => err(e),
         Ok(kind @ (Kind::File | Kind::Dir)) => {
             // A directory's place may go.
-            let before = if kind == Kind::Dir { cx.held() } else { 0 };
+            let before = (kind == Kind::Dir).then(|| cx.held());
             let at = cx.fs.seek(fd as u32, offset as i64, whence);
-            if kind == Kind::Dir {
+            if let Some(before) = before {
                 cx.settle(0, before);
             }
             match at {

@@ -34,7 +34,7 @@ fn key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
 /// A channel the kernel makes for `owner` (a copy, a loaded cell), its
 /// room charged to `frames`; `None` if the budget or the memory refuse it.
 pub(super) fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter) -> Option<u32> {
-    if !frames.charge(rhizo_cap::ROOM) {
+    if !frames.charge_queue(rhizo_cap::ROOM) {
         return None;
     }
     let limited = has_limit(frames);
@@ -46,7 +46,7 @@ pub(super) fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter
     match made {
         Ok(ch) if limited => channels.counted(ch),
         Ok(_) => {}
-        Err(_) => frames.credit(rhizo_cap::ROOM),
+        Err(_) => frames.credit_queue(rhizo_cap::ROOM),
     }
     made.ok()
 }

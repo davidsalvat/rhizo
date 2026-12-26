@@ -111,6 +111,8 @@ use frames::*;
 #[cfg(feature = "ktest")]
 pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
 use gang::*;
+#[cfg(feature = "ktest")]
+pub use handles::input_waits;
 use handles::*;
 pub use host::*;
 pub use image::*;

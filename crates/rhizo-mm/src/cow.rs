@@ -202,6 +202,13 @@ pub trait Frames {
     fn credit(&mut self, bytes: u64) {
         let _ = bytes;
     }
+    /// Of what is counted, `more` bytes more, or fewer, are for queues that
+    /// take them only as they fill: said before [`charge`](Self::charge),
+    /// and after [`credit`](Self::credit).
+    fn queue(&mut self, more: i64) {
+        let _ = more;
+    }
+
     /// Counts `frames` more copied of what whoever these frames are for
     /// shares; returns all it copied (0 if they are not metered).
     fn copied(&mut self, frames: u64) -> u64 {

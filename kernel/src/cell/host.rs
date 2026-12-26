@@ -51,6 +51,8 @@ pub(super) struct Suspended {
     pub(super) frames: u64,
     /// The bytes of kernel memory counted for it, their frames in `frames`.
     pub(super) heap: u64,
+    /// How many of them are for queues (`Meter::queue`).
+    pub(super) queues: u64,
     /// The sockets it holds.
     pub(super) sockets: u32,
     /// Its limits changed since: the snapshot has the old ones.
@@ -866,6 +868,9 @@ impl Host {
         }
         // Shares an end found no memory for.
         if let Some((due, _)) = self.late {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
+        if let Some(due) = super::handles::input_due() {
             wake = Some(wake.map_or(due, |w| w.min(due)));
         }
         // Never past the run's time limit: another CPU's timer may hold the

@@ -187,17 +187,43 @@ pub(crate) fn socket_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     Ok(fd)
 }
 
-/// Whether the kernel has what the card would take for `h` to connect or
-/// send to `to`: set aside for a cell with a memory limit, which counts its
-/// sockets at their full size, and asked of the kernel for one without.
-fn card_room<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+/// Runs `f`, for `h` to connect or send to `to`, holding what the card would
+/// take for it ([`Context::hold_queue`]): `None` if the kernel has it not.
+#[inline(always)]
+fn with_card<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>, R>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
     to: Option<&Addr>,
-) -> bool {
+    f: impl FnOnce(&mut rhizo_net::Net) -> R,
+) -> Option<R> {
     let bytes = cx.net.net().card_bytes(h, to);
-    let holds = cx.holds();
-    bytes == 0 || cx.reserved() || cx.services.can_store(bytes, holds)
+    if bytes != 0 && !cx.hold_queue(bytes) {
+        return None;
+    }
+    let done = f(cx.net.net());
+    if bytes != 0 {
+        cx.services.release();
+    }
+    Some(done)
+}
+
+/// [`Net::send_within`] once more, with the memory a loopback queue needs to
+/// grow held for it: `None` if the kernel has it not.
+#[cold]
+#[inline(never)]
+fn send_growing<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: Handle,
+    bytes: &[u8],
+    dest: Option<&Addr>,
+) -> Option<rhizo_net::Result<usize>> {
+    let more = cx.net.net().take_growth();
+    if more == 0 || !cx.hold_queue(more) {
+        return None;
+    }
+    let sent = cx.net.net().send_within(h, bytes, dest, more);
+    cx.services.release();
+    Some(sent)
 }
 
 /// A descriptor for new socket `h`, released if none is free
@@ -223,11 +249,11 @@ fn try_open_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, 
     flags: u64,
 ) -> i64 {
     let before = cx.held();
-    if !cx.store(rhizo_net::SOCKET_BYTES) {
+    if !cx.store_queue(rhizo_net::SOCKET_BYTES) {
         return -ENOMEM;
     }
     let opened = socket_fd(cx, h, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0);
-    cx.settle(rhizo_net::SOCKET_BYTES, before);
+    cx.settle_queue(rhizo_net::SOCKET_BYTES, before);
     match opened {
         Ok(fd) => fd as i64,
         Err(e) => err(e),
@@ -411,10 +437,13 @@ pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
             }
         };
         let nonblocking = cx.fs.nonblocking(fd as u32).unwrap_or(false);
-        if ty == Type::Stream && !card_room(cx, h, Some(&to)) {
-            return Err(-ENOMEM);
-        }
-        match cx.net.net().connect(h, &to) {
+        let made = match ty {
+            Type::Stream => {
+                with_card(cx, h, Some(&to), |net| net.connect(h, &to)).ok_or(-ENOMEM)?
+            }
+            _ => cx.net.net().connect(h, &to),
+        };
+        match made {
             Ok(()) => {}
             // Through the network card the handshake takes time: a blocking
             // call waits and is made again until it reports the connection
@@ -517,10 +546,16 @@ pub(crate) fn send_bytes<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     if !cx.has_counted(bytes.len() as u64) {
         return -ENOBUFS;
     }
-    if !card_room(cx, h, dest) {
+    let Some(mut sent) = with_card(cx, h, dest, |net| net.send_within(h, bytes, dest, 0)) else {
         return -ENOMEM;
+    };
+    if let Err(NetError::NoMemory) = sent {
+        let Some(again) = send_growing(cx, h, bytes, dest) else {
+            return -ENOBUFS;
+        };
+        sent = again;
     }
-    match cx.net.net().send(h, bytes, dest) {
+    match sent {
         Ok(n) => n as i64,
         Err(NetError::Again) => {
             let nonblocking =
