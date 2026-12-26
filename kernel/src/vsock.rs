@@ -231,6 +231,11 @@ pub fn queued() -> Option<usize> {
     CHANNEL.with(|c| c.as_ref().map_or(Some(0), |c| c.stream.queued()))
 }
 
+/// Bytes that ever left the queue to the host.
+pub fn left() -> u64 {
+    CHANNEL.with(|c| c.as_ref().map_or(0, |c| c.stream.left()))
+}
+
 /// Sends `bytes` (a frame) to the host, or drops them if its connection
 /// ended; `false` if it never made one.
 pub fn write(bytes: &[u8]) -> bool {

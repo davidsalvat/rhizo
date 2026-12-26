@@ -10,6 +10,7 @@
 
 use super::{Body, Error, FRAMES, Outcome, Server, send};
 use crate::cell::{Host, Inbound, Refusal, now_ns};
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,10 +25,53 @@ pub(super) enum Watched {
 }
 
 impl Watched {
-    pub(super) fn has_news(&self, host: &Host, inbound: &Inbound) -> bool {
+    pub(super) fn has_news(&self, host: &Host, inbound: &Inbound, ahead: &mut Ahead) -> bool {
         match *self {
             Self::Output(cell) => host.has_output(cell),
-            Self::Ports(cell) => inbound.is_ready(cell),
+            Self::Ports(cell) => inbound.is_ready(cell) && ahead.room() > 0,
+        }
+    }
+}
+
+/// Most bytes of cells' connections that wait in the queue to the host. All
+/// that waits there goes ahead of a connection's next bytes, and one whose
+/// client read all it had gets a window of 256 KiB per round trip.
+const PORTS_QUEUED: usize = 512 << 10;
+/// Least room there for more of them.
+const PORTS_MIN: usize = 64 << 10;
+
+/// What waits in the queue to the host of cells' connections.
+#[derive(Default)]
+pub(super) struct Ahead {
+    /// Where runs of them end, counted in bytes that ever left the queue,
+    /// and how long each is.
+    runs: VecDeque<(u64, usize)>,
+    bytes: usize,
+}
+
+impl Ahead {
+    /// Room for more, 0 while there is too little.
+    pub(super) fn room(&mut self) -> usize {
+        let left = crate::vsock::left();
+        while let Some(&(end, n)) = self.runs.front()
+            && end <= left
+        {
+            self.bytes -= n;
+            self.runs.pop_front();
+        }
+        match PORTS_QUEUED.saturating_sub(self.bytes) {
+            room if room < PORTS_MIN => 0,
+            room => room,
+        }
+    }
+
+    /// The last `n` bytes queued are such.
+    fn add(&mut self, n: usize) {
+        let end = crate::vsock::left() + crate::vsock::queued().unwrap_or(0) as u64;
+        self.bytes += n;
+        match self.runs.back_mut() {
+            Some(run) if run.1 < super::PART_MIN => *run = (end, run.1 + n),
+            _ => self.runs.push_back((end, n)),
         }
     }
 }
@@ -101,6 +145,7 @@ impl Server {
 /// many they take.
 pub(super) fn send_part(
     inbound: &mut Inbound,
+    ahead: &mut Ahead,
     host: &mut Host,
     cell: u32,
     part: usize,
@@ -110,8 +155,10 @@ pub(super) fn send_part(
     while left > FRAMES
         && let Some((number, piece)) = inbound.next(host, cell, left - FRAMES)
     {
-        left -= FRAMES + piece.data.len();
+        let n = FRAMES + piece.data.len();
+        left -= n;
         send(number, &Message::Bytes(piece));
+        ahead.add(n);
         if now_ns() >= end {
             break;
         }

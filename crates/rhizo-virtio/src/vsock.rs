@@ -130,6 +130,8 @@ pub struct Stream {
     rx: VecDeque<u8>,
     /// Written, not yet sent.
     tx: VecDeque<u8>,
+    /// Bytes that ever left `tx`, sent or dropped with their connection.
+    left: u64,
     /// Payload bytes sent, and read, on this connection (wrapping).
     tx_cnt: u32,
     fwd_cnt: u32,
@@ -151,6 +153,7 @@ impl Stream {
             peer: None,
             rx: VecDeque::new(),
             tx: VecDeque::new(),
+            left: 0,
             tx_cnt: 0,
             fwd_cnt: 0,
             told: 0,
@@ -240,6 +243,12 @@ impl Stream {
         self.tx.len()
     }
 
+    /// Bytes that ever left the queue, so that bytes written now leave it
+    /// once this grows by [`queued`](Self::queued).
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
     /// Whether bytes received wait to be read.
     pub fn has_input(&self) -> bool {
         !self.rx.is_empty()
@@ -290,6 +299,7 @@ impl Stream {
             let n = self.tx.len().min(max).min(self.credit() as usize);
             if n > 0 {
                 out.extend(self.tx.drain(..n));
+                self.left += n as u64;
                 self.tx_cnt = self.tx_cnt.wrapping_add(n as u32);
                 return self.for_peer(op::RW, n as u32);
             }
@@ -362,6 +372,7 @@ impl Stream {
     fn close(&mut self) {
         self.peer = None;
         self.rx.clear();
+        self.left += self.tx.len() as u64;
         self.tx.clear();
     }
 }
@@ -531,6 +542,11 @@ impl Gate {
             Some(_) => Some(self.stream.queued()),
             None => (!self.served).then_some(0),
         }
+    }
+
+    /// Bytes that ever left the queue ([`Stream::left`]).
+    pub fn left(&self) -> u64 {
+        self.stream.left()
     }
 
     /// Queues `bytes` as [`write`](Self::write), or drops them if a
