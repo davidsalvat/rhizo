@@ -1136,8 +1136,12 @@ fn a_cell_past_its_limit_comes_back_whole() {
         let aside = memory::RESERVE.frames() - none;
         assert!(aside == 0 || mode == Resume::Lazy, "{aside}");
     }
+    // The host's files count in its memory: past its limit it is given none.
+    assert!(!host.write_file(cell, b"/go", b""));
+    assert!(host.set_limits(cell, quota(9), 0));
     assert!(host.write_file(cell, b"/go", b""));
     assert!(host.write_file(cell, b"/touch", b""));
+    assert!(host.set_limits(cell, quota(6), 0));
     host.run(|h| h.output(cell).is_some_and(|o| o.ends_with(b"exhausted\n")));
     assert!(host.kill(cell));
 }
