@@ -661,7 +661,11 @@ Format version 24 adds:
   `/proc/self/exe` names, or none. The program may have been removed, or written
   over since it started: the file is then saved as one without a name, with the
   bytes it had, and its blocks are stored once with those of other files that are
-  equal.
+  equal;
+- to each page record, one bit (4 of its flags): the page is of a private file
+  mapping. It is a label, and nothing is allowed, shared or left uncharged by it,
+  as whoever wrote the file chose it. A write-or-execute page may have it too
+  (`mprotect` on such a mapping).
 
 A pending fork is served before a snapshot, and an `execve` in the middle is made
 again (D3, D4), so neither is recorded. The upgrade from version 23 writes no
