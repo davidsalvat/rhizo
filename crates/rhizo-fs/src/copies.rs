@@ -19,7 +19,15 @@ pub struct Fs {
     /// to hold them: the tables take them once its own. All in a word,
     /// moved together with the pointer beside it, as every cell holds one.
     shared: Cell<u64>,
+    /// The program's file while the tables may be shared, as [`LIMITS`]:
+    /// a cell started from files many share copies none of them. [`ROOT`]:
+    /// none waits, and [`NO_PROGRAM`]: the cell has none, whatever the one
+    /// it is a copy of has.
+    pub(crate) program: Ino,
 }
+
+/// See [`Fs::program`].
+pub(crate) const NO_PROGRAM: Ino = Ino::MAX;
 
 /// Its tables are its own.
 const OWN: u64 = 0;
@@ -40,8 +48,10 @@ pub struct Copies {
     /// Bytes of inherited names to count against the cell's memory: those
     /// of the directories it changes, or what is left of all of them.
     pub names: u64,
-    /// How many of `bytes` are the longer block list of a file that is the
-    /// cell's own, which it needs for what its memory may hold.
+    /// How many of `bytes` the room a memory limit leaves may pay for: the
+    /// longer block list of a file that is the cell's own, which it needs
+    /// for what its memory may hold, and what copies of directories take
+    /// beyond their names, 1.1 KB each at most.
     pub list: u64,
 }
 
@@ -58,6 +68,7 @@ impl Clone for Fs {
         Self {
             tables: self.tables.clone(),
             shared: Cell::new(self.shared.get() | COPY),
+            program: self.program,
         }
     }
 }
@@ -72,6 +83,7 @@ impl Fs {
         Self {
             tables: tables.clone(),
             shared: Cell::new(COPY),
+            program: ROOT,
         }
     }
 
@@ -79,6 +91,7 @@ impl Fs {
         Self {
             tables: Arc::new(tables),
             shared: Cell::new(OWN),
+            program: ROOT,
         }
     }
 
@@ -132,7 +145,7 @@ impl Fs {
         let size = self.tables.size();
         let copied = match Arc::strong_count(&self.tables) {
             1 => 0,
-            _ => size,
+            _ => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
     }
@@ -190,6 +203,12 @@ impl Fs {
         t.room = 0;
         if let Some((files, sockets)) = waiting(was) {
             t.set_limits(files, sockets);
+        }
+        if self.program != ROOT {
+            // One its source held, with no name any more, stays counted for
+            // this cell until it ends.
+            t.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
+            self.program = ROOT;
         }
     }
 }
@@ -380,15 +399,15 @@ impl Tables {
             }
             let held = self.record(ino);
             let (bytes, names) = match &held.node {
-                Node::Dir { entries, .. } => {
-                    let names = view::names_of(entries);
-                    (names, names)
-                }
+                Node::Dir { entries, .. } => (view::copy_of(entries), view::names_of(entries)),
                 Node::File(f) => (list(f.blocks.len()), 0),
                 _ => (0, 0),
             };
             if Arc::strong_count(held) > 1 {
                 c.bytes += bytes;
+                if let Node::Dir { .. } = held.node {
+                    c.list += bytes.saturating_sub(names);
+                }
             }
             c.names += names;
         }

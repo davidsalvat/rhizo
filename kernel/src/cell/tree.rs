@@ -356,10 +356,28 @@ impl Host {
         if !whole {
             for copy in copies {
                 self.leave_child(copy);
-                self.discard(copy);
+                Self::discard(copy);
             }
         }
         whole
+    }
+
+    /// Sets aside the memory limit and module budget of copy `id`, just
+    /// entered and without a meter yet, in the step in which its parent
+    /// loses them; its meter takes them over. Returns the limit in bytes.
+    #[cold]
+    #[inline(never)]
+    fn hold_copy(&mut self, id: u32) -> u64 {
+        let tree = self.tree.get();
+        let parent = tree.get(id).map_or(HOST, |n| n.parent());
+        let (own, budget) = tree.own_with_modules(id).unwrap_or((Limits::ZERO, 0));
+        let meter = Meter::new(0, u64::MAX);
+        let more =
+            meter.move_limit(own.memory / FRAME_SIZE) + meter.move_budget(budget / FRAME_SIZE);
+        self.held_aside.push((id, meter));
+        memory::RESERVE.add(more + self.sync_up(parent));
+        self.refresh_reserved();
+        own.memory
     }
 
     /// Whether the kernel can take `n` copies of cell `source`: each copy
@@ -537,7 +555,7 @@ impl Host {
             (cell.pid, cell.domain) = at;
             cell.cpu_ns = 0; // as a fork's
             if entered && limited {
-                self.copies_entered(origin, &mut []); // it has no meter yet
+                cell.quota.memory = self.hold_copy(cell.id);
             }
             return entered;
         }
@@ -586,6 +604,8 @@ impl Host {
     /// The frames set aside for cell `id` while it was suspended.
     pub(super) fn aside(&self, id: u32) -> u64 {
         let of = self.held_aside.iter().find(|h| h.0 == id);
+        // A template's is not its copies'.
+        let of = of.filter(|_| self.is_suspended(id));
         of.map_or(0, |(_, m)| m.limit().saturating_sub(m.used()))
     }
 
@@ -607,8 +627,8 @@ impl Host {
         (cpu_ns, self.take_aside(id).map_or(0, |m| m.end()))
     }
 
-    /// The meter that sets memory aside for cell `id` while it is suspended,
-    /// which nothing does from now on.
+    /// The meter that sets memory aside for cell `id`, suspended, a template
+    /// or a copy being restored, which nothing does from now on.
     #[cold]
     #[inline(never)]
     pub(super) fn take_aside(&mut self, id: u32) -> Option<Meter> {
@@ -623,7 +643,13 @@ impl Host {
     /// [`enter_restored`]: Self::enter_restored
     pub(super) fn leave_restored(&mut self, cell: &Cell, origin: u32) {
         if cell.domain == cell.id || self.tree.get().get(origin).is_some() {
-            let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain)); // a new root or a copy
+            // A new root or a copy.
+            let parent = self.tree.get().get(cell.id).map_or(HOST, |n| n.parent());
+            let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain));
+            if let Some(meter) = self.take_aside(cell.id) {
+                memory::RESERVE.add(self.sync_up(parent) - meter.end() as i64);
+                self.refresh_reserved();
+            }
         } else {
             self.tree_mut(|t| {
                 if t.rekey(cell.id, origin).is_some() {
@@ -814,13 +840,16 @@ impl Host {
                         ending: Ending::Killed,
                         output: Vec::new(),
                         lost: 0,
+                        short: None,
                         cpu_ns: 0,
+                        #[cfg(feature = "ktest")]
                         cpus: 0,
+                        #[cfg(feature = "ktest")]
                         peak: 0,
                         aside: 0,
                     });
-                } else if let Some(ns) = self.remove_template(gone) {
-                    used += ns;
+                } else if let Some((cpu_ns, held)) = self.remove_template(gone) {
+                    (used, aside) = (used + cpu_ns, aside + held);
                 } else if let Some((live, _)) = self.take_to_end(gone) {
                     self.end(live, Ending::Killed);
                 }
@@ -926,16 +955,21 @@ impl Host {
             let q = &mut cell.quota;
             (q.memory, q.cpu_ns, q.sockets) = (own.memory, own.cpu_ns, own.sockets);
         };
-        if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
+        let still = if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             apply(cell);
-            return 0;
-        }
-        if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+            // A root's pages are the host's, also once it is a child.
+            Some((0, n.is_root()))
+        } else if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
-            let (used, limit) = (s.frames, own.memory / FRAME_SIZE);
+            Some((s.frames, false))
+        } else {
+            None
+        };
+        if let Some((used, root_template)) = still {
+            let limit = own.memory / FRAME_SIZE;
             return match self.held_aside.iter().find(|h| h.0 == id) {
                 Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
-                None if limit < Quota::NONE.frames() => {
+                None if limit < Quota::NONE.frames() && !root_template => {
                     let meter = Meter::new(used, u64::MAX);
                     let more = meter.move_limit(limit) + meter.move_budget(budget);
                     self.held_aside.push((id, meter));
@@ -955,7 +989,7 @@ impl Host {
             apply(&mut live.cell);
             let q = live.cell.quota;
             let limited = |frames: u64| frames < Quota::NONE.frames();
-            if let Some(lazy) = &live.demand.lazy
+            if let Some(lazy) = &mut live.demand.lazy
                 && limited(q.frames()) != limited(live.frames.limit())
             {
                 // Its first limit counts the pages not restored yet.
@@ -1461,7 +1495,7 @@ impl Host {
 
     /// Ends cell `id` alone, wherever it is (its children are ended first
     /// by [`kill_tree`](Self::kill_tree)).
-    fn end_node(&mut self, id: u32) {
+    pub(super) fn end_node(&mut self, id: u32) {
         if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
             self.end_suspended(at);
             self.finished.push(Finished {
@@ -1469,8 +1503,11 @@ impl Host {
                 ending: Ending::Killed,
                 output: Vec::new(),
                 lost: 0,
+                short: None,
                 cpu_ns: 0,
+                #[cfg(feature = "ktest")]
                 cpus: 0,
+                #[cfg(feature = "ktest")]
                 peak: 0,
                 aside: 0,
             });

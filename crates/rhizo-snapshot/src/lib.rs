@@ -381,6 +381,10 @@ pub struct Snapshot {
     /// hold clean marks (change `diff-save`), which restore looks for only
     /// then; not encoded, false for one read from bytes.
     tracked: bool,
+    /// The file the cell was started from, by its number in the files
+    /// section, for a resume in this kernel (design D3 of
+    /// `add-bun-workload`); not encoded, `None` for one read from bytes.
+    program: Option<rhizo_fs::Ino>,
 }
 
 impl PartialEq for Snapshot {
@@ -462,6 +466,18 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
 /// The result of a call on a descriptor closed under it.
 const EBADF: u64 = -9i64 as u64;
 
+/// What the words of a thread depend on in its cell.
+#[derive(Clone, Copy)]
+struct Around {
+    machine: Machine,
+    /// It has no other thread.
+    alone: bool,
+    /// It has signal state.
+    signaled: bool,
+    /// The thread whose call is open, 0 for none.
+    open: u32,
+}
+
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again. A
@@ -471,16 +487,22 @@ const EBADF: u64 = -9i64 as u64;
 /// which may replace the descriptor meanwhile, or signal state, as a signal
 /// may end the call, waits on descriptors in the format: whoever restores
 /// it has it make the call again (design D6 of `bound-long-calls`). A call a
-/// sibling ended already is over in it.
+/// sibling ended already is over in it. One cut between two pieces waits the
+/// same way, but for one at its descriptor's own offset, for whose end its
+/// siblings wait (`open`): it is saved as one that computes, with its count.
 fn thread_words<'t>(
     t: &'t Thread,
-    machine: Machine,
-    alone: bool,
-    signaled: bool,
+    around: Around,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
+    let Around {
+        machine,
+        alone,
+        signaled,
+        open,
+    } = around;
     let left = |until: u64| until.saturating_sub(now).max(1);
     let over = matches!(t.wait, Wait::Closed).then_some(match t.done {
         0 => EBADF,
@@ -492,7 +514,10 @@ fn thread_words<'t>(
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
         Wait::Again if !alone || signaled => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Answered if !alone => (3, 0, 0, NO_DEADLINE),
-        Wait::Ready | Wait::Again | Wait::Answered => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Cut if !alone && t.tid != open => (3, 0, 0, NO_DEADLINE),
+        Wait::Ready | Wait::Again | Wait::Answered | Wait::Cut => {
+            (0, 0, 0, kept.map_or(NO_DEADLINE, left))
+        }
         Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
@@ -707,12 +732,16 @@ impl Snapshot {
             cell.quota.files as u64 | (cell.quota.sockets as u64) << 32,
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
-        let alone = cell.threads.len() == 1;
-        let signaled = cell.signals.is_some();
+        let around = Around {
+            machine,
+            alone: cell.threads.len() == 1,
+            signaled: cell.signals.is_some(),
+            open: cell.threads.open,
+        };
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, machine, alone, signaled, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, around, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -771,6 +800,7 @@ impl Snapshot {
             plain_files: false,
             gives: false,
             tracked: cell.tracked,
+            program: files.named_program(),
         }
     }
 
@@ -1136,6 +1166,7 @@ impl Snapshot {
             plain_files: false,
             gives: false,
             tracked: false,
+            program: None,
         };
         let pages = snapshot.page_count();
         // Counts are 32-bit: these products cannot overflow a 64-bit usize.
@@ -1304,20 +1335,24 @@ impl Snapshot {
         self.u32_at(16)
     }
 
-    /// Whether a page record is at address `virt` (records are sorted by
-    /// address).
-    fn has_page(&self, virt: u64) -> bool {
-        let at = |i: usize| u64_at(&self.bytes, self.records() + i * RECORD);
+    /// Index of the first page record at address `virt` or past it (records
+    /// are sorted by address).
+    pub fn first_from(&self, virt: u64) -> usize {
         let (mut lo, mut hi) = (0, self.page_count());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match at(mid).cmp(&virt) {
-                core::cmp::Ordering::Equal => return true,
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
+            match u64_at(&self.bytes, self.records() + mid * RECORD) < virt {
+                true => lo = mid + 1,
+                false => hi = mid,
             }
         }
-        false
+        lo
+    }
+
+    /// Whether a page record is at address `virt`.
+    fn has_page(&self, virt: u64) -> bool {
+        let i = self.first_from(virt);
+        i < self.page_count() && u64_at(&self.bytes, self.records() + i * RECORD) == virt
     }
 
     fn thread_count(&self) -> usize {
@@ -1859,6 +1894,12 @@ impl Snapshot {
     pub fn files(&self) -> Fs {
         // Validated by `from_bytes` or written by `capture`.
         Fs::decode_trusted(self.files_bytes()).unwrap_or_default()
+    }
+
+    /// The file its cell was started from, by its number in
+    /// [`files`](Self::files), if known.
+    pub fn program(&self) -> Option<rhizo_fs::Ino> {
+        self.program
     }
 
     /// Number of pages.
