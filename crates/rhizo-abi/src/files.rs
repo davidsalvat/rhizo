@@ -13,12 +13,12 @@ pub(crate) const AT_EMPTY_PATH: u64 = 0x1000;
 /// Nothing here is a link: it changes nothing.
 pub(crate) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const RENAME_NOREPLACE: u64 = 1;
-const O_ACCMODE: u64 = 3;
-const O_CREAT: u64 = 0x40;
+pub(crate) const O_ACCMODE: u64 = 3;
+pub(crate) const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
-const O_TRUNC: u64 = 0x200;
+pub(crate) const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
-const O_CLOEXEC: u64 = 0x8_0000;
+pub(crate) const O_CLOEXEC: u64 = 0x8_0000;
 const O_NONBLOCK: u64 = 0x800;
 pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
@@ -488,6 +488,12 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
         if name == GENERATION {
             return generation(cx, cell, access, flags);
         }
+        if name == proc::EXE {
+            return proc::exe(cx, flags);
+        }
+        if name == proc::MAPS {
+            return proc::maps(cx, cell, flags);
+        }
         let how = OpenFlags {
             read: access != 1,
             write: access != 0,
@@ -535,7 +541,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
 }
 
 /// `O_PATH`, the same on both architectures.
-const O_PATH: u64 = rhizo_fs::O_PATH_FLAG as u64;
+pub(crate) const O_PATH: u64 = rhizo_fs::O_PATH_FLAG as u64;
 
 /// A descriptor of the entry `name` of grant `g` (its last component the
 /// handle's label), opened with `O_PATH`: `ENXIO` unless it is a cell
@@ -1196,13 +1202,13 @@ pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>
     }
 }
 
-pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> i64 {
     let mut run = || -> Result<i64, i64> {
         let name = path(cx, addr)?;
-        cx.fs.chdir(&name).map_err(err)?;
+        cx.copying(|cx| cx.fs.chdir(&name)).map_err(err)?;
         Ok(0)
     };
     run().unwrap_or_else(|e| e)

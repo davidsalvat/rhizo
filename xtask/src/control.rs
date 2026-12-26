@@ -12,6 +12,7 @@
 //! process reads the VMM's standard output. The secret is kept in memory
 //! only, and its line never reaches the console text.
 
+mod parts;
 mod ports;
 
 use crate::bench::{Metric, summarize};
@@ -3872,6 +3873,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
     no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    parts::transfers_go_in_parts(vmm, accel, kernel).map_err(|why| {
+        Failure::new(
+            "control",
+            "saves and loads go in parts, with cells running between them",
+        )
+        .expected("the operator answered during each, loads refused once their parent ends")
+        .actual(why)
+        .hint("`Server::part` in `kernel/src/control.rs`")
+        .reproduce(reproduce)
+        .into_error()
+    })?;
     ports::share_the_way(vmm, accel, kernel).map_err(|why| {
         Failure::new("control", "connections to cells' ports share the channel")
             .expected("every byte in its place, a third of a loud cell's for another, and replies")
