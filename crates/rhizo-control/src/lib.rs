@@ -66,11 +66,13 @@ use alloc::vec::Vec;
 /// broker, design D2 of `authenticate-broker-link`; 12: all that an
 /// approval grants, and its answer naming it, design D1 and D2 of
 /// `show-whole-approvals`; 13: a rule that opens the deny floor for the cells
-/// that hold it, design D6 of `floor-openings-per-cell`).
-pub const VERSION: u8 = 13;
+/// that hold it, design D6 of `floor-openings-per-cell`; 14: the save right
+/// of a scope, design D5 of `record-saves-in-the-kernel`, and the rights of a
+/// binding, design D3 of `bind-states-the-rights`).
+pub const VERSION: u8 = 14;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 12;
+pub const PREVIOUS: u8 = 13;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -430,10 +432,9 @@ impl Decoder {
     }
 }
 
-/// Appends little-endian fields to a payload, and notes whether one is of
-/// [`VERSION`] alone.
+/// Appends little-endian fields to a payload.
 #[derive(Debug, Default)]
-pub struct Writer(Vec<u8>, bool);
+pub struct Writer(Vec<u8>);
 
 impl Writer {
     fn u8(&mut self, v: u8) -> &mut Self {
@@ -506,7 +507,6 @@ impl Writer {
     }
     fn rules(&mut self, rules: &[Rule]) -> &mut Self {
         self.list(rules, |w, r| {
-            w.1 |= r.opens;
             w.u8(r.proto as u8 | if r.opens { OPENS } else { 0 });
             w.0.extend_from_slice(&r.addr);
             w.u8(r.prefix).u16(r.lo).u16(r.hi);
@@ -645,7 +645,7 @@ impl<'a> Reader<'a> {
     }
     /// A cell's egress policy, which may open the deny floor (version 13).
     fn opening(&mut self) -> Result<Egress, Error> {
-        self.policy(self.1)
+        self.policy(true)
     }
     fn policy(&mut self, may_open: bool) -> Result<Egress, Error> {
         Ok(match self.u8()? {
@@ -940,6 +940,43 @@ pub mod rights {
     pub const STATS: u16 = 1 << 9;
     /// Every right of an accelerator handle.
     pub const ACCEL: u16 = INFER | COMPUTE | STATS;
+
+    /// Each right by its name for people.
+    pub const NAMES: [(&str, u16); 11] = [
+        ("observe", OBSERVE),
+        ("input", INPUT),
+        ("message", MESSAGE),
+        ("control", CONTROL),
+        ("signal", SIGNAL),
+        ("send", SEND),
+        ("receive", RECEIVE),
+        ("carry", CARRY),
+        ("infer", INFER),
+        ("compute", COMPUTE),
+        ("stats", STATS),
+    ];
+
+    /// The names of `bits`, with commas; those without one as a number, and
+    /// `none` for no right.
+    pub fn text(bits: u16) -> alloc::string::String {
+        let mut text = alloc::string::String::new();
+        let mut unnamed = bits;
+        for (name, bit) in NAMES {
+            if bits & bit != 0 {
+                text += if text.is_empty() { "" } else { "," };
+                text += name;
+                unnamed &= !bit;
+            }
+        }
+        if unnamed != 0 {
+            text += if text.is_empty() { "" } else { "," };
+            text += &alloc::format!("{unnamed:#x}");
+        }
+        if text.is_empty() {
+            text += "none";
+        }
+        text
+    }
 }
 
 /// The key of the link between the kernel and its accelerator broker
@@ -1220,9 +1257,12 @@ pub enum Request {
     },
     /// `request` from a client limited to `root`'s subtree (version 4,
     /// `rhizo scope`): the kernel refuses any target outside it, a move
-    /// out of it, and widening. Never nested.
+    /// out of it, and widening. Without `save` it refuses all that sends a
+    /// cell's memory or files to the host (version 14): [`PREVIOUS`]
+    /// cannot say it. Never nested.
     Scoped {
         root: u32,
+        save: bool,
         request: alloc::boxed::Box<Request>,
     },
     /// Stream the cell's output: what it printed so far, then as it prints,
@@ -1322,7 +1362,7 @@ pub enum Request {
         /// cell of this kernel when it is resumed (version 4, `load
         /// --bind`): the only handles a loaded cell holds. Written only
         /// when there are some, so a load without them reads as before.
-        bind: Vec<(Vec<u8>, u32)>,
+        bind: Vec<Bind>,
         /// Accelerator handles the host gives a loaded cell when it is
         /// resumed, each under the label its snapshot's model sessions
         /// were opened under, which they are put back on (version 6,
@@ -1428,6 +1468,24 @@ pub struct Host {
     pub token: u64,
 }
 
+/// The rights a client of `rhizo scope` has beyond its subtree's.
+mod scope {
+    /// It may have a cell's memory and files sent to the host.
+    pub const SAVE: u8 = 1;
+}
+
+/// A label of a loaded snapshot's cell handles, bound to a cell of this
+/// kernel (`load --bind`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bind {
+    pub label: Vec<u8>,
+    pub cell: u32,
+    /// The rights the operator states, of which the handle gets those the
+    /// file also records (version 14, change `bind-states-the-rights`).
+    /// [`PREVIOUS`] cannot say them: read there, `observe`.
+    pub rights: u16,
+}
+
 impl Request {
     /// The `n` copies of `cell`, placed as the defaults say.
     pub fn fork(cell: u32, n: u32) -> Self {
@@ -1446,12 +1504,15 @@ impl Request {
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] for another, and for a rule that
-    /// opens the deny floor in the one before, which cannot say it.
+    /// [`PREVIOUS`]); [`Error::Version`] for another, and for a scope
+    /// without the save right or a binding in the one before, which cannot
+    /// say them.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        if version != VERSION && version != PREVIOUS {
-            return Err(Error::Version);
-        }
+        let current = match version {
+            VERSION => true,
+            PREVIOUS => false,
+            _ => return Err(Error::Version),
+        };
         let mut w = Writer::default();
         let kind = match self {
             Request::Run(run) => {
@@ -1570,9 +1631,12 @@ impl Request {
             } => {
                 w.u64(*size).u8(*template as u8).host(host);
                 w.placement(placement);
+                if !bind.is_empty() && !current {
+                    return Err(Error::Version);
+                }
                 if !bind.is_empty() || !bind_accel.is_empty() {
-                    w.list(bind, |w, (label, cell)| {
-                        w.bytes(label).u32(*cell);
+                    w.list(bind, |w, b| {
+                        w.bytes(&b.label).u32(b.cell).u16(b.rights);
                     });
                 }
                 if !bind_accel.is_empty() {
@@ -1645,10 +1709,20 @@ impl Request {
                 w.u32(*cell);
                 kind::GRANTS
             }
-            Request::Scoped { root, request } => {
+            Request::Scoped {
+                root,
+                save,
+                request,
+            } => {
                 // A nested one is written, and refused when read.
                 let inner = request.encode_as(version, 0)?;
-                w.u32(*root).u8(inner[3]).bytes(&inner[HEADER_LEN..]);
+                w.u32(*root);
+                match (current, save) {
+                    (true, _) => w.u8(if *save { scope::SAVE } else { 0 }),
+                    (false, true) => &mut w,
+                    (false, false) => return Err(Error::Version),
+                };
+                w.u8(inner[3]).bytes(&inner[HEADER_LEN..]);
                 kind::SCOPED
             }
             Request::From { from, request } => {
@@ -1710,9 +1784,6 @@ impl Request {
                 kind::UNWATCH
             }
         };
-        if w.1 && version != VERSION {
-            return Err(Error::Version);
-        }
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
 
@@ -1863,7 +1934,16 @@ impl Request {
                 // when accelerator bindings follow): one encoding each.
                 let bind = match r.0.is_empty() {
                     true => None,
-                    false => Some(r.list(|r| Ok((r.bytes()?, r.u32()?)))?),
+                    false => Some(r.list(|r| {
+                        Ok(Bind {
+                            label: r.bytes()?,
+                            cell: r.u32()?,
+                            rights: match r.1 {
+                                true => r.u16()?,
+                                false => rights::OBSERVE,
+                            },
+                        })
+                    })?),
                 };
                 let bind_accel = match !r.0.is_empty() {
                     true => Some(r.accel_grants()?),
@@ -1875,6 +1955,9 @@ impl Request {
                     (b, _) => b.unwrap_or_default(),
                 };
                 let bind_accel = bind_accel.unwrap_or_default();
+                if bind.iter().any(|b| b.rights & !rights::CELL != 0) {
+                    return Err(Error::Malformed); // unknown rights
+                }
                 Request::Load {
                     size,
                     template,
@@ -1934,6 +2017,14 @@ impl Request {
             kind::GRANTS => Request::Grants(r.u32()?),
             kind::SCOPED if outer => {
                 let root = r.u32()?;
+                let save = match r.1 {
+                    true => match r.u8()? {
+                        0 => false,
+                        scope::SAVE => true,
+                        _ => return Err(Error::Malformed), // unknown rights
+                    },
+                    false => true,
+                };
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload, r.1);
@@ -1941,6 +2032,7 @@ impl Request {
                 inner.end()?;
                 Request::Scoped {
                     root,
+                    save,
                     request: alloc::boxed::Box::new(request),
                 }
             }

@@ -528,7 +528,7 @@ start. The breakdown line SHALL report when that moment came as
 
 #### Scenario: Cells runnable at the start
 - **WHEN** counting starts with a cell that yields 2,000 times, then four cells that sleep 250 ms start
-- **THEN** the yields are not counted, and the four wake-ups and their scheduling are
+- **THEN** the yields are not counted, and the four wake-ups and their scheduling are, with once more for each time one of the four is preempted and queues again
 
 #### Scenario: Counting from the start
 - **WHEN** the same cells run without waiting for that moment

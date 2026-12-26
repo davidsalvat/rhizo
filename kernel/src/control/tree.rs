@@ -613,10 +613,12 @@ impl Server {
     /// `request` from a client limited to host cell `root`'s subtree
     /// (spec `control-plane`, scoped host access): refused unless every
     /// cell it names is in the subtree, it moves nothing out of it, and it
-    /// widens no policy or limit. The kernel checks it, not only the
+    /// widens no policy or limit, and, without `save`, it takes no cell's
+    /// bytes out (design D5 of `record-saves-in-the-kernel`). The kernel
+    /// checks it, not only the
     /// host's server (design D14). The request is audited with its scope,
     /// let through or refused (design D18).
-    pub(super) fn scoped(&mut self, id: u32, root: u32, request: Request) -> Outcome {
+    pub(super) fn scoped(&mut self, id: u32, root: u32, save: bool, request: Request) -> Outcome {
         let top = self.node_of(root)?;
         let (name, target) = super::about(&request);
         // Where a transfer goes, never its token.
@@ -630,7 +632,7 @@ impl Server {
             }
             _ => String::new(),
         };
-        let mut checked = self.within(top, root, &request);
+        let mut checked = self.within(top, root, save, &request);
         if let (
             Ok(None),
             Request::Load {
@@ -662,7 +664,10 @@ impl Server {
                     0,
                     format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
                 );
-                self.execute(id, request)
+                self.scope = Some(root);
+                let outcome = self.execute(id, request);
+                self.scope = None;
+                outcome
             }
             Ok(Some(body)) => Ok(body),
             Err((error, why)) => {
@@ -691,6 +696,7 @@ impl Server {
         &self,
         top: u32,
         root: u32,
+        save: bool,
         request: &Request,
     ) -> Result<Option<Body>, (Error, String)> {
         let out = |what: &str| {
@@ -751,12 +757,13 @@ impl Server {
                     String::from("module policies are the host's to give"),
                 ));
             }
+            Request::Run(_) => {}
             Request::Load { placement, .. } if !placed(self, placement) => {
                 return out("the loaded cell's parent");
             }
             Request::Load { bind, .. } => {
-                if let Some((_, cell)) = bind.iter().find(|(_, c)| !inside(self, *c)) {
-                    return out(&format!("cell {cell}"));
+                if let Some(b) = bind.iter().find(|b| !inside(self, b.cell)) {
+                    return out(&format!("cell {}", b.cell));
                 }
             }
             // The host's server ends its clients' watches, unscoped
@@ -765,9 +772,6 @@ impl Server {
                 return Err((Error::Denied, String::from("unwatch is the host's")));
             }
             Request::Grants(0) => return out("the whole grant table"),
-            Request::Grants(cell) if !inside(self, *cell) => {
-                return out(&format!("cell {cell}"));
-            }
             Request::Fork {
                 cell, placement, ..
             } => {
@@ -786,7 +790,8 @@ impl Server {
                     return out("the copies' place");
                 }
             }
-            Request::Kill(cell)
+            Request::Grants(cell)
+            | Request::Kill(cell)
             | Request::KillTree(cell)
             | Request::Signal { cell, .. }
             | Request::Suspend(cell)
@@ -797,13 +802,27 @@ impl Server {
             | Request::CloseInput(cell)
             | Request::Freeze(cell)
             | Request::WriteFile { cell, .. }
-            | Request::Input { cell, .. }
-            | Request::Save { cell, .. }
+            | Request::Input { cell, .. } => {
+                if !inside(self, *cell) {
+                    return out(&format!("cell {cell}"));
+                }
+            }
+            // Every request whose reply or transfer is a cell's memory or
+            // files: a new one belongs here.
+            Request::Save { cell, .. }
             | Request::SaveTree { cell, .. }
-            | Request::SaveViews { cell, .. }
-                if !inside(self, *cell) =>
-            {
-                return out(&format!("cell {cell}"));
+            | Request::SaveViews { cell, .. } => {
+                if !inside(self, *cell) {
+                    return out(&format!("cell {cell}"));
+                }
+                if !save {
+                    return Err((
+                        Error::Denied,
+                        String::from(
+                            "this scope may not save: its owner starts it with `rhizo scope --save`",
+                        ),
+                    ));
+                }
             }
             Request::Reparent { cell, to, .. } => {
                 if *cell == root || !inside(self, *cell) || *to == 0 || !inside(self, *to) {
@@ -853,7 +872,9 @@ impl Server {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }
-            Request::Stats
+            // Never one inside another: `from` was taken off above.
+            Request::From { .. }
+            | Request::Stats
             | Request::Shutdown
             | Request::Scoped { .. }
             | Request::Floor { .. }
@@ -874,7 +895,6 @@ impl Server {
                     String::from("not for a client scoped to a subtree"),
                 ));
             }
-            _ => {}
         }
         Ok(None)
     }
