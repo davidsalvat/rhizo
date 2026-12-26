@@ -1878,7 +1878,7 @@ struct SmpLine {
     /// `add-cell-hierarchy`).
     parallel_sets_ns: u64,
     /// The 99th percentile of the host's waits for a cell that another CPU
-    /// runs (design D3 of `bound-request-looks`).
+    /// runs (design D4 of `bound-request-looks`).
     host_wait_ns: u64,
 }
 

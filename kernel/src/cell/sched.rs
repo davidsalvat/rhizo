@@ -52,8 +52,9 @@ pub(super) struct Shared {
 /// CPUs running it give it back at their next interrupt, into
 /// [`Shared::claimed`] instead of the scheduler (design D2 of
 /// `host-ops-per-cell`), and the last of them clears this: the host watches
-/// it without the lock, which that CPU needs. Cell identifiers are never
-/// reused, so one word serves every host.
+/// it without the lock, which that CPU needs (design D4 of
+/// `bound-request-looks`). Cell identifiers are never reused, so one word
+/// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
 /// When each CPU took the cell it runs: the start of its slice, charged to
