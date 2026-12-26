@@ -535,6 +535,10 @@ fn main() -> i32 {
         missing();
         return 0;
     }
+    if n == 7 {
+        say_mode();
+    }
+    wait_for(c"/v");
     match arg(1) {
         Some(b"keep") => {
             write_pieces(made(c"/v/kept"), 1, true);

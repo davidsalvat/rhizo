@@ -87,6 +87,8 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
     #[cfg(feature = "cells")]
     rhizo_core::boot::report_cpus(&mut console, cell::init(options.smp, options.clear_buffers));
 
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    cell::shout(format_args!("turn={}", arch::user::turn()));
     #[cfg(feature = "ktest")]
     let status = rhizo_core::ktest::run(
         &mut console,

@@ -11,11 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3]
+        n: [1, 2]
         on: ["firecracker --only ktest-smp", "firecracker --only ktest"]
     env:
       RHIZO_JOBS: "1"
       RHIZO_TURNS: "1"
+      RHIZO_SHARDS: "1"
     steps:
       - id: cpu
         run: |
@@ -36,7 +37,7 @@ jobs:
           while [ $SECONDS -lt $end ]; do
             n=$((n + 1)); from=$SECONDS
             [ $n = 1 ] && limit=600 || limit=150
-            if timeout -k 5 $limit cargo xtask --arch x86_64 test --vmm ${{ matrix.on }} 2>&1 | tee log | grep -a --line-buffered '^cpuid \|begins at\|^look\|^silent\| held$\|zeros=\|seen=\|a mode\|PANIC\|FAILED'; [ ${PIPESTATUS[0]} = 0 ]; then
+            if timeout -k 5 $limit cargo xtask --arch x86_64 test --vmm ${{ matrix.on }} 2>&1 | tee log | grep -a --line-buffered '^cpuid \|begins at\|^look\|^given\|^turn=\|^silent\| held$\|zeros=\|seen=\|a mode\|PANIC\|FAILED'; [ ${PIPESTATUS[0]} = 0 ]; then
               ok=$((ok + 1)); how=passed
             else
               bad=$((bad + 1)); how=failed; tail -c 6000 log

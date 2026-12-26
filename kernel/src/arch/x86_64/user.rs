@@ -439,6 +439,16 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
     // D5 of `contain-speculation`): each case has its own copy of the entry
     // code, and this path is the one from before.
     let needs = NEEDS.load(Ordering::Relaxed);
+    #[cfg(feature = "ktest")]
+    {
+        let last = LAST_CR3[cpu].swap(cr3, Ordering::Relaxed);
+        if flush || last != cr3 {
+            switched(cpu, cr3, tag, flush);
+        }
+        if flush && turn() == 3 {
+            super::cpu::flush_all();
+        }
+    }
     let vector = if needs != 0 {
         enter_with_needs(needs, cpu, cr3, tag, flush, regs)
     } else {
@@ -499,12 +509,44 @@ pub static SWITCHED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "ktest")]
 pub static HELD_BY: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
 
-/// Reads mapped user memory at `virt` as the cell with tables `root` and
-/// tag `tag` sees it from this CPU: through the translations it kept, or
-/// with `flush` none.
+/// What [`as_cell`] drops before it looks.
 #[cfg(feature = "ktest")]
-pub fn read_as_cell(root: u64, tag: u16, flush: bool, virt: u64, out: &mut [u8]) {
-    let keep = if !flush && PCID.load(Ordering::Relaxed) && tag != 0 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Drops {
+    Nothing,
+    Page,
+    Tag,
+}
+
+/// Reads the mapped page at `virt` as the cell with tables `root` and tag
+/// `tag` sees it from this CPU, through the translations it kept but what
+/// `drops` says; with `mark`, writes that at its start afterwards.
+#[cfg(feature = "ktest")]
+pub fn as_cell(
+    root: u64,
+    tag: u16,
+    drops: Drops,
+    virt: u64,
+    out: &mut [u8],
+    mark: Option<[u8; 16]>,
+) {
+    use rhizo_hal::PhysicalMemory;
+    // With KPTI the cell's tables lack the kernel: a root with both halves.
+    static JOINED: AtomicU64 = AtomicU64::new(0);
+    if JOINED.load(Ordering::Relaxed) == 0 {
+        let frame = crate::memory::with_frames(|f| f.alloc()).flatten();
+        JOINED.store(frame.expect("a frame"), Ordering::Relaxed);
+    }
+    let joined = JOINED.load(Ordering::Relaxed);
+    let mut mem = crate::memory::DirectMap;
+    let kernel = crate::memory::kernel_tables().root();
+    for i in 0..512 {
+        let from = if i < 256 { root } else { kernel };
+        let entry = mem.read_u64(from + i * 8);
+        mem.write_u64(joined + i * 8, entry);
+    }
+    let pcid = PCID.load(Ordering::Relaxed);
+    let keep = if drops != Drops::Tag && pcid && tag != 0 {
         NO_FLUSH
     } else {
         0
@@ -512,11 +554,14 @@ pub fn read_as_cell(root: u64, tag: u16, flush: bool, virt: u64, out: &mut [u8])
     let old: u64;
     // SAFETY: reading CR3 has no side effects.
     unsafe { asm!("mov {}, cr3", out(reg) old, options(nomem, nostack, preserves_flags)) };
-    load_cr3(root | tag as u64 | keep);
+    load_cr3(joined | tag as u64 | keep);
     // SAFETY: the caller found the page mapped in these tables, which share
-    // the kernel half; interrupts are masked, and SMAP is lifted (where the
-    // CPU has it) for this copy alone.
+    // the kernel half, and writable if it marks it; interrupts are masked,
+    // and SMAP is lifted (where the CPU has it) for these accesses alone.
     unsafe {
+        if drops == Drops::Page {
+            asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+        }
         let smap = user_guards() & SMAP != 0;
         if smap {
             asm!("stac", options(nostack));
@@ -524,16 +569,14 @@ pub fn read_as_cell(root: u64, tag: u16, flush: bool, virt: u64, out: &mut [u8])
         for (i, b) in out.iter_mut().enumerate() {
             *b = core::ptr::read_volatile((virt + i as u64) as *const u8);
         }
+        for (i, b) in mark.iter().flatten().enumerate() {
+            core::ptr::write_volatile((virt + i as u64) as *mut u8, *b);
+        }
         if smap {
             asm!("clac", options(nostack));
         }
     }
-    let keep = if PCID.load(Ordering::Relaxed) {
-        NO_FLUSH
-    } else {
-        0
-    };
-    load_cr3(old | keep);
+    load_cr3(old | if pcid { NO_FLUSH } else { 0 });
 }
 
 /// System calls of each cell, by identifier modulo 64.
@@ -541,9 +584,15 @@ pub fn read_as_cell(root: u64, tag: u16, flush: bool, virt: u64, out: &mut [u8])
 pub static CALLS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 #[cfg(feature = "ktest")]
-fn switched(cr3: u64, tag: u16, flush: bool) {
+static LAST_CR3: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+#[cfg(feature = "ktest")]
+fn switched(cpu: usize, cr3: u64, tag: u16, flush: bool) {
     let n = SWITCHED.fetch_add(1, Ordering::Relaxed);
-    SWITCHES[n as usize % 256].store(cr3 | (flush as u64) << 62, Ordering::Relaxed);
+    SWITCHES[n as usize % 256].store(
+        cr3 | (flush as u64) << 62 | (cpu as u64) << 56,
+        Ordering::Relaxed,
+    );
     if let Some([now, before]) = HELD_BY.get(tag as usize)
         && now.load(Ordering::Relaxed) != cr3
     {
@@ -557,12 +606,6 @@ fn switched(cr3: u64, tag: u16, flush: bool) {
 fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> bool {
     let other = USER_CR3[cpu].swap(cr3, Ordering::Relaxed) != cr3 || flush;
     if other {
-        #[cfg(feature = "ktest")]
-        switched(cr3, tag, flush);
-        #[cfg(feature = "ktest")]
-        if flush && turn() == 3 {
-            super::cpu::flush_all();
-        }
         // `set_kpti` puts every CPU on the kernel's tables: the first
         // entry after it comes here and points `SYSCALL` at the entry
         // without KPTI.

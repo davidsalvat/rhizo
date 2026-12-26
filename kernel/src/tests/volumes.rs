@@ -433,6 +433,9 @@ fn volumes_wait_for_the_disk_in_order() {
 /// The `probe` of a cell on new volume `name`, with a cell of another domain
 /// that floods volume `theirs` beside it: that one ends a round before each
 /// of the probe's, so it is at work all along.
+/// The stacks of the last probes.
+static LAST_STACKS: crate::sync::Global<Vec<String>> = crate::sync::Global::new(Vec::new());
+
 fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     have(name, FEW);
     let before = memory::RESERVE.frames();
@@ -460,6 +463,11 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
             return;
         }
         looked = true;
+        LAST_STACKS.with(|l| {
+            for line in l.iter() {
+                crate::cell::shout(format_args!("look before {line}"));
+            }
+        });
         let out = String::from_utf8_lossy(out).into_owned();
         crate::cell::shout(format_args!("{out}"));
         let at = ["back=", "const="].map(|key| {
@@ -484,6 +492,11 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
             held(h);
             if !told && crate::cell::now_ns() - from > 2_000_000_000 {
                 told = true;
+                LAST_STACKS.with(|l| {
+                    for line in l.iter() {
+                        crate::cell::shout(format_args!("look before {line}"));
+                    }
+                });
                 crate::cell::shout(format_args!("silent {:?}", h.output(probe)));
                 if let Some(flood) = flood {
                     h.look(flood, &[], false);
@@ -509,6 +522,14 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         // Past the `ready` just seen: it may print the next before the host
         // looks again.
         let shown = said(&mut host, probe);
+        // Whose each frame was: printed only at an event.
+        let frames = host.stack_frames(probe);
+        LAST_STACKS.with(|l| {
+            l.push(frames);
+            if l.len() > 6 {
+                l.remove(0);
+            }
+        });
         assert!(host.write_file(probe, go, b""));
         run_until(&mut host, |h| {
             held(h);

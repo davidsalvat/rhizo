@@ -202,7 +202,15 @@ impl super::Host {
                 let mut seen = alloc::vec![0u8; FRAME_SIZE as usize];
                 let mut held = alloc::vec![0u8; FRAME_SIZE as usize];
                 // As they are, then the tag flushed, then everything.
-                for pass in ["kept", "tag", "all"] {
+                use rhizo_hal::PhysicalMemory;
+                use user::Drops;
+                // As they are, then with more and more dropped.
+                for pass in ["kept", "page", "tag", "all"] {
+                    let drops = match pass {
+                        "page" => Drops::Page,
+                        "tag" => Drops::Tag,
+                        _ => Drops::Nothing,
+                    };
                     if pass == "all" {
                         crate::arch::cpu::flush_all();
                     }
@@ -214,22 +222,29 @@ impl super::Host {
                         };
                         pages += 1;
                         let (root, tag) = (live.cell.root, live.tag);
-                        user::read_as_cell(root, tag, pass == "tag", virt, &mut seen);
-                        rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, t.phys, &mut held);
+                        user::as_cell(root, tag, drops, virt, &mut seen, None);
+                        DirectMap.read_bytes(t.phys, &mut held);
                         if let Some(i) = seen.iter().zip(&held).position(|(a, b)| a != b) {
                             differ += 1;
                             let i = i & !15;
-                            out += &alloc::format!(
-                                " DIFFERS {virt:#x}->{:#x} at {i:#x}: sees {:x?} holds {:x?}",
+                            shout(format_args!(
+                                "look {pass} DIFFERS {virt:#x}->{:#x} at {i:#x}: sees {:x?} holds {:x?}",
                                 t.phys,
                                 &seen[i..i + 16],
                                 &held[i..i + 16]
-                            );
+                            ));
+                            find(&seen, "the page it sees");
+                            if pass == "kept" && t.flags.is_writable() {
+                                let mark = *b"rhizo-mark-page!";
+                                user::as_cell(root, tag, drops, virt, &mut seen, Some(mark));
+                                user::as_cell(root, tag, drops, virt, &mut seen, None);
+                                shout(format_args!("look marked: sees {:x?}", &seen[..16]));
+                                find(&seen, "the page marked");
+                            }
                         }
-                        let sum = held
-                            .iter()
-                            .fold(0u32, |s, &b| s.wrapping_mul(31).wrapping_add(b.into()));
-                        out += &alloc::format!(" [{virt:#x} {:#x} {sum:x}]", t.phys);
+                        if pass == "kept" {
+                            out += &alloc::format!(" [{virt:#x} {:#x}]", t.phys);
+                        }
                     }
                     out += &alloc::format!(" {pass}: pages={pages} differ={differ};");
                 }
@@ -251,6 +266,41 @@ impl super::Host {
             out
         });
         crate::cell::shout(format_args!("{}", said.unwrap_or_default()));
+    }
+}
+
+/// Prints which frames hold the bytes of `page`.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+fn find(page: &[u8], what: &str) {
+    let mut found = 0;
+    let mut held = alloc::vec![0u8; FRAME_SIZE as usize];
+    for at in (0x10_0000..180 << 20).step_by(4096) {
+        rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, at, &mut held);
+        if held == page {
+            let used = memory::with_frames(|f| f.is_allocated(at));
+            shout(format_args!("look {what} is {at:#x} used={used:?}"));
+            found += 1;
+        }
+    }
+    shout(format_args!("look {what}: {found} frames"));
+}
+
+/// The frames of the stack of each cell looked at so, to tell whose a
+/// frame was.
+#[cfg(feature = "ktest")]
+impl super::Host {
+    pub fn stack_frames(&mut self, id: u32) -> alloc::string::String {
+        self.with_live(id, |live| {
+            let pt = PageTable::<Format>::from_root(live.cell.root);
+            let mut out = alloc::format!("cell {id} root {:#x} tag {}:", live.cell.root, live.tag);
+            for virt in (0x7fff_fffd_f000..0x7fff_ffff_f000u64).step_by(4096) {
+                if let Some(t) = pt.translate(&DirectMap, virt) {
+                    out += &alloc::format!(" {virt:x}={:x}", t.phys);
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
     }
 }
 
