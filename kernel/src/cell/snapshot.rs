@@ -157,8 +157,10 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
-            // Its tables are counted as they come back.
-            heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
+            // Its tables are counted as they come back, and what it copied
+            // while others held the old ones is all its own then.
+            heap: (live.frames.heap())
+                .saturating_sub(parked + live.fs.own_bytes() + live.fs.lent()),
             sockets: live.fs.sockets_held(),
             resized: false,
         });

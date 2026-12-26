@@ -209,8 +209,8 @@ fn takes(f: impl FnOnce()) -> (i64, i64) {
 /// What a change to an inherited directory asks for covers what the change
 /// takes, from an empty directory up, whatever its names. And a cell with a
 /// memory limit asks the machine for none of it: its names count for it, and
-/// what a few names do not pay for, less than 1.1 KB, the room its limit
-/// leaves does.
+/// so does what a few names do not pay for, less than 1.1 KB, while others
+/// hold the old directory.
 #[test]
 fn a_small_directorys_copy_is_paid_by_the_cell() {
     const MARGIN: u64 = 1100;
@@ -239,8 +239,8 @@ fn a_small_directorys_copy_is_paid_by_the_cell() {
                     let what = format!("{what}, {left} of {made} names of {len}");
                     assert_eq!(change(&mut copy), Err(Error::NoMemory), "{what}");
                     let asked = copy.copies();
-                    assert_eq!(asked.bytes.saturating_sub(asked.names + asked.list), 0);
-                    assert!(asked.list <= MARGIN, "{what}: {asked:?}");
+                    assert_eq!(asked.bytes.saturating_sub(asked.names + asked.lent), 0);
+                    assert!(asked.lent <= MARGIN, "{what}: {asked:?}");
                     copy.grant();
                     let (took, _) = takes(|| change(&mut copy).unwrap());
                     let new = copy.charged().saturating_sub(before);
@@ -250,6 +250,58 @@ fn a_small_directorys_copy_is_paid_by_the_cell() {
             }
         }
     }
+}
+
+/// What a cell with a memory limit counts covers what its changes take while
+/// a copy of it holds what it had: a thousand directories, a long file, its
+/// tables. It counts no more once the copy is gone, and a change that then
+/// fails counts nothing.
+#[test]
+fn what_a_cell_lends_covers_what_it_took() {
+    const DIRS: usize = 1000;
+    let mut fs = Fs::new();
+    for i in 0..DIRS {
+        fs.mkdir(None, format!("/{i}").as_bytes()).unwrap();
+    }
+    fs.put_file(b"/long", &vec![1; 1000 * BLOCK]).unwrap();
+    let mut lent = 0;
+    let (_, took) = takes(|| {
+        let copy = fs.clone();
+        fs.own_lent(fs.own_copies().lent);
+        for i in 0..=DIRS {
+            let dir = if i < DIRS {
+                format!("/{i}")
+            } else {
+                String::new()
+            };
+            let change = |fs: &mut Fs| fs.unlink(None, format!("{dir}/none").as_bytes(), false);
+            let add = |fs: &mut Fs| match i {
+                DIRS => fs.unlink(None, b"/long", false),
+                _ => fs.write_file(format!("/{i}/x").as_bytes(), b""),
+            };
+            assert!(change(&mut fs).is_err(), "{i}");
+            assert_eq!(add(&mut fs), Err(Error::NoMemory), "{i}");
+            let asked = fs.copies();
+            assert_eq!(asked.names, 0, "a source's names count already");
+            let before = fs.lent();
+            for op in [&change as &dyn Fn(&mut Fs) -> Result<()>, &add] {
+                fs.grant();
+                fs.lend(asked.lent);
+                let done = op(&mut fs);
+                fs.end_grant();
+                let back = fs.end_lend();
+                let now = fs.lent() - before;
+                assert_eq!(now + back, asked.lent, "{i}");
+                assert_eq!(now > 0, done.is_ok(), "{i}");
+            }
+        }
+        lent = fs.lent() as i64;
+        assert_eq!(fs.lent_back(), 0, "the copy holds all of it");
+        std::mem::forget(copy);
+    });
+    let names = DIRS as i64 * 257;
+    assert!(took <= lent + names, "{took} of {lent} and {names}");
+    assert!(lent <= 3 * took, "{lent} for {took}");
 }
 
 /// A volume's lock is let go between what a change asks for and its next
