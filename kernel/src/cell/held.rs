@@ -431,8 +431,8 @@ impl Host {
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
     /// stay as they were, the signals held for them now in them. `None` if a
-    /// member's parent is no member (the root's excepted), or without
-    /// memory for those signals or for the links and messages.
+    /// member's parent is no member (the root's excepted), or if
+    /// memory cannot hold it.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -451,6 +451,11 @@ impl Host {
             if !self.record_signals(snapshot, *id) {
                 return None;
             }
+        }
+        // Every member's export, and the bundle made of them.
+        let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+        if !cells_may_take(2 * held) {
+            return None;
         }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
         self.with_handles(|net, _, grants| {

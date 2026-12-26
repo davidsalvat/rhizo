@@ -732,18 +732,14 @@ fn a_bundle_keeps_its_channels() {
     until_printed(&mut host, child, "accepted\n");
     let mut members = host.suspend_tree(parent, Actor::Host).expect("suspended");
     assert_eq!(members.len(), 2);
-    let bytes = host.bundle(&mut members).expect("a bundle");
-    // Members read from their files hold their pages, and grow by the
-    // channel: without memory for that the bundle is refused.
-    let mut alone: Vec<(u32, Snapshot)> = members
-        .iter()
-        .map(|(id, s)| (*id, cpu::reloaded(s)))
-        .collect();
-    let half = alone[0].1.held_bytes() as usize / 2 / FRAME_SIZE as usize;
-    let refused = short_of_frames(half, || host.bundle(&mut alone));
-    assert!(refused.is_none(), "no room for the channel");
-    assert!(host.bundle(&mut alone).is_some(), "with room");
-    drop(alone);
+    // With room above the kernel's reserve for one copy of its members, not
+    // for their exports and the bundle at once, it is refused.
+    let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap();
+    let room = kept as usize + held as usize * 3 / 2 / FRAME_SIZE as usize;
+    let refused = short_of_frames(room, || host.bundle(&mut members));
+    assert!(refused.is_none(), "no room for both");
+    let bytes = host.bundle(&mut members).expect("a bundle, with room");
     // The same subtree with a child claiming more than its parent holds.
     members[1].1.set_tree(&Spec {
         limits: Limits {
