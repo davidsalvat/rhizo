@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    fn pt(&self) -> PageTable<Aarch64> {
+    pub(crate) fn pt(&self) -> PageTable<Aarch64> {
         PageTable::from_root(self.cell.root)
     }
 
@@ -2536,6 +2536,21 @@ const MADVISE: u64 = 233;
 const MADV_WIPEONFORK: u64 = 18;
 const MADV_KEEPONFORK: u64 = 19;
 
+/// Nothing is ever mapped below a cell's first address, and `madvise` says
+/// so whatever the advice (change `add-bun-workload`); it still takes advice
+/// on the addresses a cell may map.
+#[test]
+fn madvise_tells_that_the_lowest_pages_are_unmapped() {
+    const MADV_NORMAL: u64 = 0;
+    let mut w = World::new(Arch::Aarch64);
+    for (at, len) in [(0, 4096), (0x3000, 4096), (0, USER_START + 4096)] {
+        let r = w.call(MADVISE, &[at, len, MADV_NORMAL]).0;
+        assert_eq!(r, -ENOMEM, "{at:#x}");
+    }
+    assert_eq!(w.call(MADVISE, &[USER_START, 4096, MADV_NORMAL]).0, 0);
+    assert_eq!(w.call(MADVISE, &[0, 0, MADV_NORMAL]).0, 0, "no pages");
+}
+
 /// `MADV_WIPEONFORK` marks mapped memory and `MADV_KEEPONFORK` unmarks it
 /// (design D22 of `add-cell-hierarchy`); `munmap` and `MAP_FIXED` take
 /// their part out, `mprotect` keeps it. Addresses not mapped are refused
@@ -2805,7 +2820,7 @@ fn places_in_directories_are_metered() {
     assert_eq!(w.frames.kernel, held);
     assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
     assert_eq!(w.frames.kernel, start);
-    assert_eq!(part(&mut w, 512), 120);
+    assert_eq!(part(&mut w, 512), 144, "and dev");
     assert_eq!(w.call(CLOSE, &[dir]).0, 0);
     assert_eq!(w.frames.kernel, start, "given back");
 }

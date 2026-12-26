@@ -89,9 +89,12 @@ impl Place<'_> {
 const GENERATION: &[u8] = b"generation";
 
 impl Tables {
-    /// Whether directory `dir` is kept by the kernel: `/run/rhizo`, or one
-    /// of its subdirectories (only the kernel makes them).
+    /// Whether directory `dir` is kept by the kernel: `/dev`, `/run/rhizo`,
+    /// or one of its subdirectories (only the kernel makes them).
     pub(crate) fn kept_dir(&self, dir: Ino) -> bool {
+        if dir == dev::DEV {
+            return true;
+        }
         let Some(rhizo) = self.rhizo else {
             return false;
         };

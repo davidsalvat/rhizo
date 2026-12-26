@@ -34,7 +34,9 @@ use rhizo_mm::paging::{PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 use rhizo_net::Net;
 use rhizo_prof::Part;
-use rhizo_sched::{Fair, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool};
+use rhizo_sched::{
+    Fair, GAP_NS, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool, slice_start,
+};
 use rhizo_snapshot::{Data, Snapshot};
 
 mod accel;
@@ -116,6 +118,8 @@ pub use host::*;
 pub use image::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use inbound::{Inbound, Refusal};
+#[cfg(feature = "control")]
+pub use live::Short;
 use live::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use pace::{frame_waits, read_frames};
@@ -317,6 +321,8 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         net.set_boot(Counter.cycles());
         let word = |i: usize| u64::from_le_bytes(secret[i..i + 8].try_into().unwrap_or_default());
         net.set_secret([word(0), word(8)]);
+        net.channels_mut()
+            .set_memory(sockets::queue_may_take, crate::memory::release_within);
         crate::wire::init(net, now_ns(), u64::from_le_bytes(seed));
     });
     crate::balloon::init();

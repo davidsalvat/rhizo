@@ -1664,6 +1664,63 @@ mod tests {
         assert_eq!(w.services.random, 2 * LONG, "every byte its own");
     }
 
+    /// Spec `linux-abi`, "Device files": a long read of a device gives up the
+    /// CPU as `getrandom` does, a copy's bytes are its own, and a descriptor
+    /// closed under it ends it with the bytes it gave.
+    #[test]
+    fn signals_a_long_read_of_a_device_is_cut() {
+        for path in [&b"/dev/urandom"[..], b"/dev/zero"] {
+            let (mut w, me, other) = long_call(SIGUSR1);
+            let flags = rhizo_fs::OpenFlags {
+                read: true,
+                ..Default::default()
+            };
+            let fd = u64::from(w.fs.open(None, path, flags, 0).unwrap());
+            let read = |w: &mut World| {
+                w.cell.regs_mut().pc += 4;
+                w.call(63 /* read */, &[fd, BUFFER, LONG])
+            };
+            let pc = w.cell.regs().pc;
+            for _ in 0..4 {
+                assert_eq!(read(&mut w).1, Outcome::Yield);
+                assert_eq!(w.cell.regs().pc, pc, "back at its call");
+            }
+            assert_eq!(read(&mut w).0, LONG as i64);
+            let given = if path == b"/dev/zero" { 0 } else { LONG };
+            assert_eq!(w.services.random, given);
+            // A copy in the middle starts again.
+            assert_eq!(read(&mut w).1, Outcome::Yield);
+            w.abi = crate::Abi::new(Arch::Aarch64);
+            w.services.random = 0;
+            w.services.wanted = false;
+            assert_eq!(read(&mut w).0, LONG as i64);
+            assert_eq!(w.services.random, given, "every byte its own");
+            // `readv` may end short.
+            w.services.wanted = true;
+            let iov = [BUFFER, LONG].map(u64::to_le_bytes).concat();
+            w.poke(DATA, &iov);
+            assert_eq!(w.call(65 /* readv */, &[fd, DATA, 1]).0, 16 * 1024);
+            // Of many small buffers too, and it leaves no count, with which a
+            // copy would go on after bytes its source has.
+            let small: Vec<u8> = (0..1024u64)
+                .flat_map(|i| [BUFFER + i * 100, 100].map(u64::to_le_bytes).concat())
+                .collect();
+            w.poke(BUFFER + LONG - 16 * 1024, &small);
+            let (n, out) = w.call(65 /* readv */, &[fd, BUFFER + LONG - 16 * 1024, 1024]);
+            assert!(
+                out == Outcome::Resume && n < 20 * 1024,
+                "{n} bytes in one go"
+            );
+            assert_eq!(w.cell.threads.current().done, 0);
+            // Closed by another thread between two pieces.
+            assert_eq!(read(&mut w).1, Outcome::Yield);
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(57 /* close */, &[fd]).0, 0);
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(read(&mut w).0, 16 * 1024, "the bytes given");
+        }
+    }
+
     /// Another thread unmaps the buffer between two pieces.
     #[test]
     fn signals_a_cut_call_loses_its_buffer() {
@@ -1727,6 +1784,30 @@ mod tests {
         assert_eq!(waiting(&w, me), (Wait::Ready, BUFFER as i64, pc));
         w.services.wanted = false;
         assert_eq!(piece(&mut w).0, LONG as i64);
+    }
+
+    /// A `munmap` cut half way: a signal for its thread waits for its end,
+    /// also when the kernel goes on with it and not the thread.
+    #[test]
+    fn signals_and_a_cut_unmapping() {
+        const RANGE: u64 = 0x4000_0000;
+        let unmap = |w: &mut World| {
+            w.cell.regs_mut().pc += 4;
+            w.call(215, &[RANGE, 6 << 20])
+        };
+        let (mut w, me, _) = long_call(SIGUSR1);
+        w.map(RANGE, 6 << 20, PageFlags::USER | PageFlags::NO_EXECUTE);
+        assert_eq!(unmap(&mut w).1, Outcome::Yield);
+        assert_eq!(w.cell.threads.open, me);
+        // Not from a thread of the cell, which would wait: from the host.
+        let signals = w.cell.signals.as_deref_mut().unwrap();
+        assert!(signals.post(SIGUSR1, me, Info::default()).is_ok());
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        w.abi.go_on(&mut w.cell);
+        assert_eq!(w.call(215, &[RANGE, 6 << 20]).1, Outcome::Yield);
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        assert_eq!(unmap(&mut w), (0, Outcome::Signal));
+        assert_eq!(w.deliver(), Delivered::Handler);
     }
 
     /// A count that no call left, as a forged snapshot has it, moves no

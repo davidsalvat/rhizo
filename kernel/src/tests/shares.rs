@@ -16,8 +16,13 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
+    ktest_case!(short_slices_are_charged_whole),
+    ktest_case!(what_comes_before_a_slice_weighs_little),
     ktest_case!(timers_no_thread_runs_for_are_charged),
     ktest_case!(an_ended_cell_is_charged),
+    ktest_case!(a_count_is_the_time_cells_ran),
+    ktest_case!(a_count_adds_the_cpus_of_a_cell),
+    ktest_case!(a_count_sees_what_the_kernel_does_for_a_cell),
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
     ktest_case!(exclusive_sets_hold, 25),
@@ -178,13 +183,18 @@ fn a_cell_run_to_its_pause_is_charged_once() {
     };
     let (held, other) = (root(&[b"ms", b"60"]), root(&[]));
     let charged = |host: &mut Host, id| host.charged_ns(id).expect("shared by weight");
+    // Its first slice may count from `GAP_NS` before it is taken: not from
+    // before `t0`.
     let t0 = now_ns();
+    while now_ns() < t0 + rhizo_sched::GAP_NS {}
     host.run_to_pause(held, b"spinning", Pause::Waits)
         .expect("asleep after 60 ms");
     let elapsed = now_ns() - t0;
     let (used, before) = (charged(&mut host, held), charged(&mut host, other));
     assert!(used >= 2 * SLICE_NS, "it ran for {used} ns: several slices");
-    assert!(used <= elapsed, "charged {used} ns in {elapsed} ns");
+    // Both cells': the other had whole slices before the first printed.
+    let all = used + before;
+    assert!(all <= elapsed, "charged {all} ns in {elapsed} ns");
     host.step();
     assert!(charged(&mut host, other) > before, "the other cell runs");
     for id in [held, other] {
@@ -286,6 +296,76 @@ pub(super) fn capped_gang(looks_hold: fn(u64, u64)) {
     }
 }
 
+/// Spec `isolation`, "Slices as short as they come": a cell with one thread
+/// in `pause` and an ignored `SIGALRM` every microsecond, whose slices are
+/// one look at its timer. Its quota counts what the scheduler charges it.
+fn short_slices_are_charged_whole() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 16 * MIB,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 1), "limits of {root}");
+    let storm = spawn(&mut host, "signals", &[b"timer-storm", b"0"]);
+    let spec = child(8, 1 << 60, 0, u32::MAX);
+    host.adopt(storm, root, spec, Actor::Host).expect("placed");
+    host.run(|h| h.output(storm) == Some(b"storming\n"));
+    let counts = |host: &mut Host| {
+        let charged = host.charged_ns(root).expect("shared by weight");
+        (cpu_of(host, &[storm]), charged)
+    };
+    let before = counts(&mut host);
+    host.run_until(now_ns() + 500_000_000, |_| false);
+    let after = counts(&mut host);
+    let (used, charged) = (after.0 - before.0, after.1 - before.1);
+    assert!(charged > 0, "it ran");
+    let least = charged / 100 * 99;
+    assert!(used >= least, "{used} ns of {charged} ns counted");
+    for id in [storm, root] {
+        assert!(host.kill(id));
+    }
+}
+
+/// Spec `isolation`, "Beside slices as short as they come": whatever comes
+/// before a slice on its CPU, the filing of a neighbour whose slices are as
+/// short as they come or a millisecond of the host's work, counts at most
+/// `GAP_NS` against the quota of the cell that runs next.
+fn what_comes_before_a_slice_weighs_little() {
+    let mut host = Host::new();
+    let cells = [("spin", &[][..]), ("signals", &[&b"timer-storm"[..], b"0"])];
+    let cells = cells.map(|(name, args)| {
+        let id = spawn(&mut host, name, args);
+        let quota = Quota {
+            cpu_ns: 1 << 60,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_quota(id, quota));
+        id
+    });
+    host.run(|h| h.output(cells[1]) == Some(b"storming\n"));
+    let mut ran = [0; 2];
+    for _ in 0..40 {
+        let from = now_ns();
+        while now_ns() < from + 1_000_000 {}
+        let before = cells.map(|c| cpu_of(&mut host, &[c]));
+        let start = now_ns();
+        host.step();
+        let most = now_ns() - start + rhizo_sched::GAP_NS;
+        let after = cells.map(|c| cpu_of(&mut host, &[c]));
+        for i in 0..2 {
+            let used = after[i] - before[i];
+            assert!(used <= most, "{used} ns counted, {most} ns at most");
+            ran[i] += u32::from(used > 0);
+        }
+    }
+    assert!(ran.iter().all(|&n| n > 5), "both ran: {ran:?}");
+    for id in cells {
+        assert!(host.kill(id));
+    }
+}
+
 /// Spec `isolation`, "A timer no thread runs for": every thread in `pause`,
 /// two or many, and an ignored `SIGALRM` every microsecond, so all the
 /// cell's CPU time is the kernel's. The scheduler counts it from when a CPU
@@ -324,6 +404,89 @@ fn timers_no_thread_runs_for_are_charged() {
         for id in [storm, root] {
             assert!(host.kill(id));
         }
+    }
+}
+
+/// Spec `scheduling`, "CPU time counted on request": two spinning roots, scheduled round robin,
+/// count the time one CPU gave them, within 5 %, the first slice from
+/// `GAP_NS` before it at most; a copy of one starts at nothing, and one that
+/// ended has no count.
+fn a_count_is_the_time_cells_ran() {
+    let mut host = Host::new();
+    let cells = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
+    let t0 = now_ns();
+    for id in cells {
+        assert_eq!(host.count_cpu(id), None, "the first question");
+    }
+    while now_ns() - t0 < 1_000_000_000 {
+        host.step();
+    }
+    let counted: u64 = cells
+        .map(|id| host.count_cpu(id).expect("counted").ns)
+        .iter()
+        .sum();
+    let passed = now_ns() - t0;
+    assert!(
+        counted <= passed + rhizo_sched::GAP_NS && counted >= passed / 100 * 95,
+        "{counted} ns counted of {passed}"
+    );
+    let copy = host.fork(cells[0], 1).expect("a copy")[0];
+    assert_eq!(host.count_cpu(copy), None, "a copy starts at nothing");
+    for id in [copy, cells[0], cells[1]] {
+        assert!(host.kill(id));
+        assert_eq!(host.count_cpu(id), None, "{id} ended");
+    }
+}
+
+/// Spec `scheduling`, "CPU time counted on request": a cell with a thread spinning on each of
+/// two CPUs counts both. As a thread moves to another CPU, the one it leaves
+/// is still in the cell and counts too.
+fn a_count_adds_the_cpus_of_a_cell() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let id = spawn(&mut host, "threads", &[b"spin", b"2"]);
+    host.run_until(now_ns() + 50_000_000, |_| false); // both threads run
+    assert_eq!(host.count_cpu(id), None);
+    let t0 = now_ns();
+    host.run_until(t0 + 1_000_000_000, |_| false);
+    let counted = host.count_cpu(id).expect("counted").ns;
+    let passed = now_ns() - t0;
+    assert!(
+        counted >= passed / 2 * 3 && counted <= passed * crate::smp::count() as u64,
+        "{counted} ns counted in {passed}"
+    );
+    assert!(host.kill(id));
+}
+
+/// Spec `scheduling`, "CPU time counted on request": a cell without a CPU time limit, whose
+/// time is all the kernel's (`timers_no_thread_runs_for_are_charged`),
+/// counts nine tenths at least of what its domain is charged.
+fn a_count_sees_what_the_kernel_does_for_a_cell() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 20 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert_eq!(quota.cpu_ns, u64::MAX, "no limit");
+    assert!(host.set_limits(root, quota, 1), "limits of {root}");
+    let storm = spawn(&mut host, "signals", &[b"timer-storm", b"1"]);
+    let spec = child(8, u64::MAX, 0, u32::MAX);
+    host.adopt(storm, root, spec, Actor::Host).expect("placed");
+    host.run(|h| h.output(storm) == Some(b"storming\n"));
+    assert_eq!(host.count_cpu(storm), None);
+    let before = host.charged_ns(root).expect("shared by weight");
+    host.run_until(now_ns() + 1_000_000_000, |_| false);
+    let counted = host.count_cpu(storm).expect("counted").ns;
+    let charged = host.charged_ns(root).expect("shared by weight") - before;
+    assert!(
+        charged > 0 && counted >= charged / 10 * 9 && counted <= charged,
+        "{counted} ns counted of {charged} charged"
+    );
+    for id in [storm, root] {
+        assert!(host.kill(id));
     }
 }
 
