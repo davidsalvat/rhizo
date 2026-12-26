@@ -3,13 +3,20 @@
 ### Requirement: Bus locks of cells
 On an x86_64 CPU that can report them, each operation of a cell that locks
 the bus SHALL trap to the kernel once, on every CPU, and the cell SHALL go on
-as if it had not. The time of the trap SHALL count as the cell's. No cell
+as if it had not, after a rest of 1 ms. The threads of a cell SHALL rest one
+after the other. The time of the trap SHALL count as the cell's; the rest is
+no CPU time. No signal SHALL end the rest, and the other threads SHALL run
+meanwhile. No cell
 SHALL be able to turn this off. A debug exception for any other reason SHALL
 have the effect it has without this.
 
 #### Scenario: A cell that locks the bus
 - **WHEN** two threads of a cell each make 40 atomic additions across two cache lines, on a CPU that reports bus locks
 - **THEN** the kernel takes 80 traps, and the cell ends as on any other CPU
+
+#### Scenario: A few of them
+- **WHEN** a cell computes and locks the bus 8 times on the way, beside another cell that computes
+- **THEN** it ends within twice the time it takes without them
 
 #### Scenario: Ordinary programs
 - **WHEN** programs that keep their atomic data aligned run

@@ -631,10 +631,13 @@ fn run_gang(
                         )
                     }) =>
                 {
-                    if fault.ends_slice() && !gang.ending.load(Ordering::Acquire) {
-                        // As at the end of this CPU's slice.
-                        gang.locked(shared, ptr, |cell| cell.put_back(cpu, tid, Some(&regs)));
-                        break None;
+                    if fault.rests() && !gang.ending.load(Ordering::Acquire) {
+                        break gang.locked(shared, ptr, |cell| {
+                            cell.put_back(cpu, tid, Some(&regs));
+                            let now = now_ns();
+                            cell.live.cell.threads.rest(tid, now, slice::REST_NS);
+                            cell.choose(gang, cpu, now, &mut regs)
+                        });
                     }
                 }
                 Trap::Fault(fault) => {

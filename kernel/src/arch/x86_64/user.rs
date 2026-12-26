@@ -98,10 +98,10 @@ impl UserFault {
             .flatten()
     }
 
-    /// Whether the slice of the thread ends with this fault, which the kernel
-    /// answered ([`emulate`](Self::emulate)): a bus lock's does (design D3 of
+    /// Whether the thread rests after this fault, which the kernel answered
+    /// ([`emulate`](Self::emulate)): after a bus lock (design D3 of
     /// `trap-bus-locks`).
-    pub fn ends_slice(&self) -> bool {
+    pub fn rests(&self) -> bool {
         self.0.vector == DEBUG
     }
 
