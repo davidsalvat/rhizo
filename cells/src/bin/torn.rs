@@ -31,6 +31,10 @@ fn map(at: usize, len: usize, prot: usize, fixed: usize) -> usize {
     r as usize
 }
 
+fn unmap(at: usize) {
+    check(syscall(nr::MUNMAP, [at, LEN, 0, 0, 0, 0]) == 0, "munmap");
+}
+
 extern "C" fn mapper(_: usize) -> usize {
     for round in 1..=ROUNDS {
         while STARTED.load(Ordering::Acquire) != round {
@@ -64,12 +68,14 @@ fn main() -> i32 {
     check(spawn_thread(mapper, 0, stack, 0, &TID) > 0, "clone");
     let mut whole = 0;
     for round in 1..=ROUNDS {
-        // Half a large page at a time: small pages.
+        // What the last round left, then half a large page at a time: small
+        // pages.
+        unmap(at);
         for i in (0..LEN).step_by(PART / 2) {
             map(at + i, PART / 2, 3, 0x10);
         }
         STARTED.store(round, Ordering::Release);
-        check(syscall(nr::MUNMAP, [at, LEN, 0, 0, 0, 0]) == 0, "munmap");
+        unmap(at);
         while MAPPED.load(Ordering::Acquire) != round {
             yield_now();
         }
