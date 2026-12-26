@@ -16,6 +16,11 @@ The two counts are one 64-bit word, changed by one addition: a CPU that looks
 sees both changed or neither. 36 bits count frames (128 TiB) and 28 bits those for queues
 (1 TiB).
 
+A queue is counted and kept in one change too, so what is set aside never goes
+past the limit. For the same reason a copy that gives back pages and files it
+inherited, which were never counted for it, loses nothing of what it counts for
+its own queues.
+
 What holds at every moment, with `filled` the part of the queues already taken:
 
     free >= kernel's reserve + what limits leave + (counted for queues - filled)

@@ -437,8 +437,7 @@ impl Host {
             self.limit_resumed(&mut live, memory, origin);
         }
         if heap != 0 {
-            live.frames.queue(queues as i64);
-            live.frames.bring(heap);
+            live.frames.bring_queues(heap, queues);
             if back {
                 accel::credits_follow(origin, id);
             }
@@ -468,8 +467,9 @@ impl Host {
         // Loaded from bytes, its files are its own (a template's copies
         // share the template's).
         if !back && self.tree.get().get(origin).is_none() {
-            live.frames.queue(rhizo_abi::queues_hold(&live.fs) as i64);
-            live.frames.bring(rhizo_abi::files_hold(&live.fs));
+            let queues = rhizo_abi::queues_hold(&live.fs);
+            live.frames
+                .bring_queues(rhizo_abi::files_hold(&live.fs), queues);
         }
         if live.frames.limit() < Quota::NONE.frames() {
             live.frames.expect(lazy.needs());

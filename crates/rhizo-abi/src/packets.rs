@@ -434,28 +434,24 @@ pub(crate) fn recvmsg_rights<
                     // Its descriptor counts as a socket's against the
                     // cell's memory (design D4 of `add-cell-hierarchy`).
                     let bytes = rhizo_net::SOCKET_BYTES;
-                    cx.frames.queue(bytes as i64);
                     let counted = mine
                         && fds.len() < room
-                        && cx.frames.charge(bytes)
+                        && cx.frames.recount(bytes as i64, bytes as i64)
                         && (reserved
                             || {
                                 let holds = cx.frames.metered().map_or(0, |(used, _)| used);
                                 cx.services.can_store(bytes, holds)
                             }
                             || {
-                                cx.frames.credit(bytes);
+                                cx.frames.recount(-(bytes as i64), -(bytes as i64));
                                 false
                             });
                     let new = match counted {
                         true => cx.fs.socket_fd(id, false, cloexec).ok(),
                         false => None,
                     };
-                    if new.is_none() {
-                        if counted {
-                            cx.frames.credit(bytes);
-                        }
-                        cx.frames.queue(-(bytes as i64));
+                    if new.is_none() && counted {
+                        cx.frames.recount(-(bytes as i64), -(bytes as i64));
                     }
                     match new {
                         Some(f) => {

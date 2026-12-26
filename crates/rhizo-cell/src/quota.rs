@@ -110,7 +110,7 @@ pub struct Meter {
     /// take: what is left of its module budget.
     budget: Counter<u64>,
     /// Of `heap`, the bytes counted for queues, which the kernel takes only
-    /// as they fill ([`queue`](Self::queue)).
+    /// as they fill ([`charge_queue`](Self::charge_queue)).
     queues: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
@@ -431,20 +431,6 @@ impl Meter {
         }
     }
 
-    /// Of what the cell counts, `more` bytes more, or fewer, are for queues
-    /// that take them only as they fill: they stay set aside if it has a
-    /// limit. Said before they are [counted](Self::charge), and after they
-    /// are [given back](Self::credit), so no other CPU sees them free
-    /// between the two.
-    #[cold]
-    pub fn queue(&self, more: i64) {
-        let limit = self.limit();
-        let was = self.queued(limit) as i64;
-        let bytes = self.queues.get().saturating_add_signed(more);
-        self.queues.set(bytes);
-        RESERVE.add(Reserve::queued(self.queued(limit) as i64 - was));
-    }
-
     #[inline(always)]
     fn put_limit(&self, limit: u64) {
         self.limit.set(limit);
@@ -471,12 +457,14 @@ impl Meter {
     /// What a cell of no family is credited for `counted` frames it gives
     /// back, of which `freed` had no other holder: all of them against a
     /// limit; without one only those, or a copy would trade what it shares
-    /// for new memory (design D3 of `finite-default-limits`).
+    /// for new memory (design D3 of `finite-default-limits`). Never more
+    /// than its pages count: what it inherited was not counted for it, and
+    /// kernel memory it still holds stays counted.
     #[inline(always)]
     fn back(&self, counted: u64, freed: u64) -> u64 {
         match self.limit() < Quota::NONE.frames() {
-            true => counted,
-            false => freed,
+            true => counted.min(self.pages()),
+            false => freed.min(self.pages()),
         }
     }
 
@@ -543,32 +531,62 @@ impl Meter {
         }
     }
 
-    /// Bytes counted for its [queues](Self::queue).
+    /// Bytes counted for its queues.
     pub fn queues(&self) -> u64 {
         self.queues.get()
     }
 
-    /// [`charge`](Self::charge) of `bytes` for a [`queue`](Self::queue).
-    pub fn charge_queue(&self, bytes: u64) -> bool {
-        self.queue(bytes as i64);
-        let counted = self.charge(bytes);
-        if !counted {
-            self.queue(-(bytes as i64));
+    /// Counts `heap` bytes of kernel memory more, or fewer, and `queues` of
+    /// them for queues, which take them only as they fill: those stay set
+    /// aside if it has a limit. `false`, changing nothing, past the limit.
+    /// One change of the [`RESERVE`], so no other CPU sees them free
+    /// meanwhile, or set aside twice.
+    #[cold]
+    pub fn recount(&self, heap: i64, queues: i64) -> bool {
+        let left = self.queues.get().saturating_add_signed(queues);
+        let bytes = self.heap.get().saturating_add_signed(heap).max(left);
+        let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
+        if used > self.used() && used > self.cap.get() {
+            return false;
         }
-        counted
+        self.put_heap(bytes, queues);
+        true
+    }
+
+    /// The change [`recount`](Self::recount) makes, whatever the limit.
+    fn put_heap(&self, bytes: u64, queues: i64) {
+        let limit = self.limit();
+        let was = (held(self.used(), limit), self.queued(limit));
+        let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
+        self.heap.set(bytes);
+        self.used.set(used);
+        self.queues
+            .set(self.queues.get().saturating_add_signed(queues));
+        let queued = self.queued(limit) as i64 - was.1 as i64;
+        RESERVE.add(held(used, limit) as i64 - was.0 as i64 + Reserve::queued(queued));
+    }
+
+    /// [`charge`](Self::charge) of `bytes` for a queue.
+    pub fn charge_queue(&self, bytes: u64) -> bool {
+        self.recount(bytes as i64, bytes as i64)
     }
 
     /// Gives back what [`charge_queue`](Self::charge_queue) counted.
     pub fn credit_queue(&self, bytes: u64) {
-        self.credit(bytes);
-        self.queue(-(bytes as i64));
+        self.recount(-(bytes as i64), -(bytes as i64));
+    }
+
+    /// [`bring`](Self::bring) of `bytes`, of which `queues` are for queues.
+    pub fn bring_queues(&self, bytes: u64, queues: u64) {
+        self.put_heap(self.heap.get().saturating_add(bytes), queues as i64);
     }
 
     /// Gives back `bytes` counted by [`charge`](Self::charge), never more
-    /// than were (what a cell inherited was never counted for it).
+    /// than were (what a cell inherited was never counted for it), nor any
+    /// of its queues'.
     pub fn credit(&self, bytes: u64) {
         let heap = self.heap.get();
-        let less = heap.saturating_sub(bytes);
+        let less = heap.saturating_sub(bytes).max(self.queues.get().min(heap));
         let frames = heap.div_ceil(FRAME_SIZE) - less.div_ceil(FRAME_SIZE);
         self.heap.set(less);
         self.set_used(self.used().saturating_sub(frames));
@@ -825,7 +843,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             let used = meter.used();
             if meter.pot.is_none() {
                 let count = size.bytes() / FRAME_SIZE;
-                return meter.set_used(used.saturating_sub(meter.back(count, freed)));
+                return meter.set_used(used - meter.back(count, freed));
             }
             let count = match size {
                 PageSize::Small => 1,
@@ -840,7 +858,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.frames.release_run(phys, count, |counted, freed| {
             let used = meter.used();
             match meter.pot {
-                None => meter.set_used(used.saturating_sub(meter.back(counted, freed))),
+                None => meter.set_used(used - meter.back(counted, freed)),
                 Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
             }
         });
@@ -888,8 +906,8 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.meter.credit(bytes);
     }
 
-    fn queue(&mut self, more: i64) {
-        self.meter.queue(more);
+    fn recount(&mut self, bytes: i64, queues: i64) -> bool {
+        self.meter.recount(bytes, queues)
     }
 
     fn copied(&mut self, frames: u64) -> u64 {

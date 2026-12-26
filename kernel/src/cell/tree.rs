@@ -942,7 +942,7 @@ impl Host {
                 Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
                 None if limit < Quota::NONE.frames() => {
                     let meter = Meter::new(used, u64::MAX);
-                    meter.queue(s.queues as i64);
+                    meter.bring_queues(0, s.queues);
                     let more = meter.move_limit(limit) + meter.move_budget(budget);
                     self.held_aside.push((id, meter));
                     more

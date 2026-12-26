@@ -733,25 +733,38 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// [`store`](Self::store) of `bytes` for a queue, taken only as it
     /// fills: they stay set aside for a cell with a memory limit.
     fn store_queue(&mut self, bytes: u64) -> bool {
-        self.frames.queue(bytes as i64);
-        let stored = self.store(bytes);
+        if !self.frames.recount(bytes as i64, bytes as i64) {
+            return false;
+        }
+        let stored = self.has_counted(bytes);
         if !stored {
-            self.frames.queue(-(bytes as i64));
+            self.credit_queue(bytes);
         }
         stored
     }
 
     /// [`settle`](Self::settle) for a queue made, or not, after
     /// [`store_queue`](Self::store_queue) counted `most`.
-    fn settle_queue(&mut self, most: u64, before: Held) {
-        self.settle(most, before);
-        self.frames.queue(-(most as i64));
+    fn settle_queue(&mut self, most: u64, was: Held) {
+        self.recount(most, most, was, self.held());
+    }
+
+    /// Counts what the cell's files `is` instead of what they `was`, and of
+    /// `most` bytes, `queues` of them for queues, that were counted before.
+    #[cold]
+    #[inline(never)]
+    fn recount(&mut self, most: u64, queues: u64, was: Held, is: Held) {
+        let heap = is.all as i64 - was.all as i64 - most as i64;
+        let queues = is.queues as i64 - was.queues as i64 - queues as i64;
+        if !self.frames.recount(heap, queues) {
+            // More than asked, and past the limit.
+            self.frames.recount(-(most as i64), queues);
+        }
     }
 
     /// Gives back what [`store_queue`](Self::store_queue) counted.
     fn credit_queue(&mut self, bytes: u64) {
-        self.frames.credit(bytes);
-        self.frames.queue(-(bytes as i64));
+        self.frames.recount(-(bytes as i64), -(bytes as i64));
     }
 
     /// Holds `bytes` a queue is about to take, until `release`: set aside
@@ -960,10 +973,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         if after == before && most == 0 {
             return; // most calls: nothing to count
         }
-        // More of them stay set aside before they are counted, fewer after.
-        let queues = is.queues as i64 - was.queues as i64;
-        if queues > 0 {
-            self.frames.queue(queues);
+        if is.queues != was.queues {
+            return self.recount(most, 0, was, is);
         }
         if after < before {
             self.frames.credit(most + (before - after));
@@ -972,9 +983,6 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         } else {
             self.frames.credit(most);
             let _ = self.frames.charge(after - before); // more than asked
-        }
-        if queues < 0 {
-            self.frames.queue(queues);
         }
     }
 }

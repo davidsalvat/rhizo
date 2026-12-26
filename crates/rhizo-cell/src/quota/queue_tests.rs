@@ -3,6 +3,7 @@
 
 use super::tests::serial;
 use super::*;
+use crate::testing::CountingFrames;
 use proptest::prelude::*;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -275,8 +276,8 @@ impl Family {
 }
 
 /// Four CPUs open and close queues of the same families, end children that
-/// ran on another CPU and give another's limit back, while a fifth looks: what is set aside is never
-/// less than the limits, nor is more than them promised, at any moment.
+/// ran on another CPU and give another's limit back, while a fifth looks:
+/// what is set aside is the limits at every moment, and no more promised.
 #[test]
 fn queues_change_the_reserve_at_once_on_every_cpu() {
     const CPUS: u64 = 4;
@@ -298,7 +299,7 @@ fn queues_change_the_reserve_at_once_on_every_cpu() {
         thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 let (frames, promised) = (RESERVE.frames(), RESERVE.promised());
-                assert!(frames >= CPUS * PARENT, "only {frames} set aside");
+                assert_eq!(frames, CPUS * PARENT, "set aside");
                 assert!(promised <= CPUS * PARENT, "{promised} promised");
             }
         })
@@ -329,4 +330,28 @@ fn queues_change_the_reserve_at_once_on_every_cpu() {
     }
     drop(families);
     assert_eq!((RESERVE.frames(), RESERVE.promised()), (0, 0));
+}
+
+/// A copy gives back pages and files it inherited, which were never counted
+/// for it: what it counts for its own queues stays, and no more than its
+/// limit is set aside for it.
+#[test]
+fn what_a_copy_inherited_credits_none_of_its_queues() {
+    let _serial = serial();
+    RESERVE.0.store(0, Ordering::Relaxed);
+    let used = Meter::new(1, 100);
+    let mut m = Metered::<_> {
+        frames: CountingFrames::new(64),
+        meter: &used,
+    };
+    let inherited = [(); 3].map(|()| m.frames.alloc().expect("a frame"));
+    assert!(used.charge(10) && used.charge_queue(QUEUE_BYTES));
+    for f in inherited {
+        m.free(f, PageSize::Small);
+    }
+    used.credit(1 << 20);
+    assert_eq!(used.used(), QUEUE);
+    assert_eq!((RESERVE.frames(), RESERVE.promised()), (100, 100 - QUEUE));
+    used.credit_queue(QUEUE_BYTES);
+    assert_eq!((used.used(), RESERVE.frames()), (0, 100));
 }
