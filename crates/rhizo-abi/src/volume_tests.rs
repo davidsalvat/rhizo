@@ -37,6 +37,7 @@ const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0x40;
 const O_APPEND: u64 = 0x400;
 const O_DSYNC: u64 = 0x1000;
+const DUP3: u64 = 24;
 const O_SYNC: u64 = 0x10_1000;
 
 /// Where the cell keeps what it writes, and where it reads to.
@@ -198,7 +199,7 @@ impl Rig {
             assert!(!self.w.cell.threads.is_runnable(), "it uses no CPU");
             self.wake();
             let t = self.w.cell.threads.get(tid).unwrap();
-            assert_eq!(t.wait, Wait::Ready);
+            assert!(t.wait.is_ready());
             if t.regs.pc == pc {
                 return t.regs.gpr[0] as i64;
             }
@@ -524,6 +525,53 @@ fn volume_commit_is_not_ended_by_a_signal() {
     assert!(r.after_power_loss("/v/a") == data(100));
 }
 
+/// A call that moved bytes and waits, when a copy of the cell is made and no
+/// memory is left for the tables they share: it ends with its count, durable
+/// with `O_SYNC`, and the next call starts at its first byte.
+#[test]
+fn volume_wait_ends_with_its_count_without_memory_for_a_copy() {
+    let len = BIG as u64;
+    for (nr, flag) in [(WRITE, 0), (WRITE, O_SYNC), (WRITEV, O_SYNC), (READ, 0)] {
+        let mut r = Rig::big();
+        let mut fd = r.open("/v/a", O_CREAT | flag);
+        let mut args = [fd, FROM, len];
+        if nr == WRITEV {
+            args = [fd, r.vector(&[(FROM, 5000), (FROM + 5000, BIG - 5000)]), 2];
+        }
+        if nr == READ {
+            assert_eq!(r.call(WRITE, &args), BIG as i64);
+            fd = r.again(fd, "/v/a");
+            args = [fd, TO, len];
+        }
+        let pc = r.w.cell.regs().pc;
+        while r.w.cell.threads.current().done == 0 {
+            assert_eq!(r.w.call(nr, &args).1, Outcome::Block);
+            r.w.cell.regs_mut().pc = pc;
+            r.wake();
+        }
+        let moved = i64::from(r.w.cell.threads.current().done);
+        let copy = r.w.fs.clone();
+        r.w.services.room = Some(0);
+        assert_eq!(r.w.call(nr, &args), (moved, Outcome::Resume), "{nr}");
+        if flag == O_SYNC {
+            assert!(r.after_power_loss("/v/a") == data(moved as usize));
+        }
+        drop(copy);
+        r.w.services.room = None;
+        assert_eq!(r.call(LSEEK, &[fd, 0, 1]), moved, "{nr}: what it says");
+        // The next call moves all of its own bytes.
+        if nr == READ {
+            r.w.poke(TO, &[0xee; 100]);
+            assert_eq!(r.call(READ, &[fd, TO, 100]), 100);
+            assert!(r.w.peek(TO, 100) == data(BIG)[moved as usize..][..100]);
+        } else {
+            assert_eq!(r.call(WRITE, &[fd, FROM + 1, 100]), 100);
+            assert_eq!(r.call(PREAD, &[fd, TO, 100, moved as u64]), 100);
+            assert!(r.w.peek(TO, 100) == data(101)[1..]);
+        }
+    }
+}
+
 #[test]
 fn volume_o_sync_count_at_a_signal_is_durable() {
     let mut r = Rig::big();
@@ -535,7 +583,7 @@ fn volume_o_sync_count_at_a_signal_is_durable() {
     assert!(moved > 0, "the cache is full");
     r.signal(other, me);
     assert!(
-        !matches!(r.w.cell.threads.current().wait, Wait::Ready),
+        !r.w.cell.threads.current().wait.is_ready(),
         "not before its bytes are durable"
     );
     r.wake();
@@ -604,4 +652,103 @@ fn pages_are_brought_in_with_the_volume_unlocked() {
     assert!(r.w.peek(TO_SNAPSHOT, 100) == want[PAGE..]);
     assert_eq!(r.call(PREAD, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
     assert_eq!(r.call(PWRITE, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
+}
+
+/// A thread waits for the disk in the middle of its call, and another gives
+/// the descriptor's number to another file: the call ends with its count,
+/// and the rest goes to, or comes from, no other file.
+#[test]
+fn volume_wait_never_goes_on_in_another_file() {
+    for nr in [WRITE, PWRITE, READ, PREAD] {
+        let mut r = Rig::big();
+        let mut fd = r.open("/v/a", O_CREAT);
+        let reads = matches!(nr, READ | PREAD);
+        if reads {
+            assert_eq!(r.call(WRITE, &[fd, FROM, BIG as u64]), BIG as i64);
+            fd = r.again(fd, "/v/a");
+        }
+        let (me, other) = r.two_threads();
+        let args = [fd, if reads { TO } else { FROM }, BIG as u64, 0];
+        let pc = r.w.cell.regs().pc;
+        assert_eq!(r.w.call(nr, &args).1, Outcome::Block);
+        let moved = i64::from(r.w.cell.threads.current().done);
+        // The other thread puts a file outside the volume in its place.
+        assert!(r.w.cell.threads.make_current(other));
+        let new = r.open_beside("/other", O_CREAT);
+        assert_eq!(r.w.call(WRITE, &[new, FROM, 9000]).0, 9000);
+        assert_eq!(r.w.call(LSEEK, &[new, 0, 0]).0, 0);
+        assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
+        r.w.poke(TO, &vec![0xee; BIG]);
+        assert!(r.w.cell.threads.make_current(me));
+        while r.answer() {}
+        r.w.disk_answered();
+        let ended = if r.w.cell.regs().pc == pc {
+            r.w.cell.regs().gpr[0] as i64
+        } else {
+            r.w.cell.regs_mut().pc = pc;
+            r.w.call(nr, &args).0
+        };
+        let expected = if moved == 0 { -EBADF } else { moved };
+        assert_eq!(ended, expected, "call {nr}, {moved} moved");
+        assert!(r.w.peek(TO, BIG) == vec![0xee; BIG], "call {nr}");
+        assert_eq!(r.w.call(LSEEK, &[fd, 0, 2]).0, 9000, "call {nr}: its size");
+        assert_eq!(r.w.call(PREAD, &[fd, TO, 9000, 0]).0, 9000);
+        assert!(r.w.peek(TO, 9000) == data(9000), "call {nr}: its bytes");
+    }
+}
+
+/// A thread whose call waits for its commit when its descriptor is replaced
+/// does not run before the commit: not to its next instruction, nor, if that
+/// faults, to a handler that would see the count.
+#[test]
+fn volume_no_handler_sees_a_count_before_its_commit() {
+    let mut r = Rig::big();
+    let fd = r.open("/v/a", O_CREAT | O_SYNC);
+    let (me, other) = r.two_threads();
+    let pc = r.w.cell.regs().pc;
+    assert_eq!(r.w.call(WRITE, &[fd, FROM, BIG as u64]).1, Outcome::Block);
+    let moved = r.w.cell.threads.current().done as usize;
+    assert!(moved > 0);
+    assert!(r.w.cell.threads.make_current(other));
+    let new = r.open_beside("/other", O_CREAT);
+    assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
+    assert!(r.w.cell.threads.make_current(me));
+    while !r.w.cell.threads.current().wait.is_ready() {
+        assert!(r.answer(), "a wait for nothing");
+        r.w.disk_answered();
+    }
+    // Its code page is gone.
+    let fault = r.w.fault(SIGUSR1, Default::default(), None);
+    assert_eq!(fault, Delivered::Handler);
+    r.w.call(RT_SIGRETURN, &[]);
+    assert_eq!(r.w.cell.regs().gpr[0], moved as u64);
+    assert_eq!(r.w.cell.regs().pc, pc, "past its call");
+    assert!(r.after_power_loss("/v/a") == data(BIG)[..moved]);
+}
+
+/// With `O_SYNC`, the bytes such a call counts are durable when it returns.
+#[test]
+fn volume_count_of_a_replaced_descriptor_is_durable() {
+    let mut r = Rig::big();
+    let fd = r.open("/v/a", O_CREAT | O_SYNC);
+    let (me, other) = r.two_threads();
+    let pc = r.w.cell.regs().pc;
+    assert_eq!(r.w.call(WRITE, &[fd, FROM, BIG as u64]).1, Outcome::Block);
+    let moved = r.w.cell.threads.current().done as usize;
+    assert!(moved > 0);
+    assert!(r.w.cell.threads.make_current(other));
+    let new = r.open_beside("/other", O_CREAT);
+    assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
+    assert!(r.w.cell.threads.make_current(me));
+    assert!(
+        !r.w.cell.threads.current().wait.is_ready(),
+        "not before the commit"
+    );
+    while !matches!(r.w.cell.threads.get(me), Some(t) if t.wait.is_ready()) {
+        assert!(r.answer(), "a wait for nothing");
+        r.w.disk_answered();
+    }
+    assert_eq!(r.w.cell.regs().gpr[0], moved as u64);
+    assert_eq!(r.w.cell.regs().pc, pc, "past its call");
+    assert!(r.after_power_loss("/v/a") == data(BIG)[..moved]);
 }

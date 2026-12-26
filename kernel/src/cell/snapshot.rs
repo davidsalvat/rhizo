@@ -158,13 +158,16 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
-            heap: live.frames.heap().saturating_sub(parked),
+            // Its tables are counted as they come back.
+            heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
             sockets: live.fs.sockets_held(),
             resized: false,
         });
         self.end(live, Ending::Suspended);
         if limit < Quota::NONE.frames() {
-            self.held_aside.push((id, Meter::new(used, limit)));
+            let meter = Meter::new(used, limit);
+            memory::RESERVE.add(meter.move_budget(self.module_frames(id)));
+            self.held_aside.push((id, meter));
         }
         Some(snapshot)
     }
@@ -382,7 +385,8 @@ impl Host {
         lazy.snapshot_mut().give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
-        let mut fs = files_of(snapshot);
+        let (mut fs, tables) = files_of(snapshot);
+        heap += tables;
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()
             && !binds.volumes.is_empty()
@@ -411,9 +415,14 @@ impl Host {
             used = meter.used();
         }
         let mut live = self.new_live(cell, capture, echo, fs, used);
+        if live.frames.limit() < Quota::NONE.frames() {
+            memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
+        }
         if heap != 0 {
             live.frames.bring(heap);
-            accel::credits_follow(origin, id);
+            if back {
+                accel::credits_follow(origin, id);
+            }
         }
         if back && any_handles() {
             self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
@@ -474,13 +483,17 @@ impl Host {
         } = self.copies(id, n, true)?;
         if !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
+            if limited && let Some(child) = children.first() {
+                let own = child.cell.quota.memory;
+                memory::RESERVE.add(-self.copy_holds(id, own) * n as i64);
+            }
             for child in &children {
                 self.discard(child);
             }
             return None;
         }
-        if limited {
-            self.copies_entered(id);
+        if limited && !self.copies_entered(id, &mut children) {
+            return None;
         }
         if any_handles() {
             self.copy_handles(id, &ends, &mut children);
@@ -504,10 +517,22 @@ impl Host {
     #[inline(always)]
     pub(super) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
         let (mut parent, wake) = self.take_cell(id)?;
-        let limited = parent.cell.quota.memory != u64::MAX;
-        if siblings && limited && !self.admits_copies(id, n) {
-            self.requeue(parent, wake);
-            return None;
+        let memory = parent.cell.quota.memory;
+        let limited = memory != u64::MAX;
+        let mut wipe = siblings;
+        if limited {
+            if siblings && !self.admits_copies(id, n) {
+                self.requeue(parent, wake);
+                return None;
+            }
+            if !siblings || !self.is_root(id) {
+                // The copies' limits come out of its parent's (a cell's own
+                // copy: out of its own) once they are in the tree.
+                parent.cell.quota.memory = u64::MAX;
+                wipe = false;
+            } else {
+                memory::RESERVE.add(self.copy_holds(id, memory) * n as i64);
+            }
         }
         let pt = PageTable::<Format>::from_root(parent.cell.root);
         // Pages still pending from a lazy resume come back first; short of
@@ -515,6 +540,10 @@ impl Host {
         if let Some(lazy) = parent.demand.lazy.as_mut()
             && !lazy.finish(&pt, &parent.frames)
         {
+            if limited && wipe {
+                memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
+            }
+            parent.cell.quota.memory = memory;
             self.requeue(parent, wake);
             return None;
         }
@@ -533,13 +562,14 @@ impl Host {
                 parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
-                parent.output.is_some(),
-                parent.echo,
+                (parent.output.is_some(), parent.echo),
+                wipe,
             ) else {
                 break;
             };
             children.push(child);
         }
+        parent.cell.quota.memory = memory;
         // The parent lost write access to everything it shares: drop what its
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
@@ -547,6 +577,9 @@ impl Host {
         parent.shares = true;
         self.requeue(parent, wake);
         if children.len() < n {
+            if limited && wipe {
+                memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
+            }
             for child in &children {
                 self.discard(child);
             }
@@ -584,14 +617,16 @@ impl Host {
     /// `add-cell-hierarchy`), so sharing tells it nothing it does not hold.
     /// It is a copy (design D22 of
     /// `add-cell-hierarchy`): its generation is one more, and its wipe
-    /// ranges read as zero, the only work done for cells that have some.
+    /// ranges read as zero, the only work done for cells that have some;
+    /// without `wipe`, once the caller has its limit in the tree
+    /// ([`wipe_copy`]).
     pub(super) fn child_of(
         &mut self,
         cell: Cell,
         fs: Fs,
         wx: WxRanges,
-        capture: bool,
-        echo: bool,
+        (capture, echo): (bool, bool),
+        wipe: bool,
     ) -> Option<Box<Live>> {
         let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
@@ -614,7 +649,7 @@ impl Host {
         // One check for a cell without ranges, as most: `live` has none yet.
         if !wx.is_empty() {
             live.demand.wx = wx;
-            if !live.demand.wx.wiped().is_empty() && !wipe_copy(&live) {
+            if wipe && !wipe_copy(&live) {
                 self.discard(&live);
                 return None;
             }
@@ -801,20 +836,37 @@ impl Host {
         if !may_copy(cell) {
             return None;
         }
-        let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        let memory = cell.quota.memory;
+        let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        let carved = limited && !self.is_root(id);
+        if carved {
+            cell.quota.memory = u64::MAX; // until it is in the tree
+        }
         let ends: Vec<u32> = match any_handles() {
             true => fs.sockets().collect(),
             false => Vec::new(),
         };
-        let mut child = self.child_of(cell, fs, wx, capture, echo)?;
+        let root = limited && !carved;
+        if root {
+            memory::RESERVE.add(self.copy_holds(id, memory));
+        }
+        let Some(mut child) = self.child_of(cell, fs, wx, (capture, echo), !carved) else {
+            if root {
+                memory::RESERVE.add(-self.copy_holds(id, memory));
+            }
+            return None;
+        };
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
+            if root {
+                memory::RESERVE.add(-self.copy_holds(id, memory));
+            }
             self.discard(&copies[0]);
             return None;
         }
-        if limited {
-            self.copies_entered(id);
+        if limited && !self.copies_entered(id, &mut copies) {
+            return None;
         }
         if any_handles() {
             self.copy_handles(id, &ends, &mut copies);
@@ -870,11 +922,15 @@ impl Host {
 }
 
 /// Makes the wipe ranges of `live`, a copy that never ran, read as zero
-/// (design D22 of `add-cell-hierarchy`); returns whether it could. Kept
-/// out of line: copies of cells without wipe ranges never come here.
+/// (design D22 of `add-cell-hierarchy`), within its memory limit; returns
+/// whether it could. Kept out of line: copies of cells without ranges never
+/// come here.
 #[cold]
 #[inline(never)]
-fn wipe_copy(live: &Live) -> bool {
+pub(super) fn wipe_copy(live: &Live) -> bool {
+    if live.demand.wx.wiped().is_empty() {
+        return true;
+    }
     let pt = PageTable::<Format>::from_root(live.cell.root);
     let mut frames = cell_frames(&live.frames);
     let ranges = live.demand.wx.wiped();

@@ -280,7 +280,8 @@ pub enum CellRequest {
 /// sent by the kernel on the approver's `/run/rhizo/approvals` as one
 /// frame whose identifier is the approval's: the requester (`cell`, as
 /// the approver sees it), the label it asked for, the module and version
-/// it would get, and the egress the module child would have.
+/// it would get, the egress the module child would have, and the rest of
+/// what approving it grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
     pub cell: u32,
@@ -288,6 +289,24 @@ pub struct Approval {
     pub module: Vec<u8>,
     pub version: Vec<u8>,
     pub egress: Egress,
+    pub grants: Grants,
+}
+
+/// What an [`Approval`] grants besides (design D1 of
+/// `show-whole-approvals`): the figures are those that will be charged,
+/// not those asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grants {
+    pub digest: [u8; 64],
+    /// The module was loaded without a signature.
+    pub unsigned: bool,
+    /// The child's, its delegated slice among them.
+    pub limits: Limits,
+    /// For a file-only module, which makes no child: the module into
+    /// whose children its files go (empty: into the requester).
+    pub files: Option<Vec<u8>>,
+    /// The module policy the child gets.
+    pub delegate: Option<Box<Modules>>,
 }
 
 impl Approval {
@@ -306,15 +325,37 @@ impl Approval {
             .bytes(&self.module)
             .bytes(&self.version)
             .egress(&self.egress);
+        let g = &self.grants;
+        w.0.extend_from_slice(&g.digest);
+        w.u8(g.unsigned as u8).limits(&g.limits);
+        w.u8(g.files.is_some() as u8);
+        if let Some(into) = &g.files {
+            w.bytes(into);
+        }
+        w.u8(g.delegate.is_some() as u8);
+        if let Some(m) = &g.delegate {
+            w.modules(m);
+        }
     }
 
+    /// The fields in `r`.
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
         Ok(Approval {
             cell: r.u32()?,
             label: r.bytes()?,
             module: r.bytes()?,
             version: r.bytes()?,
-            egress: r.egress()?,
+            egress: r.opening()?,
+            grants: Grants {
+                digest: r.take(64)?.try_into().expect("64 bytes"),
+                unsigned: r.flag()?,
+                limits: r.limits()?,
+                files: r.flag()?.then(|| r.bytes()).transpose()?,
+                delegate: match r.flag()? {
+                    true => Some(Box::new(r.modules()?)),
+                    false => None,
+                },
+            },
         })
     }
 
@@ -325,7 +366,7 @@ impl Approval {
         if kind != kind::APPROVAL {
             return Err(Error::UnknownKind);
         }
-        let mut r = Reader(payload);
+        let mut r = Reader(payload, true);
         let a = Approval::read(&mut r)?;
         r.end()?;
         Ok((id, a))
@@ -477,7 +518,7 @@ impl CellRequest {
     /// [`MESSAGE_HANDLES`] and rights outside their kind's included.
     pub fn decode(message: &[u8]) -> Result<(u32, Self), (u32, Error)> {
         let (kind, id, payload) = frame(message)?;
-        let mut r = Reader(payload);
+        let mut r = Reader(payload, true);
         let request = read(kind, &mut r)
             .and_then(|q| r.end().map(|()| q))
             .map_err(|e| (id, e))?;
@@ -690,7 +731,7 @@ impl CellReply {
     /// The reply in `message`, one whole frame, with its identifier.
     pub fn decode(message: &[u8]) -> Result<(u32, Self), Error> {
         let (kind, id, payload) = frame(message).map_err(|(_, e)| e)?;
-        let mut r = Reader(payload);
+        let mut r = Reader(payload, true);
         let reply = match kind {
             kind::DONE => CellReply::Done(r.u32()?),
             kind::FAILED => CellReply::Failed(r.u16()?),

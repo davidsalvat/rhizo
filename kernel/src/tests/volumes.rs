@@ -25,6 +25,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
+    ktest_case!(volume_commit_halves_the_slices_beside_it),
+    ktest_case!(volume_commit_moves_no_cpu_share, 90),
     ktest_case!(volume_larger_than_the_quota),
     ktest_case!(volume_moves_missing_pages_short_of_memory),
     ktest_case!(volume_wakes_an_idle_boot_cpu),
@@ -355,6 +357,71 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     detached(&mut host, before);
 }
 
+/// While a commit waits for the disk, the boot CPU looks at it twice as
+/// often: busy cells beside it run half slices (task 3.4c of `add-volumes`),
+/// and whole ones otherwise. The timer's ticks are counted, not the time, as
+/// a loaded host stretches both kinds of slice.
+fn volume_commit_halves_the_slices_beside_it() {
+    const SLICES: u64 = 40;
+    // How many ticks that many slices of the boot CPU, alone, take. A whole
+    // slice ends at its second; a half one at its first, unless that one
+    // was pending as it began. The volume's cell may take a turn of its own
+    // before it waits again.
+    let ticks = |host: &mut Host| {
+        use crate::prof::{self, Count};
+        prof::start();
+        while prof::get(Count::Requeued) < SLICES {
+            host.step();
+        }
+        prof::stop().count(Count::Interrupts)
+    };
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+    hold_in_fsync(&mut host, cell);
+    let spins = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
+    let half = ticks(&mut host);
+    assert!(volume_commits(b"small"), "held");
+    disk::hold_answers(false);
+    assert!(host.kill(cell));
+    run_until(&mut host, |_| !disk::busy() && !volumes_change());
+    let whole = ticks(&mut host);
+    assert!(
+        half < 3 * SLICES / 2 && whole > 3 * SLICES / 2,
+        "{half} ticks beside a commit, {whole} with nothing asked"
+    );
+    for id in spins {
+        assert!(host.kill(id));
+    }
+    detached(&mut host, before);
+}
+
+/// A cell that keeps the disk busy, and so the slices of the boot CPU short,
+/// moves no CPU time between others: weights and caps hold as they do
+/// without it (task 3.4c of `add-volumes`).
+fn volume_commit_moves_no_cpu_share() {
+    use super::shares::*;
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+    for holds in [domains_share_by_weight, root_weights_share_a_cpu, || {
+        capped_gang(|_, _| ())
+    }] {
+        hold_in_fsync(&mut host, cell);
+        holds();
+        assert!(disk::busy() && volume_commits(b"small"), "all the while");
+        disk::hold_answers(false);
+    }
+    assert!(host.kill(cell));
+    detached(&mut host, before);
+}
+
 /// Spec `volumes`: a cell with a memory quota of 8 MiB writes and reads
 /// back 24 MiB. What the volume caches meanwhile comes out of what was set
 /// aside for it: no byte counts twice.
@@ -435,6 +502,7 @@ fn volume_wakes_an_idle_boot_cpu() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
+    host.wait_unwatched();
     let cpus = crate::smp::count();
     let alone_on = |host: &mut Host, cell, cpu: usize| {
         if cpus > 3 {

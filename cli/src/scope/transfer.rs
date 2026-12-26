@@ -3,33 +3,47 @@
 //! address the client names, and the bytes go to or come from a file or a
 //! pipe the client passed with its request.
 
+use super::Scope;
+use crate::audit;
+use rhizo_control::audit::Kind;
 use rhizo_control::{Error, Host, Request};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use xtask::control::{TRANSFER_WAIT, Transfer};
-use xtask::vmm::Vmm;
 
 /// Most transfers one `rhizo scope` runs at once, over all its clients.
 pub const MOST: usize = 4;
 
+/// Longest a save waits for its record to be in the audit log.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
+
 /// Bytes copied at a time.
 const CHUNK: usize = 64 << 10;
 
-/// The host address of a request that transfers, and, for a `load`, the
-/// bytes it announces.
-pub fn endpoint(request: &mut Request) -> Option<(&mut Host, Option<u64>)> {
+/// What a request transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    /// The bytes of a save of this cell, to the client.
+    Save(u32),
+    /// The bytes a `load` announces, from it.
+    Load(u64),
+}
+
+/// The host address of a request that transfers, and what.
+pub fn endpoint(request: &mut Request) -> Option<(&mut Host, What)> {
     match request {
-        Request::Save { host, .. }
-        | Request::SaveTree { host, .. }
-        | Request::SaveViews { host, .. } => Some((host, None)),
-        Request::Load { host, size, .. } => Some((host, Some(*size))),
+        Request::Save { cell, host, .. }
+        | Request::SaveTree { cell, host }
+        | Request::SaveViews { cell, host } => Some((host, What::Save(*cell))),
+        Request::Load { host, size, .. } => Some((host, What::Load(*size))),
         _ => None,
     }
 }
@@ -71,20 +85,23 @@ impl Drop for Slot {
 }
 
 /// Starts the transfer of `client`'s request between the kernel of the VM
-/// on `vmm` and `passed`: a `load` of `size` bytes, or a save. Returns
-/// where the kernel is to connect.
-pub fn start(
-    vmm: Vmm,
+/// and `passed`. Returns where the kernel is to connect.
+pub(super) fn start(
+    of: &Scope,
     client: &UnixStream,
     passed: OwnedFd,
-    size: Option<u64>,
-    slots: &Arc<AtomicUsize>,
+    what: What,
 ) -> Result<(Host, Running), (Error, String)> {
     let busy = || (Error::Failed, "too many transfers at once".into());
-    let slot = Slot::take(slots).ok_or_else(busy)?;
-    let file = usable(passed, size.is_some()).map_err(|why| (Error::Invalid, why))?;
-    let transfer = Transfer::new(vmm).map_err(|why| (Error::Failed, why))?;
+    let slot = Slot::take(&of.slots).ok_or_else(busy)?;
+    let load = matches!(what, What::Load(_));
+    let file = usable(passed, load).map_err(|why| (Error::Invalid, why))?;
+    let transfer = Transfer::new(of.vmm).map_err(|why| (Error::Failed, why))?;
     let host = transfer.host;
+    let record = match (what, &of.log) {
+        (What::Save(cell), Some(log)) => Some(Record::new(log, of.root, cell, &host)),
+        _ => None,
+    };
     let at = |e: io::Error| (Error::Failed, format!("cannot start the transfer: {e}"));
     let (signal, ended) = UnixStream::pair().map_err(at)?;
     let client = client.try_clone().map_err(at)?;
@@ -103,9 +120,16 @@ pub fn start(
             let Some(kernel) = watched.connection(&transfer) else {
                 return;
             };
-            let copied = match size {
-                Some(size) => watched.load(&kernel, file, size),
-                None => watched.save(&kernel, file),
+            let copied = match what {
+                What::Load(size) => watched.load(&kernel, file, size),
+                What::Save(_) => match record.is_none_or(|r| r.written()) {
+                    true => watched.save(&kernel, file),
+                    false => {
+                        let why = "the audit log did not take the record";
+                        eprintln!("rhizo: a save is refused: {why}");
+                        Err(why.into())
+                    }
+                },
             };
             // Before the kernel's connection closes, and so before its
             // reply comes.
@@ -115,6 +139,54 @@ pub fn start(
         })
         .map_err(at)?;
     Ok((host, running))
+}
+
+/// The kernel's record of a save still to be asked for (design D7 of
+/// `record-saves-in-the-kernel`).
+pub(super) struct Record {
+    log: PathBuf,
+    /// Where the log ended: a record before it is another save's, whose
+    /// port was the same.
+    from: audit::Place,
+    cell: u32,
+    to: String,
+}
+
+impl Record {
+    pub(super) fn new(log: &Path, root: u32, cell: u32, host: &Host) -> Self {
+        let [a, b, c, d] = host.ip;
+        Self {
+            log: log.to_path_buf(),
+            from: audit::end(log),
+            cell,
+            to: format!(", to {a}.{b}.{c}.{d}:{}, scoped to cell {root}", host.port),
+        }
+    }
+
+    /// Whether the log takes it within [`RECORD_WAIT`]: it left the kernel
+    /// before the kernel connected.
+    pub(super) fn written(self) -> bool {
+        let of = format!(" of cell {}, ", self.cell);
+        let filter = audit::Filter {
+            kind: Some(Kind::Saved),
+            ..audit::Filter::default()
+        };
+        let deadline = Instant::now() + RECORD_WAIT;
+        let mut from = self.from;
+        loop {
+            match audit::tail(&self.log, &filter, from) {
+                Ok((new, _)) if new.iter().any(|l| l.contains(&of) && l.ends_with(&self.to)) => {
+                    return true;
+                }
+                Ok((_, read)) => from = read,
+                Err(_) => return false,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// The client's descriptor, ready to be read (`load`) or written: a

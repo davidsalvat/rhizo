@@ -3,7 +3,9 @@
 //! slow paths: a call that waits, or a signal sent to a thread that waits.
 
 use super::{SA_RESTART, SIGSET, done, entry, read_u64};
-use crate::{Arch, BLOCK, Context, EAGAIN, EFAULT, EINTR, EINVAL, Outcome, Services, Sys, poll};
+use crate::{
+    Arch, BLOCK, Context, EAGAIN, EFAULT, EINTR, EINVAL, Kernel, Outcome, Services, Sys, poll,
+};
 use rhizo_cell::Cell;
 use rhizo_cell::signals::{self, Blocking, Info, SIG_DFL, Signals, UNBLOCKABLE};
 use rhizo_cell::space::Frames;
@@ -26,7 +28,7 @@ pub(super) fn running(s: &mut Signals, tid: u32) {
 /// The calling thread sleeps until monotonic time `until` (`u64::MAX`:
 /// until a signal), the call returning 0; a signal that ends the sleep
 /// writes the time left at `remaining` (0: nowhere) and returns `EINTR`.
-pub(crate) fn sleep<F, M, T, A: Frames, S: Services>(
+pub(crate) fn sleep<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     until: u64,
@@ -43,7 +45,7 @@ pub(crate) fn sleep<F, M, T, A: Frames, S: Services>(
 /// Records why the calling thread waits (a cell without a signal record
 /// has no handler: nothing ends its waits early). Without the memory for
 /// its entry, the wait goes on as a plain one.
-fn block<F, M, T, A: Frames, S: Services>(
+fn block<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     blocking: Blocking,
@@ -59,7 +61,7 @@ fn block<F, M, T, A: Frames, S: Services>(
 /// `rt_sigsuspend(mask, sigsetsize)`, and `pause()` (`mask_at` 0): waits
 /// with `mask` (the thread's own for `pause`) until a handler runs, then
 /// returns `EINTR` with the thread's mask as it was.
-pub(crate) fn suspend<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn suspend<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     mask_at: u64,
@@ -85,7 +87,7 @@ pub(crate) fn suspend<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
 /// The calling thread's mask becomes `set` until its call ends, the one it
 /// had saved to come back after (or in the frame of a handler that ends
 /// the call).
-fn take_mask<F, M, T, A: Frames, S: Services>(
+fn take_mask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     set: u64,
@@ -109,7 +111,7 @@ fn deliverable_now(cell: &Cell) -> bool {
 /// The mask at `addr` (`size` bytes; null: none) that `ppoll`, `pselect6`
 /// or `epoll_pwait` waits with (design D3). `Ok(Some(_))`: a signal it
 /// unblocks is pending, and the call ends at once with `EINTR`.
-fn wait_mask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn wait_mask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -134,7 +136,7 @@ fn wait_mask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 /// own) while it waits: `ppoll` and `epoll_pwait` (design D3). Its result,
 /// or `Err` with the outcome of a call a pending signal ends at once.
 #[inline(never)]
-pub(crate) fn masked<'c, F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn masked<'c, F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'c, F, M, T, A, S>,
     addr: u64,
@@ -157,7 +159,7 @@ pub(crate) fn masked<'c, F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
 /// descriptors, a sleep. As [`masked`], or `Err` with the outcome of a
 /// sleep.
 #[inline(never)]
-pub(crate) fn pselect6<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn pselect6<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -194,7 +196,7 @@ pub(crate) fn pselect6<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
 
 /// A call that waited with a mask of its own ended with `result`: the
 /// thread's mask comes back, unless the call waits on.
-fn mask_back(cell: &mut Cell, result: i64) {
+pub(crate) fn mask_back(cell: &mut Cell, result: i64) {
     if result == BLOCK {
         return;
     }
@@ -214,7 +216,13 @@ fn mask_back(cell: &mut Cell, result: i64) {
 /// `info` (null: nowhere), without running a handler; waits for one until
 /// the timeout (null: none), then `EAGAIN`. A handled signal outside
 /// `set` ends the wait with `EINTR`.
-pub(crate) fn rt_sigtimedwait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn rt_sigtimedwait<
+    F: EntryFormat,
+    M: PhysicalMemory,
+    T,
+    A: Frames,
+    S: Kernel<F, M, A>,
+>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -257,7 +265,7 @@ pub(crate) fn rt_sigtimedwait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S
 /// Takes the lowest signal of `set` pending for thread `tid`, its
 /// `siginfo_t` written at `info` (0: nowhere): the call's result, `None`
 /// if none is pending.
-fn take_one<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S>(
+fn take_one<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     s: &mut Signals,
     cx: &mut Context<'_, F, M, T, A, S>,
     tid: u32,
@@ -280,7 +288,7 @@ fn take_one<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S>(
     })
 }
 
-fn put_info<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn put_info<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     at: u64,
     sig: u8,
@@ -323,7 +331,7 @@ fn restarts(arch: Arch, nr: u64) -> bool {
 /// (design D4).
 #[cold]
 #[inline(never)]
-pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -340,7 +348,7 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
             .get(tid)
             .map(|t| t.wait)
             // A call that waits for a commit ends with it, as on Linux.
-            .filter(|w| !matches!(w, Wait::Ready | Wait::Commit { .. }))
+            .filter(|&w| waits(w))
         else {
             continue;
         };
@@ -361,6 +369,8 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
                 };
                 match wait {
                     _ if action.handler == SIG_DFL => None,
+                    // Its count is its result, once the handler runs.
+                    Wait::Io { .. } if t.done != 0 => None,
                     Wait::Io { .. }
                         if action.flags & SA_RESTART != 0
                             && restarts(arch, call_number(arch, &t.regs)) =>
@@ -388,17 +398,20 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
                     // Its handler runs, and then a call that moved nothing
                     // yet is made again, whatever `SA_RESTART` says: Linux
                     // does not interrupt it (design D6 of `add-volumes`).
-                    Wait::Volume | Wait::Ready | Wait::Commit { .. } => None,
+                    _ => None, // [`Wait::Volume`]
                 }
             }
         };
         let Some(t) = cell.threads.get_mut(tid) else {
             continue;
         };
-        if let Some(r) = result {
-            t.regs.gpr[0] = r as u64;
-        }
-        t.wait = Wait::Ready;
+        t.wait = match result {
+            Some(r) => {
+                t.regs.gpr[0] = r as u64;
+                Wait::Ready
+            }
+            None => Wait::Again,
+        };
         if let Some(s) = cell.signals.as_deref_mut() {
             running_off(s, tid);
         }
@@ -462,7 +475,7 @@ pub(crate) fn wakes(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
 
 /// Whether a thread in `wait` waits in a call a signal can end.
 fn waits(wait: Wait) -> bool {
-    !matches!(wait, Wait::Ready | Wait::Commit { .. })
+    !wait.is_ready() && !matches!(wait, Wait::Commit { .. })
 }
 
 /// The waiting thread's call is over (it runs next); its saved mask stays

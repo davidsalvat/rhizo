@@ -142,8 +142,12 @@ from its parent's budget when it is created, and come back when it ends.
   link-local addresses (cloud metadata) and the card's network. On QEMU's user
   network the gateway leads to the host's 127.0.0.1, so no cell can
   reach a database or development server on the host. The only
-  exceptions are the model endpoint the host grants, the package proxy
-  for builder cells, and what `rhizo up --allow` opens.
+  exceptions:
+  - the model endpoint `--llm` names, for that cell, its copies and those
+    of its children whose own policy names that endpoint;
+  - the package proxy, for builder cells;
+  - what `rhizo up --model` and `--allow` open, for every cell whose
+    policy allows it.
 - **The kernel knows addresses, not names.**
   - Allowing a DNS resolver allows exfiltration through DNS names.
   - An address shared by a CDN reaches every site behind it.
@@ -277,16 +281,43 @@ the core-private caches out of the timing channels.
 
 - **Not the default.** It costs density: the CPUs stay idle when their
   domain is idle, and work is never stolen across the set's edge.
+- **For isolation, not speed.** Two domains that talk a lot do better on
+  one CPU, even where the kernel issues a predictor barrier between them:
+  a channel round trip there took 2.9 µs with the barrier, and 56 µs with
+  a CPU for each, since every message wakes an idle CPU (Xeon 6975P-C, a
+  VM inside a VM; no figure for bare metal).
 - **Rules.** The boot CPU and at least one other CPU stay shared.
 - **What it leaves shared:** the last-level cache, memory bandwidth, the
   kernel's locks and the card.
-- **Host side.** For it to mean anything, the VMM must pin each vCPU to
-  its own physical core (`rhizo up --pin`).
+- **Host side.** For it to mean anything, each vCPU must have a physical
+  core of its own: `rhizo up --pin`, on every VMM. Without it `rhizo`
+  warns when it gives a set, and on a VM started with `--production` it
+  refuses.
 - **Measured.** Under KVM, about 12 bits per second pass on a shared CPU
   (`covert.cpu_bps`) and 8 to 12 with sets (`covert.cpu_sets_bps`): sets
   narrow the channel but do not close it on the CI runners, whose vCPUs
   are not pinned. Whether pinning closes it needs a dedicated host (an
   open question of D17).
+
+## Tenants hostile to each other: one VM each
+
+Domains share one kernel, and that kernel's memory maps every domain. A
+CPU bug that lets a cell read kernel memory, known or not published yet,
+reads the other domains' too, and so does a bug of the kernel itself.
+
+- **One `rhizo up` per tenant** when tenants may attack each other: a VM
+  is a boundary the hardware keeps. Within it, domains keep apart the
+  agents of one tenant.
+- **`rhizo up --pin`** on each, so that no two vCPUs of a VM share a
+  core, and **cores of its own for each VM**: `--pin` takes the first
+  cores it may use, so two VMs started alike get the same ones. Start each
+  under `taskset` with both hyperthreads of its cores, and no other work
+  there.
+- **A host each** for the highest value: VMs of one host still share its
+  last-level cache and its memory.
+- **What `rhizo up` reports.** It warns of what the kernel does not see
+  of the CPU, such as controls the VMM hides. On such a machine a VM per
+  tenant matters more.
 
 ## Audit log
 
@@ -344,8 +375,10 @@ deadline.
   copies have no children.
 - A **snapshot loaded from a file** carries no authority. The host places
   it. Its egress is narrowed to its new parent's and its limits capped.
-  Its handles are dropped unless the host binds them by name
-  (`rhizo load file --bind tools=12`).
+  Its handles are dropped unless the host binds them by name and says
+  their rights (`rhizo load file --bind tools=12:message`). The cell gets
+  those the file also asks for, and `rhizo load` prints both. Without
+  rights it is `observe`; with none in common the load is refused.
 
 ## Commands
 
@@ -358,6 +391,7 @@ rhizo grant channel 3 7 --label tools
 rhizo grant view 3:/data 7:/mnt/data --snapshot
 rhizo revoke G
 rhizo scope 3 --socket ./agent3.sock   # a host socket limited to 3's subtree
+rhizo scope 3 --socket ./ci.sock --save # its clients may also save the cells
 rhizo kill 3 --tree
 rhizo run agent --egress model --cpus 2-3 # an exclusive CPU set
 rhizo audit tail --cell 7                # who granted what, what was denied
@@ -376,10 +410,13 @@ bytes go to or come from. The address in its request is not used: the
 kernel connects to `rhizo scope` only. A transfer without a descriptor is
 refused, and at most 4 run at once.
 
-Giving someone a scope's socket lets them take the memory of the cells in
-its subtree out, keys included: they can suspend a cell and save it to a
-file of their own. The audit log then has the cell and that it was saved
-through the scope, but not the file.
+A scope's client cannot save a cell or a template, only drive the cells and
+read what they print: the kernel refuses each save and audits it. With
+`--save` it can take the memory of the cells in the subtree out, keys
+included, to a file of its own. The audit log then has the kernel's record of
+the save: the cell, the size and CRC-32C of the bytes, and the scope, but not
+the file. The client gets no byte before that record is in the log. A save
+whose record cannot be kept is refused, whoever asks.
 
 A cell creates children (phase 4) through `/run/rhizo/kernel`, a channel
 to the kernel granted with rights (`spawn`, `channel`, `derive`,

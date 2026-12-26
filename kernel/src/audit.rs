@@ -16,8 +16,13 @@ static RING: Global<Ring> = Global::new(Ring::new());
 /// domain whose root is kernel cell `domain` (0: none), with `detail` for
 /// people (cut at `DETAIL_MAX` bytes). Repeated denials fold.
 pub fn record(kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+    let _ = recorded(kind, cell, domain, detail);
+}
+
+/// [`record`]; `false` if the ring dropped it.
+pub fn recorded(kind: Kind, cell: u32, domain: u32, detail: &[u8]) -> bool {
     let now = crate::cell::now_ns();
-    RING.with(|r| r.record(now, kind, cell, domain, detail));
+    RING.with(|r| r.record(now, kind, cell, domain, detail))
 }
 
 /// [`record`] or [`caused`].

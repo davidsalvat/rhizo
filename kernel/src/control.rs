@@ -36,7 +36,7 @@ mod tree;
 
 use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
-use crate::cell::{self, Ending, Host, Resume, now_ns};
+use crate::cell::{self, Captured, Ending, Host, Resume, now_ns};
 use crate::memory;
 use alloc::boxed::Box;
 use alloc::format;
@@ -53,6 +53,7 @@ use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
 use rhizo_snapshot::bundle::BundleError;
 use rhizo_snapshot::{FormatError, Snapshot};
+use rhizo_virtio::vsock::TX_MAX;
 
 /// How often the boot CPU looks at the control channel while it has
 /// nothing to run: often right after a request, less when the host is quiet
@@ -67,9 +68,29 @@ const OUTPUT_EVERY_NS: u64 = 10_000_000;
 const FRAME_GAP_NS: u64 = 1_000_000_000;
 /// Most output kept for a cell nobody watches (as a cell's own capture).
 const KEPT_OUTPUT: usize = 1 << 20;
-/// Longest the kernel waits, before the power off, for its last frames
-/// to leave (`link::finish`).
+/// Most bytes that wait for the host in its queue while more output of cells
+/// goes in, and while more audit records do. The rest of the 4 MiB that end
+/// the connection is for replies: what cells cause never ends it (design D1
+/// of `keep-room-for-the-operator`).
+const OUTPUT_QUEUED: usize = TX_MAX / 2;
+const RECORDS_QUEUED: usize = TX_MAX / 8 * 5;
+/// Least a watcher is sent at a time if its cell printed as much, the headers
+/// of its frames counted: when the queue has no room for that much for
+/// everyone, cells take turns.
+const PART_MIN: usize = 4 << 10;
+/// Least room in the queue for more output: a part for all watchers of any
+/// cell.
+const ROOM_MIN: usize = WATCHERS * PART_MIN;
+/// More than the header and fixed fields of an `output` frame and a whole
+/// `ended` frame take.
+const FRAMES: usize = 64;
+/// Longest the kernel waits for its frames to leave (`link::finish`): its
+/// last ones before the power off, and a save's record before the save.
 const FINISH_NS: u64 = 1_000_000_000;
+/// As [`FINISH_NS`], for a save after one whose record did not leave: no
+/// cell runs on this CPU meanwhile, so while the host reads nothing it
+/// stops for the longer time once, however many saves wait.
+const STUCK_NS: u64 = 10_000_000;
 /// Most cells one fork makes.
 const MAX_FORK: u32 = 1024;
 /// Most watchers a cell has before an `output` is refused (design D4 of
@@ -100,6 +121,10 @@ struct Entry {
     /// what its parent's row says. A cell promoted keeps it.
     root: u32,
     out: Vec<u8>,
+    /// Bytes it printed before `out` and after it that nobody will have, and
+    /// that no watcher was told of (change `say-lost-output`).
+    cut: u64,
+    lost: u64,
     /// Requests streaming its output.
     watchers: Vec<u32>,
     /// What a loaded cell takes when it is resumed.
@@ -133,7 +158,7 @@ impl Entry {
 struct Pending {
     placement: Option<Placement>,
     skip: u32,
-    bind: Vec<(Vec<u8>, u32)>,
+    bind: Vec<rhizo_control::Bind>,
     bind_accel: Vec<rhizo_control::AccelGrant>,
 }
 
@@ -146,6 +171,9 @@ struct Server {
     ended: Vec<u32>,
     /// Every module child up to this kernel cell is in the table.
     adopted: u32,
+    /// The cell whose turn it is to have its output sent, when there was no
+    /// room for all.
+    turn: u32,
     /// Some ended since [`end_waiting`](Self::end_waiting) and since
     /// [`forget`](Self::forget) looked.
     news: (bool, bool),
@@ -157,10 +185,21 @@ struct Server {
     vsock: Option<u32>,
     /// The accelerators the host registered (version 6).
     accels: Vec<accel::Device>,
+    /// The size and CRC-32C of the file the request in progress fetched,
+    /// for its record (design D4 of `record-saves-in-the-kernel`).
+    fetched: Option<(usize, u32)>,
+    /// The root of the scope around the request in progress, for the record
+    /// of a save (design D1 of `record-saves-in-the-kernel`).
+    scope: Option<u32>,
+    /// The last save was refused because its record did not leave.
+    stuck: bool,
 }
 
-/// The control channel: the vsock stream while the host is connected to
-/// it, the serial line otherwise (design D2 of `control-over-vsock`).
+/// The control channel: the serial line until the host connects to the
+/// vsock stream, and that stream from then on (design D2 of
+/// `control-over-vsock`). While the host has no connection to it, records
+/// and output wait where they are, and replies are lost with the connection
+/// that asked (design D2 of `keep-room-for-the-operator`).
 mod link {
     use crate::arch::console::control as serial;
     use crate::vsock;
@@ -190,11 +229,15 @@ mod link {
         }
     }
 
-    /// Sends what is still queued for the host before the power off,
-    /// waiting at most [`FINISH_NS`](super::FINISH_NS): a frame queued on
-    /// the vsock connection, or in the device, would be lost with the VM.
-    pub fn finish() {
-        vsock::finish(crate::cell::now_ns() + super::FINISH_NS);
+    /// Sends what is still queued for the host, waiting at most `ns`
+    /// nanoseconds: a frame queued on the vsock
+    /// connection, or in the device, would be lost with the VM. Returns
+    /// whether all of it left on the channel `on` (a vsock connection, else
+    /// the serial line, which holds nothing back).
+    pub fn finish(on: Option<u32>, ns: u64) -> bool {
+        vsock::finish(crate::cell::now_ns() + ns)
+            && vsock::connection() == on
+            && vsock::queued().is_some()
     }
 }
 
@@ -217,11 +260,15 @@ pub fn serve() {
         next: 1,
         ended: Vec::new(),
         adopted: 0,
+        turn: 0,
         news: (false, false),
         decoder: Decoder::new(),
         items: Vec::new(),
         vsock: None,
         accels: Vec::new(),
+        fetched: None,
+        scope: None,
+        stuck: false,
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -241,7 +288,7 @@ pub fn serve() {
         for item in core::mem::take(&mut server.items) {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.
-                link::finish();
+                link::finish(server.vsock, FINISH_NS);
                 accel::report();
                 crate::stack::report();
                 return;
@@ -250,8 +297,10 @@ pub fn serve() {
         server.reap();
         server.expire();
         server.flush();
-        server.audit();
-        server.forget();
+        // A record that waits still needs its cell's row.
+        if server.audit() {
+            server.forget();
+        }
         let now = now_ns();
         if busy {
             fast_until = now + FAST_FOR_NS;
@@ -264,15 +313,17 @@ pub fn serve() {
         // Watched cells' output goes out as soon as they wait for something
         // (an agent's reply, then its read of the next line), else every
         // `OUTPUT_EVERY_NS` (design D3 of `add-interactive-chat`).
-        let watched: Vec<u32> = server
-            .cells
-            .iter()
-            .filter(|e| !e.watchers.is_empty())
-            .filter_map(|e| match e.place {
-                Place::Live(cell) => Some(cell),
-                _ => None,
-            })
-            .collect();
+        let mut watched: Vec<u32> = Vec::new();
+        // Whether output or an end waited for room in the queue.
+        let mut left = false;
+        for e in server.cells.iter().filter(|e| !e.watchers.is_empty()) {
+            match e.place {
+                Place::Live(cell) => watched.push(cell),
+                Place::Ended(_) => left = true,
+                _ => {}
+            }
+            left |= e.waits();
+        }
         let flush_at = now + OUTPUT_EVERY_NS;
         let Server {
             host,
@@ -293,9 +344,10 @@ pub fn serve() {
                 || decoder.in_frame()
                 || crate::vsock::connection() != on
                 || h.has_finished()
-                || (!watched.is_empty() && now_ns() >= flush_at)
-                || watched.iter().any(|&cell| h.has_output(cell))
-                || audit::pending()
+                || (room(OUTPUT_QUEUED) >= ROOM_MIN
+                    && (((left || !watched.is_empty()) && now_ns() >= flush_at)
+                        || watched.iter().any(|&cell| h.has_output(cell))))
+                || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
         });
     }
@@ -391,6 +443,7 @@ impl Server {
         let (name, target) = about(&request);
         let admin = administered(&request);
         let outcome = self.apply(id, request);
+        let fetched = self.fetched.take();
         match &outcome {
             Err((error, why))
                 if matches!(error, Error::Denied | Error::Invalid)
@@ -418,11 +471,18 @@ impl Server {
                         Body::Cells(c) => (c.first().copied().unwrap_or(0), detail),
                         _ => (target, detail),
                     };
+                    // First: a label, which the host chose, cannot pass for it.
+                    let detail = match fetched {
+                        Some((n, crc)) => format!("{n} bytes, crc {crc:08x}: {detail}"),
+                        None => detail,
+                    };
                     let (cell, detail) = (self.kernel_of(cell), detail.as_bytes());
                     let record = |text| audit::record(kind, cell, 0, text);
                     match kind {
-                        // Every rule of the floor shows.
-                        Kind::Floor => rhizo_control::audit::pieces(detail).for_each(record),
+                        // Every rule of the floor shows, and all a load gave.
+                        _ if kind == Kind::Floor || fetched.is_some() => {
+                            rhizo_control::audit::pieces(detail).for_each(record)
+                        }
                         _ => record(detail),
                     }
                 }
@@ -457,9 +517,16 @@ impl Server {
 
     /// Sends the host the audit records waiting, its identifiers in place
     /// of the kernel's, with the root of each cell's domain where the
-    /// record did not name it.
-    fn audit(&self) {
-        while let Some(mut r) = audit::take() {
+    /// record did not name it, while the queue has room for them. Returns
+    /// whether none waits any more.
+    fn audit(&self) -> bool {
+        loop {
+            if room(RECORDS_QUEUED) == 0 {
+                return !audit::pending();
+            }
+            let Some(mut r) = audit::take() else {
+                return true;
+            };
             if r.domain == 0 {
                 r.domain = self.host.tree().root_of(r.cell).unwrap_or(0);
             }
@@ -592,13 +659,11 @@ impl Server {
             Request::ResumeTree(target) => self.resume_tree(target),
             Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
             Request::Approvals => self.approvals(None),
-            Request::Answer { id: n, approve } => match self.host.answer_approval(n, approve) {
-                true => Ok(Body::None),
-                false => Err((
-                    Error::Invalid,
-                    format!("no add waits for the operator as approval {n}"),
-                )),
-            },
+            Request::Answer {
+                id: n,
+                approve,
+                shown,
+            } => self.answer(n, approve, shown),
             Request::Policy {
                 cell,
                 egress,
@@ -609,7 +674,11 @@ impl Server {
                 limits,
                 budgets,
             } => self.limits(cell, &limits, budgets),
-            Request::Scoped { root, request } => self.scoped(id, root, *request),
+            Request::Scoped {
+                root,
+                save,
+                request,
+            } => self.scoped(id, root, save, *request),
             Request::Floor {
                 deny,
                 carved,
@@ -641,6 +710,8 @@ impl Server {
                     Place::Ended(state) => {
                         entry.place = Place::Ended(state);
                         self.flush();
+                        // No room for the rest of its output.
+                        self.tell_end(target);
                         self.cells.retain(|e| e.id != target);
                         self.ended.retain(|&id| id != target);
                     }
@@ -681,7 +752,7 @@ impl Server {
             Request::Freeze(target) => {
                 let cell = self.live(target)?;
                 let out = self.host.take_output(cell).unwrap_or_default();
-                keep(&mut self.entry(target)?.out, &out);
+                self.entry(target)?.keep(&out);
                 if !self.host.freeze(cell) {
                     // It ended meanwhile, or memory is short.
                     self.reap();
@@ -1096,10 +1167,54 @@ impl Server {
                 ));
             }
         };
-        self.host
-            .send_bytes(to.ip, to.port, to.token, &bytes)
-            .map_err(transfer)?;
+        let how = if views { "save --with-views" } else { "save" };
+        self.send(how, target, to, &bytes)?;
         Ok(Body::Bytes(bytes.len() as u64))
+    }
+
+    /// Sends the host the `bytes` of a save (`how`) of host cell `target`,
+    /// once its record left the VM (design D1 and D7 of
+    /// `record-saves-in-the-kernel`): refused, and no byte sent, if that
+    /// record cannot be kept. A transfer that fails is recorded too (D2).
+    fn send(
+        &mut self,
+        how: &str,
+        target: u32,
+        to: rhizo_control::Host,
+        bytes: &[u8],
+    ) -> Result<(), (Error, String)> {
+        let cell = self.kernel_of(target);
+        let n = bytes.len();
+        // What every file ends in.
+        let crc = bytes.last_chunk().map_or(0, |&crc| u32::from_le_bytes(crc));
+        let [a, b, c, d] = to.ip;
+        let scope = self
+            .scope
+            .map_or(String::new(), |root| format!(", scoped to cell {root}"));
+        let detail = format!(
+            "{how} of cell {target}, {n} bytes, crc {crc:08x}, to {a}.{b}.{c}.{d}:{}{scope}",
+            to.port
+        );
+        let _ = self.audit(); // makes room for it
+        let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
+        let wait = if self.stuck { STUCK_NS } else { FINISH_NS };
+        let sent = self.audit() || (link::finish(self.vsock, wait) && self.audit());
+        self.stuck = !(sent && link::finish(self.vsock, wait));
+        if !kept || self.stuck {
+            return Err((
+                Error::Failed,
+                String::from("the audit log is full: no save goes unrecorded"),
+            ));
+        }
+        self.host
+            .send_bytes(to.ip, to.port, to.token, bytes)
+            .map_err(|(e, left)| {
+                let detail = format!(
+                    "save of cell {target} cut: at most {left} of {n} bytes left, crc {crc:08x}"
+                );
+                audit::record(Kind::Saved, cell, 0, detail.as_bytes());
+                transfer(e)
+            })
     }
 
     /// A tracked or diff save of suspended cell `target` (design D2 of
@@ -1159,9 +1274,12 @@ impl Server {
         if let Some(id) = id {
             *tracked = id;
         }
-        self.host
-            .send_bytes(to.ip, to.port, to.token, &bytes)
-            .map_err(transfer)?;
+        let how = match (track, since) {
+            (true, None) => "save --track",
+            (true, Some(_)) => "save --track --since",
+            (false, _) => "save --since",
+        };
+        self.send(how, target, to, &bytes)?;
         let bytes = bytes.len() as u64;
         Ok(match id {
             Some(export_id) => Body::Saved { bytes, export_id },
@@ -1178,7 +1296,7 @@ impl Server {
         template: bool,
         from: rhizo_control::Host,
         placement: &Placement,
-        bind: &[(Vec<u8>, u32)],
+        bind: &[rhizo_control::Bind],
     ) -> Result<Vec<u8>, (Error, String)> {
         // A placement is checked before any byte moves; its parent again
         // when it applies. So are the cells labels are bound to.
@@ -1194,8 +1312,8 @@ impl Server {
                     ),
                 ));
             }
-            for (_, cell) in bind {
-                self.node_of(*cell)?;
+            for b in bind {
+                self.node_of(b.cell)?;
             }
         }
         // One to be a root waits for no cell, whatever else it is given.
@@ -1210,6 +1328,9 @@ impl Server {
         self.host
             .fetch_bytes(from.ip, from.port, from.token, size, &mut bytes)
             .map_err(transfer)?;
+        self.fetched = bytes
+            .last_chunk()
+            .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
         Ok(bytes)
     }
 
@@ -1221,7 +1342,7 @@ impl Server {
         bytes: Vec<u8>,
         template: bool,
         placement: Placement,
-        (bind, bind_accel): (Vec<(Vec<u8>, u32)>, Vec<rhizo_control::AccelGrant>),
+        (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
     ) -> Outcome {
         // A delta file loads against its base module (design D4 of
         // `add-cell-modules`).
@@ -1287,6 +1408,8 @@ impl Server {
             cell,
             root: root.unwrap_or(id),
             out: Vec::new(),
+            cut: 0,
+            lost: 0,
             watchers: Vec::new(),
             pending,
             tracked: 0,
@@ -1353,9 +1476,7 @@ impl Server {
             self.cells[k].place = Place::Suspended(s);
         }
         let bytes = bytes.ok_or((Error::NoMemory, String::from("the file does not fit")))?;
-        self.host
-            .send_bytes(to.ip, to.port, to.token, &bytes)
-            .map_err(transfer)?;
+        self.send("save --tree", target, to, &bytes)?;
         Ok(Body::Bytes(bytes.len() as u64))
     }
 
@@ -1545,6 +1666,8 @@ impl Server {
             cell,
             root: root.unwrap_or(id),
             out: Vec::new(),
+            cut: 0,
+            lost: 0,
             watchers: Vec::new(),
             pending: None,
             tracked: 0,
@@ -1566,11 +1689,9 @@ impl Server {
                 Place::Ended(_) => stats.ended += 1,
             }
         }
-        let (total, free) =
-            memory::with_frames(|f| (f.usable_frames() as u64, f.free_frames() as u64))
-                .unwrap_or((0, 0));
+        let total = memory::with_frames(|f| f.usable_frames() as u64).unwrap_or(0);
         stats.memory_total = total * FRAME_SIZE;
-        stats.memory_free = free * FRAME_SIZE;
+        stats.memory_free = memory::free_for_cells() * FRAME_SIZE;
         stats
     }
 
@@ -1587,7 +1708,10 @@ impl Server {
             let Some(entry) = self.cells.iter_mut().find(|e| e.cell == finished.id) else {
                 continue;
             };
-            keep(&mut entry.out, &finished.output);
+            entry.keep(&Captured {
+                bytes: finished.output,
+                lost: finished.lost,
+            });
             if finished.ending != Ending::Suspended {
                 // A suspended cell ends when its parent's end cascades.
                 if let Place::Suspended(snapshot) = &entry.place {
@@ -1699,46 +1823,98 @@ impl Server {
             *row = self.ended[*row] as usize;
         }
         gone.sort_unstable();
+        // A row whose watchers do not know its end yet only loses its output.
+        gone.retain(|&id| match self.entry(id as u32) {
+            Ok(e) if !e.watchers.is_empty() => {
+                e.cut += core::mem::take(&mut e.out).len() as u64;
+                self.news.1 = true;
+                false
+            }
+            _ => true,
+        });
         let kept = |id: &u32| gone.binary_search(&(*id as usize)).is_err();
         self.cells.retain(|e| kept(&e.id));
         self.ended.retain(kept);
     }
 
-    /// Sends watched cells' new output, and tells their watchers when they
-    /// ended.
+    /// Sends watched cells' new output, an equal part of the room in the
+    /// queue for each watcher, and tells them when their cell ended. With too
+    /// little room for all, cells take turns.
     fn flush(&mut self) {
-        for entry in &mut self.cells {
+        let mut room = room(OUTPUT_QUEUED);
+        let watchers: usize = self.cells.iter().map(|e| e.watchers.len()).sum();
+        if watchers == 0 || room < ROOM_MIN {
+            return;
+        }
+        let part = (room / watchers).max(PART_MIN);
+        let first = self.cells.partition_point(|e| e.id < self.turn);
+        for i in (first..self.cells.len()).chain(0..first) {
+            let entry = &mut self.cells[i];
             if entry.watchers.is_empty() {
                 continue;
             }
-            if let Place::Live(cell) = entry.place
+            if part * entry.watchers.len() > room {
+                self.turn = entry.id;
+                return;
+            }
+            // What waits here goes first; the rest waits in the cell's own
+            // capture, which is bounded.
+            if !entry.waits()
+                && let Place::Live(cell) = entry.place
                 && let Some(new) = self.host.take_output(cell)
             {
-                keep(&mut entry.out, &new);
+                (entry.out, entry.lost) = (new.bytes, new.lost);
             }
-            for data in core::mem::take(&mut entry.out).chunks(MAX_OUTPUT) {
+            let data = entry.next((part - FRAMES).min(MAX_OUTPUT));
+            let n = data.len();
+            if n > 0 || matches!(entry.place, Place::Ended(_)) {
+                room -= (n + FRAMES) * entry.watchers.len();
+            }
+            if n > 0 {
                 let message = Message::Output {
                     cell: entry.id,
-                    data: data.to_vec(),
+                    data,
                 };
                 for &w in &entry.watchers {
                     send(w, &message);
                 }
             }
-            if let Place::Ended(state) = entry.place {
-                for w in entry.watchers.drain(..) {
-                    send(
-                        w,
-                        &Message::Ended {
-                            cell: entry.id,
-                            state,
-                            signal: entry.signal,
-                        },
-                    );
-                }
+            if !entry.waits() {
+                let id = entry.id;
+                self.tell_end(id);
             }
         }
     }
+
+    /// Tells the watchers of host cell `id` how it ended, if it did, and how
+    /// much of its output they do not get.
+    fn tell_end(&mut self, id: u32) {
+        if let Ok(entry) = self.entry(id)
+            && let Place::Ended(state) = entry.place
+        {
+            let left = entry.cut + entry.out.len() as u64 + entry.lost;
+            for w in entry.watchers.drain(..) {
+                if left > 0 {
+                    let (cell, data) = (entry.id, lost(left));
+                    send(w, &Message::Output { cell, data });
+                }
+                send(
+                    w,
+                    &Message::Ended {
+                        cell: entry.id,
+                        state,
+                        signal: entry.signal,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// How many bytes may go into the queue to the host before `most` wait
+/// there: none while the host's connection is lost.
+fn room(most: usize) -> usize {
+    crate::vsock::queued().map_or(0, |n| most.saturating_sub(n))
 }
 
 /// Audits the end of kernel cell `cell` with `record`.
@@ -2045,11 +2221,41 @@ fn describe(e: FormatError) -> String {
     }
 }
 
-/// Appends `new` to `out`, keeping at most [`KEPT_OUTPUT`] bytes (the
-/// newest).
-fn keep(out: &mut Vec<u8>, new: &[u8]) {
-    out.extend_from_slice(new);
-    if out.len() > KEPT_OUTPUT {
-        out.drain(..out.len() - KEPT_OUTPUT);
+/// What takes the place of `n` bytes in a cell's output.
+fn lost(n: u64) -> Vec<u8> {
+    format!("\n[rhizo: {n} bytes of output lost, as the kernel had no room for them]\n")
+        .into_bytes()
+}
+
+impl Entry {
+    /// Appends `new` to its output, keeping at most [`KEPT_OUTPUT`] bytes
+    /// (the newest).
+    fn keep(&mut self, new: &Captured) {
+        if self.lost > 0 && !new.bytes.is_empty() {
+            self.out.extend(lost(core::mem::take(&mut self.lost)));
+        }
+        self.lost += new.lost;
+        self.out.extend_from_slice(&new.bytes);
+        let over = self.out.len().saturating_sub(KEPT_OUTPUT);
+        self.out.drain(..over);
+        self.cut += over as u64;
+    }
+
+    /// Whether output, or how much of it was lost, waits for its watchers.
+    fn waits(&self) -> bool {
+        self.cut > 0 || !self.out.is_empty() || self.lost > 0
+    }
+
+    /// The next bytes for its watchers, `most` at most or a notice of what
+    /// was lost there; none if nothing waits.
+    fn next(&mut self, most: usize) -> Vec<u8> {
+        if self.cut > 0 {
+            return lost(core::mem::take(&mut self.cut));
+        }
+        if self.out.is_empty() && self.lost > 0 {
+            return lost(core::mem::take(&mut self.lost));
+        }
+        let rest = self.out.split_off(self.out.len().min(most));
+        core::mem::replace(&mut self.out, rest)
     }
 }

@@ -9,6 +9,12 @@ pub struct Finished {
     pub id: u32,
     pub ending: Ending,
     pub output: Vec<u8>,
+    /// How many bytes it printed after the last take that were not kept.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub lost: u64,
     /// The CPU time it used, while it had a quota on it.
     pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
@@ -35,6 +41,24 @@ pub(super) struct Suspended {
     pub(super) resized: bool,
 }
 
+/// How often an idle boot CPU looks at a run's stop condition in in-kernel
+/// tests ([`Host::wait_unwatched`]).
+#[cfg(feature = "ktest")]
+pub(super) const WATCH_NS: u64 = 10_000_000;
+
+/// How many of those looks found something to do that nothing announced,
+/// since last asked. A line to read, never a reason to pass or fail a test:
+/// on a busy machine a wake-up may be on its way for longer than a look
+/// waits for it.
+#[cfg(feature = "ktest")]
+static UNANNOUNCED: AtomicU32 = AtomicU32::new(0);
+
+/// Takes the count of [`UNANNOUNCED`] looks.
+#[cfg(feature = "ktest")]
+pub fn take_unannounced() -> u32 {
+    UNANNOUNCED.swap(0, Ordering::Relaxed)
+}
+
 /// The cells of the machine: the live ones in the shared scheduler (or on
 /// the CPU running them), ended ones kept until the caller looks at them.
 /// [`run`](Self::run) uses every CPU. Every other operation acts on one
@@ -50,6 +74,12 @@ pub struct Host {
     /// shapes the scheduler, kept here so that a tree change on round
     /// robin tests one field, no lock.
     pub(super) by_weight: bool,
+    /// When to compute again the shares an end found no memory for, and how
+    /// long that is after the last try.
+    pub(super) late: Option<(u64, u64)>,
+    /// Cells that may enter before the scheduler's queues need more room:
+    /// this many at least.
+    pub(super) room_left: usize,
     pub(super) finished: Vec<Finished>,
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
@@ -71,6 +101,10 @@ pub struct Host {
     /// its stop condition again, even with nothing to run (a control
     /// kernel's poll of the serial line, design D4 of `add-control-plane`).
     look_every: Option<u64>,
+    /// Whether the boot CPU waits as outside in-kernel tests: see
+    /// [`wait_unwatched`](Self::wait_unwatched).
+    #[cfg(feature = "ktest")]
+    unwatched: bool,
     /// The output [`output`](Self::output) copied last.
     pub(super) peeked: Vec<u8>,
     /// Whether other CPUs run cells: during a run on several CPUs (see
@@ -161,9 +195,13 @@ impl Host {
             wire_delay: None,
             wire_addr: None,
             look_every: None,
+            #[cfg(feature = "ktest")]
+            unwatched: false,
             peeked: Vec::new(),
             others: false,
             by_weight: false,
+            late: None,
+            room_left: 0,
             until: None,
             tree: TreeCell::new(),
             grants: GrantsCell::new(),
@@ -182,6 +220,43 @@ impl Host {
     /// again).
     pub fn look_every(&mut self, ns: Option<u64>) {
         self.look_every = ns;
+    }
+
+    /// In-kernel tests: the boot CPU, idle in a run on several CPUs, waits
+    /// until something wakes it, as outside tests. For tests of wake-ups, of
+    /// how often idle CPUs look or of the CPU time cells get: in every other test it looks each
+    /// [`WATCH_NS`], since a condition that comes true while other CPUs run
+    /// every cell wakes nobody.
+    #[cfg(feature = "ktest")]
+    pub fn wait_unwatched(&mut self) {
+        self.unwatched = true;
+    }
+
+    /// [`wait`], for [`WATCH_NS`] at most unless
+    /// [`wait_unwatched`](Self::wait_unwatched). A run that a lost wake-up
+    /// would have stopped goes on, so it is counted ([`UNANNOUNCED`]): the
+    /// boot CPU has something to do, nothing woke it since it last waited,
+    /// nor does in the next millisecond, in which a wake-up on its way comes
+    /// and another CPU takes a cell it was about to.
+    #[cfg(feature = "ktest")]
+    fn watched_wait(&self, wake: Option<u64>) {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let look = now_ns() + WATCH_NS;
+        if !self.others || self.unwatched || wake.is_some_and(|at| at <= look) {
+            return wait(wake);
+        }
+        wait(Some(look));
+        let told = || crate::smp::BOOT_WAKES.load(Ordering::Acquire);
+        let seen = SEEN.swap(told(), Ordering::Relaxed);
+        let left = || told() == seen && self.shared.with(|s| left_to_boot(s, now_ns()));
+        let end = now_ns() + 1_000_000;
+        while left() {
+            if now_ns() >= end {
+                UNANNOUNCED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// A host whose cells get no address-space tag: every switch flushes the
@@ -404,7 +479,7 @@ impl Host {
             cpus: 0,
             shares: false,
             abi: Abi::new(user::ABI),
-            output: output.then(Vec::new),
+            output: output.then(Captured::default),
             echo,
             random: None,
             demand: OnDemand::default(),
@@ -714,8 +789,14 @@ impl Host {
         if let Some(due) = self.approvals_due() {
             wake = Some(wake.map_or(due, |w| w.min(due)));
         }
+        // Shares an end found no memory for.
+        if let Some((due, _)) = self.late {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
         // Never past the run's time limit: another CPU's timer may hold the
         // cells' deadline, and nothing else may wake this CPU.
+        #[cfg(feature = "ktest")]
+        let wait = |wake| self.watched_wait(wake);
         match wake {
             Some(at) => {
                 wait(Some(self.until.map_or(at, |until| at.min(until))));

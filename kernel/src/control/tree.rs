@@ -6,7 +6,7 @@
 
 use super::{Body, Entry, Error, Outcome, Place, Server, no_memory};
 use crate::audit::{self, Kind};
-use crate::cell::wire_egress;
+use crate::cell::{wire_egress, wire_limits, wire_modules};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -68,6 +68,11 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
     (error, String::from(why))
 }
 
+/// The refusal of no limits for a cell that gave part of them away.
+const CARVED: &str = "it has children or a module budget, carved from its limits: give it \
+                      memory, sockets and descendants (--mem, --sockets, --cells), or end its \
+                      children first";
+
 /// How the refusal of an exposure check past its bound begins.
 pub(super) const TOO_COMPLEX: &str = "exposure check too complex";
 
@@ -91,46 +96,6 @@ fn limits_of(l: &wire::Limits) -> cap::Limits {
         sockets: l.sockets,
         cells: l.cells,
     }
-}
-
-fn wire_limits(l: cap::Limits) -> wire::Limits {
-    wire::Limits {
-        memory: l.memory,
-        cpu_ns: l.cpu_ns,
-        sockets: l.sockets,
-        cells: l.cells,
-    }
-}
-
-/// A module policy on the wire, `None` for the empty one (version 5).
-fn wire_modules(p: &cap::modules::Policy) -> Option<alloc::boxed::Box<wire::cell::Modules>> {
-    use wire::cell::{Allow, allow};
-    if p.is_empty() {
-        return None;
-    }
-    let b = p.budget();
-    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
-    Some(alloc::boxed::Box::new(wire::cell::Modules {
-        children: b.children,
-        memory: b.memory,
-        cpu_ns: b.cpu_ns,
-        sockets: b.sockets,
-        host: p.approver() == cap::modules::Approver::Host,
-        entries: p
-            .entries()
-            .iter()
-            .map(|e| Allow {
-                module: e.module.as_bytes().to_vec(),
-                version: e.version.as_bytes().to_vec(),
-                memory: e.caps.memory,
-                cpu_ns: e.caps.cpu_ns,
-                sockets: e.caps.sockets,
-                flags: bit(e.ask, allow::ASK)
-                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
-                    | bit(e.unsigned, allow::UNSIGNED),
-            })
-            .collect(),
-    }))
 }
 
 /// The tree's egress policy from the wire's: each rule checked, with the
@@ -165,7 +130,15 @@ pub(super) fn egress_of(e: &wire::Egress) -> Result<cap::Egress, (Error, String)
                             format!("egress rule {}: ports {} to {} are none", k + 1, r.lo, r.hi)
                         })
                     })?;
-                out.push(rule);
+                out.push(match r.opens {
+                    false => rule,
+                    true => rule.opening().ok_or_else(|| {
+                        let k = k + 1;
+                        invalid(format!(
+                            "egress rule {k}: only TCP to one address and port opens the floor"
+                        ))
+                    })?,
+                });
             }
             cap::Egress::rules(&out).map_err(tree_error)?
         }
@@ -366,7 +339,16 @@ impl Server {
             0 => HOST,
             id => self.node_of(id)?,
         };
-        Ok((parent, spec_of(p)?))
+        let spec = spec_of(p)?;
+        // Dropped in silence, it would be a cell that cannot connect.
+        let above = self.host.tree().get(parent).map(|n| n.egress());
+        if above.is_some_and(|e| spec.egress.opens_beyond(e)) {
+            return Err((
+                Error::Denied,
+                String::from("its egress opens an endpoint its parent's does not"),
+            ));
+        }
+        Ok((parent, spec))
     }
 
     /// The domain the row of kernel cell `cell` counts for, from that of
@@ -592,7 +574,10 @@ impl Server {
         let old = self.host.tree().get(cell).map(|n| n.limits());
         self.host
             .set_tree_limits(cell, limits_of(limits), Actor::Host)
-            .map_err(tree_error)?;
+            .map_err(|e| match e {
+                cap::Error::Unlimited => (Error::Invalid, String::from(CARVED)),
+                e => tree_error(e),
+            })?;
         if budgets != wire::Budgets::NONE
             && let Err(e) = self.set_budgets(cell, budgets)
         {
@@ -628,10 +613,12 @@ impl Server {
     /// `request` from a client limited to host cell `root`'s subtree
     /// (spec `control-plane`, scoped host access): refused unless every
     /// cell it names is in the subtree, it moves nothing out of it, and it
-    /// widens no policy or limit. The kernel checks it, not only the
+    /// widens no policy or limit, and, without `save`, it takes no cell's
+    /// bytes out (design D5 of `record-saves-in-the-kernel`). The kernel
+    /// checks it, not only the
     /// host's server (design D14). The request is audited with its scope,
     /// let through or refused (design D18).
-    pub(super) fn scoped(&mut self, id: u32, root: u32, request: Request) -> Outcome {
+    pub(super) fn scoped(&mut self, id: u32, root: u32, save: bool, request: Request) -> Outcome {
         let top = self.node_of(root)?;
         let (name, target) = super::about(&request);
         // Where a transfer goes, never its token.
@@ -645,7 +632,7 @@ impl Server {
             }
             _ => String::new(),
         };
-        let mut checked = self.within(top, root, &request);
+        let mut checked = self.within(top, root, save, &request);
         if let (
             Ok(None),
             Request::Load {
@@ -677,7 +664,10 @@ impl Server {
                     0,
                     format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
                 );
-                self.execute(id, request)
+                self.scope = Some(root);
+                let outcome = self.execute(id, request);
+                self.scope = None;
+                outcome
             }
             Ok(Some(body)) => Ok(body),
             Err((error, why)) => {
@@ -706,6 +696,7 @@ impl Server {
         &self,
         top: u32,
         root: u32,
+        save: bool,
         request: &Request,
     ) -> Result<Option<Body>, (Error, String)> {
         let out = |what: &str| {
@@ -766,12 +757,13 @@ impl Server {
                     String::from("module policies are the host's to give"),
                 ));
             }
+            Request::Run(_) => {}
             Request::Load { placement, .. } if !placed(self, placement) => {
                 return out("the loaded cell's parent");
             }
             Request::Load { bind, .. } => {
-                if let Some((_, cell)) = bind.iter().find(|(_, c)| !inside(self, *c)) {
-                    return out(&format!("cell {cell}"));
+                if let Some(b) = bind.iter().find(|b| !inside(self, b.cell)) {
+                    return out(&format!("cell {}", b.cell));
                 }
             }
             // The host's server ends its clients' watches, unscoped
@@ -780,9 +772,6 @@ impl Server {
                 return Err((Error::Denied, String::from("unwatch is the host's")));
             }
             Request::Grants(0) => return out("the whole grant table"),
-            Request::Grants(cell) if !inside(self, *cell) => {
-                return out(&format!("cell {cell}"));
-            }
             Request::Fork {
                 cell, placement, ..
             } => {
@@ -801,7 +790,8 @@ impl Server {
                     return out("the copies' place");
                 }
             }
-            Request::Kill(cell)
+            Request::Grants(cell)
+            | Request::Kill(cell)
             | Request::KillTree(cell)
             | Request::Signal { cell, .. }
             | Request::Suspend(cell)
@@ -812,13 +802,27 @@ impl Server {
             | Request::CloseInput(cell)
             | Request::Freeze(cell)
             | Request::WriteFile { cell, .. }
-            | Request::Input { cell, .. }
-            | Request::Save { cell, .. }
+            | Request::Input { cell, .. } => {
+                if !inside(self, *cell) {
+                    return out(&format!("cell {cell}"));
+                }
+            }
+            // Every request whose reply or transfer is a cell's memory or
+            // files: a new one belongs here.
+            Request::Save { cell, .. }
             | Request::SaveTree { cell, .. }
-            | Request::SaveViews { cell, .. }
-                if !inside(self, *cell) =>
-            {
-                return out(&format!("cell {cell}"));
+            | Request::SaveViews { cell, .. } => {
+                if !inside(self, *cell) {
+                    return out(&format!("cell {cell}"));
+                }
+                if !save {
+                    return Err((
+                        Error::Denied,
+                        String::from(
+                            "this scope may not save: its owner starts it with `rhizo scope --save`",
+                        ),
+                    ));
+                }
             }
             Request::Reparent { cell, to, .. } => {
                 if *cell == root || !inside(self, *cell) || *to == 0 || !inside(self, *to) {
@@ -839,7 +843,11 @@ impl Server {
                     Some(c) => egress_of(c)?,
                     None => new.clone(),
                 };
-                if !n.is_some_and(|n| new.within(n.egress()) && new_ceiling.within(n.ceiling())) {
+                if !n.is_some_and(|n| {
+                    new.within(n.egress())
+                        && !new.opens_beyond(n.egress())
+                        && new_ceiling.within(n.ceiling())
+                }) {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }
@@ -864,7 +872,9 @@ impl Server {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }
-            Request::Stats
+            // Never one inside another: `from` was taken off above.
+            Request::From { .. }
+            | Request::Stats
             | Request::Shutdown
             | Request::Scoped { .. }
             | Request::Floor { .. }
@@ -885,7 +895,6 @@ impl Server {
                     String::from("not for a client scoped to a subtree"),
                 ));
             }
-            _ => {}
         }
         Ok(None)
     }

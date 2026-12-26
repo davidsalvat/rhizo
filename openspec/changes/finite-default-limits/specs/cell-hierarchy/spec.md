@@ -15,8 +15,19 @@ such rule.
 - **THEN** it holds at most 75 % of what was free for cells, and a new cell runs to its end beside it
 
 #### Scenario: Several do
-- **WHEN** four cells without a memory limit, one after another, take memory until refused
-- **THEN** a new cell still runs to its end
+- **WHEN** two cells without a memory limit, one after the other, take memory until refused
+- **THEN** a sixteenth of what was free for cells is left, and a new cell runs to its end
+
+### Requirement: Only a memory limit sets memory aside
+
+The rule for cells without a memory limit SHALL promise no room: several of
+them MAY leave too little for a new program. Only a memory limit SHALL set
+memory aside.
+
+#### Scenario: A limit beside a runaway
+
+- **WHEN** a cell has a memory limit and one without a limit takes all it can
+- **THEN** the cell with the limit still gets all of its own
 
 ### Requirement: Copies under the rule for cells without a limit
 What a copy shares with its source SHALL count as held by the copy, also

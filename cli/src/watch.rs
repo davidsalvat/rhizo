@@ -62,6 +62,27 @@ struct Route {
     gone: bool,
 }
 
+/// What a request gets when the connection to the kernel ended before its
+/// reply, or in the middle of its output.
+pub const LOST: &str = "the connection to the kernel ended: what was asked may have been done or \
+                    not, and output may be lost; look before asking again";
+
+impl Route {
+    /// The client gets `error` and nothing more, unless it went before.
+    fn fail(&mut self, error: Error, why: &str) -> Option<Out> {
+        if std::mem::replace(&mut self.gone, true) {
+            return None;
+        }
+        let refusal = Message::Failed {
+            ns: 0,
+            error,
+            message: why.into(),
+        };
+        let bytes = refusal.encode_as(self.version, self.id);
+        Some(Out::Client(self.client, bytes))
+    }
+}
+
 #[derive(Default)]
 struct Held {
     bytes: VecDeque<u8>,
@@ -146,9 +167,9 @@ impl Watches {
     }
 
     /// A client's request: the frame to send to the kernel, under an
-    /// identifier of the relay's, or the refusal to write back. A client
-    /// never sends `unwatch`: the identifiers it knows are its own.
-    pub fn request(&mut self, client: Client, frame: &Frame) -> Result<Vec<u8>, Vec<u8>> {
+    /// identifier of the relay's, given too, or the refusal to write back. A
+    /// client never sends `unwatch`: the identifiers it knows are its own.
+    pub fn request(&mut self, client: Client, frame: &Frame) -> Result<(u32, Vec<u8>), Vec<u8>> {
         let request = Request::decode(frame).ok();
         if let Some(Request::Unwatch { .. }) = request.as_ref().map(|r| match r {
             Request::Scoped { request, .. } => request.as_ref(),
@@ -176,12 +197,8 @@ impl Watches {
                 gone: !self.clients.contains(&client),
             },
         );
-        Ok(encode_frame_as(
-            frame.version,
-            frame.kind,
-            id,
-            &frame.payload,
-        ))
+        let bytes = encode_frame_as(frame.version, frame.kind, id, &frame.payload);
+        Ok((id, bytes))
     }
 
     /// `client` went: its watches end. Once only, whoever saw it first.
@@ -212,6 +229,22 @@ impl Watches {
             // The kernel took the watch out before anything after this.
             self.drop_route(route);
             return Vec::new();
+        }
+        if !self.routes.contains_key(&frame.id)
+            && let Ok(Message::Output { .. }) = Message::decode(frame)
+        {
+            // Of a start whose reply was lost, which nobody watches now.
+            let route = Route {
+                client: 0,
+                id: 0,
+                version: frame.version,
+                ends: Some(0),
+                cell: None,
+                cells: Vec::new(),
+                accepted: false,
+                gone: true,
+            };
+            self.routes.insert(frame.id, route);
         }
         let Some(route) = self.routes.get(&frame.id) else {
             return Vec::new();
@@ -276,6 +309,9 @@ impl Watches {
                 // Rules 1 and 2: once all copies are read, the chunk is
                 // held if no live client took it.
                 let gone = route.gone;
+                if gone && self.learn(frame.id, cell) {
+                    out.push(self.unwatch(frame.id));
+                }
                 let order = self.watches.get(&cell).map_or(&[][..], Vec::as_slice);
                 let at = order.iter().position(|&r| r == frame.id).unwrap_or(0);
                 let last = at + 1 >= order.len();
@@ -334,21 +370,12 @@ impl Watches {
         out
     }
 
-    /// The kernel's reply to `id`, or output for it, could not be read: its
-    /// client gets the error in its place, and a watch the kernel accepted
-    /// ends.
-    pub fn unreadable(&mut self, id: u32, error: Error) -> Vec<Out> {
-        let mut out = Vec::new();
-        if let Some(route) = self.routes.get_mut(&id).filter(|r| !r.gone) {
-            let refusal = Message::Failed {
-                ns: 0,
-                error,
-                message: b"unreadable reply".to_vec(),
-            };
-            let bytes = refusal.encode_as(route.version, route.id);
-            out.push(Out::Client(route.client, bytes));
-            route.gone = true;
-        }
+    /// Request `id` gets no reply, or no more output, for the reason `why`:
+    /// its client gets the error in its place, and a watch the kernel
+    /// accepted ends.
+    pub fn failed(&mut self, id: u32, error: Error, why: &str) -> Vec<Out> {
+        let route = self.routes.get_mut(&id);
+        let mut out: Vec<Out> = route.and_then(|r| r.fail(error, why)).into_iter().collect();
         match self.routes.get(&id) {
             Some(route) if route.accepted => out.push(self.unwatch(id)),
             _ => {
@@ -357,6 +384,54 @@ impl Watches {
             }
         }
         out
+    }
+
+    /// The connection to the kernel ended: every request still open is
+    /// answered with an error, as its reply or its output may be lost. A
+    /// watch stays, its client gone, for what the kernel still sends to it.
+    pub fn lost(&mut self) -> Vec<Out> {
+        self.unwatches.clear();
+        let mut ids: Vec<u32> = self.routes.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            let route = self.routes.get_mut(&id).expect("listed above");
+            out.extend(route.fail(Error::Failed, LOST));
+            if let Some((cell, true)) = route.cell {
+                // The kernel may have accepted it.
+                self.learn(id, cell);
+            } else if !route.accepted {
+                // Its reply will not come. If it was a start that watches,
+                // its first output enters it again (`kernel`).
+                self.routes.remove(&id);
+            }
+        }
+        out
+    }
+
+    /// Connected to the kernel again: the watches [`lost`](Self::lost) left
+    /// end there too.
+    pub fn back(&mut self) -> Vec<Out> {
+        let left = self.routes.iter().filter(|(_, r)| r.gone && r.accepted);
+        let mut ids: Vec<u32> = left.map(|(&id, _)| id).collect();
+        ids.sort_unstable();
+        ids.into_iter().map(|id| self.unwatch(id)).collect()
+    }
+
+    /// Watch `id`, whose reply may be lost, has `cell` among its cells;
+    /// returns whether that is new.
+    fn learn(&mut self, id: u32, cell: u32) -> bool {
+        let Some(route) = self.routes.get_mut(&id) else {
+            return false;
+        };
+        let new = !route.cells.contains(&cell);
+        if new {
+            route.accepted = true;
+            route.cells.push(cell);
+            route.ends = Some(route.cells.len());
+            self.watches.entry(cell).or_default().push(id);
+        }
+        new
     }
 
     /// Output that could not be written ([`Out::Watch`]), its client

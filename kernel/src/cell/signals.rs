@@ -442,7 +442,7 @@ fn with_cell<R>(
             DirectMap,
             CellTlb<'_>,
             Metered<'_, KernelFrames>,
-            KernelServices<'_>,
+            (KernelServices<'_>, CallNet, CellPager<'_, '_>, KernelPages),
         >,
     ) -> R,
 ) -> R {
@@ -456,7 +456,7 @@ fn with_cell<R>(
     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
     sharing(live.shares, || {
         let mut sockets = CallNet::default();
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt,
             mem: &mut DirectMap,
             tlb: &mut tlb,

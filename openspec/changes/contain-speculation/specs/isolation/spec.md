@@ -75,8 +75,8 @@ one. It SHALL NOT issue it between cells of one domain.
 ### Requirement: CPU buffers cleared before a cell runs
 On x86_64 CPUs that leak their internal buffers, and that show their
 microcode can clear them, or where the host forces it, the kernel SHALL
-clear them on every return to a cell and before a CPU halts. Otherwise
-neither SHALL run an instruction for it.
+clear them on every return to a cell and before a CPU halts. Otherwise no
+return SHALL run an instruction for it.
 
 #### Scenario: Every return
 - **WHEN** the clearing is forced and a cell comes back from a system call, a fault, an interrupt and a switch, and starts for the first time, on 1 and on 4 CPUs

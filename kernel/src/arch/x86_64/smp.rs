@@ -57,18 +57,15 @@ rhizo_ap_pm:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
-    movl %cr4, %eax
-    orl $(1 << 5), %eax                 /* PAE */
+    movl ${cr4}, %eax
     movl %eax, %cr4
     movl (rhizo_ap_cr3 - rhizo_ap_trampoline)(%ebx), %eax
     movl %eax, %cr3
-    movl $0xC0000080, %ecx              /* EFER: SCE, LME, NXE */
-    rdmsr
-    orl $((1 << 0) | (1 << 8) | (1 << 11)), %eax
+    movl $0xC0000080, %ecx
+    movl ${efer}, %eax
+    xorl %edx, %edx
     wrmsr
-    movl %cr0, %eax                     /* PG, AM, WP; caches on (CD, */
-    orl $0x80050001, %eax               /* NW are set after INIT) */
-    andl $0x9fffffff, %eax
+    movl ${cr0}, %eax                    /* also turns the caches on */
     movl %eax, %cr0
     ljmpl *(rhizo_ap_lm_target - rhizo_ap_trampoline)(%ebx)
 
@@ -128,6 +125,9 @@ rhizo_ap_entry: .quad 0
 rhizo_ap_trampoline_end:
     .text
     "#,
+    cr0 = const super::cpu::CR0,
+    cr4 = const super::cpu::CR4,
+    efer = const super::cpu::EFER_BITS,
     options(att_syntax)
 );
 

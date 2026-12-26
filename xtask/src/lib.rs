@@ -354,6 +354,7 @@ impl RunArgs {
             pci_card: false,
             cpus: 1,
             pin: false,
+            clear_buffers: false,
             memory_mib: vmm::DEFAULT_MEMORY_MIB,
             bench: None,
             shard: None,
@@ -361,6 +362,7 @@ impl RunArgs {
             control: false,
             broker: None,
             vsock: None,
+            leave_free: false,
         }
     }
 }
@@ -391,6 +393,14 @@ fn cmd_run(args: &RunArgs) -> Result {
         },
         &run,
     )
+}
+
+/// Prints the lines to read of a test VM that passed (`rhizo-core`'s
+/// `ktest::NOTE`), whose console is not shown.
+fn report_notes(run: &VmRun) {
+    for note in run.output.lines().filter(|l| l.starts_with("note: ")) {
+        report::text(&format!("[xtask] {note}"));
+    }
 }
 
 /// Prints the host-measured time to ready and the kernel's own cycle count.
@@ -1020,6 +1030,7 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
             Ok(())
         }
         Check::Ktest { cpus: 1, egress } => {
+            report_notes(run);
             check_vm(
                 run.result == VmResult::Passed && run.output.contains("test result: ok."),
                 VmCheck {
@@ -1033,6 +1044,7 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
             egress_ran(egress, vmm, reproduce, run)
         }
         Check::Ktest { cpus, egress } => {
+            report_notes(run);
             egress_ran(egress, vmm, reproduce, run)?;
             let online = format!("cpus: {cpus} online");
             check_vm(

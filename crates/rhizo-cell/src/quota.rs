@@ -101,6 +101,9 @@ pub struct Meter {
     cap: Counter<u64>,
     /// Whether frames are taken for a page that is being restored.
     restoring: Counter<bool>,
+    /// Frames set aside beside the limit, which the cell itself may not
+    /// take: what is left of its module budget.
+    budget: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
 }
@@ -150,6 +153,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            budget: Counter::new(0),
             pot: None,
         }
     }
@@ -203,6 +207,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            budget: Counter::new(0),
             pot: Some(pot.clone()),
         })
     }
@@ -290,7 +295,8 @@ impl Meter {
     /// Counts nothing and has no limit left, with `shared` frames less in
     /// the pot. Returns the change of the [`RESERVE`] this makes.
     fn give_up(&self, shared: u64) -> i64 {
-        let mut less = held(self.used(), self.limit());
+        let mut less = held(self.used(), self.limit()) + self.budget.get();
+        self.budget.set(0);
         if let Some(pot) = &self.pot {
             pot.0.fetch_sub(shared as i64, Ordering::Relaxed);
             less += shared;
@@ -347,14 +353,34 @@ impl Meter {
     /// Sets the limit in frames.
     #[inline]
     pub fn set_limit(&self, limit: u64) {
-        self.set(self.used.get(), limit);
+        RESERVE.add(self.move_limit(limit));
     }
 
-    #[inline(always)]
-    fn set(&self, used: u64, limit: u64) {
-        RESERVE.shift(held(self.used.get(), self.limit.get()), held(used, limit));
-        self.used.set(used);
+    /// Sets the limit in frames, and returns by how much what is set aside
+    /// changes, for the caller to [add](Reserve::add) to the [`RESERVE`]:
+    /// where frames go from one meter's limit to another's, one change for
+    /// all of them, so no CPU sees them set aside twice, or free.
+    #[inline]
+    #[must_use]
+    pub fn move_limit(&self, limit: u64) -> i64 {
+        let was = held(self.used(), self.limit());
         self.put_limit(limit);
+        held(self.used(), limit) as i64 - was as i64
+    }
+
+    /// Frames set aside for the cell's modules.
+    pub fn budget(&self) -> u64 {
+        self.budget.get()
+    }
+
+    /// Sets aside `frames` for the cell's modules, beside its limit.
+    /// Returns the change of the [`RESERVE`] this makes, for the caller to
+    /// add as [`move_limit`](Self::move_limit)'s.
+    #[must_use]
+    pub fn move_budget(&self, frames: u64) -> i64 {
+        let was = self.budget.get();
+        self.budget.set(frames);
+        frames as i64 - was as i64
     }
 
     #[inline(always)]
@@ -445,7 +471,7 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         match self.pot {
-            None => RESERVE.shift(held(self.used(), self.limit()), 0),
+            None => RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0),
             Some(_) => RESERVE.add(self.leave()),
         }
     }
@@ -467,7 +493,8 @@ impl Reserve {
         (self.0.load(Ordering::Relaxed) as i64).max(0) as u64
     }
 
-    fn add(&self, more: i64) {
+    /// Sets `more` frames aside, or as many fewer if negative.
+    pub fn add(&self, more: i64) {
         if more != 0 {
             self.0.fetch_add(more as u64, Ordering::Relaxed);
         }
@@ -501,15 +528,19 @@ impl Reserve {
 /// out. Every frame the cell gives back is credited, whoever took it first,
 /// so a cell holds at most its quota plus what it inherited from its parent
 /// or template (counted against them).
+///
+/// Without a limit the cell must leave memory free, but not for the pages
+/// it had in its snapshot: with `BACK`, frames are for those (design D4 of
+/// `finite-default-limits`).
 #[derive(Debug)]
-pub struct Metered<'a, A> {
+pub struct Metered<'a, A, const BACK: bool = false> {
     /// Where frames come from.
     pub frames: A,
     /// The cell's meter (shared by every `Metered` of the cell).
     pub meter: &'a Meter,
 }
 
-impl<A: Frames> Metered<'_, A> {
+impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
     /// Takes a page of `size` that counts `count` frames. A meter with a
     /// limit takes frames its limit set aside: the source serves them even
     /// from a reserve of its own (finding S30 in `docs/security.md`).
@@ -522,6 +553,7 @@ impl<A: Frames> Metered<'_, A> {
         let limit = self.meter.limit();
         let phys = match size {
             _ if limit < Quota::NONE.frames() => self.frames.alloc_set_aside(size, &RESERVE.0),
+            _ if !BACK => self.frames.alloc_unlimited(size, used),
             PageSize::Small => self.frames.alloc(),
             _ => self.frames.alloc_large(),
         }?;
@@ -571,7 +603,7 @@ impl<A: Frames> Metered<'_, A> {
     }
 }
 
-impl<A: Frames> Frames for Metered<'_, A> {
+impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
         self.take(PageSize::Small, 1)
@@ -721,7 +753,7 @@ mod tests {
     fn references_to_kept_frames_credit_nothing() {
         let _serial = serial();
         let used = Meter::new(0, 8);
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames: CountingFrames::new(64),
             meter: &used,
         };
@@ -741,12 +773,87 @@ mod tests {
         assert_eq!(used.used(), 0);
     }
 
+    /// Frames that let a cell without a limit hold two.
+    #[derive(Debug)]
+    struct Two;
+
+    impl Frames for Two {
+        fn alloc(&mut self) -> Option<u64> {
+            Some(0)
+        }
+        fn alloc_large(&mut self) -> Option<u64> {
+            Some(0)
+        }
+        fn alloc_unlimited(&mut self, _: PageSize, holds: u64) -> Option<u64> {
+            (holds <= 2).then_some(0)
+        }
+        fn free(&mut self, _: u64, _: PageSize) {}
+        fn share(&mut self, _: u64, _: PageSize) {}
+        fn is_shared(&self, _: u64, _: PageSize) -> bool {
+            false
+        }
+    }
+
+    /// Without a limit, the source is told what the cell would hold and may
+    /// refuse; a page of its snapshot is never refused so.
+    #[test]
+    fn a_cell_without_a_limit_is_refused_by_what_it_would_hold() {
+        let used = Meter::new(1, u64::MAX);
+        let mut m = Metered::<_> {
+            frames: Two,
+            meter: &used,
+        };
+        assert!(m.alloc().is_some());
+        assert_eq!(m.alloc(), None);
+        assert_eq!(m.alloc_large(), None);
+        assert_eq!(used.used(), 2, "a refusal counts nothing");
+        let mut back = Metered::<_, true> {
+            frames: Two,
+            meter: &used,
+        };
+        assert!(back.alloc().is_some());
+        assert_eq!(used.used(), 3);
+    }
+
+    /// Frames that go from one meter's limit to another's stay set aside once.
+    #[test]
+    fn moved_limits_change_the_reserve_at_once() {
+        let _serial = serial();
+        let parent = Meter::new(10, 100);
+        let child = Meter::new(1, u64::MAX);
+        assert_eq!(RESERVE.frames(), 90);
+        let given = child.move_limit(30) + parent.move_limit(70);
+        assert_eq!((given, RESERVE.frames()), (-1, 90));
+        RESERVE.add(given);
+        assert_eq!((parent.limit(), child.limit()), (70, 30));
+        RESERVE.add(child.move_limit(u64::MAX) + parent.move_limit(100));
+        assert_eq!(RESERVE.frames(), 90);
+    }
+
+    /// A module budget is set aside beside the limit, which does not grow,
+    /// and goes with the meter.
+    #[test]
+    fn a_module_budget_is_set_aside_with_its_cell() {
+        let _serial = serial();
+        let agent = Meter::new(10, 100);
+        RESERVE.add(agent.move_limit(60) + agent.move_budget(40));
+        assert_eq!((agent.limit(), RESERVE.frames()), (60, 90));
+        let module = Meter::new(0, u64::MAX);
+        RESERVE.add(module.move_limit(30) + agent.move_budget(10));
+        assert_eq!((agent.budget(), RESERVE.frames()), (10, 90));
+        drop(module);
+        RESERVE.add(agent.move_budget(40));
+        assert_eq!(RESERVE.frames(), 90);
+        drop(agent);
+        assert_eq!(RESERVE.frames(), 0);
+    }
+
     #[test]
     fn allocations_stop_at_the_limit_and_frees_make_room() {
         let _serial = serial();
         let frames = CountingFrames::new(64);
         let used = Meter::new(0, 3);
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames,
             meter: &used,
         };
@@ -791,7 +898,7 @@ mod tests {
         let given = frames.alloc().unwrap();
         let large = frames.alloc_large().unwrap();
         let used = Meter::new(0, 2);
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames,
             meter: &used,
         };
@@ -808,7 +915,7 @@ mod tests {
         let _serial = serial();
         let frames = CountingFrames::new(64);
         let used = Meter::new(0, 600);
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames,
             meter: &used,
         };
@@ -826,7 +933,7 @@ mod tests {
         let mut frames = CountingFrames::new(64);
         let inherited = frames.alloc().unwrap();
         let used = Meter::new(0, 1);
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames,
             meter: &used,
         };
@@ -840,7 +947,7 @@ mod tests {
     fn kernel_memory_counts_in_whole_frames_with_the_pages() {
         let _serial = serial();
         let used = Meter::new(0, 3);
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames: CountingFrames::new(64),
             meter: &used,
         };
@@ -870,7 +977,7 @@ mod tests {
         {
             let used = Meter::new(1, 4);
             assert_eq!(RESERVE.frames(), 3);
-            let mut m = Metered {
+            let mut m = Metered::<_> {
                 frames: CountingFrames::new(64),
                 meter: &used,
             };
@@ -885,7 +992,7 @@ mod tests {
             assert_eq!(RESERVE.frames(), 1);
             let mut frames = CountingFrames::new(64);
             frames.limit = 0;
-            let mut empty = Metered {
+            let mut empty = Metered::<_> {
                 frames,
                 meter: &used,
             };
@@ -910,7 +1017,7 @@ mod tests {
         used.bring(FRAME_SIZE + 1);
         used.expect(5);
         assert_eq!((used.counted(), RESERVE.frames()), (8, 5));
-        let mut m = Metered {
+        let mut m = Metered::<_> {
             frames: CountingFrames::new(64),
             meter: &used,
         };

@@ -76,7 +76,7 @@ fn failed(session: u32, failure: Failure) -> Vec<Reply> {
     vec![Reply::Failed { session, failure }]
 }
 
-const KEY: Key = Key([9; 32]);
+pub(super) const KEY: Key = Key([9; 32]);
 
 /// A broker listening on a port of its own.
 fn listening() -> (SocketAddr, Arc<Mutex<Broker<Fake>>>) {
@@ -139,7 +139,7 @@ fn hello(stream: &mut TcpStream) -> Greeting {
 }
 
 /// A connection of a kernel that holds the key.
-fn kernel(address: SocketAddr) -> TcpStream {
+pub(super) fn kernel(address: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(address).unwrap();
     let proof = hello(&mut stream).proof(&KEY, Side::Kernel);
     send(&mut stream, 0, &Request::Prove { proof });
@@ -205,6 +205,31 @@ fn a_replayed_proof_fails() {
         assert!(matches!(reply, Reply::Challenge { .. }), "{reply:?}");
     }
     assert_eq!(broker.lock().unwrap().sessions.len(), 1, "the first's");
+}
+
+/// One domain asks for more tokens than a reply carries: that turn is
+/// refused, and the connection goes on for the others.
+#[test]
+fn an_answer_no_frame_carries_is_refused() {
+    let (address, broker) = listening();
+    broker.lock().unwrap().engines[0] = Fake::new(16 << 20);
+    let mut stream = kernel(address);
+    let [a, b] = [1, 2].map(|domain| match ask(&mut stream, domain, &open_fake()) {
+        Reply::Opened { session } => session,
+        other => panic!("{other:?}"),
+    });
+    let past = frame::TOKENS_MAX as u32 + 1;
+    send(&mut stream, 1, &generate(a, past));
+    let refused = failed(a, Failure::Refused).pop();
+    assert_eq!(answer(&mut stream), refused);
+    let tokens = |reply: Reply| match reply {
+        Reply::Tokens { tokens, .. } => tokens.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(tokens(ask(&mut stream, 2, &generate(b, 8))), 8);
+    assert!(matches!(answer(&mut stream), Some(Reply::Charge { .. })));
+    let most = ask(&mut stream, 1, &generate(a, past - 1));
+    assert_eq!(tokens(most), frame::TOKENS_MAX);
 }
 
 /// Design D1: a client that sends part of a proof only is let go.
@@ -852,7 +877,7 @@ fn accel_llama_server_reuses_its_prompt_cache() {
     drop(server);
     assert_eq!(
         broker.handle(PEER, at(1), generate(s, 1)),
-        failed(s, Failure::DeviceLost)
+        failed(s, Failure::Unavailable)
     );
 }
 

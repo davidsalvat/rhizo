@@ -570,6 +570,16 @@ pub(super) fn send(now: u64, held: Option<&Fs>) {
     }
 }
 
+/// Whether a tick in the slice `cpu` began at `start` ends it, though the
+/// slice is not over: while the disk has requests, the boot CPU, which takes
+/// its answers between slices, runs half slices, so that a commit beside a
+/// busy cell waits less for each of its requests. Not at a tick that was
+/// pending as the slice began: every slice makes progress.
+#[inline]
+pub(super) fn cuts_slice(cpu: usize, start: u64) -> bool {
+    cpu == 0 && disk::busy() && now_ns().saturating_sub(start) >= rhizo_sched::SLICE_NS / 2
+}
+
 /// The last grant on `volume` went: it is detached once what changed is
 /// durable, at once if nothing did.
 pub(super) fn leave(volume: &Volume) {
@@ -745,8 +755,11 @@ impl Live {
 }
 
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; grants use it next")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(
+        dead_code,
+        reason = "used by in-kernel tests and benchmarks; grants use it next"
+    )
 )]
 impl Host {
     /// Starts making volume `name`, empty; [`volume_result`] says how it
@@ -825,8 +838,11 @@ impl Host {
 /// How the last request ended, with the grant it made, if any; `None`
 /// while it is under way, and once this said it.
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; grants use it next")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(
+        dead_code,
+        reason = "used by in-kernel tests and benchmarks; grants use it next"
+    )
 )]
 pub fn volume_result() -> Option<Result<Option<u32>, VolumeError>> {
     STORE.with(|s| s.result.take())
@@ -1116,7 +1132,7 @@ pub fn hold_volume_sends(hold: bool) {
 }
 
 /// Whether a commit of attached volume `name` is under way (tests).
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volume_commits(name: &[u8]) -> bool {
     let volume = STORE.with(|s| {
         let a = s.attached.iter().find(|a| a.name == name);
@@ -1135,7 +1151,7 @@ pub fn volume_asked(name: &[u8]) -> u64 {
 }
 
 /// Whether an attached volume has changes that are not durable yet.
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volumes_change() -> bool {
     due(now_ns()).is_some()
 }

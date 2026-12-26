@@ -13,7 +13,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fresh_memory_never_holds_another_cells_data, 32),
     ktest_case!(names_cannot_fill_kernel_memory, 91),
     ktest_case!(output_cannot_fill_kernel_memory),
+    ktest_case!(output_not_kept_is_counted),
     ktest_case!(growths_at_once_share_what_is_spare),
+    ktest_case!(copies_of_names_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
 ];
 
@@ -254,6 +256,33 @@ fn output_cannot_fill_kernel_memory() {
     );
 }
 
+/// What a cell prints past what the kernel keeps is counted (spec
+/// `isolation`, "Captured output leaves the kernel memory"), for each take
+/// from a cell that runs, and once it ended.
+fn output_not_kept_is_counted() {
+    const PRINTED: usize = 17 * (64 << 10);
+    let mut host = Host::new();
+    let mut spill = |then: &[u8]| {
+        let mut files = rhizo_fs::Fs::new();
+        files
+            .put_file(b"/spill", &[b'x'; 64 << 10])
+            .expect("its file");
+        let argv: &[&[u8]] = &[b"spill", b"17", then];
+        let image = crate::cell::test_image("spill");
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        id.expect("spawn spill")
+    };
+    let (stays, ends) = (spill(b"hold"), spill(b"end"));
+    host.run(|h| h.asleep(stays) && h.finished(ends).is_some());
+    let f = host.finished(ends).expect("it ended");
+    assert_eq!(f.output.len() + f.lost as usize, PRINTED);
+    assert!(f.output.len() <= 1 << 20, "{}", f.output.len());
+    let taken = host.take_output(stays).expect("it is live");
+    assert_eq!(taken.bytes.len() + taken.lost as usize, PRINTED);
+    assert!(taken.bytes.len() <= 1 << 20, "{}", taken.bytes.len());
+    assert_eq!(host.take_output(stays), Some(Default::default()));
+}
+
 /// Two captures that grow at once, each to two thirds of the memory to
 /// spare: the second is refused until the first has taken its part, or
 /// given it up.
@@ -268,4 +297,88 @@ fn growths_at_once_share_what_is_spare() {
     let all = memory::free_bytes() - (4 << 20);
     assert!(memory::spare(all, 2), "all of it");
     memory::spared(all);
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"):
+/// copies of a cell with all the names it may have each remove one, on every
+/// CPU, which gives each tables and a directory of its own. The kernel
+/// refuses what does not fit, spends none of its reserve on them and keeps
+/// running; those refused end without a copy, and every frame comes back.
+fn copies_of_names_cannot_fill_kernel_memory() {
+    // A cell that makes a directory and a file when woken, in memory set
+    // aside for it.
+    let maker = |host: &mut Host| {
+        let id = spawn(host, "namer", &[b"make"]);
+        let own = rhizo_cell::quota::Quota {
+            memory: 1 << 20,
+            ..rhizo_cell::quota::Quota::DEFAULT
+        };
+        assert!(host.set_quota(id, own));
+        host.run(|h| h.asleep(id));
+        id
+    };
+    let makes = |host: &mut Host, id| {
+        assert!(host.wake(id));
+        host.run(|h| h.finished(id).is_some());
+        let made = (Ending::Exit(0), "ready\nmade\n".into());
+        assert_eq!(ended(host, id), made);
+    };
+    // What the kernel makes once.
+    let mut host = Host::new();
+    let first = maker(&mut host);
+    makes(&mut host, first);
+    drop(host);
+    run_expected("hello");
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "namer", &[b"change"]);
+    host.run(|h| h.output(id).is_some_and(|o| !o.is_empty()));
+    let ids = host.fork(id, 200).expect("fork namer");
+    // Its memory is set aside: the copies take none of it.
+    let reserved = maker(&mut host);
+    assert!(host.kill(id));
+    // Every copy has the pages it writes before any changes a file: from
+    // here on memory goes to the copies of files alone, and none may end.
+    host.run(|h| {
+        let waits = |&c: &u32| {
+            assert!(h.finished(c).is_none(), "cell {c} ended before");
+            h.output(c) == Some(b"ready\n") && h.asleep(c)
+        };
+        ids.iter().chain([&reserved]).all(waits)
+    });
+    for &c in &ids {
+        assert!(host.wake(c));
+    }
+    let mut lowest = u64::MAX;
+    let ready = b"ready\n".len();
+    host.run(|h| {
+        lowest = lowest.min(memory::free_bytes());
+        let mut over = |c| h.finished(c).is_some() || h.output(c).is_some_and(|o| o.len() > ready);
+        ids.iter().all(|&c| over(c))
+    });
+    let (mut removed, mut refused) = (0, 0);
+    for &c in &ids {
+        match host.output(c).map(|o| &o[ready..]) {
+            Some(b"removed\n") => removed += 1,
+            Some(b"refused\n") => refused += 1,
+            _ => panic!("cell {c}: {:?}", host.finished(c).map(|f| f.ending)),
+        }
+    }
+    assert!(
+        removed > 0 && refused > 0,
+        "{removed} removed, {refused} refused"
+    );
+    makes(&mut host, reserved);
+    let reserve =
+        memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
+    // The kernel's own small needs may take a little of it; a copy is over
+    // 1 MiB.
+    assert!(
+        lowest + (256 << 10) >= reserve,
+        "{lowest} bytes free, of a reserve of {reserve}"
+    );
+    drop(ids);
+    drop(host); // ends them all, with no memory left
+    assert_eq!(memory_balance(), before, "every frame came back");
+    run_expected("hello");
 }

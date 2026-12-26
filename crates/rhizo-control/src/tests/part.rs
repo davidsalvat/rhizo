@@ -14,6 +14,7 @@ fn cell(id: u32, label: usize, rules: usize) -> CellInfo {
         prefix: 32,
         lo: 1,
         hi: 2,
+        opens: false,
     };
     CellInfo {
         id,
@@ -219,16 +220,14 @@ fn only_lists_come_in_parts() {
     };
     let scoped = |request| Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(request),
     };
     let read = |r: Request| Request::decode(&frames(&r.encode(1))[0]);
     for list in [Request::List, Request::Grants(4), Request::Approvals] {
         for ok in [from(list.clone()), scoped(from(list))] {
             assert_eq!(read(ok.clone()), Ok(ok.clone()));
-            // Version 8, which brought them, is the one before.
-            let mut previous = ok.encode(1);
-            previous[2] = PREVIOUS;
-            assert_eq!(ok.encode_as(PREVIOUS, 1), Ok(previous));
+            in_both_versions(&ok);
         }
     }
     for wrong in [

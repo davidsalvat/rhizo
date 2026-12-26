@@ -173,6 +173,10 @@ pub struct Log {
     size: u64,
     /// The hash of the last line.
     last: [u8; 32],
+    /// The number of the kernel's last record here, 0 if none.
+    seq: u64,
+    /// The server connected to the kernel again after it.
+    reconnected: bool,
     /// Lines written since the last sync, and when that was.
     unsynced: bool,
     synced: Instant,
@@ -227,6 +231,8 @@ impl Log {
             index,
             size: 0,
             last,
+            seq: 0,
+            reconnected: false,
             unsynced: false,
             synced: Instant::now(),
         })
@@ -245,9 +251,23 @@ impl Log {
         if full {
             let after = name(&self.path);
             self.sync();
-            *self = Self::create(&self.dir, self.boot, self.index + 1, self.last)?;
+            *self = Log {
+                seq: self.seq,
+                reconnected: self.reconnected,
+                ..Self::create(&self.dir, self.boot, self.index + 1, self.last)?
+            };
             self.start(&after)?;
         }
+        let missing = record.seq.saturating_sub(self.seq + 1 + record.dropped);
+        if self.reconnected && missing > 0 {
+            self.line(json!({ "host": {
+                "kind": "records-lost",
+                "after": self.seq,
+                "before": record.seq,
+                "count": missing,
+            } }))?;
+        }
+        self.reconnected = false;
         self.line(json!({
             "seq": record.seq,
             "ns": record.ns,
@@ -257,7 +277,18 @@ impl Log {
             "count": record.count,
             "dropped": record.dropped,
             "detail": String::from_utf8_lossy(&record.detail),
-        }))
+        }))?;
+        self.seq = record.seq;
+        Ok(())
+    }
+
+    /// The server lost its connection to the kernel and has another: says so,
+    /// and after which record some may be lost. If the kernel's next one shows
+    /// that they are, [`append`](Self::append) says between which two.
+    pub fn reconnected(&mut self) -> Result<(), String> {
+        self.reconnected = true;
+        let after = self.seq;
+        append_host(&self.dir, &json!({ "kind": "reconnected", "after": after }))
     }
 
     /// Takes up a record of its own the host appended to this file
@@ -276,15 +307,10 @@ impl Log {
     fn line(&mut self, mut value: Value) -> Result<(), String> {
         value["prev"] = json!(hex(&self.last));
         let line = value.to_string();
-        let mut bytes = line.clone().into_bytes();
-        bytes.push(b'\n');
-        self.file
-            .write_all(&bytes)
-            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
-        self.size += bytes.len() as u64;
-        self.last = sha256(line.as_bytes());
+        self.last = put(&self.dir, &self.path, &mut self.file, &line)?;
+        self.size += line.len() as u64 + 1;
         self.unsynced = true;
-        write_head(&self.dir, &name(&self.path), &self.last)
+        Ok(())
     }
 
     /// Whether lines wait to be synced to the disk.
@@ -318,11 +344,23 @@ fn locked(dir: &Path) -> Result<File, String> {
         .map_err(|e| format!("cannot lock {}: {e}", lock.display()))
 }
 
-fn write_head(dir: &Path, file: &str, last: &[u8; 32]) -> Result<(), String> {
-    let tmp = dir.join("head.new");
-    fs::write(&tmp, format!("{file} {}\n", hex(last)))
-        .and_then(|()| fs::rename(&tmp, dir.join("head")))
-        .map_err(|e| format!("cannot write {}: {e}", dir.join("head").display()))
+/// Appends `line` to `out`, the log's file at `path`, and makes the head
+/// name it, the lock held; its hash. Both or neither, so that a full disk
+/// leaves no part of a line for the next one to follow, nor a line the
+/// head does not name: what may need room comes first, the head last.
+fn put(dir: &Path, path: &Path, out: &mut File, line: &str) -> Result<[u8; 32], String> {
+    let last = sha256(line.as_bytes());
+    let new = dir.join("head.new");
+    let at = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let before = out.metadata().map_err(at)?.len();
+    fs::write(&new, format!("{} {}\n", name(path), hex(&last)))
+        .and_then(|()| out.write_all(format!("{line}\n").as_bytes()))
+        .and_then(|()| fs::rename(&new, dir.join("head")))
+        .map_err(|e| {
+            let _ = out.set_len(before);
+            at(e)
+        })?;
+    Ok(last)
 }
 
 /// The file `audit/head` names and the hash of its last line.
@@ -352,10 +390,9 @@ pub fn append_host(dir: &Path, record: &Value) -> Result<(), String> {
         .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    out.write_all(format!("{line}\n").as_bytes())
-        .and_then(|()| out.sync_data())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    write_head(dir, &file, &sha256(line.as_bytes()))
+    put(dir, &path, &mut out, &line)?;
+    out.sync_data()
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// One line of the log, where it is.
@@ -566,6 +603,16 @@ fn show(v: &Value) -> String {
 /// How much of each file of the log was read, in bytes.
 pub type Place = HashMap<PathBuf, u64>;
 
+/// The end of the log in `dir`: [`tail`] from there gives only what is
+/// appended later.
+pub fn end(dir: &Path) -> Place {
+    let len = |path: &PathBuf| fs::metadata(path).map_or(0, |m| m.len());
+    files(dir)
+        .into_iter()
+        .map(|p| (p.clone(), len(&p)))
+        .collect()
+}
+
 /// The records of the log in `dir` that `filter` keeps, for people, after
 /// what was `read`; and what is read then. A line still being written is
 /// left for the next time. A file that went, or is shorter than what was
@@ -640,6 +687,33 @@ mod tests {
         let mut log = Log::open(dir, 200).unwrap();
         log.append(&record(1, Kind::Scope, 5, 0)).unwrap();
         log.append(&record(2, Kind::Created, 6, 0)).unwrap();
+    }
+
+    /// A line the log could not take whole, with the head that names it,
+    /// leaves nothing: the next one follows the last that was taken.
+    #[test]
+    fn a_line_that_does_not_fit_leaves_nothing() {
+        let dir = temp("full");
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(1, Kind::Policy, 3, 0)).unwrap();
+        // The next head cannot be written, or cannot take its place.
+        let (new, head) = (dir.join("head.new"), dir.join("head"));
+        fs::create_dir(&new).unwrap();
+        assert!(log.append(&record(2, Kind::Moved, 4, 0)).is_err());
+        assert!(append_host(&dir, &json!({ "kind": "saved" })).is_err());
+        fs::remove_dir(&new).unwrap();
+        let kept = fs::read(&head).unwrap();
+        fs::remove_file(&head).unwrap();
+        fs::create_dir_all(head.join("in the way")).unwrap();
+        assert!(log.append(&record(2, Kind::Moved, 4, 0)).is_err());
+        fs::remove_dir_all(&head).unwrap();
+        fs::write(&head, kept).unwrap();
+        log.append(&record(2, Kind::Moved, 4, 0)).unwrap();
+        append_host(&dir, &json!({ "kind": "saved" })).unwrap();
+        log.append(&record(3, Kind::Ended, 4, 0)).unwrap();
+        let found = verify(&dir).unwrap();
+        assert_eq!((found.records, found.problems), (4, Vec::new()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn edit(path: &Path, line: usize, f: impl FnOnce(&mut String)) {
@@ -718,7 +792,8 @@ mod tests {
                 .open(dir.join(&file))
                 .unwrap();
             out.write_all(format!("{line}\n").as_bytes()).unwrap();
-            write_head(dir, &file, &sha256(line.as_bytes())).unwrap();
+            let last = hex(&sha256(line.as_bytes()));
+            fs::write(dir.join("head"), format!("{file} {last}\n")).unwrap();
             lock.unlock().unwrap();
         });
     }
@@ -743,6 +818,38 @@ mod tests {
         log.size = FILE_MAX; // as if it were full
         overtaken(&dir, || log.append(&record(2, Kind::Moved, 4, 0)).unwrap());
         assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// After the server connected to the kernel again the log says so, and
+    /// between which two records some are missing, if they are (spec
+    /// `control-plane`, "The server connects again").
+    #[test]
+    fn records_lost_with_a_connection_are_said() {
+        let dir = temp("reconnected");
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(1, Kind::Policy, 3, 0)).unwrap();
+        log.reconnected().unwrap();
+        log.append(&record(2, Kind::Policy, 3, 0)).unwrap();
+        log.reconnected().unwrap();
+        // The kernel counts 2 of the 5 missing as dropped itself.
+        log.append(&record(8, Kind::Moved, 4, 2)).unwrap();
+        let said: Vec<Value> = lines(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|l| l.value?.get("host").cloned())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                json!({ "kind": "reconnected", "after": 1 }),
+                json!({ "kind": "reconnected", "after": 2 }),
+                json!({ "kind": "records-lost", "after": 2, "before": 8, "count": 3 }),
+            ]
+        );
+        let problems = verify(&dir).unwrap().problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("missing: 3 records between seq 2 and 8"));
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -7,15 +7,12 @@
 //! exceptions, each an exact TCP endpoint, what `--allow` names, and for
 //! builder cells only the package proxy (`--index`, design D5 of
 //! `add-cell-modules`). A client giving a cell `--egress model` for
-//! an endpoint not carved out yet carves out that endpoint too: the host
-//! names it on its command line, and the kernel audits every change.
+//! an endpoint not carved out opens it for that cell, in the cell's own
+//! policy ([`opening`]).
 //!
-//! The server records the floor in the state file, and a client changes it
-//! there and in the kernel together, under a lock, so that two clients
-//! carving at once keep both endpoints.
+//! The server records the floor in the state file.
 
 use crate::client::Client;
-use crate::state::{Dir, Info};
 use crate::tree::{endpoint_rule, parse_rule};
 use rhizo_control::{Proto, Request, Rule};
 use std::net::Ipv4Addr;
@@ -251,31 +248,27 @@ pub fn text(r: &Rule) -> String {
     format!("{proto}:{a}.{b}.{c}.{d}/{}:{}-{}", r.prefix, r.lo, r.hi)
 }
 
-/// Carves `model`, the endpoint a cell is given `--egress model` for, out
-/// of the floor of `client`'s VM if it is not yet: in the kernel, then in
-/// the state file.
-pub fn carve(client: &mut Client, dir: &Dir, model: Rule) -> Result<(), String> {
-    let lock = std::fs::File::create(dir.floor_lock())
-        .map_err(|e| format!("cannot lock the floor: {e}"))?;
-    lock.lock()
-        .map_err(|e| format!("cannot lock the floor: {e}"))?;
-    let mut info = Info::read(dir).ok_or("the VM is down")?;
-    let mut floor = info.floor.clone().unwrap_or_default();
-    if floor.carved.contains(&model) {
-        return Ok(());
+/// The rule that opens the model endpoint `endpoint` (`IP:PORT`) in the
+/// deny floor for the cell whose policy holds it, and no other (design D1
+/// of `floor-openings-per-cell`); without the mark if the floor carves it
+/// out already.
+pub fn opening(client: &Client, endpoint: &str) -> Result<Rule, String> {
+    let model = parse_rule(&format!("tcp:{endpoint}"))?;
+    let floor = client.info.floor.as_ref();
+    if floor.is_some_and(|f| f.carved.contains(&model)) {
+        return Ok(model);
     }
-    if floor.carved.len() == MAX {
-        return Err(format!("the deny floor already carves out {MAX} endpoints"));
-    }
-    floor.carved.push(model);
-    client.call(&floor.request())?;
-    info.floor = Some(floor);
-    info.write(dir)
+    Ok(Rule {
+        opens: true,
+        ..model
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{Dir, Info};
+    use rhizo_control::{PREVIOUS, VERSION};
 
     fn options(words: &str) -> Result<Options, String> {
         let mut o = Options::default();
@@ -284,6 +277,50 @@ mod tests {
             assert!(o.take(pair[0], pair[1])?, "{}", pair[0]);
         }
         Ok(o)
+    }
+
+    /// Spec `control-plane`, "A model endpoint is opened for its cell":
+    /// the rule carries the opening, on either protocol, and the floor
+    /// stays as it is; one it carves out already needs no mark.
+    #[test]
+    fn an_opening_is_the_cells() {
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-opening-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+        let connect = |protocol: u8, carved: Vec<Rule>| {
+            let info = format!(
+                "pid={}\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n\
+                 protocol={protocol}\n",
+                std::process::id()
+            );
+            let mut info = Info::decode(&info).unwrap();
+            info.floor = Some(Floor {
+                carved,
+                ..Floor::default()
+            });
+            info.write(&dir).unwrap();
+            Client::connect(&dir).unwrap()
+        };
+        let plain = endpoint_rule("10.0.2.2:8080").unwrap();
+        let marked = Rule {
+            opens: true,
+            ..plain
+        };
+        for protocol in [PREVIOUS, VERSION] {
+            let client = connect(protocol, vec![]);
+            assert_eq!(opening(&client, "10.0.2.2:8080"), Ok(marked));
+            assert_eq!(Info::read(&dir).unwrap().floor, client.info.floor);
+        }
+        let client = connect(VERSION, vec![plain]);
+        assert_eq!(opening(&client, "10.0.2.2:8080"), Ok(plain));
+        // No request was made.
+        listener.set_nonblocking(true).unwrap();
+        while let Ok((mut kernel, _)) = listener.accept() {
+            kernel.set_nonblocking(true).unwrap();
+            let read = std::io::Read::read(&mut kernel, &mut [0; 1]);
+            assert!(!matches!(read, Ok(1..)), "{read:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir.0);
     }
 
     /// The floor holds the addresses of the host's interfaces beside

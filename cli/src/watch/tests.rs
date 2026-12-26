@@ -31,7 +31,8 @@ fn relay() -> Watches {
 fn ask(w: &mut Watches, client: Client, request: &Request) -> u32 {
     sent(
         &w.request(client, &frame(&request.encode(7)))
-            .expect("relayed"),
+            .expect("relayed")
+            .1,
     )
 }
 
@@ -160,6 +161,7 @@ fn a_scoped_watch_is_ended_unscoped() {
     let mut w = relay();
     let scoped = Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(Request::Output(CELL)),
     };
     let id = ask(&mut w, 1, &scoped);
@@ -429,6 +431,7 @@ fn a_client_cannot_unwatch() {
         },
         Request::Scoped {
             root: 1,
+            save: true,
             request: Box::new(Request::Unwatch {
                 id: 1,
                 cells: vec![CELL],
@@ -446,6 +449,95 @@ fn a_client_cannot_unwatch() {
             })
         ));
     }
+}
+
+/// The connection to the kernel ends (change `reconnect-the-server`): every
+/// request in flight gets one error, and no late reply after it. A watch
+/// ends with one too. Once connected again the kernel is told that they
+/// ended, also of one whose acceptance was lost, and output for them goes to
+/// the next watch.
+#[test]
+fn a_lost_connection_answers_every_request_once() {
+    let mut w = relay();
+    let list = ask(&mut w, 1, &Request::List);
+    let watch = attach(&mut w, 2);
+    let asked = ask(&mut w, 3, &Request::Output(CELL));
+    let run = ask(
+        &mut w,
+        4,
+        &Request::Run(rhizo_control::Run {
+            watch: true,
+            ..Default::default()
+        }),
+    );
+    let told: Vec<Client> = w
+        .lost()
+        .into_iter()
+        .map(|out| match out {
+            Out::Client(c, bytes) => {
+                let f = frame(&bytes);
+                assert_eq!(f.id, 7);
+                let message = Message::decode(&f).unwrap();
+                assert!(matches!(message, Message::Failed { .. }), "{message:?}");
+                c
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(told, [1, 2, 3, 4]);
+    assert_eq!(w.lost(), []);
+    assert_eq!(done(&mut w, list), []);
+
+    let ended = |out: Vec<Out>| -> Vec<Request> {
+        out.iter()
+            .map(|out| match out {
+                Out::Kernel(bytes) => Request::decode(&frame(bytes)).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let unwatch = |id| Request::Unwatch {
+        id,
+        cells: vec![CELL],
+    };
+    let mut both = [watch, asked];
+    both.sort_unstable();
+    assert_eq!(ended(w.back()), both.map(unwatch));
+    // Nothing is kept of `run`, which the kernel may never have seen. It had
+    // accepted it, which its output shows.
+    assert!(!w.routes.contains_key(&run));
+    assert_eq!(ended(output(&mut w, run, b"kept")), [unwatch(run)]);
+}
+
+/// Output the kernel sent to a watch that ended with the connection goes to
+/// the next one.
+#[test]
+fn output_after_a_lost_connection_is_kept() {
+    let mut w = relay();
+    let watch = attach(&mut w, 1);
+    w.lost();
+    output(&mut w, watch, b"kept");
+    let ended: Vec<u32> = w
+        .back()
+        .iter()
+        .map(|out| match out {
+            Out::Kernel(bytes) => frame(bytes).id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(done(&mut w, ended[0]), []);
+    let next = ask(&mut w, 2, &Request::Output(CELL));
+    let got = done(&mut w, next);
+    let Out::Watch(2, Chunk::Held(CELL), bytes) = &got[1] else {
+        panic!("{got:?}");
+    };
+    assert_eq!(
+        Message::decode(&frame(bytes)),
+        Ok(Message::Output {
+            cell: CELL,
+            data: b"kept".to_vec()
+        })
+    );
 }
 
 /// One byte queue a cell: a million one-byte chunks are held as 1 MiB.

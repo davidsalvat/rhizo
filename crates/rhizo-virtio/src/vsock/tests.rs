@@ -1150,3 +1150,23 @@ fn a_hostile_device_cannot_overrun_buffers() {
     assert!(d.borrow_mut().deliver(&from_host(op::RW, 2), b"ok"));
     assert!(dev.recv(&mut |_, data| assert_eq!(data, b"ok")));
 }
+
+/// Every frame goes one way (change `keep-room-for-the-operator`): over
+/// another while no connection was ever admitted, a stranger's included, and
+/// over the stream from then on, dropped if its connection ended.
+#[test]
+fn frames_go_over_the_stream_alone_once_it_served() {
+    let mut g = gate();
+    assert!(!g.write_or_drop(b"the serial line's"));
+    request(&mut g, HOST_PORT);
+    assert!(!g.write_or_drop(b"the serial line's too"));
+    assert_eq!(g.queued(), Some(0));
+    g.take(&from(HOST_PORT, op::RW, &SECRET), &SECRET);
+    assert_eq!(g.queued(), Some(0));
+    assert!(g.write_or_drop(b"hello"));
+    assert_eq!(g.queued(), Some(5));
+    g.take(&from(HOST_PORT, op::RST, &[]), &[]);
+    assert_eq!(g.queued(), None);
+    assert!(g.write_or_drop(b"dropped"));
+    assert!(drain_gate(&mut g).iter().all(|(_, data)| data.is_empty()));
+}

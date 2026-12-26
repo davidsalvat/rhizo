@@ -69,8 +69,7 @@ card, where the advertised window then closes until the cell reads.
 - **THEN** it has sent exactly the receive bound and waits as for a slow reader, and after the resume the cell reads all of it and the peer can send again
 
 ### Requirement: Sockets after a resume
-Resuming the snapshot in the same kernel SHALL give the cell the same
-connection back: same peer, every byte in order, a peer's close or reset
+Resuming a suspended cell in place SHALL give it the same connection back: same peer, every byte in order, a peer's close or reset
 during the suspend reported as it would have been without it.
 Other sockets hold nothing while the cell is suspended: on resume a socket
 that was not bound is recreated and a bound datagram socket is bound again
@@ -95,30 +94,35 @@ the cell accepts them and those made before the suspend.
 - **THEN** the server accepts that connection after its resume and serves it
 
 ### Requirement: A parked socket comes back once
-A parked socket SHALL be re-attached at most once, by the first resume of
-its snapshot in the boot that parked it. Otherwise a connection comes back
-reset: its next call fails with `ECONNRESET`, later reads return 0 and
-later writes fail with `EPIPE`, and it polls as `POLLIN | POLLOUT | POLLHUP
-| POLLRDHUP`, with `POLLERR` until the reset is reported; no call on it
-waits. A listener is bound again at its address and listens again (reset
+A parked socket SHALL be re-attached only to the suspended cell that parked
+it, when that cell is resumed in place. In any other cell made from its
+snapshot a connection comes back reset: its next call fails with
+`ECONNRESET`, later reads return 0 and later writes fail with `EPIPE`, and
+it polls as `POLLIN | POLLOUT | POLLHUP | POLLRDHUP`, with `POLLERR` until
+the reset is reported; no call on it waits. A listener is bound again at its address and listens again (reset
 if the address is taken).
 
 #### Scenario: Listener survives, connection resets
-- **WHEN** a snapshot of a cell holding a listening socket and a parked connection is resumed, that cell exits, and a copy of the same snapshot is resumed
-- **THEN** the second cell's connection reads `ECONNRESET`, then 0, writing to it fails with `EPIPE`, and a new client can connect to its listener and be accepted
+- **WHEN** a cell holding a listening socket and a connection is suspended and saved, and the file is loaded in the same boot and resumed
+- **THEN** the loaded cell's connection reads `ECONNRESET`, then 0, writing to it fails with `EPIPE`, and a new client can connect to its listener and be accepted
 
 #### Scenario: Another boot
 - **WHEN** a snapshot record of a parked connection is restored by a kernel with another boot identity
 - **THEN** the socket is reset
 
 ### Requirement: Discarded snapshots close their sockets
-A snapshot discarded without being resumed SHALL close its parked sockets
+The snapshot of a suspended cell discarded without being resumed SHALL
+close the sockets that cell parked, and no other cell's
 (the peers of its connections see the end of the stream, connections
 waiting on its listeners are reset).
 
 #### Scenario: Discarded snapshot
 - **WHEN** a suspended cell's snapshot is discarded
 - **THEN** its parked sockets close and the kernel holds no socket of it
+
+#### Scenario: Discarded copy
+- **WHEN** a suspended cell is saved, the file is loaded, and the loaded cell is killed, before its first resume or after it
+- **THEN** the suspended cell's connections, listeners and channel endpoints stay open, and it finds them whole when it is resumed
 
 ### Requirement: Sockets across fork
 A forked cell, and a cell spawned from a template, SHALL get a loopback
@@ -228,8 +232,9 @@ take effect at once, whether it was set before connecting or after.
 - **THEN** the card sends both writes without waiting for the acknowledgment
 
 ### Requirement: Parked sockets answer only their own record
-A listener or connection parked by a suspend SHALL be re-attached only by
-a snapshot record carrying the key it was parked with. Keys SHALL be
+A listener or connection parked by a suspend SHALL be re-attached only to
+the cell that parked it, by a snapshot record carrying the key it was
+parked with. Keys SHALL be
 derived from a secret the kernel holds and no snapshot contains, so that
 no key can be guessed from the order of suspends or from other keys.
 
@@ -406,14 +411,19 @@ which have the same policy.
 - **THEN** the transfer is refused with `EPERM`, and nothing the first cell does puts a byte on the card
 
 ### Requirement: Egress denials are audited
-Each refusal by an egress policy or the deny floor SHALL produce an audit
-record naming the cell, its domain, the destination and the protocol; at
-most one record per cell and second SHALL carry the count of further
-denials in that second.
+Each refusal by an egress policy or the deny floor SHALL be counted in an
+audit record naming the cell, its domain, the destination and the protocol.
+The first four different destinations of a cell in a second SHALL each be
+recorded at once, with a count of their repeats after the second; the others
+SHALL be counted in one record that names the last.
 
 #### Scenario: Denial storm
-- **WHEN** a cell with egress `none` tries 10,000 connections to the outside in one second
-- **THEN** the host's audit log holds at most a few records for that second, the last carrying the full count
+- **WHEN** a cell with egress `none` tries 10,000 connections to the outside in one second and the audit ring has room
+- **THEN** the host's audit log holds at most nine records for that second, whose counts add up to 10,000
+
+#### Scenario: A harmless attempt first
+- **WHEN** a cell is refused 192.0.2.1:80 and then 198.51.100.7:443 in the same second
+- **THEN** the log names both
 
 ### Requirement: TCP servers behind a channel
 An unmodified TCP server SHALL serve an unmodified TCP client of another
@@ -503,3 +513,66 @@ cells' connections to the hosts it then holds.
 #### Scenario: A wider network
 - **WHEN** a cell is connecting to a public host and a renewed lease has a prefix that takes that host in
 - **THEN** the connection is reset, and connecting again fails with `EACCES`
+
+### Requirement: Openings for one cell
+The host SHALL be able to mark a rule of a cell's egress policy, for one
+address, one TCP port, as opening the deny floor. It SHALL open it for the
+cells that hold the mark only, and go with them. No request of a cell and no
+`full` policy SHALL set or give a mark.
+
+#### Scenario: Another cell with the same destination
+- **WHEN** a cell runs with `--egress model --llm http://192.168.1.5:8080`, and another with egress `full` connects to 192.168.1.5:8080
+- **THEN** the first connects, the second gets `EACCES`, and so does a cell started after the first has ended
+
+#### Scenario: A rule without the mark
+- **WHEN** a cell's policy allows 192.168.1.5:8080 by a rule the host did not mark
+- **THEN** its connection fails with `EACCES`
+
+### Requirement: Who inherits an opening
+A fork or a template copy SHALL keep the marks of the policy it copies. A
+child's rule SHALL be marked when, and only when, a marked rule of its parent
+contains it. A cell moved under another SHALL keep a mark only where both have
+it. A mark given to a cell SHALL NOT reach the children it has already.
+
+#### Scenario: A child that uses the model
+- **WHEN** an agent with the model's rule marked makes one child with that rule and one with egress `none`, and is forked
+- **THEN** the first child and the fork reach the model, and the second child does not
+
+#### Scenario: A mark given late
+- **WHEN** the host marks the model's rule of a root whose child has the same rule, then sets the child's policy to that rule again
+- **THEN** the child gets `EACCES` for the model until its own policy is set, and reaches it afterwards
+
+#### Scenario: A child with more than the model
+- **WHEN** an agent whose policy is a range that holds the model and the model's rule, marked, asks for a child with `full` and for one with that range
+- **THEN** the first is refused, as `full` is not within the agent's policy, and the second is made and gets `EACCES` for the model
+
+### Requirement: Openings are not in files
+A mark SHALL NOT be written in a snapshot, a bundle or a module, nor taken from
+one, whatever its bytes say.
+
+#### Scenario: Loaded elsewhere
+- **WHEN** a cell with a marked rule is saved, and loaded with egress for the same destination but no mark
+- **THEN** its connection there fails with `EACCES`, until the host gives the mark by name
+
+### Requirement: An opening taken away
+When a policy change or a move takes a mark from a cell, the kernel SHALL reset
+the cell's connections that only the mark let through.
+
+#### Scenario: Policy changed under a connection
+- **WHEN** a cell is connected through a marked rule and the host sets its policy to the same rule without the mark
+- **THEN** the connection is reset, and connecting again fails with `EACCES`
+
+### Requirement: Loaded cells take no parked socket
+A cell made from bytes SHALL take no connection, listener or channel
+endpoint of another cell, whatever its file says, and however it is loaded:
+alone, under a parent, from a diff, as a template or in a subtree. A parked
+connection taken back SHALL be subject to its cell's egress policy and
+budget from its first use.
+
+#### Scenario: Copy with no network
+- **WHEN** a cell with a connection through the card is suspended and saved, the file is loaded in the same boot as a root with egress `none`, and the loaded cell runs to its end
+- **THEN** the loaded cell's connection is reset and it sends and receives nothing on it, and the original, resumed after it, finishes its exchange with every byte in order
+
+#### Scenario: Edited socket type
+- **WHEN** the file of a suspended cell holding a channel endpoint is changed so that the endpoint's record says it is a stream and no handle is recorded, and is loaded and resumed
+- **THEN** the loaded cell reads no message of the channel and sends none, and the original, resumed after it, reads the message sent to it meanwhile

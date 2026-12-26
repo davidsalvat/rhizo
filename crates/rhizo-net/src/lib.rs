@@ -767,8 +767,10 @@ impl Net {
 
     /// Whether a socket of network `net` may reach `ip`:`port` outside with
     /// `proto` (TCP or UDP), or receive a datagram from it: never through
-    /// the floor (unless carved out of it), then as the network's policy
-    /// says. The kernel's network 0 reaches everything.
+    /// the floor (unless carved out of it, or opened by a rule of the
+    /// network's policy), then as the policy says. The kernel's network 0
+    /// reaches everything.
+    #[inline]
     pub fn allows(&self, net: u32, proto: Proto, ip: [u8; 4], port: u16) -> bool {
         if net == 0 {
             return true;
@@ -776,7 +778,10 @@ impl Net {
         let Some((_, egress)) = self.policies.iter().find(|(n, _)| *n == net) else {
             return false;
         };
-        !self.floored(net, proto, ip, port) && egress.allows(proto, ip, port)
+        match self.floored(net, proto, ip, port) {
+            true => egress.opens(proto, ip, port),
+            false => egress.allows(proto, ip, port),
+        }
     }
 
     /// Whether the floor keeps network `net` from `ip`:`port`, whatever its
@@ -1071,6 +1076,19 @@ impl Net {
         if s.refs == 0 {
             self.close(h);
         }
+    }
+
+    /// [`release`](Self::release) of a loopback connection that was cut
+    /// short: its peer is reset, so that it takes what it got for a part and
+    /// not for the whole, which the end of the stream would say.
+    pub fn abort(&mut self, h: Handle) {
+        if let Ok(s) = self.get_mut(h)
+            && let State::Connected { peer } = &mut s.state
+            && let Some(p) = peer.take()
+        {
+            self.reset(p);
+        }
+        self.release(h);
     }
 
     /// Closes `h`: a connection's peer sees the end of the stream (or a

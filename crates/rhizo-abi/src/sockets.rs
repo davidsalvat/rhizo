@@ -32,7 +32,7 @@ pub(crate) fn net_err(e: NetError) -> i64 {
 }
 
 /// The socket handle of `fd` and its family and type.
-fn socket_of<F, M, T, A, S>(
+pub(crate) fn socket_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
 ) -> Result<(Handle, Family, Type), i64> {
@@ -49,7 +49,7 @@ enum Given {
 
 /// Reads the socket address of `len` bytes at `addr` for a socket of
 /// `family`.
-fn read_addr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn read_addr<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     family: Family,
     addr: u64,
@@ -89,7 +89,7 @@ fn read_addr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// Writes `a` as a socket address at `addr`, its length at `lenp` (which
 /// holds the room on entry).
-fn write_addr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn write_addr<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: &Addr,
     addr: u64,
@@ -115,7 +115,7 @@ fn write_addr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// Writes at most the room `*lenp` holds of `bytes` at `addr`, and their
 /// full length at `lenp`.
-fn write_sized<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn write_sized<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     bytes: &[u8],
     addr: u64,
@@ -138,7 +138,7 @@ fn write_sized<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     0
 }
 
-pub(crate) fn socket<F, M, T, A: Frames, S: Services>(
+pub(crate) fn socket<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     domain: u64,
     ty: u64,
@@ -176,7 +176,7 @@ pub(crate) fn socket<F, M, T, A: Frames, S: Services>(
 
 /// A descriptor for kernel socket `h`: the cell's connections still closing
 /// count as its sockets too, and make room for it.
-pub(crate) fn socket_fd<F, M, T, A: Frames, S: Services>(
+pub(crate) fn socket_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
     nonblock: bool,
@@ -190,18 +190,19 @@ pub(crate) fn socket_fd<F, M, T, A: Frames, S: Services>(
 /// Whether the kernel has what the card would take for `h` to connect or
 /// send to `to`: set aside for a cell with a memory limit, which counts its
 /// sockets at their full size, and asked of the kernel for one without.
-fn card_room<F, M, T, A: Frames, S: Services>(
+fn card_room<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
     to: Option<&Addr>,
 ) -> bool {
     let bytes = cx.net.net().card_bytes(h, to);
-    bytes == 0 || cx.reserved() || cx.services.can_store(bytes)
+    let holds = cx.holds();
+    bytes == 0 || cx.reserved() || cx.services.can_store(bytes, holds)
 }
 
 /// A descriptor for new socket `h`, released if none is free
 /// ([`try_open_fd`]).
-fn open_fd<F, M, T, A: Frames, S: Services>(
+fn open_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
     flags: u64,
@@ -216,7 +217,7 @@ fn open_fd<F, M, T, A: Frames, S: Services>(
 /// A descriptor for socket `h`, or the error that leaves it as it is, the
 /// socket counted against the cell's memory at its full size (design D4
 /// and D23 of `add-cell-hierarchy`) until its last descriptor closes.
-fn try_open_fd<F, M, T, A: Frames, S: Services>(
+fn try_open_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
     flags: u64,
@@ -233,7 +234,7 @@ fn try_open_fd<F, M, T, A: Frames, S: Services>(
     }
 }
 
-pub(crate) fn socketpair<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn socketpair<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
 ) -> i64 {
@@ -271,13 +272,16 @@ pub(crate) fn socketpair<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
 
 /// Closes descriptor `fd`, which the call just opened, giving back what
 /// its socket counted.
-fn close_fd<F, M, T, A: Frames, S: Services>(cx: &mut Context<'_, F, M, T, A, S>, fd: i64) {
+fn close_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    fd: i64,
+) {
     let before = cx.held();
-    let _ = cx.fs.close(fd as u32);
+    let _ = cx.fs.close(fd as u32); // copies nothing: it is new
     cx.settle(0, before);
 }
 
-pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -296,10 +300,11 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
                     return Err(-EINVAL);
                 }
                 let name = cx.net.net().new_name();
-                cx.fs.bind_name(None, &path, name).map_err(|e| match e {
-                    rhizo_fs::Error::Exists => -EADDRINUSE,
-                    e => err(e),
-                })?;
+                cx.copying(|cx| cx.fs.bind_name(None, &path, name))
+                    .map_err(|e| match e {
+                        rhizo_fs::Error::Exists => -EADDRINUSE,
+                        e => err(e),
+                    })?;
                 if let Err(e) = cx.net.net().bind(
                     h,
                     &Addr::Unix {
@@ -307,7 +312,7 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
                         path: path.clone(),
                     },
                 ) {
-                    let _ = cx.fs.unlink(None, &path, false);
+                    let _ = cx.fs.unasked(|t| t.unlink(None, &path, false)); // made above
                     return Err(net_err(e));
                 }
             }
@@ -317,7 +322,7 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     run(cx).unwrap_or_else(|e| e)
 }
 
-pub(crate) fn listen<F, M, T, A, S>(
+pub(crate) fn listen<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     backlog: u64,
@@ -336,7 +341,7 @@ pub(crate) fn listen<F, M, T, A, S>(
     }
 }
 
-pub(crate) fn accept<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn accept<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -386,7 +391,7 @@ pub(crate) fn accept<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
     }
 }
 
-pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     fd: u64,
@@ -439,49 +444,68 @@ pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
 const EALREADY: i64 = 114;
 const ETIMEDOUT: i64 = 110;
 
-/// `write` on a socket, and `send`/`sendto` without a destination.
-pub(crate) fn send<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+/// `write` on a socket.
+pub(crate) fn send<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
     len: u64,
-    flags: u64,
+    done: &mut u32,
 ) -> i64 {
-    sendto(cx, [u64::from(fd), addr, len, flags, 0, 0])
+    sendto(cx, [u64::from(fd), addr, len, 0, 0, 0], done)
 }
 
-/// `sendto(fd, buf, len, flags, dest, dest_len)`.
-pub(crate) fn sendto<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+/// `sendto(fd, buf, len, flags, dest, dest_len)`, whose call made again has
+/// sent `done` bytes.
+pub(crate) fn sendto<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
+    done: &mut u32,
 ) -> i64 {
     let (h, family, ty) = match socket_of(cx, a[0]) {
         Ok(s) => s,
+        // Another file took the number of the socket the call sent on.
+        Err(_) if *done != 0 => return core::mem::take(done).into(),
         Err(e) => return e,
     };
-    let dest = match (ty, a[4]) {
-        (Type::Dgram, addr) if addr != 0 => match read_addr(cx, family, addr, a[5]) {
-            Ok(Given::Inet(ip, port)) => Some(Addr::Inet { ip, port }),
-            Ok(Given::UnixPath(_)) => return -EINVAL,
-            Err(e) => return e,
-        },
-        _ => None,
-    };
-    let cap = match ty {
-        Type::Dgram if a[2] > rhizo_net::DGRAM_MAX as u64 => return -EMSGSIZE,
-        Type::Dgram => a[2],
-        Type::Stream => a[2].min(rhizo_net::STREAM_BUF as u64),
-        Type::SeqPacket => return crate::packets::send(cx, a[0], h, a[1], a[2], a[3]),
-    };
-    with_user_bytes(cx, a[1], cap as usize, |cx, bytes| {
-        send_bytes(cx, a[0], h, bytes, dest.as_ref(), a[3])
-    })
+    if *done != 0 {
+        return streams::go_on(cx, done, a[0], &[(a[1], a[2])], a[3], 0);
+    }
+    match ty {
+        Type::Stream => {
+            let cap = a[2].min(rhizo_net::STREAM_BUF as u64) as usize;
+            let n = with_user_bytes(cx, a[1], cap, |cx, bytes| {
+                send_bytes(cx, a[0], h, bytes, None, a[3])
+            });
+            if n as u64 == a[2] || n <= 0 {
+                return n;
+            }
+            streams::go_on(cx, done, a[0], &[(a[1], a[2])], a[3], n as u64)
+        }
+        Type::SeqPacket => crate::packets::send(cx, a[0], h, a[1], a[2], a[3]),
+        Type::Dgram => {
+            let dest = match a[4] {
+                0 => None,
+                addr => match read_addr(cx, family, addr, a[5]) {
+                    Ok(Given::Inet(ip, port)) => Some(Addr::Inet { ip, port }),
+                    Ok(Given::UnixPath(_)) => return -EINVAL,
+                    Err(e) => return e,
+                },
+            };
+            if a[2] > rhizo_net::DGRAM_MAX as u64 {
+                return -EMSGSIZE;
+            }
+            with_user_bytes(cx, a[1], a[2] as usize, |cx, bytes| {
+                send_bytes(cx, a[0], h, bytes, dest.as_ref(), a[3])
+            })
+        }
+    }
 }
 
 const EMSGSIZE: i64 = 90;
 
 /// Sends `bytes` (already copied from the cell) on socket `h` of `fd`.
-fn send_bytes<F, M, T, A: Frames, S: Services>(
+pub(crate) fn send_bytes<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
@@ -532,7 +556,7 @@ impl Scatter<'_> {
         &mut self,
         pt: &PageTable<F>,
         mem: &mut M,
-        pager: &mut dyn Pager<F, M>,
+        pager: &mut impl Pager<F, M>,
         mut piece: &[u8],
     ) -> bool {
         while !piece.is_empty() {
@@ -557,7 +581,7 @@ impl Scatter<'_> {
 
 /// Receives into `into` from socket `fd`; returns the result and, for a
 /// datagram, its sender and whether it was cut.
-fn recv_into<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn recv_into<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     into: &mut Scatter<'_>,
@@ -609,7 +633,7 @@ fn recv_into<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 }
 
 /// `read` on a socket.
-pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -620,7 +644,7 @@ pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 }
 
 /// `recvfrom(fd, buf, len, flags, src, src_len)`.
-pub(crate) fn recvfrom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn recvfrom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
 ) -> i64 {
@@ -643,7 +667,7 @@ pub(crate) fn recvfrom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 }
 
 /// The parts of a `struct msghdr`: name, name length, buffers.
-fn read_msghdr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn read_msghdr<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     msg: u64,
 ) -> Result<(MsgHdr, Vec<(u64, u64)>), i64> {
@@ -654,6 +678,15 @@ fn read_msghdr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     if count > 1024 {
         return Err(-EMSGSIZE);
     }
+    Ok((h, read_iov(cx, iov, count)?))
+}
+
+/// The `count` buffers (address and length) of the `struct iovec`s at `iov`.
+pub(crate) fn read_iov<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    iov: u64,
+    count: u64,
+) -> Result<Vec<(u64, u64)>, i64> {
     let mut list = Vec::with_capacity(count as usize);
     for i in 0..count {
         let mut e = [0u8; 16];
@@ -666,17 +699,22 @@ fn read_msghdr<F: EntryFormat, M: PhysicalMemory, T, A, S>(
         }
         list.push((base, len));
     }
-    Ok((h, list))
+    Ok(list)
 }
 
-pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     fd: u64,
     msg: u64,
     flags: u64,
+    done: &mut u32,
 ) -> i64 {
-    let run = |cx: &mut Context<'_, F, M, T, A, S>| -> Result<i64, i64> {
+    // Another file took the number of the socket the call sent on.
+    if *done != 0 && !streams::is_stream(cx, fd) {
+        return core::mem::take(done).into();
+    }
+    let mut run = |cx: &mut Context<'_, F, M, T, A, S>| -> Result<i64, i64> {
         // The descriptor first, as Linux checks it.
         cx.fs.socket(fd as u32).map_err(err)?;
         let (hdr, iov) = read_msghdr(cx, msg)?;
@@ -719,7 +757,10 @@ pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
         let cap = match ty {
             Type::Dgram if total > rhizo_net::DGRAM_MAX as u64 => return Err(-EMSGSIZE),
             Type::Dgram => total,
-            Type::Stream => total.min(rhizo_net::STREAM_BUF as u64),
+            Type::Stream if total != 0 => {
+                return Ok(streams::go_on(cx, done, fd, &iov, flags, 0));
+            }
+            Type::Stream => 0,
             Type::SeqPacket if total > u64::from(rhizo_cap::limits::MESSAGE_MAX) => {
                 return Err(-EMSGSIZE);
             }
@@ -737,10 +778,13 @@ pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
         }
         Ok(send_bytes(cx, fd, h, &bytes, dest.as_ref(), flags))
     };
-    run(cx).unwrap_or_else(|e| e)
+    match run(cx) {
+        Err(_) if *done != 0 => core::mem::take(done).into(),
+        r => r.unwrap_or_else(|e| e),
+    }
 }
 
-pub(crate) fn recvmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn recvmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     fd: u64,
@@ -794,7 +838,7 @@ pub(crate) fn recvmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
     n
 }
 
-pub(crate) fn shutdown<F, M, T, A, S>(
+pub(crate) fn shutdown<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     how: u64,
@@ -816,7 +860,7 @@ pub(crate) fn shutdown<F, M, T, A, S>(
 }
 
 /// `getsockname` (`peer` false) and `getpeername` (`peer` true).
-pub(crate) fn name<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn name<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -850,7 +894,10 @@ pub(crate) fn name<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 /// The peer address of connected socket `h`: for a channel endpoint a
 /// cell opened to its holder, the label of the holder's handle on that
 /// cell (design D10 of `add-cell-hierarchy`).
-fn peer_of<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, h: u32) -> Addr {
+fn peer_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: u32,
+) -> Addr {
     match cx.net.net().peer_addr(h) {
         Ok(Addr::UnixUnnamed) => crate::packets::opener_label(cx, h)
             .map_or(Addr::UnixUnnamed, |path| Addr::Unix { name: 0, path }),
@@ -891,7 +938,7 @@ mod opt {
 }
 use opt::*;
 
-pub(crate) fn setsockopt<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn setsockopt<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
 ) -> i64 {
@@ -962,7 +1009,7 @@ pub(crate) fn setsockopt<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     run(cx).unwrap_or_else(|e| e)
 }
 
-pub(crate) fn getsockopt<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn getsockopt<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
 ) -> i64 {

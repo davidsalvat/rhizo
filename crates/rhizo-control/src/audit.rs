@@ -103,10 +103,14 @@ pub enum Kind {
     /// `add-signals`): which, and whether the cell got it, holds it while
     /// suspended, or it was dropped. These fold as denials do, by signal.
     Signaled = 34,
+    /// The bytes of a cell or of a template about to leave for the host, or
+    /// how many of them may have when that failed (version 14, change
+    /// `record-saves-in-the-kernel`).
+    Saved = 35,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 25] = [
+    pub const ALL: [Kind; 26] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -132,6 +136,7 @@ impl Kind {
         Kind::ModuleRequested,
         Kind::Expired,
         Kind::Signaled,
+        Kind::Saved,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -178,6 +183,7 @@ impl Kind {
             Kind::ModuleRequested => "module-requested",
             Kind::Expired => "expired",
             Kind::Signaled => "signaled",
+            Kind::Saved => "saved",
         }
     }
 
@@ -341,9 +347,9 @@ impl Ring {
 
     /// Records `kind` about `cell` of domain `domain` at `now` (ns), which
     /// the host caused. It never waits: if the ring is full, the record is
-    /// counted as dropped.
-    pub fn record(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
-        self.put(now, true, kind, cell, domain, detail);
+    /// counted as dropped, and this returns `false`.
+    pub fn record(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) -> bool {
+        self.put(now, true, kind, cell, domain, detail)
     }
 
     /// As [`record`](Self::record), but caused by a cell, or by a stranger
@@ -353,7 +359,16 @@ impl Ring {
         self.put(now, false, kind, cell, domain, detail);
     }
 
-    fn put(&mut self, now: u64, host: bool, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+    /// Whether the record is in, or counted in a fold.
+    fn put(
+        &mut self,
+        now: u64,
+        host: bool,
+        kind: Kind,
+        cell: u32,
+        domain: u32,
+        detail: &[u8],
+    ) -> bool {
         let detail = &detail[..detail.len().min(DETAIL_MAX)];
         self.expire(now);
         if kind.folds() {
@@ -376,7 +391,7 @@ impl Ring {
                 if f.rest {
                     f.set_detail(detail);
                 }
-                return;
+                return true;
             }
             let rest = kind.is_denial() && named == NAMED;
             if self.folds.len() == FOLDS {
@@ -398,11 +413,11 @@ impl Ring {
                 f.set_detail(detail);
                 self.folds.push(f);
                 if rest {
-                    return;
+                    return true;
                 }
             }
         }
-        self.push(now, host, kind, cell, domain, 1, detail);
+        self.push(now, host, kind, cell, domain, 1, detail)
     }
 
     /// Whether a record waits for the host at `now`.
@@ -421,7 +436,7 @@ impl Ring {
         let len = u16::from_le_bytes([self.bytes.pop_front()?, self.bytes.pop_front()?]) as usize;
         let payload: Vec<u8> = self.bytes.drain(..len).collect();
         // The ring holds only what `push` wrote.
-        Record::read(&mut Reader(&payload)).ok()
+        Record::read(&mut Reader(&payload, true)).ok()
     }
 
     /// Puts in the counts of folds whose second is over.
@@ -449,7 +464,7 @@ impl Ring {
         domain: u32,
         count: u32,
         detail: &[u8],
-    ) {
+    ) -> bool {
         self.seq += 1;
         let size = HEAD + detail.len();
         if self.bytes.capacity() < RING_BYTES
@@ -459,12 +474,12 @@ impl Ring {
                 .is_err()
         {
             self.dropped += 1;
-            return;
+            return false;
         }
         let room = if host { RING_BYTES } else { CAUSED_BYTES };
         if self.bytes.len() + 2 + size > room {
             self.dropped += 1;
-            return;
+            return false;
         }
         let h = head(
             self.seq,
@@ -480,5 +495,6 @@ impl Ring {
         self.bytes.extend(h);
         self.bytes.extend(detail.iter().copied());
         self.dropped = 0;
+        true
     }
 }

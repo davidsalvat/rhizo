@@ -439,6 +439,11 @@ struct Move {
 }
 
 impl Change {
+    /// Whether the cell it promotes takes a part of its root's CPU weight.
+    pub fn splits_weight(&self) -> bool {
+        self.moved.as_ref().is_some_and(|m| m.split.is_some())
+    }
+
     /// A change of cell `id` that changes nothing.
     fn none(id: u32) -> Self {
         Self {
@@ -841,6 +846,11 @@ impl Tree {
         }
     }
 
+    /// Every domain with a cell, by identifier, and how many cells it has.
+    pub fn domains(&self) -> impl Iterator<Item = (u32, usize)> + Clone {
+        self.domains.iter().map(|d| (d.id, d.members as usize))
+    }
+
     /// Every node, by identifier.
     pub fn iter(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| n.depth != GONE)
@@ -931,6 +941,13 @@ impl Tree {
     /// What cell `id` reserved from its limits: its module budget whole,
     /// and the sum of its other children's charges.
     fn reserved_by(&self, id: u32) -> Limits {
+        self.reserved_with_modules(id).0
+    }
+
+    /// [`reserved_by`](Self::reserved_by), and the memory of the module
+    /// budget its module children took, both in one walk of its children.
+    #[inline]
+    fn reserved_with_modules(&self, id: u32) -> (Limits, u64) {
         // One look for the cell and one for each child: the tree holds
         // thousands of cells, and every move and quota sync sums this.
         let n = self.node(id);
@@ -938,15 +955,17 @@ impl Tree {
             true => n.modules().budget().as_limits(),
             false => Limits::ZERO,
         };
+        let mut modules = 0u64;
         let mut at = n.first_child;
         while at != HOST {
             let c = self.node(at);
-            if !c.module {
-                sum = sum.add(c.limits.charge());
+            match c.module {
+                true => modules = modules.saturating_add(c.limits.charge().memory),
+                false => sum = sum.add(c.limits.charge()),
             }
             at = c.next_sibling;
         }
-        sum
+        (sum, modules)
     }
 
     /// What cell `id`'s module children took: the sum of their charges.
@@ -1007,6 +1026,20 @@ impl Tree {
     /// reservations.
     pub fn own(&self, id: u32) -> Option<Limits> {
         self.get(id).map(|n| n.limits.left(self.reserved_by(id)))
+    }
+
+    /// [`own`](Self::own), and the memory left of its module budget, which
+    /// the kernel sets aside for the modules to come (spec
+    /// `cell-hierarchy`, reserved roots).
+    pub fn own_with_modules(&self, id: u32) -> Option<(Limits, u64)> {
+        self.get(id).map(|n| {
+            let (reserved, modules) = self.reserved_with_modules(id);
+            let budget = match n.moduled {
+                true => n.modules().budget().memory,
+                false => 0,
+            };
+            (n.limits.left(reserved), budget.saturating_sub(modules))
+        })
     }
 
     /// The free budget of cell `id`, which uses `used` itself (design D4):
@@ -1232,6 +1265,14 @@ impl Tree {
             return Err(Error::TooDeep);
         }
         let domain = p.domain;
+        // Whoever asks, it opens of the floor what its parent does (design
+        // D3 of `floor-openings-per-cell`).
+        let ceiling = spec.ceiling.unwrap_or_else(|| spec.egress.clone());
+        let spec = Spec {
+            egress: spec.egress.opened_by(p.egress())?,
+            ceiling: Some(ceiling),
+            ..spec
+        };
         let mut node = self.made(id, parent, domain, spec)?;
         node.module = module;
         let i = self.insert_at(id)?;
@@ -1291,6 +1332,7 @@ impl Tree {
             }
         }
         let ceiling = spec.ceiling.unwrap_or_else(|| spec.egress.clone());
+        let ceiling = ceiling.unopened()?;
         let policy = Policy {
             egress: spec.egress,
             ceiling,
@@ -2205,7 +2247,9 @@ impl Tree {
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
-        if n.children > 0 && !limits.bounded() {
+        // As `set_modules`: no budget without limits to carve it from.
+        let budgeted = n.moduled && n.modules().budget() != modules::Budget::ZERO;
+        if (n.children > 0 || budgeted) && !limits.bounded() {
             return Err(Error::Unlimited);
         }
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
@@ -2236,7 +2280,10 @@ impl Tree {
     /// Sets cell `id`'s egress policy and ceiling at `by`'s request (design
     /// D7): the host sets a root's freely and another cell's within its
     /// parent's; a cell may only narrow its descendants'. The descendants'
-    /// become their intersection with the new ones.
+    /// become their intersection with the new ones. The host opens the
+    /// floor for a root as it says, and for another cell where its parent
+    /// has it opened; a cell's narrowing keeps what its descendant had
+    /// opened (design D4 of `floor-openings-per-cell`).
     pub fn set_egress(
         &mut self,
         id: u32,
@@ -2261,17 +2308,23 @@ impl Tree {
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
-        let allowed = match (by, n.parent) {
-            (Actor::Host, HOST) => true,
-            (Actor::Host, p) => {
-                let p = self.node(p);
-                egress.within(p.egress()) && ceiling.within(p.ceiling())
-            }
-            (Actor::Cell(_), _) => egress.within(n.egress()) && ceiling.within(n.ceiling()),
+        let from = match (by, n.parent) {
+            (Actor::Host, HOST) => None,
+            (Actor::Host, p) => Some(self.node(p)),
+            (Actor::Cell(_), _) => Some(n),
         };
-        if !allowed {
-            return Err(Error::Denied);
-        }
+        let egress = match from {
+            None => egress,
+            Some(from)
+                if !egress.within(from.egress())
+                    || !ceiling.within(from.ceiling())
+                    || egress.opens_beyond(from.egress()) =>
+            {
+                return Err(Error::Denied);
+            }
+            Some(from) => egress.opened_by(from.egress())?,
+        };
+        let ceiling = ceiling.unopened()?;
         let sub = self.subtree(id)?;
         let mut narrowed = Vec::new();
         reserve(&mut narrowed, sub.len())?;
@@ -2422,6 +2475,9 @@ impl Tree {
                 if c.parent != n.id || c.depth != n.depth + 1 {
                     return Err("a child's parent or depth is wrong");
                 }
+                if c.egress().opens_beyond(n.egress()) {
+                    return Err("a floor opening its parent lacks");
+                }
                 if !c.egress().within(n.egress())
                     || !c.ceiling().within(n.ceiling())
                     || c.cpu_max() > n.cpu_max()
@@ -2446,7 +2502,8 @@ impl Tree {
             if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
                 return Err("a cell that may leave a module budget");
             }
-            if count > 0 && !n.limits.bounded() {
+            let budgeted = n.modules().budget() != modules::Budget::ZERO;
+            if (count > 0 || budgeted) && !n.limits.bounded() {
                 return Err("children under unbounded limits");
             }
             if n.depth == 0 || n.depth > DEPTH_MAX || (n.is_root() != (n.depth == 1)) {
@@ -2458,6 +2515,9 @@ impl Tree {
                     return Err("a cell missing from its parent's children");
                 }
             }
+        }
+        if self.iter().any(|n| n.ceiling().opens_beyond(&Egress::None)) {
+            return Err("a ceiling that opens the floor");
         }
         let mut policed = Policed::default();
         for n in self.iter() {

@@ -27,13 +27,19 @@
 //!   after which the parent lets the child end; `program E P` for
 //!   `/hello` in its files; `again E` for a label it used, `wider E` for
 //!   egress wider than its own, `missing E` for a program not in its
-//!   files; `template E P` twice for copies `copy` (8 MiB, room for one
+//!   files; `no memory E`, `no cpu E` and `no sockets E` for children asked
+//!   for with none of each, the last with a channel; `template E P` twice for copies `copy` (8 MiB, room for one
 //!   descendant) and `copy2` (2 MiB) of the template its handle `cell/tpl` controls, `no template E` for a copy
 //!   of a live child; `narrow E` for narrowing `copy`'s egress to `none`
 //!   and `narrow wider E` for widening it to `full`; `reparent E` for
 //!   moving `copy2` under `copy`, `back E` for moving it back under
 //!   itself, `promote E` for making it a root and `gone E` for moving it
 //!   back again; then it sleeps until it is ended.
+//! - `full` (change `refuse-shares-without-memory`): makes `copy` and
+//!   `copy2` of the template `cell/tpl` controls, takes memory until
+//!   refused, prints `full` and sleeps until the host wakes it; then
+//!   prints `reparent E` for moving `copy2` under `copy`, `promote E` for
+//!   making it a root and `asked`, and does so again each time it is woken;
 //! - `bomb` (task 4.3): forks itself, each copy with the spawn right,
 //!   twelve times at sizes from 16 MiB with room for three descendants
 //!   down to 2 MiB with none, and every child it gets does the same; each
@@ -76,6 +82,9 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
+//!   E`), sleeps until the host wakes it, adds the same once more (`again
+//!   0 P`), prints `done` and sleeps until it is ended.
 //! - `files` (task 1.5 of `add-cell-modules`): adds the file-only module
 //!   `words` (`add 0 0`), prints `read M` of its `hello.txt` under
 //!   `/opt/modules/words`, `write E` for opening it to write and `create
@@ -117,7 +126,9 @@
 //! - `refusals` (task 1.7): is refused `unlisted E` for a module its
 //!   policy does not name, `unsigned E` for one loaded unsigned, `wide E`
 //!   for `net`, which asks for egress wider than its own, and `memory E`
-//!   for `big`, past its budget's memory; adds `python` as `py` (`add 0
+//!   for `big`, past its budget's memory, and `no memory E`, `no cpu E` and
+//!   `no sockets E` for `bare`, which has no least limits, asked for with
+//!   none of each; adds `python` as `py` (`add 0
 //!   P`) and is refused `children E` for a second, past its budget's
 //!   children; prints `done` and sleeps until it is ended.
 //! - `subset` (task 1.7): is refused `approver E` for an add of `mid`
@@ -190,7 +201,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 11;
+const VERSION: u8 = 14;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -378,6 +389,11 @@ impl Payload {
     }
     fn get(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+    /// With the `len` bytes at `at` zero.
+    fn without(mut self, at: usize, len: usize) -> Self {
+        self.bytes[at..at + len].fill(0);
+        self
     }
 }
 
@@ -567,6 +583,11 @@ fn spawn() -> i32 {
     line(b"wider", ask(k, SPAWN, wider.get(), &[]).0);
     let missing = program(b"/none", b"none");
     line(b"missing", ask(k, SPAWN, missing.get(), &[]).0);
+    // After the source and the label.
+    for (what, at, len) in lacking(1 + 4 + 4) {
+        let poor = fork(b"poor", false, false, true).without(at, len);
+        line(what, ask(k, SPAWN, poor.get(), &[]).0);
+    }
     done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
     done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
     // A live child is no template.
@@ -594,7 +615,33 @@ fn spawn() -> i32 {
     line(b"promote", ask(k, PROMOTE, copy2.get(), &[]).0);
     line(b"gone", ask(k, REPARENT, back.get(), &[]).0);
     loop {
-        rhizo_cells::sleep_ns(1_000_000_000);
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+}
+
+/// Asks with nothing left of its memory limit, each time the host says so.
+fn full() -> i32 {
+    let k = open_kernel();
+    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
+    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+    loop {
+        let page = syscall(nr::MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
+        if page < 0 {
+            break;
+        }
+        // SAFETY: the kernel just mapped this page for this cell.
+        unsafe { (page as *mut u8).write_volatile(1) };
+    }
+    print(b"full\n");
+    let mut under = Payload::new();
+    under.bytes(b"copy2").u8(1).bytes(b"copy");
+    let mut copy2 = Payload::new();
+    copy2.bytes(b"copy2");
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        line(b"reparent", ask(k, REPARENT, under.get(), &[]).0);
+        line(b"promote", ask(k, PROMOTE, copy2.get(), &[]).0);
+        print(b"asked\n");
     }
 }
 
@@ -742,9 +789,64 @@ fn spin_for(round: u8) -> i32 {
     0
 }
 
+/// Holds 2 MiB of ones marked `MADV_WIPEONFORK`, says `ready` and, if it
+/// `asks`, asks for copies of itself: three with 1 MiB, too little to wipe
+/// them, and one with 8 MiB. It, and each copy, tells what it reads there:
+/// `kept` (ones), `wiped` (zeros) or `FAIL`.
+fn secret(asks: bool) -> i32 {
+    const LEN: usize = 2 << 20;
+    let at = syscall(nr::MMAP, [0, LEN, 3, 0x22, usize::MAX, 0]);
+    check(at > 0, "mmap");
+    // SAFETY: the memory just mapped, writable, and nobody else's.
+    let page = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+    check(
+        syscall(nr::MADVISE, [at as usize, LEN, 18, 0, 0, 0]) == 0,
+        "madvise",
+    );
+    page.fill(1);
+    print(b"ready\n");
+    rhizo_cells::sleep_ns(20_000_000);
+    for n in 0..if asks { 4 } else { 0 } {
+        let k = kernel_now();
+        let mut p = Payload::new();
+        p.u8(0);
+        child(
+            &mut p,
+            &[b's', b'0' + n],
+            if n < 3 { 1 } else { 8 },
+            0,
+            false,
+            false,
+            true,
+        );
+        send(k, SPAWN, p.get(), &[]);
+        let (got, buf, fds, _) = reply_frame(k);
+        if got <= 0 {
+            break; // the copy
+        }
+        line(b"asked", errno_of(&buf));
+        if n < 3 {
+            rhizo_cells::sleep_ns(20_000_000);
+            continue;
+        }
+        // This cell's end would end its copy: until the copy's channel ends.
+        let mut byte = 0u8;
+        let end = [fds[0] as usize, &raw mut byte as usize, 1, 0, 0, 0];
+        check(syscall(nr::READ, end) == 0, "the copy's end");
+    }
+    let all = |byte: u8| page.iter().all(|&b| core::hint::black_box(b) == byte);
+    print(match (all(1), all(0)) {
+        (true, _) => b"kept\n",
+        (_, true) => b"wiped\n",
+        _ => b"FAIL\n",
+    });
+    0
+}
+
 /// With room for two children, which end by themselves at about the same
 /// time: asks in one go for the promotion of both and for the next two. A
 /// promotion refused, as the child is gone, leaves room for one of these.
+/// Waits for good once one was promoted, having told how many were.
 fn refill() -> i32 {
     let k = kernel_now();
     let label = |n: u8| [b'c', b'0' + n / 10, b'0' + n % 10];
@@ -763,6 +865,7 @@ fn refill() -> i32 {
     };
     let mut took = 0;
     let mut since = rhizo_cells::now_ns();
+    let mut promoted = 0;
     (0..2).for_each(spawn);
     for round in 0..24u8 {
         // The answers to the promotions and to the spawns; none in a new
@@ -786,12 +889,19 @@ fn refill() -> i32 {
             _ => e[..2].iter().filter(|&&e| gone(e)).count(),
         };
         let made = e[2..].iter().filter(|&&e| e == 0).count();
-        if made != room || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
+        // One more is made only if the first of them is gone already: it
+        // ended between two of the host's looks.
+        let more = made > room && {
+            promote(&label(2 * round));
+            !gone(errno_of(&reply_frame(k).1))
+        };
+        if made < room || more || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
             line(b"FAIL gone children", room as isize);
             e.iter().for_each(|&e| line(b"answer", e));
             return 1;
         }
         if room < 2 {
+            promoted = 2 - room;
             break; // the room of the one promoted went with it
         }
         let now = rhizo_cells::now_ns();
@@ -802,7 +912,8 @@ fn refill() -> i32 {
         (first..first + 2).for_each(|n| promote(&label(n)));
         (first + 2..first + 4).for_each(spawn);
     }
-    print(b"done\n");
+    line(b"promoted", promoted as isize);
+    reply_frame(k);
     0
 }
 
@@ -879,6 +990,16 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
         .u32(1)
         .u32(0);
     p
+}
+
+/// The memory, the CPU time and the sockets of limits that start at `at`:
+/// what a line says of a request without each, where it is and its length.
+fn lacking(at: usize) -> [(&'static [u8], usize, usize); 3] {
+    [
+        (b"no memory", at, 8),
+        (b"no cpu", at + 8, 8),
+        (b"no sockets", at + 16, 4),
+    ]
 }
 
 /// An entry of a delegated policy: module, version prefix, memory cap in
@@ -1030,7 +1151,7 @@ fn modules() -> i32 {
 /// Reads one approval request on `fd`: its number, and prints `asked M V
 /// L C`.
 fn asked(fd: usize) -> u32 {
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 512];
     let n = syscall(
         nr::READ,
         [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
@@ -1218,6 +1339,11 @@ fn refusals() -> i32 {
     for (what, p) in &refused {
         line(what, ask(k, ADD, p.get(), &[]).0);
     }
+    // After the module, no version and the label.
+    for (what, at, len) in lacking(4 + 4 + 4 + 4 + 2) {
+        let poor = add(b"bare", b"", b"br").without(at, len);
+        line(what, ask(k, ADD, poor.get(), &[]).0);
+    }
     done(k, b"add", ADD, add(b"python", b"", b"py").get());
     line(
         b"children",
@@ -1402,6 +1528,17 @@ fn root() -> i32 {
     }
 }
 
+fn twice() -> i32 {
+    let k = open_kernel();
+    done(k, b"first", ADD, add(b"net", b"", b"n").get());
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    done(k, b"again", ADD, add(b"net", b"", b"n").get());
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn child_each_wake() -> i32 {
     let k = kernel_now();
     let mut round: u32 = 0;
@@ -1490,19 +1627,29 @@ fn main() -> i32 {
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
         Some(b"spawn") => spawn(),
+        Some(b"full") => full(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
         Some(b"promoter") => promoter(false),
         Some(b"keeper") => promoter(true),
         Some(b"refill") => refill(),
+        Some(b"secret") => secret(rhizo_cells::arg(2).is_some()),
         Some(b"kinds") => kinds(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
-        Some(b"modules") => modules(),
+        Some(b"modules") => {
+            // Once the host gave it a file `/go`, if told to `wait`.
+            let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
+            while rhizo_cells::arg(2).is_some() && syscall(nr::OPENAT, go) < 0 {
+                rhizo_cells::sleep_ns(1_000_000);
+            }
+            modules()
+        }
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),
         Some(b"once") => once(),
         Some(b"root") => root(),
+        Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
         Some(b"files") => files(),
         Some(b"requester") => requester(),

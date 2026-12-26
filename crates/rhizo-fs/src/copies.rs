@@ -1,0 +1,335 @@
+//! Copies of what a cell shares with its forks (change
+//! `bound-file-copies`). A fork shares its source's tables, directories,
+//! files and pipes, and copies one at its first change. A copy is as large
+//! as the cell made it, so the kernel is asked for its memory first: an
+//! operation says what it would copy before it changes anything.
+
+use super::*;
+use core::cell::Cell;
+
+/// The file system and open descriptors of one cell: its [`Tables`], shared
+/// with the cell's forks (and with every cell spawned without files) until
+/// one of them changes something. A clone costs one reference count; the
+/// first change after it copies the tables (not the file data).
+#[derive(Debug)]
+pub struct Fs {
+    pub(crate) tables: Arc<Tables>,
+    /// Whether the tables may be shared: [`OWN`], [`SOURCE`] or [`COPY`].
+    /// A word, moved together with the pointer beside it.
+    shared: Cell<usize>,
+}
+
+/// Its tables are its own.
+const OWN: usize = 0;
+/// Copies were made of it since.
+const SOURCE: usize = 1;
+/// It is a copy that has not asked for tables of its own yet. Holds
+/// [`SOURCE`]'s bit: a copy of it leaves it one.
+const COPY: usize = 3;
+
+/// Memory an operation needs to change what other cells share.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Copies {
+    /// Bytes it copies.
+    pub bytes: u64,
+    /// Bytes of inherited names to count against the cell's memory: those
+    /// of the directories it changes, or what is left of all of them.
+    pub names: u64,
+    /// How many of `bytes` are the longer block list of a file that is the
+    /// cell's own, which it needs for what its memory may hold.
+    pub list: u64,
+}
+
+impl Clone for Fs {
+    fn clone(&self) -> Self {
+        // A copy not changed yet still has its inherited names to count.
+        self.shared.set(self.shared.get() | SOURCE);
+        Self::copy_of(&self.tables)
+    }
+}
+
+impl Fs {
+    /// An empty tree (`/`) with descriptors 0–2 on the console.
+    pub fn new() -> Self {
+        Self::of(Tables::new())
+    }
+
+    pub(crate) fn copy_of(tables: &Arc<Tables>) -> Self {
+        Self {
+            tables: tables.clone(),
+            shared: Cell::new(COPY),
+        }
+    }
+
+    pub(crate) fn of(tables: Tables) -> Self {
+        Self {
+            tables: Arc::new(tables),
+            shared: Cell::new(OWN),
+        }
+    }
+
+    /// Whether `self` and `other` share their tables (nothing changed since
+    /// one was cloned from the other).
+    pub fn shares_with(&self, other: &Fs) -> bool {
+        Arc::ptr_eq(&self.tables, &other.tables)
+    }
+
+    /// Whether [`own`](Self::own) is to be called before a cell changes its
+    /// files or descriptors: it was cloned, or is a clone.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        self.shared.get() != OWN
+    }
+
+    /// Which tables these are: two that differ are different copies.
+    #[cfg(debug_assertions)]
+    pub fn tables(&self) -> *const Tables {
+        Arc::as_ptr(&self.tables)
+    }
+
+    /// Bytes [`own`](Self::own) copies, 0 if nothing shares the tables now,
+    /// and bytes of tables this cell has not counted against its memory.
+    pub fn own_cost(&self) -> (u64, u64) {
+        let size = self.tables.size();
+        let copied = match Arc::strong_count(&self.tables) {
+            1 => 0,
+            _ => size,
+        };
+        (copied, size.saturating_sub(self.own_bytes()))
+    }
+
+    /// Bytes of these tables counted against this cell's memory
+    /// ([`own_cost`](Self::own_cost)).
+    pub fn own_bytes(&self) -> u64 {
+        match self.shared.get() {
+            COPY => 0, // by its source
+            _ => self.tables.own_bytes,
+        }
+    }
+
+    /// Takes the tables of restored files as counted; returns the bytes to
+    /// count, 0 if they are shared (its first change counts them) or were
+    /// counted before.
+    pub fn count_tables(&mut self) -> u64 {
+        if self.is_shared() || self.tables.own_bytes != 0 {
+            return 0;
+        }
+        let size = self.tables.size();
+        self.own_bytes = size;
+        size
+    }
+
+    /// Makes the tables this cell's own. From then on, an operation that
+    /// would copy anything else other cells share fails with
+    /// [`Error::NoMemory`] unless [`grant`](Tables::grant) gave it room.
+    pub fn own(&mut self) {
+        let copy = core::mem::replace(self.shared.get_mut(), OWN) == COPY;
+        let t = Arc::make_mut(&mut self.tables);
+        if copy {
+            (t.owed, t.own_bytes) = (t.names, 0);
+        }
+        t.own_bytes = t.own_bytes.max(t.size());
+        t.room = 0;
+    }
+}
+
+impl Default for Fs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::ops::Deref for Fs {
+    type Target = Tables;
+    fn deref(&self) -> &Tables {
+        &self.tables
+    }
+}
+
+impl core::ops::DerefMut for Fs {
+    /// Changes go to this cell's own copy of the tables.
+    fn deref_mut(&mut self) -> &mut Tables {
+        Arc::make_mut(&mut self.tables)
+    }
+}
+
+/// Bytes of a file's block list of `slots` slots.
+fn list(slots: usize) -> u64 {
+    (slots * size_of::<Option<Shared>>()) as u64
+}
+
+impl Tables {
+    /// What the operation that just failed with [`Error::NoMemory`] needs.
+    pub fn copies(&self) -> Copies {
+        self.copies
+    }
+
+    /// Gives the next operation what [`copies`](Self::copies) said, whose
+    /// memory the caller holds and whose names it counted, until
+    /// [`end_grant`](Self::end_grant).
+    pub fn grant(&mut self) {
+        self.room = self.copies.bytes.max(1);
+        self.owed -= self.copies.names;
+    }
+
+    /// The operation given room is over.
+    pub fn end_grant(&mut self) {
+        self.room = 0;
+    }
+
+    /// Runs `f`, an operation of the host, without asking for what it
+    /// copies.
+    pub fn unasked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let room = core::mem::replace(&mut self.room, u64::MAX);
+        let out = f(self);
+        self.room = room;
+        // It may have removed names not counted yet.
+        self.owed = self.owed.min(self.names);
+        out
+    }
+
+    /// Whether inodes `inos` can be changed: each is the cell's own, with
+    /// its names counted, or there is room for the copies.
+    #[inline]
+    pub(crate) fn may_change(&mut self, inos: &[Ino]) -> Result<()> {
+        // Given room, it asked for all of them: the cell is locked in between.
+        let own = self.room > 0
+            || self.owed == 0 && inos.iter().all(|&i| Arc::strong_count(self.record(i)) == 1);
+        match own {
+            true => Ok(()),
+            false => self.ask_inodes(inos),
+        }
+    }
+
+    /// As [`may_change`](Self::may_change), for file `ino`, about to have
+    /// block `b`: its list may have to grow too, both held meanwhile.
+    #[inline]
+    pub(crate) fn may_grow(&mut self, ino: Ino, b: usize) -> Result<()> {
+        /// Slots up to which a list of the cell's own grows without asking
+        /// (32 KiB).
+        const SMALL: usize = 4096;
+        let held = self.record(ino);
+        let own = Arc::strong_count(held) == 1;
+        if own && b < SMALL {
+            return Ok(());
+        }
+        let Node::File(f) = &held.node else {
+            return Ok(());
+        };
+        let copied = if own { 0 } else { f.blocks.len() };
+        // A copy has no slots to spare.
+        let slots = if own { f.blocks.capacity() } else { copied };
+        let grown = if b >= slots { 2 * (b + 1) } else { 0 };
+        self.ask(Copies {
+            bytes: list(copied + grown),
+            names: 0,
+            list: if own { list(grown) } else { 0 },
+        })
+    }
+
+    /// Whether descriptor `fd`, of description `d`, can be closed: the pipe
+    /// it may be the last of an end of, and the `epoll` lists it is in, are
+    /// the cell's own, or there is room for the copies.
+    #[inline]
+    pub(crate) fn may_close(&mut self, fd: Fd, d: u32) -> Result<()> {
+        match self.room == u64::MAX || self.objects.is_empty() {
+            true => Ok(()),
+            false => self.ask_close(fd, d),
+        }
+    }
+
+    fn ask_close(&mut self, fd: Fd, d: u32) -> Result<()> {
+        let pipe = match &self.descs[d as usize] {
+            Some(Desc {
+                target: Target::Pipe(i, _),
+                refs: 1,
+                ..
+            }) => Some(*i as usize),
+            _ => None,
+        };
+        let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
+            let o = o.as_ref().filter(|o| Arc::strong_count(o) > 1)?;
+            let changes = match &**o {
+                io::Object::Epoll(list) => list.iter().any(|e| e.fd == fd),
+                _ => pipe == Some(i),
+            };
+            changes.then(|| o.size())
+        };
+        let bytes = self.objects.iter().enumerate().filter_map(copied).sum();
+        self.ask(Copies {
+            bytes,
+            ..Copies::default()
+        })
+    }
+
+    /// As [`may_change`](Self::may_change), for object `i`.
+    #[inline]
+    pub(crate) fn may_change_object(&mut self, i: u32) -> Result<()> {
+        match &self.objects[i as usize] {
+            Some(o) if Arc::strong_count(o) > 1 => {
+                let bytes = o.size();
+                self.ask(Copies {
+                    bytes,
+                    ..Copies::default()
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn record(&self, ino: Ino) -> &Arc<Inode> {
+        self.inodes[ino as usize]
+            .as_ref()
+            .expect("inode numbers in use are valid")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_inodes(&mut self, inos: &[Ino]) -> Result<()> {
+        let mut c = Copies::default();
+        for (at, &ino) in inos.iter().enumerate() {
+            if inos[..at].contains(&ino) {
+                continue;
+            }
+            let held = self.record(ino);
+            let (bytes, names) = match &held.node {
+                Node::Dir { entries, .. } => {
+                    let names = view::names_of(entries);
+                    (names, names)
+                }
+                Node::File(f) => (list(f.blocks.len()), 0),
+                _ => (0, 0),
+            };
+            if Arc::strong_count(held) > 1 {
+                c.bytes += bytes;
+            }
+            c.names += names;
+        }
+        c.names = c.names.min(self.owed);
+        self.ask(c)
+    }
+
+    /// Whether the operation may copy `c`; if not, `c` is kept for the
+    /// caller to ask for.
+    fn ask(&mut self, c: Copies) -> Result<()> {
+        // With room given, its names were counted too.
+        if c == Copies::default() || self.room > 0 && c.bytes <= self.room {
+            return Ok(());
+        }
+        self.copies = c;
+        Err(Error::NoMemory)
+    }
+
+    /// Bytes a copy of the tables takes, what they refer to not included.
+    fn size(&self) -> u64 {
+        (size_of::<Self>()
+            + size_of_val(&self.inodes[..])
+            + size_of_val(&self.descs[..])
+            + size_of_val(&self.fds[..])
+            + (self.free.as_ref())
+                .map_or(0, |f| size_of_val(&f.fds[..]) + size_of_val(&f.descs[..]))
+            + size_of_val(&self.objects[..])) as u64
+            + self.place_bytes
+            + self.views().map_or(0, view::Views::size)
+    }
+}

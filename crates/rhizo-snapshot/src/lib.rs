@@ -113,7 +113,7 @@ use rhizo_cell::signals::{Notice, Signals};
 use rhizo_cell::space::{Frames, WxRanges};
 use rhizo_cell::threads::{Thread, Threads, Wait};
 use rhizo_cell::words::Words;
-use rhizo_cell::{Cell, Registers, USER_END};
+use rhizo_cell::{Cell, KV_BASE, MMAP_BASE, Registers, USER_END, USER_START};
 use rhizo_fs::Fs;
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::FRAME_SIZE;
@@ -194,7 +194,8 @@ pub enum FormatError {
     /// the next one), wait kind, futex address or bitset; or there is none.
     BadThread { index: usize },
     /// The write-or-execute ranges are unaligned, empty, out of order,
-    /// touching, past `USER_END` or too many.
+    /// touching, below `USER_START`, past `USER_END`, in the KV range or
+    /// too many.
     BadRanges,
     /// The files section does not decode to a consistent file system.
     BadFiles,
@@ -218,7 +219,9 @@ pub enum FormatError {
     BadSignals,
     /// Registers the kernel cannot enter safely: a program counter (or, on
     /// x86_64, a thread pointer) outside the cell's addresses, or reserved
-    /// `MXCSR` bits, any of which would fault in the kernel itself.
+    /// `MXCSR` bits, any of which would fault in the kernel itself. Or a
+    /// heap or a mapping cursor no cell has: below [`USER_START`], or
+    /// outside where the kernel maps.
     BadState,
     /// It has base page records, and no module with the base digest it
     /// names is loaded (version 16, design D4 of `add-cell-modules`).
@@ -257,6 +260,50 @@ pub enum Data<'a> {
     /// reference to: shared with other holders, or its own (taken from a
     /// cell that ended, change `incremental-suspend`).
     Frame(u64),
+}
+
+/// Copies the `size` of contents of `page` from its byte `at` on to `phys`.
+fn copy_in(page: &Page, at: u64, size: PageSize, phys: u64, mem: &mut impl PhysicalMemory) {
+    let n = size.bytes();
+    match page.data {
+        Data::Bytes(data) => mem.write_pages(phys, &data[at as usize..(at + n) as usize]),
+        Data::Frame(from) => mem.copy(from + at, phys, n),
+    }
+}
+
+/// Restores the 2 MiB `page` as 4 KiB pages, for want of a 2 MiB run. It
+/// has every frame before it maps one, and the first one mapped brings the
+/// only tables needed, so nothing is mapped if memory runs out.
+#[cold]
+#[inline(never)]
+fn restore_in_small_pages<F: EntryFormat>(
+    page: &Page,
+    flags: PageFlags,
+    pt: &PageTable<F>,
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+) -> Result<(), MapError> {
+    let count = (page.size.bytes() / FRAME_SIZE) as usize;
+    let mut got = Vec::new();
+    got.try_reserve_exact(count)
+        .map_err(|_| MapError::OutOfFrames)?;
+    got.extend(core::iter::from_fn(|| frames.alloc()).take(count));
+    let mut mapped = 0;
+    let mut result = match got.len() == count {
+        true => Ok(()),
+        false => Err(MapError::OutOfFrames),
+    };
+    while result.is_ok() && mapped < count {
+        let (at, phys) = (mapped as u64 * FRAME_SIZE, got[mapped]);
+        copy_in(page, at, PageSize::Small, phys, mem);
+        let table = &mut || frames.alloc();
+        result = pt.map(mem, table, page.virt + at, phys, PageSize::Small, flags);
+        mapped += usize::from(result.is_ok());
+    }
+    for &phys in &got[mapped..] {
+        frames.free(phys, PageSize::Small);
+    }
+    result
 }
 
 /// Drops one reference to a frame a snapshot refers to.
@@ -376,22 +423,38 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
     ok.then_some(f)
 }
 
+/// The result of a call on a descriptor closed under it.
+const EBADF: u64 = -9i64 as u64;
+
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again. A
 /// mount is named by its mount point in `files`.
+///
+/// One that makes its call again and has threads beside it (not `alone`),
+/// which may replace the descriptor meanwhile, waits on descriptors in the
+/// format: whoever restores it has it make the call again (design D6 of
+/// `bound-long-calls`). A call a sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
+    machine: Machine,
+    alone: bool,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
     let left = |until: u64| until.saturating_sub(now).max(1);
+    let over = matches!(t.wait, Wait::Closed).then_some(match t.done {
+        0 => EBADF,
+        moved => moved.into(),
+    });
     let (kind, addr, bitset, time) = match t.wait {
         // A thread waiting on descriptors is back at its system-call
         // instruction: it makes its call again with the time it had left
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
-        Wait::Ready => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Again if !alone => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Ready | Wait::Again => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
         Wait::Futex {
@@ -400,7 +463,7 @@ fn thread_words<'t>(
             until,
         } => (2, addr, bitset as u64, until.map_or(NO_DEADLINE, left)),
         // Back at its system-call instruction, which asks the disk again.
-        Wait::Volume => (0, 0, 0, NO_DEADLINE),
+        Wait::Volume => (if alone { 0 } else { 3 }, 0, 0, NO_DEADLINE),
         // The commit is another by the time the cell runs again.
         Wait::Commit { result, mount, .. } => {
             let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
@@ -408,18 +471,25 @@ fn thread_words<'t>(
         }
     };
     let r = &t.regs;
+    let mut gpr = r.gpr;
+    let (mut pc, mut done) = (r.pc, t.done);
+    if let Some(result) = over {
+        gpr[0] = result;
+        pc += if machine == Machine::X86_64 { 2 } else { 4 };
+        done = 0;
+    }
     [
-        t.tid as u64 | (t.done as u64) << 32,
+        t.tid as u64 | (done as u64) << 32,
         t.clear_tid,
         kind,
         addr,
         bitset,
         time,
-        r.pc,
+        pc,
         r.sp,
     ]
     .into_iter()
-    .chain(r.gpr)
+    .chain(gpr)
     .chain([r.tls, r.flags])
     .chain(r.fp.0)
 }
@@ -595,10 +665,11 @@ impl Snapshot {
             cell.quota.files as u64 | (cell.quota.sockets as u64) << 32,
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
+        let alone = cell.threads.len() == 1;
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -992,6 +1063,20 @@ impl Snapshot {
             return Err(FormatError::Truncated);
         }
         snapshot.check_threads(machine)?;
+        // The kernel maps from these on without looking again.
+        let State {
+            brk_start,
+            brk,
+            mmap_next,
+            ..
+        } = snapshot.state();
+        let heap = USER_START <= brk_start
+            && brk_start <= brk
+            && (brk == brk_start || brk <= MMAP_BASE)
+            && brk <= USER_END;
+        if !heap || !(MMAP_BASE..=KV_BASE).contains(&mmap_next) {
+            return Err(FormatError::BadState);
+        }
         if WxRanges::from_ranges(snapshot.range_list()).is_none() {
             return Err(FormatError::BadRanges);
         }
@@ -1020,7 +1105,7 @@ impl Snapshot {
             if decode_flags(flags).is_none()
                 || b[rec + REFERS + 1..rec + RECORD] != [0; 5]
                 || !virt.is_multiple_of(size.bytes())
-                || virt < prev_end
+                || virt < prev_end.max(USER_START)
                 || virt
                     .checked_add(size.bytes())
                     .is_none_or(|end| end > USER_END)
@@ -1627,7 +1712,8 @@ impl Snapshot {
     /// egress, ceiling and module policy are `egress`, `ceiling` and
     /// `modules` (the host's choice for a root) and whose budget leaves
     /// `most` (spec `snapshots`, loaded snapshots hold no authority): its
-    /// egress, ceiling and module policy intersected with those, its
+    /// egress, ceiling and module policy intersected with those, opening
+    /// of the deny floor what `egress` does (the bytes never say it), its
     /// limits at most `most`, no CPU set; its label, CPU weight and cap and
     /// its policy for when its parent ends as written.
     pub fn placed(
@@ -1648,7 +1734,7 @@ impl Snapshot {
                 cells: l.cells.min(most.cells),
             },
             ceiling: Some(own.intersect(ceiling)?),
-            egress: spec.egress.intersect(egress)?,
+            egress: spec.egress.intersect(egress)?.opened_by(egress)?,
             modules: spec.modules.intersect(modules)?,
             cpus: 0,
             ..spec
@@ -1751,8 +1837,9 @@ impl Snapshot {
     /// write of the restored cell reaches the other holder. Any other page
     /// goes into a fresh frame holding its contents (as does a shared one
     /// whose count is full). A 2 MiB page comes back as 512 pages of 4 KiB
-    /// when no 2 MiB run of frames is free (as when it was first mapped).
-    /// A page is restored once.
+    /// when no 2 MiB run of frames is free (as when it was first mapped),
+    /// all of them or none: a part left mapped would keep the rest out for
+    /// good. A page is restored once.
     pub fn restore_page<F: EntryFormat>(
         &mut self,
         index: usize,
@@ -1818,28 +1905,22 @@ impl Snapshot {
             PageSize::Large => frames.alloc_large(),
             _ => None,
         };
-        let pieces = match large {
-            Some(phys) => alloc::vec![(0, phys, page.size)],
-            None => (0..page.size.bytes())
-                .step_by(FRAME_SIZE as usize)
-                .map(|at| (at, 0, PageSize::Small))
-                .collect(),
-        };
-        for (at, phys, size) in pieces {
-            let phys = match size {
-                PageSize::Small => frames.alloc().ok_or(MapError::OutOfFrames)?,
-                _ => phys,
-            };
-            let n = size.bytes();
-            match page.data {
-                Data::Bytes(data) => mem.write_pages(phys, &data[at as usize..(at + n) as usize]),
-                Data::Frame(from) => mem.copy(from + at, phys, n),
-            }
-            let virt = page.virt + at;
-            pt.map(mem, &mut || frames.alloc(), virt, phys, size, flags)
-                .inspect_err(|_| frames.free(phys, size))?;
+        if large.is_none() && page.size == PageSize::Large {
+            return restore_in_small_pages(&page, flags, pt, mem, frames);
         }
-        Ok(())
+        let phys = large
+            .or_else(|| frames.alloc())
+            .ok_or(MapError::OutOfFrames)?;
+        copy_in(&page, 0, page.size, phys, mem);
+        pt.map(
+            mem,
+            &mut || frames.alloc(),
+            page.virt,
+            phys,
+            page.size,
+            flags,
+        )
+        .inspect_err(|_| frames.free(phys, page.size))
     }
 
     /// The identifier of the cell this snapshot was taken from in this

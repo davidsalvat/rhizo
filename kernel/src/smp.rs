@@ -162,8 +162,17 @@ pub fn idle() {
     arch::smp::idle();
 }
 
+/// Wake-ups sent to the boot CPU, by which in-kernel tests tell work it was
+/// told of (`Host::watched_wait`).
+#[cfg(feature = "ktest")]
+pub static BOOT_WAKES: AtomicU64 = AtomicU64::new(0);
+
 /// Wakes CPU `cpu` from [`idle`].
 pub fn wake(cpu: usize) {
+    #[cfg(feature = "ktest")]
+    if cpu == 0 {
+        BOOT_WAKES.fetch_add(1, Ordering::Release);
+    }
     arch::smp::wake(cpu);
 }
 

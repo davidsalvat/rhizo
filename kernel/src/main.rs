@@ -74,6 +74,9 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
         summary.page_table_frames,
     );
 
+    #[cfg(feature = "cells")]
+    memory::leave_free(options.leave_free);
+
     let ready = {
         use rhizo_hal::CycleCounter;
         arch::timer::Counter.cycles()
@@ -82,13 +85,14 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
 
     // Builds that run cells set up preemption and the other CPUs.
     #[cfg(feature = "cells")]
-    rhizo_core::boot::report_cpus(&mut console, cell::init(options.smp));
+    rhizo_core::boot::report_cpus(&mut console, cell::init(options.smp, options.clear_buffers));
 
     #[cfg(feature = "ktest")]
     let status = rhizo_core::ktest::run(
         &mut console,
         &[tests::chosen(&cmdline), arch::tests::ALL],
         options.shard,
+        cell::take_unannounced,
     );
 
     #[cfg(feature = "bench-cell")]

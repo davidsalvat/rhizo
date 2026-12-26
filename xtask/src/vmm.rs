@@ -331,7 +331,7 @@ impl Bench {
     }
 }
 
-/// The `selfcheck=` that runs on CPUs without SMAP and SMEP (change
+/// The `selfcheck=` that runs on CPUs without SMAP, SMEP and UMIP (change
 /// `null-local-table`): QEMU hides them.
 pub const NO_SMAP: &str = "no-smap";
 
@@ -362,6 +362,9 @@ pub struct RunOptions {
     /// --pin`): QEMU names their threads, and Cloud Hypervisor never has
     /// two on hyperthreads of one core, whatever the threads' affinity.
     pub pin: bool,
+    /// Have the kernel clear the CPU's buffers although the CPU does not
+    /// show that it can (`rhizo up --clear-buffers`).
+    pub clear_buffers: bool,
     /// Memory of the VM, in MiB.
     pub memory_mib: u32,
     /// A reference workload for a `bench-cell` Rhizo kernel.
@@ -381,6 +384,9 @@ pub struct RunOptions {
     pub broker: Option<&'static Path>,
     /// A virtio socket device, for a control kernel's frames.
     pub vsock: Option<Vsock>,
+    /// Cells without a memory limit leave memory free (`leave-free`), as
+    /// `rhizo up` has them: what is measured is what runs.
+    pub leave_free: bool,
 }
 
 /// A virtio socket device and how the host reaches it (change
@@ -467,11 +473,16 @@ fn vhost_vsock_usable() -> bool {
 /// The console and exit options of a Rhizo kernel on `vmm`.
 fn rhizo_args(vmm: Vmm, kvm: bool, opts: &RunOptions) -> String {
     let args = vmm.rhizo_cmdline(kvm);
-    if opts.control {
-        args.replace("console=e9", "console=serial")
+    let args = match opts.control {
+        true => args.replace("console=e9", "console=serial"),
+        false => args.to_string(),
+    };
+    let clear = if opts.clear_buffers {
+        " clear-buffers"
     } else {
-        args.to_string()
-    }
+        ""
+    };
+    args + if opts.leave_free { " leave-free" } else { "" } + clear
 }
 
 /// The `shard=I/N` and `selfcheck=NAME` options for a Rhizo command line,
@@ -578,11 +589,15 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     match (vmm, guest) {
         // Without ACPI, `microvm` lists its virtio-mmio devices on the
         // kernel command line (`virtio_mmio.device=`), where Rhizo finds its
-        // network card.
-        (Vmm::QemuMicrovm, Guest::Rhizo(_)) if opts.network || opts.vsock.is_some() => cmd.args([
-            "-M",
-            "microvm,rtc=off,pit=off,pic=off,isa-serial=on,acpi=off",
-        ]),
+        // network card and its disk.
+        (Vmm::QemuMicrovm, Guest::Rhizo(_))
+            if opts.network || opts.vsock.is_some() || disk.is_some() =>
+        {
+            cmd.args([
+                "-M",
+                "microvm,rtc=off,pit=off,pic=off,isa-serial=on,acpi=off",
+            ])
+        }
         (Vmm::QemuMicrovm, Guest::Rhizo(_)) => {
             cmd.args(["-M", "microvm,rtc=off,pit=off,pic=off,isa-serial=on"])
         }
@@ -598,7 +613,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     let cpu = if vmm == Vmm::QemuVirt && kvm {
         "host"
     } else if opts.selfcheck == Some(NO_SMAP) {
-        "max,-smap,-smep"
+        "max,-smap,-smep,-umip"
     } else {
         "max"
     };
@@ -900,8 +915,10 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
         return Err(format!("{} is not available: {reason}", vmm.id()));
     }
     let scratch = tools::dir()?;
-    // As the balloon device, for in-kernel tests and cell benchmarks.
-    let disk = (opts.network && opts.bench.is_none() && matches!(guest, Guest::Rhizo(_)))
+    // As the balloon device, for in-kernel tests and cell benchmarks; and for
+    // those counted in instructions, which have no network.
+    let wanted = opts.network || opts.accel == Accel::Icount;
+    let disk = (wanted && opts.bench.is_none() && matches!(guest, Guest::Rhizo(_)))
         .then(|| Disk::create(&scratch))
         .transpose()?;
     let disk = disk.as_ref().map(|d| d.0.as_path());

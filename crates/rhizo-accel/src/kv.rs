@@ -99,13 +99,14 @@ impl KvBlock {
 
     /// The length of the block `bytes` start with (they may hold more
     /// after it, as the pages of a snapshot do), checked as
-    /// [`decode`](Self::decode) checks its header.
+    /// [`decode`](Self::decode) checks its header. One longer than an
+    /// `Import` carries is refused.
     pub fn encoded_len(bytes: &[u8]) -> Result<usize, Error> {
         let block = bytes.get(..HEADER_LEN).ok_or(Error::Malformed)?;
         let (layout, _, count) = Self::header(block)?;
         let data = data_bytes(&layout, count).ok_or(Error::Malformed)?;
         let len = HEADER_LEN + count * 4 + data;
-        if len > bytes.len() {
+        if len > bytes.len().min(crate::frame::BLOCK_MAX) {
             return Err(Error::Malformed);
         }
         Ok(len)

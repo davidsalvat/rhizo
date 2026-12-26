@@ -9,10 +9,15 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
+    ktest_case!(module_budgets_are_set_aside),
+    ktest_case!(a_module_runs_beside_a_greedy_neighbour),
+    ktest_case!(limits_change_in_a_full_machine),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(an_add_waits_for_no_former_parent),
     ktest_case!(approvals_are_of_the_module_shown),
+    ktest_case!(an_approval_names_what_was_shown_and_holds_once),
+    ktest_case!(a_waiting_delegation_shows_what_is_charged),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
     ktest_case!(a_delegated_modules_adds_wait_for_the_operator),
@@ -44,6 +49,255 @@ fn modules_are_child_cells() {
     let before = memory_balance();
     adds();
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell of 48 MiB, 16 of them for its modules, `python` among them, and
+/// the template of that one. It adds them once it has the file `/go`.
+fn agent_with_a_budget(host: &mut Host) -> (u32, u32) {
+    use rhizo_control::cell::kernel;
+    let agent = spawn(host, "asker", &[b"modules", b"wait"]);
+    assert!(host.set_limits(agent, limit(48), 4), "limits");
+    host.set_modules(agent, budget(16)).expect("a policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
+        .expect("a module");
+    (agent, echo)
+}
+
+fn limit(mib: u64) -> Quota {
+    Quota {
+        memory: mib * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    }
+}
+
+/// A policy for `python` and `lua` with a budget of two modules in `mib` MiB.
+fn budget(mib: u64) -> Policy {
+    let budget = Budget {
+        children: 2,
+        memory: mib * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 8,
+    };
+    let entries = [entry(b"python", b"3", None), entry(b"lua", b"", None)];
+    Policy::new(budget, Approver::Host, &entries).expect("a policy")
+}
+
+/// A cell that takes memory until refused, and keeps it.
+fn greedy(host: &mut Host) -> u32 {
+    let hog = spawn(host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
+    hog
+}
+
+/// Spec `cell-hierarchy`, "Reserved roots": the limits of the reserved
+/// roots, less what their cells use, are set aside whole after each way a
+/// module budget comes, changes and goes.
+fn module_budgets_are_set_aside() {
+    let mut host = Host::new();
+    let host = &mut host;
+    // `cells` live under roots of `mib` MiB together, `more` frames in use
+    // by a suspended one.
+    let whole = |host: &mut Host, mib: u64, cells: &[u32], more: u64, when: &str| {
+        let used = |&c: &u32| host.charged_frames(c).expect("live");
+        let used: u64 = cells.iter().map(used).sum::<u64>() + more;
+        let set = memory::RESERVE.frames();
+        assert_eq!(set + used, mib * MIB / FRAME_SIZE, "{when}");
+    };
+    let (agent, echo) = agent_with_a_budget(host);
+    whole(host, 48, &[agent], 0, "given");
+    // `lua` cannot take the 2 MiB it wipes within its limit.
+    let big = spawn(host, "asker", &[b"secret"]);
+    host.run(|h| h.output(big) == Some(b"ready\n"));
+    assert!(host.freeze(big));
+    let least = Limits { memory: MIB, ..MIN };
+    host.load_module(big, b"lua", b"", &[0; 64], false, Egress::None, least)
+        .expect("a module");
+    assert!(host.write_file(agent, b"/go", b""));
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    let added: Vec<u32> = host.tree().children(agent).collect();
+    let [one, two] = added[..] else {
+        panic!("{added:?}, not two modules")
+    };
+    whole(host, 48, &[agent, one, two], 0, "two added");
+    let out = host.output(agent).expect("live");
+    assert!(
+        out.windows(11).any(|w| w == b"\nmissing 12"),
+        "one refused once it was in the tree"
+    );
+    assert!(host.kill(one));
+    host.run(|h| h.finished(one).is_some());
+    whole(host, 48, &[agent, two], 0, "one ended");
+    let copy = host.fork(agent, 1).expect("a copy")[0];
+    whole(
+        host,
+        96,
+        &[agent, two, copy],
+        0,
+        "copied without its modules",
+    );
+    assert!(host.kill(copy));
+    for mib in [24, 8] {
+        host.set_modules(agent, budget(mib))
+            .expect("another budget");
+        whole(host, 48, &[agent, two], 0, "the budget changed");
+    }
+    for mib in [64, 40] {
+        assert!(host.set_limits(agent, limit(mib), 4));
+        whole(host, mib, &[agent, two], 0, "the limit changed");
+    }
+    // Saved whole and loaded, the root has no budget; its limit is whole.
+    let mut members = host.suspend_tree(agent, Actor::Host).expect("suspended");
+    let bytes = host.bundle(&mut members).expect("a bundle");
+    for (_, snapshot) in &members {
+        crate::cell::close_parked(snapshot);
+        host.drop_snapshot(snapshot);
+    }
+    drop(members);
+    assert_eq!(memory::RESERVE.frames(), 0, "saved");
+    let loaded = (host.load_bundle(&bytes, &mut Default::default())).expect("loaded");
+    whole(host, 40, &loaded, 0, "loaded with a module");
+    let agent = loaded[0];
+    host.set_modules(agent, budget(8)).expect("a policy");
+    whole(host, 40, &loaded, 0, "given a budget again");
+    assert!(host.kill(agent));
+    host.run(|h| h.tree().get(agent).is_none());
+    assert_eq!(memory::RESERVE.frames(), 0, "ended");
+    assert!(host.drop_template(echo) && host.drop_template(big));
+
+    let agent = spawn(host, "idle", &[]);
+    assert!(host.set_limits(agent, limit(24), 4));
+    host.set_modules(agent, budget(8)).expect("a policy");
+    assert!(
+        !host.set_limits(agent, Quota::NONE, 4),
+        "no budget without a limit"
+    );
+    let copy = host.fork(agent, 1).expect("a copy")[0];
+    whole(host, 48, &[agent, copy], 0, "copied");
+    let used = host.charged_frames(copy).expect("live");
+    let snapshot = host.suspend(copy).expect("suspended");
+    whole(host, 48, &[agent], used, "suspended");
+    host.set_modules(copy, budget(12)).expect("another budget");
+    whole(host, 48, &[agent], used, "changed while suspended");
+    let copy = (host.resume(snapshot, Resume::Lazy, true, false)).expect("resumed");
+    whole(host, 48, &[agent, copy], 0, "resumed");
+
+    // A template takes nothing more; what is made of it does.
+    assert!(host.freeze(copy));
+    whole(host, 24, &[agent], 0, "frozen");
+    let forked = (host.spawn_from_template(copy, true, false)).expect("a copy");
+    whole(host, 48, &[agent, forked], 0, "of a template");
+    let snapshot = host.template_snapshot(copy).expect("a snapshot");
+    let restored = (host.resume(snapshot, Resume::Eager, true, false)).expect("restored");
+    whole(host, 72, &[agent, forked, restored], 0, "of its snapshot");
+    assert!(host.kill(forked) && host.kill(restored));
+    host.run_until(now_ns() + 1_000_000, |_| false);
+
+    // From a file it has no budget; the host places it with one.
+    let snapshot = host.template_snapshot(copy).expect("a snapshot");
+    let bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
+    drop(snapshot);
+    assert!(host.drop_template(copy));
+    let crc = arch::mem::crc32c;
+    let snapshot = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("valid");
+    let loaded = (host.resume(snapshot, Resume::Eager, true, false)).expect("loaded");
+    let spec = Spec {
+        limits: Limits {
+            memory: 24 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 4,
+        },
+        modules: budget(8),
+        ..Spec::default()
+    };
+    host.place(loaded, rhizo_cap::HOST, spec.clone(), 0)
+        .expect("placed");
+    whole(host, 48, &[agent, loaded], 0, "loaded");
+
+    // Under a parent, whose limit holds it whole, and out again.
+    let parent = spawn(host, "idle", &[]);
+    assert!(host.set_limits(parent, limit(40), 8));
+    host.set_modules(parent, budget(8)).expect("a policy");
+    host.place(loaded, parent, spec, 0).expect("placed");
+    whole(host, 64, &[agent, parent, loaded], 0, "placed under");
+    host.reparent(loaded, rhizo_cap::HOST, Actor::Host)
+        .expect("moved");
+    whole(host, 88, &[agent, parent, loaded], 0, "made a root");
+    host.reparent(loaded, parent, Actor::Host).expect("moved");
+    whole(host, 64, &[agent, parent, loaded], 0, "moved back under");
+    for id in [agent, parent] {
+        assert!(host.kill(id));
+    }
+    host.run(|h| h.tree().is_empty());
+    assert_eq!(memory::RESERVE.frames(), 0, "all ended");
+}
+
+/// Spec `cell-hierarchy`, "Budget not used yet": a neighbour without a
+/// limit takes memory until refused, and a module of the reserved cell's
+/// budget is made and runs all the same.
+fn a_module_runs_beside_a_greedy_neighbour() {
+    let mut host = Host::new();
+    let (agent, echo) = agent_with_a_budget(&mut host);
+    let hog = greedy(&mut host);
+    assert!(host.write_file(agent, b"/go", b""));
+    host.run_until(now_ns() + 10_000_000_000, |h| {
+        h.finished(agent).is_some() || h.output(agent).is_some_and(|o| o.ends_with(b"done\n"))
+    });
+    let said = host.output(agent).unwrap_or_default();
+    let said = alloc::string::String::from_utf8_lossy(said).into_owned();
+    assert!(
+        said.contains("add 0 2\npy ping\n"),
+        "{said:?}, {:?}",
+        host.take_finished()
+            .iter()
+            .map(|f| alloc::string::String::from_utf8_lossy(&f.output).into_owned())
+            .collect::<Vec<_>>()
+    );
+    assert!(host.kill(agent) && host.kill(hog));
+    assert!(host.drop_template(echo));
+}
+
+/// Spec `cell-hierarchy`, "Reserved roots": roots with module budgets are
+/// admitted while their whole limits fit, and no more; with nothing else
+/// free, a limit is lowered, and raised again to what the machine still
+/// holds, no further.
+fn limits_change_in_a_full_machine() {
+    let mut host = Host::new();
+    crate::cell::drop_images();
+    let room = memory::free_for_cells() * FRAME_SIZE;
+    let mut roots = Vec::new();
+    loop {
+        let root = spawn(&mut host, "idle", &[]);
+        let admitted = host.set_limits(root, limit(24), 4);
+        roots.push(root);
+        if !admitted {
+            break;
+        }
+        host.set_modules(root, budget(16)).expect("a policy");
+    }
+    let admitted = roots.len() as u64 - 1;
+    assert!(admitted * 24 * MIB <= room, "{admitted} in {room} bytes");
+    for root in roots {
+        assert!(host.kill(root));
+    }
+    let (agent, echo) = agent_with_a_budget(&mut host);
+    let late = spawn(&mut host, "idle", &[]);
+    let hog = greedy(&mut host);
+    assert!(!host.set_limits(late, limit(8), 0), "the modules' memory");
+    assert!(!host.set_limits(agent, limit(49), 4), "nothing more");
+    assert!(host.set_limits(agent, limit(40), 4), "lowered");
+    assert!(host.set_limits(agent, limit(46), 4), "raised within it");
+    assert!(host.set_limits(agent, limit(32), 4), "lowered again");
+    assert!(host.set_limits(late, limit(8), 0), "what that left");
+    for id in [agent, late, hog] {
+        assert!(host.kill(id));
+    }
+    assert!(host.drop_template(echo));
 }
 
 /// An entry for `module` at version prefix `version`, capped at `mib` MiB
@@ -166,6 +420,13 @@ const MIN: Limits = Limits {
     sockets: 2,
     cells: 0,
 };
+
+/// The operator approves waiting add `id`, as it is shown; `false` if
+/// none waits.
+fn approve(host: &mut Host, id: u32) -> bool {
+    let shown = host.host_approvals().into_iter().find(|r| r.0 == id);
+    shown.is_some_and(|(_, a)| host.answer_approval(id, Some(&a)) == Some(true))
+}
 
 /// A module budget for two children of 4 MiB.
 const TWO: Budget = Budget {
@@ -362,7 +623,7 @@ fn approvals_are_of_the_module_shown() {
     }
     let id = asked(&mut host, b"1");
     files(&mut host, b"shown");
-    assert!(host.answer_approval(id, true));
+    assert!(approve(&mut host, id));
     let kept: Vec<_> = core::iter::from_fn(crate::audit::take)
         .map(|r| r.kind)
         .filter(|&k| k != Kind::Moved)
@@ -377,11 +638,181 @@ fn approvals_are_of_the_module_shown() {
     // The same version again, from other files.
     host.unload_module(b"net", b"2").expect("it was loaded");
     files(&mut host, b"not shown");
-    assert!(host.answer_approval(id, true));
+    assert!(approve(&mut host, id));
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"again 116\n")));
     assert_eq!(host.tree().children(agent).count(), 0);
     assert!(host.kill(agent));
     assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "The operator's answer names what was shown" and
+/// "An approval holds once": an answer with other contents than the add's
+/// makes no child and leaves it waiting. The right one, once the module was
+/// loaded again under its name and version with other contents, is spent
+/// and makes none; the same add waits for a new approval, which shows the
+/// new digest and makes one child, with the limits shown, and no second
+/// when sent again.
+fn an_approval_names_what_was_shown_and_holds_once() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"twice"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    let ask = Entry {
+        ask: true,
+        ..entry(b"net", b"", None)
+    };
+    let policy = Policy::new(TWO, Approver::Host, &[ask]).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    let load = |host: &mut Host, digest| {
+        host.load_module(echo, b"net", b"1", &[digest; 64], false, Egress::None, MIN)
+            .expect("a module");
+    };
+    load(&mut host, 1);
+    while crate::audit::take().is_some() {}
+    host.run(|h| !h.host_approvals().is_empty());
+    let (id, shown) = host.host_approvals().remove(0);
+    let grants = shown.grants.clone();
+    assert_eq!((grants.digest, grants.unsigned), ([1; 64], false));
+    assert_eq!((grants.files, grants.delegate), (None, None));
+    // Another digest, more memory, another requester.
+    let mut others = [shown.clone(), shown.clone(), shown.clone()];
+    others[0].grants.digest[63] = 2;
+    others[1].grants.limits.memory += 1;
+    others[2].cell += 1;
+    for other in &others {
+        assert_eq!(host.answer_approval(id, Some(other)), Some(false));
+        assert_eq!(host.host_approvals(), [(id, shown.clone())]);
+        assert_eq!(host.tree().children(agent).count(), 0);
+    }
+    host.unload_module(b"net", b"1").expect("it was loaded");
+    load(&mut host, 2);
+    assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
+    assert_eq!(host.tree().children(agent).count(), 0, "not what was shown");
+    // Audited with the digest it was shown (design D6).
+    let named = alloc::format!("digest {}", "01".repeat(16));
+    let answered = core::iter::from_fn(crate::audit::take)
+        .find(|r| r.kind == crate::audit::Kind::Approved)
+        .expect("a record");
+    let detail = alloc::string::String::from_utf8_lossy(&answered.detail).into_owned();
+    assert!(detail.contains(&named), "{detail}");
+    // The agent asks for the same.
+    host.run(|h| h.asleep(agent));
+    assert!(host.wake(agent));
+    host.run(|h| !h.host_approvals().is_empty());
+    assert_eq!(host.tree().children(agent).count(), 0, "it waits");
+    let (again, new) = host.host_approvals().remove(0);
+    assert_ne!(again, id);
+    assert_eq!(host.answer_approval(id, Some(&new)), None, "spent");
+    assert_eq!(host.answer_approval(again, Some(&shown)), Some(false));
+    assert_eq!(new.grants.digest, [2; 64]);
+    assert_eq!(host.answer_approval(again, Some(&new)), Some(true));
+    assert_eq!(host.answer_approval(again, Some(&new)), None, "sent again");
+    let children: Vec<u32> = host.tree().children(agent).collect();
+    assert_eq!(children.len(), 1);
+    let made = host.tree().get(children[0]).expect("made").limits();
+    let said = grants.limits;
+    assert_eq!(
+        (made.memory, made.cpu_ns, made.sockets, made.cells),
+        (said.memory, said.cpu_ns, said.sockets, said.cells)
+    );
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    // `ESTALE`, then made.
+    assert_eq!(
+        host.output(agent),
+        Some(&b"kernel 0\nfirst 116\nagain 0 2\ndone\n"[..])
+    );
+    assert!(host.kill(agent));
+    host.run(|_| false);
+    assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "An approval shows all it grants": an add that
+/// delegates a policy shows the child's limits with the slice in them and
+/// the policy it will hold, whose approver is the operator whatever the
+/// cell wrote. The host then gives the agent a larger budget: the child is
+/// made with what was shown.
+fn a_waiting_delegation_shows_what_is_charged() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"delegator"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 8));
+    let coder = Entry {
+        ask: true,
+        ..entry(b"coder", b"", None)
+    };
+    let entries = [
+        coder,
+        entry(b"python", b"3", None),
+        entry(b"numpy", b"", None),
+        entry(b"net", b"", None),
+    ];
+    let policy = |mib| {
+        let budget = Budget {
+            children: 4,
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+        };
+        Policy::new(budget, Approver::Parent, &entries).expect("a policy")
+    };
+    host.set_modules(agent, policy(32)).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let coder = idle(&mut host);
+    assert!(host.freeze(coder));
+    let room = Limits {
+        memory: 8 * MIB,
+        sockets: 8,
+        ..MIN
+    };
+    host.load_module(coder, b"coder", b"1", &[0; 64], false, Egress::None, room)
+        .expect("a module");
+    host.run(|h| !h.host_approvals().is_empty());
+    let (id, shown) = host.host_approvals().remove(0);
+    let grants = &shown.grants;
+    // The module's 8 MiB and 8 sockets, and the slice's 8 MiB, 4 and 2.
+    let limits = grants.limits;
+    assert_eq!(
+        (limits.memory, limits.sockets, limits.cells),
+        (16 * MIB, 12, 2)
+    );
+    let m = grants.delegate.as_deref().expect("a policy");
+    assert_eq!((m.children, m.memory, m.sockets), (2, 8 * MIB, 4));
+    assert!(m.host, "the operator approves");
+    let names: Vec<&[u8]> = m.entries.iter().map(|e| &e.module[..]).collect();
+    assert_eq!(names, [&b"python"[..], b"numpy", b"net"]);
+    host.set_modules(agent, policy(48)).expect("a larger one");
+    assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
+    let child = host.tree().children(agent).next().expect("made");
+    let n = host.tree().get(child).expect("made");
+    let (made, slice) = (n.limits(), n.modules().budget());
+    assert_eq!(
+        (made.memory, made.cpu_ns, made.sockets, made.cells),
+        (limits.memory, limits.cpu_ns, limits.sockets, limits.cells)
+    );
+    assert_eq!(
+        (slice.children, slice.memory, slice.sockets),
+        (m.children, m.memory, m.sockets)
+    );
+    assert!(host.kill(agent));
+    host.run(|_| false);
+    assert!(host.drop_template(coder));
     assert!(host.tree().is_empty());
 }
 
@@ -426,14 +857,14 @@ fn root_adds_need_the_operator() {
         (agent, &b"net"[..], &b"n"[..])
     );
     assert_eq!(approval.egress, rhizo_control::Egress::Full);
-    assert!(host.answer_approval(*id, true), "the operator approves");
+    assert!(approve(&mut host, *id), "the operator approves");
     host.run(|h| h.host_approvals().len() == 1);
     assert_eq!(host.output(agent), Some(&b"kernel 0\nnet 0 2\n"[..]));
     assert_eq!(host.tree().children(agent).count(), 1);
-    let second = host.host_approvals()[0].0;
+    let (second, its) = host.host_approvals().remove(0);
     let snapshot = host.suspend(agent).expect("suspended");
     assert!(host.host_approvals().is_empty(), "refused on the suspend");
-    assert!(!host.answer_approval(second, true));
+    assert_eq!(host.answer_approval(second, Some(&its)), None);
     // Audited (design D2): each ask, and what became of it.
     use crate::audit::Kind;
     let records: Vec<_> = core::iter::from_fn(crate::audit::take)
@@ -849,7 +1280,7 @@ fn a_delegated_modules_adds_wait_for_the_operator() {
         let said = alloc::format!("kernel 0\napprovals 0\ncoder 0 {pid}\nyes 2\ndone\n");
         assert_eq!(host.output(agent), Some(said.as_bytes()));
         assert_eq!(host.tree().children(module).count(), 0, "still waiting");
-        assert!(host.answer_approval(1, true));
+        assert!(approve(&mut host, 1));
         host.run(|h| h.output(module).is_some_and(|o| o.ends_with(b"done\n")));
         assert_eq!(host.tree().children(module).count(), 1, "approved, made");
         assert!(host.kill(top));
@@ -1179,10 +1610,7 @@ fn no_internet(targets: &[alloc::string::String]) {
     let asked = host.host_approvals();
     assert_eq!(asked.len(), 1);
     assert_eq!(&asked[0].1.module[..], b"requests");
-    assert!(
-        host.answer_approval(asked[0].0, true),
-        "the operator approves"
-    );
+    assert!(approve(&mut host, asked[0].0), "the operator approves");
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     let children: Vec<u32> = host.tree().children(agent).collect();
     assert_eq!(children.len(), 1, "the module child");
@@ -1259,6 +1687,7 @@ fn refusals() {
             ..entry(b"net", b"", None)
         },
         entry(b"big", b"", None),
+        entry(b"bare", b"", None),
     ];
     let policy = Policy::new(budget, Approver::Host, &entries).expect("a policy");
     host.set_modules(agent, policy).expect("its policy");
@@ -1275,6 +1704,7 @@ fn refusals() {
         (b"dev", true, Egress::None, MIN),
         (b"net", false, Egress::Full, MIN),
         (b"big", false, Egress::None, big),
+        (b"bare", false, Egress::None, Limits::ZERO),
     ] {
         host.load_module(echo, name, b"3.13", &[0; 64], unsigned, egress, least)
             .expect("a module");
@@ -1310,7 +1740,8 @@ fn refusals() {
         ended(&host, agent),
         (
             Ending::Killed,
-            "kernel 0\nunlisted 13\nunsigned 2\nwide 13\nmemory 122\nadd 0 2\n\
+            "kernel 0\nunlisted 13\nunsigned 2\nwide 13\nmemory 122\n\
+             no memory 12\nno cpu 62\nno sockets 105\nadd 0 2\n\
              children 122\ndone\n"
                 .into()
         )
@@ -1452,7 +1883,12 @@ fn placed() {
         "the agent's policy holds its child's"
     );
     let other = idle(&mut host);
-    assert!(host.set_limits(other, limits, 4));
+    // Room for the child beside the agent's whole limit.
+    let beside = Quota {
+        memory: 32 * MIB,
+        ..limits
+    };
+    assert!(host.set_limits(other, beside, 4));
     assert_eq!(
         host.reparent(child, other, Actor::Host),
         Err(TreeError::Denied),

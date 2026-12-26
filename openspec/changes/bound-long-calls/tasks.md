@@ -1,0 +1,49 @@
+# Tasks
+
+Each task is one pull request. No metric may get worse; `syscall`,
+`pipe_rtt` and `channel_rtt` as on main.
+
+## 0. First: a descriptor replaced under a call
+
+- [x] 0.1 Closing or replacing a descriptor ends the pending calls of other
+  threads on it (D6), before any other task. Verify: a test for each of a
+  pipe, a stream socket, `accept` and a file on a volume, reading and
+  writing where both exist, with the thread waiting and with it woken; each
+  fails on main first, with bytes that reached the other file. A thread that
+  had not made its call yet is not ended. The same with the cell saved to a
+  file and loaded between the wake and the close.
+
+## 1. The mechanism
+
+- [x] 1.1 A test and its measure: a cell that asks for channels and makes one
+  long call of each kind, and the longest request of the host meanwhile
+  (the asker shared with the test of #549, agreed with its owner). Verify:
+  the times of the design's table on KVM replace the estimates.
+- [ ] 1.2 The look, the mark in `done`, signals that wait, the open call of a
+  cell with several threads (D1, D2, D4), and `getrandom`. Verify: host
+  tests with the CPU asked for after every piece: the whole count, a handler runs after the call, a fatal signal ends the cell
+  before it, another thread's call is served between two pieces; a cell
+  suspended, loaded and copied in the middle; hostile files (`done` with bit
+  30 or 31 is refused, a count before any other call changes nothing); the
+  request of #619 under 5 ms on KVM, for a cell on another CPU, with two
+  long calls back to back: the bound is of one piece, not of one call.
+
+## 2. Memory
+
+- [ ] 2.1 `munmap`, `mprotect`, `mmap` and `brk` (D3). Verify: host tests, cut
+  after every piece, compared with the same calls uncut by a property test
+  over random ranges; a thread that maps in the done part keeps its memory;
+  `MAP_FIXED` over memory another thread reads, on 4 CPUs; a cell suspended
+  after every piece of each call ends with the memory of an uncut one; a
+  loaded count before `mprotect` skips no check for write-and-execute pages.
+- [ ] 2.2 `munmap` looks only at its own pages still in the snapshot (D5).
+  Verify: counted before and after with 33,240 pages pending.
+
+## 3. Files
+
+- [ ] 3.1 `read`, `write`, `readv`, `writev` on files in memory, and long
+  console writes (instead of 3.1 of `complete-blocking-calls`). Verify: as
+  1.2, that task's test, a sibling reading on the same descriptor, and a list that shrinks, grows or
+  holds less than was moved between two pieces.
+- [ ] 3.2 Blocks freed in pieces (D5). Verify: as 1.2, with memory counted
+  until it is free.

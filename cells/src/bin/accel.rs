@@ -20,11 +20,18 @@
 //!   prints `sent` then; it reads the answer after the line;
 //! - `retry LABEL`: as `queue`, but sends its turn again if it is answered
 //!   `EIO`;
+//! - `again LABEL`: as `resume`, but sends its turn a second time if it is
+//!   answered with a failure;
+//! - `bytes LABEL`: as `resume`, but its context's tokens are bytes, which
+//!   a hosted model takes too;
 //! - `refused LABEL`: as `resume`, but first sends its turn twice with a
-//!   `max` past its handle's memory, and prints `failed E` for each (its
+//!   `max` ([`OVER`]) past its handle's memory, and prints `failed E` for each (its
 //!   answer's error number, 0 for none) before it waits;
 //! - `long LABEL`: as `resume`, but its context is two turns of 4,096
 //!   tokens (the session the accelerator benchmarks fork and restore);
+//! - `huge LABEL`: as `resume`, but its context is 65 such turns, more
+//!   token ids than one frame to the broker holds;
+//! - `parts LABEL`: as `again`, but its context is nine such turns;
 //! - `await LABEL`: as `resume`, but waits until `/run/rhizo/cell/go` is
 //!   there (looking every millisecond, at most a minute of its own time)
 //!   instead of a line: the host saves it, loads it into another VM and
@@ -42,6 +49,11 @@
 //!   turn (max 0, no tokens: the broker's `Open` alone) and closed, and [`TOKENS`] one-token turns (max 1; one token) on the
 //!   first; each figure the minimum over [`ROUNDS`] rounds of each
 //!   round's median;
+//! - `most LABEL`: sends at once a turn, two whose `max` no answer can
+//!   carry and another turn, and checks that the two are answered `EINVAL`
+//!   in their places and leave nothing, against a second session without
+//!   them; then a turn for as many tokens as an answer carries; prints
+//!   `most N`, the tokens it got;
 //! - `flood LABEL`: sends [`FLOOD`] turns before it reads any answer, then
 //!   reads answers while they are `EAGAIN`, up to those past the 64 the
 //!   kernel keeps, and prints `refused N`;
@@ -188,6 +200,8 @@ enum Before {
     Sent,
     /// As `Sent`, to send it again if it is answered `EIO`.
     Retried,
+    /// Nothing, but sends it again if it is answered with a failure.
+    Again,
     /// Sends it twice asking for more than its handle holds, and prints
     /// `failed` and the error number each time.
     Refused,
@@ -200,7 +214,7 @@ enum Before {
 fn context(label: &[u8], rounds: u32, wait: Wait, before: Before) {
     let fd = open(label);
     check(fd >= 0, "open a session");
-    turns(fd as usize, rounds, wait, before, 8);
+    turns(fd as usize, rounds, wait, before, 8, IDS);
 }
 
 /// As `context` waiting for a line, its last turn of `max`: 0 is answered
@@ -208,7 +222,14 @@ fn context(label: &[u8], rounds: u32, wait: Wait, before: Before) {
 fn last(label: &[u8], max: u32) {
     let fd = open(label);
     check(fd >= 0, "open a session");
-    turns(fd as usize, 1, Wait::Line, Before::Nothing, max);
+    turns(fd as usize, 1, Wait::Line, Before::Nothing, max, IDS);
+}
+
+/// As `context` waiting for a line, its context of bytes.
+fn bytes(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    turns(fd as usize, 1, Wait::Line, Before::Nothing, 8, 256);
 }
 
 /// Opens a session on `LABEL`, prints `open` and waits for a line before
@@ -218,7 +239,7 @@ fn opened(label: &[u8]) {
     check(fd >= 0, "open a session");
     print(b"open\n");
     line();
-    turns(fd as usize, 1, Wait::No, Before::Nothing, 8);
+    turns(fd as usize, 1, Wait::No, Before::Nothing, 8, IDS);
 }
 
 /// Waits for a line on standard input.
@@ -230,13 +251,17 @@ fn line() {
     );
 }
 
-/// What `context` does on its session `fd`, its last turn of `max`.
-fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32) {
+/// The ids of a context's tokens are below it.
+const IDS: u32 = 32_000;
+
+/// What `context` does on its session `fd`, its last turn of `max`, its
+/// context's token ids below `ids`.
+fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32, ids: u32) {
     let mut out = [0u32; 1024];
     let mut context = [0u32; TURN_MAX];
     for round in 0..rounds {
         for (i, t) in context.iter_mut().enumerate() {
-            *t = ((round as usize * TURN_MAX + i) as u32 * 7) % 32_000;
+            *t = ((round as usize * TURN_MAX + i) as u32 * 7) % ids;
         }
         let answer = turn(fd, 0, &context, &mut out);
         if let Err(e) = answer {
@@ -248,14 +273,14 @@ fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32) {
     }
     print(b"ready\n");
     match before {
-        Before::Nothing => {}
+        Before::Nothing | Before::Again => {}
         Before::Sent | Before::Retried => {
             send(fd, 8, &[5]);
             print(b"sent\n");
         }
         Before::Refused => {
             for _ in 0..2 {
-                let e = turn(fd, 1 << 20, &[5], &mut out).err().unwrap_or(0);
+                let e = turn(fd, OVER, &[5], &mut out).err().unwrap_or(0);
                 print(b"failed ");
                 print_number(e as usize);
                 print(b"\n");
@@ -281,11 +306,47 @@ fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32) {
         Before::Sent | Before::Retried => answer(fd, &mut out),
         _ => turn(fd, max, &[5], &mut out),
     };
-    if before == Before::Retried && n == Err(5) {
+    if before == Before::Retried && n == Err(5) || before == Before::Again && n.is_err() {
         n = turn(fd, 8, &[5], &mut out);
     }
     check(n == Ok(8), "eight tokens");
     print_tokens(b"tokens", &out[..8]);
+}
+
+/// Most tokens an answer carries: a message of 64 KiB, its first word 0.
+const ANSWER_MAX: u32 = (64 << 10) / 4 - 1;
+/// A `max` past the memory of the handles whose tests need one, and that an
+/// answer carries.
+const OVER: u32 = 16_000;
+
+fn most(label: &[u8]) {
+    let [fd, other] = [0; 2].map(|_| open(label));
+    check(fd >= 0 && other >= 0, "open two sessions");
+    let (fd, other) = (fd as usize, other as usize);
+    let mut out = [[0u32; 1024]; 4];
+    send(fd, 8, &[1, 2, 3]);
+    send(fd, ANSWER_MAX + 1, &[4]);
+    send(fd, u32::MAX, &[4]);
+    send(fd, 8, &[5]);
+    check(answer(fd, &mut out[0]) == Ok(8), "the first turn");
+    for _ in 0..2 {
+        let refused = answer(fd, &mut out[1]);
+        check(refused == Err(22), "EINVAL past what an answer carries");
+    }
+    check(answer(fd, &mut out[1]) == Ok(8), "the turn after them");
+    check(turn(other, 8, &[1, 2, 3], &mut out[2]) == Ok(8), "alone");
+    check(turn(other, 8, &[5], &mut out[3]) == Ok(8), "alone");
+    check(out[..2] == out[2..], "they left something");
+    send(fd, ANSWER_MAX, &[]);
+    let mut all = [0u8; 64 << 10];
+    let n = syscall(
+        nr::READ,
+        [fd, all.as_mut_ptr() as usize, all.len(), 0, 0, 0],
+    );
+    check(n >= 4 && all[..4] == [0; 4], "the longest answer");
+    print(b"most ");
+    print_number(n as usize / 4 - 1);
+    print(b"\n");
 }
 
 /// Bytes of the prompt `hosted` sends before forks share it.
@@ -440,12 +501,17 @@ fn main() -> i32 {
         Some(b"resume") => context(label, 1, Wait::Line, Before::Nothing),
         Some(b"queue") => context(label, 1, Wait::Line, Before::Sent),
         Some(b"retry") => context(label, 1, Wait::Line, Before::Retried),
+        Some(b"again") => context(label, 1, Wait::Line, Before::Again),
+        Some(b"bytes") => bytes(label),
         Some(b"refused") => context(label, 1, Wait::Line, Before::Refused),
         Some(b"await") => context(label, 1, Wait::Go, Before::Nothing),
         Some(b"append") => last(label, 0),
-        Some(b"over") => last(label, 1 << 20),
+        Some(b"over") => last(label, OVER),
+        Some(b"most") => most(label),
         Some(b"opened") => opened(label),
         Some(b"long") => context(label, 2, Wait::Line, Before::Nothing),
+        Some(b"huge") => context(label, 65, Wait::Line, Before::Nothing),
+        Some(b"parts") => context(label, 9, Wait::Line, Before::Again),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"flood") => flood(label),

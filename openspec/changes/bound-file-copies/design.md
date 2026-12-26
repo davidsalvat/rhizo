@@ -33,14 +33,34 @@ gives the room and runs the operation again. A count of 1 is stable: only
 this cell can raise it.
 
 **The tables** are asked for before the call runs, in the calls that change
-files or descriptors. A cell that shares its tables with no fork pays for one
-test of a flag.
+files or descriptors. One list in the dispatch of system calls names them
+(`Abi::handle`); any other call pays nothing, and on tables of its own one of
+the list pays for one test of a flag. Every spawned cell starts on the tables
+of one common empty file system, so this matters to all cells, not to forks
+alone. Two kinds of call are not on it and ask later: `epoll_wait`, once it
+has an event to mark as seen, and reads and writes, once they know that the
+descriptor is a file, a pipe or an event counter and not a socket. A call that
+copies tables unasked stops debug builds, which the in-kernel tests are.
 
 **Asked and held.** Several CPUs could each be told yes for the same memory.
 So what is granted is set aside in `RESERVE` in the same hold of the
 allocator's lock that checks it, and released once the operation is over. In
-between the memory is counted twice, set aside and taken. Another cell may be
-refused for that moment; the kernel's reserve is never spent.
+between, each frame the kernel heap takes on that CPU leaves what is held, so
+it is not counted twice. The kernel's reserve is never spent.
+
+**Waiting for a report.** An ask that is refused while free blocks are out
+with the balloon device waits for them, as every check of room for cells does
+(`memory::after_report`): 1 s at most, only after a refusal. The frames lock
+is not held; the cell's own lock may be, and the CPU that reports takes no
+cell's lock before it gives the blocks back.
+
+**What others see.** While a copy is being made, a page fault or a call of
+another cell can be refused for memory that is promised and not taken yet. A
+fault without memory ends its cell, as on any full machine. The promise is
+for memory the copy takes within the same call. What it asked too much, by
+frames the heap had free, comes back when the call ends. The alternative is to
+let the fault have the frame, and the copy would then take the kernel's
+reserve.
 
 **It ends.** An operation on the cell's own files runs at most twice. The
 first run names everything it would copy, the cell is locked in between, and
@@ -90,8 +110,33 @@ inherits is not counted for it today.
 - The source has counted its names already. When it copies a directory a
   fork still holds, the kernel is asked for the memory and nothing more is
   counted.
-- Tables, block lists, pipes and `epoll` lists are asked for and not
-  counted, as today.
+- The tables a cell makes its own are counted for it: their whole size for a
+  copy, and for a source only what they grew since it last counted them, as
+  the old ones stay with its copies.
+- A restored cell's tables are counted at its restore, in place or from
+  bytes, as if it had just made them its own; one that got the shared base
+  back is charged when it first changes them, as any other. Its suspend
+  leaves them out of the count its resume takes over
+  (`count-restored-cells`), so they count once.
+- What a cell with a memory limit counts is set aside for it already, so it is
+  not asked of the kernel. A limited cell, however full the machine, can
+  change what it inherited as long as its limit has room: 66 KB of tables at
+  most, and the names of the directory. Its limit then has that much less. It
+  is not refused memory it was promised later, because the same frames are no
+  longer promised.
+- Block lists, pipes and `epoll` lists are asked for and not counted, as
+  today.
+- A file that is the cell's own needs a longer block list as it grows. In a
+  cell with a memory limit that comes out of the room its limit leaves, held
+  during the call and not counted after it. Only what does not fit is asked
+  of the kernel. The copy of a list that others share is always asked of the kernel:
+  a copy after each fork would otherwise take memory without end.
+- What stays uncounted is the slot of each block, 16 bytes at most with the
+  room a grown list has to spare (a hole is counted at those 16): 1/256 of
+  the file data the cell counts, 1 MiB for the 256 MiB a cell's files may
+  hold, however many they are. All cells together: 1/256 of the memory full
+  of files, which passes the kernel's reserve of 8 MiB on a machine with
+  more than 2 GiB of them. It was so before this change; task 2.4 counts it.
 
 **Known gap** (accepted by the coordinator until then). Until file data goes
 through the family's pot (D7 of `count-inherited-memory`), the source's copy

@@ -11,6 +11,7 @@ mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
 mod views;
+mod volumes;
 mod workloads;
 
 use accel::*;
@@ -21,6 +22,7 @@ use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
 use views::*;
+use volumes::*;
 use workloads::*;
 
 /// `bench-cell`: spawns and runs the hello cell repeatedly and prints the
@@ -172,8 +174,8 @@ const REPORT_WORK_BLOCKS: usize = 8;
 fn benchmarks(console: &mut impl Console) {
     use core::fmt::Write;
     let (spawn_ns, run_ns, tables) = hello_runs();
-    let tagged = switch_ns(Host::new());
-    let untagged = switch_ns(Host::new_untagged());
+    let tagged = switch_ns(Host::new(), false);
+    let untagged = switch_ns(Host::new_untagged(), false);
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-cell spawn_ns={spawn_ns} run_ns={run_ns} pt_frames={tables} switch_ns={tagged} \
@@ -189,7 +191,7 @@ fn benchmarks(console: &mut impl Console) {
     let default = user::kpti();
     user::set_kpti(true);
     let syscall_kpti = bench_ns(syscall_ticks()).unwrap_or(0);
-    let switch_kpti = switch_ns(Host::new());
+    let switch_kpti = switch_ns(Host::new(), false);
     let (_, run_kpti, _) = hello_runs();
     user::set_kpti(default);
     let _ = writeln!(
@@ -240,11 +242,12 @@ fn benchmarks(console: &mut impl Console) {
     // time limit, which the runtimes reach (change `gate-aarch64-resume`).
     let (pipe, loopback, tcp_resume) = net();
     let egress = egress_check();
+    let opened = egress_opened();
     let budget = budget_check();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress} budget_check_ns={budget}"
+         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget}"
     );
     let s = suspend_resume();
     let _ = writeln!(
@@ -259,6 +262,18 @@ fn benchmarks(console: &mut impl Console) {
         s[5],
         s[6],
         s[7]
+    );
+    // The barrier between domains (design D9 of `contain-speculation`):
+    // a switch without it, within one domain, and what it adds to one.
+    let same = switch_ns(Host::new(), true);
+    crate::arch::speculation::set_barrier(false);
+    let without = switch_ns(Host::new(), false);
+    crate::arch::speculation::set_barrier(true);
+    let with = switch_ns(Host::new(), false);
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-barrier same_domain_ns={same} barrier_ns={}",
+        with.saturating_sub(without)
     );
     // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
     // before the language runtimes for the AArch64 instruction counts.
@@ -303,6 +318,15 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-child spawn_ns={child}"
     );
+    // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
+    // AArch64 runner.
+    let _ = match volumes() {
+        Some([poll, revoke, suspend]) => writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
+        ),
+        None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
+    };
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).
@@ -361,6 +385,15 @@ fn benchmarks(console: &mut impl Console) {
                 rhizo_hal::ConsoleWriter(console),
                 "rhizo-wire tcp_rtt_ns={rtt} tcp_rtt_rules_ns={rules} tcp_rtt_budget_ns={budget}"
             );
+            // Timed runs have a card; those that count instructions, none.
+            if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+                && let Some(round) = fsync_busy()
+            {
+                let _ = writeln!(
+                    rhizo_hal::ConsoleWriter(console),
+                    "rhizo-volume-busy fsync_ns={round}"
+                );
+            }
         }
         Err(why) => {
             let _ = writeln!(

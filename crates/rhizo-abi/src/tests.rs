@@ -14,6 +14,8 @@ pub(crate) struct FakeServices {
     pub(crate) clock: u64,
     /// Bytes the cell may still store (`None`: unlimited).
     pub(crate) room: Option<u64>,
+    /// The most frames a cell without a memory limit may hold (`None`: any).
+    pub(crate) most: Option<u64>,
     /// Word 0 of the FP/SIMD state "in the CPU" (`save_fp`), if any.
     cpu_fp: Option<u64>,
     /// The memory cells share (`memory`).
@@ -24,6 +26,8 @@ pub(crate) struct FakeServices {
     pub(crate) received: u32,
     /// The frame `return_page` gives (`None`: none).
     pub(crate) return_page: Option<u64>,
+    /// Bytes `set_aside` and not released.
+    pub(crate) aside: Option<u64>,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
 }
@@ -47,7 +51,10 @@ impl Services for FakeServices {
     fn random(&mut self, out: &mut [u8]) {
         out.fill(0xa5);
     }
-    fn can_store(&mut self, bytes: u64) -> bool {
+    fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
+        if self.most.is_some_and(|most| holds > most) {
+            return false;
+        }
         match &mut self.room {
             None => true,
             Some(room) if *room >= bytes => {
@@ -55,6 +62,18 @@ impl Services for FakeServices {
                 true
             }
             Some(_) => false,
+        }
+    }
+    fn set_aside(&mut self, bytes: u64, _: u64, holds: u64) -> bool {
+        assert_eq!(self.aside, None, "released before");
+        let ok = self.can_store(bytes, holds);
+        self.aside = ok.then_some(bytes);
+        ok
+    }
+    fn release(&mut self) {
+        let bytes = self.aside.take().unwrap_or(0);
+        if let Some(room) = &mut self.room {
+            *room += bytes;
         }
     }
     fn memory(&mut self) -> u64 {
@@ -195,7 +214,7 @@ impl World {
                 }
             }
         }
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -221,7 +240,7 @@ impl World {
         self.io = match thread.wait {
             Wait::Io { until } => {
                 assert_eq!(out, Outcome::Block);
-                thread.wait = Wait::Ready;
+                thread.wait = Wait::Again;
                 self.deadline = until;
                 Some(until)
             }
@@ -248,7 +267,7 @@ impl World {
     /// Delivers what the current thread can take, as the kernel does
     /// before the cell's code runs again.
     pub(crate) fn deliver(&mut self) -> Delivered {
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -271,7 +290,7 @@ impl World {
 
     /// Posts a signal from another cell (see [`Abi::notice`]).
     pub(crate) fn notice(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -299,7 +318,7 @@ impl World {
         info: rhizo_cell::signals::Info,
         esr: Option<u64>,
     ) -> Delivered {
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -374,6 +393,8 @@ pub(crate) struct Ranges {
     backing: bool,
     next: u64,
     pub(crate) pending: Option<(u64, PageSize, u64)>,
+    /// How many more tries to bring `pending` in find no memory.
+    short: u32,
 }
 
 std::thread_local! {
@@ -403,7 +424,7 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         mem: &mut FakePhysicalMemory,
         addr: u64,
         _: bool,
-    ) -> bool {
+    ) -> Paged {
         assert!(
             !VOLUME_HELD.get(),
             "a page brought in under a volume's lock"
@@ -411,16 +432,23 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         if let Some((virt, size, phys)) = self.pending
             && (virt..virt + size.bytes()).contains(&addr)
         {
+            if self.short > 0 {
+                self.short -= 1;
+                return Paged::NoMemory(size);
+            }
             self.pending = None;
             let mut table = || self.alloc();
-            return pt.map(mem, &mut table, virt, phys, size, user_rw()).is_ok();
+            pt.map(mem, &mut table, virt, phys, size, user_rw())
+                .unwrap();
+            return Paged::Done;
         }
         if !self.backing || !self.wx.contains(addr) || pt.translate(mem, addr).is_some() {
-            return false;
+            return Paged::Nothing;
         }
         let page = addr & !(FRAME_SIZE - 1);
         let tlb = &mut RecordingTlb::default();
-        space::map_anonymous(pt, mem, tlb, self, page, FRAME_SIZE, space::WX_WRITING).is_ok()
+        space::map_anonymous(pt, mem, tlb, self, page, FRAME_SIZE, space::WX_WRITING).unwrap();
+        Paged::Done
     }
 
     fn discard(&mut self, addr: u64, len: u64) {
@@ -473,6 +501,51 @@ fn half_a_page_still_to_restore_is_not_unmapped() {
             assert_eq!(w.call(nr, &args).0, refused, "call {nr}");
             assert_eq!(w.call(WRITE, &[1, start, 1]).0, 1, "call {nr}");
         }
+    }
+}
+
+/// A page still in the snapshot that finds no memory at the first try, and
+/// would at the next: a call that maps, unmaps or changes it is refused,
+/// and the page holds what it did.
+#[test]
+fn a_page_with_no_memory_to_restore_is_not_taken_for_a_hole() {
+    const WX: u64 = 7;
+    let virt = MMAP_BASE + (1 << 30);
+    for (size, nr, args) in [
+        (PageSize::Small, MPROTECT, [virt, FRAME_SIZE, 3]),
+        (PageSize::Small, MPROTECT, [virt, FRAME_SIZE, WX]),
+        (
+            PageSize::Small,
+            MADVISE,
+            [virt, FRAME_SIZE, MADV_WIPEONFORK],
+        ),
+        (PageSize::Large, MUNMAP, [virt, LARGE_PAGE_SIZE / 2, 0]),
+        (PageSize::Large, MPROTECT, [virt, LARGE_PAGE_SIZE / 2, 0]),
+    ] {
+        let mut w = World::new(Arch::Aarch64);
+        w.cell.mmap_next = virt + LARGE_PAGE_SIZE;
+        let frame = 2 << 40;
+        w.mem.write_bytes(frame, b"kept");
+        w.pager.pending = Some((virt, size, frame));
+        w.pager.short = 1;
+        assert_eq!(w.call(nr, &args).0, -ENOMEM, "call {nr} {args:x?}");
+        assert_eq!(w.call(WRITE, &[1, virt, 4]).0, 4, "call {nr} {args:x?}");
+        assert_eq!(w.services.console.text(), "kept", "call {nr} {args:x?}");
+    }
+}
+
+/// A page still in the snapshot needs no memory to be unmapped whole: a
+/// cell short of it can give its pages back.
+#[test]
+fn a_page_with_no_memory_to_restore_can_be_unmapped() {
+    let virt = MMAP_BASE + (1 << 30);
+    for (nr, prot) in [(MUNMAP, 0), (MPROTECT, 0)] {
+        let mut w = World::new(Arch::Aarch64);
+        w.pager.pending = Some((virt + FRAME_SIZE, PageSize::Small, 2 << 40));
+        w.pager.short = u32::MAX;
+        assert_eq!(w.call(nr, &[virt + FRAME_SIZE, FRAME_SIZE, prot]).0, 0);
+        w.pager.short = 0;
+        assert_eq!(w.call(WRITE, &[1, virt + FRAME_SIZE, 1]).0, -EFAULT);
     }
 }
 
@@ -1975,9 +2048,9 @@ fn a_pipe_write_wakes_the_threads_of_the_cell_waiting_on_descriptors() {
     w.switch_to(main);
     w.poke(DATA + 0x300, b"x");
     assert_eq!(w.call(WRITE, &[1, DATA + 0x300, 1]).0, 1);
-    assert_ne!(w.thread(6).wait, Wait::Ready, "the console is no pipe");
+    assert!(!w.thread(6).wait.is_ready(), "the console is no pipe");
     assert_eq!(w.call(WRITE, &[wr, DATA + 0x300, 1]).0, 1);
-    assert_eq!(w.thread(6).wait, Wait::Ready, "it reads again");
+    assert_eq!(w.thread(6).wait, Wait::Again, "it reads again");
 }
 
 #[test]
@@ -2035,7 +2108,7 @@ fn futex_waits_block_and_wakes_wake() {
         1
     );
     assert_eq!(w.thread(7).wait, Wait::Ready);
-    assert_ne!(w.thread(6).wait, Wait::Ready);
+    assert!(!w.thread(6).wait.is_ready());
     assert_eq!(
         w.call(FUTEX, &[word, FUTEX_WAKE, 0]).0,
         1,
