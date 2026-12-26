@@ -12,6 +12,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_files_are_inherited),
     ktest_case!(file_data_takes_its_own_size),
     ktest_case!(device_files_are_as_on_linux),
+    ktest_case!(locks_are_as_on_linux),
+    ktest_case!(locks_go_with_a_cells_files),
 ];
 
 /// A real program using files through glibc prints what it prints on Linux,
@@ -94,6 +96,30 @@ fn open_file_survives_suspend_and_resume() {
         assert!(resumes >= 4, "suspended {resumes} times");
         assert_eq!(output, b"ready\nown ok\n");
     }
+}
+
+/// Spec `linux-abi`, "File lock calls" and "Waiting for a lock".
+fn locks_are_as_on_linux() {
+    assert_no_leak("locks");
+}
+
+/// Spec `snapshots`, "Locks across suspend and copies", on a cell's own
+/// files: a copy has the same locks on its own, and a snapshot holds those of
+/// `flock`, not the ranges.
+fn locks_go_with_a_cells_files() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "locks", &[b"hold"]);
+    while host.output(id) != Some(b"holding\n") {
+        host.step();
+    }
+    let copy = host.fork(id, 1).expect("fork")[0];
+    let snapshot = host.suspend(id).expect("live");
+    let id = host.resume(snapshot, Resume::Eager, true, false);
+    let id = id.expect("resume");
+    host.run(|_| false);
+    let rest = |id| ended(&host, id).1.replace("holding\n", "");
+    assert_eq!(rest(copy), "flock EAGAIN\nrange EAGAIN\n");
+    assert_eq!(rest(id), "flock EAGAIN\nrange ok\n");
 }
 
 /// Spawns `diary` and runs it until its file is written and it yields.

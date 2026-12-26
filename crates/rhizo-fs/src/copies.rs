@@ -420,6 +420,7 @@ impl Tables {
             })
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
+            + size_of_val(&self.locks[..]) as u64
             + self.views().map_or(0, view::Views::size)
     }
 }

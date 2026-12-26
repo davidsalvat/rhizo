@@ -1198,6 +1198,10 @@ impl Tables {
         }) {
             return Err(Error::Busy);
         }
+        // Its locks would be between cells (change `add-file-locks`, 2.1).
+        if moved.iter().any(|&ino| self.is_locked(ino)) {
+            return Err(Error::Busy);
+        }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
         tree.fd_limit = usize::MAX;

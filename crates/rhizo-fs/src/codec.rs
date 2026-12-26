@@ -931,6 +931,7 @@ impl Tables {
 
             places: Vec::new(),
             place_bytes: 0,
+            locks: Vec::new(),
             changes: 0,
             owed: 0,
             own_bytes: 0,
@@ -1039,6 +1040,9 @@ impl Tables {
             if !kind_ok {
                 return false;
             }
+        }
+        if !self.check_flocks() {
+            return false;
         }
         // The host's input is a pipe, its one write end outside the
         // descriptions.
