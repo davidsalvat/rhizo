@@ -18,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(cells_due_together_run_together, 2),
     ktest_case!(a_placed_cell_wakes_an_idle_cpu),
+    ktest_case!(a_sleeping_cell_wakes_while_the_host_works),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
     ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
@@ -231,6 +232,8 @@ fn a_placed_cell_wakes_an_idle_cpu() {
         if !h.others_idle() {
             return false;
         }
+        // They take over the sleeper's deadline first.
+        assert!(h.charged_frames(asleep).is_some());
         // Past a tick that was on its way to one of them as it went idle.
         let t0 = now();
         while now() - t0 < 20_000_000 {}
@@ -246,6 +249,37 @@ fn a_placed_cell_wakes_an_idle_cpu() {
     });
     assert!(ran, "no CPU took the cell in 500 ms");
     assert!(host.kill(asleep));
+}
+
+/// Spec `multi-core`, "A cell sleeping while the host works": the boot CPU
+/// works for the host in the stop condition, long after its first operation
+/// on a cell, and another CPU runs a cell whose sleep ends meanwhile, also
+/// when the boot CPU's own timer was to wake it, or when the cell went to
+/// sleep in the boot CPU's last slice, and no timer was.
+fn a_sleeping_cell_wakes_while_the_host_works() {
+    if crate::smp::count() == 1 {
+        return; // only the boot CPU could run it
+    }
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    for own_timer in [true, false] {
+        let mut host = Host::new();
+        // It looks for the file every millisecond.
+        let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        let mut seen = false;
+        host.run_until(now() + 30_000_000_000, |h| {
+            if !h.boot_leaves_sleeper(own_timer) {
+                return false;
+            }
+            seen = true;
+            assert!(h.write_file(id, b"/go", b""));
+            let t0 = now();
+            // An idle CPU looks by itself seconds after memory was freed.
+            while !h.end_waits() && now() - t0 < 1_000_000_000 {}
+            assert!(h.end_waits(), "own timer {own_timer}: asleep for 1 s");
+            true
+        });
+        assert!(seen, "own timer {own_timer}: never left to the boot CPU");
+    }
 }
 
 /// Cells that sleep an hour while every CPU idles: a run limited to 50 ms
