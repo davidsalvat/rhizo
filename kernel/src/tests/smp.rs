@@ -18,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(cells_due_together_run_together, 2),
     ktest_case!(a_placed_cell_wakes_an_idle_cpu),
+    ktest_case!(hang_probe),
     ktest_case!(a_sleeping_cell_wakes_while_the_host_works),
     ktest_case!(a_cell_read_at_each_pass_stays_on_its_cpu),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
@@ -1176,4 +1177,55 @@ fn copies_do_not_silence_another_cell() {
     }
     drop(host);
     give_back(held);
+}
+
+pub(super) fn hang_probe() {
+    let say = |m: &str| arch::console::BootConsole.write_bytes(m.as_bytes());
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    let (mut hung, mut worst) = (0, [0u64; 2]);
+    for round in 0..400u64 {
+        let own_timer = round % 2 == 0;
+        let mut host = Host::new();
+        let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        let start = now();
+        let (mut passes, mut seen, mut samples) = (0u64, false, Vec::new());
+        host.run_until(start + 12_000_000_000, |h| {
+            passes += 1;
+            if h.boot_leaves_sleeper(own_timer) {
+                seen = true;
+                return true;
+            }
+            if now() - start >= 5_000_000_000 {
+                // The other CPUs go on: samples 700 us apart, 60 ms in all.
+                for _ in 0..80 {
+                    let t = now();
+                    samples.push((t - start, h.probe()));
+                    while now() - t < 700_000 { core::hint::spin_loop(); }
+                }
+                return true;
+            }
+            h.ask_by(start + 5_000_000_000);
+            false
+        });
+        let took = now() - start;
+        if seen {
+            worst[(round % 2) as usize] = worst[(round % 2) as usize].max(took);
+        } else {
+            hung += 1;
+            say(&alloc::format!("HUNG round {round} own {own_timer} passes {passes}\n"));
+            let mut last = None;
+            let (mut moved, mut late) = (0, 0i64);
+            for (t, (next, ..)) in &samples {
+                if let Some(n) = next {
+                    let n = *n as i64 - start as i64;
+                    if last.is_some_and(|l| l != n) { moved += 1; }
+                    last = Some(n);
+                    late = late.max(*t as i64 - n);
+                }
+            }
+            say(&alloc::format!("HUNG deadline moved {moved} times in {} samples, latest by {late} ns; {:?}\n", samples.len(), &samples[..3.min(samples.len())].iter().map(|(t, (n, a, i, r, q))| (t / 1000, n.map(|n| (n as i64 - start as i64) / 1000), a.map(|a| a.0), *i, *r, *q)).collect::<Vec<_>>()));
+        }
+        assert!(host.kill(id) || host.finished(id).is_some());
+        if round % 50 == 49 { say(&alloc::format!("PROBE {} rounds hung {hung} worst us {:?}\n", round + 1, worst.map(|w| w / 1000))); }
+    }
 }

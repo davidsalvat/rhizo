@@ -300,6 +300,12 @@ impl Host {
             })
     }
 
+    /// Probe: the first deadline, the timer, idle CPUs, running cells, runnable ones.
+    #[cfg(feature = "ktest")]
+    pub fn probe(&self) -> (Option<u64>, Option<(usize, u64)>, u32, usize, usize) {
+        self.shared.with(|s| (s.sched.next_wake(), s.timer.armed(), s.idle, s.running as usize, s.sched.runnable() as usize))
+    }
+
     /// Ends live cell `id` if it exists; returns whether it did.
     #[cfg_attr(
         not(feature = "ktest"),
