@@ -617,8 +617,9 @@ impl Host {
     #[inline(never)]
     fn limit_resumed(&mut self, live: &mut Live, memory: u64, origin: u32) {
         live.cell.quota.memory = memory;
+        let (budget, rooms) = self.module_frames(live.cell.id);
         let more = live.frames.move_limit(live.cell.quota.frames())
-            + live.frames.move_budget(self.module_frames(live.cell.id));
+            + live.frames.move_budget(budget, rooms);
         let aside = self.take_aside(origin).map_or(0, |m| m.end());
         self.put_aside(more - aside as i64);
     }

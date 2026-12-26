@@ -42,6 +42,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_limit_given_to_a_copy_is_set_aside_once),
     ktest_case!(copies_do_not_silence_another_cell),
     ktest_case!(a_limit_is_set_aside_as_it_is_admitted),
+    ktest_case!(channels_of_children_that_end_stay_set_aside),
 ];
 
 /// The current stack pointer, roughly: the address of a local.
@@ -1422,4 +1423,67 @@ fn a_limit_is_set_aside_as_it_is_admitted() {
         }
     });
     assert!(host.drop_template(cell));
+}
+
+/// Spec `cell-hierarchy`, "The parent keeps its limit": children whose
+/// channels others hold end while the other CPUs take what they can. At no
+/// moment is more set aside than there is, and the parent is left all of its
+/// limit but the room of those channels.
+fn channels_of_children_that_end_stay_set_aside() {
+    use crate::tests::handles::{handles_in, until_printed};
+    use rhizo_cap::{Actor, Limits, Rights};
+    let mut host = Host::new();
+    let host = &mut host;
+    let parent = spawn(host, "idle", &[]);
+    let limit = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, limit, 8));
+    let holder = handles_in(host, &[b"accept2"]);
+    let makers = [(); 4].map(|()| {
+        let args: &[&[u8]] = &[b"await", b"cell/to", b"full", b"to", b"4"];
+        let maker = handles_in(host, args);
+        let spec = Spec {
+            limits: Limits {
+                memory: 6 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 16,
+                cells: 0,
+            },
+            ..Spec::default()
+        };
+        host.place(maker, parent, spec, 0).expect("it fits");
+        host.grant(Actor::Host, maker, holder, Rights::MESSAGE, b"to")
+            .expect("a handle");
+        until_printed(host, maker, "made 4\n");
+        maker
+    });
+    let mut held = 0;
+    while memory::free_for_cells() > BESIDE {
+        chain(&mut held, memory::alloc_for_cell(1).expect("free"));
+    }
+    STEP.store(0, Ordering::SeqCst);
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, take_at_once, 0);
+    }
+    let mut most = 0;
+    for maker in makers {
+        assert!(host.kill(maker));
+        most = most.max(missing());
+        pause(20_000);
+    }
+    STEP.store(1, Ordering::SeqCst);
+    let theirs = (1..crate::smp::count()).map(crate::smp::join).max();
+    give_back(held);
+    let most = most.max(theirs.unwrap_or(0));
+    assert_eq!(most, 0, "frames set aside that were not free");
+    let rooms = 16 * rhizo_cap::ROOM;
+    let heap = host.charged_heap(parent).expect("live");
+    assert!((rooms..rooms + rhizo_cap::ROOM).contains(&heap), "{heap}");
+    let left = limit.memory / FRAME_SIZE - host.charged_frames(parent).expect("live");
+    assert_eq!(memory::RESERVE.promised(), left);
+    for id in [parent, holder] {
+        assert!(host.kill(id));
+    }
 }

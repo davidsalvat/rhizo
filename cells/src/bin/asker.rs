@@ -89,9 +89,9 @@
 //!   prints `small E` for `/usr/bin/hello wait` of its files in a child with
 //!   4, 64 and 128 KiB; starts it in eight children with 4 MiB each,
 //!   printing `program E` for each, and sleeps until it is ended.
-//! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
-//!   E`), sleeps until the host wakes it, adds the same once more (`again
-//!   0 P`), prints `done` and sleeps until it is ended.
+//! - `twice [LABEL]` (change `show-whole-approvals`): adds `net` as `n`
+//!   (`first E`), sleeps until the host wakes it, adds the same once more, as
+//!   `LABEL` if given (`again 0 P`), prints `done` and sleeps until it is ended.
 //! - `files` (task 1.5 of `add-cell-modules`): adds the file-only module
 //!   `words` (`add 0 0`), prints `read M` of its `hello.txt` under
 //!   `/opt/modules/words`, `write E` for opening it to write and `create
@@ -1615,7 +1615,8 @@ fn twice() -> i32 {
     let k = open_kernel();
     done(k, b"first", ADD, add(b"net", b"", b"n").get());
     rhizo_cells::sleep_ns(3_600_000_000_000);
-    done(k, b"again", ADD, add(b"net", b"", b"n").get());
+    let label = arg(2).unwrap_or(b"n");
+    done(k, b"again", ADD, add(b"net", b"", label).get());
     print(b"done\n");
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);

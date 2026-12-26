@@ -923,6 +923,7 @@ impl Drop for Host {
         self.refresh_reserved();
         self.held_aside.clear();
         for end in self.ends.drain(..) {
+            shut_channels(&[end.id]);
             memory::RESERVE.release(end.aside);
         }
         self.drop_held();

@@ -1049,12 +1049,17 @@ impl Tree {
         (sum, modules)
     }
 
-    /// What cell `id`'s module children took: the sum of their charges.
+    /// What cell `id`'s module children took: the sum of their charges, and
+    /// the memory channels of those that ended hold.
     fn modules_used(&self, id: u32) -> Limits {
+        let rooms = Limits {
+            memory: self.module_rooms(id),
+            ..Limits::ZERO
+        };
         self.children(id)
             .map(|c| self.node(c))
             .filter(|c| c.is_module())
-            .fold(Limits::ZERO, |sum, c| sum.add(c.limits.charge()))
+            .fold(rooms, |sum, c| sum.add(c.limits.charge()))
     }
 
     /// What is left of cell `id`'s module budget.
@@ -1109,9 +1114,10 @@ impl Tree {
         self.get(id).map(|n| n.limits.left(self.reserved_by(id)))
     }
 
-    /// [`own`](Self::own), and the memory left of its module budget, which
-    /// the kernel sets aside for the modules to come (spec
-    /// `cell-hierarchy`, reserved roots).
+    /// [`own`](Self::own), and the memory of its module budget that its
+    /// living modules leave, which the kernel sets aside for the modules to
+    /// come (spec `cell-hierarchy`, reserved roots) and for the channels of
+    /// those that ended ([`module_rooms`](Self::module_rooms)).
     pub fn own_with_modules(&self, id: u32) -> Option<(Limits, u64)> {
         self.get(id).map(|n| {
             let (reserved, modules) = self.reserved_with_modules(id);

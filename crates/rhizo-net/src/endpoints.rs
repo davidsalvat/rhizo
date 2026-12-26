@@ -277,10 +277,11 @@ impl Net {
 
     /// The `poll` events of endpoint `end`: `IN` with a message queued or
     /// a closed peer, `OUT` while the peer's queue has room or once the
-    /// peer closed (a send fails at once), `HUP` once it closed.
+    /// peer closed (a send fails at once), `HUP` once it closed. A channel
+    /// nobody counts any more is as one whose peer closed.
     pub(crate) fn end_events(&self, end: u32) -> u32 {
         let queued = self.channels.queued(end).map_or(0, |(m, _)| m);
-        if self.channels.is_open(end ^ 1) != Some(true) {
+        if self.channels.is_over(end) {
             return IN | OUT | HUP | RDHUP;
         }
         (if queued > 0 { IN } else { 0 })
@@ -896,8 +897,7 @@ impl Net {
                 self.touch_end(x.end ^ 1);
             }
             // Refused, or its sender went and everything it sent was taken.
-            let done = self.channels.is_open(x.end ^ 1) == Some(false)
-                && self.channels.peek(x.end).is_none();
+            let done = self.channels.is_over(x.end) && self.channels.peek(x.end).is_none();
             if refused || done {
                 self.unhold(i);
             } else {
@@ -915,13 +915,12 @@ impl Net {
     /// Cell `cell` ended: `last` goes to each of its observers that has
     /// room before the endpoints the kernel held for it close (its
     /// observers read end of file once they read what was queued, its
-    /// input senders' writes fail with `EPIPE`), its inbox closes with the
-    /// channels waiting there, and the room of the channels it made is
-    /// forgotten, that of those others still hold too.
+    /// input senders' writes fail with `EPIPE`), and its inbox closes with
+    /// the channels waiting there. Those it made stay its own until its limit
+    /// goes back to another cell (`Channels::hand_on`) or to nobody
+    /// ([`shut_channels`](Self::shut_channels)).
     pub fn cell_ended(&mut self, cell: u32, last: &[u8]) {
         self.tell(cell, last);
-        // Nobody is left to take their room back when they end.
-        self.channels.rekey(cell, rhizo_cap::HOST);
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
             if x.cell == cell {
@@ -935,6 +934,17 @@ impl Net {
         if let Some(i) = self.inboxes.iter().position(|x| x.0 == cell) {
             let (_, h) = self.inboxes.swap_remove(i);
             self.release(h);
+        }
+    }
+
+    /// Cell `cell` ended and nobody can count the channels it made: a send
+    /// on them fails with `Pipe`, one that waits for room too, and what
+    /// waits is read before end of file.
+    pub fn shut_channels(&mut self, cell: u32) {
+        let mut shut = Vec::new();
+        self.channels.shut(cell, &mut |ch| shut.push(ch));
+        for end in shut.into_iter().flat_map(Channels::endpoints) {
+            self.touch_end(end);
         }
     }
 

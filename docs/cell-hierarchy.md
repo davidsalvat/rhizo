@@ -164,8 +164,8 @@ from its parent's budget when it is created, and come back when it ends.
 
 - Rights can only be reduced (attenuation).
 - Handles move only over channels.
-- The grantor can revoke what it granted, together with everything
-  derived from it.
+- A cell can revoke what was derived from a handle it holds, and the host
+  any handle.
 
 **Channels** are kernel message queues: bounded, copied by the kernel,
 with no shared memory. To an unmodified Linux program a channel is a

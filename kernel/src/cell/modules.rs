@@ -437,6 +437,7 @@ impl Host {
             Some(true) => return Err(EEXIST.into()),
             None => return Err(ENOENT.into()),
         }
+        self.count_module_rooms(by);
         let tree = self.tree.get();
         let n = tree.get(by).ok_or(ENOENT)?;
         let (policy, root) = (n.modules(), n.is_root());

@@ -584,9 +584,10 @@ fn a_limit_is_all_a_cells_own_beside_the_rule() {
 }
 
 /// The queues of channels grow as messages wait, long after the channels
-/// were made, by cells without a limit that live or have ended: they leave a
-/// limited cell all it was promised, the kernel its own memory, and room for
-/// a new cell.
+/// were made, by cells without a limit: they leave a limited cell all it was
+/// promised, the kernel its own memory, and room for a new cell. Once those
+/// cells ended nobody counts them, and they take no message (`EPIPE`, spec
+/// `cell-hierarchy`, "Channels nobody counts any more").
 fn channel_queues_leave_a_limits_memory() {
     use crate::tests::handles::{go, handles_in};
     use rhizo_cap::{Actor, Rights};
@@ -636,8 +637,10 @@ fn channel_queues_leave_a_limits_memory() {
             let free = memory::free_bytes() / rhizo_mm::FRAME_SIZE;
             assert!(free >= kept, "{free} frames free, {kept} kept");
             let full = |&id| {
-                h.output(id)
-                    .is_none_or(|o| o.starts_with(b"made 60\nfull "))
+                h.output(id).is_none_or(|o| match ended_first {
+                    true => o == b"made 60\nfull -32\n",
+                    false => o.starts_with(b"made 60\nfull "),
+                })
             };
             fillers.iter().all(full)
         });

@@ -543,8 +543,9 @@ fn held_endpoints_take_input_for_a_cell() {
 }
 
 /// A channel outlives the cell that made it while the kernel or another cell
-/// holds an end: when it ends, nobody is left to take its room back, and
-/// nothing stays to be done after every later call of every cell.
+/// holds an end. Without a cell to count it, it takes no more messages and
+/// delivers what waits; nothing stays to be done after every later call of
+/// every cell.
 #[test]
 fn a_channel_of_an_ended_cell_leaves_no_refund() {
     let mut net = Net::new();
@@ -558,7 +559,29 @@ fn a_channel_of_an_ended_cell_leaves_no_refund() {
     let [c, d] = cell_channel(&mut net, 6);
     let mine = net.endpoint(c, 2, Rights::SEND).unwrap();
     let theirs = net.endpoint(d, 3, Rights::RECEIVE).unwrap();
+    // Full: a sender waits for room.
+    while net.send_message(mine, b"full", &[]).is_ok() {}
+    assert_eq!(net.end_events(c) & (events::IN | events::OUT), 0);
+    net.poll(mine);
+    net.end_call(|| Some(1));
+    net.drain_woken(drop);
     net.cell_ended(6, b"");
+    net.shut_channels(6);
+    let mut woken = Vec::new();
+    net.drain_woken(|k| woken.push(k));
+    assert_eq!(woken, [1], "the sender that waits");
+    assert_eq!(
+        net.end_events(c) & (events::IN | events::OUT),
+        events::IN | events::OUT,
+        "it fails at once"
+    );
+    assert_eq!(net.send_message(mine, b"more", &[]), Err(Error::Pipe));
+    for _ in 0..64 {
+        assert_eq!(take(&mut net, theirs), Ok((b"full".to_vec(), vec![])));
+    }
+    let mut hs = [0; H];
+    let last = net.recv_message(theirs, 8, &mut hs, &mut |_| true);
+    assert_eq!(last, Ok(Recv::End));
     net.release(mine);
     net.cell_ended(5, b"");
     net.release(theirs);

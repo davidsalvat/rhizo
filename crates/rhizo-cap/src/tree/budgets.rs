@@ -101,20 +101,22 @@ impl Deadline {
     }
 }
 
-/// A cell's network budget of its own, its deadline and whom its CPU
-/// weight was taken from when it was promoted ([`HOST`]: nobody), kept
-/// while it has any.
+/// A cell's network budget of its own, its deadline, whom its CPU weight was
+/// taken from when it was promoted ([`HOST`]: nobody) and the memory of its
+/// module budget that channels of its ended modules hold, kept while it has
+/// any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Extra {
     id: u32,
     net: Option<NetBudget>,
     deadline: Option<Deadline>,
     lender: u32,
+    rooms: u64,
 }
 
 impl Extra {
     fn is_empty(&self) -> bool {
-        self.net.is_none() && self.deadline.is_none() && self.lender == HOST
+        self.net.is_none() && self.deadline.is_none() && self.lender == HOST && self.rooms == 0
     }
 }
 
@@ -135,6 +137,7 @@ impl Tree {
                 net: None,
                 deadline: None,
                 lender: HOST,
+                rooms: 0,
             },
         };
         f(&mut e);
@@ -195,10 +198,34 @@ impl Tree {
             return; // a fork pays one test
         }
         if let Some(&e) = self.extra(source) {
-            // A copy's weight was taken from nobody.
-            let lender = HOST;
-            self.change(id, |x| *x = Extra { id, lender, ..e });
+            // A copy's weight was taken from nobody, and it has no channels
+            // of modules.
+            self.change(id, |x| {
+                *x = Extra {
+                    id,
+                    lender: HOST,
+                    rooms: 0,
+                    ..e
+                }
+            });
         }
+    }
+
+    /// The memory of cell `id`'s module budget that channels of its ended
+    /// modules hold.
+    pub fn module_rooms(&self, id: u32) -> u64 {
+        self.extra(id).map_or(0, |e| e.rooms)
+    }
+
+    /// Channels of the ended modules of cell `id` hold `bytes` of its module
+    /// budget from now on (change `channels-outlive-their-creator`).
+    pub fn set_module_rooms(&mut self, id: u32, bytes: u64) -> Result<(), Error> {
+        self.get(id).ok_or(Error::NotFound)?;
+        if self.module_rooms(id) != bytes {
+            reserve(&mut self.extras, 1)?;
+            self.change(id, |e| e.rooms = bytes);
+        }
+        Ok(())
     }
 
     /// Whom cell `id`'s weight was taken from ([`HOST`]: nobody).

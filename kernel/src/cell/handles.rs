@@ -95,6 +95,14 @@ pub(super) fn any_handles() -> bool {
     HANDLES.load(Ordering::Relaxed)
 }
 
+/// Cells `ended` ended and nobody can count the channels they made
+/// (`rhizo_net::Net::shut_channels`).
+pub(super) fn shut_channels(ended: &[u32]) {
+    if any_handles() {
+        with_net(|net| ended.iter().for_each(|&c| net.shut_channels(c)));
+    }
+}
+
 /// The cell benchmarks: the only host that made handles went with all of
 /// them, so cells end as they did before it, with no handles to drop, and
 /// the figures measured after it are those measured without it (change

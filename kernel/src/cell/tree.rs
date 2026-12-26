@@ -217,6 +217,9 @@ impl Host {
         module: bool,
     ) -> Result<(), TreeError> {
         let id = child.cell.id;
+        if module {
+            self.count_module_rooms(parent);
+        }
         let used = self.usage(parent);
         let by = Actor::Cell(parent);
         let capped = usize::from(spec.cpu_max != u32::MAX);
@@ -251,7 +254,7 @@ impl Host {
         (q.memory, q.cpu_ns, q.sockets) = (own.memory, own.cpu_ns, own.sockets);
         let q = cell.quota;
         let more =
-            child.frames.move_limit(q.frames()) + child.frames.move_budget(budget / FRAME_SIZE);
+            child.frames.move_limit(q.frames()) + child.frames.move_budget(budget / FRAME_SIZE, 0);
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
@@ -272,16 +275,18 @@ impl Host {
     /// Gives `parent` back, in one step, what is set aside for `child`, which
     /// the tree does not have.
     pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
-        let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
+        let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0, 0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets
-    /// aside beside its limit.
-    pub(super) fn module_frames(&self, id: u32) -> u64 {
+    /// aside beside its limit, and those of them for channels of its ended
+    /// modules.
+    pub(super) fn module_frames(&self, id: u32) -> (u64, u64) {
         let tree = self.tree.get();
-        tree.own_with_modules(id).map_or(0, |o| o.1) / FRAME_SIZE
+        let budget = tree.own_with_modules(id).map_or(0, |o| o.1) / FRAME_SIZE;
+        (budget, tree.module_rooms(id).div_ceil(FRAME_SIZE))
     }
 
     /// Whether cell `id` is a root of the tree.
@@ -349,7 +354,7 @@ impl Host {
             if let Some((own, budget)) = self.tree.get().own_with_modules(copy.cell.id) {
                 copy.cell.quota.memory = own.memory;
                 more += copy.frames.move_limit(copy.cell.quota.frames());
-                more += copy.frames.move_budget(budget / FRAME_SIZE);
+                more += copy.frames.move_budget(budget / FRAME_SIZE, 0);
             }
         }
         more += self.sync(parent);
@@ -822,6 +827,7 @@ impl Host {
                 "a walk's cell gives nothing back yet"
             );
             let Ok(ended) = ended else {
+                shut_channels(&[id]);
                 memory::RESERVE.release(aside);
                 continue;
             };
@@ -903,7 +909,10 @@ impl Host {
             }
             // Its parent got its reservation back, less promoted ones: what
             // was still set aside for those that ended goes in the same step.
-            let more = self.sync_up(parent);
+            let more = match any_handles() {
+                true => self.sync_up_with_channels((id, &ended.gone), (parent, module)),
+                false => self.sync_up(parent),
+            };
             // A parent that ended too got nothing: its own end, whose record
             // `sync_up` found, gives all of it to the next one up.
             if aside != 0
@@ -923,6 +932,56 @@ impl Host {
         }
     }
 
+    /// [`sync_up`](Self::sync_up) for `to.0`, to whose limit those of cell
+    /// `ended.0` and its descendants `ended.1` went back, or to its module
+    /// budget (`to.1`): it counts from the same step on the channels they
+    /// made (design D1 and D5 of `channels-outlive-their-creator`). Without
+    /// anybody to count them they take no more messages.
+    #[inline(never)]
+    fn sync_up_with_channels(&mut self, ended: (u32, &[u32]), (to, module): (u32, bool)) -> i64 {
+        let all = || ended.1.iter().copied().chain([ended.0]);
+        let mut hand_on = || {
+            with_net(|net| {
+                let channels = net.channels_mut();
+                all().map(|c| channels.hand_on(c, to, module)).sum::<u32>()
+            })
+        };
+        if to == HOST || self.templates.iter().any(|(c, ..)| c.id == to) {
+            all().for_each(|c| shut_channels(&[c]));
+        } else if module {
+            // Without memory to note them, as without a parent.
+            let live = self.tree.get().module_rooms(to) != 0 || {
+                let made = with_net(|net| all().any(|c| net.channels().owned(c) != 0));
+                made && self.tree_mut(|t| t.set_module_rooms(to, 1)).is_ok()
+            };
+            match live {
+                true => {
+                    hand_on();
+                    self.count_module_rooms(to);
+                }
+                false => all().for_each(|c| shut_channels(&[c])),
+            }
+        } else {
+            let more = self.sync_with(to, Some(&mut hand_on));
+            // It ended too: they go on with its own end.
+            hand_on();
+            let above = self.tree.get().get(to).map_or(HOST, |n| n.parent());
+            return more + self.sync_up(above);
+        }
+        self.sync_up(to)
+    }
+
+    /// Counts again what the channels of cell `id`'s ended modules hold of its
+    /// module budget: one that ends tells nobody.
+    pub(super) fn count_module_rooms(&mut self, id: u32) {
+        if self.tree.get().module_rooms(id) != 0 {
+            let n = with_net(|net| net.channels().in_budget(id));
+            let rooms = u64::from(n) * rhizo_cap::ROOM;
+            // It is noted already: that takes no memory.
+            let _ = self.tree_mut(|t| t.set_module_rooms(id, rooms));
+        }
+    }
+
     /// The most frames free for cells after any of the ends applied since
     /// the last call: what another CPU may have seen between two of them.
     #[cfg(feature = "ktest")]
@@ -938,12 +997,22 @@ impl Host {
     /// the other cells of the same change return.
     #[must_use]
     fn sync(&mut self, id: u32) -> i64 {
+        self.sync_with(id, None)
+    }
+
+    /// [`sync`](Self::sync), the cell counting besides, for its queues, the
+    /// room of as many channels as `more` says. It is called while the cell
+    /// does not run, which so takes back no room of a channel that ends
+    /// before that room is counted for it; not at all if the cell ended.
+    fn sync_with(&mut self, id: u32, more: Option<&mut dyn FnMut() -> u32>) -> i64 {
+        let rooms = || more.map_or(0, |more| u64::from(more()) * rhizo_cap::ROOM);
         let tree = self.tree.get();
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             return 0;
         };
         let (pid, domain) = (n.pid(), n.domain());
         let budget = budget / FRAME_SIZE;
+        let held = tree.module_rooms(id).div_ceil(FRAME_SIZE);
         let apply = |cell: &mut Cell| {
             (cell.pid, cell.domain) = (pid, domain);
             let q = &mut cell.quota;
@@ -956,16 +1025,26 @@ impl Host {
         if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
             let (used, limit) = (s.frames, own.memory / FRAME_SIZE);
-            return match self.held_aside.iter().find(|h| h.0 == id) {
-                Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
+            let moved = match self.held_aside.iter().find(|h| h.0 == id) {
+                Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget, held),
                 None if limit < Quota::NONE.frames() => {
                     let meter = Meter::new(used, u64::MAX);
                     meter.bring_queues(0, s.queues);
-                    let more = meter.move_limit(limit) + meter.move_budget(budget);
+                    let more = meter.move_limit(limit) + meter.move_budget(budget, held);
                     self.held_aside.push((id, meter));
                     more
                 }
                 None => 0,
+            };
+            let bytes = rooms();
+            (s.heap, s.queues) = (s.heap + bytes, s.queues + bytes);
+            return match self.held_aside.iter().find(|h| h.0 == id) {
+                Some((_, meter)) if bytes != 0 => {
+                    let more = meter.take_on(bytes);
+                    s.frames = meter.used();
+                    moved + more
+                }
+                _ => moved,
             };
         }
         let bundling = self.bundling;
@@ -986,7 +1065,12 @@ impl Host {
                 let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
                 live.frames.expect(ahead);
             }
-            let more = live.frames.move_limit(q.frames()) + live.frames.move_budget(budget);
+            let mut more =
+                live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
+            match rooms() {
+                0 => {}
+                bytes => more += live.frames.take_on(bytes),
+            }
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
             if has_policies() {
                 let left = live.fs.sockets_left();
@@ -1022,8 +1106,11 @@ impl Host {
         };
         // What it holds already stays (spec `isolation`): only its children
         // count against the new limits.
-        let root = n.is_root();
-        let used = self.usage(n.parent());
+        let (root, module, parent) = (n.is_root(), n.is_module(), n.parent());
+        if module {
+            self.count_module_rooms(parent);
+        }
+        let used = self.usage(parent);
         if root && !self.admits_root(id, limits) {
             return false;
         }
