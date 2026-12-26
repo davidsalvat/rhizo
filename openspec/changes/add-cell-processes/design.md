@@ -177,11 +177,12 @@ own CPU time, and a CPU limit counts it.
    blocks of its own, so the load never sees half of it. Read `#!` as Linux
    does: the interpreter, at most one argument, one level (deeper: `ENOEXEC`).
 2. Copy the strings straight into the new space's stack (`E2BIG` past 2 MiB in
-   all, pointers included, as on Linux). They take no kernel memory of their
+   all, pointers included, or 128 KiB in one string, as on Linux). They take no kernel memory of their
    own, and giving the new space up gives them back. Each is measured and copied
    once: the copy is as long as was measured and gets its end from the kernel,
    so one that changes in between, in memory another cell shares, cannot pass
-   the limit nor lack its end. A page that is not there yet is brought in or is
+   the limit nor lack its end; one that got a zero inside is `EFAULT`, as it
+   would be two arguments. A page that is not there yet is brought in or is
    `EFAULT`; nothing here waits.
 3. Build the new space: segments, interpreter, stack. Everything that can fail
    is done here, and every failure returns its errno (`ENOENT`, `EACCES` for

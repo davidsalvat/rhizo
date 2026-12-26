@@ -16,6 +16,9 @@ use rhizo_mm::{FRAME_SIZE, align_down};
 /// Most bytes the strings and their pointers may take: a quarter of the
 /// stack's limit, as on Linux.
 pub const ARGS_LIMIT: u64 = STACK_LIMIT / 4;
+/// Most bytes of one string, its end included, as on Linux: it bounds what
+/// one piece does past its [`PIECE`].
+pub const STRING_LIMIT: u64 = 128 << 10;
 /// Where the strings end: 16 random bytes lie above them (`AT_RANDOM`).
 const STRINGS_END: u64 = STACK_TOP - 16;
 /// Work of one piece: a string or a pointer counts [`EACH`] bytes beside
@@ -26,9 +29,11 @@ const EACH: u64 = 256;
 /// Why the strings cannot be passed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgsError {
-    /// An address of the old program is not readable (`EFAULT`).
+    /// An address of the old program is not readable, or a string changed
+    /// while it was copied (`EFAULT`).
     Fault,
-    /// More than [`ARGS_LIMIT`] (`E2BIG`).
+    /// More than [`ARGS_LIMIT`], or a string of more than [`STRING_LIMIT`]
+    /// (`E2BIG`).
     TooBig,
     /// No memory for the new stack (`ENOMEM`).
     OutOfMemory,
@@ -87,7 +92,7 @@ impl Args {
     /// Does the next piece, reading the old program's memory with `read`
     /// and mapping the stack of the new one in `new`. `script` is what takes
     /// the place of `argv[0]` for a script (its interpreter, argument and
-    /// path), else empty. Returns the new stack pointer once all is there.
+    /// path, no zero in any), else empty. Returns the new stack pointer once all is there.
     /// After a failure `new` can only be given up.
     #[allow(clippy::too_many_arguments)]
     pub fn step<F: EntryFormat, M: PhysicalMemory>(
@@ -130,16 +135,21 @@ impl Args {
                     let mut addr = [0; 8];
                     read(mem, slot, &mut addr)?;
                     let addr = u64::from_le_bytes(addr);
-                    let len = string_len(mem, read, addr, self.room())?.ok_or(ArgsError::TooBig)?;
+                    let len = string_len(mem, read, addr, self.room().min(STRING_LIMIT))?
+                        .ok_or(ArgsError::TooBig)?;
                     self.make_room(len + 1, new, mem, tlb, frames)?;
                     work += len;
-                    // As long as it was measured, and ended here: another
-                    // cell may write to it meanwhile, in memory it shares.
+                    // As long as it was measured, and ended here. Another
+                    // cell may write to it meanwhile, in memory it shares: a
+                    // zero inside would make two arguments of it.
                     memory::copy_to(new, mem, self.at + len, &[0])?;
                     let mut buf = [0; 512];
                     for from in (0..len).step_by(buf.len()) {
                         let part = &mut buf[..(len - from).min(512) as usize];
                         read(mem, addr + from, part)?;
+                        if part.contains(&0) {
+                            return Err(ArgsError::Fault);
+                        }
                         memory::copy_to(new, mem, self.at + from, part)?;
                     }
                 }
@@ -168,13 +178,11 @@ impl Args {
                     let words = 1 + self.done + u64::from(self.done >= self.argc);
                     let at = self.at;
                     memory::copy_to(new, mem, self.sp + words * 8, &at.to_le_bytes())?;
-                    // A string that got a zero inside while it was copied
-                    // ends there: the pointers still stay below the end.
                     let max = STRINGS_END - at;
                     let read = &mut |mem: &mut M, addr, out: &mut [u8]| {
                         memory::copy_from(new, mem, addr, out)
                     };
-                    let len = string_len(mem, read, at, max)?.map_or(max, |len| len + 1);
+                    let len = string_len(mem, read, at, max)?.ok_or(ArgsError::Fault)? + 1;
                     self.at += len;
                     self.done += 1;
                     work += len;
@@ -517,27 +525,44 @@ mod tests {
     }
 
     /// A string that changes after it was measured is still as long as it
-    /// was, or shorter, and ends.
+    /// was; one that got a zero inside is refused, as its second half would
+    /// be an argument of its own and move the others on.
     #[test]
     fn a_string_that_changes_keeps_its_bounds() {
-        for (byte, want) in [(b'z', &b"zzz"[..]), (0, b"")] {
+        for (byte, want) in [(b'z', Ok(())), (0, Err(ArgsError::Fault))] {
             let mut w = World::new(FRAME_SIZE);
-            let first = w.put(b"abc\0");
-            let list = [first.to_le_bytes(), first.to_le_bytes(), [0; 8]].concat();
+            let changed = w.put(b"abc\0");
+            let next = w.put(b"next\0");
+            let list = [changed.to_le_bytes(), next.to_le_bytes(), [0; 8]].concat();
             let list = w.put(&list);
             let mut reads = 0;
-            let (sp, _) = w
-                .run_with(&mut Args::new(list, 0), &[], |addr, out| {
-                    if addr == first {
-                        reads += 1;
-                        if reads % 2 == 0 {
-                            out.fill(byte);
-                        }
+            let got = w.run_with(&mut Args::new(list, 0), &[], |addr, out| {
+                if addr == changed {
+                    reads += 1;
+                    if reads == 2 {
+                        out[1] = byte;
                     }
-                })
-                .unwrap();
-            assert_eq!(reads, 4, "each string is measured and copied once");
-            w.check(sp, &[want.to_vec(), want.to_vec()], &[]);
+                }
+            });
+            assert_eq!(reads, 2, "it is measured and copied once");
+            assert_eq!(got.map(|_| ()), want);
+            if let Ok((sp, _)) = got {
+                w.check(sp, &[b"azc".to_vec(), b"next".to_vec()], &[]);
+            }
+        }
+    }
+
+    /// One string takes at most [`STRING_LIMIT`], its end included.
+    #[test]
+    fn one_string_has_a_limit() {
+        for (len, fits) in [(STRING_LIMIT - 1, true), (STRING_LIMIT, false)] {
+            let mut w = World::new(STRING_LIMIT + FRAME_SIZE);
+            let argv = [std::vec![b'x'; len as usize]];
+            let list = w.list(&argv);
+            match w.run(&mut Args::new(list, 0), &[]) {
+                Ok((sp, _)) if fits => w.check(sp, &argv, &[]),
+                got => assert_eq!((fits, got), (false, Err(ArgsError::TooBig))),
+            }
         }
     }
 
