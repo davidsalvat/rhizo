@@ -168,7 +168,7 @@ fn unweighed(s: &mut Shared) {
         f.uncap();
         s.sched.unhold();
     }
-    *s.sched.shares() = None;
+    s.sched.set_shares(None);
 }
 
 /// The scheduler places a cell however deep the tree lets it be.
@@ -483,7 +483,7 @@ impl Host {
         let now = now_ns();
         self.admit(|s| {
             if s.sched.shares().is_none() {
-                *s.sched.shares() = fair;
+                s.sched.set_shares(fair);
             }
             let Some(f) = s.sched.shares() else {
                 return;
@@ -547,6 +547,14 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn cap_holds(&mut self, id: u32) -> bool {
         self.locked(|s| s.sched.held(id))
+    }
+
+    /// A question about the CPU time of cell `id`
+    /// ([`count`](rhizo_sched::Scheduler::count); in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub fn count_cpu(&mut self, id: u32) -> Option<rhizo_sched::Count> {
+        let now = now_ns();
+        self.locked(|s| s.sched.count(id, now))
     }
 
     /// Whether an end left the shares for later (in-kernel tests).

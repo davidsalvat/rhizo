@@ -207,7 +207,8 @@ impl Host {
             runs |= post(&mut live, notice);
             // What a CPU cap holds ends now, not at its next turn (design D4
             // of `owe-cap-overrun`).
-            if let Some(sig) = ends_by(&live)
+            if self.by_weight
+                && let Some(sig) = ends_by(&live)
                 && self.locked(|s| s.sched.held(live.cell.id))
             {
                 self.end(live, Ending::Signal(sig.into()));

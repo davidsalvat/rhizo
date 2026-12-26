@@ -1,0 +1,104 @@
+# Design
+
+Found by running the demo, compiled with `bun compile --trim`, in place of
+Node.js in `ktest-node` (x86_64, QEMU), with throwaway changes for each
+piece. With all of them that suite passed, and so it did with the JIT.
+
+## D1. Segments
+
+`Image` keeps 8 segments in place, as before, and the rest in a vector that
+grows by one checked segment at a time, to 120 more (5 KiB). Nothing is
+allocated from a number the file claims, and a program with 8 or fewer
+allocates nothing. A single array of 128 would be simpler, but each static
+spawn parses its image, and would clear and copy 6 KiB.
+
+The vector is filled by a cold function out of line, and a walk of the first
+8 stops at the first empty place. So a small program pays nothing for the
+rest: `cell.spawn_insns` on x86_64 is 8,383, against 8,437 before the change.
+
+A compiled program's headers end past its first page (byte 4848 for the
+demo's 73 headers). When the first page does not hold them, the first two are
+copied, at most 8 KiB, and parsed again; no more is read, whatever the file
+says.
+
+## D2. The lowest pages
+
+Before it runs compiled code, Bun asks with `madvise(MADV_NORMAL)` whether
+its lowest pages are unmapped, and refuses to run when they may not be.
+`madvise` ignored advice whatever the address. Nothing is ever mapped below
+a cell's first address, so there it answers `ENOMEM`, as Linux does. Other
+unmapped addresses still answer 0: finding them costs a walk of the range.
+
+## D3. `/proc/self/exe` and `/proc/self/maps`
+
+Bun maps its compiled code from `/proc/self/exe`, and glibc reads the main
+thread's stack from `/proc/self/maps`; without it Bun aborts. The kernel
+answers both, so that nobody has to pack them: these two absolute names, and
+only when opened. They come from the cell's own state, with nothing of the
+host or of another cell, and hide whatever the cell's tree has there.
+
+**`exe`** is the file the cell was started from, by its inode, not its path.
+The cell's tables hold it as an open file, so it stays when its name goes and
+its blocks are counted once.
+
+- Its bytes cannot change: opening it to write or to empty it is `ETXTBSY`,
+  as on Linux, by any name. There are no links and no `truncate` by path, so
+  opening is the only way. The host's own write to it (`rhizo` writing a
+  file into the cell) fails the same way; files are put before the start.
+- A program that a descriptor may write to when the cell starts has no
+  `exe`. Files of a live view cannot be started, so no other cell can
+  write a program.
+- A fork and a template's copy have tables of their own. Each keeps its
+  `exe` and its refusal, and none affects another's writes.
+- A cell started from files that many share copies none of their tables: the
+  number waits beside them until the cell's first change.
+- A snapshot's format cannot name the file. The kernel keeps its number
+  beside a snapshot it holds, never in the bytes. So a cell loaded from bytes,
+  or resumed after the program's name went, has none: `ENOENT`, never the
+  file now at the old path. Snapshot version 24 records it per process.
+
+**`maps`** is the layout the cell has: its mapped pages, joined where the
+permissions are the same, its write-or-execute ranges whole, and its stack.
+The text is at most 64 KiB (some 1,300 lines) and counts against the cell's
+memory. The walk stops once the text is full or it has looked at 32 Ki pages
+and holes, 128 MiB of 4 KiB pages: a cell chooses how many pages it has, and
+the call is not cut. A look took at most 139 instructions on x86_64 and 104 on
+AArch64, lines included. The stack is found by a walk of its own 8 MiB, so
+its line is always there. With those 2,048 looks the whole call takes at most
+4.9 M and 3.6 M instructions: 1.6 ms at 3 per nanosecond, under 5 ms at one. An
+open descriptor keeps the text it had. Offsets, devices and file names read
+as an anonymous area's. Left out are addresses reserved with `PROT_NONE` and,
+in a cell just resumed, pages it has not touched yet.
+
+All else under `/proc` stays absent. Bun also looks for `statm`, `cgroup`,
+`personality`, `attr/current` and names under `/proc/sys` and `/sys`, and
+goes on without them.
+
+## D4. Less memory at start
+
+By default Bun makes about 1 GiB writable inside a 32 GiB reservation, and
+the kernel backs writable anonymous memory at once: in a 1 GiB VM the call
+fails and Bun aborts. Bun's own settings ask for less, so the tests set:
+
+- `MIMALLOC_ARENA_EAGER_COMMIT=0`: the allocator's 1 GiB arena is reserved
+  and made writable in parts;
+- `BUN_JSC_structureHeapSizeInKB=8192`, instead of 4 GiB;
+- `BUN_JSC_markedBlockCageSizeInMB=64`, which bounds the JavaScript heap's
+  blocks.
+
+On Linux the demo then prints the same, and its writable mappings of 4 MiB
+or more add up to some 100 MiB. Backing such memory on first touch, so that
+no setting is needed, is a later change: it is cell state, with a snapshot
+version. Write-or-execute ranges are backed on first touch already but may
+not stand in for it: a cell could run memory it never asked to execute.
+
+## D5. Builds
+
+npm's `@oven/bun-linux-x64` and `@oven/bun-linux-aarch64` 1.5.0, pinned by
+hash. The normal x86_64 build runs although cells have no AVX.
+
+`bun compile` refuses to build for another platform. `xtask` compiles the
+demo only where the host has the cells' architecture, as it packs the
+distribution's programs: CI's AArch64 runners build their own, and elsewhere
+the compiled program's tests say that they did not run. The build with a JIT
+is packed on any host.

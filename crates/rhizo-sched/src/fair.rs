@@ -241,12 +241,6 @@ impl Paced {
     fn charge(&mut self, ns: u64) {
         self.vtime = self.vtime.wrapping_add(paced(ns, self.inv));
     }
-
-    /// Its virtual time at the end of a slice as long as the longest yet,
-    /// from now.
-    fn finish(&self) -> u64 {
-        self.vtime.wrapping_add(self.slice)
-    }
 }
 
 /// `ns * 2^16 / weight` from `inv`, the weight's [`reciprocal`].
@@ -320,6 +314,9 @@ struct Lane {
     /// first queued cell until a pick finds it empty, so that a domain
     /// whose cell runs and comes back does not leave and join each time.
     listed: bool,
+    /// Its domain's virtual time on this CPU's clock, less
+    /// [`Paced::vtime`]: the clocks of the CPUs drift apart.
+    ahead: u64,
 }
 
 impl Lane {
@@ -380,11 +377,36 @@ struct Dom {
     id: u32,
     account: Paced,
     lanes: Vec<Lane>,
+    /// The CPU whose queue a cell of it was last taken from.
+    home: u32,
     /// The pick that last counted it.
     stamp: u32,
     /// The CPU time charged to it, exactly (in-kernel tests).
     #[cfg(any(test, feature = "ktest"))]
     charged: u64,
+}
+
+impl Dom {
+    /// Its virtual time on the clock of CPU `q`.
+    #[inline]
+    fn vtime(&self, q: usize) -> u64 {
+        self.account.vtime.wrapping_add(self.lanes[q].ahead)
+    }
+
+    /// Makes it as far ahead of the clock of CPU `q` as it is of its home's.
+    /// Every charge counts on each CPU, so that is all it used and has not
+    /// waited for yet. One behind its home's clock keeps no credit, and none
+    /// is ahead by more than a slice on each CPU and two more: a longer lead
+    /// is a clock that went round while it slept.
+    #[cold]
+    fn settle(&mut self, q: usize, clocks: &[Clock]) {
+        let home = self.home as usize;
+        let lead = self.vtime(home).wrapping_sub(clocks[home].vtime);
+        let lead = if before(lead, 0) { 0 } else { lead };
+        let most = self.account.slice.saturating_mul(clocks.len() as u64 + 2);
+        let vtime = clocks[q].vtime.wrapping_add(lead.min(most));
+        self.lanes[q].ahead = vtime.wrapping_sub(self.account.vtime);
+    }
 }
 
 /// A capped node: its budget per period, what it used and has not paid yet,
@@ -656,6 +678,9 @@ pub struct Fair {
     /// memory for: a change sets the cells first ([`Fair::set_cell`]), then
     /// the caps, so both note the end a cap had before.
     sooner: Vec<u64>,
+    /// What the clock of the CPU of the last pick over several queues read
+    /// then.
+    across: u64,
     stamp: u32,
     /// Queued cells [`Share::dequeued`] walked past since the queues were
     /// last learnt.
@@ -674,6 +699,7 @@ impl Share for Fair {
             spare: Vec::new(),
             spent: Vec::new(),
             sooner: Vec::new(),
+            across: 0,
             stamp: 0,
             passed: 0,
         }
@@ -721,23 +747,24 @@ impl Share for Fair {
         m.capped.iter().filter_map(|&n| self.cap(n)?.until).max()
     }
 
-    /// A domain or a cell that was idle on `cpu` starts at the CPU's
-    /// virtual time or the least of its domain's cells there, so time it
-    /// did not use goes to the others and is not owed back.
+    /// A domain that was idle on `cpu` starts at the CPU's virtual time, or
+    /// as far past it as it is past its home's, and a cell at the virtual
+    /// time of its domain's next cell there: time it did not use goes to the
+    /// others and is not owed back. That cell's is the least of them, or past
+    /// it by less than a slice of the cell that has the least.
     fn arrive(&mut self, cpu: usize, key: u32) {
         let Some(i) = self.cell_at(key) else {
             return;
         };
         let dom = &mut self.domains[self.cells[i].dom as usize];
-        let lane = &dom.lanes[cpu];
-        if lane.heap.is_empty() {
-            dom.account.vtime = later(dom.account.vtime, self.clocks[cpu].vtime);
-        } else {
-            let cells = &self.cells;
-            let vtime = |s: &Slot| cells[s.cell as usize].account.vtime;
-            let least = lane.heap.iter().map(vtime).min().unwrap_or(0);
-            let account = &mut self.cells[i].account;
-            account.vtime = account.vtime.max(least);
+        match dom.lanes[cpu].heap.first() {
+            None => dom.settle(cpu, &self.clocks),
+            Some(next) => {
+                crate::looked();
+                let vtime = self.cells[next.cell as usize].account.vtime;
+                let account = &mut self.cells[i].account;
+                account.vtime = account.vtime.max(vtime);
+            }
         }
     }
 
@@ -927,6 +954,7 @@ impl Fair {
             id: domain,
             account: Paced::new(DEFAULT_WEIGHT.into(), self.longest),
             lanes,
+            home: 0,
             stamp: 0,
             #[cfg(any(test, feature = "ktest"))]
             charged: 0,
@@ -1170,76 +1198,85 @@ impl Fair {
             [] => return None,
             // One domain with work: it runs, and the clock catches up.
             [d] if !self.domains[d as usize].lanes[q].heap.is_empty() => {
-                let a = self.domains[d as usize].account;
-                let clock = &mut self.clocks[cpu];
-                clock.set_weight(a.weight);
-                clock.vtime = later(clock.vtime, a.vtime);
+                let dom = &self.domains[d as usize];
+                self.clocks[cpu].set_weight(dom.account.weight);
+                let clock = &mut self.clocks[q];
+                clock.vtime = later(clock.vtime, dom.vtime(q));
                 d as usize
             }
             _ => self.choose(cpu, q)?,
         };
-        let slot = self.domains[d].lanes[q].remove(0);
-        self.clocks[cpu].last = Some((slot.key, slot.cell));
-        Some(slot.arrival)
+        Some(self.take(d, cpu, q))
     }
 
-    /// The domain to run of the several with work in queue `q`, by
-    /// `cpu`'s virtual time (and the domains whose lane there emptied
+    /// Takes the first cell of domain `d` in queue `q`, for `cpu` to run;
+    /// returns its arrival number.
+    #[inline(always)]
+    fn take(&mut self, d: usize, cpu: usize, q: usize) -> u64 {
+        let dom = &mut self.domains[d];
+        dom.home = q as u32;
+        let slot = dom.lanes[q].remove(0);
+        self.clocks[cpu].last = Some((slot.key, slot.cell));
+        slot.arrival
+    }
+
+    /// The domain `cpu` is to run of the several with work in queue `q`, by
+    /// that queue's virtual time (and the domains whose lane there emptied
     /// leave its list).
     fn choose(&mut self, cpu: usize, q: usize) -> Option<usize> {
-        let now = self.clocks[cpu].vtime;
+        let clock = &mut self.clocks[q];
+        let now = clock.vtime;
         let mut weight = 0;
         // The eligible domain that would finish a slice first.
         let mut best = None::<(u64, u32)>;
         let mut i = 0;
-        while i < self.clocks[q].present.len() {
-            let d = self.clocks[q].present[i];
+        while let Some(&d) = clock.present.get(i) {
             let dom = &mut self.domains[d as usize];
-            if dom.lanes[q].heap.is_empty() {
-                dom.lanes[q].listed = false;
-                self.clocks[q].present.swap_remove(i);
+            let lane = &mut dom.lanes[q];
+            if lane.heap.is_empty() {
+                lane.listed = false;
+                clock.present.swap_remove(i);
                 continue;
             }
             i += 1;
-            let a = &dom.account;
-            weight += a.weight;
-            let finish = a.finish();
-            if !before(now, a.vtime) && best.is_none_or(|(f, _)| before(finish, f)) {
+            weight += dom.account.weight;
+            let vtime = dom.account.vtime.wrapping_add(lane.ahead);
+            let finish = vtime.wrapping_add(dom.account.slice);
+            if !before(now, vtime) && best.is_none_or(|(f, _)| before(finish, f)) {
                 best = Some((finish, d));
             }
         }
         self.clocks[cpu].set_weight(weight);
         match best {
             Some((_, d)) => Some(d as usize),
-            None => self.least(cpu, q..q + 1),
+            None => self.least(q..q + 1),
         }
     }
 
     /// Of the domains with work in queues `queues`, none eligible, the one
-    /// with the least virtual time (then finishing first, then first
-    /// listed): `cpu`'s clock moves to its virtual time.
+    /// least ahead of its queue's clock (then finishing first, then first
+    /// listed): the clocks move on by as much.
     #[cold]
     #[inline(never)]
-    fn least(&mut self, cpu: usize, queues: Range<usize>) -> Option<usize> {
+    fn least(&mut self, queues: Range<usize>) -> Option<usize> {
         let mut low = None::<(u64, u64, u32)>;
-        for q in queues {
-            for &d in &self.clocks[q].present {
+        for q in queues.clone() {
+            let clock = &self.clocks[q];
+            for &d in &clock.present {
                 let dom = &self.domains[d as usize];
                 if dom.lanes[q].heap.is_empty() {
                     continue;
                 }
-                let a = &dom.account;
-                let finish = a.finish();
-                let lower = |(v, f, _): (u64, u64, u32)| {
-                    before(a.vtime, v) || (a.vtime == v && before(finish, f))
-                };
-                if low.is_none_or(lower) {
-                    low = Some((a.vtime, finish, d));
+                let lead = dom.vtime(q).wrapping_sub(clock.vtime);
+                if low.is_none_or(|(l, s, _)| (lead, dom.account.slice) < (l, s)) {
+                    low = Some((lead, dom.account.slice, d));
                 }
             }
         }
-        let (vtime, _, d) = low?;
-        self.clocks[cpu].vtime = vtime;
+        let (lead, _, d) = low?;
+        for clock in &mut self.clocks[queues] {
+            clock.vtime = clock.vtime.wrapping_add(lead);
+        }
         Some(d as usize)
     }
 
@@ -1252,21 +1289,26 @@ impl Fair {
                 return Some((q, self.stray(q)));
             }
         }
+        // `cpu` alone runs what is in them: their clocks go on together.
+        let ran = self.clocks[cpu].vtime.wrapping_sub(self.across);
+        for q in queues.clone().filter(|&q| q != cpu) {
+            self.clocks[q].vtime = self.clocks[q].vtime.wrapping_add(ran);
+        }
         self.stamp = self.stamp.wrapping_add(1);
-        let now = self.clocks[cpu].vtime;
         let mut weight = 0;
         let mut best = None::<(u64, u32)>;
         for q in queues.clone() {
+            let now = self.clocks[q].vtime;
             for &d in &self.clocks[q].present {
                 let dom = &mut self.domains[d as usize];
                 if dom.stamp == self.stamp || dom.lanes[q].heap.is_empty() {
                     continue;
                 }
                 dom.stamp = self.stamp;
-                let a = dom.account;
-                weight += a.weight;
-                let finish = a.finish();
-                if !before(now, a.vtime) && best.is_none_or(|(f, _)| before(finish, f)) {
+                weight += dom.account.weight;
+                let vtime = dom.vtime(q);
+                let finish = vtime.wrapping_add(dom.account.slice).wrapping_sub(now);
+                if !before(now, vtime) && best.is_none_or(|(f, _)| before(finish, f)) {
                     best = Some((finish, d));
                 }
             }
@@ -1274,15 +1316,14 @@ impl Fair {
         self.clocks[cpu].set_weight(weight);
         let d = match best {
             Some((_, d)) => d as usize,
-            None => self.least(cpu, queues.clone())?,
+            None => self.least(queues.clone())?,
         };
+        self.across = self.clocks[cpu].vtime;
         let lanes = &self.domains[d].lanes;
         let q = queues
             .filter(|&q| !lanes[q].heap.is_empty())
             .min_by_key(|&q| (lanes[q].heap[0].finish, lanes[q].heap[0].arrival))?;
-        let slot = self.domains[d].lanes[q].remove(0);
-        self.clocks[cpu].last = Some((slot.key, slot.cell));
-        Some((q, slot.arrival))
+        Some((q, self.take(d, cpu, q)))
     }
 
     /// Charges `ns` of CPU time on `cpu` to the cell at `i` and its
@@ -1319,12 +1360,16 @@ impl Fair {
             cell: i as u32,
         };
         let d = m.dom;
-        let lane = &mut self.domains[d as usize].lanes[cpu];
-        if !lane.listed {
-            lane.listed = true;
+        let dom = &mut self.domains[d as usize];
+        if !dom.lanes[cpu].listed {
+            // One that comes from another CPU goes by this one's clock.
+            if dom.home as usize != cpu {
+                dom.settle(cpu, &self.clocks);
+            }
+            dom.lanes[cpu].listed = true;
             self.clocks[cpu].present.push(d);
         }
-        lane.push(slot);
+        dom.lanes[cpu].push(slot);
     }
 
     /// A slice of `ns`, longer than any charged before: the domains'
@@ -1385,7 +1430,7 @@ impl Fair {
 #[cfg(test)]
 mod fair_shares {
     use super::*;
-    use crate::{SLICE_NS, Scheduler};
+    use crate::{SLICE_NS, Scheduler, tests::LOOKS};
     use alloc::collections::BTreeMap;
     use proptest::prelude::*;
 
@@ -1628,7 +1673,8 @@ mod fair_shares {
         assert_eq!(turns(&mut s, 6), [1, 2, 101, 1, 2, 101], "round robin");
         // Domain 0 holds cells 1 and 2, domain 1 cell 101: by weight, 101
         // runs every other slice.
-        let fair = s.shares().insert(Fair::new(1));
+        s.set_shares(Some(Fair::new(1)));
+        let fair = s.shares().as_mut().unwrap();
         for (key, domain, share) in [(1, 0, WHOLE / 2), (2, 0, WHOLE / 2), (101, 1, WHOLE)] {
             fair.set_domain(domain, DEFAULT_WEIGHT);
             fair.set_cell(key, domain, share, Vec::new());
@@ -1636,7 +1682,7 @@ mod fair_shares {
         let got = turns(&mut s, 40);
         let other = got.iter().filter(|&&k| k == 101).count();
         assert_eq!(other, 20, "{got:?}");
-        *s.shares() = None;
+        s.set_shares(None);
         let got = turns(&mut s, 30);
         assert_eq!(got.iter().filter(|&&k| k == 101).count(), 10, "{got:?}");
     }
@@ -1644,7 +1690,8 @@ mod fair_shares {
     #[test]
     fn requeue_charged_holds_a_subtree_past_its_cap() {
         let mut s = Scheduler::switchable(1);
-        let fair = s.shares().insert(Fair::new(1));
+        s.set_shares(Some(Fair::new(1)));
+        let fair = s.shares().as_mut().unwrap();
         fair.set_domain(0, DEFAULT_WEIGHT);
         fair.set_cap(7, Some(SLICE_NS), 0);
         fair.set_cell(1, 0, WHOLE, alloc::vec![7]);
@@ -1659,7 +1706,7 @@ mod fair_shares {
         assert_eq!(s.runnable(), 0, "held until the period ends");
         assert_eq!(s.next_wake(), Some(PERIOD_NS));
         assert_eq!(s.next(0, PERIOD_NS), Some(1), "back at the next period");
-        *s.shares() = None;
+        s.set_shares(None);
         s.requeue_charged(0, 1, || unreachable!("not asked while round robin"));
         assert_eq!(s.runnable(), 1);
     }
@@ -1810,7 +1857,8 @@ mod fair_shares {
     #[test]
     fn a_held_entry_takes_no_more_cpus() {
         let mut s = Scheduler::switchable(2);
-        let fair = s.shares().insert(Fair::new(2));
+        s.set_shares(Some(Fair::new(2)));
+        let fair = s.shares().as_mut().unwrap();
         fair.set_domain(0, DEFAULT_WEIGHT);
         fair.set_cap(7, Some(SLICE_NS), 0);
         fair.set_cell(1, 0, WHOLE, alloc::vec![7]);
@@ -2151,5 +2199,165 @@ mod fair_shares {
                 prop_assert!(total + 2 * SLICE_NS >= PERIOD_NS, "period {} idle", period);
             }
         }
+    }
+
+    /// How a cell of [`side_by_side`] behaves.
+    #[derive(Debug, Clone)]
+    struct Habit {
+        /// A slice's length, in tenths of a nominal one.
+        run: u64,
+        /// How many slices in ten end asleep.
+        sleeps: u64,
+        /// How long it sleeps, in microseconds.
+        nap: u64,
+    }
+
+    /// Runs `domains` (weight, cells) on `cpus` CPUs that each take, run and
+    /// give back cells at their own pace, for `slices` slices.
+    ///
+    /// - A cell alone in its domain waits no longer than its weight gives,
+    ///   however far apart the CPUs' clocks are.
+    /// - However its cells sleep, move and share the work, a domain is
+    ///   charged no more than the fastest of the CPUs' clocks went on, and,
+    ///   always runnable, no less than the slowest did, but for one longest
+    ///   slice a CPU and two more.
+    fn side_by_side(cpus: usize, domains: &[(u32, Vec<Habit>)], slices: usize, seed: u64) {
+        let mut rng = seed;
+        let mut below = |n: u64| {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (rng >> 33) % n
+        };
+        let mut s = Scheduler::<u32, Fair>::fair(cpus);
+        let mut cells = Vec::new();
+        for (d, (weight, habits)) in domains.iter().enumerate() {
+            s.shares().set_domain(d as u32, *weight);
+            for h in habits {
+                let key = cells.len() as u32;
+                s.shares().set_cell(key, d as u32, WHOLE, Vec::new());
+                cells.push((d, h.clone(), Some(0)));
+                s.place(key);
+            }
+        }
+        let total: u64 = domains.iter().map(|d| u64::from(d.0)).sum();
+        // When each CPU's slice ends, how long it is and whose it is.
+        let mut cpu: Vec<(u64, u64, Option<u32>)> =
+            (0..cpus).map(|c| (c as u64, 0, None)).collect();
+        // What the fastest and the slowest clock went on, in all.
+        let (mut fast, mut slow) = (0u64, 0u64);
+        let mut clocks = vec![0u64; cpus];
+        for _ in 0..slices {
+            let c = (0..cpus).min_by_key(|&c| cpu[c].0).expect("a CPU");
+            let (now, ns, who) = cpu[c];
+            if let Some(key) = who {
+                let (_, habit, ready) = &mut cells[key as usize];
+                if below(10) < habit.sleeps {
+                    s.charge(c, key, ns, now);
+                    s.sleep(key, now + habit.nap * 1000);
+                    *ready = None;
+                } else {
+                    s.requeue_charged(c, key, || (ns, now));
+                    *ready = Some(now);
+                }
+            }
+            if below(50) == 0 {
+                s.shares().set_domain(0, domains[0].0); // learnt again
+            }
+            s.wake_due(c, now, |key| cells[*key as usize].2 = Some(now));
+            cpu[c] = match s.next(c, now) {
+                Some(key) => {
+                    let (d, habit, ready) = &cells[key as usize];
+                    let weight = u64::from(domains[*d].0);
+                    let waited = now - ready.expect("runnable");
+                    let most = s.shares().longest.max(SLICE_NS) * (2 * total / weight + 3);
+                    assert!(
+                        domains[*d].1.len() > 1 || waited <= most,
+                        "cell {key} waited {waited} ns, of at most {most}"
+                    );
+                    let run = (habit.run * SLICE_NS / 10 + below(SLICE_NS / 10)).max(1);
+                    (now + run, run, Some(key))
+                }
+                None => (now + SLICE_NS / 100, 0, None),
+            };
+            let f = s.shares();
+            let (mut least, mut most) = (u64::MAX, 0);
+            for (clock, last) in f.clocks.iter().zip(&mut clocks) {
+                let on = clock.vtime.wrapping_sub(*last);
+                *last = clock.vtime;
+                (least, most) = (least.min(on), most.max(on));
+            }
+            (slow, fast) = (slow + least, fast + most);
+            for (d, (weight, habits)) in domains.iter().enumerate() {
+                let inv = reciprocal((*weight).into());
+                let got = paced(f.domain_charged_ns(d as u32).expect("known"), inv);
+                let slack = paced(f.longest * (cpus as u64 + 2), inv);
+                assert!(
+                    got <= fast + slack,
+                    "domain {d}: {got} of at most {fast} + {slack}"
+                );
+                assert!(
+                    habits.iter().all(|h| h.sleeps > 0) || got + slack >= slow,
+                    "domain {d}: {got} + {slack} of at least {slow}"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+        #[test]
+        fn domains_share_side_by_side(
+            cpus in 1usize..=4,
+            domains in prop::collection::vec(
+                (prop_oneof![Just(100u32), Just(100), 50u32..400], prop::collection::vec(
+                    (0u64..20, prop_oneof![Just(0u64), 0u64..=10], 1u64..30_000)
+                        .prop_map(|(run, sleeps, nap)| Habit { run, sleeps, nap }), 1..4)), 1..10),
+            seed in any::<u64>(),
+        ) {
+            side_by_side(cpus, &domains, 3000, seed);
+        }
+    }
+
+    /// A domain that slept until its CPU's clock went half round, so that it
+    /// seems ahead of it, waits no more than one that owes all it can.
+    #[test]
+    fn a_clock_that_goes_round_delays_nobody() {
+        let mut s = Scheduler::<u32, Fair>::fair(1);
+        for key in 0..2 {
+            s.shares().set_domain(key, 100);
+            s.shares().set_cell(key, key, WHOLE, Vec::new());
+        }
+        s.place(0);
+        assert_eq!(s.next(0, 0), Some(0));
+        s.requeue_charged(0, 0, || (SLICE_NS, SLICE_NS));
+        let f = s.shares();
+        f.clocks[0].vtime += 1 << 63;
+        f.domains[0].account.vtime += 1 << 63;
+        s.place(1);
+        let slices = (2..20).take_while(|&n| {
+            let key = s.next(0, n * SLICE_NS).expect("two runnable");
+            s.requeue_charged(0, key, || (SLICE_NS, (n + 1) * SLICE_NS));
+            key != 1
+        });
+        assert!(slices.count() <= 7);
+    }
+
+    /// A cell that becomes runnable looks at one of its domain's cells there,
+    /// however many are queued.
+    #[test]
+    fn arrivals_do_not_walk_the_queue() {
+        const CELLS: u32 = 2000;
+        let mut s = Scheduler::<u32, Fair>::fair(1);
+        for key in 0..CELLS {
+            s.shares()
+                .set_cell(key, 0, WHOLE / u64::from(1 + key % 3), Vec::new());
+        }
+        s.place(0);
+        LOOKS.set(0);
+        (1..CELLS).for_each(|key| {
+            s.place(key);
+        });
+        assert!(LOOKS.get() <= CELLS as usize, "{} looks", LOOKS.get());
     }
 }
