@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -54,9 +54,9 @@ jobs:
           cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
           run() { RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $1 --vmm qemu-q35 > log.txt 2>&1; r=$?
             echo "RESULT $1: exit $r"; grep -a 'PANIC\|^error\|test result\|PROBE' log.txt | sed "s/^/RESULT $1: /"; }
-          for t in a_cell_beside_long_calls a_cell_beside_long_prints; do
-            git checkout -q HEAD -- kernel/src/tests.rs
-            python3 probe-pick.py "$PWD" smp:$t; for k in 1 2 3; do run ktest; grep -a 'turns beside' log.txt | sed 's/^/RESULT /'; done
+          for t in x; do
+            git checkout -q HEAD -- kernel
+            python3 probe-pick.py "$PWD" snapshots:a_file_read_in_parts; python3 probe-load.py "$PWD"; for k in 1 2; do run ktest; grep -a 'LOAD' log.txt | sed 's/^/RESULT /'; done
           done | tee side.txt
           echo "RESULT CPU:$cpu"
         shell: bash {0}

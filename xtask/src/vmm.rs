@@ -311,9 +311,8 @@ pub enum Bench {
     Laptop { idle_secs: u16, llm_delay_ms: u32 },
     /// `bench=server cells=N secs=S`.
     Server { cells: u16, secs: u16 },
-    /// `bench=compare mib=N`, with `agent=python` if `python` (change
-    /// `add-vm-comparison`).
-    Compare { mib: u16, python: bool },
+    /// `bench=compare mib=N` (change `add-vm-comparison`).
+    Compare { mib: u16 },
 }
 
 impl Bench {
@@ -330,10 +329,7 @@ impl Bench {
                 format!(" bench=laptop secs={idle_secs}{llm}")
             }
             Bench::Server { cells, secs } => format!(" bench=server cells={cells} secs={secs}"),
-            Bench::Compare { mib, python } => format!(
-                " bench=compare mib={mib}{}",
-                if python { " agent=python" } else { "" }
-            ),
+            Bench::Compare { mib } => format!(" bench=compare mib={mib}"),
         }
     }
 }

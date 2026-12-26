@@ -50,9 +50,8 @@ unicodedata unicodedata.c
 zlib zlibmodule.c
 ";
 /// The scripts a CPython cell runs, from `cells/python` to `/app`.
-pub const SCRIPTS: [&str; 8] = [
+pub const SCRIPTS: [&str; 7] = [
     "agent_demo.py",
-    "agent_state.py",
     "alarm_demo.py",
     "agent_loop.py",
     "agent_chat.py",

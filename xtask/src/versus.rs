@@ -101,9 +101,8 @@ pub fn cmd(opts: &Options) -> Result {
     let cells = crate::build_cells()?;
     let guest = Guest::Rhizo(kernel);
     let firecracker_missing = Vmm::Firecracker.unavailable_reason(opts.accel);
-    let mut digests = BTreeMap::new();
     for &mib in &opts.sizes {
-        let digest = match rhizo(opts, &guest, mib, Agent::C) {
+        let digest = match rhizo(opts, &guest, mib) {
             Ok((samples, digest)) => {
                 push(&mut metrics, mib, "rhizo", opts.vmm.id(), samples);
                 Some(digest)
@@ -113,19 +112,16 @@ pub fn cmd(opts: &Options) -> Result {
                 None
             }
         };
-        if let Some(d) = &digest {
-            digests.insert(mib, d.clone());
-        }
         let what = format!("{mib}mib/linux/firecracker");
         if let Some(why) = &firecracker_missing {
             skipped.push((what, why.clone()));
         } else {
             let mut samples = Samples::new();
+            let agent = cells.join("agent_state");
             match firecracker(
                 opts,
                 mib,
-                &Agent::C.initramfs(&cells)?,
-                Agent::C,
+                &agent,
                 digest.as_deref(),
                 &mut samples,
                 &mut skipped,
@@ -150,57 +146,6 @@ pub fn cmd(opts: &Options) -> Result {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-    // The agent in CPython on both sides (design D18), after every row
-    // above, so they are measured as before.
-    let python = Agent::Python.initramfs(&cells);
-    for &mib in &opts.sizes {
-        let what = |side: &str| format!("{mib}mib/python/{side}");
-        let initramfs = match &python {
-            Ok(initramfs) => initramfs,
-            Err(why) => {
-                skipped.push((what("both"), why.clone()));
-                continue;
-            }
-        };
-        let digest = match rhizo(opts, &guest, mib, Agent::Python) {
-            // The C agent's digest at the same size (design D18).
-            Ok((_, digest)) if digests.get(&mib).is_some_and(|c| *c != digest) => {
-                skipped.push((
-                    what("both"),
-                    format!(
-                        "the agent in CPython answered digest {digest}, the C agent {}",
-                        digests[&mib]
-                    ),
-                ));
-                continue;
-            }
-            Ok((samples, digest)) => {
-                push(&mut metrics, mib, "rhizo", opts.vmm.id(), prefixed(samples));
-                Some(digest)
-            }
-            Err(why) => {
-                skipped.push((what(opts.vmm.id()), why));
-                None
-            }
-        };
-        if let Some(why) = &firecracker_missing {
-            skipped.push((what("firecracker"), why.clone()));
-            continue;
-        }
-        let mut samples = Samples::new();
-        match firecracker(
-            opts,
-            mib,
-            initramfs,
-            Agent::Python,
-            digest.as_deref(),
-            &mut samples,
-            &mut skipped,
-        ) {
-            Ok(()) => push(&mut metrics, mib, "linux", "firecracker", prefixed(samples)),
-            Err(why) => skipped.push((what("firecracker"), why)),
-        }
-    }
     let results = crate::bench::results("compare", metrics, skipped);
     let text = serde_json::to_string_pretty(&results.to_json()).expect("serializable");
     std::fs::write(&opts.output, text + "\n")
@@ -215,56 +160,6 @@ pub fn cmd(opts: &Options) -> Result {
         path.display()
     ));
     Ok(())
-}
-
-/// The agent compared: `cells/c/agent_state.c`, or the same protocol and
-/// digests in CPython (`cells/python/agent_state.py`, design D18).
-#[derive(Clone, Copy, PartialEq)]
-enum Agent {
-    C,
-    Python,
-}
-
-impl Agent {
-    /// The Linux guest's initramfs: the C agent as `/init`; or beside it
-    /// the CPython cell's tree (the static CPython, its standard library,
-    /// the scripts in `/app`).
-    fn initramfs(self, cells: &Path) -> Result<Vec<u8>> {
-        let read =
-            |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
-        let agent = read(&cells.join("agent_state"))?;
-        if self == Agent::C {
-            return Ok(refguest::initramfs_with(&agent, &[]));
-        }
-        let root = crate::cpython::root();
-        if !root.join("usr/bin/python3").exists() {
-            return Err("CPython not built (RHIZO_CPYTHON_SRC unset)".into());
-        }
-        let mut files = Vec::new();
-        compare::collect(&root, "", &mut files)?;
-        let entries: Vec<(&str, &[u8])> = files
-            .iter()
-            .map(|(n, d)| (n.as_str(), d.as_slice()))
-            .collect();
-        Ok(refguest::initramfs_with(&agent, &entries))
-    }
-
-    /// What the Linux kernel's command line adds for `mib` MiB: the
-    /// arguments of `/init`, or CPython as the first program instead.
-    fn boot_args(self, mib: u16) -> String {
-        match self {
-            Agent::C => format!("-- {mib}"),
-            Agent::Python => format!("rdinit=/usr/bin/python3 -- /app/agent_state.py {mib}"),
-        }
-    }
-}
-
-/// `samples` under the CPython agent's names (`python.<name>`).
-fn prefixed(samples: Samples) -> Samples {
-    samples
-        .into_iter()
-        .map(|((name, unit), v)| ((format!("python.{name}"), unit), v))
-        .collect()
 }
 
 /// Adds one metric per sampled figure of one side.
@@ -286,7 +181,7 @@ fn push(metrics: &mut Vec<Metric>, mib: u16, guest: &str, vmm: &str, samples: Sa
 /// Rhizo's side: `opts.runs` boots of a `bench-cell` kernel with
 /// `bench=compare mib=N` (design D6, D9); its samples, and the digest the
 /// agent answered.
-fn rhizo(opts: &Options, guest: &Guest, mib: u16, agent: Agent) -> Result<(Samples, String)> {
+fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
     let run = RunOptions {
         stop_at_ready: false,
         timeout: crate::bench::RUN_TIMEOUT,
@@ -300,10 +195,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16, agent: Agent) -> Result<(Sampl
         pin: false,
         clear_buffers: false,
         memory_mib: MEMORY_MIB,
-        bench: Some(Bench::Compare {
-            mib,
-            python: agent == Agent::Python,
-        }),
+        bench: Some(Bench::Compare { mib }),
         shard: None,
         selfcheck: None,
         control: false,
@@ -423,31 +315,27 @@ pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -
 fn firecracker(
     opts: &Options,
     mib: u16,
-    initramfs: &[u8],
-    agent: Agent,
+    agent: &Path,
     digest: Option<&str>,
     samples: &mut Samples,
     skipped: &mut Vec<(String, String)>,
 ) -> Result {
     let binary = tools::firecracker()?;
     let kernel = tools::reference_kernel()?;
+    let agent = std::fs::read(agent).map_err(|e| format!("cannot read the agent: {e}"))?;
     // Sockets and snapshots under /tmp: a socket's path has at most 107 bytes.
     let dir = std::env::temp_dir().join(format!("rhizo-versus-{}-{mib}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let initrd = dir.join("initrd.cpio");
-    std::fs::write(&initrd, initramfs).map_err(|e| e.to_string())?;
+    std::fs::write(&initrd, refguest::initramfs_with(&agent, &[])).map_err(|e| e.to_string())?;
     let config = |dirty: bool| {
         format!(
             "{{\"boot-source\": {{\"kernel_image_path\": {:?}, \"boot_args\": {:?}, \
              \"initrd_path\": {:?}}}, \"drives\": [], \"machine-config\": {{\"vcpu_count\": \
              {CPUS}, \"mem_size_mib\": {MEMORY_MIB}, \"track_dirty_pages\": {dirty}}}}}",
             kernel.display().to_string(),
-            format!(
-                "{} {}",
-                vmm::linux_cmdline(Vmm::Firecracker),
-                agent.boot_args(mib)
-            ),
+            format!("{} -- {mib}", vmm::linux_cmdline(Vmm::Firecracker)),
             initrd.display().to_string()
         )
     };
@@ -842,21 +730,15 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
     }
     rows.push(("boot_us".into(), "Rhizo VM boot (once per machine)".into()));
     let mut out = String::new();
-    let sections = sizes
-        .iter()
-        .map(|&mib| (mib, "", format!("{mib} MiB of state")))
-        .chain(
-            sizes
-                .iter()
-                .map(|&mib| (mib, "python.", format!("CPython agent, {mib} MiB of state"))),
+    for &mib in sizes {
+        out += &format!(
+            "\n### {mib} MiB of state\n\n| Operation | Rhizo | Firecracker | Firecracker / Rhizo |\n\
+             |---|---|---|---|\n"
         );
-    for (mib, prefix, title) in sections {
-        let mut body = String::new();
         for (name, label) in &rows {
-            let name = format!("{prefix}{name}");
             let (r, f) = (
-                find(results, mib, &name, "rhizo"),
-                find(results, mib, &name, "linux"),
+                find(results, mib, name, "rhizo"),
+                find(results, mib, name, "linux"),
             );
             if r.is_none() && f.is_none() {
                 continue;
@@ -875,13 +757,7 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
                 (Some(r), Some(f)) if r.median > 0.0 => format!("{:.1}×", f.median / r.median),
                 _ => "—".into(),
             };
-            body += &format!("| {label} | {} | {} | {ratio} |\n", cell(r), cell(f));
-        }
-        if !body.is_empty() {
-            out += &format!(
-                "\n### {title}\n\n| Operation | Rhizo | Firecracker | Firecracker / Rhizo |\n\
-                 |---|---|---|---|\n{body}"
-            );
+            out += &format!("| {label} | {} | {} | {ratio} |\n", cell(r), cell(f));
         }
     }
     if let Some(runner) = &results.runner {

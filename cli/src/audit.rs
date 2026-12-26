@@ -617,36 +617,8 @@ pub fn end(dir: &Path) -> Place {
 /// what was `read`; and what is read then. A line still being written is
 /// left for the next time. A file that went, or is shorter than what was
 /// read of it, is another log's: it is read from its start.
-pub fn tail(dir: &Path, filter: &Filter, read: Place) -> Result<(Vec<String>, Place), String> {
-    let (found, read) = records(dir, filter, read)?;
-    Ok((found.iter().map(show).collect(), read))
-}
-
-/// What the kernel recorded of the end of `cell` after what was `read`, to
-/// print; waits up to `wait` for it, as the end itself may come first.
-pub fn end_of(dir: &Path, cell: u32, mut read: Place, wait: Duration) -> Option<String> {
-    let filter = Filter {
-        cell: Some(cell),
-        domain: None,
-        kind: Some(Kind::Ended),
-    };
-    let until = Instant::now() + wait;
-    loop {
-        let (found, now) = records(dir, &filter, read).ok()?;
-        if let Some(detail) = found.first().and_then(|v| v.get("detail")?.as_str()) {
-            return Some(crate::shown(detail.as_bytes()));
-        }
-        if Instant::now() >= until {
-            return None;
-        }
-        read = now;
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The records [`tail`] shows.
-fn records(dir: &Path, filter: &Filter, mut read: Place) -> Result<(Vec<Value>, Place), String> {
-    let mut found = Vec::new();
+pub fn tail(dir: &Path, filter: &Filter, mut read: Place) -> Result<(Vec<String>, Place), String> {
+    let mut shown = Vec::new();
     let files = files(dir);
     read.retain(|path, _| files.contains(path));
     for path in files {
@@ -665,13 +637,14 @@ fn records(dir: &Path, filter: &Filter, mut read: Place) -> Result<(Vec<Value>, 
         file.read_to_end(&mut text).map_err(at)?;
         text.truncate(text.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
         *from += text.len() as u64;
-        found.extend(
+        shown.extend(
             text.split(|&b| b == b'\n')
                 .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                .filter(|v| v.get("start").is_none() && filter.keeps(v)),
+                .filter(|v| v.get("start").is_none() && filter.keeps(v))
+                .map(|v| show(&v)),
         );
     }
-    Ok((found, read))
+    Ok((shown, read))
 }
 
 #[cfg(test)]
@@ -954,31 +927,6 @@ mod tests {
         // From there on: what `--follow` prints next.
         let (_, n) = tail(&dir, &Filter::default(), Place::default()).unwrap();
         assert_eq!(tail(&dir, &Filter::default(), n).unwrap().0.len(), 0);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The end of a cell started after `read`: its own, not that of an
-    /// earlier cell of that number, also when the record comes later; as text
-    /// a terminal only prints.
-    #[test]
-    fn the_end_of_a_cell_is_found() {
-        let dir = temp("ends");
-        let mut log = Log::open(&dir, 1).unwrap();
-        let ended = |seq, cell, detail: &[u8]| Record {
-            detail: detail.to_vec(),
-            ..record(seq, Kind::Ended, cell, 0)
-        };
-        log.append(&ended(1, 4, b"Exited(0)")).unwrap();
-        let from = end(&dir);
-        let none = |cell| end_of(&dir, cell, from.clone(), Duration::ZERO);
-        assert_eq!(none(4), None);
-        log.append(&ended(2, 5, b"Fault")).unwrap();
-        assert_eq!(none(4), None);
-        std::thread::scope(|s| {
-            let found = s.spawn(|| end_of(&dir, 4, from.clone(), Duration::from_secs(60)));
-            log.append(&ended(3, 4, b"Fault: \x1b[2J")).unwrap();
-            assert_eq!(found.join().unwrap().unwrap(), r"Fault: \u{1b}[2J");
-        });
         fs::remove_dir_all(&dir).unwrap();
     }
 

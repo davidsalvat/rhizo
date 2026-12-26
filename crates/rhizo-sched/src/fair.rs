@@ -1473,8 +1473,7 @@ mod fair_shares {
         assert_eq!(turns(&mut s, 6), [1, 2, 101, 1, 2, 101], "round robin");
         // Domain 0 holds cells 1 and 2, domain 1 cell 101: by weight, 101
         // runs every other slice.
-        s.set_shares(Some(Fair::new(1)));
-        let fair = s.shares().as_mut().unwrap();
+        let fair = s.shares().insert(Fair::new(1));
         for (key, domain, share) in [(1, 0, WHOLE / 2), (2, 0, WHOLE / 2), (101, 1, WHOLE)] {
             fair.set_domain(domain, DEFAULT_WEIGHT);
             fair.set_cell(key, domain, share, Vec::new());
@@ -1482,7 +1481,7 @@ mod fair_shares {
         let got = turns(&mut s, 40);
         let other = got.iter().filter(|&&k| k == 101).count();
         assert_eq!(other, 20, "{got:?}");
-        s.set_shares(None);
+        *s.shares() = None;
         let got = turns(&mut s, 30);
         assert_eq!(got.iter().filter(|&&k| k == 101).count(), 10, "{got:?}");
     }
@@ -1490,8 +1489,7 @@ mod fair_shares {
     #[test]
     fn requeue_charged_holds_a_subtree_past_its_cap() {
         let mut s = Scheduler::switchable(1);
-        s.set_shares(Some(Fair::new(1)));
-        let fair = s.shares().as_mut().unwrap();
+        let fair = s.shares().insert(Fair::new(1));
         fair.set_domain(0, DEFAULT_WEIGHT);
         fair.set_cap(7, Some(SLICE_NS));
         fair.set_cell(1, 0, WHOLE, alloc::vec![7]);
@@ -1506,7 +1504,7 @@ mod fair_shares {
         assert_eq!(s.runnable(), 0, "held until the period ends");
         assert_eq!(s.next_wake(), Some(PERIOD_NS));
         assert_eq!(s.next(0, PERIOD_NS), Some(1), "back at the next period");
-        s.set_shares(None);
+        *s.shares() = None;
         s.requeue_charged(0, 1, || unreachable!("not asked while round robin"));
         assert_eq!(s.runnable(), 1);
     }
@@ -1517,8 +1515,7 @@ mod fair_shares {
     #[test]
     fn a_held_entry_takes_no_more_cpus() {
         let mut s = Scheduler::switchable(2);
-        s.set_shares(Some(Fair::new(2)));
-        let fair = s.shares().as_mut().unwrap();
+        let fair = s.shares().insert(Fair::new(2));
         fair.set_domain(0, DEFAULT_WEIGHT);
         fair.set_cap(7, Some(SLICE_NS));
         fair.set_cell(1, 0, WHOLE, alloc::vec![7]);

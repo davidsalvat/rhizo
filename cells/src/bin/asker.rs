@@ -1075,36 +1075,6 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
     p
 }
 
-/// For `keep-kernel-endpoint`: suspended, resumed, copied or loaded on the
-/// way. `busy`: 2000 adds of a module that is not there, each answered.
-/// Else an add of `lua`, then `python` and a child each time the host wakes
-/// it, on the endpoint it has open or, if that closed, on the one given.
-fn resumed() -> i32 {
-    let mut k = kernel_now();
-    if rhizo_cells::arg(2).is_some() {
-        for _ in 0..2000 {
-            let e = ask(k, ADD, add(b"missing", b"", b"none").get(), &[]).0;
-            check(e == 13, "one answer, that of its policy");
-        }
-        return 0;
-    }
-    line(b"lua", ask(k, ADD, add(b"lua", b"", b"lua").get(), &[]).0);
-    for round in b'0'..=b'9' {
-        let module = add(b"python", b"3", &[b'm', round]);
-        if !try_send(k, ADD, module.get(), &[]) {
-            print(b"closed\n");
-            k = kernel_now();
-            send(k, ADD, module.get(), &[]);
-        }
-        line(b"add", reply(k).0);
-        let child = program(b"/hello", &[b'c', round]);
-        line(b"spawn", ask(k, SPAWN, child.get(), &[]).0);
-        print(b"ready\n");
-        rhizo_cells::sleep_ns(3_600_000_000_000);
-    }
-    0
-}
-
 /// The memory, the CPU time and the sockets of limits that start at `at`:
 /// what a line says of a request without each, where it is and its length.
 fn lacking(at: usize) -> [(&'static [u8], usize, usize); 3] {
@@ -1760,7 +1730,6 @@ fn main() -> i32 {
             }
             modules()
         }
-        Some(b"resumed") => resumed(),
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),
         Some(b"once") => once(),

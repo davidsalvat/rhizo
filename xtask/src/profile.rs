@@ -50,11 +50,6 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
         "handle_pass_policed_ns",
         "cell.handle_pass_policed",
     ),
-    (
-        "rhizo-chan",
-        "channel_rtt_input_ns",
-        "cell.channel_rtt_input",
-    ),
     ("rhizo-exposure", "check_ns", "cell.exposure_check"),
     ("rhizo-snapshot", "suspend_ns", "cell.suspend"),
     ("rhizo-snapshot", "resume_ns", "cell.resume"),

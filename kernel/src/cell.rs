@@ -69,6 +69,8 @@ mod park;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 mod pause;
 mod publish;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod reading;
 mod sched;
 mod services;
 mod shares;
@@ -77,6 +79,8 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
+#[cfg(feature = "control")]
+pub use transfer::Stream;
 mod tree;
 mod views;
 mod volumes;
@@ -116,8 +120,6 @@ pub use host::*;
 pub use image::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use inbound::{Inbound, Refusal};
-#[cfg(feature = "control")]
-pub use live::Short;
 use live::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use pace::{frame_waits, read_frames};
@@ -125,6 +127,8 @@ pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
 pub use publish::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use reading::{File, Read, Reading, Unread};
 use sched::*;
 #[cfg(feature = "control")]
 pub use services::Captured;
@@ -309,8 +313,6 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         net.set_boot(Counter.cycles());
         let word = |i: usize| u64::from_le_bytes(secret[i..i + 8].try_into().unwrap_or_default());
         net.set_secret([word(0), word(8)]);
-        net.channels_mut()
-            .set_memory(sockets::queue_may_take, crate::memory::release_within);
         crate::wire::init(net, now_ns(), u64::from_le_bytes(seed));
     });
     crate::balloon::init();

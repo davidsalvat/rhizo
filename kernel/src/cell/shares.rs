@@ -376,7 +376,7 @@ impl Host {
             if s.sched.sets().is_some() {
                 s.sched.set_sets(None);
             }
-            s.sched.set_shares(None);
+            *s.sched.shares() = None;
         });
     }
 
@@ -421,7 +421,7 @@ impl Host {
         });
         let nodes = || self.tree.get().iter();
         if nodes().all(even) {
-            self.locked(|s| s.sched.set_shares(None));
+            self.locked(|s| *s.sched.shares() = None);
             return;
         }
         flat.fill(nodes().map(|n| fair::Node {
@@ -439,7 +439,7 @@ impl Host {
         }));
         self.locked(|s| {
             if s.sched.shares().is_none() {
-                s.sched.set_shares(fair);
+                *s.sched.shares() = fair;
             }
             let Some(f) = s.sched.shares() else {
                 return;
@@ -493,14 +493,6 @@ impl Host {
     pub fn charged_ns(&mut self, id: u32) -> Option<u64> {
         let domain = self.domain(id)?;
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
-    }
-
-    /// A question about the CPU time of cell `id`
-    /// ([`count`](rhizo_sched::Scheduler::count); in-kernel tests).
-    #[cfg(feature = "ktest")]
-    pub fn count_cpu(&mut self, id: u32) -> Option<rhizo_sched::Count> {
-        let now = now_ns();
-        self.locked(|s| s.sched.count(id, now))
     }
 
     /// Whether an end left the shares for later (in-kernel tests).

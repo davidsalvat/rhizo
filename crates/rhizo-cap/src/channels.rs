@@ -9,9 +9,7 @@
 //! fails with [`Error::Full`] (`EAGAIN`, or the sender blocks), never
 //! because of anyone's budget. Queues take heap memory only as messages
 //! wait: the reservation is accounting, and the admission of reserved
-//! roots (design D4) keeps that memory for them. A queue whose room no
-//! memory limit counts, its creator's without one or ended, asks the
-//! kernel before it takes more ([`Channels::set_memory`]).
+//! roots (design D4) keeps that memory for them.
 //!
 //! Who may use an endpoint is the grant table's business ([`Grants`]):
 //! here an endpoint is a number, `2 * channel + side`.
@@ -55,77 +53,25 @@ impl Queue {
         self.messages.len() < QUEUE_MESSAGES_MAX as usize
             && self.bytes.len() + len <= QUEUE_BYTES_MAX as usize
     }
-
-    /// Room for one more message of `bytes` bytes and `handles` handles.
-    fn room(&mut self, bytes: usize, handles: usize) -> Result<(), Error> {
-        grow(&mut self.bytes, bytes, QUEUE_BYTES_MAX as usize)?;
-        grow(&mut self.messages, 1, QUEUE_MESSAGES_MAX as usize)?;
-        // Most messages carry no handle: they skip that queue.
-        if handles != 0 {
-            grow(&mut self.handles, handles, QUEUE_HANDLES_MAX)?;
-        }
-        Ok(())
-    }
-
-    /// The bytes [`room`](Self::room) takes: the new buffers whole, as the
-    /// old ones go only once they are copied.
-    #[inline(always)]
-    fn more(&self, bytes: usize, handles: usize) -> u64 {
-        let more = grown(&self.bytes, bytes, QUEUE_BYTES_MAX as usize)
-            + grown(&self.messages, 1, QUEUE_MESSAGES_MAX as usize) * size_of::<Meta>()
-            + grown(&self.handles, handles, QUEUE_HANDLES_MAX) * 4;
-        more as u64
-    }
 }
 
-/// How many items `q` grows to for `n` more, by doubling but never past
-/// `max`; 0 if it has room.
-#[inline(always)]
-fn grown<T>(q: &VecDeque<T>, n: usize, max: usize) -> usize {
-    match q.len() + n <= q.capacity() {
-        true => 0,
-        false => (q.capacity() * 2).max(q.len() + n).min(max),
-    }
-}
-
-/// Room in `q` for `n` more items ([`grown`]), or [`Error::NoMemory`] with
-/// `q` unchanged.
+/// Room in `q` for `n` more items, growing it by doubling but never past
+/// `max` items, or [`Error::NoMemory`] with `q` unchanged.
 fn grow<T>(q: &mut VecDeque<T>, n: usize, max: usize) -> Result<(), Error> {
-    let want = grown(q, n, max);
-    if want == 0 {
+    if q.len() + n <= q.capacity() {
         return Ok(());
     }
+    let want = (q.capacity() * 2).max(q.len() + n).min(max);
     alloc_point()?;
     q.try_reserve_exact(want - q.len())
         .map_err(|_| Error::NoMemory)
 }
 
-/// How queues ask for the memory they grow by: `take` sets that many bytes
-/// aside for the heap to take next, unless others need them, given how many
-/// the queues of the same creator may hold in all, and `done` gives back
-/// what it did not take.
-#[derive(Debug, Clone, Copy)]
-struct Memory {
-    take: fn(u64, u64) -> bool,
-    done: fn(),
-}
-
-/// Part of no channel's state.
-impl PartialEq for Memory {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for Memory {}
-
 /// A channel: its creator, charged its [`ROOM`] ([`HOST`] for the host),
-/// whether its queues ask before they grow (no memory limit counts their
-/// room), the queue of each endpoint, and which endpoints are still open.
+/// the queue of each endpoint, and which endpoints are still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Channel {
     owner: u32,
-    asks: bool,
     queues: [Queue; 2],
     open: [bool; 2],
 }
@@ -161,7 +107,6 @@ pub struct Channels {
     /// cell's channels cost their number, not the table's (change
     /// `index-grants-per-cell`).
     by_owner: Vec<(u32, u32)>,
-    memory: Memory,
 }
 
 impl Default for Channels {
@@ -176,26 +121,6 @@ impl Channels {
             slots: Vec::new(),
             free: NIL,
             by_owner: Vec::new(),
-            memory: Memory {
-                take: |_, _| true,
-                done: || (),
-            },
-        }
-    }
-
-    /// How queues that no memory limit counts ask before they grow: `take`
-    /// says whether they may take that many bytes, those of all the
-    /// channels of their creator holding at most the second number, and sets
-    /// them aside, in one step against other CPUs, until `done`.
-    pub fn set_memory(&mut self, take: fn(u64, u64) -> bool, done: fn()) {
-        self.memory = Memory { take, done };
-    }
-
-    /// Channel `ch`'s room is counted in its creator's memory limit: its
-    /// queues need not ask, whatever other domains took.
-    pub fn counted(&mut self, ch: u32) {
-        if let Some(c) = self.get_mut(ch) {
-            c.asks = false;
         }
     }
 
@@ -226,8 +151,8 @@ impl Channels {
     /// Makes a channel for `by`, both endpoints open and empty, and
     /// returns its number. A cell must have [`ROOM`] free in its memory
     /// budget (it uses `usage(cell)` itself), which the kernel then charges
-    /// to it until the channel ends ([`counted`](Self::counted) if within a
-    /// limit); the host's channels are charged to nobody.
+    /// to it until the channel ends; the host's channels are charged to
+    /// nobody.
     pub fn create(&mut self, tree: &Tree, by: Actor, usage: Usage) -> Result<u32, Error> {
         let owner = match by {
             Actor::Host => HOST,
@@ -241,7 +166,6 @@ impl Channels {
         };
         let channel = Channel {
             owner,
-            asks: owner != HOST,
             queues: Default::default(),
             open: [true; 2],
         };
@@ -272,9 +196,8 @@ impl Channels {
     /// handles `handles` (numbers the kernel gives the handles in flight).
     /// Refused, changing nothing: over [`MESSAGE_MAX`] bytes
     /// ([`Error::TooBig`]) or [`MESSAGE_HANDLES_MAX`] handles
-    /// ([`Error::TooManyRefs`]), to a closed peer ([`Error::Pipe`]), into
-    /// a peer's queue that cannot take it ([`Error::Full`]), or one that has
-    /// to grow and may not ([`Error::NoMemory`]).
+    /// ([`Error::TooManyRefs`]), to a closed peer ([`Error::Pipe`]), or
+    /// into a peer's queue that cannot take it ([`Error::Full`]).
     pub fn send(&mut self, end: u32, bytes: &[u8], handles: &[u32]) -> Result<(), Error> {
         let c = self.get_mut(end >> 1).ok_or(Error::NotFound)?;
         let side = (end & 1) as usize;
@@ -290,12 +213,15 @@ impl Channels {
         if !c.open[side ^ 1] {
             return Err(Error::Pipe);
         }
-        let mut q = &mut c.queues[side ^ 1];
+        let q = &mut c.queues[side ^ 1];
         if !q.fits(bytes.len()) {
             return Err(Error::Full);
         }
-        if q.more(bytes.len(), handles.len()) != 0 {
-            q = self.make_room(end ^ 1, bytes.len(), handles.len())?;
+        grow(&mut q.bytes, bytes.len(), QUEUE_BYTES_MAX as usize)?;
+        grow(&mut q.messages, 1, QUEUE_MESSAGES_MAX as usize)?;
+        // Most messages carry no handle: they skip that queue.
+        if !handles.is_empty() {
+            grow(&mut q.handles, handles.len(), QUEUE_HANDLES_MAX)?;
         }
         // Nothing fails from here.
         q.bytes.extend(bytes);
@@ -307,28 +233,6 @@ impl Channels {
             handles: handles.len() as u32,
         });
         Ok(())
-    }
-
-    /// Room in the queue of endpoint `end` for a message of `bytes` bytes and
-    /// `handles` handles, asked for if no memory limit counts it; that queue.
-    #[cold]
-    #[inline(never)]
-    fn make_room(&mut self, end: u32, bytes: usize, handles: usize) -> Result<&mut Queue, Error> {
-        let memory = self.memory;
-        let c = self.get(end >> 1).ok_or(Error::NotFound)?;
-        let more = c.queues[(end & 1) as usize].more(bytes, handles);
-        let (asks, owner) = (c.asks, c.owner);
-        let holds = u64::from(self.owned(owner)) * ROOM;
-        if asks && !(memory.take)(more, holds) {
-            return Err(Error::NoMemory);
-        }
-        let c = self.get_mut(end >> 1).ok_or(Error::NotFound)?;
-        let q = &mut c.queues[(end & 1) as usize];
-        let room = q.room(bytes, handles);
-        if asks {
-            (memory.done)();
-        }
-        room.map(|()| q)
     }
 
     /// Receives the oldest message queued on endpoint `end`: as much of it
@@ -462,8 +366,6 @@ impl Channels {
             put(&mut self.by_owner, (new, ch));
             if let Some(c) = self.get_mut(ch) {
                 c.owner = new;
-                // Its creator ended, and its limit with it.
-                c.asks |= new == HOST;
             }
         }
     }

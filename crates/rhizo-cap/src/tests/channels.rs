@@ -6,7 +6,6 @@ use crate::limits::{MESSAGE_HANDLES_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MES
 use crate::*;
 use proptest::prelude::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const H: usize = MESSAGE_HANDLES_MAX as usize;
 
@@ -159,56 +158,6 @@ fn channels_reserve_room_at_creation() {
     assert_eq!(made, 2);
     assert_eq!(ch.create(&t, Actor::Cell(9), &none), Err(Error::NotFound));
     assert!(ROOM >= 2 * u64::from(QUEUE_BYTES_MAX));
-}
-
-/// Bytes a channel's queues may still take in the test below, and what they
-/// were given.
-static LEFT: AtomicU64 = AtomicU64::new(0);
-static GIVEN: AtomicU64 = AtomicU64::new(0);
-
-/// A queue asks before it grows, and only then; refused, the message is not
-/// sent and nothing changes. A channel counted in its creator's limit asks
-/// nothing until its creator ended, and one of the host's nothing at all.
-#[test]
-fn queues_ask_before_they_grow() {
-    fn take(bytes: u64, holds: u64) -> bool {
-        assert!(holds >= ROOM && holds.is_multiple_of(ROOM));
-        let left = LEFT.load(Relaxed).checked_sub(bytes);
-        if let Some(left) = left {
-            LEFT.store(left, Relaxed);
-            GIVEN.fetch_add(1, Relaxed);
-        }
-        left.is_some()
-    }
-    let mut t = Tree::new();
-    t.add_root(1, spec(limits(8 * ROOM, 4)), 0).unwrap();
-    let mut ch = Channels::new();
-    ch.set_memory(take, || ());
-    let [asks, counted] = [0; 2].map(|_| ch.create(&t, Actor::Cell(1), &none).unwrap());
-    let host = ch.create(&t, Actor::Host, &none).unwrap();
-    ch.counted(counted);
-    let before = ch.clone();
-    assert_eq!(ch.send(2 * asks, b"first", &[7]), Err(Error::NoMemory));
-    assert_eq!(ch, before, "refused, nothing changed");
-    for free in [counted, host] {
-        assert_eq!(ch.send(2 * free, b"first", &[7]), Ok(()));
-    }
-    // Room for one message: a second of the same size needs none.
-    LEFT.store(4096, Relaxed);
-    let mut hs = [0; H];
-    for _ in 0..3 {
-        assert_eq!(ch.send(2 * asks, b"first", &[7]), Ok(()));
-        let got = ch.recv(2 * asks + 1, &mut [0; 8], &mut hs).unwrap();
-        assert_eq!(got, Recv::Message { len: 5, handles: 1 });
-    }
-    assert_eq!(GIVEN.load(Relaxed), 1, "asked once");
-    // Its creator resumed under another number, then ended.
-    LEFT.store(0, Relaxed);
-    let big = [0; 4096];
-    ch.rekey(1, 2);
-    assert_eq!(ch.send(2 * counted, &big, &[]), Ok(()));
-    ch.rekey(2, HOST);
-    assert_eq!(ch.send(2 * counted, &[0; 9000], &[]), Err(Error::NoMemory));
 }
 
 #[derive(Debug, Clone)]

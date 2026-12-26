@@ -1122,17 +1122,16 @@ impl Host {
         let mut woken = false;
         for id in holders {
             let looked = self.locked(|s| {
-                // Not looked for while it runs: that walks every queue and
-                // sleeper.
+                if let Some(live) = s.sched.find_mut(id) {
+                    return !live.cell.threads.is_runnable() & live.disk_answered();
+                }
                 if running_on(s, id) != 0 {
                     // Under the host's lock: before the cell is filed.
                     ANSWERED.with(|cells| cells.insert(id));
                     ANY_ANSWERED.store(true, Ordering::Relaxed);
                     s.nudged.insert(id);
-                    return false;
                 }
-                let live = s.sched.find_mut(id);
-                live.is_some_and(|l| !l.cell.threads.is_runnable() & l.disk_answered())
+                false
             });
             if looked {
                 self.rouse(id);

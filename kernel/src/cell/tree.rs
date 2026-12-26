@@ -814,11 +814,8 @@ impl Host {
                         ending: Ending::Killed,
                         output: Vec::new(),
                         lost: 0,
-                        short: None,
                         cpu_ns: 0,
-                        #[cfg(feature = "ktest")]
                         cpus: 0,
-                        #[cfg(feature = "ktest")]
                         peak: 0,
                         aside: 0,
                     });
@@ -958,7 +955,7 @@ impl Host {
             apply(&mut live.cell);
             let q = live.cell.quota;
             let limited = |frames: u64| frames < Quota::NONE.frames();
-            if let Some(lazy) = &mut live.demand.lazy
+            if let Some(lazy) = &live.demand.lazy
                 && limited(q.frames()) != limited(live.frames.limit())
             {
                 // Its first limit counts the pages not restored yet.
@@ -1472,11 +1469,8 @@ impl Host {
                 ending: Ending::Killed,
                 output: Vec::new(),
                 lost: 0,
-                short: None,
                 cpu_ns: 0,
-                #[cfg(feature = "ktest")]
                 cpus: 0,
-                #[cfg(feature = "ktest")]
                 peak: 0,
                 aside: 0,
             });

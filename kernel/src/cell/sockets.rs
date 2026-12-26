@@ -16,20 +16,6 @@ pub(super) static NET: Global<Net> = Global::new(Net::new());
 /// when it holds no socket.
 static POLICIES: AtomicBool = AtomicBool::new(false);
 
-/// What a channel's queue takes to grow is set aside for it, its creator's
-/// channels holding at most `holds` bytes (`rhizo_cap::Channels::set_memory`).
-pub(super) fn queue_may_take(bytes: u64, holds: u64) -> bool {
-    #[cfg(feature = "ktest")]
-    if REFUSED_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
-        return false;
-    }
-    memory::set_aside_within(|| image::set_aside(bytes, 0, holds.div_ceil(FRAME_SIZE)))
-}
-
-/// The how many-th ask of [`queue_may_take`] from now is refused.
-#[cfg(feature = "ktest")]
-pub static REFUSED_IN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
-
 impl Host {
     /// Sets the egress policy of cell `id` (and, narrowed with it, of its
     /// descendants), as the host (design D7 of `add-cell-hierarchy`): a

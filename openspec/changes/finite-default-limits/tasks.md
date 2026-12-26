@@ -33,13 +33,12 @@
   it is set aside at once, so a cell without a limit that holds more than
   three quarters of what was free could take no page while a load runs, and a
   page fault would end it. Verify that such a cell goes on through a load.
-- [x] 2.2 The audit record of a cell ended for want of memory gives the
+- [ ] 2.2 The audit record of a cell ended for want of memory gives the
   reason, through the screen filter and to host readers only, and `rhizo
   run` prints it with `--mem` (D6). Verify in the `control`
   step, for the rule and for a full machine.
-- [x] 3.1 The demo, `docs/demo.md`, the README's commands and the `control`,
+- [ ] 3.1 The demo, `docs/demo.md`, the README's commands and the `control`,
   `ktest-node` and `ktest-packages` programs run with the rule on (D11). Name
   in the pull request any that had to change.
-- [x] 3.2 No gated count worse than the gate allows (D9). Verify with
-  `cargo xtask bench --icount-only` on both architectures; the joined run in CI
-  gates them.
+- [ ] 3.2 No gated count worse than the gate allows (D9). Verify with the
+  instruction counts of CI.

@@ -482,8 +482,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: K
     drop_ignored(cell, cx, tid);
     // Between two pieces of a call only what ends the cell comes (design D2
     // of `bound-long-calls`).
-    let current = cell.threads.current();
-    if current.done & Thread::CUT != 0 || current.wait == Wait::Cut {
+    if cell.threads.current().done & Thread::CUT != 0 {
         let ends = cell.signals.as_deref().and_then(|s| s.fatal(tid));
         return ends.map_or(Delivered::Nothing, Delivered::Ends);
     }
@@ -1703,40 +1702,6 @@ mod tests {
         assert_eq!(waiting(&w, me), (Wait::Ready, LONG as i64, pc + 4));
     }
 
-    /// The same for a write to the console, which has a count; with one
-    /// thread too, whose calls otherwise look at nothing first.
-    #[test]
-    fn signals_wait_for_the_end_of_a_cut_write() {
-        const LEN: u64 = 3 * 4096 + 5;
-        for alone in [false, true] {
-            let (mut w, me, other) = long_call(SIGUSR1);
-            if alone {
-                assert!(w.cell.threads.make_current(other));
-                assert!(w.cell.threads.exit_current().is_some());
-            }
-            let piece = |w: &mut World| {
-                w.cell.regs_mut().pc += 4;
-                w.call(64, &[1, BUFFER, LEN])
-            };
-            assert_eq!(piece(&mut w).1, Outcome::Yield);
-            if alone {
-                notify(&mut w, SIGUSR1);
-            } else {
-                send(&mut w, other, me, SIGUSR1);
-            }
-            assert!(w.cell.threads.make_current(me));
-            assert_eq!(w.deliver(), Delivered::Nothing);
-            let regs = *w.cell.regs();
-            assert_eq!(piece(&mut w).1, Outcome::Yield);
-            assert_eq!(w.cell.regs().pc, regs.pc);
-            assert_eq!(w.deliver(), Delivered::Nothing);
-            assert_eq!(piece(&mut w).1, Outcome::Yield);
-            assert_eq!(piece(&mut w), (LEN as i64, Outcome::Signal));
-            assert_eq!(w.deliver(), Delivered::Handler);
-            assert_eq!(w.services.console.bytes().len() as u64, LEN);
-        }
-    }
-
     #[test]
     fn signals_that_end_the_cell_come_between_two_pieces() {
         const SIGTERM: u8 = 15;
@@ -1762,30 +1727,6 @@ mod tests {
         assert_eq!(waiting(&w, me), (Wait::Ready, BUFFER as i64, pc));
         w.services.wanted = false;
         assert_eq!(piece(&mut w).0, LONG as i64);
-    }
-
-    /// A `munmap` cut half way: a signal for its thread waits for its end,
-    /// also when the kernel goes on with it and not the thread.
-    #[test]
-    fn signals_and_a_cut_unmapping() {
-        const RANGE: u64 = 0x4000_0000;
-        let unmap = |w: &mut World| {
-            w.cell.regs_mut().pc += 4;
-            w.call(215, &[RANGE, 6 << 20])
-        };
-        let (mut w, me, _) = long_call(SIGUSR1);
-        w.map(RANGE, 6 << 20, PageFlags::USER | PageFlags::NO_EXECUTE);
-        assert_eq!(unmap(&mut w).1, Outcome::Yield);
-        assert_eq!(w.cell.threads.open, me);
-        // Not from a thread of the cell, which would wait: from the host.
-        let signals = w.cell.signals.as_deref_mut().unwrap();
-        assert!(signals.post(SIGUSR1, me, Info::default()).is_ok());
-        assert_eq!(w.deliver(), Delivered::Nothing);
-        w.abi.go_on(&mut w.cell);
-        assert_eq!(w.call(215, &[RANGE, 6 << 20]).1, Outcome::Yield);
-        assert_eq!(w.deliver(), Delivered::Nothing);
-        assert_eq!(unmap(&mut w), (0, Outcome::Signal));
-        assert_eq!(w.deliver(), Delivered::Handler);
     }
 
     /// A count that no call left, as a forged snapshot has it, moves no

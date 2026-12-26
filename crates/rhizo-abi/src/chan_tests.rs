@@ -659,40 +659,6 @@ fn channels_refuse_a_proxy_past_the_ceiling() {
     assert_eq!(w.read_msg(y, 8), Err(-EAGAIN), "nothing sent");
 }
 
-/// A message whose queue may not grow fails with `ENOMEM` and moves nothing:
-/// the sender keeps the handle it carried, with its rights, no grant is
-/// made, and the peer reads nothing.
-#[test]
-fn a_message_refused_memory_moves_nothing() {
-    let mut c = Cells::roots(&[Egress::None, Egress::None]);
-    let k = c.kernel();
-    k.net.channels_mut().set_memory(|_, _| false, || ());
-    let made = k
-        .net
-        .channels_mut()
-        .create(&k.tree, Actor::Cell(5), &|_| Limits::ZERO);
-    let [c0, c1] = rhizo_cap::Channels::endpoints(made.unwrap());
-    let [t0, t1] = c.channel();
-    c.grant(0, c0, ALL, "carry");
-    c.grant(1, c1, ALL, "carry");
-    c.grant(0, t0, TALK, "tool");
-    c.grant(1, t1, TALK, "tool");
-    let w = c.on(0);
-    let carry = w.open_chan("carry", 2);
-    let tool = w.open_chan("tool", 2);
-    let before = [c.held(0), c.held(1)];
-    let open = c.kernel().net.open();
-    let w = c.on(0);
-    assert_eq!(w.write_msg(carry, b"plain"), -ENOMEM);
-    assert_eq!(w.send_fds(carry, b"x", &[tool]), -ENOMEM);
-    assert_eq!([c.held(0), c.held(1)], before, "no grant made");
-    assert_eq!(c.kernel().net.open(), open, "no socket made");
-    assert_eq!(c.on(0).write_msg(tool, b"still"), 5, "its handle works");
-    let w = c.on(1);
-    let y = w.open_chan("carry", 2 | O_NONBLOCK);
-    assert_eq!(w.read_msg(y, 8), Err(-EAGAIN), "nothing sent");
-}
-
 /// A handle sent to one holder of an endpoint and taken by another holder
 /// of it becomes the taker's.
 #[test]

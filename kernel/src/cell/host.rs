@@ -15,19 +15,13 @@ pub struct Finished {
         allow(dead_code, reason = "used by the control kernel")
     )]
     pub lost: u64,
-    /// Why, if it ended for want of memory.
-    #[cfg_attr(
-        not(any(feature = "ktest", feature = "control")),
-        allow(dead_code, reason = "used by the control kernel")
-    )]
-    pub short: Option<Short>,
     /// The CPU time it used, while it had a quota on it.
     pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
-    #[cfg(feature = "ktest")]
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
     pub cpus: u32,
     /// Most CPUs that ran its threads at the same time.
-    #[cfg(feature = "ktest")]
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
     pub peak: u32,
     /// The frames its limit and module budget still set aside, until its end
     /// is applied to the tree: never more than the machine has.
@@ -35,7 +29,6 @@ pub struct Finished {
 }
 
 /// Moved as eight registers' worth: larger, every move is a call.
-#[cfg(not(feature = "ktest"))]
 const _: () = assert!(size_of::<Finished>() <= 64);
 
 /// The end of a cell, to be applied to the tree ([`Host::settle`]).
@@ -570,7 +563,6 @@ impl Host {
             peak: 1,
             hold: false,
             parked: None,
-            short: None,
         })
     }
 
@@ -896,10 +888,7 @@ impl Host {
     /// Ends `live`, taken out of the scheduler, and keeps what remains of
     /// it.
     pub(super) fn end(&mut self, live: Box<Live>, ending: Ending) {
-        self.locked(|s| {
-            s.nudged.remove(&live.cell.id);
-            s.sched.uncount(live.cell.id);
-        });
+        self.locked(|s| s.nudged.remove(&live.cell.id));
         let (finished, tag) = end(live, ending);
         if tag != 0 {
             self.locked(|s| s.tags.free(tag));

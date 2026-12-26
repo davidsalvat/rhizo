@@ -2150,11 +2150,11 @@ impl Host {
             let made = self.with_handles(|net, tree, grants| {
                 let ch = super::held::new_channel(net, tree, id, frames)?;
                 let [e0, e1] = rhizo_cap::Channels::endpoints(ch);
-                if !super::held::queue(net, e1, &r.turns)
-                    || !super::held::queue(net, e0, &r.answers)
-                {
-                    net.drop_channel(ch);
-                    return None;
+                for t in &r.turns {
+                    let _ = net.channels_mut().send(e0, t, &[]);
+                }
+                for a in &r.answers {
+                    let _ = net.channels_mut().send(e1, a, &[]);
                 }
                 let rights = Rights::SEND | Rights::RECEIVE;
                 let ask = Ask {

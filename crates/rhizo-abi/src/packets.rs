@@ -604,7 +604,6 @@ fn connect_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
     if !cx.store(rhizo_cap::ROOM) {
         return Err(-ENOMEM);
     }
-    let limited = cx.limit_left().is_some();
     let mut created = false;
     let made = (|| {
         let hs = cx.net.handles().ok_or(-EACCES)?;
@@ -616,9 +615,6 @@ fn connect_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
             .map_err(channel_err)?;
         // From here the channel's end gives its room back.
         created = true;
-        if limited {
-            hs.net.channels_mut().counted(ch);
-        }
         let (mine, theirs) = match hs
             .grants
             .open_channel(hs.tree, hs.net.channels(), cell, g, ch)
@@ -677,7 +673,6 @@ fn open_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, 
     if !cx.store(rhizo_cap::ROOM) {
         return Err(-ENOMEM);
     }
-    let limited = cx.limit_left().is_some();
     let mut created = false;
     let made = (|| {
         let hs = cx.net.handles().ok_or(-EACCES)?;
@@ -689,9 +684,6 @@ fn open_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, 
             .map_err(channel_err)?;
         // From here the channel's end gives its room back.
         created = true;
-        if limited {
-            hs.net.channels_mut().counted(ch);
-        }
         let [e0, e1] = rhizo_cap::Channels::endpoints(ch);
         let ask = Ask {
             rights,
@@ -757,7 +749,6 @@ fn open_session<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M,
     if !cx.store(rhizo_cap::ROOM) {
         return Err(-ENOMEM);
     }
-    let limited = cx.limit_left().is_some();
     let mut created = false;
     let made = (|| {
         let hs = cx.net.handles().ok_or(-EACCES)?;
@@ -776,9 +767,6 @@ fn open_session<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M,
             .map_err(channel_err)?;
         // From here the channel's end gives its room back.
         created = true;
-        if limited {
-            hs.net.channels_mut().counted(ch);
-        }
         let [e0, e1] = rhizo_cap::Channels::endpoints(ch);
         let rights = Rights::SEND | Rights::RECEIVE;
         let ask = Ask {

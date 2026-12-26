@@ -225,27 +225,24 @@ pub(super) fn take_input(live: &mut Live) {
     });
 }
 
-/// Gives every cell of the scheduler that input waits for that input (task
-/// 2.5), before the cells woken by socket changes are woken (a sender's
-/// message wakes its cell): under the host's lock, then the sockets', as
+/// Gives every cell of `sched` that input waits for that input (task 2.5),
+/// before the cells woken by socket changes are woken (a sender's message
+/// wakes its cell): under the host's lock, then the sockets', as
 /// [`wake_woken`] takes them. A cell running now is nudged instead, and
 /// takes its input when it is next filed or taken ([`take_input`]).
 #[inline(always)]
-pub(super) fn deliver_waiting(s: &mut Shared, net: &mut Net) {
+pub(super) fn deliver_waiting(sched: &mut Scheduler<Box<Live>, Option<Fair>>, net: &mut Net) {
     if net.has_input() {
-        deliver_all(s, net);
+        deliver_all(sched, net);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn deliver_all(s: &mut Shared, net: &mut Net) {
+fn deliver_all(sched: &mut Scheduler<Box<Live>, Option<Fair>>, net: &mut Net) {
     let ids = net.input_cells().to_vec();
     for id in ids {
-        // Not looked for while it runs: that walks every queue and sleeper.
-        if running_on(s, id) == 0
-            && let Some(live) = s.sched.find_mut(id)
-        {
+        if let Some(live) = sched.find_mut(id) {
             rhizo_abi::deliver_input(net, id, &mut live.fs);
         }
     }

@@ -168,24 +168,22 @@ Several agents work at once; these rules keep merges cheap.
   does the tasks of its lane in order. Tasks that touch the same files go in
   one pull request when it stays reviewable (some 600 changed lines without
   tests); a design with no open question goes with its first code.
-- **Push early.** A draft is pushed as soon as it builds for both
-  architectures and its own new test passes; its body says what is not done.
-  GitHub runs the suites, not the shared machine. An agent does not wait for
-  the result or the review: it goes on with its lane on top of its own
-  branch. A finding that is no security hole nor a way to stop the kernel
-  becomes an issue, not work.
-- **Tried joined, before the review.** The coordinator joins the drafts that
-  merge cleanly in a branch `train-<name>` with a draft pull request of its
-  own, which runs every job once, while they are still being reviewed. What
-  fails goes back to its agent; the others are tried again without it.
-- **Merged only when reviewed and green.** Main then has exactly the tree
-  that was tested. The review is as deep as the risk: whole for memory,
-  isolation, permissions and the kernel's entry, exit and switch paths; the
-  tests and the interfaces for the rest.
-- **A failure of another change's test holds nobody twice.** It gets an
-  issue and an owner, and the job one re-run.
-- **Measured weekly.** Merges a day, and hours from the first push to the
-  merge. Runs that fail are the price of trying early.
+- **Finish before starting.** At most six code pull requests are open. An
+  agent whose work cannot merge yet stops, with its work committed. A
+  finding that is no security hole nor a way to stop the kernel becomes an
+  issue, not work.
+- **Push once.** A pull request stays a draft and is pushed when it is
+  finished and checked locally (`cargo xtask check`, the in-kernel tests it
+  touches, its counts). A draft runs the quick checks only.
+- **Tested joined.** The coordinator joins the reviewed pull requests on
+  main in a branch `train-<name>` with a draft pull request of its own, which
+  runs every job once, and merges each when it is green and main then has
+  exactly the tree that was tested. A train that fails drops the pull
+  request at fault and runs again. A risky kernel change goes in a train of
+  its own.
+- **Measured weekly.** The share of runner minutes in cancelled and failed
+  runs stays under 20% (45% on 26 December 2026); above it, the cause is
+  fixed before new work starts.
 - **Merge main only when GitHub reports a conflict**, not to keep a branch
   fresh: every merge restarts CI.
 - **The coordinator merges in order** and re-runs CI only for pull requests

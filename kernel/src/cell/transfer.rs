@@ -77,83 +77,6 @@ impl Host {
         }
     }
 
-    /// Sends `bytes` to `port` at `ip` over TCP through the network card,
-    /// and returns once the host has them all and closed its end (design
-    /// D2 of `snapshots-on-disk`: how a snapshot file leaves the kernel).
-    /// An error says at most how many of them left: those the connection
-    /// took.
-    #[cfg_attr(
-        not(feature = "control"),
-        allow(dead_code, reason = "used by the control kernel")
-    )]
-    pub fn send_bytes(
-        &mut self,
-        ip: [u8; 4],
-        port: u16,
-        token: u64,
-        bytes: &[u8],
-    ) -> Result<(), (Transfer, usize)> {
-        let mut sent = 0;
-        let mut shut = false;
-        let result = self.stream(ip, port, &token.to_le_bytes(), |net, h| {
-            if sent < bytes.len() {
-                return match net.send(h, &bytes[sent..], None) {
-                    Ok(n) => {
-                        sent += n;
-                        Ok(Some(n))
-                    }
-                    Err(rhizo_net::Error::Again) => Ok(Some(0)),
-                    Err(e) => Err(Transfer::Net(e)),
-                };
-            }
-            if !shut {
-                shut = true;
-                net.shutdown(h, rhizo_net::Shutdown::Write)
-                    .map_err(Transfer::Net)?;
-                return Ok(Some(TRANSFER_STEP)); // as long again to end
-            }
-            // Done when the host, having read everything, closes.
-            match net.recv(h, 1, false, &mut |_| true) {
-                Ok(r) if r.len == 0 => Ok(None),
-                Ok(_) | Err(rhizo_net::Error::Again) => Ok(Some(0)),
-                Err(e) => Err(Transfer::Net(e)),
-            }
-        });
-        result.map_err(|e| (e, sent))
-    }
-
-    /// Receives `size` bytes from `port` at `ip` over TCP through the
-    /// network card (design D2 of `snapshots-on-disk`: how a snapshot file
-    /// enters the kernel), into `out`, which has room for them.
-    #[cfg_attr(
-        not(feature = "control"),
-        allow(dead_code, reason = "used by the control kernel")
-    )]
-    pub fn fetch_bytes(
-        &mut self,
-        ip: [u8; 4],
-        port: u16,
-        token: u64,
-        size: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<(), Transfer> {
-        self.stream(ip, port, &token.to_le_bytes(), |net, h| {
-            if out.len() == size {
-                return Ok(None);
-            }
-            let left = size - out.len();
-            match net.recv(h, left, false, &mut |b| {
-                out.extend_from_slice(b);
-                true
-            }) {
-                Ok(r) if r.len == 0 => Err(Transfer::Short),
-                Ok(r) => Ok(Some(r.len)),
-                Err(rhizo_net::Error::Again) => Ok(Some(0)),
-                Err(e) => Err(Transfer::Net(e)),
-            }
-        })
-    }
-
     /// Sends `request` to `port` at `ip` over TCP through the network
     /// card, closes its sending side, and returns what comes back until
     /// the other end closes (the in-kernel tests' plain HTTP requests to
@@ -165,87 +88,292 @@ impl Host {
         port: u16,
         request: &[u8],
     ) -> Result<Vec<u8>, Transfer> {
-        let (mut out, mut shut) = (Vec::new(), false);
-        self.stream(ip, port, request, |net, h| {
-            if !shut {
-                shut = true;
-                net.shutdown(h, rhizo_net::Shutdown::Write)
-                    .map_err(Transfer::Net)?;
+        let way = Way::Ask {
+            shut: false,
+            answer: Vec::new(),
+        };
+        let mut stream = Stream::open(ip, port, request.to_vec(), way)?;
+        loop {
+            if let Some(end) = self.part(&mut stream, u64::MAX) {
+                return end.map(|()| stream.bytes());
             }
-            match net.recv(h, 4096, false, &mut |b| {
-                out.extend_from_slice(b);
-                true
-            }) {
-                Ok(r) if r.len == 0 => Ok(None),
-                Ok(r) => Ok(Some(r.len)),
-                Err(rhizo_net::Error::Again) => Ok(Some(0)),
-                Err(e) => Err(Transfer::Net(e)),
-            }
-        })?;
-        Ok(out)
+        }
     }
 
-    /// Connects to `port` at `ip`, sends `token` (a request's, which the
-    /// host checks before it sends or keeps a byte), and polls the card and
-    /// `step` until
-    /// `step` says the transfer is done (`None`), fails, or moves fewer
-    /// than [`TRANSFER_STEP`] bytes in [`TRANSFER_STALL_NS`]; the socket is
-    /// released either way. `step` says how many bytes it moved.
-    fn stream(
-        &mut self,
+    /// Moves `stream` until it is done, fails, or `until_ns` passes (one
+    /// turn at least); returns `None` while it goes on, else its end. Its
+    /// socket is released at its end; one let go before is
+    /// [`cut`](Self::cut).
+    pub fn part(&mut self, stream: &mut Stream, until_ns: u64) -> Option<Result<(), Transfer>> {
+        let end = loop {
+            let now = now_ns();
+            match self.turn(stream, now) {
+                Ok(true) => break Ok(()),
+                Ok(false) if now >= until_ns => return None,
+                Ok(false) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        with_net(|net| net.release(stream.socket));
+        Some(end)
+    }
+
+    /// One turn of `stream`: the card polled, then the connection, the
+    /// token or its bytes moved. Returns whether it is done; fails once
+    /// fewer than [`TRANSFER_STEP`] bytes moved in [`TRANSFER_STALL_NS`].
+    fn turn(&mut self, stream: &mut Stream, now: u64) -> Result<bool, Transfer> {
+        use rhizo_net::Error;
+        if now - stream.last > TRANSFER_STALL_NS {
+            return Err(Transfer::Stalled);
+        }
+        self.wire_due = 0;
+        self.poll_wire(now);
+        let h = stream.socket;
+        let moved = with_net(|net| {
+            if !stream.connected {
+                return match net.connect(h, &stream.to) {
+                    Ok(()) => {
+                        stream.connected = true;
+                        Ok(Some(TRANSFER_STEP))
+                    }
+                    Err(Error::InProgress | Error::Again) => Ok(Some(0)),
+                    Err(e) => Err(Transfer::Net(e)),
+                };
+            }
+            if stream.told < stream.token.len() {
+                return match net.send(h, &stream.token[stream.told..], None) {
+                    Ok(n) => {
+                        stream.told += n;
+                        Ok(Some(n))
+                    }
+                    Err(Error::Again) => Ok(Some(0)),
+                    Err(e) => Err(Transfer::Net(e)),
+                };
+            }
+            stream.way.step(net, h)
+        })?;
+        let Some(n) = moved else {
+            return Ok(true);
+        };
+        if n == 0 {
+            core::hint::spin_loop();
+        }
+        stream.moving += n;
+        if stream.moving >= TRANSFER_STEP {
+            (stream.last, stream.moving) = (now, 0);
+        }
+        Ok(false)
+    }
+}
+
+/// A transfer between the host and the kernel through the network card,
+/// moved in parts ([`Host::part`]).
+pub struct Stream {
+    socket: rhizo_net::Handle,
+    to: rhizo_net::Addr,
+    /// Sent first; how much of it went.
+    token: Vec<u8>,
+    told: usize,
+    connected: bool,
+    /// When [`TRANSFER_STEP`] bytes last moved, and those moved since.
+    last: u64,
+    moving: usize,
+    way: Way,
+}
+
+impl Stream {
+    /// Opens a transfer that sends `bytes` to `port` at `ip` over TCP
+    /// through the network card (design D2 of `snapshots-on-disk`: how a
+    /// snapshot file leaves the kernel), after `token`. It moves in parts
+    /// ([`part`](Self::part), task 2.2 of `speed-up-snapshot-transfers`)
+    /// and is done once the host has every byte and closed its end.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn sending(ip: [u8; 4], port: u16, token: u64, bytes: Vec<u8>) -> Result<Self, Transfer> {
+        let way = Way::Out {
+            bytes,
+            sent: 0,
+            shut: false,
+        };
+        Self::open(ip, port, token.to_le_bytes().to_vec(), way)
+    }
+
+    /// Opens a transfer that receives `size` bytes from `port` at `ip`
+    /// over TCP through the network card (design D2 of
+    /// `snapshots-on-disk`: how a snapshot file enters the kernel), after
+    /// `token`, into `out`, which has room for them; it moves as a send's.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn fetching(
         ip: [u8; 4],
         port: u16,
-        token: &[u8],
-        mut step: impl FnMut(&mut Net, rhizo_net::Handle) -> Result<Option<usize>, Transfer>,
-    ) -> Result<(), Transfer> {
-        use rhizo_net::{Addr, Error, Family, Type};
-        let h = with_net(|net| net.socket(Family::Inet, Type::Stream)).map_err(Transfer::Net)?;
-        let to = Addr::Inet { ip, port };
-        let (mut connected, mut last) = (false, now_ns());
-        let (mut told, mut moving) = (0, 0);
-        let result = loop {
-            let now = now_ns();
-            if now - last > TRANSFER_STALL_NS {
-                break Err(Transfer::Stalled);
+        token: u64,
+        size: usize,
+        out: Vec<u8>,
+    ) -> Result<Self, Transfer> {
+        let way = Way::In {
+            size,
+            bytes: out,
+            sum: 0,
+        };
+        Self::open(ip, port, token.to_le_bytes().to_vec(), way)
+    }
+
+    /// A socket for a transfer to `port` at `ip` that first sends `token`
+    /// (a request's, which the host checks before it sends or keeps a
+    /// byte).
+    fn open(ip: [u8; 4], port: u16, token: Vec<u8>, way: Way) -> Result<Self, Transfer> {
+        use rhizo_net::{Family, Type};
+        let socket =
+            with_net(|net| net.socket(Family::Inet, Type::Stream)).map_err(Transfer::Net)?;
+        Ok(Self {
+            socket,
+            to: rhizo_net::Addr::Inet { ip, port },
+            token,
+            told: 0,
+            connected: false,
+            last: now_ns(),
+            moving: 0,
+            way,
+        })
+    }
+
+    /// Lets go of it before its end: its connection is released, and the
+    /// host sees it end before the last byte.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn cut(self) {
+        with_net(|net| net.release(self.socket));
+    }
+
+    /// Its bytes: those that came, or those it was to send.
+    pub fn bytes(self) -> Vec<u8> {
+        match self.way {
+            Way::In { bytes, .. } | Way::Out { bytes, .. } | Way::Ask { answer: bytes, .. } => {
+                bytes
             }
-            self.wire_due = 0;
-            self.poll_wire(now);
-            let moved = with_net(|net| {
-                if !connected {
-                    return match net.connect(h, &to) {
-                        Ok(()) => {
-                            connected = true;
-                            Ok(Some(TRANSFER_STEP))
-                        }
-                        Err(Error::InProgress | Error::Again) => Ok(Some(0)),
-                        Err(e) => Err(Transfer::Net(e)),
-                    };
-                }
-                if told < token.len() {
-                    return match net.send(h, &token[told..], None) {
+        }
+    }
+
+    /// The CRC-32C of the file that came, its last four bytes apart, taken
+    /// as it came (a fetch's).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn sum(&self) -> u32 {
+        match self.way {
+            Way::In { sum, .. } => sum,
+            _ => 0,
+        }
+    }
+
+    /// How many of its bytes left at most (a send's).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn sent(&self) -> usize {
+        match self.way {
+            Way::Out { sent, .. } => sent,
+            _ => 0,
+        }
+    }
+}
+
+/// Which way a [`Stream`]'s bytes go.
+enum Way {
+    /// `bytes` out, then the host's close awaited.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    Out {
+        bytes: Vec<u8>,
+        sent: usize,
+        shut: bool,
+    },
+    /// `size` bytes in, and the CRC-32C of those that came but for the
+    /// last four, a file's own.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    In {
+        size: usize,
+        bytes: Vec<u8>,
+        sum: u32,
+    },
+    /// After the token (the request), the sending side shut and the
+    /// answer read until the host closes.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(dead_code, reason = "used by in-kernel tests and benchmarks")
+    )]
+    Ask { shut: bool, answer: Vec<u8> },
+}
+
+impl Way {
+    /// Moves what it can: `None` once done, else how many bytes moved.
+    fn step(&mut self, net: &mut Net, h: rhizo_net::Handle) -> Result<Option<usize>, Transfer> {
+        use rhizo_net::{Error, Received, Shutdown};
+        let read = |r: Result<Received, Error>, at_end| match r {
+            Ok(r) if r.len == 0 => at_end,
+            Ok(r) => Ok(Some(r.len)),
+            Err(Error::Again) => Ok(Some(0)),
+            Err(e) => Err(Transfer::Net(e)),
+        };
+        match self {
+            Way::Out { bytes, sent, shut } => {
+                if *sent < bytes.len() {
+                    return match net.send(h, &bytes[*sent..], None) {
                         Ok(n) => {
-                            told += n;
+                            *sent += n;
                             Ok(Some(n))
                         }
                         Err(Error::Again) => Ok(Some(0)),
                         Err(e) => Err(Transfer::Net(e)),
                     };
                 }
-                step(net, h)
-            });
-            match moved {
-                Ok(None) => break Ok(()),
-                Ok(Some(0)) => core::hint::spin_loop(),
-                Ok(Some(n)) => {
-                    moving += n;
-                    if moving >= TRANSFER_STEP {
-                        (last, moving) = (now, 0);
-                    }
+                if !*shut {
+                    *shut = true;
+                    net.shutdown(h, Shutdown::Write).map_err(Transfer::Net)?;
+                    return Ok(Some(TRANSFER_STEP)); // as long again to end
                 }
-                Err(e) => break Err(e),
+                // Done when the host, having read everything, closes.
+                read(net.recv(h, 1, false, &mut |_| true), Ok(None)).map(|n| n.map(|_| 0))
             }
-        };
-        with_net(|net| net.release(h));
-        result
+            Way::In { size, bytes, sum } => {
+                if bytes.len() == *size {
+                    return Ok(None);
+                }
+                let left = *size - bytes.len();
+                let end = size.saturating_sub(4);
+                let r = net.recv(h, left, false, &mut |b| {
+                    let file = &b[..b.len().min(end.saturating_sub(bytes.len()))];
+                    *sum = crate::arch::mem::crc32c_on(*sum, file);
+                    bytes.extend_from_slice(b);
+                    true
+                });
+                read(r, Err(Transfer::Short))
+            }
+            Way::Ask { shut, answer } => {
+                if !*shut {
+                    *shut = true;
+                    net.shutdown(h, Shutdown::Write).map_err(Transfer::Net)?;
+                }
+                let r = net.recv(h, 4096, false, &mut |b| {
+                    answer.extend_from_slice(b);
+                    true
+                });
+                read(r, Ok(None))
+            }
+        }
     }
 }

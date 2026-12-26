@@ -6,7 +6,6 @@
 
 extern crate alloc;
 
-pub mod args;
 pub mod cpu;
 pub mod elf;
 pub mod images;

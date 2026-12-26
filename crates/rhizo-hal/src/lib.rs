@@ -618,15 +618,6 @@ pub mod testing {
             }
         }
 
-        /// The words written only: most are zero already, and tests zero
-        /// pages by the thousand.
-        fn zero_frame(&mut self, frame: u64) {
-            assert_eq!(frame % 8, 0, "unaligned physical write at {frame:#x}");
-            while let Some((&at, _)) = self.words.range(frame..frame + 4096).next() {
-                self.words.remove(&at);
-            }
-        }
-
         /// Word by word, the words written only: copying 2 MiB pages
         /// byte by byte made the tests that copy them slow.
         fn copy(&mut self, from: u64, to: u64, len: u64) {

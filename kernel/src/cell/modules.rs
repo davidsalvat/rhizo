@@ -296,11 +296,22 @@ impl Host {
     /// room for what decoding copies ([`Snapshot::decode_room`]): its
     /// files, as they are checked and again as they are restored, or the
     /// whole file of the previous version, as it is upgraded.
+    #[cfg(feature = "ktest")]
+    pub fn read_snapshot(&self, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
+        self.read_summed(bytes, None)
+    }
+
+    /// [`read_snapshot`](Self::read_snapshot) of a file whose checksum is
+    /// known ([`Snapshot::from_summed`]).
     #[cfg_attr(
         not(any(feature = "control", feature = "ktest")),
         allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
-    pub fn read_snapshot(&self, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
+    pub(super) fn read_summed(
+        &self,
+        bytes: Vec<u8>,
+        sum: Option<u32>,
+    ) -> Result<Snapshot, FormatError> {
         if !cells_may_take(Snapshot::decode_room(&bytes)) {
             return Err(FormatError::NoMemory);
         }
@@ -311,8 +322,9 @@ impl Host {
             let (cell, ..) = self.templates.iter().find(|(c, ..)| c.id == m.template)?;
             Some(BaseTemplate(PageTable::from_root(cell.root)))
         };
-        Snapshot::from_bytes_on(
+        Snapshot::from_summed(
             bytes,
+            sum,
             user::MACHINE,
             crate::arch::mem::crc32c,
             base,

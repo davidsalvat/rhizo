@@ -87,7 +87,6 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         }
     }
 
-    #[inline(always)]
     fn discard(&mut self, addr: u64, len: u64) {
         if let Some(lazy) = self.0.lazy.as_mut() {
             lazy.unmapped(self.2, addr, len);
@@ -416,67 +415,6 @@ pub(super) fn wx_fault(
     // as copy-on-write, may have replaced a table before it came here.
     live.clean = flushed_by_kernel_on(cpu);
     resolved
-}
-
-/// Asks once more for the page of `fault`, about to end `live`, and leaves in
-/// [`Live::short`] why it gets none, if that is for want of memory. `true`
-/// if it got it: others gave memory back meanwhile, and the cell goes on.
-///
-/// `true` never sends the cell back to the same fault: each way below says so
-/// only once the very page of the fault is there for the instruction. A
-/// missing page is mapped at its address (from the snapshot, on the stack, in
-/// a write-or-execute range), and the write that was denied finds its page
-/// writable, its old translation flushed. The one instruction that could undo
-/// it, one that writes the running page it lies in, is not tried.
-#[cold]
-#[inline(never)]
-pub(super) fn last_try(
-    live: &mut Live,
-    pt: &PageTable<Format>,
-    gang: Option<(&Gang, usize)>,
-    fault: &UserFault,
-) -> bool {
-    let _ = memory::refused(); // of an earlier call
-    let mut tlb = CellTlb::new(gang);
-    let got = if let Some(addr) = fault.missing_page() {
-        // Elsewhere it has no page to get.
-        let stack = rhizo_cell::STACK_TOP - rhizo_cell::STACK_LIMIT..rhizo_cell::STACK_TOP;
-        (live.demand.owed(addr).is_some() || live.demand.wx.contains(addr) || stack.contains(&addr))
-            && (live
-                .demand
-                .lazy
-                .as_mut()
-                .is_some_and(|l| l.page_in(pt, &live.frames, addr))
-                || grow_live(live, pt, gang, addr)
-                || back_wx(live, pt, &mut tlb, addr))
-    } else if let Some(addr) = fault.write_denied()
-        && !writes_own_code(pt, live.cell.regs().pc, addr)
-    {
-        sharing(live.shares, || {
-            resolve_write(pt, &mut tlb, &live.frames, addr)
-                || resolve_write_wx(pt, &mut tlb, &live.frames, addr)
-        })
-    } else {
-        false
-    };
-    if live.demand.lazy.as_ref().is_some_and(|l| l.left == 0) {
-        live.demand.lazy = None; // fully restored: drop the snapshot
-    }
-    if !got {
-        live.short = short(&live.frames);
-    }
-    got
-}
-
-/// Why the cell of `meter` was just refused memory on this CPU, if it was.
-pub(super) fn short(meter: &Meter) -> Option<Short> {
-    let mib = |frames: u64| u16::try_from(frames / (1 << 8)).unwrap_or(u16::MAX);
-    memory::refused().map(|by| Short {
-        by,
-        held: mib(meter.used()),
-        copied: mib(meter.copied()),
-        limit: mib(meter.limit()),
-    })
 }
 
 /// Makes the write-or-execute page holding `addr`, writing, running for an

@@ -36,11 +36,6 @@ const DIRENTS_MAX: u64 = 64 << 10;
 
 /// Most bytes one call moves, as on Linux.
 pub(crate) const MAX_COUNT: u64 = 0x7fff_f000;
-/// Bytes a call on a file moves before it looks whether its CPU is wanted
-/// (design D1 of `bound-long-calls`), and the same on the console, a slow
-/// device, and between two buffers of a list.
-const LOOK: u64 = 64 << 10;
-pub(crate) const SMALL_LOOK: u64 = 4 << 10;
 /// Most times the page of one piece of a copy is brought in: each makes
 /// progress, unless another thread unmaps it again.
 const FAULTS_MAX: u32 = 3;
@@ -109,26 +104,6 @@ fn piece(addr: u64, left: u64) -> usize {
     (FRAME_SIZE - addr % FRAME_SIZE).min(left) as usize
 }
 
-/// How a call on a list of buffers that moved `n` bytes in this turn stops
-/// between two of them, if `fd` is a file or the console and the CPU of cell
-/// `cell` is wanted (design D1 of
-/// `bound-long-calls`). Pipes and sockets hold little.
-#[cold]
-#[inline(never)]
-pub(crate) fn stops<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-    cx: &mut Context<'_, F, M, T, A, S>,
-    cell: u32,
-    fd: u64,
-    n: u64,
-) -> Option<i64> {
-    let result = match cx.fs.kind(fd as u32) {
-        Ok(Kind::File | Kind::Dir) if n >= LOOK => OWN_PIECE,
-        Ok(Kind::Console) => PIECE,
-        _ => return None,
-    };
-    cx.services.wanted(cell).then_some(result)
-}
-
 /// The count of the bytes a call moved before it waited for a disk, when
 /// another file took its descriptor's number meanwhile.
 #[cold]
@@ -141,7 +116,6 @@ fn moved(thread: &mut Thread) -> i64 {
 pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
-    cell: u32,
     fd: u64,
     addr: u64,
     len: u64,
@@ -149,7 +123,7 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
 ) -> i64 {
     let fd = fd as u32;
     match cx.fs.kind(fd) {
-        Ok(Kind::File | Kind::Dir) => read_file(cx, thread, cell, fd, addr, len, offset),
+        Ok(Kind::File | Kind::Dir) => read_file(cx, thread, fd, addr, len, offset),
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
@@ -163,14 +137,12 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
     }
 }
 
-/// [`read`] of a file. One that waits for a disk, or gives up the CPU between
-/// two pieces, leaves in `thread` what it moved, and goes on from there when
-/// it is made again.
+/// [`read`] of a file. One that waits for a disk leaves in `thread` what it
+/// moved, and goes on from there when it is made again.
 #[inline(never)]
 fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
-    cell: u32,
     fd: u32,
     addr: u64,
     len: u64,
@@ -191,15 +163,8 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     // one cell page and one block, so a fault copies nothing of it. The page
     // is brought in after the copy, which may hold a volume's lock: taking
     // memory may wait for other locks.
-    let (mut stops, mut faults, mut look) = (None, 0, done + LOOK);
+    let (mut waits, mut faults) = (false, 0);
     while done < len {
-        if done >= look {
-            if cx.services.wanted(cell) {
-                stops = Some(if offset.is_none() { OWN_PIECE } else { PIECE });
-                break;
-            }
-            look = done + LOOK;
-        }
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
         let (pt, mem) = (&cx.pt, &mut *cx.mem);
@@ -215,7 +180,7 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
                 faults += 1
             }
             Err(Error::Wait) => {
-                stops = Some(VOLUME);
+                waits = true;
                 break;
             }
             Ok(None) if done == 0 => return -EFAULT,
@@ -227,9 +192,9 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     if offset.is_none() {
         let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
     }
-    if let Some(result) = stops {
+    if waits {
         thread.done = done as u32; // at most `MAX_COUNT`
-        return result;
+        return VOLUME;
     }
     done as i64
 }
@@ -247,18 +212,18 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     let fd = fd as u32;
     match cx.fs.kind(fd) {
         Ok(Kind::File | Kind::Dir) => {
-            let n = write_file(cx, thread, cell, fd, addr, len, offset);
+            let n = write_file(cx, thread, fd, addr, len, offset);
             written(cx, thread, fd, n)
         }
         Ok(Kind::Pipe) if offset.is_none() => poll::write_pipe(cx, fd, addr, len, &mut thread.done),
         Ok(Kind::Socket) if offset.is_none() => sockets::send(cx, fd, addr, len, &mut thread.done),
-        Ok(Kind::Console) if offset.is_none() => console(cx, thread, cell, addr, len),
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle) => -EBADF,
         Ok(_) if offset.is_some() => -ESPIPE,
-        Ok(Kind::Pipe | Kind::Socket | Kind::Console) => -ESPIPE, // answered above
+        Ok(Kind::Console) => console(cx, cell, addr, len),
+        Ok(Kind::Pipe | Kind::Socket) => -ESPIPE, // answered above
         Ok(Kind::Event) => poll::write_event(cx, fd, addr, len),
         Ok(Kind::Epoll) => -EINVAL,
     }
@@ -274,17 +239,16 @@ pub(crate) fn write_entry<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ke
     len: u64,
 ) -> i64 {
     match cx.fs.kind(fd as u32) {
-        Ok(Kind::File | Kind::Dir) => write_file(cx, thread, cell, fd as u32, addr, len, None),
+        Ok(Kind::File | Kind::Dir) => write_file(cx, thread, fd as u32, addr, len, None),
         _ => write(cx, thread, cell, fd, addr, len, None),
     }
 }
 
-/// [`write`] to a file, stopping as [`read_file`] does.
+/// [`write`] to a file, waiting for a disk as [`read_file`] does.
 #[inline(never)]
 fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
-    cell: u32,
     fd: u32,
     addr: u64,
     len: u64,
@@ -302,15 +266,8 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         return short(done, Error::NoSpace); // as without memory for a block
     }
     // One copy per piece, cell memory to file block (see `read`).
-    let (mut stops, mut faults, mut look) = (None, 0, done + LOOK);
+    let (mut waits, mut faults) = (false, 0);
     while done < len {
-        if done >= look {
-            if cx.services.wanted(cell) {
-                stops = Some(if offset.is_none() { OWN_PIECE } else { PIECE });
-                break;
-            }
-            look = done + LOOK;
-        }
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
         // A piece takes at most one new block and the holes before it,
@@ -351,7 +308,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
                 }
             }
             Err(Error::Wait) => {
-                stops = Some(VOLUME);
+                waits = true;
                 break;
             }
             Ok(None) if done == 0 => return -EFAULT,
@@ -364,26 +321,23 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
     if offset.is_none() {
         let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
     }
-    if let Some(result) = stops {
+    if waits {
         thread.done = done as u32; // at most `MAX_COUNT`
-        return result;
+        return VOLUME;
     }
     done as i64
 }
 
 /// What a write on `fd` that gave `result` returns: with `O_SYNC` or
 /// `O_DSYNC` on a volume, once its bytes are durable. They are so too before
-/// the call waits for the disk again, as a signal may end it there, or stops
-/// between two pieces, as a close may.
+/// the call waits for the disk again, as a signal may end it there.
 pub(crate) fn written<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
     result: i64,
 ) -> i64 {
-    if cx.fs.syncs(fd, O_DSYNC as u32)
-        && (result > 0 || matches!(result, VOLUME | PIECE | OWN_PIECE) && thread.done != 0)
-    {
+    if cx.fs.syncs(fd, O_DSYNC as u32) && (result > 0 || result == VOLUME && thread.done != 0) {
         return commit(cx, thread, fd, result);
     }
     result
@@ -417,26 +371,15 @@ fn commit<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 }
 
 /// Console output of cell `cell` in small steps, so a fault reports what
-/// was written; each step goes to the cell's observers too. It gives up the
-/// CPU between two pieces as [`write_file`] does.
+/// was written; each step goes to the cell's observers too.
 fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
-    thread: &mut Thread,
     cell: u32,
     base: u64,
     len: u64,
 ) -> i64 {
-    let len = len.min(MAX_COUNT);
-    let mut off = u64::from(core::mem::take(&mut thread.done));
-    let mut look = off + SMALL_LOOK;
+    let mut off = 0;
     while off < len {
-        if off >= look {
-            if cx.services.wanted(cell) {
-                thread.done = off as u32; // at most `MAX_COUNT`
-                return PIECE;
-            }
-            look = off + SMALL_LOOK;
-        }
         let n = (len - off).min(CHUNK as u64) as usize;
         let mut buf = [0u8; CHUNK];
         if cx.read(base.wrapping_add(off), &mut buf[..n]).is_err() {
@@ -446,7 +389,7 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         cx.net.output(cell, &buf[..n]);
         off += n as u64;
     }
-    off as i64
+    len as i64
 }
 
 pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(

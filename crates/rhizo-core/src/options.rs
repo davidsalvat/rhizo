@@ -94,8 +94,6 @@ pub struct BootOptions {
     pub secs: Option<u16>,
     /// MiB of state of a workload's agent (`mib=N`).
     pub mib: Option<u16>,
-    /// The comparison's agent in CPython (`agent=python`).
-    pub python: bool,
     /// The host's fake model server (`llm=ADDR:PORT`).
     pub llm: Option<([u8; 4], u16)>,
     /// An accelerator broker (`accel=ADDR:PORT`).
@@ -122,7 +120,6 @@ impl Default for BootOptions {
             cells: None,
             secs: None,
             mib: None,
-            python: false,
             llm: None,
             accel: None,
             shard: None,
@@ -250,8 +247,6 @@ impl BootOptions {
                         options.secs = Some(n);
                     } else if let Some(n) = word.strip_prefix(b"mib=").and_then(parse_count) {
                         options.mib = Some(n);
-                    } else if word == b"agent=python" {
-                        options.python = true;
                     } else if let Some(v) = word.strip_prefix(b"shard=") {
                         options.shard = shard(v).or(options.shard);
                     }
@@ -466,8 +461,6 @@ mod tests {
             (Some(Workload::Compare), Some(128))
         );
         assert_eq!(BootOptions::parse(b"mib=0 mib=x").mib, None);
-        assert!(BootOptions::parse(b"bench=compare agent=python").python);
-        assert!(!BootOptions::parse(b"bench=compare agent=c").python);
         for bad in [
             &b"bench=other cells=0 secs=x llm=1.2.3:4"[..],
             b"cells=70000 secs=",

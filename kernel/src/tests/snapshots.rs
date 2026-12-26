@@ -36,6 +36,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
+    ktest_case!(a_file_read_in_parts_leaves_nothing_behind),
     ktest_case!(free_inodes_with_no_room_to_decode_are_refused),
     ktest_case!(names_with_no_room_to_decode_are_refused),
     ktest_case!(forged_socket_counts_are_refused_first),
@@ -1139,6 +1140,96 @@ fn a_file_with_no_room_to_decode_is_refused() {
     assert!(host.read_snapshot(bytes).is_ok(), "with room");
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// A file, a cell's and a bundle's, read in parts (design D6 of
+/// `speed-up-snapshot-transfers`): its pages move into frames, with none
+/// left in the kernel's heap, and the cell loaded from it holds what it
+/// held. One with a wrong last byte, or let go half way, leaves nothing;
+/// one whose frames run short half way gives them back and reads whole.
+fn a_file_read_in_parts_leaves_nothing_behind() {
+    use crate::cell::{File, Read, Unread};
+    let empty = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    let file = snapshot.export(&DirectMap, arch::mem::crc32c);
+    drop(snapshot);
+    let members = [(None, file.clone())];
+    let bundle = rhizo_snapshot::bundle::encode(arch::user::MACHINE, &members, arch::mem::crc32c);
+    drop(members);
+    let before = memory_balance();
+    for bytes in [&file, &bundle] {
+        let sum = arch::mem::crc32c(&bytes[..bytes.len() - 4]);
+        let start = |host: &Host| host.start_reading(bytes.clone(), sum).expect("whole");
+        let mut wrong = bytes.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            host.start_reading(wrong, sum).err(),
+            Some(Unread::Cell(FormatError::Checksum))
+        );
+        assert_eq!(memory_balance(), before, "a wrong last byte");
+        // One step each time, then let go with some pages moved.
+        let mut reading = start(&host);
+        for _ in 0..4 {
+            reading = match reading.on(0) {
+                Ok(Read::Part(reading)) => reading,
+                other => panic!("4 parts read 8 MiB: {other:?}"),
+            };
+        }
+        drop(reading);
+        assert_eq!(memory_balance(), before, "let go half way");
+    }
+    let whole = |mut reading: crate::cell::Reading| loop {
+        reading = match reading.on(0) {
+            Ok(Read::Part(reading)) => reading,
+            Ok(Read::Whole(file)) => return file,
+            Err(e) => panic!("{e:?}"),
+        };
+    };
+    let sum = arch::mem::crc32c(&file[..file.len() - 4]);
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap() as usize;
+    let room = kept + (6 << 20) / FRAME_SIZE as usize;
+    let copy = file.clone();
+    let short = short_of_frames(room, || {
+        whole(host.start_reading(copy, sum).expect("whole"))
+    });
+    match short {
+        File::Cell(s) => assert!(!s.refers() && s.heap_bytes() > 8 << 20),
+        File::Tree(_) => panic!("a cell's file"),
+    }
+    let reading = host.start_reading(file.clone(), sum).expect("whole");
+    let File::Cell(s) = whole(reading) else {
+        panic!("a cell's file");
+    };
+    assert!(s.shared_bytes() > 8 << 20 && s.heap_bytes() < 1 << 20);
+    assert_eq!(
+        s.export(&DirectMap, arch::mem::crc32c),
+        file,
+        "the same file"
+    );
+    let id = host.load_template(s).expect("memory for a template");
+    let read = host.template_snapshot(id).expect("a template");
+    let again = host
+        .resume(read, Resume::Eager, true, true)
+        .expect("memory");
+    host.drop_template(id);
+    assert!(host.kill(again));
+    let sum = arch::mem::crc32c(&bundle[..bundle.len() - 4]);
+    let reading = host.start_reading(bundle.clone(), sum).expect("whole");
+    let File::Tree(members) = whole(reading) else {
+        panic!("a bundle");
+    };
+    let ids = host.load_members(members, &mut Binds::default());
+    assert!(
+        host.kill_tree(ids.expect("loaded")[0], rhizo_cap::Actor::Host)
+            .is_ok()
+    );
+    drop((host, file, bundle));
+    assert_eq!(memory_balance(), empty, "every frame back");
 }
 
 /// A small file full of holes (24 files of 256 MiB with one block each:

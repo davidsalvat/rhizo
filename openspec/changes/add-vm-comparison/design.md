@@ -258,42 +258,11 @@ that file until it answers.
 - **Not a gate,** as all of `compare` (D5). It changes no hotspot: no
   kernel code, no format or protocol version, no baseline.
 
-## D18. The agent in CPython (task 7.2)
-
-The C agent shows what the two systems cost around a program that does
-almost nothing between requests. An agent written in Python carries an
-interpreter: tens of MiB of executable, standard library and heap
-around the same state. This decision runs it on both sides.
-
-- **The program** is `cells/python/agent_state.py`, in the CPython cell
-  (`add-cpython`): the C agent's protocol and its digests. It writes
-  every word of its state, a page pattern copied over all of it and then
-  the first word of every page set to the word the C agent holds there,
-  so the digest of the first word of every page is the C agent's. Its
-  answers are checked against the C agent's digest of the same size,
-  with no tolerance.
-- **Rhizo** runs it as a cell of the static CPython with its files (the
-  standard library, the scripts in `/app`), from `bench=compare
-  agent=python mib=N`; the operations are the C agent's (D6).
-- **Linux** runs the same static CPython and the same files in the
-  guest's initramfs, with `rdinit=/usr/bin/python3` and the script and
-  its size after `--`: CPython is the first process, as the C agent is.
-- **Names:** `compare.<MiB>mib.python.<operation>`, the same operations;
-  the table has a section per size for it.
-- **Not here:** the rows through files (D17): the control kernel does
-  not carry CPython.
-- **Where CPython is not built** (`RHIZO_CPYTHON_SRC` unset), the rows
-  are listed as skipped with the reason. The workflow fetches the pinned
-  CPython (PSF license) as `bench` does and restores its build from the
-  cache `bench` fills on main; a miss builds it in the job.
-- **Order:** after every row of the C agent, so those are measured as
-  before.
-
 ## D15. Later
 
 - gVisor: `runsc checkpoint` and `runsc restore` of the same program
   (decided by the coordinator: not in the first pass).
-- A CPython variant of the agent, where CPython is built (D18).
+- A CPython variant of the agent, where CPython is built.
 - Firecracker restores launched in parallel, and a Rhizo VM with as many
   vCPUs as the host has cores.
 - A Rhizo snapshot exported to a file, against Firecracker's file (D17).

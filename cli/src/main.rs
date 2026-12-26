@@ -32,6 +32,7 @@ mod screen;
 mod serve;
 mod state;
 mod tree;
+mod turns;
 mod unfinished;
 mod watch;
 
@@ -848,8 +849,6 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         ..template(run)?
     };
     run.publish.take(&mut client)?;
-    let log = audit::dir(&dir.0);
-    let before = audit::end(&log);
     let reply = client.call(&Request::Run(request))?;
     let &Body::Cell(id) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
@@ -861,28 +860,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     if run.detach {
         return Ok(());
     }
-    let state = attach_to(&mut client, id, watch.then_some(reply.id))?;
-    // The end that came says no more than `faulted`: the host's log says
-    // whether it was for want of memory (change `finite-default-limits`).
-    if state == State::Fault
-        && let Some(detail) = audit::end_of(&log, id, before, Duration::from_secs(2))
-        && let Some(why) = want_of_memory(&detail, place.memory.is_some())
-    {
-        screen::say(&format!("cell {id} {why}"));
-    }
-    Ok(())
-}
-
-/// What `run` prints of a cell whose end the kernel recorded as `detail`,
-/// if it was for want of memory; `own`: it had a memory limit.
-fn want_of_memory(detail: &str, own: bool) -> Option<String> {
-    let why = detail.strip_prefix("Fault: out of memory: ")?;
-    let hint = match own {
-        _ if why.starts_with("it reached its own limit") => "; a larger `--mem` gives it more",
-        true => "",
-        false => "; `--mem` gives a cell memory of its own",
-    };
-    Some(format!("ran out of memory: {why}{hint}"))
+    attach_to(&mut client, id, watch.then_some(reply.id))
 }
 
 /// What `kill --signal` reached, for people: the cells it was sent to and
@@ -913,12 +891,12 @@ fn signaled(sig: u8, sent: &[u32], pending: &[u32]) -> String {
 
 /// Shows cell `id`'s output until it ends.
 fn attach(client: &mut Client, id: u32) -> Result<(), String> {
-    attach_to(client, id, None).map(|_| ())
+    attach_to(client, id, None)
 }
 
 /// Shows cell `id`'s output until it ends, as request `watch` streams it,
-/// or an `output` request when `None`. Returns how it ended.
-fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<State, String> {
+/// or an `output` request when `None`.
+fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), String> {
     let watch = match watch {
         Some(w) => w,
         None => client.send(&Request::Output(id))?,
@@ -936,7 +914,7 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<State, 
                     None => describe(state),
                 };
                 out.end(&format!("cell {id} {end}"));
-                return Ok(state);
+                return Ok(());
             }
             (w, Message::Failed { error, .. }) if w == watch => {
                 return Err(format!("cell {id}: {}", error.as_str()));
@@ -1726,20 +1704,6 @@ mod tests {
             "{lines:?}"
         );
         let _ = std::fs::remove_dir_all(&dir.0);
-    }
-
-    /// Only an end for want of memory is told, with `--mem` to a cell that
-    /// was started without it.
-    #[test]
-    fn a_cell_out_of_memory_is_told_of_mem() {
-        let said = |own| super::want_of_memory("Fault: out of memory: none left", own);
-        let without = said(false).unwrap();
-        assert!(without.contains("none left") && without.contains("`--mem`"));
-        assert!(!said(true).unwrap().contains("--mem"));
-        let own = "Fault: out of memory: it reached its own limit of 8 MiB; it held 8 MiB";
-        let own = super::want_of_memory(own, true).unwrap();
-        assert!(own.ends_with("held 8 MiB; a larger `--mem` gives it more"));
-        assert_eq!(super::want_of_memory("Fault", false), None);
     }
 
     /// What moves the cursor, colours or reorders text is written out, from

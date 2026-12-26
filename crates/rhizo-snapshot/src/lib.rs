@@ -159,6 +159,9 @@ const RANGE: usize = 16;
 /// The first reserved byte of a record, its kind: 1 if it refers to a
 /// frame, [`BASE`] for a base page record, 0 otherwise.
 const REFERS: usize = 18;
+/// Marks a record whose contents moved into a frame while its bytes still
+/// hold them ([`Snapshot::into_frames`]); never encoded.
+const MOVED: usize = RECORD - 1;
 /// The kind of a base page record (version 16).
 const BASE: u8 = 2;
 /// The byte of a record whose bit 0 marks the page clean (change
@@ -462,18 +465,6 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
 /// The result of a call on a descriptor closed under it.
 const EBADF: u64 = -9i64 as u64;
 
-/// What the words of a thread depend on in its cell.
-#[derive(Clone, Copy)]
-struct Around {
-    machine: Machine,
-    /// It has no other thread.
-    alone: bool,
-    /// It has signal state.
-    signaled: bool,
-    /// The thread whose call is open, 0 for none.
-    open: u32,
-}
-
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again. A
@@ -483,22 +474,16 @@ struct Around {
 /// which may replace the descriptor meanwhile, or signal state, as a signal
 /// may end the call, waits on descriptors in the format: whoever restores
 /// it has it make the call again (design D6 of `bound-long-calls`). A call a
-/// sibling ended already is over in it. One cut between two pieces waits the
-/// same way, but for one at its descriptor's own offset, for whose end its
-/// siblings wait (`open`): it is saved as one that computes, with its count.
+/// sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
-    around: Around,
+    machine: Machine,
+    alone: bool,
+    signaled: bool,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
-    let Around {
-        machine,
-        alone,
-        signaled,
-        open,
-    } = around;
     let left = |until: u64| until.saturating_sub(now).max(1);
     let over = matches!(t.wait, Wait::Closed).then_some(match t.done {
         0 => EBADF,
@@ -510,10 +495,7 @@ fn thread_words<'t>(
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
         Wait::Again if !alone || signaled => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Answered if !alone => (3, 0, 0, NO_DEADLINE),
-        Wait::Cut if !alone && t.tid != open => (3, 0, 0, NO_DEADLINE),
-        Wait::Ready | Wait::Again | Wait::Answered | Wait::Cut => {
-            (0, 0, 0, kept.map_or(NO_DEADLINE, left))
-        }
+        Wait::Ready | Wait::Again | Wait::Answered => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
@@ -728,16 +710,12 @@ impl Snapshot {
             cell.quota.files as u64 | (cell.quota.sockets as u64) << 32,
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
-        let around = Around {
-            machine,
-            alone: cell.threads.len() == 1,
-            signaled: cell.signals.is_some(),
-            open: cell.threads.open,
-        };
+        let alone = cell.threads.len() == 1;
+        let signaled = cell.signals.is_some();
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, around, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, signaled, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -1002,12 +980,7 @@ impl Snapshot {
         }) {
             return;
         }
-        let bytes = self.laid_out(mem, keep, false);
-        let old = core::mem::replace(&mut self.bytes, bytes);
-        // The sections after the pages end both, unchanged.
-        self.files = self.bytes.len() - (old.len() - self.files);
-        self.signals = self.bytes.len() - (old.len() - self.signals);
-        self.tree = self.bytes.len() - (old.len() - self.tree);
+        let old = self.lay_out_again(mem, keep);
         let records = self.records;
         let mut kept = 0;
         for i in 0..self.page_count() {
@@ -1025,6 +998,89 @@ impl Snapshot {
             kept += usize::from(is[REFERS]);
         }
         self.frames = kept;
+    }
+
+    /// Lays its bytes out again with the contents of the frames `keep` does
+    /// not name in place; returns the bytes it had.
+    fn lay_out_again(
+        &mut self,
+        mem: &impl PhysicalMemory,
+        keep: &mut impl FnMut(u64, PageSize) -> bool,
+    ) -> Vec<u8> {
+        let bytes = self.laid_out(mem, keep, false);
+        let old = core::mem::replace(&mut self.bytes, bytes);
+        // The sections after the pages end both, unchanged.
+        self.files = self.bytes.len() - (old.len() - self.files);
+        self.signals = self.bytes.len() - (old.len() - self.signals);
+        self.tree = self.bytes.len() - (old.len() - self.tree);
+        old
+    }
+
+    /// Moves the contents of its pages from `next` on into frames of their
+    /// own, a page at least and about `most` bytes, so that a restore maps
+    /// them without a copy (design D6 of `speed-up-snapshot-transfers`).
+    /// Returns whether there are more, from `next` on. Its bytes shrink
+    /// once, after the last. Short of `frames`, or given none, it gives
+    /// those it took back: its bytes, whole until then, hold every page
+    /// again.
+    pub fn into_frames(
+        &mut self,
+        next: &mut usize,
+        most: u64,
+        mem: &mut impl PhysicalMemory,
+        mut frames: Option<&mut impl Frames>,
+    ) -> bool {
+        let mut left = most;
+        while *next < self.page_count() {
+            if left == 0 {
+                return true;
+            }
+            let page = self.page(*next);
+            if let Data::Bytes(data) = page.data {
+                let frame = frames.as_deref_mut().and_then(|f| match page.size {
+                    PageSize::Large => f.alloc_large(),
+                    _ => f.alloc(),
+                });
+                let Some(phys) = frame else {
+                    self.back_into_bytes(*next);
+                    *next = self.page_count();
+                    return false;
+                };
+                mem.write_pages(phys, data);
+                left = left.saturating_sub(page.size.bytes());
+                let at = self.records + *next * RECORD;
+                self.bytes[at + 8..at + 16].copy_from_slice(&phys.to_le_bytes());
+                self.bytes[at + REFERS] = 1;
+                self.bytes[at + MOVED] = 1;
+                self.frames += 1;
+            }
+            *next += 1;
+        }
+        if self.frames > 0 {
+            self.lay_out_again(mem, &mut |_, _| true);
+        }
+        false
+    }
+
+    /// The first `end` pages whose contents [`into_frames`](Self::into_frames)
+    /// moved are in its bytes alone again, where they still are, in order.
+    #[cold]
+    fn back_into_bytes(&mut self, end: usize) {
+        let mut offset = 0u64;
+        for i in 0..end {
+            let at = self.records + i * RECORD;
+            let size = self.page(i).size;
+            if self.bytes[at + MOVED] == 1 {
+                (self.release)(u64_at(&self.bytes, at + 8), size);
+                self.bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+                self.bytes[at + REFERS] = 0;
+                self.bytes[at + MOVED] = 0;
+                self.frames -= 1;
+            }
+            if self.bytes[at + REFERS] == 0 {
+                offset += size.bytes();
+            }
+        }
     }
 
     /// Bytes the snapshot takes in the kernel heap.
@@ -1112,7 +1168,21 @@ impl Snapshot {
     /// maps that page otherwise, holds a copy of its contents. What it
     /// restores is the full file the delta was made of.
     pub fn from_bytes_on<B: Base>(
+        bytes: Vec<u8>,
+        machine: Machine,
+        crc: Crc32c,
+        base: impl FnOnce(&[u8; 64]) -> Option<B>,
+        release: Release,
+    ) -> Result<Self, FormatError> {
+        Self::from_summed(bytes, None, machine, crc, base, release)
+    }
+
+    /// [`from_bytes_on`](Self::from_bytes_on) for bytes whose checksum is
+    /// known: `sum`, that of all but the last four, computed as they came
+    /// (design D6 of `speed-up-snapshot-transfers`).
+    pub fn from_summed<B: Base>(
         mut bytes: Vec<u8>,
+        mut sum: Option<u32>,
         machine: Machine,
         crc: Crc32c,
         base: impl FnOnce(&[u8; 64]) -> Option<B>,
@@ -1127,6 +1197,7 @@ impl Snapshot {
         let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         if version == PREVIOUS {
             bytes = upgrade(bytes, crc)?;
+            sum = None;
         } else if version != VERSION {
             // Older versions only through `rhizo snapshot upgrade`.
             return Err(FormatError::Version(version));
@@ -1139,9 +1210,8 @@ impl Snapshot {
             });
         }
         let end = bytes.len() - CHECKSUM;
-        let mut sum = [0; CHECKSUM];
-        sum.copy_from_slice(&bytes[end..]);
-        if crc(&bytes[..end]) != u32::from_le_bytes(sum) {
+        let sum = sum.unwrap_or_else(|| crc(&bytes[..end]));
+        if bytes[end..] != sum.to_le_bytes() {
             return Err(FormatError::Checksum);
         }
         bytes.truncate(end);
@@ -1329,24 +1399,20 @@ impl Snapshot {
         self.u32_at(16)
     }
 
-    /// Index of the first page record at address `virt` or past it (records
-    /// are sorted by address).
-    pub fn first_from(&self, virt: u64) -> usize {
+    /// Whether a page record is at address `virt` (records are sorted by
+    /// address).
+    fn has_page(&self, virt: u64) -> bool {
+        let at = |i: usize| u64_at(&self.bytes, self.records() + i * RECORD);
         let (mut lo, mut hi) = (0, self.page_count());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match u64_at(&self.bytes, self.records() + mid * RECORD) < virt {
-                true => lo = mid + 1,
-                false => hi = mid,
+            match at(mid).cmp(&virt) {
+                core::cmp::Ordering::Equal => return true,
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
             }
         }
-        lo
-    }
-
-    /// Whether a page record is at address `virt`.
-    fn has_page(&self, virt: u64) -> bool {
-        let i = self.first_from(virt);
-        i < self.page_count() && u64_at(&self.bytes, self.records() + i * RECORD) == virt
+        false
     }
 
     fn thread_count(&self) -> usize {
@@ -2496,6 +2562,11 @@ pub type Crc32c = fn(&[u8]) -> u32;
 /// eight bytes at a time ("slicing by 8"): the portable form, and the
 /// reference the kernel's accelerated one is tested against.
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_on(0, bytes)
+}
+
+/// The CRC-32C of `bytes` after others whose own is `sum`.
+pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
     const TABLES: [[u32; 256]; 8] = {
         let mut t = [[0u32; 256]; 8];
         let mut i = 0;
@@ -2527,7 +2598,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     };
     let byte = |c: u32, b: u8| TABLES[0][((c ^ b as u32) & 0xff) as usize] ^ c >> 8;
     let mut words = bytes.chunks_exact(8);
-    let mut c = !0u32;
+    let mut c = !sum;
     for w in &mut words {
         let mut word = [0; 8];
         word.copy_from_slice(w);

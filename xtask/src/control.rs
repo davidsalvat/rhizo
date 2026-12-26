@@ -12,6 +12,8 @@
 //! process reads the VMM's standard output. The secret is kept in memory
 //! only, and its line never reaches the console text.
 
+mod busy;
+mod parts;
 mod ports;
 
 use crate::bench::{Metric, summarize};
@@ -705,6 +707,22 @@ pub fn measure(
             Ok(m) => metrics.extend(m),
             Err(e) => skipped.push((format!("control/{}", vmm.id()), e)),
         }
+        // Its VM needs the network card the one before had.
+        match busy::scope_waits(vmm, &kernel, accel) {
+            Ok(mut waits) => {
+                let (median, p90) = summarize(&mut waits);
+                metrics.push(Metric {
+                    name: "control.busy_scope_wait_us".into(),
+                    guest: "rhizo".into(),
+                    vmm: Some(vmm.id().into()),
+                    unit: "us".into(),
+                    median,
+                    p90,
+                    runs: waits.len(),
+                });
+            }
+            Err(e) => skipped.push((format!("control scope/{}", vmm.id()), e)),
+        }
     }
     Ok(())
 }
@@ -757,6 +775,10 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
         }
     }
     samples.extend(first_outputs(&mut vm)?);
+    let waits: Result<_> = (0..busy::ROUNDS)
+        .map(|_| busy::host_wait(&mut vm))
+        .collect();
+    samples.push(("control.busy_host_wait_us", waits?));
     samples.extend(serial_probes(&mut vm)?);
     let mut waits = Vec::new();
     for _ in 0..WAIT_ROUNDS {
@@ -3872,6 +3894,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
     no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    parts::transfers_go_in_parts(vmm, accel, kernel).map_err(|why| {
+        Failure::new(
+            "control",
+            "saves and loads go in parts, with cells running between them",
+        )
+        .expected("the operator answered during each, loads refused once their parent ends")
+        .actual(why)
+        .hint("`Server::part` in `kernel/src/control.rs`")
+        .reproduce(reproduce)
+        .into_error()
+    })?;
     ports::share_the_way(vmm, accel, kernel).map_err(|why| {
         Failure::new("control", "connections to cells' ports share the channel")
             .expected("every byte in its place, a third of a loud cell's for another, and replies")
@@ -4884,6 +4917,19 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         ok(&["kill", &other])?;
         waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        let idle = || -> Result<u32> {
+            let limits = ["--mem", "32M", "--cells", "20", "--sockets", "0"];
+            cell_in(&ok(&[&["run", "idle", "--detach"], &limits[..]].concat())?)
+        };
+        let roots = [idle()?, idle()?, idle()?];
+        let longest = busy::loads_hold_few_places(vmm, &state, roots)
+            .map_err(|e| fail(&e, "loads that do not move hold up no other scope"))?;
+        report::text(&format!(
+            "  longest wait for a scoped `list` beside two scopes' loads: {longest:?}"
+        ));
+        for root in roots {
+            ok(&["kill", &root.to_string()])?;
+        }
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
@@ -6375,9 +6421,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "`rhizo up --unlimited` says what it means and records it",
         "its warning, a `host unlimited` record, no `(default)` in `rhizo ps --tree`",
     )?;
-    if crate::cpython::root().join("usr/bin/python3").exists() {
-        out_of_memory("the VM has none left", (rhizo, &state), &ok)?;
-    }
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !cleared.contains("--clear-buffers")
@@ -6956,7 +6999,13 @@ fn big_cells(
     (rhizo, state): (&Path, &Path),
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
-    let free = || free_mib(ok);
+    let free = || -> Result<u64> {
+        let out = ok(&["stats"])?;
+        let free = out
+            .split_once("memory: ")
+            .and_then(|(_, r)| r.split('.').next()?.parse().ok());
+        free.ok_or_else(|| format!("`rhizo stats` said:\n{out}"))
+    };
     let python = |name: &str, source: &str| -> Result<String> {
         let (path, file) = (
             format!("/app/{name}.py"),
@@ -7040,94 +7089,7 @@ fn big_cells(
         ok(&["kill", cell])?;
     }
     let _ = std::fs::remove_file(&file);
-    out_of_memory("a cell without a memory limit", (rhizo, state), ok)
-}
-
-/// `rhizo run` prints why a cell ended for want of memory and names `--mem`,
-/// and the audit record of its end says it: a cell that holds 60 % of the
-/// free memory writes all of it over and over, so it copies it once the host
-/// forked it, until it is refused for `why` (change `finite-default-limits`,
-/// design D6). Its copy, which its generation tells apart, writes no more:
-/// else either could be the one refused. The cell goes on once it is refused
-/// the memory to look, which comes as an error it can catch.
-fn out_of_memory(
-    why: &str,
-    (rhizo, state): (&Path, &Path),
-    ok: &dyn Fn(&[&str]) -> Result<String>,
-) -> Result {
-    let source = format!(
-        "/app/writes.py=import os, time\nheld = bytearray({} << 20)\nstep = 1 << 20\n\
-         new = b'x' * (step >> 12)\n\
-         def read():\n    f = os.open('/run/rhizo/generation', os.O_RDONLY)\n    \
-         try: return os.read(f, 8)\n    finally: os.close(f)\n\
-         mine = read()\ndef copy():\n    \
-         try: return read() != mine\n    except OSError: return False\n\
-         print('held', flush=True)\nwhile True:\n    \
-         for at in range(0, len(held), step):\n        \
-         while copy(): time.sleep(1)\n        \
-         held[at:at + step:4096] = new\n",
-        free_mib(ok)? * 6 / 10
-    );
-    let run = ["run", "python", "--file", &source, "--", "/app/writes.py"];
-    let log = std::cell::RefCell::new(String::new());
-    let mut output = Chat::start(rhizo, state, &run, &log)?;
-    let cell = cell_in(&output.until("held")?)?.to_string();
-    let copy = ok(&["fork", &cell])?;
-    ends_for(why, &cell, &mut output, ok)?;
-    let copy = copy.split(['[', ']']).nth(1).unwrap_or_default();
-    ok(&["kill", copy])?;
-    // At its own limit, with a stack that grows: nested tuples, looked
-    // through in C, allocate nothing else.
-    let source = "/app/deep.py=nest = ()\nfor _ in range(9000): nest = (nest,)\nheld = []\n\
-         for size in (1 << 20, 1 << 17):\n    try:\n        \
-         while True: held.append(bytearray(size))\n    except MemoryError: pass\n\
-         print('held', flush=True)\nisinstance(1, nest)\nprint('still there')\n";
-    let run = [
-        "run",
-        "--mem",
-        "64M",
-        "python",
-        "--file",
-        source,
-        "--",
-        "/app/deep.py",
-    ];
-    let log = std::cell::RefCell::new(String::new());
-    let mut output = Chat::start(rhizo, state, &run, &log)?;
-    let cell = cell_in(&output.until("held")?)?.to_string();
-    ends_for("it reached its own limit of 64 MiB", &cell, &mut output, ok)
-}
-
-/// `output`, of `rhizo run`, ends with `cell` out of memory for `why`, and
-/// so says its audit record.
-fn ends_for(
-    why: &str,
-    cell: &str,
-    output: &mut Chat<'_>,
-    ok: &dyn Fn(&[&str]) -> Result<String>,
-) -> Result {
-    let faulted = format!("[rhizo] cell {cell} faulted");
-    let reason = format!("[rhizo] cell {cell} ran out of memory: {why}");
-    let said = output
-        .until(&faulted)
-        .and_then(|_| output.until(&reason))
-        .map_err(|e| format!("a cell refused memory: {e}"))?;
-    let record = ok(&["audit", "tail", "--cell", cell, "--kind", "ended"])?;
-    if !said.contains("`--mem`") || !record.contains(&format!("out of memory: {why}")) {
-        return Err(format!(
-            "a cell refused memory: {said}and its record: {record}"
-        ));
-    }
     Ok(())
-}
-
-/// The free memory `rhizo stats` shows, in MiB.
-fn free_mib(ok: &dyn Fn(&[&str]) -> Result<String>) -> Result<u64> {
-    let out = ok(&["stats"])?;
-    let free = out
-        .split_once("memory: ")
-        .and_then(|(_, r)| r.split('.').next()?.parse().ok());
-    free.ok_or_else(|| format!("`rhizo stats` said:\n{out}"))
 }
 
 /// A module made in a cell from wheels the host writes (change
