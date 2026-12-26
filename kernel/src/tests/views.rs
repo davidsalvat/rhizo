@@ -7,6 +7,7 @@
 
 use super::handles::until_printed;
 use super::*;
+use alloc::string::String;
 use rhizo_cap::{Actor, Error as CapError, Object};
 
 /// This area's tests, in execution order.
@@ -397,8 +398,8 @@ fn copies_without_a_view_keep_their_limits() {
     let child = host.tree().children(asker).next().expect("the copy");
     let sockets = host.tree().own(child).expect("live").sockets;
 
-    let mut got = alloc::string::String::new();
-    let mut want = alloc::string::String::new();
+    let mut got = String::new();
+    let mut want = String::new();
     for (id, sockets) in [(copies[0], 3), (copies[1], 3), (child, sockets)] {
         assert!(host.write_file(id, b"/go", b""));
         host.run(|h| h.finished(id).is_some());
@@ -449,10 +450,13 @@ fn a_child_without_views_asks_for_its_files() {
     let asker = asks_for_a_copy(&mut host, holder);
     super::collusion::with_spare(6 << 20, || {
         host.run(|h| {
-            let said = h.output(asker).unwrap_or_default();
-            said.windows(12).any(|w| w == b"template 12\n")
+            let said = String::from_utf8_lossy(h.output(asker).unwrap_or_default());
+            let answer = said.split_once("template ").map(|(_, rest)| rest);
+            answer.is_some_and(|rest| rest.ends_with('\n'))
         });
     });
+    let said = String::from_utf8_lossy(host.output(asker).unwrap_or_default()).into_owned();
+    assert!(said.ends_with("template 12\n"), "it was given: {said:?}");
     assert_eq!(host.tree().children(asker).count(), 0);
 }
 
