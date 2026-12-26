@@ -20,6 +20,14 @@ fn channel(net: &mut Net) -> [u32; 2] {
     Channels::endpoints(ch)
 }
 
+/// The oldest turn of the next session with some, as the kernel takes it
+/// once the answer has room for 4 bytes.
+fn next_turn(net: &mut Net) -> Option<(SessionEnd, Vec<u8>)> {
+    let end = net.next_session()?;
+    let (bytes, _) = net.take_turn(end, &mut 0, |_| 4).ok()?;
+    Some((end, bytes))
+}
+
 /// The next message on `h`, whole, with its handles.
 fn take(net: &mut Net, h: Handle) -> Result<(Vec<u8>, Vec<u32>)> {
     let (mut out, mut hs) = (Vec::new(), [0; H]);
@@ -751,7 +759,7 @@ fn accelerator_sessions_take_turns_and_answer() {
     assert_eq!(net.session(b), Some((5, 40)));
     assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b]);
     assert!(!net.serves(b.number), "no kernel endpoint");
-    assert!(!net.has_requests() && net.take_turn().is_none());
+    assert!(!net.has_requests() && net.next_session().is_none());
     let [c, _] = channel(&mut net);
     let sent = net.endpoint(c, 2, ALL).unwrap();
     net.send_message(cell, b"turn", &[sent]).unwrap();
@@ -761,9 +769,13 @@ fn accelerator_sessions_take_turns_and_answer() {
     let mut woken = Vec::new();
     net.drain_woken(|k| woken.push(k));
     assert!(woken.is_empty(), "nobody to wake");
-    assert_eq!(net.take_turn(), Some((b, b"turn".to_vec(), true)), "first");
-    assert_eq!(net.take_turn(), Some((b, b"again".to_vec(), false)));
-    assert!(!net.has_requests() && !net.has_turns() && net.take_turn().is_none());
+    assert_eq!(net.next_session(), Some(b));
+    assert!(!net.has_requests() && !net.has_turns() && net.next_session().is_none());
+    assert_eq!(net.turns(b), 2);
+    let mut take_turn = || net.take_turn(b, &mut 0, |_| 4);
+    assert_eq!(take_turn(), Ok((b"turn".to_vec(), true)), "more queued");
+    assert_eq!(take_turn(), Ok((b"again".to_vec(), false)));
+    assert_eq!(take_turn(), Err(Error::Again));
     net.end_call(|| Some(5)); // the cell waits on its end
     net.answer_turn(b, b"tokens").unwrap();
     net.drain_woken(|k| woken.push(k));
@@ -778,7 +790,8 @@ fn accelerator_sessions_take_turns_and_answer() {
     net.send_message(cell, b"late", &[]).unwrap();
     net.release(cell);
     assert_eq!(net.session(b), None);
-    assert!(!net.has_requests() && net.take_turn().is_none());
+    assert!(!net.has_requests() && net.next_session().is_none());
+    assert_eq!(net.take_turn(b, &mut 0, |_| 4), Err(Error::Pipe));
     assert_eq!(net.answer_turn(b, b"x"), Err(Error::Pipe));
     // Gone with the handle, and with the cell.
     let [d, e] = channel(&mut net);
@@ -798,6 +811,66 @@ fn accelerator_sessions_take_turns_and_answer() {
     );
 }
 
+/// Change `one-answer-per-turn` (design D1): a turn is taken once its
+/// longest answer fits, told by its first word, and stays queued until
+/// then. An answer that has no room all the same ends the session: the cell
+/// reads those before it, then end of file.
+#[test]
+fn a_turn_is_taken_once_its_answer_fits() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    let b = net.hold_session(b, 5, 40).unwrap();
+    let longest = |word: u32| word as usize;
+    for turn in [1u32, 2, 70_000] {
+        net.send_message(cell, &turn.to_le_bytes(), &[]).unwrap();
+    }
+    net.send_message(cell, b"\x01", &[]).unwrap();
+    assert!(net.take_turn(b, &mut 0, longest).is_ok());
+    // All but one byte of the queue's room.
+    let big = [7; MESSAGE_MAX as usize];
+    for len in [big.len(), big.len(), big.len(), big.len() - 1] {
+        net.answer_turn(b, &big[..len]).unwrap();
+    }
+    assert_eq!(net.take_turn(b, &mut 0, longest), Err(Error::TooMany));
+    assert_eq!(net.turns(b), 3, "still queued");
+    assert_eq!((net.next_session(), net.next_session()), (Some(b), None));
+    take(&mut net, cell).unwrap();
+    assert_eq!(
+        net.next_session(),
+        Some(b),
+        "room made for a turn that waits"
+    );
+    let mut taken = || net.take_turn(b, &mut 0, longest).map(|t| t.0);
+    assert_eq!(taken(), Ok(2u32.to_le_bytes().to_vec()));
+    assert_eq!(taken(), Err(Error::TooMany), "a longer answer");
+    take(&mut net, cell).unwrap();
+    assert!(net.take_turn(b, &mut 0, longest).is_ok());
+    assert_eq!(
+        net.take_turn(b, &mut 0, longest),
+        Ok((b"\x01".to_vec(), false)),
+        "shorter than a word"
+    );
+    while net.next_session().is_some() {}
+    take(&mut net, cell).unwrap();
+    assert_eq!(net.next_session(), None, "no turn waits");
+    net.answer_turn(b, b"").unwrap();
+    // 64 messages fill it too, of any size.
+    for _ in 0..QUEUE_MESSAGES_MAX - 2 {
+        net.answer_turn(b, b"").unwrap();
+    }
+    net.send_message(cell, &[0; 4], &[]).unwrap();
+    assert_eq!(net.take_turn(b, &mut 0, longest), Err(Error::TooMany));
+    assert_eq!(net.answer_turn(b, b"lost"), Err(Error::Pipe));
+    assert_eq!(net.session(b), None);
+    for _ in 0..QUEUE_MESSAGES_MAX {
+        take(&mut net, cell).unwrap();
+    }
+    let mut hs = [0; H];
+    let end = net.recv_message(cell, 1, &mut hs, &mut |_| true);
+    assert!(!matches!(end, Ok(Recv::Message { .. }) | Err(Error::Again)));
+}
+
 /// Change `add-accelerators` (design D10): a suspended cell's session
 /// stays held with its parked end, the turns queued on it waiting, and
 /// follows the cell resumed under a new identifier; it ends with that end
@@ -813,7 +886,7 @@ fn a_suspended_cells_sessions_wait_for_its_resume() {
     assert_eq!(net.session(b), Some((5, 40)), "still held");
     net.rekey_cell(5, 8);
     assert_eq!(net.session(b), Some((8, 40)), "the resumed cell's");
-    assert_eq!(net.take_turn(), Some((b, b"turn".to_vec(), true)));
+    assert_eq!(next_turn(&mut net), Some((b, b"turn".to_vec())));
     net.answer_turn(b, b"tokens").unwrap();
     assert_eq!(take(&mut net, cell), Ok((b"tokens".to_vec(), vec![])));
     // Dropped without a resume: its end closes, and the session with it.
@@ -824,8 +897,8 @@ fn a_suspended_cells_sessions_wait_for_its_resume() {
 
 /// Change `add-accelerators` (design D6): a session forked for a copy is
 /// held under its source's handle, for the copy, with the turns already
-/// queued waiting for the kernel, and its first turn taken as the
-/// source's was; it ends with the copy's end, not with its source.
+/// queued waiting for the kernel; it ends with the copy's end, not with its
+/// source.
 #[test]
 fn forked_sessions_keep_their_handle_and_turns() {
     let mut net = Net::new();
@@ -833,7 +906,7 @@ fn forked_sessions_keep_their_handle_and_turns() {
     let source = net.endpoint(a, 1, ALL).unwrap();
     let b = net.hold_session(b, 5, 40).unwrap();
     net.send_message(source, b"first", &[]).unwrap();
-    assert_eq!(net.take_turn(), Some((b, b"first".to_vec(), true)));
+    assert_eq!(next_turn(&mut net), Some((b, b"first".to_vec())));
     let [c, d] = channel(&mut net);
     let copy = net.endpoint(c, 2, ALL).unwrap();
     // A turn the copy inherited, queued before the kernel holds its end.
@@ -843,7 +916,7 @@ fn forked_sessions_keep_their_handle_and_turns() {
     assert_eq!(net.session(d), Some((6, 40)));
     assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b, d]);
     assert!(net.has_turns() && net.take_after());
-    assert_eq!(net.take_turn(), Some((d, b"queued".to_vec(), false)));
+    assert_eq!(next_turn(&mut net), Some((d, b"queued".to_vec())));
     // A fork of a session whose first turn is not taken yet.
     let [e, f] = channel(&mut net);
     let _untaken = net.endpoint(e, 3, ALL).unwrap();
@@ -852,7 +925,7 @@ fn forked_sessions_keep_their_handle_and_turns() {
     let second = net.endpoint(g, 4, ALL).unwrap();
     let h = net.fork_session(f, h, 6).unwrap();
     net.send_message(second, b"own", &[]).unwrap();
-    assert_eq!(net.take_turn(), Some((h, b"own".to_vec(), true)));
+    assert_eq!(next_turn(&mut net), Some((h, b"own".to_vec())));
     // The source ends; the copy's session stays until its end closes.
     net.release(source);
     assert_eq!(net.session(b), None);
@@ -865,9 +938,9 @@ fn forked_sessions_keep_their_handle_and_turns() {
 }
 
 /// Change `add-accelerators` (design D10): a session a loaded snapshot
-/// recorded is held under the handle the host bound, its first turn no
-/// opening, with the turns its snapshot kept waiting for the kernel; one
-/// with none waits for the cell's next.
+/// recorded is held under the handle the host bound, with the turns its
+/// snapshot kept waiting for the kernel; one with none waits for the
+/// cell's next.
 #[test]
 fn restored_sessions_take_their_kept_turns() {
     let mut net = Net::new();
@@ -877,17 +950,13 @@ fn restored_sessions_take_their_kept_turns() {
     let b = net.restore_session(b, 5, 40).unwrap();
     assert_eq!(net.session(b), Some((5, 40)));
     assert!(net.has_turns() && net.take_after());
-    assert_eq!(
-        net.take_turn(),
-        Some((b, b"kept".to_vec(), false)),
-        "no opening"
-    );
+    assert_eq!(next_turn(&mut net), Some((b, b"kept".to_vec())));
     let [c, d] = channel(&mut net);
     let other = net.endpoint(c, 2, ALL).unwrap();
     let d = net.restore_session(d, 5, 41).unwrap();
     assert!(!net.has_turns());
     net.send_message(other, b"next", &[]).unwrap();
-    assert_eq!(net.take_turn(), Some((d, b"next".to_vec(), false)));
+    assert_eq!(next_turn(&mut net), Some((d, b"next".to_vec())));
     net.release(cell);
     assert_eq!(net.session(b), None);
     let [_, closed] = channel(&mut net);
