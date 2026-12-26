@@ -196,6 +196,10 @@ fn stale(at: usize, stack: usize) -> i32 {
         check(r == at as isize, "mmap of the file");
     };
     twos();
+    // The file's page stays mapped here: else its frame, freed, would be the
+    // next fresh page, and an old translation as good as the new one.
+    let r = syscall(nr::MMAP, [0, 1, 1, 0x02, fd, PART]);
+    check(r > 0, "mmap of the file's page");
     let other = spawn_thread(last_reader, at + PART, stack, 0, &TID);
     check(other > 0, "clone");
     loop {
