@@ -70,11 +70,11 @@ use alloc::vec::Vec;
 /// of a scope, design D5 of `record-saves-in-the-kernel`, and the rights of a
 /// binding, design D3 of `bind-states-the-rights`; 15: connections to
 /// published ports, design D4 of `publish-ports`; 16: volumes, design D9 of
-/// `add-volumes`).
-pub const VERSION: u8 = 16;
+/// `add-volumes`; 17: what each cell uses, design D3 of `show-cell-usage`).
+pub const VERSION: u8 = 17;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 15;
+pub const PREVIOUS: u8 = 16;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -191,6 +191,7 @@ mod kind {
     pub const VOLUMES: u8 = 0x2b;
     pub const VOLUME_CREATE: u8 = 0x2c;
     pub const VOLUME_REMOVE: u8 = 0x2d;
+    pub const USAGE: u8 = 0x2e;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -718,9 +719,6 @@ impl<'a> Reader<'a> {
         &mut self,
         each: impl FnMut(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
-        if !self.1 {
-            return Err(Error::Malformed);
-        }
         match self.list(each)? {
             some if !some.is_empty() => Ok(some),
             _ => Err(Error::Malformed),
@@ -1616,6 +1614,10 @@ pub enum Request {
     /// Remove volume `name`, which no cell holds (version 16); replies
     /// [`Body::None`].
     VolumeRemove(Vec<u8>),
+    /// What the running and suspended cells numbered from `from` on use, or
+    /// `cell` alone, 0: every one (version 17, design D3 of
+    /// `show-cell-usage`); replies a [`Body::Part`] of [`Body::Usage`].
+    Usage { from: u32, cell: u32 },
 }
 
 /// A lockfile a cell asked for a module with, in a
@@ -1715,16 +1717,13 @@ impl Request {
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] for another, and for what names a
-    /// volume in the one before, which has none.
+    /// [`PREVIOUS`]); [`Error::Version`] for another, and for `usage` in the
+    /// one before, which has none.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let current = match version {
-            VERSION => true,
-            PREVIOUS => false,
-            _ => return Err(Error::Version),
-        };
-        if !current && self.names_volumes() {
-            return Err(Error::Version);
+        match self {
+            Request::Usage { .. } if version != VERSION => return Err(Error::Version),
+            _ if version != VERSION && version != PREVIOUS => return Err(Error::Version),
+            _ => {}
         }
         let mut w = Writer::default();
         let kind = match self {
@@ -2019,6 +2018,10 @@ impl Request {
                 w.bytes(name);
                 kind::VOLUME_REMOVE
             }
+            Request::Usage { from, cell } => {
+                w.u32(*from).u32(*cell);
+                kind::USAGE
+            }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
@@ -2266,7 +2269,7 @@ impl Request {
                         accel: r.u32()?,
                         budget: r.accel_budget()?,
                     },
-                    3 if r.1 => Grantable::Volume {
+                    3 => Grantable::Volume {
                         name: r.bytes()?,
                         at: r.bytes()?,
                     },
@@ -2386,12 +2389,16 @@ impl Request {
                 connection: r.u32()?,
                 piece: Piece::read(r)?,
             },
-            kind::VOLUMES if r.1 => Request::Volumes,
-            kind::VOLUME_CREATE if r.1 => Request::VolumeCreate {
+            kind::VOLUMES => Request::Volumes,
+            kind::VOLUME_CREATE => Request::VolumeCreate {
                 name: r.bytes()?,
                 shape: r.volume_shape()?,
             },
-            kind::VOLUME_REMOVE if r.1 => Request::VolumeRemove(r.bytes()?),
+            kind::VOLUME_REMOVE => Request::VolumeRemove(r.bytes()?),
+            kind::USAGE if r.1 => Request::Usage {
+                from: r.u32()?,
+                cell: r.u32()?,
+            },
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
@@ -2544,6 +2551,8 @@ pub enum Body {
         cells: Vec<u32>,
         volumes: Vec<Vec<u8>>,
     },
+    /// What cells use (version 17).
+    Usage(Vec<UsageInfo>),
     /// Part of a listing, the rows from a number on (version 8, design D1
     /// of `list-in-parts`): `body` has them.
     Part {
@@ -2556,6 +2565,91 @@ pub enum Body {
         left_out: u32,
         body: alloc::boxed::Box<Body>,
     },
+}
+
+/// What a running or suspended cell uses, in a [`Body::Usage`] (version 17,
+/// design D1 of `show-cell-usage`). What the kernel does not know is `None`,
+/// never a zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageInfo {
+    /// The cell, by the host's identifier.
+    pub cell: u32,
+    /// Its CPU time; `None` when this question starts the count.
+    pub cpu: Option<CpuTime>,
+    /// Bytes counted against its memory limit, or those of its snapshot.
+    pub memory: u64,
+    /// Its memory limit in bytes, `u64::MAX` without one.
+    pub memory_limit: u64,
+    /// What a suspended cell has in its snapshot only.
+    pub open: Option<OpenUse>,
+}
+
+/// The CPU time a cell took in the `counted_ns` before the reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTime {
+    pub ns: u64,
+    pub counted_ns: u64,
+}
+
+/// What a running cell has open, with its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenUse {
+    /// Bytes its own files take, of those of its memory.
+    pub files: u64,
+    pub descriptors: u32,
+    pub descriptor_limit: u32,
+    pub sockets: u32,
+    pub socket_limit: u32,
+    /// Model sessions, and the tokens of their contexts; `None` when the
+    /// kernel no longer keeps those of one.
+    pub sessions: u32,
+    pub tokens: Option<u64>,
+}
+
+impl UsageInfo {
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.cell).u8(self.cpu.is_some() as u8);
+        if let Some(c) = &self.cpu {
+            w.u64(c.ns).u64(c.counted_ns);
+        }
+        w.u64(self.memory).u64(self.memory_limit);
+        w.u8(self.open.is_some() as u8);
+        if let Some(o) = &self.open {
+            w.u64(o.files).u32(o.descriptors).u32(o.descriptor_limit);
+            w.u32(o.sockets).u32(o.socket_limit).u32(o.sessions);
+            w.u8(o.tokens.is_some() as u8);
+            if let Some(t) = o.tokens {
+                w.u64(t);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        Ok(UsageInfo {
+            cell: r.u32()?,
+            cpu: match r.flag()? {
+                true => Some(CpuTime {
+                    ns: r.u64()?,
+                    counted_ns: r.u64()?,
+                }),
+                false => None,
+            },
+            memory: r.u64()?,
+            memory_limit: r.u64()?,
+            open: match r.flag()? {
+                true => Some(OpenUse {
+                    files: r.u64()?,
+                    descriptors: r.u32()?,
+                    descriptor_limit: r.u32()?,
+                    sockets: r.u32()?,
+                    socket_limit: r.u32()?,
+                    sessions: r.u32()?,
+                    tokens: if r.flag()? { Some(r.u64()?) } else { None },
+                }),
+                false => None,
+            },
+        })
+    }
 }
 
 impl CellInfo {
@@ -2706,6 +2800,9 @@ impl Body {
                     w.bytes(v);
                 });
             }
+            Body::Usage(rows) => {
+                w.u8(16).list(rows, |w, u| u.write(w));
+            }
         }
     }
 
@@ -2760,7 +2857,7 @@ impl Body {
                     0 => Held::Cell(r.u32()?),
                     1 => Held::Endpoint(r.u32()?),
                     2 => Held::Accel(r.u32()?),
-                    3 if r.1 => Held::Volume(r.u32()?),
+                    3 => Held::Volume(r.u32()?),
                     _ => return Err(Error::Malformed),
                 };
                 let rights = r.u16()?;
@@ -2819,7 +2916,10 @@ impl Body {
             12 if outer => {
                 let (next, end, left_out) = (r.u32()?, r.u32()?, r.u32()?);
                 let body = Self::read(r, false)?;
-                if !matches!(body, Body::List(_) | Body::Grants(_) | Body::Approvals(_)) {
+                if !matches!(
+                    body,
+                    Body::List(_) | Body::Grants(_) | Body::Approvals(_) | Body::Usage(_)
+                ) {
                     return Err(Error::Malformed);
                 }
                 Body::Part {
@@ -2833,17 +2933,18 @@ impl Body {
                 sent: r.list(Reader::u32)?,
                 pending: r.list(Reader::u32)?,
             },
-            14 if r.1 => Body::Volumes(r.list(|r| {
+            14 => Body::Volumes(r.list(|r| {
                 Ok(VolumeInfo {
                     name: r.bytes()?,
                     shape: r.volume_shape()?,
                     held: if r.flag()? { Some(r.u32()?) } else { None },
                 })
             })?),
-            15 if r.1 => Body::Newer {
+            15 => Body::Newer {
                 cells: r.list(Reader::u32)?,
                 volumes: r.volumes(Reader::bytes)?,
             },
+            16 if r.1 => Body::Usage(r.list(UsageInfo::read)?),
             _ => return Err(Error::Malformed),
         })
     }

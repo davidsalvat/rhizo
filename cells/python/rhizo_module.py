@@ -44,7 +44,7 @@ import traceback
 # Control protocol (crate `rhizo-control`): magic, version, and the kinds
 # of `add` and of its replies.
 MAGIC = b"\x01Z"
-VERSION = 16
+VERSION = 17
 ADD, DONE, FAILED = 0x27, 0x81, 0x82
 # A message's most bytes on a channel.
 MESSAGE = 1 << 16
