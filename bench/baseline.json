@@ -473,7 +473,7 @@
       "cell.run_us/rhizo/firecracker": 6.711,
       "cell.run_us/rhizo/qemu-microvm": 6.708,
       "cell.run_us/rhizo/qemu-q35": 6.796,
-      "cell.save_diff_bytes": 2816423.0,
+      "cell.save_diff_bytes": 39319.0,
       "cell.save_diff_us/rhizo/cloud-hypervisor": 352.487,
       "cell.save_diff_us/rhizo/firecracker": 356.02,
       "cell.save_diff_us/rhizo/qemu-microvm": 357.454,

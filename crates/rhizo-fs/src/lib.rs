@@ -298,10 +298,13 @@ impl File {
     }
 }
 
+/// A directory's names, which copies of it share.
+type Entries = BTreeMap<Arc<[u8]>, Ino>;
+
 #[derive(Debug, Clone)]
 enum Node {
     Dir {
-        entries: BTreeMap<Vec<u8>, Ino>,
+        entries: Entries,
         parent: Ino,
     },
     File(File),
@@ -419,12 +422,15 @@ pub const O_NONBLOCK_FLAG: u32 = 0x800;
 /// `O_PATH`, the same on both architectures.
 pub const O_PATH_FLAG: u32 = 0o10_000_000;
 
-/// Free slots, the last freed taken first, with room for all of them:
-/// closing allocates nothing.
+/// What a volume's tables keep of what is open, so that no call walks what
+/// all its cells have open: free slots, the last freed taken first, with
+/// room for all of them (closing allocates nothing), and how many
+/// descriptions are open on each inode number.
 #[derive(Debug, Clone, Default)]
-struct Free {
-    fds: Vec<Fd>,
-    descs: Vec<u32>,
+struct Opened {
+    free_fds: Vec<Fd>,
+    free_descs: Vec<u32>,
+    on: Vec<u32>,
 }
 
 /// A slot of `free`, or the one after the last of `len`.
@@ -480,11 +486,11 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
-    /// In a volume's tables, the slots free in `fds` and `descs`. They hold
-    /// what every cell has open there, suspended copies too, so nothing may
-    /// search them (issue #621); no program sees their numbers. `None` in a
-    /// cell's, whose descriptors are the lowest free ones.
-    free: Option<Box<Free>>,
+    /// In a volume's tables, which hold what every cell has open there,
+    /// suspended copies too, what is to be known of `fds` and `descs`
+    /// without a search (issues #621, #650); no program sees their numbers.
+    /// `None` in a cell's, whose descriptors are the lowest free ones.
+    opened: Option<Box<Opened>>,
     /// Views mounted in the tree, once there is one (module `view`).
     views: Option<Box<view::Views>>,
 
@@ -547,7 +553,7 @@ impl Tables {
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
-            free: None,
+            opened: None,
             views: None,
 
             changes: 0,
@@ -618,10 +624,10 @@ impl Tables {
 
     /// Whether a description is open on inode `ino`.
     fn is_open(&self, ino: Ino) -> bool {
-        self.descs
-            .iter()
-            .flatten()
-            .any(|d| d.target == Target::Inode(ino))
+        match &self.opened {
+            Some(opened) => opened.on.get(ino as usize).is_some_and(|&n| n > 0),
+            None => (self.descs.iter().flatten()).any(|d| d.target == Target::Inode(ino)),
+        }
     }
 
     /// Frees inode `ino`, which nothing names or has open.
@@ -662,7 +668,7 @@ impl Tables {
     /// Names `ino` `name` in directory `dir`.
     fn link(&mut self, dir: Ino, name: &[u8], ino: Ino) {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
-            entries.insert(name.to_vec(), ino);
+            entries.insert(name.into(), ino);
             self.names += NAME_COST + name.len() as u64;
             if let Some(disk) = self.disk_mut() {
                 disk.renamed(dir, name, None, Some(ino));
@@ -709,10 +715,14 @@ impl Tables {
         if !self.places.is_empty() {
             self.set_place(d, None);
         }
-        if let Some(free) = &mut self.free {
-            free.descs.push(d);
+        let target = self.descs[d as usize].take().map(|d| d.target);
+        if let Some(opened) = &mut self.opened {
+            opened.free_descs.push(d);
+            if let Some(Target::Inode(ino)) = target {
+                opened.on[ino as usize] -= 1;
+            }
         }
-        match self.descs[d as usize].take().map(|d| d.target) {
+        match target {
             Some(Target::Socket(_)) => self.socket_descs -= 1,
             Some(Target::View(slot)) => self.drop_view_slot(slot),
             _ => {}
@@ -871,8 +881,8 @@ impl Tables {
     }
 
     fn new_fd(&mut self, desc: u32, min: Fd, cloexec: bool) -> Result<Fd> {
-        let free = match &mut self.free {
-            Some(free) => Some(free_slot(&mut free.fds, self.fds.len())),
+        let free = match &mut self.opened {
+            Some(opened) => Some(free_slot(&mut opened.free_fds, self.fds.len())),
             None => {
                 (min as usize..self.fd_limit).find(|&i| self.fds.get(i).is_none_or(Option::is_none))
             }
@@ -895,8 +905,15 @@ impl Tables {
             flags,
             refs: 1,
         });
-        let at = match &mut self.free {
-            Some(free) => free_slot(&mut free.descs, self.descs.len()),
+        let at = match &mut self.opened {
+            Some(opened) => {
+                if let Target::Inode(ino) = target {
+                    let len = opened.on.len().max(ino as usize + 1);
+                    opened.on.resize(len, 0);
+                    opened.on[ino as usize] += 1;
+                }
+                free_slot(&mut opened.free_descs, self.descs.len())
+            }
             None => (self.descs.iter().position(Option::is_none)).unwrap_or(self.descs.len()),
         };
         match self.descs.get_mut(at) {
@@ -1044,8 +1061,8 @@ impl Tables {
         let d = self.description(fd)?;
         self.may_close(fd, d)?;
         *index::get_mut(&mut self.fds, fd as usize).ok_or(Error::BadFd)? = None;
-        if let Some(free) = &mut self.free {
-            free.fds.push(fd);
+        if let Some(opened) = &mut self.opened {
+            opened.free_fds.push(fd);
         }
         self.forget_interest(fd);
         let desc = self.descs[d as usize]
