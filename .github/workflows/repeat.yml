@@ -1,0 +1,42 @@
+name: Repeat
+on:
+  push:
+    branches: [w10-two-builds]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - id: cpu
+        run: |
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
+          echo "cpu is$cpu"
+          case "$cpu" in *9V45*) echo go=1 >> "$GITHUB_OUTPUT" ;; esac
+      - if: steps.cpu.outputs.go
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: steps.cpu.outputs.go
+        uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - if: steps.cpu.outputs.go
+        run: |
+          git worktree add -q ../before e0fcac1
+          here=$PWD
+          for n in 1 2 3; do
+            for k in before after; do
+              [ $k = before ] && cd ../before || cd "$here"
+              from=$SECONDS
+              timeout 900 cargo xtask --arch x86_64 bench --vmm firecracker --no-reference --no-icount --runs 5 --output "/tmp/$k-$n.json" > /tmp/log 2>&1 || tail -n 5 /tmp/log
+              echo "$k $n in $((SECONDS - from)) s"
+              jq -r --arg k "$k" --arg n "$n" '.metrics[] | select((.name | test("^(cell|workload|module|control)\\.")) and .guest == "rhizo") | "M \($k) \($n) \(.name) \(.median) \(.unit)"' "/tmp/$k-$n.json" || true
+            done
+          done
