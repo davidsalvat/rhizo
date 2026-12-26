@@ -569,6 +569,41 @@ fn threads_beside_a_cut_read() {
     assert_eq!(call(&mut w, PREAD, &pread), (moved, Outcome::Resume));
 }
 
+/// Two threads append to one file through descriptors of their own: each
+/// write is whole in the file, though the first gives up the CPU.
+#[test]
+fn appends_of_two_threads_do_not_mix() {
+    let (mut w, _, other) = long_file(true);
+    let how = rhizo_fs::OpenFlags {
+        write: true,
+        append: true,
+        create: true,
+        ..Default::default()
+    };
+    let fds = [(); 2].map(|()| u64::from(w.fs.open(None, b"/log", how, 0x401).unwrap()));
+    let me = w.cell.threads.current().tid;
+    let mine = [fds[0], BASE + 1, LONG];
+    assert_eq!(call(&mut w, WRITE, &mine).1, Outcome::Yield);
+    w.poke(DATA, b"other");
+    assert!(w.cell.threads.make_current(other));
+    let theirs = [fds[1], DATA, 5];
+    assert_eq!(call(&mut w, WRITE, &theirs).1, Outcome::Block);
+    assert!(w.cell.threads.make_current(me));
+    assert_eq!(whole(&mut w, WRITE, &mine).0, LONG as i64);
+    assert_eq!(w.cell.threads.open, 0);
+    assert!(w.cell.threads.make_current(other));
+    assert_eq!(call(&mut w, WRITE, &theirs).0, 5);
+    let how = rhizo_fs::OpenFlags {
+        read: true,
+        ..Default::default()
+    };
+    let fd = w.fs.open(None, b"/log", how, 0).unwrap().into();
+    let log = in_file(&mut w, fd, 0, LONG + 6);
+    let all: Vec<u8> = (0..LONG).map(byte).chain(*b"other").collect();
+    let differs = log.iter().zip(&all).position(|(a, b)| a != b);
+    assert_eq!((log.len(), differs), (all.len(), None));
+}
+
 /// Another thread changes the list between two pieces: the call passes over
 /// what it moved in the list as it is now, and ends with its count if it
 /// holds no more.

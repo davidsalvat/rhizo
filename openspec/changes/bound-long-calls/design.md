@@ -294,6 +294,21 @@ The kernel goes on with a `read` or `write` at the own offset itself, as with
 a memory call. If that call comes to wait for a disk, the mark is gone and
 the others go on, as they do today.
 
+**A limit: other writers' bytes between two pieces.** Linux keeps one `write`
+to a file whole against another. Here a `write` of more than 64 KiB (a print
+of more than 4 KiB) that is cut keeps out only calls that wait for its end:
+
+| Writers of the same bytes, or of the same end of the file | Can they mix? |
+|---|---|
+| Two threads of a cell in `write` or `writev`, on one descriptor or two, `O_APPEND` or not | No: the second waits. Yes once the first waits for a disk half way, as before this change |
+| `pwrite64` beside any of them | Yes |
+| Two prints | Yes |
+| Two cells on a shared volume | Yes: the mark is of one cell |
+
+No byte is lost or written twice, and an append goes on at the end the file has
+by then. Processes that share files will be cells of their own, so the last row
+will hold for their logs too: an open question of `add-cell-processes`.
+
 This is looked at where a cell has several threads and takes its lock
 already, and at each turn of a cell. It comes with the memory calls
 (task 2.1), the first to need it.

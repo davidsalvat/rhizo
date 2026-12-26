@@ -84,7 +84,8 @@ pub(super) fn syscall(
     (outcome, tlb.shrank || pager_tlb.shrank)
 }
 
-/// Goes on with the call of `live` cut half way, in place of its thread (design D4 of `bound-long-calls`).
+/// Goes on with the call of `live` cut half way, in place of its thread
+/// (design D4 of `bound-long-calls`).
 #[cold]
 #[inline(never)]
 fn go_on(live: &mut Live) -> Outcome {
