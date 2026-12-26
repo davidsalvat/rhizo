@@ -460,6 +460,7 @@ fn modules_spend_their_cpu_time() {
     let rounds = add_until_refused(50_000_000, 1, false);
     assert!(rounds >= 1, "none fits");
     add_until_refused(2_000_000_000, 400_000_000, true);
+    assert_eq!(crate::cell::open_sockets(), 0);
 }
 
 /// One agent with `budget` ns of CPU time for modules of `each` ns, as in
@@ -544,6 +545,7 @@ fn add_until_refused(budget: u64, each: u64, save: bool) -> usize {
             1 => {
                 used += until(&mut host, module, SPIN);
                 let snapshot = host.suspend(module).expect("suspended");
+                crate::cell::close_parked(&snapshot);
                 host.drop_snapshot(&snapshot);
             }
             2 => used += until(&mut host, module, u64::MAX),
