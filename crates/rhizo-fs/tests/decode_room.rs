@@ -209,11 +209,11 @@ fn takes(f: impl FnOnce()) -> (i64, i64) {
 /// What a change to an inherited directory asks for covers what the change
 /// takes, from an empty directory up, whatever its names. And a cell with a
 /// memory limit asks the machine for none of it: its names count for it, and
-/// what a few names do not pay for, less than 1.1 KB, the room its limit
-/// leaves does.
+/// so does what a few names do not pay for, less than 1.2 KB with its place in
+/// the list of what is lent, while others hold the old directory.
 #[test]
 fn a_small_directorys_copy_is_paid_by_the_cell() {
-    const MARGIN: u64 = 1100;
+    const MARGIN: u64 = 1100 + 64;
     type Change<'a> = (&'a str, &'a dyn Fn(&mut Fs) -> Result<()>);
     for len in [1, 20, 200] {
         let name = |i: usize| format!("/d/{i:x<len$}").into_bytes();
@@ -239,8 +239,8 @@ fn a_small_directorys_copy_is_paid_by_the_cell() {
                     let what = format!("{what}, {left} of {made} names of {len}");
                     assert_eq!(change(&mut copy), Err(Error::NoMemory), "{what}");
                     let asked = copy.copies();
-                    assert_eq!(asked.bytes.saturating_sub(asked.names + asked.list), 0);
-                    assert!(asked.list <= MARGIN, "{what}: {asked:?}");
+                    assert_eq!(asked.bytes.saturating_sub(asked.names + asked.lent), 0);
+                    assert!(asked.lent <= MARGIN, "{what}: {asked:?}");
                     copy.grant();
                     let (took, _) = takes(|| change(&mut copy).unwrap());
                     let new = copy.charged().saturating_sub(before);
@@ -250,6 +250,164 @@ fn a_small_directorys_copy_is_paid_by_the_cell() {
             }
         }
     }
+}
+
+/// What a cell with a memory limit counts covers what its changes take while
+/// a copy of it holds what it had: a thousand directories, a long file, its
+/// tables. It counts no more once the copy is gone, and a change that then
+/// fails counts nothing.
+#[test]
+fn what_a_cell_lends_covers_what_it_took() {
+    const DIRS: usize = 1000;
+    let mut fs = Fs::new();
+    for i in 0..DIRS {
+        fs.mkdir(None, format!("/{i}").as_bytes()).unwrap();
+    }
+    fs.put_file(b"/long", &vec![1; 1000 * BLOCK]).unwrap();
+    let mut lent = 0;
+    let (_, took) = takes(|| {
+        let copy = fs.clone();
+        fs.own_lent(fs.own_copies().lent);
+        for i in 0..=DIRS {
+            let dir = if i < DIRS {
+                format!("/{i}")
+            } else {
+                String::new()
+            };
+            let change = |fs: &mut Fs| fs.unlink(None, format!("{dir}/none").as_bytes(), false);
+            let add = |fs: &mut Fs| match i {
+                DIRS => fs.unlink(None, b"/long", false),
+                _ => fs.write_file(format!("/{i}/x").as_bytes(), b""),
+            };
+            assert!(change(&mut fs).is_err(), "{i}");
+            assert_eq!(add(&mut fs), Err(Error::NoMemory), "{i}");
+            let asked = fs.copies();
+            assert_eq!(asked.names, 0, "a source's names count already");
+            let before = fs.lent();
+            for op in [&change as &dyn Fn(&mut Fs) -> Result<()>, &add] {
+                fs.grant();
+                fs.lend(asked.lent);
+                let done = op(&mut fs);
+                fs.end_grant();
+                let back = fs.end_lend();
+                let now = fs.lent() - before;
+                assert_eq!(now + back, asked.lent, "{i}");
+                assert_eq!(now > 0, done.is_ok(), "{i}");
+            }
+        }
+        lent = fs.lent() as i64;
+        assert_eq!(fs.lent_back(), 0, "the copy holds all of it");
+        std::mem::forget(copy);
+    });
+    let names = DIRS as i64 * 257;
+    assert!(took <= lent + names, "{took} of {lent} and {names}");
+    assert!(lent <= 3 * took, "{lent} for {took}");
+}
+
+/// What a cell copied while others held it, and still points to, moves when
+/// the other changes it, though nobody else reads it: the tables, a long
+/// file, a pipe, and a thousand directories, all or some of whose names it
+/// counted before. They ask for no less than they then take, and only once.
+#[test]
+fn what_a_lender_points_to_is_asked_for_too() {
+    const DIRS: usize = 1000;
+    type Change<'a> = &'a dyn Fn(&mut Fs, usize) -> Result<()>;
+    let add: Change<'_> = &|fs, i| match i {
+        DIRS => fs.write(3, b"x", Some(0)).map(drop),
+        i if i > DIRS => fs.write_pipe(5, b"x").map(drop),
+        _ => fs.write_file(format!("/{i}/x").as_bytes(), b""),
+    };
+    let write = OpenFlags {
+        write: true,
+        ..OpenFlags::default()
+    };
+    let truncate = OpenFlags {
+        truncate: true,
+        ..write
+    };
+    let empty: Change<'_> = &|fs, i| match i {
+        DIRS => fs.open(None, b"/long", truncate, 1).map(drop),
+        i if i > DIRS => fs.read_pipe(4, 1, &mut |_| true).map(drop),
+        _ => fs.unlink(None, format!("/{i}/y").as_bytes(), false),
+    };
+    for change in [add, empty] {
+        let mut source = Fs::new();
+        for i in 0..DIRS {
+            source.mkdir(None, format!("/{i}").as_bytes()).unwrap();
+            let y = format!("/{i}/y");
+            source.write_file(y.as_bytes(), b"").unwrap();
+        }
+        source.put_file(b"/long", &vec![1; 1000 * BLOCK]).unwrap();
+        source.open(None, b"/long", write, 1).unwrap();
+        source.pipe(false, false).unwrap();
+        source.write_pipe(5, b"y").unwrap();
+        let mut copy = source.clone();
+        source.own_lent(source.own_copies().lent);
+        // Each once, and what they took beyond what was asked and counted:
+        // the cell's own lists as they grow, which nobody shares.
+        const LISTS: i64 = 40 << 10;
+        let all = |fs: &mut Fs, alone: bool| {
+            let mut paid = 0;
+            let (_, took) = takes(|| {
+                for i in 0..DIRS + 2 {
+                    let before = fs.charged();
+                    if change(fs, i) == Err(Error::NoMemory) {
+                        let asked = fs.copies();
+                        assert!(asked.bytes <= asked.names + asked.list + asked.lent);
+                        assert!(!alone || asked.lent == 0, "{i}: nobody else reads it");
+                        fs.grant();
+                        fs.lend(asked.lent);
+                        change(fs, i).unwrap();
+                        fs.end_grant();
+                        let _ = fs.end_lend();
+                        paid += asked.bytes;
+                    }
+                    paid += fs.charged().saturating_sub(before);
+                }
+            });
+            assert!(took <= paid as i64 + LISTS, "{took} of {paid}");
+        };
+        all(&mut source, false);
+        let asked = copy.own_copies();
+        let (took, _) = takes(|| copy.own_lent(asked.lent));
+        assert!(asked.lent == 0 && took as u64 <= asked.bytes, "{took}");
+        all(&mut copy, true);
+        // Its own from now on: at most names are left to count.
+        let (_, took) = takes(|| {
+            for i in 0..DIRS + 2 {
+                if change(&mut copy, i) == Err(Error::NoMemory) {
+                    let asked = copy.copies();
+                    assert_eq!(asked.bytes, 0, "{i}: {asked:?}");
+                }
+            }
+        });
+        assert!(took <= LISTS, "{took}");
+    }
+}
+
+/// A cell counts for so many things others hold and for no more, until they
+/// let go of some. A look at all of them is short.
+#[test]
+fn what_a_cell_lends_is_bounded() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/f", b"x").unwrap();
+    let mut copies = Vec::new();
+    let mut lent = 0;
+    let refused = loop {
+        copies.push(fs.clone());
+        let asked = fs.own_copies();
+        if !fs.may_lend(&asked) {
+            break asked;
+        }
+        fs.own_lent(asked.lent);
+        lent += usize::from(asked.lent > 0);
+    };
+    assert_eq!(lent, 4 * INODES_MAX);
+    assert!(refused.lent > 0 && fs.may_have_back(false));
+    assert_eq!(fs.lent_back(), 0);
+    drop(copies.remove(1));
+    assert_eq!(fs.lent_back(), refused.lent);
+    assert!(fs.may_lend(&refused));
 }
 
 /// A volume's lock is let go between what a change asks for and its next

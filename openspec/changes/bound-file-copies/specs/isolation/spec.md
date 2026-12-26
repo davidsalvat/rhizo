@@ -65,6 +65,36 @@ NOT be refused them, whatever other cells took.
 - **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
 - **THEN** what it counts does not grow from one resume to the next
 
+### Requirement: Copies count while others hold the old ones
+What a cell with a memory limit copies of its files' tables, directories,
+block lists, pipes and `epoll` lists because other cells hold them SHALL
+count against its memory as far as its limit leaves room, until no other
+cell holds the old ones. The cell SHALL NOT be refused what fits its limit
+because of what other cells took, and SHALL have the memory back when it asks
+for more than its limit leaves. File data is not covered.
+
+#### Scenario: A source changes its directories beside a full machine
+- **WHEN** a cell with a memory limit and 1500 directories is forked, a cell without a limit takes every frame it can, and the source makes a directory in each of its own
+- **THEN** every call works, and the source counts 1 KB more for each directory
+
+#### Scenario: The copy ends
+- **WHEN** the copy ends and the source asks for more memory than its limit leaves
+- **THEN** what it counted for the old directories no longer counts
+
+#### Scenario: The copy is left alone with the old ones
+- **WHEN** a source with a memory limit changed a directory, its copy without a limit is the only holder of the old one, and no memory is left for cells
+- **THEN** the copy's change of that directory fails with `ENOMEM` and takes nothing of the kernel's reserve
+
+### Requirement: Old ones a cell counts for are bounded
+A cell with a memory limit SHALL count for at most 16,384 old ones at a time.
+A change that would add one more SHALL fail with `ENOMEM`, with nothing
+changed or counted, until another cell lets go of one. This SHALL NOT keep
+any other cell from its own changes.
+
+#### Scenario: Too many old ones
+- **WHEN** a cell counts for 16,384 old ones and changes one more thing a copy holds
+- **THEN** the change fails with `ENOMEM`, a copy of the cell can still make its own changes, and once one old one is let go of the cell's change succeeds
+
 ### Requirement: Block lists count
 What a cell's memory counts for a file SHALL cover the list of its blocks,
 written or not, and so SHALL what a volume's limit counts.

@@ -36,8 +36,7 @@ use rhizo_hal::index;
 
 pub use codec::Base;
 pub use codec::DecodeError;
-use copies::Copies;
-pub use copies::Fs;
+pub use copies::{Copies, Fs};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
@@ -578,6 +577,8 @@ pub struct Tables {
     room: u64,
     /// What the last operation that failed with [`Error::NoMemory`] needs.
     copies: Copies,
+    /// The parts of it other cells hold, and the bytes of each.
+    sharing: Vec<(copies::Held, u64)>,
 }
 
 impl Tables {
@@ -627,6 +628,7 @@ impl Tables {
             own_bytes: 0,
             room: u64::MAX,
             copies: Copies::default(),
+            sharing: Vec::new(),
         }
     }
 
@@ -1116,6 +1118,7 @@ impl Tables {
             return Err(Error::TextBusy);
         }
         if flags.truncate && flags.write {
+            self.may_replace(ino)?;
             let Inode { links, node } = self.inode(ino);
             match node {
                 Node::File(_) => {

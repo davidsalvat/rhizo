@@ -14,6 +14,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(differential_colluders, 60),
     ktest_case!(reserved_probe_beside_an_unlimited_hog),
     ktest_case!(a_reserved_cell_changes_shared_files_beside_a_hog),
+    ktest_case!(a_limited_source_pays_for_what_its_copy_holds),
+    ktest_case!(a_copy_asks_for_what_its_source_points_to),
     ktest_case!(the_hosts_changes_to_copies_ask_for_memory),
     ktest_case!(copies_with_handles_ask_for_their_tables),
     ktest_case!(colluders_on_loopback),
@@ -260,6 +262,97 @@ fn a_reserved_cell_changes_shared_files_beside_a_hog() {
     assert!(host.kill(source) && host.kill(hog));
     host.run(|_| false);
     assert_eq!(memory::RESERVE.frames(), aside, "nothing still set aside");
+}
+
+/// The same for the source: with a memory limit and a copy, it changes
+/// 1500 directories beside a cell that took every frame it could. What it
+/// copied counts for it while the copy holds the old ones, and no more once
+/// the copy is gone and it asks for memory.
+fn a_limited_source_pays_for_what_its_copy_holds() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = spawn(&mut host, "namer", &[b"each"]);
+    assert!(host.set_quota(source, reserved(16, 1)));
+    host.run(|h| h.asleep(source));
+    let copy = host.fork(source, 1).expect("fork namer")[0];
+    assert!(host.wake(source));
+    host.run(|h| h.asleep(source));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    let counted = |h: &mut Host| h.counted_frames(source).expect("live") * FRAME_SIZE;
+    let wake = |h: &mut Host, said: &[u8]| {
+        assert!(h.wake(source));
+        h.run(|h| {
+            h.finished(source).is_some() || h.output(source).is_some_and(|o| o.ends_with(said))
+        });
+        assert!(h.finished(source).is_none(), "{:?}", ended(h, source));
+        h.run(|h| h.asleep(source));
+    };
+    let start = counted(&mut host);
+    wake(&mut host, b"changed\n");
+    // A name in each, and the directory it copied: 1 KB, however empty.
+    let (names, copied) = (1500 * 257, 1500 * 1024);
+    let changed = counted(&mut host);
+    assert!(
+        changed >= start + names + copied,
+        "{start} bytes, then {changed}"
+    );
+    assert!(host.kill(copy));
+    wake(&mut host, b"full\n");
+    let left = counted(&mut host);
+    assert!(left + copied <= changed, "{changed} bytes, then {left}");
+    assert!(host.kill(source) && host.kill(hog));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// The other way round: the source changed its 1500 directories, so the copy
+/// is the only one left with the old ones, which move as it changes them.
+/// With a memory limit it can beside a cell that took every frame it could.
+/// Without one it asks: with nothing left for cells it is refused, and not
+/// if its source counts for nothing, as what it has then stays in place.
+fn a_copy_asks_for_what_its_source_points_to() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = spawn(&mut host, "namer", &[b"each"]);
+    assert!(host.set_quota(source, reserved(16, 1)));
+    host.run(|h| h.asleep(source));
+    let copy = host.fork(source, 1).expect("fork namer")[0];
+    assert!(host.set_quota(copy, reserved(16, 1)));
+    for id in [source, source, copy] {
+        assert!(host.wake(id));
+        host.run(|h| h.asleep(id));
+    }
+    let changed = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"changed\n"));
+    assert!(changed(&mut host, source) && !changed(&mut host, copy));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    assert!(host.wake(copy));
+    host.run(|h| h.finished(copy).is_some() || changed(h, copy));
+    assert!(host.finished(copy).is_none(), "{:?}", ended(&host, copy));
+    for id in [source, copy, hog] {
+        assert!(host.kill(id));
+    }
+    drop(host);
+
+    for lends in [true, false] {
+        let mut host = Host::new();
+        let source = with_many_names(&mut host);
+        if lends {
+            assert!(host.set_quota(source, reserved(16, 1)));
+        }
+        let copy = host.fork(source, 1).expect("fork namer")[0];
+        host.run(|h| h.asleep(copy) && h.output(copy).is_some_and(|o| o.ends_with(b"ready\n")));
+        assert!(host.write_file(source, b"/new", b""), "the source changes");
+        assert!(host.wake(copy));
+        with_spare(0, || host.run(|h| h.asleep(copy)));
+        let said: &[u8] = if lends { b"refused\n" } else { b"removed\n" };
+        let output = host.output(copy).expect("live");
+        assert!(output.ends_with(said), "{lends}");
+        assert!(host.kill(source) && host.kill(copy));
+        drop(host);
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// A cell with nearly all the names it may have, waiting for the host to

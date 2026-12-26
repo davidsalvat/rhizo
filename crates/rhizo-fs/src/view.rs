@@ -830,8 +830,11 @@ impl Tables {
         &mut self,
         done: core::result::Result<Result<R>, Copies>,
     ) -> Result<R> {
-        done.unwrap_or_else(|needs| {
+        done.unwrap_or_else(|mut needs| {
+            // What others hold of a volume is not the cell's to count.
+            needs.list += core::mem::take(&mut needs.lent).min(1024);
             self.copies = needs;
+            self.sharing.clear();
             Err(Error::NoMemory)
         })
     }
