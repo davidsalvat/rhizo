@@ -66,6 +66,13 @@ one process never exclude each other. Between cells it is not told: both wait
 until one ends, frees its lock or gets a signal. A cell that waits can always
 be killed and suspended, as one that waits for a pipe.
 
+**A known difference.** Linux fixes the range of an `F_SETLKW` at the call. Here
+each look reads `struct flock` again and, for `SEEK_CUR` and `SEEK_END`, takes
+the offset or the size of that moment. It shows only if another thread of the
+cell moves the offset, or somebody changes the size or that memory, while the
+call waits. SQLite asks with `SEEK_SET`, as does Python's `lockf` by default. Fixing it takes a place
+in the saved state of a thread.
+
 All that wait for the inode try again, and the first one wins. There is no
 queue, so a cell can be overtaken. Alternative: grant the lock to the first
 that waits at the moment it is freed. Rejected: that cell may have a signal
@@ -84,9 +91,11 @@ leaves nothing.
   cells write has 256 for each of them, and the look is made under its lock:
   the time at 64 cells is measured (task 2.4), and over 20 us the locks get a
   list for each inode before the change is merged.
-- **The holder pays.** A lock on own files counts as a name does
-  (`Tables::charged`), 48 bytes. In a volume, the owner must not pay for what
-  others lock: a cell's first lock there adds the room of all its 256
+- **The holder pays.** Locks on own files count as names do
+  (`Tables::charged`), 48 bytes for each place in their list, which grows and
+  shrinks by 16. A lock with no memory for that gives `ENOLCK` and changes
+  nothing. An unlock needs none, unless it cuts a lock in two.
+  In a volume, the owner must not pay for what others lock: a cell's first lock there adds the room of all its 256
   (12 KiB) to the cell's own memory, until the view goes. A single amount
   needs no count that follows what others free.
 

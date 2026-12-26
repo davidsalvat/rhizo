@@ -13,8 +13,13 @@ pub(crate) const FLOCK: u32 = SHARED | EXCLUSIVE;
 
 /// Ranges a cell may lock on its own files (design D3).
 pub const LOCKS_MAX: usize = 1024;
-/// Bytes a locked range counts against the cell's memory.
-pub const LOCK_COST: u64 = 48;
+/// Bytes a place in the list of locked ranges counts against the cell's
+/// memory.
+const LOCK_COST: u64 = 48;
+/// Places the list grows by, and has at most without a range in them.
+const STEP: usize = 16;
+/// Bytes one more lock counts, with one it cuts in two.
+pub const LOCK_ROOM: u64 = STEP as u64 * LOCK_COST;
 /// The last byte a range can hold, as on Linux (`OFFSET_MAX`).
 pub const LAST: u64 = i64::MAX as u64;
 
@@ -115,8 +120,8 @@ impl Tables {
         had
     }
 
-    /// The range, first in the file, that keeps `holder` from locking `range` of the file
-    /// of `fd` (`F_GETLK`).
+    /// The range, first in the file, that keeps `holder` from locking `range`
+    /// of the file of `fd` (`F_GETLK`).
     pub fn lock_on(&self, fd: Fd, holder: Holder, range: Range) -> Result<Option<(Holder, Range)>> {
         let (d, ino) = self.lockable(fd)?;
         let by = (holder == Holder::Description).then_some(d);
@@ -190,7 +195,10 @@ impl Tables {
                 count -= 1;
             }
         }
-        if count > most {
+        // Asked for before anything changes, and before the ranges are cut.
+        let (held, places) = (self.locks.len(), count.next_multiple_of(STEP));
+        let grows = count > held;
+        if count > most || grows && self.locks.try_reserve_exact(places - held).is_err() {
             return Err(Error::NoLocks);
         }
         let (mut rest, mut freed) = (None, false);
@@ -254,9 +262,20 @@ impl Tables {
     /// Locks may have been `freed`: threads that wait for one look again.
     fn locks_freed(&mut self, freed: bool) {
         self.changes += u64::from(freed);
-        if self.locks.capacity() > 2 * self.locks.len() + 8 {
-            self.locks.shrink_to_fit();
+        let places = self.locks.len().next_multiple_of(STEP);
+        if self.locks.capacity() > places {
+            // Without memory for a shorter list, this one stays.
+            let mut shorter = Vec::new();
+            if shorter.try_reserve_exact(places).is_ok() {
+                shorter.append(&mut self.locks);
+                self.locks = shorter;
+            }
         }
+    }
+
+    /// Bytes the locked ranges count: the places the list has for them.
+    pub(crate) fn locks_charged(&self) -> u64 {
+        self.locks.len().next_multiple_of(STEP) as u64 * LOCK_COST
     }
 
     /// The offset of the description of `fd`, for a range that starts there.

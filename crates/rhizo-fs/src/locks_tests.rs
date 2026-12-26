@@ -91,18 +91,24 @@ fn ranges_go_as_posix_has_it() {
 fn locks_are_bounded_and_counted() {
     let (mut fs, [a, ..]) = files();
     let before = fs.charged();
-    let mut lock = |i: u64| fs.lock(a, Holder::Process, range(4 * i, 4 * i + 2, true));
+    let lock = |fs: &mut Fs, i: u64| fs.lock(a, Holder::Process, range(4 * i, 4 * i + 2, true));
     for i in 0..LOCKS_MAX as u64 {
-        lock(i).unwrap();
+        lock(&mut fs, i).unwrap();
+        let counted = fs.charged() - before;
+        let takes = fs.locks.capacity() as u64 * size_of::<locks::Lock>() as u64;
+        assert!(takes <= counted, "{takes} bytes, {counted} counted");
     }
-    assert_eq!(lock(5000), Err(Error::NoLocks));
-    lock(7).unwrap();
-    assert_eq!(fs.charged() - before, LOCKS_MAX as u64 * LOCK_COST);
+    assert_eq!(lock(&mut fs, 5000), Err(Error::NoLocks));
+    lock(&mut fs, 7).unwrap();
+    assert_eq!(fs.charged() - before, LOCKS_MAX as u64 * 48);
     let middle = range(1, 1, false);
     assert_eq!(
         fs.unlock(a, Holder::Process, middle, true),
         Err(Error::NoLocks)
     );
+    let half = range(0, 4 * 500 - 1, false);
+    fs.unlock(a, Holder::Process, half, false).unwrap();
+    assert!(fs.locks.capacity() * size_of::<locks::Lock>() <= (fs.charged() - before) as usize);
     fs.unlock(a, Holder::Process, range(0, LAST, false), false)
         .unwrap();
     assert_eq!(fs.charged(), before);

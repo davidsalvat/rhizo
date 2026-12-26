@@ -1,7 +1,7 @@
 //! `flock` and the record locks of `fcntl` (change `add-file-locks`).
 
 use super::*;
-use rhizo_fs::{Error, Holder, LAST, LOCK_COST, Range};
+use rhizo_fs::{Error, Holder, LAST, LOCK_ROOM, Range};
 
 const F_RDLCK: u16 = 0;
 const F_WRLCK: u16 = 1;
@@ -125,16 +125,14 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
             Err(_) => -EFAULT,
         };
     }
-    // A lock, and one it cuts in two.
-    let most = 2 * LOCK_COST;
     let before = cx.held();
-    let room = cx.store(most);
+    let room = cx.store(LOCK_ROOM);
     let done = match kind {
         F_UNLCK => cx.fs.unlock(fd, holder, range, room),
         _ if room => cx.fs.lock(fd, holder, range),
         _ => Err(Error::NoLocks),
     };
-    cx.settle(if room { most } else { 0 }, before);
+    cx.settle(if room { LOCK_ROOM } else { 0 }, before);
     match done {
         Ok(()) => 0,
         Err(Error::Again) if matches!(cmd, 7 | 38) => BLOCK,

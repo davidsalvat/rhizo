@@ -40,7 +40,7 @@ use copies::Copies;
 pub use copies::Fs;
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
-pub use locks::{Holder, LAST, LOCK_COST, LOCKS_MAX, Range};
+pub use locks::{Holder, LAST, LOCK_ROOM, LOCKS_MAX, Range};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
@@ -821,7 +821,7 @@ impl Tables {
             + self.names
             + self.interests * INTEREST_COST
             + self.place_bytes
-            + self.locks.len() as u64 * locks::LOCK_COST;
+            + self.locks_charged();
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(Tables::charged),
