@@ -88,7 +88,7 @@ impl Host {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[0] = id;
-            TAKEN[0].store(now, Ordering::Relaxed);
+            start_slice(0, now);
             s.idle &= !1;
             Some(live)
         });

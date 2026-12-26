@@ -46,6 +46,9 @@ fn decoded_files(snapshot: &Snapshot) -> (Fs, u64) {
         false => Fs::decode_trusted_sharing(mine, base).ok(),
     })
     .unwrap_or_else(|| snapshot.files());
+    if let Some(program) = snapshot.program() {
+        fs.restore_program(program);
+    }
     let tables = fs.count_tables();
     (fs, tables)
 }

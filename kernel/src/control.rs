@@ -2003,7 +2003,10 @@ impl Server {
                     entry.signal = u8::try_from(sig).ok();
                 }
                 let id = entry.id;
-                ended(record, finished.id, state);
+                match finished.short {
+                    None => ended(record, finished.id, state),
+                    Some(short) => record(Kind::Ended, finished.id, 0, starved(&short).as_bytes()),
+                }
                 self.ports_ended(finished.id, matches!(finished.ending, Ending::Exit(_)));
                 self.end(id, state);
             }
@@ -2256,6 +2259,25 @@ impl Server {
 /// there: none while the host's connection is lost.
 fn room(most: usize) -> usize {
     crate::vsock::queued().map_or(0, |n| most.saturating_sub(n))
+}
+
+/// How a cell ended for want of memory, for people on the host (change
+/// `finite-default-limits`, design D6): the cell is told nothing.
+fn starved(short: &cell::Short) -> String {
+    let (held, copied) = (short.held, short.copied);
+    let why = match short.by {
+        memory::Refused::Rule => "a cell without a memory limit leaves a quarter free for others",
+        memory::Refused::Full => "the VM has none left",
+        memory::Refused::Limit => {
+            return format!(
+                "Fault: out of memory: it reached its own limit of {} MiB; it held {held} MiB",
+                short.limit
+            );
+        }
+    };
+    format!(
+        "Fault: out of memory: {why}; it held {held} MiB of its own and copied {copied} MiB it shared"
+    )
 }
 
 /// Audits the end of kernel cell `cell` with `record`.

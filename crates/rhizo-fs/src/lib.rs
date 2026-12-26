@@ -19,7 +19,9 @@ extern crate alloc;
 
 mod codec;
 mod copies;
+mod dev;
 mod io;
+mod program;
 mod rhizo;
 pub mod store;
 mod view;
@@ -36,6 +38,7 @@ pub use codec::Base;
 pub use codec::DecodeError;
 use copies::Copies;
 pub use copies::Fs;
+pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
@@ -123,6 +126,8 @@ pub enum Error {
     Refused,
     /// The kernel keeps it: `/run/rhizo`, or a read-only view (`EROFS`).
     ReadOnly,
+    /// The file of the running program, opened to write (`ETXTBSY`).
+    TextBusy,
     /// Opened through a view since revoked (`EIO`).
     Io,
     /// Across a view's boundary (`EXDEV`).
@@ -154,6 +159,7 @@ impl Error {
             Error::Invalid => 22,
             Error::TooManySockets => 23,
             Error::TooManyFiles => 24,
+            Error::TextBusy => 26,
             Error::TooBig => 27,
             Error::ReadOnly => 30,
             Error::NoSpace => 28,
@@ -362,6 +368,8 @@ enum Node {
     Socket(u64),
     /// An entry of `/run/rhizo`, kept by the kernel (module `rhizo`).
     Kept(Kept),
+    /// A file of `/dev`, in no table (module `dev`).
+    Device(Device),
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +399,8 @@ pub enum Kind {
     Handle,
     /// A socket, or a Unix socket's name.
     Socket,
+    /// A file of `/dev`.
+    Device(Device),
 }
 
 /// What an open file description refers to.
@@ -535,6 +545,9 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
+    /// The file the cell was started from, held as if open (module
+    /// `program`).
+    program: Option<Ino>,
     /// In a volume's tables, which hold what every cell has open there,
     /// suspended copies too, what is to be known of `fds` and `descs`
     /// without a search (issues #621, #650); no program sees their numbers.
@@ -603,6 +616,7 @@ impl Tables {
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
+            program: None,
             opened: None,
             views: None,
 
@@ -629,9 +643,11 @@ impl Tables {
     }
 
     fn inode(&self, ino: Ino) -> &Inode {
-        self.inodes[ino as usize]
-            .as_deref()
-            .expect("inode numbers in use are valid")
+        match self.inodes.get(ino as usize) {
+            Some(slot) => slot.as_deref(),
+            None => dev::inode(ino),
+        }
+        .expect("inode numbers in use are valid")
     }
 
     fn inode_mut(&mut self, ino: Ino) -> &mut Inode {
@@ -672,8 +688,14 @@ impl Tables {
         }
     }
 
-    /// Whether a description is open on inode `ino`.
+    /// Whether a description is open on inode `ino`, or it is the program's
+    /// file, held as if one were.
     fn is_open(&self, ino: Ino) -> bool {
+        self.program == Some(ino) || self.has_open(ino)
+    }
+
+    /// Whether a description is open on inode `ino`.
+    fn has_open(&self, ino: Ino) -> bool {
         match &self.opened {
             Some(opened) => opened.on.get(ino as usize).is_some_and(|&n| n > 0),
             None => (self.descs.iter().flatten()).any(|d| d.target == Target::Inode(ino)),
@@ -936,10 +958,7 @@ impl Tables {
             b"." => Ok(dir),
             b".." if self.views.is_some() && self.mount_root(dir) => Ok(dir),
             b".." => Ok(*parent),
-            name => {
-                let ino = *entries.get(name).ok_or(Error::NotFound)?;
-                Ok(ino)
-            }
+            name => self.named(dir, entries, name).ok_or(Error::NotFound),
         }
         .and_then(|ino| match self.inode(ino).node {
             Node::Dir { .. } => Ok(ino),
@@ -957,7 +976,7 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
-        let ino = *entries.get(name).ok_or(Error::NotFound)?;
+        let ino = self.named(dir, entries, name).ok_or(Error::NotFound)?;
         if trailing_slash && !matches!(self.inode(ino).node, Node::Dir { .. }) {
             return Err(Error::NotDir);
         }
@@ -1053,7 +1072,7 @@ impl Tables {
         let found = match (parent.1, &self.inode(parent.0).node) {
             (None, _) => self.lookup(dirfd, path),
             (Some(name), Node::Dir { entries, .. }) => {
-                entries.get(name).copied().ok_or(Error::NotFound)
+                self.named(parent.0, entries, name).ok_or(Error::NotFound)
             }
             _ => Err(Error::NotDir),
         };
@@ -1091,6 +1110,9 @@ impl Tables {
         if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
+        if (flags.write || flags.truncate) && self.program == Some(ino) {
+            return Err(Error::TextBusy);
+        }
         if flags.truncate && flags.write {
             let Inode { links, node } = self.inode(ino);
             match node {
@@ -1112,7 +1134,7 @@ impl Tables {
             .inspect_err(|_| self.free_desc(desc))
     }
 
-    /// Opens, read only, a new file holding `data` (at most one block)
+    /// Opens, read only, a new file holding `data`
     /// that no name refers to: it goes when its last descriptor closes.
     /// `flags` is [`O_PATH_FLAG`] or 0.
     /// How the kernel hands a cell a value of its own, such as its copy
@@ -1128,13 +1150,15 @@ impl Tables {
             self.maybe_free(ino);
             return Err(Error::TooManyFiles);
         };
-        let written = self.write_with(fd, 0, data.len(), |dst| {
-            dst.copy_from_slice(data);
-            dst.len() == data.len()
-        });
-        if written != Ok(Some(data.len())) {
-            self.close(fd)?;
-            return Err(Error::NoSpace);
+        for (i, block) in data.chunks(BLOCK).enumerate() {
+            let written = self.write_with(fd, (i * BLOCK) as u64, block.len(), |dst| {
+                dst.copy_from_slice(block);
+                true
+            });
+            if written != Ok(Some(block.len())) {
+                self.close(fd)?;
+                return Err(Error::NoSpace);
+            }
         }
         Ok(fd)
     }
@@ -1256,6 +1280,7 @@ impl Tables {
         };
         match &self.inode(ino).node {
             Node::File(f) => Ok((ino, f, desc)),
+            Node::Device(_) => Err(Error::Invalid),
             _ => Err(Error::IsDir),
         }
     }
@@ -1577,8 +1602,8 @@ impl Tables {
             kind: kind_of(inode),
             links: match &inode.node {
                 Node::Dir { entries, .. } => {
-                    2 + entries
-                        .values()
+                    let kernel = self.kernel_names(ino).iter().map(|n| &n.1);
+                    2 + (entries.values().chain(kernel))
                         .filter(|&&i| matches!(self.inode(i).node, Node::Dir { .. }))
                         .count() as u32
                 }
@@ -1588,7 +1613,7 @@ impl Tables {
                 Node::File(f) => f.size,
                 Node::Stored(f) => f.size,
                 Node::Dir { .. } => BLOCK as u64,
-                Node::Socket(_) => 0,
+                Node::Socket(_) | Node::Device(_) => 0,
                 Node::Kept(k) => k.size(),
             },
         }
@@ -1648,7 +1673,9 @@ impl Tables {
         match &self.inode(ino).node {
             Node::File(f) => Ok((ino, f.size)),
             Node::Dir { .. } => Err(Error::IsDir),
-            Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => Err(Error::NoDevice),
+            Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
+                Err(Error::NoDevice)
+            }
         }
     }
 
@@ -1716,7 +1743,7 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
-        if entries.contains_key(name) {
+        if self.named(dir, entries, name).is_some() {
             return Err(Error::Exists);
         }
         if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
@@ -1746,9 +1773,12 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
-        let ino = *entries.get(name).ok_or(Error::NotFound)?;
+        let ino = self.named(dir, entries, name).ok_or(Error::NotFound)?;
         // A slash after the name asks for a directory.
         let slash = path.ends_with(b"/");
+        if ino == dev::DEV {
+            return Err(if rmdir { Error::Busy } else { Error::IsDir });
+        }
         if self.kept_dir(dir) || Some(ino) == self.rhizo {
             return self.unlink_kept(dir, ino, rmdir || slash);
         }
@@ -1820,7 +1850,8 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(from_dir).node else {
             return Err(Error::NotDir);
         };
-        let ino = *entries.get(from_name).ok_or(Error::NotFound)?;
+        let ino = self.named(from_dir, entries, from_name);
+        let ino = ino.ok_or(Error::NotFound)?;
         let (to_dir, to_name) = self.parent_of(newdir, new)?;
         let to_name = to_name.ok_or(match replace {
             true => Error::Busy,
@@ -1829,7 +1860,7 @@ impl Tables {
         if self.kept_dir(from_dir) || self.kept_dir(to_dir) {
             return Err(Error::ReadOnly);
         }
-        if self.holds_rhizo(ino) {
+        if self.holds_rhizo(ino) || ino == dev::DEV {
             return Err(Error::Busy);
         }
         if self.views.is_some() {
@@ -1846,7 +1877,7 @@ impl Tables {
         }
         if !replace
             && let Node::Dir { entries, .. } = &self.inode(to_dir).node
-            && entries.contains_key(to_name)
+            && self.named(to_dir, entries, to_name).is_some()
         {
             return Err(Error::Exists);
         }
@@ -1873,8 +1904,11 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(to_dir).node else {
             return Err(Error::NotDir);
         };
-        let target = entries.get(to_name).copied();
+        let target = self.named(to_dir, entries, to_name);
         if let Some(target) = target {
+            if target == dev::DEV {
+                return Err(Error::Busy);
+            }
             if target == ino {
                 return Ok(());
             }
@@ -1926,12 +1960,25 @@ impl Tables {
 
     /// `chdir`.
     pub fn chdir(&mut self, path: &[u8]) -> Result<()> {
-        if let Route::View { mount, base, rest } = self.route(None, path)? {
+        self.chdir_at(None, path)
+    }
+
+    /// `fchdir`: to the directory `fd` is open on.
+    pub fn fchdir(&mut self, fd: Fd) -> Result<()> {
+        self.chdir_at(Some(fd), b".")
+    }
+
+    fn chdir_at(&mut self, dirfd: Option<Fd>, path: &[u8]) -> Result<()> {
+        if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.chdir_view(mount, base, rest);
         }
-        let ino = self.lookup(None, path)?;
-        if !matches!(self.inode(ino).node, Node::Dir { .. }) {
+        let ino = self.lookup(dirfd, path)?;
+        let inode = self.inode(ino);
+        if !matches!(inode.node, Node::Dir { .. }) {
             return Err(Error::NotDir);
+        }
+        if inode.links == 0 {
+            return Err(Error::NotFound); // removed since `fd` was opened
         }
         self.leave_view_cwd();
         self.cwd = ino;
@@ -2032,11 +2079,20 @@ impl Tables {
             None => ((start as usize).saturating_sub(2), Bound::Unbounded),
         };
         let dots = [(&b"."[..], ino), (&b".."[..], *parent)];
-        let named = entries.range::<[u8], _>((from, Bound::Unbounded));
+        let own = entries.range::<[u8], _>((from, Bound::Unbounded));
+        let mut own = own.map(|(n, &i)| (&n[..], i)).peekable();
+        // The kernel's names, each in its place among them.
+        let kernel = self.kernel_names(ino).iter().copied();
+        let mut kernel = kernel.filter(|e| place.is_none_or(|p| e.0 > p)).peekable();
+        let named = core::iter::from_fn(|| match (own.peek(), kernel.peek()) {
+            (Some(o), Some(k)) if k.0 < o.0 => kernel.next(),
+            (None, _) => kernel.next(),
+            _ => own.next(),
+        });
         let all = dots
             .into_iter()
             .skip(start as usize)
-            .chain(named.skip(skip).map(|(n, &i)| (&n[..], i)));
+            .chain(named.skip(skip));
         let mut taken = 0;
         let mut last = None;
         for (name, i) in all {
@@ -2077,6 +2133,9 @@ impl Tables {
                     break;
                 }
             }
+        }
+        if changed[0] == dev::DEV {
+            return Err(Error::ReadOnly);
         }
         // A volume asks for its own, not for the directory it is mounted on.
         if let view::Route::Own = self.route(None, path)? {
@@ -2163,11 +2222,14 @@ fn kind_of(inode: &Inode) -> Kind {
         Node::File(_) | Node::Stored(_) => Kind::File,
         Node::Socket(_) => Kind::Socket,
         Node::Kept(k) => k.kind(),
+        Node::Device(d) => Kind::Device(d),
     }
 }
 
 #[cfg(test)]
 mod copies_tests;
+#[cfg(test)]
+mod dev_tests;
 #[cfg(test)]
 mod io_tests;
 #[cfg(test)]
