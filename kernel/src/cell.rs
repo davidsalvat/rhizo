@@ -47,6 +47,7 @@ mod barrier;
 #[cfg(feature = "bench-cell")]
 mod bench;
 mod budgets;
+mod changes;
 mod children;
 mod cpu;
 mod fault;
@@ -95,6 +96,7 @@ pub use barrier::domain_changes;
 pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
+use changes::*;
 use cpu::seen;
 #[cfg(feature = "ktest")]
 pub use fault::meter_balances_through_splits;
@@ -136,7 +138,9 @@ use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeBind, detach_volume, hold_volume_sends, volume_asked};
+pub use volumes::{
+    VolumeBind, detach_volume, hold_volume_sends, volume_asked, volume_number, volumes_served,
+};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
 

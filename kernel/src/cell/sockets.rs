@@ -76,10 +76,16 @@ impl Host {
     /// Gives the networks of copies `ids` the egress policies of their
     /// nodes (their source's); those with `None` need nothing. While no
     /// network has a policy, no source has one: nothing to look up.
+    #[inline(always)]
     pub(super) fn enter_networks(&self, ids: impl Iterator<Item = u32>) {
-        if !POLICIES.load(Ordering::Acquire) {
-            return;
+        if POLICIES.load(Ordering::Acquire) {
+            self.copy_policies(ids);
         }
+    }
+
+    /// [`enter_networks`](Self::enter_networks) once a network has a policy.
+    #[inline(never)]
+    fn copy_policies(&self, ids: impl Iterator<Item = u32>) {
         let policies: Vec<(u32, rhizo_cap::Egress)> = ids
             .filter_map(|id| Some((id, self.tree.get().get(id)?.egress().clone())))
             .filter(|(_, egress)| *egress != rhizo_cap::Egress::None)
