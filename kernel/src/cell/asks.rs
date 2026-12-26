@@ -256,7 +256,8 @@ impl Host {
     /// cell's creator grants it (design D10). Returns the grant of the
     /// cell's end. Refused, leaving nothing behind: `Invalid` for no
     /// rights or unknown ones, `NotFound` if the cell is not live, `Exists`
-    /// if it has one, and as the grant table refuses an endpoint.
+    /// if it has one, and as the grant table refuses an endpoint. The entry
+    /// of a cell loaded from bytes, whose endpoint closed, is replaced.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
         allow(
@@ -270,7 +271,14 @@ impl Host {
         }
         match self.with_live(id, |l| l.fs.rhizo_entry(None, &path(Place::Kernel)).is_ok()) {
             None => return Err(CapError::NotFound),
-            Some(true) => return Err(CapError::Exists),
+            Some(true) if with_net(|net| net.kernel_rights(id)) != 0 => {
+                return Err(CapError::Exists);
+            }
+            Some(true) => match self.change_files(id, |l| l.fs.rhizo_take(Place::Kernel)) {
+                Some(Ok(Kept::Socket(old))) => with_net(|net| net.release(old)),
+                Some(Err(rhizo_fs::Error::NoMemory)) => return Err(CapError::NoMemory),
+                _ => {}
+            },
             Some(false) => {}
         }
         let (g, s) = self.kernel_end(id, rights)?;
@@ -565,14 +573,18 @@ impl Host {
         to: u32,
     ) -> Result<[(u32, u32); 2], u16> {
         let room = rhizo_cap::ROOM;
-        if self.with_live(cell, |l| l.frames.charge(room)) != Some(true) {
+        let charged = |l: &mut Live| l.frames.charge(room).then(|| held::has_limit(&l.frames));
+        let Some(limited) = self.with_live(cell, charged).flatten() else {
             return Err(ENOMEM);
-        }
+        };
         let made = self.with_handles(|net, tree, grants| {
             let ch = net
                 .channels_mut()
                 .create(tree, Actor::Cell(cell), &|_| Limits::ZERO)
                 .map_err(|e| (cap_errno(e), false))?;
+            if limited {
+                net.channels_mut().counted(ch);
+            }
             // From here the channel's end gives its room back.
             let mut made: Vec<(u32, u32)> = Vec::new();
             for (end, holder) in rhizo_cap::Channels::endpoints(ch)

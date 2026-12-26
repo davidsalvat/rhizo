@@ -40,6 +40,25 @@ impl Table {
         }
     }
 
+    /// The table of a store of `disk` blocks from its first [`TABLE`], as
+    /// [`decode`](Self::decode) gives it, and what makes it durable, which
+    /// comes before any use of it. If a flush failed before, in this kernel
+    /// or an earlier one, the host may show a table that it will never
+    /// write: a volume used by it would be lost with it (design D3 of
+    /// `grow-volumes`). Cut half way, the disk has this table or the one
+    /// before it.
+    pub fn open(
+        blocks: [&Block; TABLE],
+        disk: u64,
+        crc: Checksum,
+    ) -> Result<Option<(Self, Vec<Op>)>, Refused> {
+        let table = Self::decode(blocks, disk, crc)?;
+        Ok(table.map(|t| {
+            let ops = t.write(crc);
+            (t, ops)
+        }))
+    }
+
     /// What puts this table on disk. Each operation is started once the one
     /// before it is done; the table counts once all are, and until then the
     /// one before it, or this one.
@@ -70,7 +89,7 @@ impl Table {
         let mut taken: Vec<(u64, u64)> = self
             .volumes
             .iter()
-            .map(|v| (v.start, v.start + v.shape.region()))
+            .map(|v| (v.start, v.start + v.room.region()))
             .collect();
         taken.sort_unstable();
         let mut start = TABLE as u64;
@@ -90,6 +109,7 @@ impl Table {
             id,
             start,
             shape,
+            room: shape,
         });
         // An empty tree in log 1, of generation 1, before anything names
         // the volume.
@@ -206,10 +226,10 @@ impl Attach {
     /// The next read: the first block, counted from the start of the disk,
     /// and how many. `None` once the volume is read.
     pub fn next(&self) -> Option<(u64, usize)> {
-        let shape = &self.entry.shape;
+        let (shape, room) = (&self.entry.shape, &self.entry.room);
         let log = |at: u64, end: u64| {
             let count = (end - at).min(REQUEST_MAX as u64) as usize;
-            (shape.log_at(self.generation % 2) + at, count)
+            (room.log_at(self.generation % 2) + at, count)
         };
         let (at, count) = match &self.stage {
             Stage::Headers => (0, 2),
@@ -217,7 +237,7 @@ impl Attach {
             Stage::Check { at, end, sums, .. } if sums.is_empty() => log(*at, end.blocks),
             Stage::Check { sums, .. } => {
                 let (first, count) = again::run(sums);
-                (shape.data_at() + u64::from(first), count)
+                (room.data_at() + u64::from(first), count)
             }
             Stage::Apply { at, end, .. } => log(*at, end.blocks),
             Stage::Over { .. } => return None,
