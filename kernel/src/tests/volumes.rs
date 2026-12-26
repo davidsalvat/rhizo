@@ -27,6 +27,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
     ktest_case!(volumes_wait_for_the_disk_in_order),
     ktest_case!(volume_colluders),
+];
+#[allow(dead_code)]
+const REST: &[TestCase] = &[
     ktest_case!(volume_beside_an_fsync_storm),
     ktest_case!(volume_forged),
     ktest_case!(volume_commit_halves_the_slices_beside_it),
@@ -431,7 +434,7 @@ fn volumes_wait_for_the_disk_in_order() {
 /// that floods volume `theirs` beside it: that one ends a round before each
 /// of the probe's, so it is at work all along.
 fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
-    create(name, FEW).expect("a new volume");
+    have(name, FEW);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let probe = spawn(&mut host, "volume", &[b"probe"]);
@@ -490,6 +493,9 @@ fn volume_colluders() {
     let round = "ready\n blocks=512 errno=28 files=127 errno=28 names=";
     assert_eq!(alone.matches(round).count(), 2, "{alone}");
     assert_eq!(probed(b"beside", Some(b"flood")), alone);
+    for _ in 0..20 {
+        probed(b"beside", Some(b"flood"));
+    }
 }
 
 /// Hostile (spec `isolation`, "fsync storm"): beside a cell whose 32 threads
