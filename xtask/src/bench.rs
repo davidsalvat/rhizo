@@ -895,6 +895,12 @@ fn measure_cells(
         let mut pmu = None;
         for _ in 0..opts.runs.clamp(1, 5) {
             let out = vmm::run(vmm, &guest, run_opts)?;
+            // Probe only: its lines, then nothing else of the benchmarks.
+            for l in out.output.lines().filter(|l| l.contains("rhizo-probe-tree")) {
+                println!("{l}");
+            }
+            std::process::exit(0);
+            #[allow(unreachable_code)]
             match parse_cell_line(&out.output) {
                 Some(c) if c.spawn_ns == 0 => {
                     skipped.push((
