@@ -2791,7 +2791,9 @@ fn proc_self_maps_is_bounded() {
     let before = w.fs.charged();
     assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, 3);
     let held = w.fs.charged() - before;
-    assert!((60 << 10..=64 << 10).contains(&held), "{held}");
+    // The text and the slots of its blocks.
+    let most = (64 << 10) + 16 * rhizo_fs::SLOT_COST;
+    assert!((60 << 10..=most).contains(&held), "{held}");
     let mut text = vec![0; 1 << 20];
     let n = w.fs.read(3, &mut text, None).unwrap();
     let areas = areas(&text[..n]);
