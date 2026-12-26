@@ -1,7 +1,8 @@
 //! The control kernel's side of volumes (task 4.2 of `add-volumes`), asked
 //! in frames on a store of its own.
 
-use super::{Event, Result, Vm, done, run_options, saved_by};
+use super::{Event, Result, Slow, Transfer, Vm, done, run_options, saved_by, vsock_required};
+use crate::report;
 use crate::vmm::{self, Accel, Vmm};
 use rhizo_control::audit::Kind;
 use rhizo_control::rights;
@@ -9,9 +10,10 @@ use rhizo_control::{
     Body, Error, Grantable, Held, Limits, Message, Placement, Request, Run, VolumeBind,
     VolumeGrant, VolumeInfo, VolumeShape,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SHAPE: VolumeShape = VolumeShape {
     blocks: 1024,
@@ -84,7 +86,7 @@ fn run(vm: &mut Vm, mode: &str, volume: Option<(&str, bool)>) -> Result<(u32, u3
         argv: ["volume", mode].map(|a| a.as_bytes().to_vec()).to_vec(),
         volumes: volume.map(grant).into_iter().collect(),
         watch: true,
-        placement: placed(0, 64, 1),
+        placement: placed(0, 32, 1),
         ..Run::default()
     });
     match done(vm, &request)?.0 {
@@ -190,15 +192,14 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         .and_then(|f| f.set_len(64 << 20))
         .map_err(|e| format!("{}: {e}", store.0.display()))?;
     let path: &'static Path = Box::leak(store.0.clone().into_boxed_path());
-    let boot = || {
-        let opts = vmm::RunOptions {
-            store: Some(path),
-            ..run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB)
-        };
-        Vm::start(vmm, kernel, opts, Stdio::null())
+    let on = |store| vmm::RunOptions {
+        store: Some(store),
+        ..run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB)
     };
+    let boot = || Vm::start(vmm, kernel, on(path), Stdio::null());
     let mut vm = boot()?;
     life(&mut vm)?;
+    refused_beside_another(&mut vm)?;
     let file = saved_and_loaded(&mut vm, vmm)?;
     // Killed: what a cell made durable is there.
     drop(vm);
@@ -222,7 +223,223 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         Body::Newer { cells, volumes } if cells == [cell] && volumes == [b"data"] => {}
         other => return Err(format!("a volume that changed since, unnamed: {other:?}")),
     }
-    goes_on(&mut vm, cell, "loaded")
+    goes_on(&mut vm, cell, "loaded")?;
+    load_cut(&mut vm, vmm, &file)?;
+    drop(vm);
+    let vm = Vm::boot(vmm, kernel, on(path), Stdio::null())?;
+    connection_ends(vm, (vmm, accel), &file)?;
+    if vmm.id().starts_with("qemu") {
+        // QEMU's options after the file's name: two requests a second, and
+        // one byte, which is spent before the VM starts.
+        let throttled = |how| -> &'static Path {
+            let disk = format!("{},throttling.{how}", path.display());
+            Box::leak(PathBuf::from(disk).into_boxed_path())
+        };
+        let slow = on(throttled("iops-total=2"));
+        slow_disk(&mut Vm::start(vmm, kernel, slow, Stdio::null())?, vmm)?;
+        let silent = on(throttled("bps-total=1"));
+        silent_disk(&mut Vm::start(vmm, kernel, silent, Stdio::null())?)?;
+    }
+    Ok(())
+}
+
+fn grant(to: u32, name: &str, label: &str, rights: u16) -> Request {
+    Request::Grant {
+        to,
+        object: Grantable::Volume {
+            name: name.into(),
+            at: b"/v".to_vec(),
+        },
+        rights,
+        label: label.into(),
+    }
+}
+
+fn remove(name: &str) -> Request {
+    Request::VolumeRemove(name.into())
+}
+
+/// The replies to `ids`, in the order they come, each with its time after
+/// this is called.
+fn replies(vm: &mut Vm, ids: &[u32]) -> Result<Vec<(u32, Message, Duration)>> {
+    let (from, mut all) = (Instant::now(), Vec::new());
+    while all.len() < ids.len() {
+        let (id, reply) = next(vm, ids)?;
+        all.push((id, reply, from.elapsed()));
+    }
+    Ok(all)
+}
+
+/// Two requests wait for one volume, and the first is refused once it is
+/// attached: the second gets it.
+fn refused_beside_another(vm: &mut Vm) -> Result {
+    done(vm, &create("spare", SHAPE))?;
+    let (cell, _) = run(vm, "missing", None)?;
+    let blind = vm.submit(&grant(cell, "spare", "blind", rights::WRITE))?;
+    let good = vm.submit(&grant(cell, "spare", "good", rights::VOLUME))?;
+    for (id, reply, _) in replies(vm, &[blind, good])? {
+        if matches!(reply, Message::Done { .. }) != (id == good) {
+            return Err(format!(
+                "two grants of one volume, the first refused: {reply:?}"
+            ));
+        }
+    }
+    refused(vm, &remove("spare"), Error::Invalid, "a cell holds it")?;
+    done(vm, &Request::Kill(cell))?;
+    done(vm, &remove("spare")).map(drop)
+}
+
+/// The load of `file` with volume `spare` for its label.
+fn load_with_spare(size: usize, host: rhizo_control::Host) -> Request {
+    Request::Load {
+        size: size as u64,
+        template: false,
+        host,
+        placement: Placement::root(),
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+        bind_volume: Vec::from([VolumeBind {
+            label: b"data".to_vec(),
+            name: b"spare".to_vec(),
+            write: true,
+        }]),
+    }
+}
+
+/// A load whose host closes halfway leaves its volume attached to nobody,
+/// and the memory as it was.
+fn load_cut(vm: &mut Vm, vmm: Vmm, file: &[u8]) -> Result {
+    done(vm, &create("spare", SHAPE))?;
+    let free = |vm: &mut Vm| match done(vm, &Request::Stats)?.0 {
+        Body::Stats(s) => Ok(s.memory_free),
+        other => Err(format!("`stats` gave {other:?}")),
+    };
+    let before = free(vm)?;
+    let transfer = Transfer::new(vmm)?;
+    let host = transfer.host;
+    let sent = transfer.send(file[..file.len() / 2].to_vec());
+    match vm.call(&load_with_spare(file.len(), host))?.0 {
+        Message::Failed { .. } => {}
+        other => return Err(format!("half a file, loaded: {other:?}")),
+    }
+    sent.join().map_err(|_| "the transfer panicked")??;
+    // It waits for the last commit; refused if the volume were still there.
+    done(vm, &remove("spare"))?;
+    match free(vm)? {
+        after if after == before => Ok(()),
+        after => Err(format!(
+            "{after} bytes free after a load cut, {before} before"
+        )),
+    }
+}
+
+/// The same for a load whose request's connection ends.
+fn connection_ends(mut vm: Vm, (vmm, accel): (Vmm, Accel), file: &[u8]) -> Result {
+    let (Some(on), Some(secret)) = (vm.vsock, vm.secret()) else {
+        if vsock_required(vmm, accel) {
+            return Err(format!(
+                "no vsock on a CI runner that has it: {}",
+                vm.channel
+            ));
+        }
+        report::text(
+            "[xtask] control: SKIPPED a load with a volume whose connection ends: it needs a vsock",
+        );
+        return Ok(());
+    };
+    let mut host = Slow::connect(&vm, on, &secret)?;
+    let body = |host: &mut Slow, id| match host.reply(id)? {
+        Message::Done { body, .. } => Ok(body),
+        other => Err(format!("refused: {other:?}")),
+    };
+    let id = vm.submit(&create("spare", SHAPE))?;
+    body(&mut host, id)?;
+    let id = vm.submit(&Request::Stats)?;
+    let Body::Stats(before) = body(&mut host, id)? else {
+        return Err("`stats` gave none".into());
+    };
+    let transfer = Transfer::new(vmm)?;
+    vm.submit(&load_with_spare(file.len(), transfer.host))?;
+    let mut stream = transfer.accept()?;
+    stream
+        .write_all(&file[..file.len() / 2])
+        .map_err(|e| format!("transfer: {e}"))?;
+    // Both halves of the connection: `vm` holds the one it writes to.
+    vm.stdin.close();
+    drop(host);
+    let mut host = Slow::connect(&vm, on, &secret)?;
+    let id = vm.submit(&remove("spare"))?;
+    body(&mut host, id)?;
+    let id = vm.submit(&Request::Stats)?;
+    match body(&mut host, id)? {
+        Body::Stats(after) if after.memory_free == before.memory_free => Ok(()),
+        other => Err(format!("{before:?} before the load, {other:?} after")),
+    }
+}
+
+/// On a disk that answers two requests a second: one save of a scope waits
+/// for its commit, and `volumes` does not wait for the attach before it.
+fn slow_disk(vm: &mut Vm, vmm: Vmm) -> Result {
+    let (cell, watch) = run(vm, "change", Some(("late", true)))?;
+    says(vm, watch, "changed")?;
+    done(vm, &Request::Suspend(cell))?;
+    let save = |host| Request::Scoped {
+        root: cell,
+        save: true,
+        request: Box::new(Request::Save {
+            cell,
+            host,
+            track: false,
+            since: None,
+        }),
+    };
+    let transfer = Transfer::new(vmm)?;
+    let first = vm.submit(&save(transfer.host))?;
+    let second = vm.submit(&save(transfer.host))?;
+    let got = transfer.receive(1 << 30);
+    match &replies(vm, &[first, second])?[..] {
+        [
+            (
+                id,
+                Message::Failed {
+                    error: Error::Full, ..
+                },
+                _,
+            ),
+            (_, Message::Done { .. }, _),
+        ] if *id == second => {}
+        other => return Err(format!("two saves of one scope: {other:?}")),
+    }
+    got.join().map_err(|_| "the transfer panicked")??;
+
+    let (other, _) = run(vm, "missing", None)?;
+    let granted = vm.submit(&grant(other, "data", "d", rights::READ))?;
+    let listed = vm.submit(&Request::Volumes)?;
+    match &replies(vm, &[granted, listed])?[..] {
+        [(id, Message::Done { .. }, _), (_, Message::Done { .. }, _)] if *id == listed => Ok(()),
+        other => Err(format!("`volumes` behind an attach: {other:?}")),
+    }
+}
+
+/// On a disk that never answers: whatever waits for it is refused once the
+/// disk is given up, 30 s after it was asked, and the rest is answered.
+fn silent_disk(vm: &mut Vm) -> Result {
+    let (cell, _) = run(vm, "missing", None)?;
+    let ids = [
+        vm.submit(&create("data", SHAPE))?,
+        vm.submit(&grant(cell, "data", "d", rights::READ))?,
+        vm.submit(&Request::Volumes)?,
+    ];
+    let stats = vm.submit(&Request::Stats)?;
+    let all = replies(vm, &[&ids[..], &[stats]].concat())?;
+    let limit = |id| Duration::from_secs(if id == stats { 10 } else { 40 });
+    let right = |(id, reply, after): &(u32, Message, Duration)| {
+        matches!(reply, Message::Done { .. }) == (*id == stats) && *after < limit(*id)
+    };
+    match all.iter().all(right) {
+        true => Ok(()),
+        false => Err(format!("a disk that never answers: {all:?}")),
+    }
 }
 
 /// Volumes made, granted, refused, revoked and removed.
@@ -235,7 +452,6 @@ fn life(vm: &mut Vm) -> Result {
     refused(vm, &create("data", SHAPE), Error::Invalid, "exists")?;
     let nothing = VolumeShape::default();
     refused(vm, &create("none", nothing), Error::Invalid, "a size")?;
-    let remove = |name: &str| Request::VolumeRemove(name.into());
     refused(vm, &remove("none"), Error::Invalid, "no such volume")?;
     let info = |name: &str| VolumeInfo {
         name: name.into(),
@@ -255,15 +471,7 @@ fn life(vm: &mut Vm) -> Result {
 
     // To a running cell, which waits for it.
     let (cell, watch) = run(vm, "rounds", None)?;
-    let grant = |name: &str, label: &str, rights| Request::Grant {
-        to: cell,
-        object: Grantable::Volume {
-            name: name.into(),
-            at: b"/v".to_vec(),
-        },
-        rights,
-        label: label.into(),
-    };
+    let grant = |name, label, rights| grant(cell, name, label, rights);
     let none = grant("none", "l", rights::READ);
     refused(vm, &none, Error::Invalid, "no such volume")?;
     let blind = grant("data", "l", rights::WRITE);
@@ -306,6 +514,24 @@ fn life(vm: &mut Vm) -> Result {
         Body::Grants(all) if all == [row.clone()] => {}
         other => return Err(format!("granted {row:?}, listed {other:?}")),
     }
+    // A scope sees what its own cells hold, and no volume's name.
+    let (other, _) = run(vm, "missing", None)?;
+    let scoped = |root, request| Request::Scoped {
+        root,
+        save: true,
+        request: Box::new(request),
+    };
+    match done(vm, &scoped(cell, Request::Grants(cell)))?.0 {
+        Body::Grants(all) if all == [row.clone()] => {}
+        listed => return Err(format!("a scope's own {row:?}, listed {listed:?}")),
+    }
+    match done(vm, &scoped(other, Request::Grants(other)))?.0 {
+        Body::Grants(all) if all.is_empty() => {}
+        listed => return Err(format!("a scope with no volume lists {listed:?}")),
+    }
+    refused(vm, &scoped(other, Request::Grants(cell)), Error::Denied, "")?;
+    refused(vm, &scoped(cell, Request::Volumes), Error::Denied, "")?;
+    done(vm, &Request::Kill(other))?;
     refused(vm, &remove("data"), Error::Invalid, "a cell holds it")?;
     done(vm, &Request::Revoke(row.id))?;
     says(vm, watch, "eio")?;

@@ -149,7 +149,8 @@ pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "control")]
 pub use volumes::{
-    Commits, commits_durable, is_volume, record_durable, volume_attached, volume_news, volumes_made,
+    Commits, commits_durable, is_volume, record_durable, volume_attached, volume_news,
+    volumes_known, volumes_made,
 };
 #[cfg(any(feature = "ktest", feature = "bench-cell", feature = "control"))]
 pub use volumes::{VolumeError, volume_result};

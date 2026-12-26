@@ -367,6 +367,7 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                 .map_err(VolumeError::Refused)?;
             let work = plan(goal, table.as_ref(), disk)?;
             STORE.with(|s| s.table = table);
+            NEWS.store(true, Ordering::Relaxed); // for who waits to list it
             match work {
                 Some(work) => {
                     blocks = &[]; // the table's: `work` asked for nothing yet
@@ -973,6 +974,12 @@ pub fn volumes_made() -> Vec<(Vec<u8>, Shape, Option<u32>)> {
     })
 }
 
+/// Whether the kernel has the store's table, for [`volumes_made`].
+#[cfg(feature = "control")]
+pub fn volumes_known() -> bool {
+    STORE.with(|s| s.table.is_some())
+}
+
 /// Whether volume `name` is attached, for a grant to be made at once.
 #[cfg(feature = "control")]
 pub fn volume_attached(name: &[u8]) -> bool {
@@ -1098,8 +1105,9 @@ impl Host {
     }
 
     /// Before the power off, with no cell running any more: makes what
-    /// every volume holds durable. One whose disk fails, or never answers,
-    /// ends the wait for it.
+    /// every volume holds durable. A disk that fails ends the wait, and so
+    /// does one that leaves a request without an answer for 30 s
+    /// (`disk::REQUEST_NS`): it is given up whole.
     pub fn commit_all(&mut self) {
         abandon_volume_request();
         let numbers: Vec<u32> = STORE.with(|s| s.attached.iter().map(|a| a.number).collect());

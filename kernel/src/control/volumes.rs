@@ -4,7 +4,9 @@
 //! save waits for the commits its file will name.
 //!
 //! Such a request waits aside while cells run and other requests are
-//! answered; they take their turns in the order they came. One is executed
+//! answered. The store does one thing at a time, in the order they came;
+//! those that need nothing more of it do not wait for the others, and
+//! `volumes` only until the store's table is read. One is executed
 //! whole once what it needs is there, so its checks are those of that
 //! moment, and refused or not, no volume stays attached for no cell.
 
@@ -29,8 +31,8 @@ pub(super) struct Waiting {
     request: Request,
     /// When it came, in cycles.
     since: u64,
-    /// Its last step on the store ended well: made, removed or read.
-    done: bool,
+    /// The store does something for it, and has not said how that ended.
+    asked: bool,
     /// The commits it waits for, once it asked for them.
     commits: Option<cell::Commits>,
 }
@@ -146,7 +148,7 @@ impl Server {
             id,
             request,
             since,
-            done: false,
+            asked: false,
             commits: None,
         };
         let mine = super::transfer_of(&w.request).flatten();
@@ -178,26 +180,25 @@ impl Server {
 
     /// Goes on with the requests that wait, if the store has news, and
     /// begins those that need nothing more of it, a transfer once none
-    /// moves. Returns whether one moves.
+    /// moves: the others go past it. Returns whether one moves.
     pub(super) fn go_on(&mut self) -> bool {
-        let held = |s: &Self| {
-            let front = s.stored.front();
-            front.is_some_and(|w| super::transfer_of(&w.request).is_some())
-        };
+        let transfer = |w: &Waiting| super::transfer_of(&w.request).is_some();
         // A transfer may have waited for the one that moved, not the store.
         if self.stored.is_empty()
-            || !cell::volume_news(true) && (self.moving.is_some() || !held(self))
+            || !cell::volume_news(true)
+                && (self.moving.is_some() || !self.stored.iter().any(transfer))
         {
             return self.moving.is_some();
         }
-        while !(self.moving.is_some() && held(self))
-            && let Some(mut w) = self.stored.pop_front()
-        {
-            let request = match self.ready(&mut w, true) {
-                Ok(true) => Ok(w.request),
-                Ok(false) => {
-                    self.stored.push_front(w);
-                    break;
+        let (mut i, mut first) = (0, true);
+        while let Some(mut w) = self.stored.remove(i) {
+            let request = match self.ready(&mut w, first) {
+                Ok(true) if self.moving.is_none() || !transfer(&w) => Ok(w.request),
+                Ok(ready) => {
+                    first &= ready;
+                    self.stored.insert(i, w);
+                    i += 1;
+                    continue;
                 }
                 Err(e) => {
                     self.release(&w.request);
@@ -226,8 +227,16 @@ impl Server {
         self.release_all(&names);
     }
 
+    /// Detaches those of `names` that no cell holds, and that neither the
+    /// load that moves nor a request that waits is to give one.
     pub(super) fn release_all(&mut self, names: &[Vec<u8>]) {
-        for name in names {
+        if names.is_empty() {
+            return;
+        }
+        let moving = self.moving.iter().flat_map(|m| m.names(self));
+        let waiting = self.stored.iter().flat_map(|w| self.names(&w.request));
+        let wanted: Vec<Vec<u8>> = moving.chain(waiting).collect();
+        for name in names.iter().filter(|n| !wanted.contains(n)) {
             self.host.release_volume(name);
         }
     }
@@ -280,6 +289,7 @@ impl Server {
                 .map(|e| e.cell)
         };
         let name = match request {
+            Request::Volumes if cell::volumes_known() => return Ok(true),
             Request::Volumes => &[][..],
             Request::VolumeCreate { name, .. } | Request::VolumeRemove(name) => name,
             Request::Save { cell, .. } | Request::SaveViews { cell, .. } => {
@@ -292,16 +302,19 @@ impl Server {
                 let cells = cells.unwrap_or_default();
                 return self.committed(&mut w.commits, &cells);
             }
-            _ => return self.attached(request, first),
+            _ => {
+                let names = self.names(request);
+                return self.attached(&names, &mut w.asked, first);
+            }
         };
         if !first {
             return Ok(false);
         }
-        if let Some(over) = cell::volume_result() {
-            w.done = over.map_err(|e| volume_error(name, e)).map(|_| true)?;
-        }
-        if w.done {
-            return Ok(true);
+        if w.asked {
+            return match cell::volume_result() {
+                Some(over) => over.map(|_| true).map_err(|e| volume_error(name, e)),
+                None => Ok(false),
+            };
         }
         let started = match request {
             Request::VolumeCreate { shape: s, .. } => {
@@ -315,21 +328,23 @@ impl Server {
             Request::VolumeRemove(_) => self.host.remove_volume(name),
             _ => self.host.read_volumes(),
         };
-        under_way(name, started)
+        under_way(name, started, &mut w.asked)
     }
 
-    /// Whether every volume `request` needs is attached; else starts, if it
-    /// is its turn, attaching one that is not.
-    fn attached(&mut self, request: &Request, first: bool) -> Result<bool, (Error, String)> {
-        let names = self.names(request);
-        if names.is_empty() {
-            return Ok(true);
-        }
-        let over = match first {
+    /// Whether volumes `names` are attached; else starts, if it is the
+    /// request's turn, attaching one that is not (`asked`: it did).
+    fn attached(
+        &mut self,
+        names: &[Vec<u8>],
+        asked: &mut bool,
+        first: bool,
+    ) -> Result<bool, (Error, String)> {
+        let over = match *asked {
             true => cell::volume_result(),
             false => None,
         };
-        for name in &names {
+        *asked &= over.is_none();
+        for name in names {
             if cell::volume_attached(name) {
                 continue;
             }
@@ -337,8 +352,8 @@ impl Server {
             if let Some(Err(e)) = over {
                 return Err(volume_error(name, e));
             }
-            return match first {
-                true => under_way(name, self.host.attach_volume(name)),
+            return match first && !*asked {
+                true => under_way(name, self.host.attach_volume(name), asked),
                 false => Ok(false),
             };
         }
@@ -418,9 +433,14 @@ impl Server {
     }
 }
 
-/// What was started for volume `name`: it is waited for, and so is what
-/// keeps the store busy.
-fn under_way(name: &[u8], started: Result<(), VolumeError>) -> Result<bool, (Error, String)> {
+/// What was started for volume `name`: it is waited for (`asked`), and so
+/// is what keeps the store busy.
+fn under_way(
+    name: &[u8],
+    started: Result<(), VolumeError>,
+    asked: &mut bool,
+) -> Result<bool, (Error, String)> {
+    *asked = started.is_ok();
     match started {
         Ok(()) | Err(VolumeError::Busy) => Ok(false),
         Err(e) => Err(volume_error(name, e)),
