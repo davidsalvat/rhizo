@@ -48,7 +48,7 @@ jobs:
       - name: One test
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for v in fixed noopen nofin nofault; do
+          for v in fixed noopen noundo nogoon; do
             git checkout -q HEAD -- kernel crates
             python3 probe-only.py "$PWD" $v
             for m in firecracker qemu-q35; do for n in ktest ktest-smp; do for k in 1 2 3 4; do

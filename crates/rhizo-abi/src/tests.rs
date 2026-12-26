@@ -197,7 +197,7 @@ impl World {
             tree: rhizo_cap::Tree::new(),
             grants: rhizo_cap::Grants::new(),
             notices: rhizo_cell::signals::Notices::new(),
-            pages: PageCache::new(64),
+            pages: PageCache::new(),
             pager: Ranges::default(),
             deadline: None,
             io: None,
@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    fn pt(&self) -> PageTable<Aarch64> {
+    pub(crate) fn pt(&self) -> PageTable<Aarch64> {
         PageTable::from_root(self.cell.root)
     }
 
@@ -676,10 +676,10 @@ fn mmap_goes_on_after_a_fixed_mapping_across_its_first_address() {
 /// What a dynamic loader does with a library (spec `linux-abi`, file
 /// mappings): map it whole read-only, map its data over part of it with
 /// `MAP_FIXED`, its `.bss` anonymously, and make the gap inaccessible.
-/// File pages are shared by every mapping of the same bytes; writes stay
-/// private.
+/// The pages of a published file are shared by every mapping of the same
+/// bytes; writes stay private.
 #[test]
-fn files_map_privately_and_share_their_pages() {
+fn files_map_privately_and_share_published_pages() {
     let mut w = World::new(Arch::Aarch64);
     let mut lib = vec![b'A'; 4096];
     lib.extend([b'B'; 4096]);
@@ -692,6 +692,12 @@ fn files_map_privately_and_share_their_pages() {
     let fd = u64::from(w.fs.open(None, b"/lib/libx.so", read, 0).unwrap());
     let held = |w: &World| w.frames.outstanding() - w.pt().lower_half_tables(&w.mem);
     let before = held(&w);
+    w.fs.publish();
+    let (ino, _) = w.fs.file_at(b"/lib/libx.so").unwrap();
+    for i in 0..3 {
+        let page = w.fs.page(ino, i).unwrap();
+        w.pages.publish(&page, &mut w.mem, &mut w.frames).unwrap();
+    }
     let private = MAP_PRIVATE;
     let base = w.call(MMAP, &[0, 3 * 4096, 1, private, fd, 0]).0 as u64;
     assert_eq!(base, MMAP_BASE);

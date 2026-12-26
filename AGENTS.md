@@ -139,9 +139,11 @@ The feedback loop, fastest first:
   docs only (`docs/`, `openspec/`, `.agents/`, `*.md`, images) runs the
   `docs` job (specs, changed changes, Markdown links, images when they
   change); `cli/` alone adds the quick checks and the control plane;
-  anything else runs everything at once, the AArch64 tests on two
-  runners (`ci --part`); a failing quick job (`cargo xtask check`)
-  cancels the run. Pull requests are gated on instruction
+  anything else runs everything at once, the tests of each
+  architecture on two runners (`ci --part`); a failing quick job (`cargo xtask check`)
+  cancels the run. A draft code pull request runs only the quick checks; a
+  `train-*` branch, which joins reviewed ones, runs everything, as main does
+  every night. Pull requests are gated on instruction
   counts (`-icount`) only; timing benchmarks run on main and nightly
   (`bench.yml`) and open an issue when their gate fails. `ci-ok` is the
   check that sums up a run. A job that fails and then passes on a re-run
@@ -161,8 +163,27 @@ Several agents work at once; these rules keep merges cheap.
   `docs/security.md`. Check open pull requests before starting on one.
   `kernel/src/cell/` and `kernel/src/tests/` hold one concern or test area
   per file: a new in-kernel test touches only its area's file.
-- **Small stacked pull requests**, each a reviewable step, rather than one
-  large one.
+- **One lane, one agent.** Open tasks are grouped by the files they touch
+  (scheduler, memory, processes, control plane...), not by change; an agent
+  does the tasks of its lane in order. Tasks that touch the same files go in
+  one pull request when it stays reviewable (some 600 changed lines without
+  tests); a design with no open question goes with its first code.
+- **Finish before starting.** At most six code pull requests are open. An
+  agent whose work cannot merge yet stops, with its work committed. A
+  finding that is no security hole nor a way to stop the kernel becomes an
+  issue, not work.
+- **Push once.** A pull request stays a draft and is pushed when it is
+  finished and checked locally (`cargo xtask check`, the in-kernel tests it
+  touches, its counts). A draft runs the quick checks only.
+- **Tested joined.** The coordinator joins the reviewed pull requests on
+  main in a branch `train-<name>` with a draft pull request of its own, which
+  runs every job once, and merges each when it is green and main then has
+  exactly the tree that was tested. A train that fails drops the pull
+  request at fault and runs again. A risky kernel change goes in a train of
+  its own.
+- **Measured weekly.** The share of runner minutes in cancelled and failed
+  runs stays under 20% (45% on 26 December 2026); above it, the cause is
+  fixed before new work starts.
 - **Merge main only when GitHub reports a conflict**, not to keep a branch
   fresh: every merge restarts CI.
 - **The coordinator merges in order** and re-runs CI only for pull requests
@@ -184,7 +205,7 @@ Several agents work at once; these rules keep merges cheap.
 | `crates/rhizo-fs` | A cell's in-memory file system: tree, file blocks shared copy-on-write between forks, the memory asked for before a fork copies the rest it shares (`copies.rs`), views of another cell's subtree (snapshot copies, and volumes shared behind a lock the kernel gives), descriptors, pipes, event counters, `epoll` instances, cell handles' entries opened with `O_PATH`, socket descriptors and Unix socket names, the read-only `/run/rhizo` directory the kernel keeps (`chan/`, `cell/`, `accel/`, `inbox`, `kernel`, `approvals`, `generation`), snapshot views and live views' volumes (`view.rs`), what the tables hold counted for the memory quota, encoding for snapshots; volumes on a disk (change `add-volumes`): the store's format with its checked decoding (`store/format.rs`), their file blocks in a cache of fixed size (`store/cache.rs`), commits and the requests they need (`store/commit.rs`), the last one written again before the first after an attach (`store/again.rs`), making, removing and attaching them (`store/attach.rs`) | `rhizo-hal` |
 | `crates/rhizo-net` | The kernel's sockets: a loopback network per cell (TCP, UDP and Unix names keyed by network), Unix stream sockets, channel endpoints (`rhizo-cap`'s channels) as sequenced-packet sockets, each cell's inbox and the endpoints the kernel holds for a cell's observers, input, requests (its kernel endpoint) and accelerator sessions, the room of channels that ended, `smoltcp` (0BSD) on the network card for other addresses, readiness, options, change counter for waiting cells, egress policies and the host's deny floor checked on the card, network budgets on the card (token buckets per owner and connections open, `budget.rs`), card ports chosen at random and shown to no cell, fork and snapshot records; a host fuzzer of frames from the network (`hostile.rs`) | `rhizo-hal`, `rhizo-cap` |
 | `crates/rhizo-virtio` | virtio-mmio (version 2) and modern virtio-pci transports (PCI functions, BARs, capabilities), split virtqueues, the network device, the socket device with one vsock stream (`vsock`: credit, resets, the gate that admits a connection by its secret), a balloon that only takes reports of free memory (`balloon`) and a disk whose requests are started and polled without a wait (`blk`), through `rhizo-hal` registers and memory | `rhizo-hal` |
-| `crates/rhizo-abi` | Linux system calls of cells (both conventions), files through the cell's `rhizo-fs`, file mappings and the page cache that shares them by content, starting a program from the cell's files (`exec`, `PT_INTERP`), threads (`clone`, `clone3`, futexes), pipes, `poll`/`select`/`epoll`, sockets through `rhizo-net`, channel endpoints as `SOCK_SEQPACKET` sockets with handles moved as `SCM_RIGHTS` through `rhizo-cap`'s grants, accelerator sessions opened on `/run/rhizo/accel/<label>` within the handle's `accel.sessions`, signals between cells (`kill`, `tgkill`, `pidfd_send_signal`) as notices the kernel posts, signals (`signals.rs`: their calls, delivery to handlers and `rt_sigreturn`; `signals/frame.rs`: Linux's signal frames on both architectures), `EFAULT`/`ENOSYS`, scheduling outcomes (yield, block, exit) | `rhizo-hal`, `rhizo-mm`, `rhizo-cell`, `rhizo-fs`, `rhizo-net`, `rhizo-cap` |
+| `crates/rhizo-abi` | Linux system calls of cells (both conventions), files through the cell's `rhizo-fs`, file mappings (copies of the cell's own, but for the published pages the page cache shares by content), starting a program from the cell's files (`exec`, `PT_INTERP`), threads (`clone`, `clone3`, futexes), pipes, `poll`/`select`/`epoll`, sockets through `rhizo-net`, channel endpoints as `SOCK_SEQPACKET` sockets with handles moved as `SCM_RIGHTS` through `rhizo-cap`'s grants, accelerator sessions opened on `/run/rhizo/accel/<label>` within the handle's `accel.sessions`, signals between cells (`kill`, `tgkill`, `pidfd_send_signal`) as notices the kernel posts, signals (`signals.rs`: their calls, delivery to handlers and `rt_sigreturn`; `signals/frame.rs`: Linux's signal frames on both architectures), `EFAULT`/`ENOSYS`, scheduling outcomes (yield, block, exit) | `rhizo-hal`, `rhizo-mm`, `rhizo-cell`, `rhizo-fs`, `rhizo-net`, `rhizo-cap` |
 | `crates/rhizo-snapshot` | Snapshot format of a suspended cell (versioned, little endian, threads, files and sockets sections), capture from and restore into a page table; frames shared with other holders referred to instead of copied, exported bytes that stand alone; the tree section (version 11), the handles section (version 12), views in the files and handles sections (version 13), the module policy (version 14), model sessions at the end of the handles section (version 15) and the turns and answers waiting on them (version 17), the cell's CPU profile and the features it allowed at the end of the tree section (version 18), the ids of a tracked save before it and the clean mark of page records, which no export writes, with diff exports writing clean pages as base records (version 19), volumes on disk, what is open on them and calls in progress (version 20), the peers of connected datagram sockets and refused connections (version 21), a cell's signal state and timer (`signals.rs`, version 22), bundles of a subtree (`bundle.rs`), and the upgrades from versions 10 to 21, one step each | `rhizo-hal`, `rhizo-mm`, `rhizo-cell`, `rhizo-fs`, `rhizo-net`, `rhizo-cap` |
 | `crates/rhizo-sched` | Run queues (one per CPU, stealing, balancing), sleep list, waiting set and time slice (time and CPU passed in, never read); cells whose threads run on several CPUs (`Gangs`); the tables of cells that walks over a subtree stopped (`Stopped`); address-space tag pool | — |
 | `crates/rhizo-cap` | The cell hierarchy as plain data: the ownership tree (domains, numbers within a domain, authority, re-parenting, promotion, cascade), budgets carved from the parent, what reserved roots hold for admission, egress policies with their order and intersection, handles as grants (rights, derivation, transfer, revocation, the exposure check, live views among their objects), channels' bounded queues and the room they reserve, accelerator handles with their models and budgets, the bounds of the hierarchy; module policies (`modules`: budget, entries, approver, their order and intersection) | — |
