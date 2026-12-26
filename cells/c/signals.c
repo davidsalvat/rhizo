@@ -413,7 +413,43 @@ static void part_storm(int timer, int threads) {
     sleeps(timer ? &t : NULL);
 }
 
+#include <sys/mman.h>
+#include <sys/socket.h>
+// Measuring only. `lock-storm net`: 64 KiB through a socket pair, for ever;
+// `lock-storm map`: four threads map, touch and unmap 1 MiB, for ever.
+static void *map_storm(void *arg) {
+    for (;;) {
+        char *p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            continue;
+        for (int i = 0; i < 1 << 20; i += 4096)
+            p[i] = 1;
+        munmap(p, 1 << 20);
+    }
+    return arg;
+}
+static void part_locks(int net) {
+    static char buf[65536];
+    pthread_t t;
+    int sv[2];
+    printf("storming\n");
+    if (net) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+            fail("socketpair");
+        for (;;) {
+            long n = write(sv[0], buf, sizeof buf);
+            while (n > 0)
+                n -= read(sv[1], buf, sizeof buf);
+        }
+    }
+    for (int i = 0; i < 3; i++)
+        pthread_create(&t, NULL, map_storm, NULL);
+    map_storm(NULL);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[1], "lock-storm") == 0)
+        part_locks(strcmp(argv[2], "net") == 0);
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "raise") == 0) {
         part_raise();

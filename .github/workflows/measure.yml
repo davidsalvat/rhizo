@@ -4,14 +4,17 @@ on:
     branches: [measure-gang-wait]
 permissions:
   contents: read
+concurrency:
+  group: measure-gang-wait
+  cancel-in-progress: true
 jobs:
   kvm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2]
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -19,10 +22,13 @@ jobs:
           qemu: qemu-system-x86
       - name: Run
         run: |
-          grep -m1 "model name" /proc/cpuinfo; ls -l /dev/kvm
-          for r in 1 2; do
-            RHIZO_JOBS=1 RHIZO_TEST_TIMEOUT=300 cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1 || true
-            grep -a -i "accel\|kvm" log.txt | head -3 || true
-            grep -a "ZZ" log.txt || tail -30 log.txt
+          grep -m1 "model name" /proc/cpuinfo; ls -l /dev/kvm; nproc
+          rustc -O --edition 2024 measure-locks.rs -o /tmp/locks
+          echo "ZZH four CPUs"; /tmp/locks 2
+          echo "ZZH two CPUs"; taskset -c 0,1 /tmp/locks 2
+          for c in 0-3 0,1; do
+            echo "ZZH kernel on host CPUs $c"
+            RHIZO_JOBS=1 RHIZO_TEST_TIMEOUT=400 taskset -c $c cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1 || true
+            grep -a "ZZ" log.txt || tail -40 log.txt
             tail -2 log.txt
           done

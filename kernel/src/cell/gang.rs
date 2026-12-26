@@ -10,6 +10,8 @@ pub(super) struct Gang {
     /// The cell, its threads and where they run: locked around system
     /// calls, faults that change its tables, and choosing threads.
     cell: Global<GangCell>,
+    waiting: AtomicU32,
+    last: AtomicU32,
     id: u32,
     /// Its cell's domain: a host operation that changes it takes the cell
     /// off its CPUs first, which ends the gang.
@@ -78,7 +80,20 @@ impl Gang {
         f: impl FnOnce(&mut GangCell) -> R,
     ) -> R {
         let (me, t0, n0) = (crate::arch::cpu::index(), now_ns(), lp::TAKEN.load(Ordering::Relaxed));
+        // The prototype: the last holder lets a waiter in first.
+        let give = lp::GIVE.load(Ordering::Relaxed);
+        if give && self.last.load(Ordering::Relaxed) == me as u32 && self.waiting.load(Ordering::Relaxed) != 0 {
+            for _ in 0..200 {
+                if self.last.load(Ordering::Relaxed) != me as u32 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         self.cell.with(|cell| {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+            self.last.store(me as u32, Ordering::Relaxed);
             let t1 = now_ns();
             let n = lp::TAKEN.fetch_add(1, Ordering::Relaxed);
             if me == 0 && lp::GANG.fetch_max(t1 - t0, Ordering::Relaxed) < t1 - t0 {
@@ -466,6 +481,8 @@ pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, k
         ending: AtomicBool::new(false),
         signals: AtomicBool::new(live.cell.signals.is_some()),
         hold: AtomicBool::new(false),
+        waiting: AtomicU32::new(0),
+        last: AtomicU32::new(u32::MAX),
         cell: Global::new(GangCell {
             live,
             busy: [0; MAX_CPUS],
@@ -652,7 +669,8 @@ fn leave_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
 
 /// Temporary measurements.
 pub mod lp {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    pub static GIVE: AtomicBool = AtomicBool::new(false);
     macro_rules! all { ($($n:ident),*) => {
         $(pub static $n: AtomicU64 = AtomicU64::new(0);)*
         pub const ALL: &[(&str, &AtomicU64)] = &[$((stringify!($n), &$n)),*];

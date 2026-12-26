@@ -11,7 +11,7 @@ use rhizo_sched::SLICE_NS;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(stuck_probe, 60),
+    ktest_case!(stuck_probe, 200),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -1274,35 +1274,53 @@ fn stuck_probe() {
     use crate::cell::lp;
     use core::sync::atomic::Ordering;
     let say = |line: alloc::string::String| crate::arch::console::BootConsole.write_bytes(line.as_bytes());
-    for (extra, spins) in [(&b""[..], 4), (b"1", 1), (b"200", 1), (b"200", 4)] {
+    let cases: &[(&str, &[&[u8]], usize, usize, bool)] = &[
+        ("spin4", &[], 0, 4, false),
+        ("storm2", &[b"timer-storm", b"1"], 1, 1, false),
+        ("storm201", &[b"timer-storm", b"200"], 1, 1, false),
+        ("storm201-give", &[b"timer-storm", b"200"], 1, 1, true),
+        ("map4", &[b"lock-storm", b"map"], 1, 0, false),
+        ("map4-give", &[b"lock-storm", b"map"], 1, 0, true),
+        ("net4", &[b"lock-storm", b"net"], 4, 0, false),
+        ("net6", &[b"lock-storm", b"net"], 6, 0, false),
+        ("storm201", &[b"timer-storm", b"200"], 1, 1, false),
+        ("storm201-give", &[b"timer-storm", b"200"], 1, 1, true),
+    ];
+    for &(name, args, copies, spins, give) in cases {
+        lp::GIVE.store(give, Ordering::Relaxed);
         let mut host = Host::new();
         let all = Quota { memory: 48 * MIB, cpu_ns: u64::MAX - 1, ..Quota::NONE };
-        let spin: alloc::vec::Vec<u32> = (0..spins).map(|_| {
-            let id = spawn(&mut host, "spin", &[]);
-            assert!(host.set_quota(id, Quota { memory: 4 * MIB, ..all }));
-            id
-        }).collect();
-        let storm = (!extra.is_empty()).then(|| {
-            let id = spawn(&mut host, "signals", &[b"timer-storm", extra]);
-            assert!(host.set_quota(id, all));
-            id
-        });
-        if let Some(id) = storm {
-            host.run_until(now_ns() + 5_000_000_000, |h| h.output(id) == Some(b"storming\n"));
+        let mut ids: alloc::vec::Vec<u32> = (0..spins).map(|_| spawn(&mut host, "spin", &[])).collect();
+        let storms: alloc::vec::Vec<u32> = (0..copies).map(|_| spawn(&mut host, "signals", args)).collect();
+        for &id in &storms {
+            assert!(host.set_quota(id, Quota { memory: if copies == 1 { 48 * MIB } else { 6 * MIB }, ..all }));
         }
-        let t = now_ns();
+        host.run_until(now_ns() + 5_000_000_000, |h| storms.iter().all(|&id| h.output(id) == Some(b"storming\n")));
+        crate::sync::worst::drain();
+        let (mut runs, mut taken, begin) = (alloc::vec::Vec::new(), 0, now_ns());
+        for (_, v) in lp::ALL { v.store(0, Ordering::Relaxed); }
+        let c0 = cpu_of_none(&mut host, &storms);
         for _ in 0..25 {
-            if now_ns() - t > 25_000_000_000 { break; }
-            for (_, v) in lp::ALL { v.store(0, Ordering::Relaxed); }
+            if now_ns() - begin > 12_000_000_000 { break; }
+            lp::TAKEN.store(0, Ordering::Relaxed);
             let t0 = now_ns();
             host.run_until(t0 + 200_000_000, |_| false);
-            let dt = now_ns() - t0;
-            say(alloc::format!("\nZZ {}+{spins} RUN {dt}", core::str::from_utf8(extra).unwrap()));
-            for (n, v) in &lp::ALL[..9] { say(alloc::format!(" {n} {}", v.load(Ordering::Relaxed))); }
+            runs.push(now_ns() - t0);
+            taken += lp::TAKEN.load(Ordering::Relaxed);
         }
-        let t0 = now_ns();
-        if let Some(id) = storm { assert!(host.kill(id)); }
-        say(alloc::format!("\nZZK {}+{spins} {}\n", core::str::from_utf8(extra).unwrap(), now_ns() - t0));
-        for id in spin { assert!(host.kill(id)); }
+        let spent = now_ns() - begin;
+        runs.sort_unstable();
+        say(alloc::format!("\nZZ {name} runs {} median_us {} longest_us {} gang_per_s {} cpu {}", runs.len(), runs[runs.len() / 2] / 1000, runs[runs.len() - 1] / 1000, taken * 1_000_000_000 / spent, (cpu_of_none(&mut host, &storms) - c0) * 100 / spent));
+        for (n, v) in &lp::ALL[..8] { say(alloc::format!(" {n} {}", v.load(Ordering::Relaxed))); }
+        for (file, line, t, n, waits) in crate::sync::worst::drain().into_iter().take(8) {
+            say(alloc::format!("\nZZL {name} {file}:{line} longest_us {} overtaken {n} waits {waits}", crate::arch::timer::cycles_to_ns(t).unwrap_or(0) / 1000));
+        }
+        say("\n".into());
+        ids.extend(storms);
+        for id in ids { assert!(host.kill(id)); }
     }
+}
+
+fn cpu_of_none(host: &mut Host, cells: &[u32]) -> u64 {
+    if cells.is_empty() { 0 } else { cpu_of(host, cells) }
 }
