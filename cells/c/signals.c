@@ -180,9 +180,10 @@ static void *spins(void *arg) {
     return NULL;
 }
 
-// Reads every page of its alternate stack, sleeps 1 ms, and again, until a
-// SIGUSR1 comes; its handler must read what the kernel wrote there. Then
-// clears the stack and prints a dot. `threads`: beside a thread that spins.
+// Reads every page of its alternate stack, prints a dot, sleeps 1 ms, and
+// again, until a SIGUSR1 comes; its handler must read what the kernel wrote
+// there. Then clears the stack and prints `!`. `threads`: beside a thread
+// that spins.
 static void part_first_read(int threads) {
     static volatile char stack[65536] __attribute__((aligned(4096)));
     stack_t alt = {.ss_sp = (void *)stack, .ss_size = sizeof stack};
@@ -195,18 +196,19 @@ static void part_first_read(int threads) {
     if (threads && pthread_create(&other, NULL, spins, NULL) != 0)
         fail("pthread_create");
     for (;;) {
-        memset((void *)stack, 0, sizeof stack);
         first_seen = -1;
-        printf(".");
         while (first_seen == -1) {
             for (size_t i = 0; i < sizeof stack; i += 4096)
                 (void)stack[i];
+            printf(".");
             nanosleep(&ms, NULL);
         }
         if (first_seen != SIGUSR1) {
             printf("read %d", first_seen);
             exit(1);
         }
+        memset((void *)stack, 0, sizeof stack);
+        printf("!");
     }
 }
 

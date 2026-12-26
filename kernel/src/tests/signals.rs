@@ -1622,17 +1622,20 @@ fn a_handler_reads_its_own_frame() {
         let mut host = Host::new();
         let id = spawn(&mut host, "signals", args);
         spawn(&mut host, "spin", &[]);
-        for round in 1..=20 {
-            host.run(|h| h.output(id).is_none_or(|o| o.len() >= round));
-            assert!(host.finished(id).is_none(), "{}", ended(&host, id).1);
+        // Runs until it printed `n` more of `c`.
+        let more = |host: &mut Host, c: u8, n: usize| {
+            let printed = |o: &[u8]| o.iter().filter(|&&b| b == c).count();
+            let until = host.output(id).map_or(0, printed) + n;
+            host.run(|h| h.output(id).is_none_or(|o| printed(o) >= until));
+            assert!(host.finished(id).is_none(), "{}", ended(host, id).1);
+        };
+        for _ in 0..20 {
             let copy = host.fork(id, 1).expect("fork")[0];
-            // It reads its stack again meanwhile.
-            let until = now_ns() + 5_000_000;
-            host.run(|_| now_ns() >= until);
+            // The second dot follows a read of the whole stack.
+            more(&mut host, b'.', 2);
             assert_eq!(host.signal(id, 10), Posted::Live);
-            host.run(|h| h.output(id).is_none_or(|o| o.len() > round));
+            more(&mut host, b'!', 1);
             assert!(host.kill(copy));
         }
-        assert_eq!(host.output(id), Some(&[b'.'; 21][..]));
     }
 }
