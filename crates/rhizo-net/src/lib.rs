@@ -1759,17 +1759,6 @@ impl Net {
         core::mem::replace(&mut self.growth, Growth::NONE)
     }
 
-    /// Whether loopback connection `h` has sent bytes to an end that no cell
-    /// accepted yet, so counts.
-    pub fn uncounted(&self, h: Handle) -> bool {
-        self.get(h).is_ok_and(|s| match s.state {
-            State::Connected { peer: Some(p) } => {
-                self.get(p).is_ok_and(|p| p.refs == 0 && !p.rx.is_empty())
-            }
-            _ => false,
-        })
-    }
-
     fn send_datagram(
         &mut self,
         h: Handle,

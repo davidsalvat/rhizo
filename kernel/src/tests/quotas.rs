@@ -1,8 +1,10 @@
 //! Quotas (spec `isolation`, change `add-cell-quotas`).
 
 use super::*;
+use crate::cell::Inbound;
 use core::sync::atomic::Ordering;
 use rhizo_cell::quota::Quota;
+use rhizo_control::{End, MAX_PIECE, Piece};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -27,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(queues_without_a_limit_leave_the_rest),
     ktest_case!(card_sockets_find_the_room_they_count),
     ktest_case!(queues_nobody_counts_leave_the_rest),
+    ktest_case!(reset_connections_give_their_memory_back),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
@@ -794,6 +797,44 @@ fn queues_nobody_counts_leave_the_rest() {
     host.run(|h| h.finished(id).is_some());
     assert_eq!(ended(&host, id).0, Ending::Exit(105), "ENOBUFS");
     a_new_cell_runs(&mut host);
+}
+
+/// Bytes from outside for a cell with a limit that accepts no connection are
+/// held by what it counts for the kernel's ends. Once the host resets them
+/// that is its own again, and the bytes are gone though the connections
+/// still wait to be accepted (spec `isolation`, "Connections from outside,
+/// reset").
+fn reset_connections_give_their_memory_back() {
+    const CONNECTIONS: u32 = 16;
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let promised = limited(&mut host, &[b"wait", b"hold"], PROMISED);
+    let id = limited(&mut host, &[b"late", b"left", b"0"], 16);
+    host.run(|h| h.output(id).is_none_or(|o| o.starts_with(b"made")));
+    let sockets = crate::cell::open_sockets();
+    let piece = |end, data| Piece {
+        taken: 0,
+        end,
+        data,
+    };
+    for number in 0..CONNECTIONS {
+        assert_eq!(inbound.connect(&mut host, number, id, 7000), Ok(()));
+        for _ in 0..rhizo_net::STREAM_BUF / MAX_PIECE {
+            let full = piece(End::Open, alloc::vec![1; MAX_PIECE]);
+            assert!(!inbound.receive(&mut host, number, &full));
+        }
+    }
+    refused_hog(&mut host, &[b"hold"]);
+    let free = memory::free_bytes();
+    for number in 0..CONNECTIONS {
+        let reset = piece(End::Reset, Vec::new());
+        assert!(!inbound.receive(&mut host, number, &reset));
+    }
+    let held = u64::from(CONNECTIONS) * rhizo_net::STREAM_BUF as u64;
+    assert!(memory::free_bytes() >= free + held - SLACK, "given back");
+    let waiting = crate::cell::open_sockets() - sockets;
+    assert_eq!(waiting, CONNECTIONS as usize, "nobody accepted them");
+    takes_its_own(&mut host, promised);
+    assert!(host.kill(id));
 }
 
 /// Connections on the network card take their buffers from what their sockets

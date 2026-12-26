@@ -33,6 +33,10 @@ kernel, whoever sends to it.
 - **WHEN** a cell with a memory limit fills connections that nobody accepts and closes them, with the rest of the memory promised
 - **THEN** its writes are refused with `ENOBUFS`, and another cell with a limit still gets all of it
 
+#### Scenario: Connections from outside, reset
+- **WHEN** the host fills connections to a cell with a memory limit that accepts none, and resets them with the rest of the memory promised
+- **THEN** their memory is free at once, and another cell with a limit still gets all of it
+
 ### Requirement: A refused queue loses nothing
 A write to a queue that cannot grow SHALL move none of its bytes, or return the
 count of those it moved. A datagram SHALL be refused whole. Input for a cell

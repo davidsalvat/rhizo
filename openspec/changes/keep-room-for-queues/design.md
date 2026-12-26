@@ -53,9 +53,10 @@ fit in the buffer there is pays for it.
   made ahead count too: with the data they never take more than the bound of a
   queue, and they are made fewer when data needs what unused ones took.
 - What is sent to a connection not accepted yet is counted by no cell: it is
-  asked for like that of a cell without a limit, whoever sends. A connection
-  from outside that the host closes before a cell accepts it is cut short if
-  its bytes would then leave less than what is set aside.
+  asked for like that of a cell without a limit, whoever sends. What the host
+  sends to one is held by the count of the kernel's end, which goes only when
+  the cell closed its own or the connection is reset. A reset gives the buffer
+  back at once.
 
 The errors are Linux's: `ENOBUFS` for a socket, `ENOMEM` for a pipe. A write
 that already queued a part returns its count.
