@@ -148,16 +148,24 @@ SHALL wait in that queue.
 - **THEN** `rhizo ps` is answered, the line arrives, audit records arrive, and the second cell gets at least a third of the bytes the first gets
 
 ### Requirement: Cells run while bytes move
-Moving cells' output and the bytes of their connections to the host SHALL
-take at most a sixth of the boot CPU's time while a cell is ready there,
-however short the cells' slices, and at most 2 ms and one piece at a time.
-A cell whose wait ended SHALL count as ready at once, also when moving bytes
-ended it. While none is ready, bytes SHALL move without that limit. Requests from the
-host SHALL be answered between slices meanwhile.
+Moving cells' output and the bytes of their connections, to the host and from
+it together, SHALL take at most a sixth of the boot CPU's time while a cell
+is ready there, however short the cells' slices, and at most 2 ms and one
+piece each way at a time. A cell whose wait ended SHALL count as ready at
+once, also when moving bytes ended it. While none is ready, bytes SHALL move
+without that limit, and what moved then SHALL hold nothing back later.
 
 #### Scenario: A cell that sends without end
 - **WHEN** a cell sends on a connection without pause to a client that takes everything at once, and another cell computes
 - **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
+
+#### Scenario: Sixty-four uploads
+- **WHEN** clients send without pause on 64 connections to a cell that reads it all, and another cell computes
+- **THEN** both cells and the uploads go on, and the one that computes has at least half of the CPU it has alone
+
+#### Scenario: An upload before a cell computes
+- **WHEN** a client sends for a second while no cell has other work, and then a cell computes
+- **THEN** the upload goes on beside it
 
 #### Scenario: A cell that waited for room
 - **WHEN** a pass takes bytes of a cell that slept because its connection was full, and other cells have more to send
@@ -166,6 +174,20 @@ host SHALL be answered between slices meanwhile.
 #### Scenario: No cell is ready
 - **WHEN** bytes moved, and every cell waits for something or has another CPU
 - **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
+
+### Requirement: Requests go on while bytes wait
+Requests from the host SHALL be answered between slices of the cells while
+bytes wait, but for those behind such bytes. The server SHALL let one
+connection at a time send to the kernel, so that a request waits behind one
+and not behind all.
+
+#### Scenario: A request before the bytes
+- **WHEN** cells are to run before more bytes move, and the host sends a request, bytes and another request
+- **THEN** the first is answered at once, and the other after the bytes
+
+#### Scenario: A request behind uploads
+- **WHEN** 32 connections have bytes to send, the way to the kernel is busy, and a client asks for the list of cells
+- **THEN** the request is sent before most of those bytes
 
 ### Requirement: Ports across suspend and copies
 Suspending a cell SHALL keep its port taken and its open connections, and

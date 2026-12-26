@@ -2,10 +2,10 @@
 //! spec `networking`), as the control kernel makes them.
 
 use super::*;
-use crate::cell::{Inbound, Refusal, now_ns};
+use crate::cell::{Inbound, Refusal, frame_waits, now_ns, read_frames};
 use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
-use rhizo_control::{End, MAX_PIECE, Piece};
+use rhizo_control::{Decoder, End, Item, MAX_PIECE, Piece, Request};
 use rhizo_sched::{PASS_NS, Pace};
 
 /// This area's tests, in execution order.
@@ -29,6 +29,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(bytes_wait_only_while_a_cell_is_ready),
     ktest_case!(a_cell_with_a_cpu_of_its_own_does_not_hold_bytes),
     ktest_case!(a_cell_woken_by_a_pass_has_its_time),
+    ktest_case!(cells_run_five_times_as_long_as_bytes_arrive),
+    ktest_case!(only_bytes_wait_for_the_cells),
 ];
 
 /// Bytes the host takes unread, and the cell's queue.
@@ -680,4 +682,88 @@ fn a_cell_woken_by_a_pass_has_its_time() {
         true
     });
     finish(host, inbound);
+}
+
+/// A frame of the host with `len` bytes for a connection.
+fn bytes_frame(len: usize) -> Vec<u8> {
+    let piece = Piece {
+        taken: 0,
+        end: End::Open,
+        data: pattern(len),
+    };
+    let connection = 1;
+    Request::Bytes { connection, piece }.encode(connection)
+}
+
+/// The host sends bytes without end, and cells compute: they have the CPU
+/// five times as long as the bytes took, and a pass of them ends.
+fn cells_run_five_times_as_long_as_bytes_arrive() {
+    let mut host = Host::new();
+    spin_everywhere(&mut host);
+    let frame = bytes_frame(MAX_PIECE);
+    let mut at = 0;
+    let mut link = |take: &mut dyn FnMut(u8) -> bool| {
+        while take(frame[at]) {
+            at = (at + 1) % frame.len();
+        }
+        at = (at + 1) % frame.len();
+    };
+    let (mut decoder, mut items, mut pace) = (Decoder::new(), Vec::new(), Pace::new());
+    for _ in 0..20 {
+        assert!(pace.is_due() && host.wants_cpu());
+        let took = read_frames(&mut decoder, &mut items, &mut link, true);
+        assert!(items.iter().all(Item::is_bytes) && !items.is_empty());
+        items.clear();
+        pace.moved(took);
+        let from = now_ns();
+        host.run_paced(&mut pace, |_, moves| {
+            frame_waits(&mut decoder, &mut items, &mut link, moves)
+        });
+        assert!(now_ns() - from >= 5 * took, "the cells had their time");
+    }
+}
+
+/// While bytes wait for the cells to have their time, requests before them
+/// are read at once, and stop the cells; those behind come after, whole.
+fn only_bytes_wait_for_the_cells() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000));
+    spin_everywhere(&mut host);
+    let sent = [
+        Request::List.encode(1),
+        bytes_frame(100),
+        Request::List.encode(2),
+    ]
+    .concat();
+    let mut left = sent.into_iter();
+    let mut link = |take: &mut dyn FnMut(u8) -> bool| while left.next().is_some_and(&mut *take) {};
+    let (mut decoder, mut items, mut pace) = (Decoder::new(), Vec::new(), Pace::new());
+    pace.moved(3_600_000_000_000);
+    let ids = |items: &[Item]| -> Vec<(u32, bool)> {
+        let id = |i: &Item| match i {
+            Item::Frame(f) => (f.id, i.is_bytes()),
+            other => panic!("{other:?}"),
+        };
+        items.iter().map(id).collect()
+    };
+    host.run_paced(&mut pace, |_, moves| {
+        assert!(!moves);
+        frame_waits(&mut decoder, &mut items, &mut link, moves)
+    });
+    assert_eq!(ids(&items), [(1, false)]);
+    items.clear();
+    assert_eq!(
+        read_frames(&mut decoder, &mut items, &mut link, false),
+        0,
+        "nothing moved"
+    );
+    let mut looks = 0;
+    host.run_paced(&mut pace, |_, moves| {
+        looks += 1;
+        assert!(!frame_waits(&mut decoder, &mut items, &mut link, moves));
+        looks == 3
+    });
+    assert!(items.is_empty());
+    read_frames(&mut decoder, &mut items, &mut link, true);
+    assert_eq!(ids(&items), [(1, true), (2, false)]);
 }

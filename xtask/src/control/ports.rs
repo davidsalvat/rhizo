@@ -20,6 +20,8 @@ const WAIT: Duration = Duration::from_secs(30);
 /// The kernel is told of bytes taken once they are this many: a quarter of
 /// what it sends without being told.
 const TELL: u32 = 64 << 10;
+/// Most bytes sent and not read by the cell yet.
+const WINDOW: u32 = 256 << 10;
 /// Most connections of a cell.
 const PER_CELL: usize = 64;
 
@@ -30,6 +32,9 @@ struct Open {
     /// Bytes that came, and how many of them the kernel was told of.
     got: u32,
     told: u32,
+    /// Bytes sent, and how many of them the cell read.
+    sent: u32,
+    read: u32,
     /// What came, kept only for an echo; a flood's bytes are checked as
     /// they come.
     echo: Option<Vec<u8>>,
@@ -103,6 +108,7 @@ impl<'a> Link<'a> {
                 None => return Err(format!("connection {number}: byte {i} is {b}")),
             }
         }
+        c.read = piece.taken;
         c.got += piece.data.len() as u32;
         match piece.end {
             End::Open => {}
@@ -192,10 +198,119 @@ impl<'a> Link<'a> {
     }
 
     fn connected(&mut self, cell: u32, echo: bool) -> Result<u32> {
-        match self.connect(cell, echo)? {
-            (number, Message::Done { .. }) => Ok(number),
-            (_, other) => Err(format!("`connect`: {other:?}")),
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.connect(cell, echo)? {
+                (number, Message::Done { .. }) => return Ok(number),
+                // Its cell accepts them one by one.
+                (
+                    _,
+                    Message::Failed {
+                        error: Error::Full, ..
+                    },
+                ) if Instant::now() < deadline => {}
+                (_, other) => return Err(format!("`connect`: {other:?}")),
+            }
         }
+    }
+
+    /// Sends on each of `numbers` all its window lets.
+    fn upload(&mut self, numbers: &[u32]) -> Result {
+        for &n in numbers {
+            let Some(c) = self.open.get_mut(&n) else {
+                return Err(format!("connection {n} was reset"));
+            };
+            let (from, to) = (c.sent, c.read.saturating_add(WINDOW));
+            c.sent = to;
+            for at in (from..to).step_by(MAX_PIECE) {
+                let len = MAX_PIECE.min((to - at) as usize);
+                self.send(n, 0, End::Open, vec![b'u'; len])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets a cell compute for a second beside uploads on `numbers`: the
+    /// longest it waited for the CPU, and all it waited, in microseconds.
+    fn waits_beside(&mut self, numbers: &[u32]) -> Result<[f64; 2]> {
+        let (_, watch) = self.start(&["spin", "gap", "1000"])?;
+        self.upload_until_end(numbers, watch)?;
+        let said = self.output.remove(&watch).unwrap_or_default();
+        let said = String::from_utf8_lossy(&said);
+        let mut us = said.split_whitespace().map(str::parse);
+        match (us.next(), us.next()) {
+            (Some(Ok(longest)), Some(Ok(all))) => Ok([longest, all]),
+            _ => Err(format!("`spin gap` said {said:?}")),
+        }
+    }
+
+    /// Uploads on `numbers` until the cell watched as `watch` ends.
+    fn upload_until_end(&mut self, numbers: &[u32], watch: u32) -> Result {
+        let deadline = Instant::now() + WAIT;
+        while !self.ended.contains(&watch) {
+            if Instant::now() > deadline {
+                return Err(format!("a cell that computes: no end in {WAIT:?}"));
+            }
+            self.upload(numbers)?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        Ok(())
+    }
+
+    /// Scenario "An upload before a cell computes": what moved while no cell
+    /// was ready holds nothing back later. Returns the bytes that moved
+    /// beside the cell once it ran.
+    fn upload_goes_on(&mut self, number: u32) -> Result<u32> {
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            self.upload(&[number])?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        let (_, watch) = self.start(&["spin", "gap", "2000"])?;
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            self.upload(&[number])?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        let before = self.open[&number].read;
+        self.upload_until_end(&[number], watch)?;
+        match self.open[&number].read - before {
+            0 => Err("an upload stopped beside a cell that computes".into()),
+            moved => Ok(moved),
+        }
+    }
+
+    /// Scenario "Sixty-four uploads".
+    fn uploads(&mut self) -> Result<String> {
+        let had = |[_, waited]: [f64; 2]| 1.0 - waited / 1e6;
+        let alone = self.waits_beside(&[])?;
+        let sink = self.server("take")?;
+        let numbers: Vec<u32> = (0..PER_CELL)
+            .map(|_| self.connected(sink, false))
+            .collect::<Result<_>>()?;
+        let one = self.upload_goes_on(numbers[0])?;
+        let beside = self.waits_beside(&numbers)?;
+        let read = |l: &Self| -> u64 { numbers.iter().map(|n| u64::from(l.open[n].read)).sum() };
+        let bytes = read(self);
+        let list = self.list()?;
+        let said = format!(
+            "an upload moved {one} bytes beside a cell that computes; beside {PER_CELL}, of which \
+             their cell read {bytes} bytes, it had \
+             {:.0} % of the CPU ({:.0} % alone) and waited {:.1} ms at most; `list` answered in \
+             {list:?}",
+            100.0 * had(beside),
+            100.0 * had(alone),
+            beside[0] / 1e3,
+        );
+        if had(beside) * 2.0 < had(alone) || bytes == 0 {
+            return Err(said);
+        }
+        let kill = self.vm.submit(&Request::Kill(sink))?;
+        self.reply(kill, "a reply to `kill`")?;
+        self.until("the resets of the uploads", |l| {
+            numbers.iter().all(|n| l.reset.contains(n))
+        })?;
+        Ok(said)
     }
 
     /// A connection to `cell`, a flood, that sends already. Asked for the
@@ -366,17 +481,10 @@ pub(super) fn longest_wait(vm: &mut Vm) -> Result<Option<f64>> {
     let mut link = Link::new(vm);
     let loud = link.server("flood")?;
     link.flooded(loud)?;
-    let (_, watch) = link.start(&["spin", "gap", "1000"])?;
-    link.until("the end of a cell that computes", |l| {
-        l.ended.contains(&watch)
-    })?;
+    let [longest, _] = link.waits_beside(&[])?;
     let kill = link.vm.submit(&Request::Kill(loud))?;
     link.reply(kill, "a reply to `kill`")?;
-    let said = link.output.remove(&watch).unwrap_or_default();
-    let said = String::from_utf8_lossy(&said);
-    let us = said.trim().parse();
-    us.map(Some)
-        .map_err(|e| format!("`spin gap` said {said:?}: {e}"))
+    Ok(Some(longest))
 }
 
 /// Spec `published-ports`, "Equal parts by cell", with what the kernel does
@@ -389,7 +497,7 @@ pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let mut link = Link::new(&mut vm);
     let said = if over_vsock {
         link.echoes()?;
-        link.shares()?
+        format!("{}; {}", link.shares()?, link.uploads()?)
     } else if vsock_required(vmm, accel) {
         return Err(format!(
             "the frames take no vsock on a CI runner that has it: {}",
