@@ -1560,6 +1560,8 @@ mod fair_shares {
         Host(u32),
         /// Entry `.0` moves to domain `.1` (a tree change).
         Move(u32, u32),
+        /// The kernel worked `.1` ns for entry `.0`, wherever that is.
+        Work(u32, u64),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -1570,6 +1572,7 @@ mod fair_shares {
             (1u64..10).prop_map(Op::Tick),
             (0u32..12).prop_map(Op::Host),
             (0u32..12, 0u32..3).prop_map(|(k, d)| Op::Move(k, d)),
+            (0u32..12, 1..=SLICE_NS).prop_map(|(k, n)| Op::Work(k, n)),
         ]
     }
 
@@ -1621,6 +1624,7 @@ mod fair_shares {
                             }
                         }
                     }
+                    Op::Work(e, ns) => s.charge(0, e, ns, now),
                     Op::Move(e, d) if e < entries => {
                         s.shares().set_domain(d, 100);
                         s.shares().set_cell(e, d, WHOLE / 2, Vec::new());
@@ -1672,45 +1676,6 @@ mod fair_shares {
                     one.requeue_charged(c, e, || (ns, now));
                     two.charge(c, e, ns, now);
                     two.requeue(c, e);
-                }
-            }
-        }
-
-        /// Work done for an entry in a queue ([`Scheduler::charge_apart`])
-        /// moves it to the place it has once the queues are learnt again,
-        /// and holds it past its cap.
-        #[test]
-        fn charged_apart_an_entry_has_its_place(
-            cpus in 1usize..4,
-            capped in proptest::collection::vec(any::<bool>(), 1..10),
-            steps in proptest::collection::vec((0usize..4, 1..=SLICE_NS, 0u32..10), 1..200),
-        ) {
-            let mut one = Scheduler::fair(cpus);
-            let mut two = Scheduler::fair(cpus);
-            for s in [&mut one, &mut two] {
-                s.shares().set_cap(7, Some(PERIOD_NS / 4));
-                for (e, &cap) in capped.iter().enumerate() {
-                    let (e, d) = (e as u32, e as u32 % 3);
-                    s.shares().set_domain(d, 100 * (d + 1));
-                    let caps = if cap { alloc::vec![7] } else { Vec::new() };
-                    s.shares().set_cell(e, d, WHOLE / 2, caps);
-                    s.place(e);
-                }
-            }
-            let mut now = 0;
-            for (c, ns, e) in steps {
-                let c = c % cpus;
-                now += ns;
-                one.charge_apart(0, e, ns, now);
-                two.charge(0, e, ns, now);
-                two.shares().dirty = true;
-                prop_assert_eq!(one.held(e), two.held(e));
-                let (a, b) = (one.next(c, now), two.next(c, now));
-                prop_assert_eq!(a, b);
-                now += ns;
-                if let Some(e) = a {
-                    one.requeue_charged(c, e, || (ns, now));
-                    two.requeue_charged(c, e, || (ns, now));
                 }
             }
         }

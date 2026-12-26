@@ -199,6 +199,9 @@ struct Server {
     stuck: bool,
     /// Connections to cells' published ports (module `publish`).
     inbound: cell::Inbound,
+    /// What reading cells' bytes took and no cell was charged yet: those of
+    /// a frame that did not come whole.
+    unpaid: u64,
     /// What waits in the queue to the host of their bytes.
     ahead: Ahead,
     /// When cells' bytes may move again.
@@ -325,6 +328,7 @@ pub fn serve() {
         scope: None,
         stuck: false,
         inbound: cell::Inbound::new(),
+        unpaid: 0,
         ahead: Ahead::default(),
         pace: Pace::new(),
         asks: Turn::new(),
@@ -346,9 +350,6 @@ pub fn serve() {
     crate::vsock::init();
     send(0, &Message::Hello { version: VERSION });
     let mut fast_until = 0;
-    // What reading cells' bytes took and no cell was charged yet: those of a
-    // frame that did not come whole.
-    let mut unpaid = 0;
     loop {
         // Whether cells' bytes may move now, either way.
         let moves = server.pace.is_due() || !server.host.wants_cpu();
@@ -364,7 +365,7 @@ pub fn serve() {
         while now_ns() - start < most {
             let from = now_ns();
             let mut bytes = server.read(reads);
-            unpaid += bytes;
+            server.unpaid += bytes;
             reads = reads.saturating_sub(bytes);
             if server.items.is_empty() {
                 moved += bytes;
@@ -372,23 +373,13 @@ pub fn serve() {
             }
             busy = true;
             let mut asked = false;
-            let items = core::mem::take(&mut server.items);
-            let mut all: u64 = items.iter().map(publish::moved_in).sum();
-            for item in items {
-                let size = publish::moved_in(&item);
-                asked |= size == 0;
-                let from = (size > 0).then(now_ns);
-                let to = from.and_then(|_| server.receiver(&item));
+            let mut took = server.shares_of_read();
+            for (at, item) in core::mem::take(&mut server.items).into_iter().enumerate() {
+                let from = item.is_bytes().then(now_ns);
+                asked |= from.is_none();
                 let over = server.handle(item);
                 if let Some(from) = from {
-                    let took = now_ns() - from;
-                    bytes += took;
-                    // Reading the frames, by their sizes.
-                    let read = unpaid * size / all;
-                    (unpaid, all) = (unpaid - read, all - size);
-                    if let Some(cell) = to {
-                        server.host.charge_moved(cell, read + took);
-                    }
+                    took[at].1 += now_ns() - from;
                 }
                 if over {
                     // The reply to the power off goes out before the VM does.
@@ -398,6 +389,7 @@ pub fn serve() {
                     return;
                 }
             }
+            bytes += server.charge_read(took);
             if asked {
                 server.asks.moved((now_ns() - from).saturating_sub(bytes));
             }
@@ -489,6 +481,7 @@ impl Server {
             self.vsock = vsock;
             self.decoder = Decoder::new();
             self.inbound.cut_all(&mut self.host);
+            self.unpaid = 0;
             // Their replies would be lost with the connection that asked.
             self.waiting.clear();
             if let Some(m) = self.moving.take() {

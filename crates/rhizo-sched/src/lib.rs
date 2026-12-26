@@ -349,6 +349,9 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// back. Entries of a subtree that used its cap sleep until the cap's
     /// period ends, the ones in queues at once and this one when it is put
     /// back.
+    ///
+    /// Also for work the kernel did on `cpu` for an entry, wherever that is:
+    /// one in a queue keeps its place among its domain's until it ran.
     pub fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         if self.takers & COUNT != 0 {
             self.count_slice(key, ns, now);
@@ -356,40 +359,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.charge_share(cpu, key, ns, now);
     }
 
-    /// [`charge`](Self::charge) for work the kernel did on `cpu` for the
-    /// entry known by `key`, wherever it is: one in a queue takes the place
-    /// its time gives it now.
-    pub fn charge_apart(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
-        let mut queues = self.queues.iter().enumerate();
-        let queued = queues.find_map(|(q, entries)| {
-            let entry = entries.iter().find(|e| e.1 == key)?;
-            Some((q, entry.0))
-        });
-        let Some((q, arrival)) = queued.filter(|_| self.share.by_weight()) else {
-            return self.charge(cpu, key, ns, now);
-        };
-        if self.takers & COUNT != 0 {
-            self.count_slice(key, ns, now);
-        }
-        self.refresh();
-        self.share.dequeued(q, key);
-        let spent = self.share.charge(cpu, key, ns, now);
-        self.share.queued(q, key, arrival);
-        if spent {
-            self.hold_spent();
-        }
-    }
-
     fn charge_share(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         self.refresh();
         if self.share.charge(cpu, key, ns, now) {
-            self.hold_spent();
-        }
-    }
-
-    fn hold_spent(&mut self) {
-        while let Some(node) = self.share.spent() {
-            self.hold(node);
+            while let Some(node) = self.share.spent() {
+                self.hold(node);
+            }
         }
     }
 
@@ -1280,6 +1255,36 @@ mod tests {
             assert_eq!(s.next(0, 500), Some(key), "in the order they slept");
         }
         assert!(s.is_empty());
+    }
+
+    /// Work the kernel did for an entry in a queue is charged without a walk
+    /// past the others, however many are ready and counted.
+    #[test]
+    fn a_queued_entry_is_charged_without_a_walk() {
+        for n in [100, 4_000, 65_000] {
+            for by_weight in [false, true] {
+                let mut s = Scheduler::switchable(2);
+                (0..n).for_each(|e| {
+                    s.place(e);
+                    assert_eq!(s.count(e, 0, true), None);
+                });
+                if by_weight {
+                    let mut fair = Fair::new(2);
+                    fair.set_domain(0, fair::DEFAULT_WEIGHT);
+                    (0..n).for_each(|e| fair.set_cell(e, 0, fair::WHOLE, Vec::new()));
+                    s.set_shares(Some(fair));
+                }
+                s.charge(0, 0, 1, 1); // the shares learn the queues
+                let before = LOOKS.get();
+                s.charge(0, n - 1, 7, 1);
+                let looks = LOOKS.get() - before;
+                assert!(
+                    looks <= 64,
+                    "{looks} looks, {n} ready, by weight: {by_weight}"
+                );
+                assert_eq!(s.count(n - 1, 2, true).map(|c| c.ns), Some(7));
+            }
+        }
     }
 
     /// Visiting each of `n` runnable entries by key, then removing each,

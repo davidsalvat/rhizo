@@ -303,7 +303,18 @@ for free, up to that sixth.
   and its watched output. From the host, for handling its frame and for its
   part, by the frames' sizes, of the time reading them took. What the kernel
   does to find who has something is in no account.
-- A cell in a run queue takes the place its time gives it now. One past its
+- A read charges each cell once, whatever its frames, and a turn of the pass
+  once. The charges are in the time that bounds the pass. None looks through
+  the cells that are ready, but for a cell with a limit, found as for any
+  other request, and once a period for a cap that is used up.
+- What reading a frame that did not come whole took is charged with the rest
+  of it. If the connection to the host is replaced meanwhile, nobody pays it.
+- The time is given by the boot CPU, so its clock by weight goes on. A
+  domain is charged also while it is ahead of that clock: it then waits
+  longer, by what its bytes cost. The bound of D6 on passes bounds that too.
+- A cell in a run queue keeps its place among its domain's cells until it
+  ran, and takes the one its time gives it then. Its domain's place changes
+  at once. One past its
   cap runs again in the next period. One past its limit ends with its next
   slice, as for a timer the kernel ran for it.
 - A cap holds the cell, not the bytes it sent before: a pass still moves
