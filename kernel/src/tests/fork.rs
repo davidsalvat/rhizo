@@ -575,9 +575,11 @@ fn loads_of_a_copied_template_see_new_generations() {
 }
 
 /// Runs `f` with every free frame taken but `keep`, the kernel's reserve
-/// too, then gives them back. No report of free memory to the host is under
-/// way meanwhile: the blocks it holds would come back as `f` asks for more.
+/// too, then gives them back. Nothing else comes free as `f` asks for more:
+/// no image that earlier tests left loaded, and no block that a report of
+/// free memory to the host holds.
 pub(super) fn short_of_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
+    crate::cell::drop_images();
     crate::balloon::paused(|| short_of_all_frames(keep, f))
 }
 
