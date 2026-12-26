@@ -140,11 +140,32 @@ no memory SHALL wait without keeping cells from running.
 ### Requirement: Equal parts by cell
 Bytes of published connections SHALL enter the queue to the host only under
 the limit for cells' output, in equal parts by cell however many connections
-it has, the connections of a cell taking turns.
+it has, the connections of a cell taking turns. At most 256 KiB of them
+SHALL wait in that queue.
 
 #### Scenario: Sixty-four loud connections
 - **WHEN** a cell sends without pause on 64 connections whose clients read, a second cell on one, and a third, watched, prints one line
 - **THEN** `rhizo ps` is answered, the line arrives, audit records arrive, and the second cell gets at least a third of the bytes the first gets
+
+### Requirement: Cells run while bytes move
+Moving cells' output and the bytes of their connections to the host SHALL
+take at most a sixth of the boot CPU's time while a cell is ready there,
+however short the cells' slices, and at most 2 ms and one piece at a time.
+A cell whose wait ended SHALL count as ready at once, also when moving bytes
+ended it. While none is ready, bytes SHALL move without that limit. Requests from the
+host SHALL be answered between slices meanwhile.
+
+#### Scenario: A cell that sends without end
+- **WHEN** a cell sends on a connection without pause to a client that takes everything at once, and another cell computes
+- **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
+
+#### Scenario: A cell that waited for room
+- **WHEN** a pass takes bytes of a cell that slept because its connection was full, and other cells have more to send
+- **THEN** that cell runs before more bytes move, unless cells had their time already
+
+#### Scenario: No cell is ready
+- **WHEN** bytes moved, and every cell waits for something or has another CPU
+- **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
 
 ### Requirement: Ports across suspend and copies
 Suspending a cell SHALL keep its port taken and its open connections, and

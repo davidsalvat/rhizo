@@ -61,11 +61,13 @@ pub(super) fn settle_wire() {
     assert!(!crate::cell::wire_busy(), "the card's connections closed");
 }
 
-/// Frames free in the allocator plus the frames the kernel heap holds: the
-/// same whenever the heap gives its free pages back (change
-/// `add-heap-trim`), which depends on what ran before.
+/// Frames free in the allocator plus those the kernel heap holds, the page
+/// tables of its window included: the same whenever the heap gives its free
+/// pages back (change `add-heap-trim`) or first uses the window, which
+/// depends on what ran before.
 pub(super) fn free_or_in_heap() -> u64 {
-    memory::free_bytes() + crate::heap::stats().pages as u64 * FRAME_SIZE
+    let in_heap = crate::heap::stats().pages + crate::heap::window::tables();
+    memory::free_bytes() + in_heap as u64 * FRAME_SIZE
 }
 
 /// Twenty cells each wanting 16 MiB of memory, or 16 MiB of files, at once:

@@ -211,12 +211,65 @@ without pause gets the same part as a cell with one, and as the watcher of
 another cell's output. The scenario of #670 with that load is in the spec:
 `list` is answered, the quiet cell's line arrives, the audit records leave.
 
+**What lies ahead of a connection.** Equal parts are not equal shares while
+the queue is long. A cell with one connection has one window of 256 KiB, and
+gets the next only once its client was told of the last: everything queued
+goes first. With 2 MiB ahead, a round trip took 45 ms and more, and the cell
+got a ninth to a tenth of what one with 64 connections did. So of
+connections' bytes at most 256 KiB wait in the queue; output, replies and
+records keep the rest. Measured on KVM, five machines of four processors
+with Firecracker and Cloud Hypervisor, 30 runs of each:
+
+| Bound | 64 connections to 1 | `list` meanwhile |
+|---|---|---|
+| none (2 MiB) | 8.6 to 10.4 | 44 to 103 ms |
+| 512 KiB | 1.9 to 3.9 | 13 to 30 ms |
+| 256 KiB | 1.0 to 2.1 | 2 to 22 ms |
+
+One busy connection alone is as fast with each, within the runs' spread. 512
+KiB does not hold the third the spec asks for in every run.
+
 From the host, the kernel reads frames to their end while no cell runs on
 that CPU, a byte at a time. The 16 KiB limit of D4 bounds each stop, and the
 window bounds them together: a client gets to send more only when the cell
 read what it sent. Task 3.2 measures what an upload takes from the other
 cells of a VM with one CPU. If it is more than an equal part, the reader
 takes the bytes in slices before this merges.
+
+**How long moving may take.** Moving bytes of cells to the host is the boot
+CPU's work and belongs to no cell's slice. Ports made it a loop: the host
+answers what it got with `bytes` frames, and a frame that waits ends the
+cells' run before its first slice. Measured on KVM before this rule: up to
+32 passes in a row and 607 ms without a cell. Output alone cannot do that,
+as the host sends nothing back for it: at most 21 ms beside eight cells that
+print without end, 7 ms with the rule.
+
+So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
+
+- A pass stops 2 ms after it began, checked after each piece and each cell,
+  and the next one starts at the cell where it stopped.
+- Bytes move again only once cells had the boot CPU for five times what the
+  pass took, whatever the length of their slices, or when none is ready
+  there, which is asked anew after each slice. While cells want the CPU,
+  moving takes at most a sixth of it.
+- A cell is ready as soon as something it waits for happened. A pass makes
+  room in the connections it empties, and so wakes cells: they count before
+  the scheduler looked at them. Without that, a pass followed a pass for as
+  long as one cell had bytes, and the cells just woken did not run. In the
+  CI's debug kernel, on KVM and under TCG on AArch64, 37 of 40 runs gave the
+  cell with one connection less than its third, down to a fiftieth, and its
+  cell as little as one slice in 2 s. With it, 40 of 40 runs gave at least
+  1 to 1.7.
+- Requests are answered between slices, and the host's frames read, as
+  before: they free the queue. Only cells' bytes wait. (A host that keeps
+  requests on their way still keeps cells waiting, as before this change.)
+
+A slice is not cut short for this, so bytes may wait for one slice more than
+they have to: in practice moving takes about a ninth. A cell with CPUs of its own (`--cpus`) is not concerned: the
+boot CPU is never in a set, and the others never move bytes.
+
+The time of a pass is charged to nobody yet: a cell makes the kernel work
+for it for free, up to that sixth (task 3.4).
 
 ## D7. When the kernel looks
 
@@ -289,6 +342,8 @@ that echoes:
   the answer.
 - `control.published_down_mib_s` and `control.published_up_mib_s`: 64 MiB
   from the cell, and to it.
+- `control.loud_port_wait_us`: the longest a cell that computes for a second
+  waits for the CPU beside a connection its cell sends on without pause.
 
 The direction to the cell is the slower one by its code: each byte is taken
 from the vsock queue and put through the decoder by itself. That is the

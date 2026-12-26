@@ -8,8 +8,8 @@ Starts after #497 (`smaller-diffs` D1), which changes the same functions.
 
 ## 1. Library
 
-- [ ] 1.1 `rhizo-hal`: `Tlb::flush_some` (D6), default one `flush_page` per part; verify a host test that it flushes exactly the parts given
-- [ ] 1.2 `rhizo-mm`: `Frames::alloc_spare` (default `alloc`) for a group's parts; the group from a page's second write, the parts as D5 lists them, the refusal that stops a group (D4), `PROMOTE` in groups (D2); verify `cargo test -p rhizo-mm` with:
+- [x] 1.1 `rhizo-hal`: `Tlb::flush_some` (D6), default one `flush_page` per part; verify a host test that it flushes exactly the parts given
+- [x] 1.2 `rhizo-mm`: `Frames::alloc_spare` (default `alloc_copy`, D4) for a group's parts; the group from a page's second write, the parts as D5 lists them, the refusal that stops a group (D4), `PROMOTE` in groups (D2); verify `cargo test -p rhizo-mm` with:
   - `fork_x86_64` and `fork_aarch64` unchanged (a first write takes exactly 4 frames);
   - a second write in the same group takes exactly `GROUP − 1` frames more, and its `RecordingTlb` holds exactly those parts' addresses;
   - in a group half private already, the parts no longer shared are made writable with no frame taken and no flush;
@@ -17,11 +17,11 @@ Starts after #497 (`smaller-diffs` D1), which changes the same functions.
   - frames that refuse after `k` copies: the write resolves, exactly `k` parts are private, the rest are still copy-on-write, and every frame goes back at the end;
   - promotion at the `PROMOTE`th fault, and none before;
   - a fork of a fork: each hierarchy reads its own bytes, and every frame goes back at the end
-- [ ] 1.3 `rhizo-mm`: property test: on random writes to split pages of two hierarchies, both on both formats, each address reads what its own hierarchy last wrote, and frames balance at teardown; verify `cargo test -p rhizo-mm`
+- [x] 1.3 `rhizo-mm`: property test: on random writes to split pages of two hierarchies, both on both formats, each address reads what its own hierarchy last wrote, and frames balance at teardown; verify `cargo test -p rhizo-mm`
 
 ## 2. Kernel
 
-- [ ] 2.0 `CopyFrames::alloc_spare`: a frame only above the low mark, never dropping images nor waiting for a report (D4); verify an in-kernel test that, with memory at the low mark, a second write in a group takes exactly one frame and resolves, on both architectures
+- [x] 2.0 `CopyFrames::alloc_spare`: a frame only above the low mark, never dropping images nor waiting for a report (D4); verify an in-kernel test that, with memory at the low mark, a second write in a group takes exactly one frame and resolves, on both architectures
 
 - [ ] 2.1 `CellTlb::flush_some` and the AArch64 `CpuTlb::flush_some` with one barrier pair (D6); verify clippy on both targets and the in-kernel fork and copy-on-write tests on both architectures
 - [ ] 2.2 In-kernel test: a tracked cell writes one part of a 2 MiB page it alone holds, is forked, the copy writes two other parts of one group and is saved as a diff, and the diff holds exactly the three pages written (D7); verify `cargo xtask test --only ktest` on both architectures

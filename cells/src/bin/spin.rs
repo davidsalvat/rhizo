@@ -2,7 +2,9 @@
 //! given `N`, for `N` million rounds before it exits with 0 (CPU-bound work
 //! for the multi-core tests and benchmarks). Given `ms N`, it prints
 //! `spinning`, spins for `N` milliseconds, reading only the clock, and
-//! sleeps an hour.
+//! sleeps an hour. Given `gap N`, it reads the clock for `N` milliseconds
+//! and prints the longest time between two readings, in microseconds: what
+//! it waited for the CPU.
 #![no_std]
 #![no_main]
 
@@ -14,6 +16,24 @@ fn number(n: &[u8]) -> u64 {
 }
 
 fn main() -> i32 {
+    if let (Some(b"gap"), Some(ms)) = (arg(1), arg(2)) {
+        let (mut last, mut longest) = (now_ns(), 0);
+        let end = last + number(ms) * 1_000_000;
+        while last < end {
+            let now = now_ns();
+            longest = longest.max(now - last);
+            last = now;
+        }
+        let (mut digits, mut at) = ([0; 20], 20);
+        let mut us = longest / 1000;
+        while us > 0 || at == 20 {
+            at -= 1;
+            digits[at] = b'0' + (us % 10) as u8;
+            us /= 10;
+        }
+        print(&digits[at..]);
+        return 0;
+    }
     if let Some(ms) = arg(2) {
         print(b"spinning\n");
         let end = now_ns() + number(ms) * 1_000_000;

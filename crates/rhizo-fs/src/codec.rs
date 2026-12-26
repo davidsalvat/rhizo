@@ -322,7 +322,7 @@ impl Sink for Count {
 /// Appends a directory's entries, each child numbered by `number`.
 fn encode_entries<'a>(
     out: &mut impl Sink,
-    entries: impl Iterator<Item = (&'a Vec<u8>, &'a Ino)> + Clone,
+    entries: impl Iterator<Item = (&'a Arc<[u8]>, &'a Ino)> + Clone,
     number: &dyn Fn(Ino) -> Ino,
 ) {
     out.extend_from_slice(&(entries.clone().count() as u32).to_le_bytes());
@@ -705,7 +705,7 @@ impl Tables {
                         if bad {
                             return Err(DecodeError::Corrupt);
                         }
-                        let name = name.to_vec();
+                        let name = name.into();
                         if entries.insert(name, r.u32()?).is_some() {
                             return Err(DecodeError::Corrupt);
                         }
@@ -921,7 +921,7 @@ impl Tables {
             rhizo,
             dropped: Vec::new(),
             kept_sockets,
-            free: None,
+            opened: None,
             views: (!views.mounts.is_empty() || !views.detached.is_empty())
                 .then(|| Box::new(views)),
 

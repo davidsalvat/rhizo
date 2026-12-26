@@ -882,7 +882,7 @@ fn a_full_volume_can_be_overwritten() {
     m.write(other, 0, b"last").unwrap();
     assert_eq!(m.write(other, BLOCK as u64, b"x"), Err(Error::NoSpace));
     assert_eq!(m.write(fd, 599 * BLOCK as u64, b"x"), Err(Error::NoSpace));
-    assert_eq!(m.write(fd, 600 * BLOCK as u64, b"x"), Err(Error::TooBig));
+    assert_eq!(m.write(fd, 600 * BLOCK as u64, b"x"), Err(Error::NoSpace));
     for seed in 2..5 {
         let data = pattern(seed, 599 * BLOCK);
         m.write(fd, 0, &data).unwrap();

@@ -21,5 +21,6 @@
 
 ## 4. Benchmarks and comparison
 
-- [ ] 4.1 `cell.save_diff_bytes`, `cell.save_diff_us`, `cell.track_fault_insns` with baselines, existing metrics not worse (D6); verify `cargo xtask bench --icount-only --check` on both architectures
+- [x] 4.1 `cell.save_diff_bytes`, `cell.save_diff_us`, `cell.track_fault_insns` with baselines, existing metrics not worse (D6); verify `cargo xtask bench --icount-only --check` on both architectures
+  - As run: `cell.save_diff_bytes` in the baseline since #737 (39,319 bytes), `cell.save_diff_us` on the four VMMs since #673, `cell.track_fault_insns` on both `-icount` environments; the icount gates of each passed on both architectures.
 - [x] 4.2 The diff-on-disk column in `cargo xtask compare` and `docs/comparison.md` from a `compare` run; verify the figures are read from the run's artifact

@@ -545,8 +545,7 @@ pub struct Net {
 /// through no cell handle (`grant` is none): the peer's messages are
 /// requests ([`Net::take_request`]). With `session` it is the kernel's end
 /// of an accelerator session cell `cell` opened through the accelerator
-/// handle `grant`: the peer's messages are turns ([`Net::take_turn`]),
-/// and `taken` once the kernel took its first.
+/// handle `grant`: the peer's messages are turns ([`Net::take_turn`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
     end: u32,
@@ -556,7 +555,6 @@ struct Held {
     input: bool,
     kernel: u8,
     session: bool,
-    taken: bool,
     /// A session's serial ([`SessionEnd`]); 0 for the others.
     serial: u64,
 }
