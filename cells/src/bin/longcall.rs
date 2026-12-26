@@ -1,5 +1,5 @@
 //! One system call over 8 MiB, of the kind its argument names (change
-//! `bound-long-calls`; `getrandom`: 16 MiB, `writev`: 1,024 entries). Makes
+//! `bound-long-calls`; `getrandom`: 32 MiB, `writev`: 1,024 entries). Makes
 //! it three times, each on memory or a file made in short calls, and prints
 //! `<kind> <first> <shortest>`, in nanoseconds.
 //! `under-a-slice` makes 100 shorter calls instead.
@@ -112,12 +112,12 @@ fn once(kind: &[u8]) -> u64 {
         b"getrandom" => {
             // Two in a row, of twice the length: a call lasts well over the
             // time slice, and nothing gives the CPU up between them.
-            let at = map(0, 2 * LEN, READ_WRITE, 0);
-            let (n, ns) = timed(nr::GETRANDOM, [at, 2 * LEN, 0, 0, 0, 0]);
-            check(n == 2 * LEN, "all of it");
-            let (n, again) = timed(nr::GETRANDOM, [at, 2 * LEN, 0, 0, 0, 0]);
-            check(n == 2 * LEN, "all of it again");
-            ok(nr::MUNMAP, [at, 2 * LEN, 0, 0, 0, 0]);
+            let at = map(0, 4 * LEN, READ_WRITE, 0);
+            let (n, ns) = timed(nr::GETRANDOM, [at, 4 * LEN, 0, 0, 0, 0]);
+            check(n == 4 * LEN, "all of it");
+            let (n, again) = timed(nr::GETRANDOM, [at, 4 * LEN, 0, 0, 0, 0]);
+            check(n == 4 * LEN, "all of it again");
+            ok(nr::MUNMAP, [at, 4 * LEN, 0, 0, 0, 0]);
             ns.min(again)
         }
         b"mmap" => {

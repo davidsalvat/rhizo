@@ -562,7 +562,7 @@ fn long_calls_and_the_host_that_waits() {
         // the calls, not only between two. Counted, as an emulator that
         // waits for a CPU of its own stretches every time.
         if kind == "getrandom" {
-            assert!(asks > 10, "answered {asks} times in three calls");
+            assert!(asks > 24, "answered {asks} times in three calls");
         }
         let line = alloc::format!(
             "long call: {} ns, {asks} requests, longest {request} ns, between two {between} ns\n",
