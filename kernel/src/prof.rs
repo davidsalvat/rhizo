@@ -291,11 +291,18 @@ impl Ready {
     }
 
     /// The cell runs at `now`: records how long it waited for a CPU, and
-    /// since its event.
+    /// since its event. Out of line but for the test: a switch with nothing
+    /// measured carries none of it.
+    #[inline(always)]
     pub fn ran(self, now: u64) {
-        if !on() {
-            return;
+        if on() {
+            self.record(now);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record(self, now: u64) {
         // Another CPU may have queued it, and the two clock reads, not
         // ordered by the lock, may be some nanoseconds the wrong way round.
         let now = now.max(self.queued);
