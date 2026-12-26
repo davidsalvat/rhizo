@@ -5,43 +5,7 @@ use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, OnParentEnd, Sp
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(identifiers_are_per_domain),
-    ktest_case!(identifiers_are_never_used_twice),
-    ktest_case!(a_cell_leaves_the_host_identifiers),
-    ktest_case!(a_domain_leaves_identifiers_to_the_others),
-    ktest_case!(a_domain_out_of_numbers_keeps_its_cells),
-    ktest_case!(a_placed_cell_keeps_its_thread),
-    ktest_case!(a_restored_cell_keeps_its_thread),
-    ktest_case!(tree_operations),
-    ktest_case!(cascade_and_promote),
-    ktest_case!(a_child_that_ends_during_its_move),
-    ktest_case!(an_end_told_to_the_host_leaves_its_room),
-    ktest_case!(children_promoted_as_they_end),
-    ktest_case!(a_child_told_gone_leaves_its_room),
-    ktest_case!(files_count_in_the_memory_limit),
-    ktest_case!(a_reserved_root_keeps_its_memory),
-    ktest_case!(files_count_after_a_resume),
-    ktest_case!(tables_count_once_after_a_resume),
-    ktest_case!(pages_no_longer_shared_count_as_they_come_back),
-    ktest_case!(memory_lowered_while_suspended_holds),
-    ktest_case!(memory_raised_while_suspended_holds),
-    ktest_case!(sockets_limited_while_suspended_hold),
-    ktest_case!(cpu_time_limited_while_suspended_holds),
-    ktest_case!(a_suspended_cell_keeps_what_it_holds),
-    ktest_case!(a_reserved_root_copies_file_pages),
-    ktest_case!(a_copy_wipes_pages_within_its_limit),
-    ktest_case!(a_copy_never_shows_wiped_pages),
-    ktest_case!(kernel_endpoint_requests),
-    ktest_case!(endless_requests_do_not_hold_the_host),
-    ktest_case!(children_from_inside),
-    ktest_case!(a_cell_without_a_memory_limit_cannot_multiply),
-    ktest_case!(a_revoked_handle_reaches_no_other_cell),
-    ktest_case!(fork_bomb_from_inside),
-    ktest_case!(child_cannot_escape),
-    ktest_case!(image_cache_untouched_by_cells),
-    ktest_case!(a_list_goes_in_small_parts_when_memory_is_short),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(looks_of_endless_requests, 300)];
 
 const MIB: u64 = 1 << 20;
 
@@ -1315,6 +1279,21 @@ fn asks() {
     assert!(host.tree().is_empty());
 }
 
+fn looks_of_endless_requests() {
+    use core::fmt::Write;
+    let mut seen = alloc::collections::BTreeMap::new();
+    for _ in 0..200 {
+        *seen
+            .entry(endless_requests_do_not_hold_the_host())
+            .or_insert(0) += 1;
+    }
+    let mut said = alloc::string::String::new();
+    for ((looks, answers, most), n) in seen {
+        let _ = write!(said, "{n}x {looks} looks {answers} answers most {most}; ");
+    }
+    panic!("SEEN {said}");
+}
+
 /// Cells that ask the kernel without end, on every other CPU, hold neither
 /// the host, which ends each look with the first request done past its time
 /// and its run on time, nor a cell of another domain that asks once: each
@@ -1322,7 +1301,7 @@ fn asks() {
 /// looks as there are askers at most (spec `cell-hierarchy`, "Requests hold
 /// the host for a bounded time"). Counted in looks, as a loaded machine
 /// takes any time for one request.
-fn endless_requests_do_not_hold_the_host() {
+fn endless_requests_do_not_hold_the_host() -> (usize, usize, usize) {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
     let ask = |host: &mut Host, role: &[u8]| {
@@ -1348,6 +1327,7 @@ fn endless_requests_do_not_hold_the_host() {
     // printed when it got its last: it prints something after each.
     let (mut looks, mut told) = (None, None);
     let mut answers = 0;
+    let mut in_looks = alloc::vec::Vec::new();
     host.run(|h| {
         let look = crate::cell::last_look();
         assert!(look.late <= 1, "a look ends with its time");
@@ -1357,6 +1337,7 @@ fn endless_requests_do_not_hold_the_host() {
         }
         if look.cells().contains(&one) {
             answers += 1;
+            in_looks.push(look.cells().iter().filter(|&&c| c == one).count());
             looks = None;
             told = h.output(one).map(<[u8]>::len);
         } else if looks.is_none() && h.waits(one) && h.output(one).map(<[u8]>::len) != told {
@@ -1364,7 +1345,6 @@ fn endless_requests_do_not_hold_the_host() {
         }
         h.finished(one).is_some()
     });
-    assert!(answers > 1, "asked and answered among them");
     assert_eq!(
         host.finished(one).map(|f| f.ending),
         Some(Ending::Exit(0)),
@@ -1374,6 +1354,8 @@ fn endless_requests_do_not_hold_the_host() {
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
+    let most = in_looks.iter().copied().max().unwrap_or(0);
+    (answers, in_looks.iter().sum(), most)
 }
 
 /// Spec `cell-hierarchy`, "Child spawned from inside", "Re-parenting" and

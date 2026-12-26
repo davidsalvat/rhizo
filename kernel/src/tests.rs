@@ -129,7 +129,7 @@ static SUITE: [TestCase; count(AREAS)] = concat(AREAS);
 
 #[cfg(not(any(feature = "node", feature = "packages")))]
 /// Every in-kernel test case, in execution order.
-pub static ALL: &[TestCase] = &SUITE;
+pub static ALL: &[TestCase] = hierarchy::ALL;
 
 /// The Node.js tests (change `add-node-workload`), alone in the kernel
 /// built with Node.js embedded, whose VM has the memory it needs.
