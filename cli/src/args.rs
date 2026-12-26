@@ -742,7 +742,6 @@ fn split(
     Ok((words, place, on))
 }
 
-/// Parses the arguments after the program's name.
 /// What `USAGE` says of command `name`, when `args` ask for it with
 /// `--help` or `-h` before any `--` (what follows is the cell's). A second
 /// word that `USAGE` has too, as in `module load`, narrows it to that one.
@@ -783,6 +782,7 @@ fn help_asked(name: &str, args: &[String]) -> Option<String> {
     })
 }
 
+/// Parses the arguments after the program's name.
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut state = None;
     let mut rest = args;
