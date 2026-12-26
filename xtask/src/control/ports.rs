@@ -234,6 +234,13 @@ impl Link<'_> {
             (_, other) => return Err(format!("connection {}: {other:?}", PER_CELL + 1)),
         }
         self.connected(single, false)?;
+        // A connection its cell closed, whose client does not until the
+        // rest is over.
+        let closer = self.server("shut")?;
+        let last = self.connected(closer, false)?;
+        self.until("the end of a connection its cell closed", |l| {
+            l.open.get(&last).is_none_or(|c| c.shut)
+        })?;
 
         // A number in use is refused, and its connection goes on: every
         // byte's place in it is checked as it comes.
@@ -289,6 +296,11 @@ impl Link<'_> {
         if least == 0 || one * 3 < many {
             return Err(said);
         }
+
+        // The last side of a connection closed, its number is free.
+        self.send(last, 0, End::Shut, Vec::new())?;
+        self.open.remove(&last);
+        self.list()?;
 
         // Their cell killed, all are reset, and what still comes for them
         // is not answered.
