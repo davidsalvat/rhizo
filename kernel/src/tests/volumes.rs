@@ -445,7 +445,26 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     let flood = theirs.map(|theirs| {
         have(theirs, FEW);
         let flood = spawn(&mut host, "volume", &[b"flood", b"7"]);
-        grant(&mut host, theirs, flood, true).expect("granted");
+        if let Err(e) = grant(&mut host, theirs, flood, true) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                for cell in [probe, flood] {
+                    let said = match host.finished(cell).is_some() {
+                        true => ended(&host, cell).1,
+                        false => host
+                            .output(cell)
+                            .map(|o| String::from_utf8_lossy(o).into_owned())
+                            .unwrap_or_default(),
+                    };
+                    crate::cell::shout(format_args!("hist {cell} said {said:?}"));
+                }
+                crate::cell::find_at(0xfe3, b"Mark!");
+                host.look_path(probe, 0x7fff_ffff_e000);
+                crate::cell::tables_noted(probe);
+                crate::cell::tables_noted(flood);
+            }
+            panic!("the other cell: {e:?}");
+        }
         assert_ne!(host.domain(flood), host.domain(probe));
         flood
     });
@@ -573,7 +592,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 5 | 7));
+    crate::arch::user::set_kpti(crate::arch::user::turn() != 5);
     crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
     #[cfg(target_arch = "x86_64")]
     {

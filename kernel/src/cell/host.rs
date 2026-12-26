@@ -479,6 +479,17 @@ impl Host {
             fs.set_limits(limits.0, limits.1);
         }
         let tag = self.locked(|s| s.tags.alloc());
+        // Each host has its own pool, from 1 on: one count for them all.
+        #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+        let tag = match user::turn() {
+            9 if tag.is_some() => {
+                static NEXT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
+                let next = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                assert!(next < 4096, "a tag for each cell");
+                Some(next)
+            }
+            _ => tag,
+        };
         if tag.is_none() {
             prof::add(Count::Untagged, 1);
         }

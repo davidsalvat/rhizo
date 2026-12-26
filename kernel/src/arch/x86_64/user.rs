@@ -303,7 +303,6 @@ pub fn init_tags() -> u16 {
     #[cfg(feature = "ktest")]
     let takes = match turn() {
         2 => false,
-        6 | 7 => takes_tags(),
         _ => core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0,
     };
     #[cfg(not(feature = "ktest"))]
@@ -319,9 +318,9 @@ pub fn init_tags() -> u16 {
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
 /// 1 without reports of free memory, 2 without tags, 3 with everything
 /// flushed at a cell's first entry on a CPU, 4 with a cell's tag flushed at
-/// its every entry, 5 without KPTI, 6 and 7 as 0 and 5 with the change,
-/// 8 with the tag flushed by `INVPCID` too at a flushing entry, 9 with no
-/// tag given twice.
+/// its every entry, 5 without KPTI, 6 with CR4 written as
+/// it is at a flushing entry, 7 with everything dropped by `INVPCID` there, 8
+/// with the tag dropped by it, 9 with no tag given twice.
 #[cfg(feature = "ktest")]
 pub fn turn() -> u64 {
     static TURN: AtomicU64 = AtomicU64::new(0);
@@ -469,18 +468,27 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
         if flush || last != cr3 {
             switched(cpu, cr3, tag, flush);
         }
-        if flush && turn() == 8 && tag != 0 {
+        let drops = match turn() {
+            8 => Some(1u64),
+            7 => Some(2),
+            _ => None,
+        };
+        if let Some(drops) = drops.filter(|_| flush && tag != 0) {
             let what: [u64; 2] = [tag as u64, 0];
-            // SAFETY: INVPCID of one context only drops translations; the
-            // CPUs these boots run on have it.
+            // SAFETY: INVPCID only drops translations; the CPUs these boots
+            // run on have it.
             unsafe {
                 asm!(
                     "invpcid {}, [{}]",
-                    in(reg) 1u64,
+                    in(reg) drops,
                     in(reg) what.as_ptr(),
                     options(nostack, readonly, preserves_flags)
                 )
             };
+        }
+        if flush && turn() == 6 {
+            // SAFETY: CR4 keeps its value.
+            unsafe { asm!("mov {t}, cr4", "mov cr4, {t}", t = out(reg) _, options(nostack)) };
         }
         if flush && turn() == 3 {
             super::cpu::flush_all();

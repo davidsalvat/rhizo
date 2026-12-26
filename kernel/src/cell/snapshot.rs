@@ -251,7 +251,7 @@ impl Host {
         let _p = cost::scope(Part::Spawn);
         let live = self.restore(snapshot, Resume::Eager, (false, false), None)?;
         if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
+            self.locked(|s| given_back(s, live.tag));
         }
         let Live {
             cell, fs, demand, ..
@@ -608,7 +608,7 @@ impl Host {
     /// no trace (no [`Finished`]).
     pub(super) fn discard(&mut self, live: &Live) {
         if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
+            self.locked(|s| given_back(s, live.tag));
         }
         release_sockets(&live.fs, live.cell.id, true);
         sharing(true, || {
@@ -699,7 +699,7 @@ impl Host {
         sync_fp(&mut live, true);
         user::release_user(live.cell.root, live.tag);
         if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
+            self.locked(|s| given_back(s, live.tag));
         }
         let Live {
             cell, fs, demand, ..

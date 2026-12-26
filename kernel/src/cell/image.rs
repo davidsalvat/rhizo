@@ -651,3 +651,21 @@ pub fn find_at(offset: u64, what: &[u8]) {
     }
     shout(format_args!("hist the bytes written are in {found:x?}"));
 }
+
+/// Prints the tables of cell `id` each time they were noted.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+pub fn tables_noted(id: u32) {
+    NOTED.with(|(n, notes)| {
+        let mut said = alloc::format!("hist tables of {id}:");
+        for i in n.saturating_sub(NOTES)..*n {
+            let k = notes[i % NOTES];
+            if k.cell == id {
+                if k.level == 3 {
+                    said += &alloc::format!(" | {} tag={}", k.when as char, k.tag);
+                }
+                said += &alloc::format!(" {}:{:x}@{:x}", k.level, k.frame, k.base);
+            }
+        }
+        shout(format_args!("{said}"));
+    });
+}
