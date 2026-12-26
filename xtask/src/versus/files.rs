@@ -49,6 +49,7 @@ pub fn measure(
         for _ in 0..SAMPLES {
             round(&mut vm, vmm, mib, &mut expected, dir, &mut samples)?;
         }
+        beside_a_spinner(&mut vm, vmm, mib, &mut samples)?;
         vm.shutdown();
     }
     // The parts of a whole save and load, as the host saw them: the
@@ -250,6 +251,64 @@ fn line_or(
             Some(_) => {}
         }
     }
+}
+
+/// A whole save and load of an agent beside a cell that spins, and the
+/// longest that cell waited for the CPU meanwhile (task 2.2 of
+/// `speed-up-snapshot-transfers`): breakdown lines, not in the table.
+fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> Result {
+    let micros = |t0: Instant| t0.elapsed().as_secs_f64() * 1e6;
+    let run = |vm: &mut Vm, argv: &[&[u8]], input| match done(
+        vm,
+        &Request::Run(Run {
+            image: argv[0].to_vec(),
+            argv: argv.iter().map(|a| a.to_vec()).collect(),
+            input,
+            ..Run::default()
+        }),
+    )? {
+        (Body::Cell(cell), _) => Ok(cell),
+        (other, _) => Err(format!("`run` replied {other:?}")),
+    };
+    let size = mib.to_string();
+    let agent = run(vm, &[b"agent_state", size.as_bytes()], true)?;
+    done(vm, &Request::Output(agent))?;
+    line(vm, agent, &mut Vec::new(), "agent-ready ")?;
+    done(vm, &Request::Suspend(agent))?;
+    // Longer than both transfers at a sixth of the CPU: its output and end
+    // would be dropped while a reply is awaited.
+    let ms = (3_000 + 250 * u32::from(mib)).to_string();
+    let spinner = run(vm, &[b"spin", b"gap", ms.as_bytes()], false)?;
+    done(vm, &Request::Output(spinner))?;
+    let t0 = Instant::now();
+    let (bytes, _, _) = save(vm, vmm, agent, None)?;
+    add(samples, "file_save_busy_us", "us", micros(t0));
+    let t0 = Instant::now();
+    let (copy, _) = load(vm, vmm, bytes)?;
+    add(samples, "file_load_busy_us", "us", micros(t0));
+    let mut out = Vec::new();
+    loop {
+        match vm.next(STEP).map(|e| match e {
+            Event::Frame(f) => Message::decode(&f).ok(),
+            _ => None,
+        }) {
+            Some(Some(Message::Output { cell, data })) if cell == spinner => out.extend(data),
+            Some(Some(Message::Ended { cell, .. })) if cell == spinner => break,
+            Some(_) => {}
+            None => return Err("the spinner did not end".into()),
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    let longest = text
+        .split_whitespace()
+        .next()
+        .and_then(|w| w.parse::<f64>().ok());
+    let longest = longest.ok_or_else(|| format!("the spinner printed {text:?}"))?;
+    add(samples, "file_save_load_cell_wait_us", "us", longest);
+    // The spinner ended: one kill forgets it.
+    done(vm, &Request::Kill(spinner))?;
+    forget(vm, agent)?;
+    forget(vm, copy)
 }
 
 /// When the bytes of a save reached the host: the guest's connection
