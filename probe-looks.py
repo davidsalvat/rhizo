@@ -25,18 +25,23 @@ s=open(r+'/kernel/src/cell.rs').read(); s+="\n#[cfg(feature = \"ktest\")]\npub u
 s=open(r+'/kernel/src/tests/hierarchy.rs').read(); i=s.index("fn endless_requests_do_not_hold_the_host() {\n"); j=s.index("\n}\n",i)
 s=s[:i]+'''fn endless_requests_do_not_hold_the_host() {
     use core::sync::atomic::Ordering::Relaxed;
-    for load in [&b""[..], b"spin", b"flood"] {
+    for (what, beside) in [(&b"spin"[..], &b""[..]), (b"spin", b"yields"), (b"spin", b"flood"), (b"flood", b"flood"), (b"yields", b"yields")] {
         let mut host = Host::new();
-        let id = spawn(&mut host, "spin", &[]);
-        for _ in 0..crate::smp::count().max(2) - 1 {
-            if load == b"spin" { spawn(&mut host, "spin", &[]); }
-            if load == b"flood" { let a = spawn(&mut host, "asker", &[load]); host.grant_kernel(a, rhizo_control::cell::kernel::ALL).expect("kernel endpoint"); }
-        }
+        let mut start = |what: &[u8]| match what {
+            b"" => 0,
+            b"spin" => spawn(&mut host, "spin", &[]),
+            b"yields" => spawn(&mut host, "yielder", &[b"getpid", b"4000000000"]),
+            _ => { let a = spawn(&mut host, "asker", &[what]); host.grant_kernel(a, rhizo_control::cell::kernel::ALL).expect("kernel endpoint"); a }
+        };
+        let id = start(what);
+        for _ in 0..crate::smp::count().max(2) - 2 { start(beside); }
         let (mut looks, mut waits) = (0, alloc::vec::Vec::new());
         host.look_every(Some(1_000_000));
-        host.run(|h| { looks += 1; if looks > 1 { h.probe_waits(id, &mut waits); } waits.len() >= 1000 });
+        let end = crate::cell::now_ns() + 3_000_000_000;
+        host.run(|h| { looks += 1; if looks > 1 { h.probe_waits(id, &mut waits); } waits.len() >= 1000 || crate::cell::now_ns() > end });
         waits.sort_unstable();
-        let line = alloc::format!("looks 5 take beside {:?}: median {} us, p99 {} us, longest {} us, {}\\n", core::str::from_utf8(load), waits[500] / 1000, waits[990] / 1000, waits[waits.len() - 1] / 1000, waits.len());
+        let n = waits.len().max(1); waits.resize(n, 0);
+        let line = alloc::format!("looks 5 take {:?} beside {:?}: median {} us, p99 {} us, longest {} us, {}\\n", core::str::from_utf8(what), core::str::from_utf8(beside), waits[n / 2] / 1000, waits[n * 99 / 100] / 1000, waits[n - 1] / 1000, n);
         arch::console::BootConsole.write_bytes(line.as_bytes());
     }
     for role in [&b"flood"[..]] {
