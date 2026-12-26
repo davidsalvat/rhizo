@@ -369,6 +369,7 @@ impl RunArgs {
             selfcheck: None,
             control: false,
             broker: None,
+            store: None,
             vsock: None,
             leave_free: false,
         }

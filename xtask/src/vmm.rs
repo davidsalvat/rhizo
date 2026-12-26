@@ -392,6 +392,8 @@ pub struct RunOptions {
     /// `rhizo`, with its fake engine (`rhizo up --accelerator fake`): the
     /// file with the key of their link.
     pub broker: Option<&'static Path>,
+    /// The file of a control kernel's store, its disk (`rhizo up --store`).
+    pub store: Option<&'static Path>,
     /// A virtio socket device, for a control kernel's frames.
     pub vsock: Option<Vsock>,
     /// Cells without a memory limit leave memory free (`leave-free`), as
@@ -515,7 +517,7 @@ pub fn parse_ready_cycles(output: &str) -> Option<u64> {
 struct Disk(PathBuf);
 
 impl Disk {
-    const BYTES: u64 = 256 << 20;
+    const BYTES: u64 = 2 << 30;
 
     fn create(scratch: &Path) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

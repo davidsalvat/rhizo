@@ -308,6 +308,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16, agent: Agent) -> Result<(Sampl
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };

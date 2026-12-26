@@ -39,7 +39,13 @@
 //! - `flood`: hostile: fills and empties the volume, in blocks and in files,
 //!   with an `fsync` after each, without end; prints a dot per round;
 //! - `storm`: hostile: 32 threads each write a block and call `fsync`
-//!   without end; prints `storming` once all were started.
+//!   without end; prints `storming` once all were started;
+//! - `hits`: reads 64 blocks of `/v/hits`, prints `ready` and sleeps until
+//!   it is woken; then reads one of them 1,000 times;
+//! - `speed`: writes and reads `/v/speed`, 64 MiB, makes 8,192 files, prints
+//!   how long the file took in nanoseconds (all of it written and read in
+//!   order, then the mean of 256 reads and of 256 writes with an `fsync`, of
+//!   a block each) and sleeps until it is ended.
 //!
 //! `rounds` in a copy prints `only reads` at its first write, having read
 //! what its source wrote there last or since.
@@ -49,7 +55,7 @@
 #![no_main]
 
 use core::sync::atomic::AtomicU32;
-use rhizo_cells::{arg, check, nr, number, print, sleep_ns, spawn_thread, syscall};
+use rhizo_cells::{arg, check, now_ns, nr, number, print, sleep_ns, spawn_thread, syscall};
 
 #[cfg(target_arch = "aarch64")]
 const FSYNC: usize = 82;
@@ -506,6 +512,60 @@ fn storm() {
     stormer(0);
 }
 
+fn hits() {
+    let mut data = [7; BLOCK];
+    let fd = made(c"/v/hits");
+    for i in 0..64 {
+        check(pwrite(fd, &data, i * BLOCK) == BLOCK as isize, "pwrite");
+    }
+    check(fsync(fd) == 0, "fsync");
+    print(b"ready\n");
+    sleep_ns(1_000_000_000_000);
+    for i in 0..1000 {
+        let n = pread(fd, &mut data, i % 64 * BLOCK);
+        check(n == BLOCK as isize, "pread");
+    }
+}
+
+fn speed() {
+    const PIECES: usize = (64 << 20) / PIECE;
+    let mut data = [7; PIECE];
+    let fd = made(c"/v/speed");
+    let start = now_ns();
+    for i in 0..PIECES {
+        let n = pwrite(fd, &data, i * PIECE);
+        check(n == PIECE as isize, "write in order");
+    }
+    check(fsync(fd) == 0, "fsync");
+    let written = now_ns();
+    for i in 0..PIECES {
+        let n = pread(fd, &mut data, i * PIECE);
+        check(n == PIECE as isize, "read in order");
+    }
+    let read = now_ns();
+    // Far apart, and none among the last that were read.
+    let block = &mut data[..BLOCK];
+    for i in 0..256 {
+        let n = pread(fd, block, i * 31 * BLOCK);
+        check(n == BLOCK as isize, "read a block");
+    }
+    let one = now_ns();
+    for i in 0..256 {
+        let n = pwrite(fd, block, i * 31 * BLOCK);
+        check(n == BLOCK as isize, "write a block");
+        check(fsync(fd) == 0, "fsync a block");
+    }
+    let synced = now_ns();
+    fill_files();
+    check(fsync(fd) == 0, "fsync the files");
+    field(b"write_ns", (written - start) as usize);
+    field(b"scan_ns", (read - written) as usize);
+    field(b"read_ns", (one - read) as usize / 256);
+    field(b"fsync_ns", (synced - one) as usize / 256);
+    print(b"\n");
+    sleep_ns(1_000_000_000_000);
+}
+
 fn main() -> i32 {
     let n = arg(2).map_or(0, number);
     if arg(1) == Some(b"missing") {
@@ -559,6 +619,8 @@ fn main() -> i32 {
         Some(b"probe") => probe(),
         Some(b"flood") => flood(),
         Some(b"storm") => storm(),
+        Some(b"hits") => hits(),
+        Some(b"speed") => speed(),
         _ => check(false, "a mode"),
     }
     0

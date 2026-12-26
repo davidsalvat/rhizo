@@ -19,7 +19,7 @@ use rhizo_control::{Bind, GrantInfo, Grantable, Held, rights};
 use rhizo_snapshot::{HandleKind, Handles};
 
 /// A refusal of the grant table, for people.
-fn grant_error(e: cap::Error) -> (Error, String) {
+pub(super) fn grant_error(e: cap::Error) -> (Error, String) {
     if e == cap::Error::TooComplex {
         return super::tree::too_complex();
     }
@@ -132,9 +132,8 @@ impl Server {
                 };
                 Vec::from([self.give_accel(holder, i, rights, budget, label)?])
             }
-            // Task 4.2 of `add-volumes` serves it.
-            Grantable::Volume { .. } => {
-                return Err((Error::UnknownKind, String::from("volumes")));
+            Grantable::Volume { name, at } => {
+                Vec::from([self.give_volume(holder, (name, at), rights, label)?])
             }
         };
         let rows = self.rows(None, |g, _| made.contains(&g))?.0.rows;
@@ -142,7 +141,12 @@ impl Server {
             let what = match row.object {
                 Held::Cell(c) => format!("a handle on cell {c}"),
                 Held::Endpoint(e) => format!("end {} of channel {}", e & 1, e >> 1),
-                Held::Volume(v) => format!("volume {v}"),
+                Held::Volume(v) => match object {
+                    Grantable::Volume { name, .. } => {
+                        format!("volume `{}`", String::from_utf8_lossy(name))
+                    }
+                    _ => format!("volume {v}"),
+                },
                 Held::Accel(a) => match object {
                     Grantable::Accel { budget: b, .. } => format!(
                         "accelerator {a}, mem {}, kv_host {}, time {} ms/s, sessions {}",
@@ -303,7 +307,7 @@ impl Server {
 
     /// The grants `keep` picks, from the one numbered `from` on if in parts,
     /// with the host's identifiers, and a number above every grant's; views
-    /// are not the host's to list here.
+    /// but volumes are not the host's to list here.
     fn rows(
         &mut self,
         from: Option<u32>,
@@ -320,7 +324,7 @@ impl Server {
                 Object::Cell(c) => Some(Held::Cell(c)),
                 Object::Endpoint(e) => Some(Held::Endpoint(e)),
                 Object::Accel(a) => Some(Held::Accel(a)),
-                Object::View(_) => None,
+                Object::View(v) => crate::cell::is_volume(v).then_some(Held::Volume(v)),
             };
             let object = object.filter(|_| keep(id, x));
             let label = x.label().as_bytes();

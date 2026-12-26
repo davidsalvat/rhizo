@@ -18,7 +18,7 @@ one that a cell holds SHALL be refused.
 `rhizo run --volume NAME:PATH[:rw]` SHALL grant the volume before the
 cell's first instruction, `rhizo grant volume` SHALL grant it to a
 running cell, both read-only unless write is asked for, and
-`rhizo load --bind-volume LABEL=NAME` SHALL bind it to a loaded cell,
+`rhizo load --bind-volume LABEL=NAME[:rw]` SHALL bind it to a loaded cell,
 telling the user when the volume changed since the save. A scoped client
 SHALL be refused all of them.
 
