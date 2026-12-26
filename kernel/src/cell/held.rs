@@ -212,7 +212,7 @@ impl Host {
     /// messages, in place of the endpoints that read as reset. `sockets`
     /// are `source`'s sockets in the order of its files'. A copy the
     /// exposure check or the bounds refuse inherits no cell handle and no
-    /// view (its live mounts become files of its own, or empty
+    /// view (the volumes `source` owns become its own, the others empty
     /// directories), and a channel its budget cannot hold stays reset in
     /// it. A kernel endpoint the kernel serves for `source` is inherited,
     /// a new one with its rights. Each accelerator session of `source` is
@@ -238,6 +238,11 @@ impl Host {
                 && grants
                     .held_by(source)
                     .any(|(_, x)| matches!(x.object(), Object::View(_)));
+            if viewless {
+                for copy in copies.iter_mut() {
+                    copy.fs.unasked(|_| ()); // tables of its own first
+                }
+            }
             let made = inherited.unwrap_or_default();
             // The channels within the source: every grant on both ends
             // its own (none in flight, none another cell holds).
@@ -294,8 +299,7 @@ impl Host {
                     let _ = copy.fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g)));
                 }
                 if viewless {
-                    // Not asked for (task 2.6 of `bound-file-copies`).
-                    copy.fs = private_files(&copy.fs, |_| true).expect("never refused");
+                    copy.fs.leave_views();
                 }
                 let mut replaced = Vec::new();
                 for &c in &inner {

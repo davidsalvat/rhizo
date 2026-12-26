@@ -20,10 +20,11 @@ fn encoded(fs: &Fs) -> Vec<u8> {
     out
 }
 
-/// Bytes of an inode a copy of it takes: names, or a file's block list.
+/// Bytes of an inode a copy of it takes: a directory's entries, whose names
+/// are shared, or a file's block list.
 fn weight(inode: &Inode) -> u64 {
     match &inode.node {
-        Node::Dir { entries, .. } => view::names_of(entries),
+        Node::Dir { entries, .. } => view::copy_of(entries),
         Node::File(f) => (f.blocks.len() * size_of::<Option<Shared>>()) as u64,
         _ => 0,
     }
@@ -338,7 +339,7 @@ fn a_copys_cost_covers_its_handles() {
         }
     });
     let copied = took(&copy, &shared);
-    assert!(copied > 60 * NAME_COST, "{copied}");
+    assert!(copied > 60 * 64, "{copied}");
     assert!(copied + copy.size() <= cost, "{copied} of {cost}");
 }
 
