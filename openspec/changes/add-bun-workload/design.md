@@ -12,6 +12,10 @@ allocated from a number the file claims, and a program with 8 or fewer
 allocates nothing. A single array of 128 would be simpler, but each static
 spawn parses its image, and would clear and copy 6 KiB.
 
+The vector is filled by a cold function out of line, and a walk of the first
+8 stops at the first empty place. So a small program pays nothing for the
+rest: `cell.spawn_insns` on x86_64 is 8,383, against 8,437 before the change.
+
 A compiled program's headers end past its first page (byte 4848 for the
 demo's 73 headers). When the first page does not hold them, the first two are
 copied, at most 8 KiB, and parsed again; no more is read, whatever the file
