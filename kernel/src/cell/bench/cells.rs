@@ -1339,9 +1339,10 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         "rhizo-probe-tree n={TREE_N} per_cell={per} limit={each} free={}",
         memory::free_bytes()
     );
+    let room = core::cell::Cell::new(each);
     let spec = |policy, cells: u32| Spec {
         limits: Limits {
-            memory: each * u64::from(cells + 1),
+            memory: room.get() * u64::from(cells + 1),
             cpu_ns: (1 << 30) * u64::from(cells + 1),
             sockets: 0,
             cells,
@@ -1408,6 +1409,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         let parent = host
             .spawn_from_template(template, false, false)
             .expect("parent");
+        let all = all.max(room.get() * u64::from(TREE_N + 2) / 8 + (64 << 20));
         if !host.set_limits(parent, quota(all), TREE_N + 2) {
             let _ = writeln!(out, "rhizo-probe-tree limits of {all} refused");
             return None;
@@ -1416,12 +1418,17 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     };
     // One child, promoted, with `mids * (leaves + 1)` below: settle's
     // parts, summed over the cells (profile asked by the coordinator).
-    for (mids, leaves, publish) in [
-        (8u32, 124u32, false),
-        (MIDS, LEAVES, false),
-        (8, 124, true),
-        (MIDS, LEAVES, true),
+    // Room per cell: the probe's tight limit (unshare fails, every cell
+    // ends), then 256 KiB, for the copies of what it shares (kept).
+    for (mids, leaves, publish, per) in [
+        (8u32, 124u32, false, each),
+        (MIDS, LEAVES, false, each),
+        (8, 124, false, 256 << 10),
+        (8, 1015, false, 256 << 10),
+        (8, 124, true, 256 << 10),
+        (8, 1015, true, 256 << 10),
     ] {
+        room.set(per);
         let n = mids * (leaves + 1);
         if publish && !host.is_published(template) {
             let ok = host.publish(template, true).is_ok();
@@ -1450,9 +1457,10 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 .collect();
             let _ = writeln!(
                 out,
-                "rhizo-probe-tree promote n={n} published={publish} end_ns={} kept={kept} live={live} cells={} ended={} \
+                "rhizo-probe-tree promote n={n} published={publish} room={per} end_ns={} kept={kept} live={live} cells={} ended={} \
                  tree_end_ns={} admit_ns={} subtree_ns={} sync_ns={} public_ns={} take_ns={} \
-                 unshare_live_ns={} requeue_ns={} end_node_ns={} refused={} unshare_failed={}",
+                 unshare_live_ns={} requeue_ns={} end_node_ns={} refused={} unshare_failed={} \
+                 later_tree_end_ns={} retain_ns={} sync_up_ns={} most_ends={} gone_loop_ns={} later_iters_ns={} tail_ns={}",
                 ns(t0, t1),
                 v[9],
                 v[10],
@@ -1466,7 +1474,14 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 v[7],
                 v[8],
                 v[11],
-                v[12]
+                v[12],
+                v[13],
+                v[14],
+                v[15],
+                v[16],
+                v[17],
+                v[18],
+                v[19]
             );
         } else {
             let _ = writeln!(out, "rhizo-probe-tree promote n={n} refused");

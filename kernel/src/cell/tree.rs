@@ -766,16 +766,21 @@ impl Host {
             return;
         }
         self.settling = true;
+        let mut first = true;
         while let Some((id, mut used)) = self.ends.pop() {
+            let t_iter = clk();
+            p[16].fetch_max(self.ends.len() as u64 + 1, Relaxed);
             // A module child's reservation goes back to a module budget,
             // not to what its parent may use itself.
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
             let now = super::budgets::clock();
+            let t = clk();
             let Ok(ended) = self.tree_mut(|t| t.end(id, now, &mut fresh_domain)) else {
                 continue;
             };
-            p[0].fetch_add(clk() - now, Relaxed);
+            let t_gone = clk();
+            p[if first { 0 } else { 13 }].fetch_add(t_gone - t, Relaxed);
             for &gone in &ended.gone {
                 forget_network(gone);
                 self.cell_left(gone, Ending::Killed);
@@ -799,6 +804,8 @@ impl Host {
             }
             // Those live until now, and those that ended before their
             // parent and were not looked at yet.
+            let t_retain = clk();
+            p[17].fetch_add(t_retain - t_gone, Relaxed);
             if !ended.gone.is_empty() {
                 self.ends.retain(|&(c, ns)| {
                     let gone = ended.gone.binary_search_by(|g| c.cmp(g)).is_ok();
@@ -806,6 +813,7 @@ impl Host {
                     !gone
                 });
             }
+            p[14].fetch_add(clk() - t_retain, Relaxed);
             if used > 0 && parent != HOST && !module {
                 self.tree_mut(|t| t.spend(parent, used));
             }
@@ -862,15 +870,23 @@ impl Host {
                 }
             }
             // Its parent got its reservation back, less promoted ones.
+            let t = clk();
             let more = self.sync_up(parent);
             memory::RESERVE.add(more);
+            p[15].fetch_add(clk() - t, Relaxed);
+            if !first {
+                p[18].fetch_add(clk() - t_iter, Relaxed);
+            }
+            first = false;
         }
+        let t = clk();
         self.settling = false;
         self.release_held();
         self.reshare_ended();
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
+        p[19].fetch_add(clk() - t, Relaxed);
     }
 
     /// Gives cell `id` (live or a template) what its node says: its number,
