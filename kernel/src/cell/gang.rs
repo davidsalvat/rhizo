@@ -332,6 +332,9 @@ impl GangCell {
             // It faults again, or not, once the other's memory call ended,
             // which this CPU goes on with if none does (design D4 of
             // `bound-long-calls`).
+            if fault.rests() {
+                slice::rests(&mut self.live.cell, tid, now_ns());
+            }
             self.put_back(cpu, tid, Some(regs));
             return After::Switch(self.choose(gang, cpu, now_ns(), regs));
         }
@@ -396,6 +399,11 @@ impl GangCell {
             threads.make_current(tid);
             threads.current_mut().regs = *regs;
             if signals::fault(live, Some((gang, cpu)), fp_key(gang.id, tid), fault) {
+                let now = now_ns();
+                if fault.rests() && slice::rests(&mut live.cell, tid, now) {
+                    self.put_back(cpu, tid, None);
+                    return After::Switch(self.choose(gang, cpu, now, regs));
+                }
                 *regs = *live.cell.regs();
                 return After::Switch(Some(tid));
             }

@@ -24,11 +24,11 @@ pub static ALL: &[TestCase] = &[
 /// Each operation of a cell that locks the bus is trapped once, on a CPU
 /// that can, and changes nothing the cell sees: with KPTI and without, in
 /// one thread and in two on several CPUs at once, and in a cell that steps
-/// itself. Other cells are never trapped, and the time counts against the
+/// itself. No cell makes more than one a millisecond, stepped or not. Other cells are never trapped, and the time counts against the
 /// cell (spec `isolation`, bus locks).
 fn bus_locks_of_cells_are_trapped() {
     use super::user::{BUS_LOCKS, set_kpti};
-    use crate::cell::{Ending, Host, test_image};
+    use crate::cell::{Ending, Host, now_ns, test_image};
     use core::sync::atomic::Ordering::Relaxed;
 
     let traps = super::cpu::debug_control() != 0;
@@ -45,13 +45,14 @@ fn bus_locks_of_cells_are_trapped() {
         assert_eq!(BUS_LOCKS.load(Relaxed), before, "a program locked the bus");
         for (args, locks) in [
             (&[&b"faults"[..], b"bus_locks", b"40"][..], 2 * 40),
-            // A step is told of both at once: the cell's signal, as ever.
-            (&[b"faults", b"step_bus_lock"], 0),
+            (&[b"faults", b"step_bus_lock", b"40"], 40),
         ] {
             let before = BUS_LOCKS.load(Relaxed);
             let mut host = Host::new();
             let id = spawn(&mut host, args);
+            let start = now_ns();
             host.run(|_| false);
+            let took = now_ns() - start;
             let end = host.finished(id).expect("ended");
             assert_eq!(
                 (end.ending, &*end.output),
@@ -59,6 +60,9 @@ fn bus_locks_of_cells_are_trapped() {
             );
             let trapped = BUS_LOCKS.load(Relaxed) - before;
             assert_eq!(trapped, if traps { locks } else { 0 }, "kpti {kpti}");
+            // The first is free.
+            let least = trapped.saturating_sub(1) * 1_000_000;
+            assert!(took >= least, "{locks} in {took} ns");
         }
     }
     let mut host = Host::new();

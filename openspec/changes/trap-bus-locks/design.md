@@ -19,8 +19,12 @@ on a page fault of a cell whose threads run on several CPUs.
 without the trap. The CPU never sets it back, nor clears the bit of a step, so
 the kernel writes `DR6` back after each `#DB` of a cell.
 
-- A cell that steps itself over a bus lock gets one `#DB` for both. It is
-  its own step: the cell gets the signal, as before.
+- A cell that steps itself over a bus lock gets one `#DB` for both. The cell
+  gets its signal, as before, and the bus lock counts as any other (D3): once
+  the signal's frame is made the thread rests, and its handler runs after.
+- Reading `DR6` readies it for the next, so it is read once, in `emulate`, which
+  every `#DB` of a cell goes through first. What it said is kept for the CPU
+  until the thread's rest is decided.
 - `int1` and a step alone do what they did.
 - None is left pending into a `SYSCALL`. A load of SS holds a `#DB` back over
   the next instruction, but only one that the load itself raises, and it locks

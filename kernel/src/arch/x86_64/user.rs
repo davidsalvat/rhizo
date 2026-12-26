@@ -22,6 +22,9 @@ const DEBUG: u8 = 1;
 /// Bus locks of cells trapped ([`UserFault::emulate`]).
 #[cfg(feature = "ktest")]
 pub static BUS_LOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the last `#DB` of a cell on each CPU was of a bus lock.
+static LOCKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// `Registers::gpr` indices.
 const RAX: usize = 0;
 const RBX: usize = 1;
@@ -101,11 +104,11 @@ impl UserFault {
             .flatten()
     }
 
-    /// Whether the thread may have to rest after this fault, which the
-    /// kernel answered ([`emulate`](Self::emulate)): after a bus lock
-    /// (design D3 of `trap-bus-locks`).
+    /// Whether the thread may have to rest after this fault: after a bus
+    /// lock, stepped or not (design D3 of `trap-bus-locks`). To call on the
+    /// CPU that took it, after [`emulate`](Self::emulate).
     pub fn rests(&self) -> bool {
-        self.0.vector == DEBUG
+        self.0.vector == DEBUG && LOCKED[super::cpu::index()].load(Ordering::Relaxed)
     }
 
     /// Whether the kernel answered the fault. By emulating the instruction:
@@ -117,7 +120,8 @@ impl UserFault {
     /// such a fault; `insn` reads the instruction at an address of the
     /// cell.
     ///
-    /// Or a bus lock, whose instruction is done (change `trap-bus-locks`).
+    /// Or a bus lock, whose instruction is done (change `trap-bus-locks`),
+    /// unless the cell stepped it: that is its own signal too.
     pub fn emulate(
         &self,
         regs: &mut Registers,
@@ -129,10 +133,14 @@ impl UserFault {
             || info.error_code != 0
             || insn(info.rip).is_none_or(|w| w as u16 != 0xa20f)
         {
-            let bus_lock = info.vector == DEBUG && super::cpu::was_bus_lock();
+            if info.vector != DEBUG {
+                return false;
+            }
+            let (lock, step) = super::cpu::bus_lock_and_step();
+            LOCKED[super::cpu::index()].store(lock, Ordering::Relaxed);
             #[cfg(feature = "ktest")]
-            BUS_LOCKS.fetch_add(bus_lock.into(), Ordering::Relaxed);
-            return bus_lock;
+            BUS_LOCKS.fetch_add(lock.into(), Ordering::Relaxed);
+            return lock && !step;
         }
         let (leaf, sub) = (regs.gpr[RAX] as u32, regs.gpr[RCX] as u32);
         let r = core::arch::x86_64::__cpuid_count(leaf, sub);

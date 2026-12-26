@@ -19,7 +19,7 @@
 // without a handler: the program ends by it), `bus_locks N` (N atomic
 // additions across two cache lines in each of two threads, with a system
 // call after each), `few_bus_locks` (it makes some two milliseconds apart,
-// which take no time) and `step_bus_lock` (it steps one).
+// which take no time) and `step_bus_lock N` (it steps N).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -307,11 +307,16 @@ static int steps_of(char *at) {
     return steps;
 }
 
-static void step_bus_lock(void) {
+static void step_bus_lock(long n) {
     signal(SIGTRAP, count_step);
-    int plain = steps_of(lines), across = steps_of(lines + 60);
-    if (plain < 3 || across != plain || *(long *)(lines + 60) != 1)
+    int plain = steps_of(lines);
+    if (plain < 3)
         fail("step");
+    for (long i = 0; i < n; i++)
+        if (steps_of(lines + 60) != plain)
+            fail("step");
+    if (*(long *)(lines + 60) != n)
+        fail("lock");
     printf("bus locks ok\n");
 }
 
@@ -448,8 +453,8 @@ int main(int argc, char **argv) {
         few_bus_locks();
         return 0;
     }
-    if (strcmp(part, "step_bus_lock") == 0) {
-        step_bus_lock();
+    if (strcmp(part, "step_bus_lock") == 0 && argc > 2) {
+        step_bus_lock(atol(argv[2]));
         return 0;
     }
 #endif

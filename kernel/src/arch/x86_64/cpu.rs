@@ -649,12 +649,12 @@ pub(super) fn debug_control() -> u64 {
     u64::from(traps) << 2
 }
 
-/// Whether the `#DB` this CPU just took reports a bus lock and nothing
-/// else. Readies `DR6` for the next one: the CPU sets it back by itself
-/// for none.
+/// Whether the `#DB` this CPU just took reports a bus lock, and whether a
+/// step too. Readies `DR6` for the next one: the CPU sets it back by itself
+/// for none. So it is read here only, once for each.
 #[cfg(feature = "cells")]
 #[cold]
-pub(super) fn was_bus_lock() -> bool {
+pub(super) fn bus_lock_and_step() -> (bool, bool) {
     const BUS_LOCK: u64 = 1 << 11;
     const STEP: u64 = 1 << 14;
     let status: u64;
@@ -664,7 +664,7 @@ pub(super) fn was_bus_lock() -> bool {
         asm!("mov {}, dr6", out(reg) status, options(nomem, nostack, preserves_flags));
         asm!("mov dr6, {}", in(reg) DR6, options(nomem, nostack, preserves_flags));
     }
-    status & (BUS_LOCK | STEP) == 0
+    (status & BUS_LOCK == 0, status & STEP != 0)
 }
 const SYSENTER_CS: u32 = 0x174;
 #[cfg(feature = "cells")]

@@ -381,6 +381,12 @@ pub(super) fn run_slice(
                         continue;
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
+                        // Its handler runs after the rest.
+                        let tid = live.cell.threads.current().tid;
+                        if fault.rests() && rests(&mut live.cell, tid, now_ns()) {
+                            fp_mine = false;
+                            break 'thread Back::File;
+                        }
                         continue 'thread;
                     }
                     if last_try(&mut live, &pt, None, &fault) {
