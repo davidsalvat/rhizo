@@ -84,6 +84,7 @@ fn copied_in_getrandom<R>(host: &mut Host, copy: impl Fn(&mut Host, u32) -> R) -
         assert!(h.finished(id).is_none(), "never seen in the middle");
         copies.is_some()
     });
+    host.look_every(None);
     (id, copies.expect("copied"))
 }
 

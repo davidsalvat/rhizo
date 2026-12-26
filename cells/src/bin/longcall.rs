@@ -251,6 +251,7 @@ fn fill(len: usize, n: usize) {
     let at = map(0, len, READ_WRITE, 0);
     let calls = (0..n).map(|_| timed(nr::GETRANDOM, [at, len, 0, 0, 0, 0]).1);
     number(calls.min().unwrap_or(0));
+    print(b"\n");
 }
 
 /// Prints where its buffer of 16 MiB is, fills it with one call, and prints
