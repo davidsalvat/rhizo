@@ -17,7 +17,7 @@ jobs:
         run: |
           cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
           echo "cpu is$cpu"
-          case "$cpu" in *9V45*|*7763*) echo go=1 >> "$GITHUB_OUTPUT" ;; esac
+          case "$cpu" in *9V45*|*6975P*) echo go=1 >> "$GITHUB_OUTPUT" ;; esac
       - if: steps.cpu.outputs.go
         uses: actions/checkout@v4
         with:
