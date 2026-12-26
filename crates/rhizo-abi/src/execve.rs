@@ -158,7 +158,7 @@ fn run<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>
         return Ok(Outcome::Replace);
     }
     now.replaces = false;
-    close_on_exec(cx)?;
+    change_files(cx, now.loading.main())?;
     // From here on nothing fails.
     let Exec { loading, sp, .. } = *exec.take().expect("looked at");
     let (new, layout) = loading.load.finish::<F>();
@@ -256,19 +256,22 @@ fn first_line(line: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     }
 }
 
-/// Closes the descriptors marked close-on-exec: all, or none if there is no
-/// memory for what that copies.
-fn close_on_exec<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+/// The cell's files as the program of `main` finds them ([`rhizo_fs::Fs::exec`]):
+/// unchanged if there is no memory for what that copies.
+fn change_files<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    main: &HeldFile,
 ) -> Result<(), i64> {
-    if !cx.fs.has_cloexec() {
-        return Ok(());
-    }
-    if cx.fs.is_shared() && !cx.own_tables() {
-        return Err(-ENOMEM);
+    if cx.fs.is_shared() {
+        if !cx.fs.has_cloexec() {
+            return cx.fs.exec(main).map_err(files::err);
+        }
+        if !cx.own_tables() {
+            return Err(-ENOMEM);
+        }
     }
     let before = cx.held();
-    let closed = cx.copying(|cx| cx.fs.close_on_exec());
+    let closed = cx.copying(|cx| cx.fs.exec(main));
     cx.settle(0, before);
     closed.map_err(files::err)
 }
@@ -406,6 +409,40 @@ mod tests {
         assert_eq!(signals.mask(tid), bit(SIGTERM));
         assert!(w.fs.kind(marked).is_err());
         assert!(w.fs.kind(kept).is_ok());
+    }
+
+    /// `/proc/self/exe` is the new program once it is there, which cannot
+    /// be written then, and the old one can; after a call that failed, at its
+    /// start or at its end, it is still the old one.
+    #[test]
+    fn proc_self_exe_is_the_new_program() {
+        const OPENAT: u64 = 56;
+        const ETXTBSY: i64 = 26;
+        let mut w = world(&["new"]);
+        w.fs.put_file(b"/bin/old", b"OLD").unwrap();
+        w.fs.put_file(b"/bin/bad", b"no program").unwrap();
+        w.fs.set_program(b"/bin/old");
+        let exe = |w: &mut World| {
+            let fd = w.fs.open_program(0).unwrap();
+            let mut out = vec![0; 1 << 16];
+            let n = w.fs.read(fd, &mut out, None).unwrap();
+            w.fs.close(fd).unwrap();
+            out.truncate(n);
+            out
+        };
+        for (file, argv) in [("/bin/none", ARGV), ("/bin/bad", ARGV), ("/bin/new", 1)] {
+            let name = path(&mut w, file);
+            exec(&mut w, EXECVE, &[name, argv, ENVP]).unwrap_err();
+            assert_eq!(exe(&mut w), b"OLD", "after {file}");
+        }
+        let name = path(&mut w, "/bin/new");
+        exec(&mut w, EXECVE, &[name, ARGV, ENVP]).unwrap();
+        assert_eq!(exe(&mut w), program(b"NEW!"));
+        w.map(OLD, 0x1000, PageFlags::USER | PageFlags::WRITABLE);
+        let name = path(&mut w, "/bin/new");
+        assert_eq!(w.call(OPENAT, &[CWD, name, 1]).0, -ETXTBSY);
+        let name = path(&mut w, "/bin/old");
+        assert!(w.call(OPENAT, &[CWD, name, 1]).0 >= 0);
     }
 
     /// A script's interpreter gets its argument and the script's path.

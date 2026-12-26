@@ -95,6 +95,11 @@ impl Loading {
         Ok(Self { load, main, interp })
     }
 
+    /// The executable's file.
+    pub(crate) fn main(&self) -> &HeldFile {
+        &self.main
+    }
+
     /// Maps the next piece ([`Load::step`]) with pages from `pages`.
     pub(crate) fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         &mut self,
