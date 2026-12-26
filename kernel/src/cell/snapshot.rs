@@ -641,7 +641,8 @@ impl Host {
         // Changed in place: a new one would copy the cell's record once more.
         (cell.id, cell.root, cell.cpu_ns) = (id, child.root(), 0);
         cell.generation += 1;
-        let mut live = self.new_live(cell, capture, echo, fork_files(fs, id), 1); // its root
+        let fs = fork_cell_files(fs, &mut cell);
+        let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
         if live.cell.signals.is_some() && !signals::copied(&mut live) {
             self.discard(&live);
             return None;
