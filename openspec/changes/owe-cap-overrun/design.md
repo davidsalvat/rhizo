@@ -39,11 +39,11 @@ no cell can change its own or a child's.
 | A new value of the cap | Kept in nanoseconds, and the end of the stop is computed again with the new budget. Lower, then higher again: the same debt |
 | The cap is removed | Gone, with the cap: the host's decision |
 | The capped cell moves (`reparent`) | Kept: its identifier stays |
-| Its children end or move out | Kept: the record is the capped cell's |
+| Its children end or move out | Kept: the record is the capped cell's. A child the host moves out from under the cap leaves the debt behind and runs at once: the host's decision |
 | Suspend and resume, a load in place | Moves to the new identifier. While suspended, time passes and pays it as if it slept |
 | Written to a file and loaded | Not carried. Only the host loads files, so no cell gains by it |
 | A host fork of the capped cell | The copy starts with none and has a cap of its own, as today |
-| The capped cell ends, promoting children | Each kept child gets its even part of the debt, as it gets its even part of the cap (`bound-promotion` D3) |
+| The capped cell ends, promoting children | Each kept child gets its even part of the debt, as it gets its even part of the cap (`bound-promotion` D3), or keeps what it owes itself if that is more. Without memory for the child's record it owes nothing yet |
 | Its parent ends it and makes it again | Cannot be used: see below |
 
 **Ended and made again.** Suppose a parent without a cap has a child the host
