@@ -120,6 +120,7 @@ impl Host {
     /// is no other CPU to run it, and it has its time. Else it moves in a run
     /// ([`part_meanwhile`](Self::part_meanwhile)), as between two no CPU runs
     /// a cell.
+    #[cfg(feature = "control")]
     pub fn moves_alone(&self, turn: &Turn) -> bool {
         !self.any_ready() || crate::smp::count() == 1 && turn.is_due()
     }
