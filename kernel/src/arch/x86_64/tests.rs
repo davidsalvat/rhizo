@@ -64,7 +64,8 @@ fn bus_locks_of_cells_are_trapped() {
     let mut host = Host::new();
     let id = spawn(&mut host, &[b"faults", b"bus_locks", b"1000000000"]);
     let quota = rhizo_cell::quota::Quota {
-        cpu_ns: 30_000_000,
+        // Its rests are no CPU time: it takes many times this long.
+        cpu_ns: 2_000_000,
         ..rhizo_cell::quota::Quota::NONE
     };
     assert!(host.set_quota(id, quota));
@@ -75,9 +76,8 @@ fn bus_locks_of_cells_are_trapped() {
 }
 
 /// A cell that computes and locks the bus 8 times on the way ends in about
-/// the time it takes without, beside a cell that never stops too: a slice
-/// that ends with the lock charges it no more than it used (design D3 of
-/// `trap-bus-locks`).
+/// the time it takes without, beside a cell that never stops too, though it
+/// rests after each (design D3 of `trap-bus-locks`).
 fn a_few_bus_locks_cost_a_cell_little() {
     use crate::cell::{Ending, Host, now_ns, test_image};
     let time = |locks: &[u8]| {

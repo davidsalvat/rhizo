@@ -30,10 +30,29 @@ the kernel writes `DR6` back after each `#DB` of a cell.
 - A `#DB` in kernel code never comes here: it goes on being the kernel's
   own error. The CPU reports no bus lock at CPL 0.
 
-## D3. No more than the trap
+## D3. A rest after each
 
-The kernel adds no wait: the time of the trap is charged to the cell, like
-that of any of its faults.
+The time of the trap is charged to the cell, like that of any of its faults,
+and the thread then rests for 1 ms (`REST_NS`). The threads of a cell rest in
+turn (`Threads::rest`), so in the long run a cell makes one bus lock per
+millisecond at most, whatever its threads and CPUs.
+
+- The slice ends as it does when a thread sleeps: the cell pays for what it
+  used and loses nothing else. The cell's other threads that can run do. In a
+  gang only the thread that trapped leaves its CPU, which takes another of the
+  cell's or looks at the run queues, as after a call that waits.
+- The rest is a new kind of wait (`Wait::Rest`), as the thread is in no call:
+  its registers stay as they are and no signal ends it. A handler runs after
+  the rest. No snapshot holds it: the cell goes on without what was left.
+- A program with a rare one loses 1 ms at each. One that makes thousands
+  runs slowly, but right.
+- The bound is per cell. Cells that do this side by side each have theirs.
+
+**Rejected:** ending the slice and no more. Measured: with a free CPU the
+cell comes straight back, and nothing but the trap limits it.
+
+**Rejected:** one turn for the whole machine. A cell could then make another
+one wait for it.
 
 **Rejected:** ending the cell, or a signal. A program with one by mistake works
 on Linux, and must here.

@@ -131,6 +131,9 @@ impl Live {
     }
 }
 
+/// How long a thread rests after a bus lock (design D3 of `trap-bus-locks`).
+pub(super) const REST_NS: u64 = 1_000_000;
+
 /// Runs `live`'s threads on `cpu` until the cell ends, yields, has no
 /// thread that can run, or is preempted, and gives it back. With `share`
 /// (several CPUs, not stepping), a cell with several threads runs as a
@@ -362,8 +365,10 @@ pub(super) fn run_slice(
                         )
                     } =>
                 {
-                    if fault.ends_slice() {
-                        break 'thread Back::Requeue;
+                    if fault.rests() {
+                        let tid = live.cell.threads.current().tid;
+                        live.cell.threads.rest(tid, now_ns(), REST_NS);
+                        break 'thread Back::File;
                     }
                     continue;
                 }

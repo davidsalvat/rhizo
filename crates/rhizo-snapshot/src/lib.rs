@@ -514,7 +514,7 @@ fn thread_words<'t>(
         Wait::Ready | Wait::Again | Wait::Answered | Wait::Cut => {
             (0, 0, 0, kept.map_or(NO_DEADLINE, left))
         }
-        Wait::Closed => (0, 0, 0, NO_DEADLINE),
+        Wait::Closed | Wait::Rest(_) => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
         Wait::Futex {

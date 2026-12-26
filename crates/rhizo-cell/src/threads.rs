@@ -44,6 +44,10 @@ pub enum Wait {
         mount: u32,
         number: u64,
     },
+    /// A rest the kernel gives it between two instructions, until this
+    /// monotonic time ([`Threads::rest`]). No signal ends it, as the thread
+    /// is in no call, and no snapshot holds it.
+    Rest(u64),
     // The states of a thread that can run come last: `is_ready` is then one
     // comparison.
     /// Nothing: it can run.
@@ -87,6 +91,7 @@ impl Wait {
             | Wait::Volume
             | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
+            Wait::Rest(until) => Some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
     }
@@ -379,6 +384,20 @@ impl Threads {
     /// Makes the current thread wait for `wait`.
     pub fn block(&mut self, wait: Wait) {
         self.current.wait = wait;
+    }
+
+    /// Thread `tid` rests for `ns` from `now`, or from the end of the rests
+    /// the cell's other threads have: they rest in turn, so the cell ends no
+    /// more than one rest every `ns`, however many threads it has.
+    pub fn rest(&mut self, tid: u32, now: u64, ns: u64) {
+        let ends = self.iter().filter_map(|t| match t.wait {
+            Wait::Rest(until) => Some(until),
+            _ => None,
+        });
+        let until = ends.fold(now, u64::max).saturating_add(ns);
+        if let Some(t) = self.get_mut(tid) {
+            t.wait = Wait::Rest(until);
+        }
     }
 
     /// Wakes up to `n` threads waiting on the futex word at `addr` with a
@@ -742,6 +761,27 @@ mod tests {
         assert_eq!(t.wake(0x2000, u32::MAX, 5), 1, "8 is the last waiter");
         assert_eq!(t.wake(0x2000, u32::MAX, 5), 0);
         assert_eq!(t.wake(0x3000, u32::MAX, 0), 0, "a wake of 0 wakes none");
+    }
+
+    /// Design D3 of `trap-bus-locks`.
+    #[test]
+    fn a_cell_s_threads_rest_in_turn() {
+        let mut t = three();
+        t.rest(7, 100, 50);
+        t.rest(9, 110, 50);
+        assert_eq!(t.get(7).unwrap().wait, Wait::Rest(150));
+        assert_eq!(t.get(9).unwrap().wait, Wait::Rest(200), "after 7's");
+        let regs = t.get(7).unwrap().regs;
+        t.wake_io();
+        assert!(t.next(149));
+        assert_eq!(t.current().tid, 8, "the one that does not rest");
+        t.block(futex(0x40, 1, None));
+        assert_eq!(t.wake_at(), Some(150));
+        assert!(t.next(150));
+        assert_eq!(t.current().tid, 7);
+        assert_eq!(t.current().regs, regs, "as it was");
+        t.rest(7, 1_000, 50);
+        assert_eq!(t.current().wait, Wait::Rest(1_050), "none is owed");
     }
 
     #[test]

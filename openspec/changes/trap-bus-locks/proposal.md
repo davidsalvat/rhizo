@@ -10,8 +10,8 @@ does not ask. With the report, its cost is the cell's.
 ## What Changes
 
 - On those CPUs, each bus lock of a cell traps once, right after it. The
-  kernel goes on with the cell, which sees nothing. The time of the trap is the
-  cell's own: it counts in its slice and against its CPU quota.
+  time of the trap is the cell's own: it counts in its slice and against its
+  CPU quota. The thread then rests for 1 ms and goes on; it sees nothing else.
 - On every other CPU nothing changes.
 
 ## Impact
