@@ -278,6 +278,12 @@ impl Host {
         self.with_live(id, |live| live.frames.counted())
     }
 
+    /// Whether a cell ended on another CPU and the host has not looked yet.
+    #[cfg(feature = "ktest")]
+    pub fn end_waits(&self) -> bool {
+        self.shared.with(|s| !s.ended.is_empty())
+    }
+
     /// Ends live cell `id` if it exists; returns whether it did.
     #[cfg_attr(
         not(feature = "ktest"),

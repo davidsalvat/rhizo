@@ -152,7 +152,6 @@ impl Host {
         if files.shares_with(&no_files()) {
             snapshot.mark_plain_files();
         }
-        // What its limit leaves stays set aside for it (design D4).
         let (used, limit) = (live.frames.used(), live.frames.limit());
         self.suspended.push(Suspended {
             id,
@@ -163,12 +162,12 @@ impl Host {
             sockets: live.fs.sockets_held(),
             resized: false,
         });
-        self.end(live, Ending::Suspended);
+        // What its limit leaves stays set aside for it (design D4).
         if limit < Quota::NONE.frames() {
-            let meter = Meter::new(used, limit);
-            memory::RESERVE.add(meter.move_budget(self.module_frames(id)));
+            let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
             self.held_aside.push((id, meter));
         }
+        self.end(live, Ending::Suspended);
         Some(snapshot)
     }
 
@@ -368,7 +367,7 @@ impl Host {
                 signals::moved(&mut state.signals, &[own]);
             }
         }
-        let mut heap = 0;
+        let (mut heap, mut aside) = (0, None);
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
             debug_assert!(
@@ -377,7 +376,7 @@ impl Host {
             );
             heap = held.map_or(0, |s| s.heap);
             if !self.held_aside.is_empty() {
-                self.drop_aside(origin);
+                aside = self.take_aside(origin);
             }
         }
         // Restored once and dropped: the frames it alone holds come back
@@ -414,7 +413,16 @@ impl Host {
             let _ = lazy.finish(&pt, &meter);
             used = meter.used();
         }
+        let memory = cell.quota.memory;
+        if aside.is_some() {
+            cell.quota.memory = u64::MAX; // until its meter takes over
+        }
         let mut live = self.new_live(cell, capture, echo, fs, used);
+        if let Some(meter) = aside {
+            live.cell.quota.memory = memory;
+            let more = live.frames.move_limit(live.cell.quota.frames());
+            memory::RESERVE.add(more - meter.end() as i64);
+        }
         if live.frames.limit() < Quota::NONE.frames() {
             memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
         }
@@ -804,7 +812,11 @@ impl Host {
         let Some(used) = self.remove_template(id) else {
             return false;
         };
-        self.ends.push((id, used));
+        self.ends.push(End {
+            id,
+            cpu_ns: used,
+            aside: 0, // for a template nothing is
+        });
         self.settle();
         true
     }

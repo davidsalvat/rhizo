@@ -594,12 +594,14 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         }
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
+            let (pt, meter) = (PageTable::from_root(live.cell.root), &live.frames);
             sharing(live.shares, || {
-                space::destroy(
-                    PageTable::<Format>::from_root(live.cell.root),
-                    &mut DirectMap,
-                    &mut KernelFrames,
-                )
+                // What a cell with a limit gives back is set aside at once:
+                // it is its parent's (`Meter::end`).
+                match meter.limit() < Quota::NONE.frames() {
+                    true => space::destroy::<Format>(pt, &mut DirectMap, &mut cell_frames(meter)),
+                    false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
+                }
             });
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
@@ -616,6 +618,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,
+            aside: live.frames.end(),
         };
         (finished, live.tag)
     };

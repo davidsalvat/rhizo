@@ -23,6 +23,19 @@ pub struct Finished {
     /// Most CPUs that ran its threads at the same time.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
     pub peak: u32,
+    /// The frames its limit and module budget still set aside, until its end
+    /// is applied to the tree.
+    pub(super) aside: u64,
+}
+
+/// The end of a cell, to be applied to the tree ([`Host::settle`]).
+#[derive(Debug)]
+pub(super) struct End {
+    pub(super) id: u32,
+    /// The CPU time it used.
+    pub(super) cpu_ns: u64,
+    /// The frames still set aside for it, which its parent gets back.
+    pub(super) aside: u64,
 }
 
 /// A cell waiting suspended in a snapshot.
@@ -129,7 +142,7 @@ pub struct Host {
     pub(super) suspended: Vec<Suspended>,
     /// Cells that ended, their end not yet applied to the tree, and the CPU
     /// time each used.
-    pub(super) ends: Vec<(u32, u64)>,
+    pub(super) ends: Vec<End>,
     /// Ends are being applied (not again from inside).
     pub(super) settling: bool,
     /// What this host's reserved roots hold of the kernel's sockets and
@@ -455,7 +468,11 @@ impl Host {
         for f in &ended {
             self.cell_left(f.id, f.ending);
         }
-        self.ends.extend(ended.iter().map(|f| (f.id, f.cpu_ns)));
+        self.ends.extend(ended.iter().map(|f| End {
+            id: f.id,
+            cpu_ns: f.cpu_ns,
+            aside: f.aside,
+        }));
         self.finished.extend(ended);
     }
 
@@ -829,7 +846,7 @@ impl Host {
         if tag != 0 {
             self.locked(|s| s.tags.free(tag));
         }
-        self.ended(finished.id, ending, finished.cpu_ns);
+        self.ended(&finished);
         self.finished.push(finished);
         self.settle();
     }
@@ -849,6 +866,9 @@ impl Drop for Host {
         *self.tree.get_mut() = rhizo_cap::Tree::new();
         self.refresh_reserved();
         self.held_aside.clear();
+        for end in self.ends.drain(..) {
+            memory::RESERVE.release(end.aside);
+        }
         self.drop_held();
     }
 }
