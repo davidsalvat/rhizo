@@ -55,6 +55,11 @@ impl Dir {
     pub fn broker_key(&self) -> PathBuf {
         self.0.join("broker.key")
     }
+    /// The published ports, as the server lists them for `ps`
+    /// (`crate::publish`).
+    pub fn ports(&self) -> PathBuf {
+        self.0.join("ports")
+    }
     /// The kernel image the VM booted (a copy: later builds replace the
     /// original).
     pub fn kernel(&self) -> PathBuf {
@@ -67,6 +72,8 @@ impl Dir {
     pub fn clean(&self) {
         for file in [
             self.0.join("state.new"),
+            self.0.join("ports.new"),
+            self.ports(),
             self.socket(),
             self.kernel(),
             self.log(),

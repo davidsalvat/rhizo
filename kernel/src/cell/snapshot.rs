@@ -152,7 +152,6 @@ impl Host {
         if files.shares_with(&no_files()) {
             snapshot.mark_plain_files();
         }
-        // What its limit leaves stays set aside for it (design D4).
         let (used, limit) = (live.frames.used(), live.frames.limit());
         self.suspended.push(Suspended {
             id,
@@ -163,12 +162,12 @@ impl Host {
             sockets: live.fs.sockets_held(),
             resized: false,
         });
-        self.end(live, Ending::Suspended);
+        // What its limit leaves stays set aside for it (design D4).
         if limit < Quota::NONE.frames() {
-            let meter = Meter::new(used, limit);
-            memory::RESERVE.add(meter.move_budget(self.module_frames(id)));
+            let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
             self.held_aside.push((id, meter));
         }
+        self.end(live, Ending::Suspended);
         Some(snapshot)
     }
 
@@ -376,9 +375,6 @@ impl Host {
                 "another's record"
             );
             heap = held.map_or(0, |s| s.heap);
-            if !self.held_aside.is_empty() {
-                self.drop_aside(origin);
-            }
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
@@ -414,9 +410,10 @@ impl Host {
             let _ = lazy.finish(&pt, &meter);
             used = meter.used();
         }
+        let memory = core::mem::replace(&mut cell.quota.memory, u64::MAX);
         let mut live = self.new_live(cell, capture, echo, fs, used);
-        if live.frames.limit() < Quota::NONE.frames() {
-            memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
+        if memory != u64::MAX || !self.held_aside.is_empty() {
+            self.limit_resumed(&mut live, memory, origin);
         }
         if heap != 0 {
             live.frames.bring(heap);
@@ -602,6 +599,19 @@ impl Host {
             limited,
             aside: aside?,
         })
+    }
+
+    /// Gives `live`, just resumed, its memory limit `memory` and its module
+    /// budget, out of what was set aside for it as suspended cell `origin`,
+    /// if it was one, in one change.
+    #[cold]
+    #[inline(never)]
+    fn limit_resumed(&mut self, live: &mut Live, memory: u64, origin: u32) {
+        live.cell.quota.memory = memory;
+        let more = live.frames.move_limit(live.cell.quota.frames())
+            + live.frames.move_budget(self.module_frames(live.cell.id));
+        let aside = self.take_aside(origin).map_or(0, |m| m.end());
+        memory::RESERVE.add(more - aside as i64);
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
@@ -804,7 +814,11 @@ impl Host {
         let Some(used) = self.remove_template(id) else {
             return false;
         };
-        self.ends.push((id, used));
+        self.ends.push(End {
+            id,
+            cpu_ns: used,
+            aside: 0, // for a template nothing is
+        });
         self.settle();
         true
     }
