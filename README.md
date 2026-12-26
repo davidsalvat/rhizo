@@ -306,7 +306,14 @@ A cell can serve a page to your browser, though it cannot connect anywhere
 itself:
 
 ```bash
-rhizo run python --detach --publish 8080:8000 -- -m http.server 8000
+rhizo run python --detach --publish 8080:8000 -- -c '
+import socket
+server = socket.create_server(("", 8000))
+while True:
+    client, _ = server.accept()
+    client.recv(65536)
+    client.sendall(b"HTTP/1.0 200 OK\r\n\r\nHello from a cell\n")
+    client.close()'
 # then open http://127.0.0.2:8080
 ```
 
