@@ -171,6 +171,23 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "devices",
+        "null: char 1,3 mode 666 size 0, read 0, wrote 1048576 errno 0, poll 1, seek 0\n\
+         zero: char 1,5 mode 666 size 0, read 1048576 zeros, wrote 1048576 errno 0, poll 1, seek 0\n\
+         full: char 1,7 mode 666 size 0, read 1048576 zeros, wrote -1 errno 28, poll 1, seek 0\n\
+         random: char 1,8 mode 666 size 0, read 1048576, wrote 1048576 errno 0, poll 1, seek 0\n\
+         urandom: char 1,9 mode 666 size 0, read 1048576, wrote 1048576 errno 0, poll 1, seek 0\n\
+         urandom twice: 2000, differ\n\
+         mmap zero: 0 7\n\
+         listed: 2\n\
+         fchdir: 0 /tmp/dir\n\
+         fchdir to a file: -1 errno 20\n\
+         touch: 0 0 -1 errno 2\n\
+         bad time: -1 errno 22\n\
+         devices ok\n",
+        Ending::Exit(0),
+    ),
+    (
         "writes",
         "pipe write: wrote 1048576, read 1048576 in order\n\
          pipe writev: wrote 1048576, read 1048576 in order\n\
@@ -393,6 +410,11 @@ pub const DYNAMIC: &[(&str, &[&str], &str)] = &[
         "usr/bin/hello",
         &["hello", "wait"],
         "ready\nhello from a dynamically linked cell: 2 argument(s), interpreter found\n",
+    ),
+    (
+        "usr/bin/self",
+        &["self"],
+        "executable found, stack known\n",
     ),
     ("usr/bin/ls", &["ls", "data"], "fruit\nnumbers\n"),
     (

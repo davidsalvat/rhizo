@@ -21,6 +21,9 @@ pub const CELL_ROOT_HAS_KERNEL_HALF: bool = false;
 /// Whether a TLB flush reaches every CPU: yes, the kernel only uses the
 /// inner-shareable (broadcast) `TLBI` forms for cell translations.
 pub const TLB_FLUSH_IS_BROADCAST: bool = true;
+/// Tags there can be, the kernel's 0 among them.
+#[cfg(feature = "ktest")]
+pub const TAGS: usize = 1 << 16;
 
 unsafe extern "C" {
     fn rhizo_enter_cell(regs: *mut Registers) -> u64;

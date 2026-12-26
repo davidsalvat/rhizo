@@ -15,7 +15,6 @@ pub(super) struct Shared {
     /// tree needs it, and within exclusive CPU sets once a domain has one
     /// ([`Host::reshare`]).
     pub(super) sched: Scheduler<Box<Live>, Option<Fair>>,
-    pub(super) tags: TagPool,
     /// Cells that ended since the host last looked ([`Host::collect`]).
     pub(super) ended: Vec<Finished>,
     /// Cells taken out of `sched`, running on a CPU.
@@ -55,12 +54,70 @@ pub(super) struct Shared {
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
-/// When each CPU took the cell it runs: the start of its slice, charged to
-/// the cell while cells share by weight, and past which the cell's long
-/// calls give up the CPU (design D1 of `bound-long-calls`). Only CPU `n`
-/// writes and reads entry `n` (those that run a gang each have their own),
-/// so relaxed accesses are enough.
-pub(super) static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// When each CPU took the cell it runs, past which the cell's long calls give
+/// up the CPU (design D1 of `bound-long-calls`). Once the slice is counted,
+/// the complement of when it ended. Only CPU `n` writes and reads entry `n`
+/// (those that run a gang each have their own), so relaxed accesses are
+/// enough.
+static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// [`TAKEN`] of each CPU's slice before: the next counts from its end if that
+/// was counted, so that putting a cell back and taking one count too (change
+/// `charge-slices-whole`). Once the slice is counted, the complement of when
+/// it started.
+static BEFORE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// `cpu` takes a cell at `now`.
+#[inline(always)]
+pub(super) fn start_slice(cpu: usize, now: u64) {
+    let before = TAKEN[cpu].load(Ordering::Relaxed);
+    BEFORE[cpu].store(before, Ordering::Relaxed);
+    TAKEN[cpu].store(now, Ordering::Relaxed);
+}
+
+/// When `cpu` took the cell it runs.
+pub(super) fn taken(cpu: usize) -> u64 {
+    TAKEN[cpu].load(Ordering::Relaxed)
+}
+
+/// The length and end of the slice `cpu` ran, ending now, from the end of the
+/// one before it; the same again if asked again. Charged to the cell while
+/// cells share by weight and against its CPU quota.
+#[inline(always)]
+pub(super) fn slice(cpu: usize) -> (u64, u64) {
+    let taken = TAKEN[cpu].load(Ordering::Relaxed);
+    let before = BEFORE[cpu].load(Ordering::Relaxed);
+    // From the end of the one before, whose complement this is, to `taken`.
+    if taken.wrapping_add(before).wrapping_add(1) > GAP_NS {
+        return slice_apart(cpu, taken, before);
+    }
+    end_slice(cpu, !before)
+}
+
+/// [`slice`] when the one before did not end just before: long before, or not
+/// counted; or when this one is counted already.
+#[cold]
+#[inline(never)]
+fn slice_apart(cpu: usize, taken: u64, before: u64) -> (u64, u64) {
+    let counted = |time: u64| time >> 63 != 0;
+    if counted(taken) {
+        return (!taken - !before, !taken);
+    }
+    let start = match counted(before) {
+        true => slice_start(!before, taken),
+        false => taken,
+    };
+    BEFORE[cpu].store(!start, Ordering::Relaxed);
+    end_slice(cpu, start)
+}
+
+/// The slice of `cpu`, which started at `start`, ends now: its length and end.
+#[inline(always)]
+fn end_slice(cpu: usize, start: u64) -> (u64, u64) {
+    let end = now_ns();
+    TAKEN[cpu].store(!end, Ordering::Relaxed);
+    (end.wrapping_sub(start), end)
+}
 
 /// Whether a host operation waits for cell `id`.
 pub(super) fn claimed(id: u32) -> bool {
@@ -205,7 +262,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
-            TAKEN[cpu].store(now, Ordering::Relaxed);
+            start_slice(cpu, now);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now, before);
@@ -214,7 +271,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         }
         if !oldest && let Some(gang) = join(s, cpu, now) {
             s.on_cpu[cpu] = gang.1;
-            TAKEN[cpu].store(now, Ordering::Relaxed); // the last CPU to leave gives the cell back
+            start_slice(cpu, now); // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now, before);
@@ -401,7 +458,7 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
     // Lock order: the host's, then the sockets.
     NET.with(|net| {
         // Input sent to a cell wakes it: it is in its standard input first.
-        deliver_waiting(&mut s.sched, net);
+        deliver_waiting(s, net);
         net.drain_woken(|id| {
             let waited = s.sched.wake(cpu, id, |live| {
                 live.cell.threads.wake_io();
@@ -469,11 +526,15 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                 // Its last slice, without its teardown (design D3 of
                 // `charge-gangs`).
                 charge_if_shared(s, cpu, live.cell.id);
+                s.sched.uncount(live.cell.id);
             });
             (Some(end(live, ending)), None)
         }
         Back::Requeue => {
-            live.ready = ready_now();
+            // Else as `take` left it: the default.
+            if prof::on() {
+                live.ready = ready_now();
+            }
             (None, Some((live, false)))
         }
         Back::File | Back::Share => (None, Some((live, true))),
@@ -497,10 +558,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
         s.running -= 1;
         s.on_cpu[cpu] = 0;
-        if let Some((finished, tag)) = ended {
-            if tag != 0 {
-                s.tags.free(tag);
-            }
+        if let Some(finished) = ended {
             s.ended.push(finished);
         }
         let others = s.idle & !(1 << cpu);
@@ -508,7 +566,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             within_classes(s, cpu, others, was_end)
         } else if s.sched.runnable() > 1 && others != 0 {
             others & others.wrapping_neg() // the lowest idle CPU
-        } else if was_end || (s.running == 0 && s.sched.runnable() == 0) {
+        } else if was_end || (s.running == 0 && !s.sched.has_runnable()) {
             // The boot CPU checks whether the run is over: woken if it
             // idles, else at its next take (it gave this cell back itself:
             // it looks next anyway).
@@ -534,24 +592,18 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
     wake | if over { others & 1 } else { 0 }
 }
 
-/// The length and end of the slice `cpu` ran, ending now.
-fn slice(cpu: usize) -> (u64, u64) {
-    let taken = TAKEN[cpu].load(Ordering::Relaxed);
-    let now = now_ns();
-    (now.saturating_sub(taken), now)
-}
-
-/// [`charge`], only while cells share by weight.
+/// [`charge`], only while cells share by weight or their time is counted.
 #[inline(always)]
 pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
-    if s.sched.shares().is_some() {
+    if s.sched.takes_slices() {
         charge(s, cpu, id);
     }
 }
 
 /// Charges cell `id` the slice it just ran on `cpu`, before it is put back
 /// (design D23 of `add-cell-hierarchy`): a subtree past its CPU cap leaves
-/// the run queues until its period ends. Only while cells share by weight.
+/// the run queues until its period ends, and its count grows if it has one
+/// (design D2 of `show-cell-usage`). Only while either is on.
 #[inline(never)]
 fn charge(s: &mut Shared, cpu: usize, id: u32) {
     let (ns, now) = slice(cpu);
@@ -570,11 +622,11 @@ fn charge(s: &mut Shared, cpu: usize, id: u32) {
 /// one thread it is a fixed time, and the slice is charged before.
 pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
     let id = live.cell.id;
-    // When the looks began, in cycles; 0: not counted.
-    let mut looks = 0;
+    // Whether the looks count.
+    let mut looks = false;
     if let Some(cpu) = cpu {
         if live.cell.threads.len() > 1 {
-            looks = Counter.cycles() | 1;
+            looks = true;
         } else {
             charge_if_shared(s, cpu, id);
         }
@@ -586,8 +638,8 @@ pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
         live.cell.threads.wake_io();
     }
     if live.cell.threads.is_runnable() {
-        if looks != 0 {
-            looked(s, cpu, &mut live, looks);
+        if looks {
+            looked(s, cpu, &mut live);
         }
         live.ready = ready_now();
         match cpu {
@@ -597,15 +649,15 @@ pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
     } else if live.cell.threads.waits_on_io() {
         // Woken by a socket change or its earliest deadline.
         let wake = live.cell.threads.wake_at();
-        if looks != 0 {
-            looked(s, cpu, &mut live, looks);
+        if looks {
+            looked(s, cpu, &mut live);
         }
         live.ready = Ready::event(wake.unwrap_or(0));
         s.sched.wait(id, live, wake);
     } else {
         let wake = live.cell.threads.wake_at().unwrap_or(u64::MAX);
-        if looks != 0 {
-            looked(s, cpu, &mut live, looks);
+        if looks {
+            looked(s, cpu, &mut live);
         }
         live.ready = Ready::event(if wake == u64::MAX { 0 } else { wake });
         s.sched.sleep(live, wake);
@@ -615,18 +667,21 @@ pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
     }
 }
 
-/// After the looks of [`file`], begun at `looks` on `cpu`: against the quota
-/// of `live` they count with its next slice, and the scheduler is charged now.
-/// Out of line: a cell with one thread carries none of it.
+/// After the looks of [`file`] at `live`, back on `cpu`: its slice ends now.
+/// If they use up its quota, it ends with its next slice. Out of line: a cell
+/// with one thread carries none of it.
 #[inline(never)]
-fn looked(s: &mut Shared, cpu: Option<usize>, live: &mut Live, looks: u64) {
+fn looked(s: &mut Shared, cpu: Option<usize>, live: &mut Live) {
+    let Some(cpu) = cpu else {
+        return;
+    };
     if live.cell.quota.cpu_ns != u64::MAX {
-        let ticks = Counter.cycles().wrapping_sub(looks);
-        live.cpu_ticks = live.cpu_ticks.wrapping_add(ticks);
+        // Counted up to its end so far.
+        let (counted, end) = slice(cpu);
+        let (whole, _) = end_slice(cpu, end - counted);
+        live.cell.charge_cpu(whole - counted);
     }
-    if let Some(cpu) = cpu {
-        charge_if_shared(s, cpu, live.cell.id);
-    }
+    charge_if_shared(s, cpu, live.cell.id);
 }
 
 /// Runnable since now, for the workloads' latencies (nothing while they
@@ -640,10 +695,10 @@ fn ready_now() -> Ready {
 }
 
 /// Ends `live`: drops the CPU's hold on its address space and FP/SIMD
-/// state, frees its memory, and returns what the host keeps of it and the
-/// tag to free. Then gives the kernel heap's free pages back if enough of
+/// state, frees its memory and its tag, and returns what the host keeps of
+/// it. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
-pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
+pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;
@@ -669,12 +724,16 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             ending,
             output,
             lost,
+            short: live.short,
             cpu_ns: live.cell.cpu_ns,
+            #[cfg(feature = "ktest")]
             cpus: live.cpus,
+            #[cfg(feature = "ktest")]
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
-        (finished, live.tag)
+        free_tag(live.tag);
+        finished
     };
     crate::heap::trim_if_due();
     crate::balloon::report_if_due();
@@ -719,6 +778,45 @@ pub(super) fn flushed_on(cpu: usize) -> u32 {
     } else {
         1 << cpu
     }
+}
+
+/// In-kernel tests: the cell last flushed for in each TLB (one stands for
+/// all when flushes are broadcast), by tag. Kept apart from the cells' own
+/// marks, to check them.
+#[cfg(feature = "ktest")]
+static HOLDERS: [[AtomicU32; user::TAGS]; TLBS] =
+    [const { [const { AtomicU32::new(0) }; user::TAGS] }; TLBS];
+#[cfg(feature = "ktest")]
+const TLBS: usize = if user::TLB_FLUSH_IS_BROADCAST {
+    1
+} else {
+    MAX_CPUS
+};
+
+/// In-kernel tests: the TLB of `cpu` in [`HOLDERS`].
+#[cfg(feature = "ktest")]
+fn tlb_of(cpu: usize) -> usize {
+    if user::TLB_FLUSH_IS_BROADCAST { 0 } else { cpu }
+}
+
+/// In-kernel tests: `cpu` flushed `tag` for cell `id`.
+#[cfg(feature = "ktest")]
+pub(super) fn held_by(cpu: usize, tag: u16, id: u32) {
+    HOLDERS[tlb_of(cpu)][tag as usize].store(id, Ordering::SeqCst);
+}
+
+/// In-kernel tests: `cpu` enters cell `id`. Without a flush, the tag must
+/// have been flushed there for no other cell since (change `one-tag-pool`).
+#[cfg(feature = "ktest")]
+pub(super) fn check_holder(cpu: usize, tag: u16, id: u32, flush: bool) {
+    if flush {
+        return held_by(cpu, tag, id);
+    }
+    let last = HOLDERS[tlb_of(cpu)][tag as usize].load(Ordering::SeqCst);
+    assert!(
+        tag == 0 || last == id,
+        "CPU {cpu} enters cell {id} unflushed: cell {last} had tag {tag} last"
+    );
 }
 
 /// The CPUs whose TLB holds nothing stale for a cell once the kernel,
