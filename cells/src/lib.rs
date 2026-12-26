@@ -12,6 +12,7 @@ pub mod nr {
     pub const UNAME: usize = 160;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
+    pub const MPROTECT: usize = 226;
     pub const MMAP: usize = 222;
     pub const CLOCK_GETTIME: usize = 113;
     pub const GETRANDOM: usize = 278;
@@ -54,6 +55,7 @@ pub mod nr {
     pub const UNAME: usize = 63;
     pub const BRK: usize = 12;
     pub const MUNMAP: usize = 11;
+    pub const MPROTECT: usize = 10;
     pub const MMAP: usize = 9;
     pub const CLOCK_GETTIME: usize = 228;
     pub const GETRANDOM: usize = 318;

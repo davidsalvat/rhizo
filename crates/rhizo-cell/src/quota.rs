@@ -456,6 +456,12 @@ impl Meter {
         self.put_limit(self.limit());
     }
 
+    /// Counts `frames` fewer of those [expected](Self::expect): the cell gave
+    /// up pages not restored yet.
+    pub fn expect_less(&self, frames: u64) {
+        self.expect(self.ahead.get().saturating_sub(frames));
+    }
+
     /// Restores a page with `restore`, which takes its frames from those
     /// [expected](Self::expect), and the limit refuses none: the count stays
     /// as it is, or grows once none is expected (a page others shared then

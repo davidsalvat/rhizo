@@ -13,9 +13,8 @@ pub use rhizo_mm::cow::Frames;
 /// Why a range cannot be unmapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmapError {
-    /// The range covers only part of a 2 MiB page (splitting is not supported).
-    PartialLargePage(u64),
-    /// No memory to make a shared page table private.
+    /// No memory to make a shared page table private or to split a 2 MiB
+    /// page.
     OutOfMemory,
     /// The range reaches past the cell's addresses ([`USER_END`]).
     NotUser,
@@ -94,7 +93,7 @@ pub fn map_anonymous<F: EntryFormat>(
         done += size.bytes();
     };
     if result.is_err() {
-        // Undo the pieces mapped so far; they never span a partial large page.
+        // Undo the pieces mapped so far; they end between pages.
         let _ = unmap(pt, mem, tlb, frames, addr, done);
     }
     result
@@ -440,9 +439,30 @@ pub fn back_wx<F: EntryFormat>(
 }
 
 /// Unmaps every page in `addr..addr + len` (holes are skipped, a whole empty
-/// table entry at a time) and returns its frames. Fails, changing nothing,
-/// if the range would split a 2 MiB page or reaches past [`USER_END`].
+/// table entry at a time) and returns its frames. A 2 MiB page partly in the
+/// range is split first ([`cut_ends`]). Fails, unmapping nothing, without
+/// memory for that or if the range reaches past [`USER_END`].
 pub fn unmap<F: EntryFormat>(
+    pt: &PageTable<F>,
+    mem: &mut impl PhysicalMemory,
+    tlb: &mut impl Tlb,
+    frames: &mut impl Frames,
+    addr: u64,
+    len: u64,
+) -> Result<(), UnmapError> {
+    cut_ends(pt, mem, tlb, frames, addr, len)?;
+    let (mut at, end) = (addr, addr + len);
+    while at < end {
+        at = unmap_part(pt, mem, tlb, frames, at, end)?;
+    }
+    Ok(())
+}
+
+/// Splits the 2 MiB pages partly outside `addr..addr + len`, user addresses:
+/// only those at its two ends can be. No permission or byte changes, also
+/// when it fails: at most one of the two is then split.
+#[inline]
+pub fn cut_ends<F: EntryFormat>(
     pt: &PageTable<F>,
     mem: &mut impl PhysicalMemory,
     tlb: &mut impl Tlb,
@@ -453,23 +473,28 @@ pub fn unmap<F: EntryFormat>(
     if !is_user(addr, len) {
         return Err(UnmapError::NotUser);
     }
-    let end = addr + len;
-    // First pass: refuse ranges that would split a 2 MiB page.
-    let mut at = addr;
-    while at < end {
-        match pt.translate(mem, at) {
-            Some(t) => {
-                let base = at & !(t.size.bytes() - 1);
-                if base < addr || base + t.size.bytes() > end {
-                    return Err(UnmapError::PartialLargePage(base));
-                }
-                at = base + t.size.bytes();
-            }
-            None => at = pt.hole_end(mem, at).unwrap_or(at + FRAME_SIZE),
+    for edge in [addr, addr + len] {
+        if len != 0 && !edge.is_multiple_of(LARGE_PAGE_SIZE) {
+            pt.split_page(mem, frames, tlb, edge)
+                .map_err(|_| UnmapError::OutOfMemory)?;
         }
     }
-    let mut at = addr;
-    while at < end {
+    Ok(())
+}
+
+/// One part of [`unmap`], over a range [`cut_ends`] took: from `at` to the
+/// next 2 MiB boundary, or past it over a larger hole. Returns where it
+/// stopped: such a boundary, or `end` or more.
+pub fn unmap_part<F: EntryFormat>(
+    pt: &PageTable<F>,
+    mem: &mut impl PhysicalMemory,
+    tlb: &mut impl Tlb,
+    frames: &mut impl Frames,
+    mut at: u64,
+    end: u64,
+) -> Result<u64, UnmapError> {
+    let stop = end.min((at | (LARGE_PAGE_SIZE - 1)) + 1);
+    while at < stop {
         // Unmapping changes a table, which must not be shared.
         if pt.unshare_path(mem, frames, tlb, at).is_err() {
             return Err(UnmapError::OutOfMemory);
@@ -482,13 +507,14 @@ pub fn unmap<F: EntryFormat>(
             Err(_) => at = pt.hole_end(mem, at).unwrap_or(at + FRAME_SIZE),
         }
     }
-    Ok(())
+    Ok(at)
 }
 
 /// Changes the permissions of every page in `addr..addr + len` (spec
-/// `linux-abi`, `mprotect`). Fails, changing nothing, if a page in the range
-/// is not mapped (anything past [`USER_END`] counts as not mapped) or the
-/// range splits a 2 MiB page.
+/// `linux-abi`, `mprotect`). A 2 MiB page partly in the range is split first
+/// ([`cut_ends`]). Fails, changing no permission, if a page in the range is
+/// not mapped (anything past [`USER_END`] counts as not mapped) or without
+/// memory for that.
 pub fn protect<F: EntryFormat>(
     pt: &PageTable<F>,
     mem: &mut impl PhysicalMemory,
@@ -505,12 +531,9 @@ pub fn protect<F: EntryFormat>(
     let mut at = addr;
     while at < end {
         let t = pt.translate(mem, at).ok_or(ProtectError::NotMapped(at))?;
-        let base = at & !(t.size.bytes() - 1);
-        if base < addr || base + t.size.bytes() > end {
-            return Err(ProtectError::PartialLargePage(base));
-        }
-        at = base + t.size.bytes();
+        at = (at & !(t.size.bytes() - 1)) + t.size.bytes();
     }
+    cut_ends(pt, mem, tlb, frames, addr, len).map_err(|_| ProtectError::OutOfMemory)?;
     let mut at = addr;
     while at < end {
         pt.unshare_path(mem, frames, tlb, at)
@@ -538,9 +561,8 @@ pub fn protect<F: EntryFormat>(
 pub enum ProtectError {
     /// A page in the range is not mapped.
     NotMapped(u64),
-    /// The range covers only part of a 2 MiB page.
-    PartialLargePage(u64),
-    /// No memory to make a shared page table private.
+    /// No memory to make a shared page table private or to split a 2 MiB
+    /// page.
     OutOfMemory,
 }
 
@@ -666,7 +688,7 @@ mod tests {
         assert_eq!(frames.outstanding(), 0);
     }
 
-    fn memory_starts_zeroed_and_unmap_refuses_to_split<F: EntryFormat>() {
+    fn memory_starts_zeroed_and_unmap_splits<F: EntryFormat>() {
         let (pt, mut mem, mut tlb, mut frames) = setup::<F>();
         let phys = frames.alloc_large().unwrap();
         mem.write_u64(phys + 0x1000, 0xdead); // stale data in a recycled frame
@@ -674,11 +696,22 @@ mod tests {
         map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, 0x20_0000, 2 << 20, RW).unwrap();
         let t = pt.translate(&mem, 0x20_1000).unwrap();
         assert_eq!(mem.read_u64(t.phys), 0);
-        assert_eq!(
-            unmap(&pt, &mut mem, &mut tlb, &mut frames, 0x20_1000, 0x1000),
-            Err(UnmapError::PartialLargePage(0x20_0000))
-        );
-        assert!(pt.translate(&mem, 0x20_1000).is_some(), "nothing changed");
+        // Without a frame for the table, nothing changes.
+        let held = frames.outstanding();
+        frames.limit = held;
+        let part = |pt: &_, mem: &mut _, tlb: &mut _, frames: &mut _| {
+            unmap::<F>(pt, mem, tlb, frames, 0x20_1000, 0x1000)
+        };
+        let refused = part(&pt, &mut mem, &mut tlb, &mut frames);
+        assert_eq!(refused, Err(UnmapError::OutOfMemory));
+        assert_eq!(pt.translate(&mem, 0x20_1000).unwrap().size, PageSize::Large);
+        frames.limit = usize::MAX;
+        assert_eq!(part(&pt, &mut mem, &mut tlb, &mut frames), Ok(()));
+        for at in (0x20_0000..0x40_0000).step_by(FRAME_SIZE as usize) {
+            assert_eq!(pt.translate(&mem, at).is_none(), at == 0x20_1000);
+        }
+        destroy(pt, &mut mem, &mut frames);
+        assert_eq!(frames.outstanding(), 0);
     }
 
     fn out_of_memory_rolls_back<F: EntryFormat>() {
@@ -1018,7 +1051,7 @@ mod tests {
         large_regions_use_large_pages,
         emptied_small_table_maps_small_pages,
         teardown_returns_every_frame,
-        memory_starts_zeroed_and_unmap_refuses_to_split,
+        memory_starts_zeroed_and_unmap_splits,
         out_of_memory_rolls_back,
         wx_pages_come_on_first_touch
     );
@@ -1088,5 +1121,155 @@ mod tests {
             .collect();
         assert!(!ok(&many), "too many");
         assert!(ok(&many[..MAX_WX_RANGES]));
+    }
+
+    /// Where [`parts_model`] works: 4 MiB.
+    const AT: u64 = 0x4000_0000_0000;
+    const PAGES: u64 = 1024;
+    const RO: PageFlags = PageFlags::USER.union(PageFlags::NO_EXECUTE);
+    const RX: PageFlags = PageFlags::USER;
+
+    #[derive(Debug, Clone)]
+    enum PartOp {
+        /// Fresh memory over what is there, as `MAP_FIXED`.
+        Map(usize, u64, u64),
+        Protect(usize, u64, u64, usize),
+        Unmap(usize, u64, u64),
+        /// Writes in this many pages from one on, every third.
+        Write(usize, u64, u64, u64),
+        Fork(usize),
+        End(usize),
+        /// Whether a 2 MiB block is free.
+        NoLarge(bool),
+    }
+
+    fn part_op() -> impl proptest::strategy::Strategy<Value = PartOp> {
+        use proptest::prelude::*;
+        // Anywhere, or on the edge of a 2 MiB page.
+        let from = || prop_oneof![0..PAGES, Just(0), Just(512)];
+        let len = || prop_oneof![1..8u64, 1..PAGES, Just(512)];
+        prop_oneof![
+            2 => (0..3usize, from(), len()).prop_map(|(c, i, n)| PartOp::Map(c, i, n)),
+            4 => (0..3usize, from(), len(), 0..3usize)
+                .prop_map(|(c, i, n, p)| PartOp::Protect(c, i, n, p)),
+            3 => (0..3usize, from(), len()).prop_map(|(c, i, n)| PartOp::Unmap(c, i, n)),
+            6 => (0..3usize, from(), 1..30u64, 1..1000u64)
+                .prop_map(|(c, i, n, v)| PartOp::Write(c, i, n, v)),
+            2 => (0..3usize).prop_map(PartOp::Fork),
+            1 => (0..3usize).prop_map(PartOp::End),
+            1 => any::<bool>().prop_map(PartOp::NoLarge),
+        ]
+    }
+
+    /// Random mappings, permissions, writes and forks of parts of 2 MiB
+    /// pages, against a model of 4 KiB pages: after each, every page of every
+    /// cell has the bytes and the permissions the model says, is never
+    /// writable and executable, and what is unmapped is a hole; at the end
+    /// every frame is back (change `add-bun-workload`).
+    fn parts_model<F: EntryFormat>(ops: &[PartOp]) {
+        const PERMISSIONS: [PageFlags; 3] = [RW, RO, RX];
+        type Model = std::collections::BTreeMap<u64, (u64, usize)>;
+        let (pt, mut mem, mut tlb, mut frames) = setup::<F>();
+        map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, AT, 4 << 20, RW).unwrap();
+        let mut cells = vec![(pt, (0..PAGES).map(|i| (i, (0, 0))).collect::<Model>())];
+        for op in ops {
+            let count = cells.len();
+            match *op {
+                PartOp::Map(c, i, n) if c < count => {
+                    let (pt, model) = &mut cells[c];
+                    let n = n.min(PAGES - i);
+                    let (at, len) = (AT + i * FRAME_SIZE, n * FRAME_SIZE);
+                    unmap(pt, &mut mem, &mut tlb, &mut frames, at, len).unwrap();
+                    map_anonymous(pt, &mut mem, &mut tlb, &mut frames, at, len, RW).unwrap();
+                    model.extend((i..i + n).map(|i| (i, (0, 0))));
+                }
+                PartOp::Protect(c, i, n, p) if c < count => {
+                    let (pt, model) = &mut cells[c];
+                    let n = n.min(PAGES - i);
+                    let (at, len) = (AT + i * FRAME_SIZE, n * FRAME_SIZE);
+                    let flags = PERMISSIONS[p];
+                    let done = protect(pt, &mut mem, &mut tlb, &mut frames, at, len, flags);
+                    let hole = (i..i + n).find(|i| !model.contains_key(i));
+                    match hole {
+                        Some(i) => {
+                            let hole = ProtectError::NotMapped(AT + i * FRAME_SIZE);
+                            assert_eq!(done, Err(hole));
+                        }
+                        None => {
+                            assert_eq!(done, Ok(()));
+                            (i..i + n).for_each(|i| model.get_mut(&i).unwrap().1 = p);
+                        }
+                    }
+                }
+                PartOp::Unmap(c, i, n) if c < count => {
+                    let (pt, model) = &mut cells[c];
+                    let n = n.min(PAGES - i);
+                    let (at, len) = (AT + i * FRAME_SIZE, n * FRAME_SIZE);
+                    unmap(pt, &mut mem, &mut tlb, &mut frames, at, len).unwrap();
+                    model.retain(|&j, _| !(i..i + n).contains(&j));
+                }
+                PartOp::Write(c, i, n, v) if c < count => {
+                    let (pt, model) = &mut cells[c];
+                    for i in (i..PAGES).step_by(3).take(n as usize) {
+                        let at = AT + i * FRAME_SIZE;
+                        let done = pt.resolve_write(&mut mem, &mut frames, &mut tlb, at);
+                        let page = model.get_mut(&i).filter(|p| p.1 == 0);
+                        assert_eq!(done, Ok(page.is_some()), "{op:?}, page {i}");
+                        if let Some(page) = page {
+                            page.0 = v;
+                            let t = pt.translate(&mem, at).unwrap();
+                            assert!(t.flags.is_writable());
+                            assert!(!frames.is_shared(t.phys, PageSize::Small));
+                            mem.write_u64(t.phys, v);
+                        }
+                    }
+                }
+                PartOp::Fork(c) if c < count && count < 3 => {
+                    let child = cells[c].0.fork_lower_half(&mut mem, &mut frames).unwrap();
+                    let model = cells[c].1.clone();
+                    cells.push((child, model));
+                }
+                PartOp::End(c) if c < count && count > 1 => {
+                    destroy(cells.remove(c).0, &mut mem, &mut frames);
+                }
+                PartOp::NoLarge(none) => frames.no_large = none,
+                _ => {}
+            }
+            for (pt, model) in &cells {
+                for i in 0..PAGES {
+                    let at = AT + i * FRAME_SIZE;
+                    let found = pt.leaf_or_hole(&mem, false, at).ok().map(|(_, flags)| {
+                        let writes =
+                            flags.is_writable() || flags.contains(PageFlags::COPY_ON_WRITE);
+                        let p = match (writes, flags.is_executable()) {
+                            (true, false) => 0,
+                            (false, false) => 1,
+                            (false, true) => 2,
+                            _ => panic!("page {i} writable and executable after {op:?}"),
+                        };
+                        (mem.read_u64(pt.translate(&mem, at).unwrap().phys), p)
+                    });
+                    assert_eq!(found.as_ref(), model.get(&i), "page {i} after {op:?}");
+                }
+            }
+        }
+        for (pt, _) in cells {
+            destroy(pt, &mut mem, &mut frames);
+        }
+        assert_eq!(frames.outstanding(), 0);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn parts_of_large_pages_aarch64(ops in proptest::collection::vec(part_op(), 1..40)) {
+            parts_model::<Aarch64>(&ops);
+        }
+
+        #[test]
+        fn parts_of_large_pages_x86_64(ops in proptest::collection::vec(part_op(), 1..40)) {
+            parts_model::<X86_64>(&ops);
+        }
     }
 }
