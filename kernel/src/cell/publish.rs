@@ -251,6 +251,8 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     // Its old translations go before its old frames do.
     user::flush_user(live.cell.root, live.tag);
     live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+    #[cfg(feature = "ktest")]
+    held_by(crate::arch::cpu::index(), live.tag, live.cell.id);
     sharing(live.shares, || {
         space::destroy(old, &mut DirectMap, &mut KernelFrames)
     });

@@ -17,6 +17,8 @@ const WAIT: Duration = Duration::from_secs(60);
 /// Longest a transfer whose client is gone may take to fail once its turn
 /// comes: no time limit of its own.
 const GONE_WAIT: Duration = Duration::from_secs(1);
+/// How long free memory stays the same once it is all back.
+const STILL: Duration = Duration::from_millis(300);
 /// The ballast a saved cell fills, in MiB: far more than the network holds
 /// while the host reads nothing.
 const BALLAST_MIB: &str = "16";
@@ -112,6 +114,25 @@ fn free(vm: &mut Vm) -> Result<u64> {
         (Body::Stats(s), _) => Ok(s.memory_free),
         (other, _) => Err(format!("`stats` replied {other:?}")),
     }
+}
+
+/// [`free`] once nothing is about to come back: the connection of a
+/// transfer that ended keeps its 128 KiB of buffers until the host's last
+/// acknowledgement, moments after the reply.
+fn settled(vm: &mut Vm) -> Result<u64> {
+    let mut now = free(vm)?;
+    let (start, mut since) = (Instant::now(), Instant::now());
+    while since.elapsed() < STILL {
+        if start.elapsed() > WAIT {
+            return Err("free memory changes without end".into());
+        }
+        thread::sleep(STILL / 10);
+        let next = free(vm)?;
+        if next != now {
+            (now, since) = (next, Instant::now());
+        }
+    }
+    Ok(now)
 }
 
 /// Answered while a transfer waits for the host: `list`, and `kill` of a
@@ -226,7 +247,7 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     gone(vm, cell)?;
     for end in [End::ParentGone, End::ScopeGone, End::Cut] {
         let on = |e: String| format!("{end:?}: {e}");
-        let before = free(vm)?;
+        let before = settled(vm)?;
         let parent = ballast(vm, 0)?;
         let held = free(vm)?;
         let transfer = Transfer::new(vmm)?;
@@ -291,7 +312,7 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
         if matches!(end, End::Cut) {
             gone(vm, parent).map_err(on)?;
         }
-        let after = free(vm)?;
+        let after = settled(vm)?;
         if after != before {
             return Err(on(format!(
                 "{after} bytes free after the load, {before} before"

@@ -726,7 +726,7 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
-        if entries.contains_key(last) {
+        if self.named(dir, entries, last).is_some() {
             return Err(Error::Exists);
         }
         self.may_change(&[dir])?;

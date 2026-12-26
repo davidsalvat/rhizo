@@ -34,7 +34,7 @@
 ## 7. Later (optional)
 
 - [ ] 7.1 gVisor: `runsc checkpoint` and `restore` of the same agent (D15)
-- [ ] 7.2 A CPython variant of the agent where CPython is built (D15)
+- [x] 7.2 A CPython variant of the agent where CPython is built (D15)
 - [ ] 7.3 Parallel Firecracker restores, and a Rhizo VM with one vCPU per host core (D11, D15)
 - [x] 7.4 A Rhizo snapshot exported to a file, beside Firecracker's file (D15, D17)
   - As run: `compare` run 51923940109 on `5067891`; the file rows for

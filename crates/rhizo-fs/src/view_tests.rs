@@ -621,7 +621,10 @@ fn live_view_owner_sees_no_difference() {
     assert_eq!(owner.fstat(file).unwrap().unwrap().ino, now.ino);
     assert_eq!(owner.seek(file, 0, Whence::End), Ok(5));
     assert_eq!(read_all(&mut owner, b"/keep").unwrap(), b"K");
-    assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "keep", "work"]));
+    assert_eq!(
+        names(&mut owner, b"/"),
+        list(&[".", "..", "dev", "keep", "work"])
+    );
     owner.chdir(b"/").unwrap();
     assert_eq!(owner.getcwd(), b"/");
 }
@@ -1195,9 +1198,9 @@ proptest! {
                 Op::Base(from_root) => base = from_root.then_some(root),
             }
             prop_assert_eq!(read_all(&mut owner, b"/secret").unwrap(), b"S");
-            prop_assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "secret", "work"]));
+            prop_assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "dev", "secret", "work"]));
             prop_assert_eq!(read_all(&mut receiver, b"/mine").unwrap(), b"M");
-            prop_assert_eq!(names(&mut receiver, b"/"), list(&[".", "..", "mine", "v"]));
+            prop_assert_eq!(names(&mut receiver, b"/"), list(&[".", "..", "dev", "mine", "v"]));
             prop_assert_eq!(names(&mut owner, b"/work"), names(&mut receiver, b"/v"));
         }
     }
