@@ -519,8 +519,8 @@ fn resumes() {
     wake(&mut host, copy);
     adds(&mut host, copy, own);
     assert!(host.freeze(copy));
+    // Not woken: a template's copy starts with its sleep over.
     let second = host.spawn_from_template(copy, true, true).expect("a copy");
-    wake(&mut host, second);
     adds(&mut host, second, own);
     assert!(host.kill(second) && host.drop_template(copy));
     assert_eq!(modules(&host, agent), 1, "none went to their source");
