@@ -10,8 +10,6 @@
 //! has no call: the thread runs only what comes after it.
 //! `stale`: one maps a file over the same range again and again, and reads
 //! the last page each time, as the other thread always does.
-//! `files`: both read long parts of one file with one descriptor, and the
-//! first also at offsets of its own, and writes the file anew.
 #![no_std]
 #![no_main]
 
@@ -23,8 +21,6 @@ const MPROTECT: usize = if cfg!(target_arch = "x86_64") {
 } else {
     226
 };
-
-const LSEEK: usize = if cfg!(target_arch = "x86_64") { 8 } else { 62 };
 
 const LEN: usize = 8 << 20;
 const PART: usize = 2 << 20;
@@ -220,80 +216,6 @@ fn stale(at: usize, stack: usize) -> i32 {
     0
 }
 
-/// Writes at `at` what the 4 KiB pages of the file of `files` hold from
-/// number `from` on, or checks that it is there.
-fn pages(at: usize, len: usize, from: u64, write: bool) {
-    for i in (0..len).step_by(4096) {
-        let (page, n) = ((at + i) as *mut u64, from + (i / 4096) as u64);
-        // SAFETY: the calling thread's own buffer, mapped and aligned.
-        unsafe {
-            if write {
-                page.write_volatile(n);
-            }
-            check(page.read_volatile() == n, "torn");
-        }
-    }
-}
-
-/// Reads up to half the file at the offset of descriptor `fd` to `at`: from
-/// wherever the other thread left it, whole.
-fn read_on(fd: usize, at: usize) {
-    let n = syscall(nr::READ, [fd, at, LEN / 2, 0, 0, 0]);
-    check(n >= 0, "read");
-    if n == 0 {
-        let start = syscall(LSEEK, [fd, 0, 0, 0, 0, 0]);
-        check(start == 0, "lseek");
-        return;
-    }
-    // SAFETY: the kernel wrote a page there at least.
-    let first = unsafe { (at as *const u64).read_volatile() };
-    pages(at, n as usize, first, false);
-}
-
-/// The descriptor both threads of `files` read from.
-static SHARED: AtomicUsize = AtomicUsize::new(0);
-
-extern "C" fn file_reader(at: usize) -> usize {
-    loop {
-        read_on(SHARED.load(Ordering::Relaxed), at);
-    }
-}
-
-/// `files`, with room for half the file at `at`.
-fn files(at: usize, stack: usize) -> i32 {
-    let other = map(0, LEN / 2, 3, 0);
-    let shared = file(c"/file", &[]);
-    let own = syscall(
-        nr::OPENAT,
-        [-100isize as usize, c"/file".as_ptr() as usize, 2, 0, 0, 0],
-    );
-    check(own >= 0, "open");
-    let own = own as usize;
-    let write = || {
-        check(syscall(LSEEK, [own, 0, 0, 0, 0, 0]) == 0, "lseek");
-        for from in [0, LEN / 2] {
-            pages(at, LEN / 2, (from / 4096) as u64, true);
-            let n = syscall(nr::WRITE, [own, at, LEN / 2, 0, 0, 0]);
-            check(n == (LEN / 2) as isize, "write");
-        }
-    };
-    write();
-    SHARED.store(shared, Ordering::Relaxed);
-    check(
-        spawn_thread(file_reader, other, stack, 0, &TID) > 0,
-        "clone",
-    );
-    loop {
-        for from in [0, LEN / 4] {
-            let n = syscall(nr::PREAD64, [shared, at, LEN / 2, from, 0, 0]);
-            check(n == (LEN / 2) as isize, "pread");
-            pages(at, LEN / 2, (from / 4096) as u64, false);
-            read_on(shared, at);
-        }
-        write();
-    }
-}
-
 /// Whether the kernel can write at `at`.
 fn mapped(at: usize) -> bool {
     syscall(nr::CLOCK_GETTIME, [1, at, 0, 0, 0, 0]) == 0
@@ -306,10 +228,6 @@ fn main() -> i32 {
     let stack = core::ptr::addr_of_mut!(OTHER) as usize + STACK;
     if arg(1) == Some(b"stale") {
         return stale(at, stack);
-    }
-    if arg(1) == Some(b"files") {
-        map(at, LEN, 3, 0x10);
-        return files(at, stack);
     }
     if arg(1).is_some() {
         map(at, LEN, 3, 0x10);

@@ -17,6 +17,11 @@ const PLATFORM_INFO: u32 = 0xce;
 const MISC_FEATURES_ENABLES: u32 = 0x140;
 /// The general-protection exception, which `CPUID` raises under faulting.
 const GENERAL_PROTECTION: u8 = 13;
+const DEBUG: u8 = 1;
+
+/// Bus locks of cells trapped ([`UserFault::emulate`]).
+#[cfg(feature = "ktest")]
+pub static BUS_LOCKS: AtomicU64 = AtomicU64::new(0);
 /// `Registers::gpr` indices.
 const RAX: usize = 0;
 const RBX: usize = 1;
@@ -93,7 +98,7 @@ impl UserFault {
             .flatten()
     }
 
-    /// Whether the kernel answered the fault by emulating the instruction:
+    /// Whether the kernel answered the fault. By emulating the instruction:
     /// a `CPUID` (`0F A2`) of a cell whose profile hides features, which
     /// runs with CPUID faulting and so raises `#GP(0)` (design D3 of
     /// `add-cpu-profile`). The kernel runs `CPUID` for the cell's leaf and
@@ -101,6 +106,9 @@ impl UserFault {
     /// the instruction. `seen` gives what the profile shows, asked only for
     /// such a fault; `insn` reads the instruction at an address of the
     /// cell.
+    ///
+    /// Or a bus lock, whose instruction is done: the time of the trap, the
+    /// cell's own, is what it pays for it (change `trap-bus-locks`).
     pub fn emulate(
         &self,
         regs: &mut Registers,
@@ -112,7 +120,10 @@ impl UserFault {
             || info.error_code != 0
             || insn(info.rip).is_none_or(|w| w as u16 != 0xa20f)
         {
-            return false;
+            let bus_lock = info.vector == DEBUG && super::cpu::was_bus_lock();
+            #[cfg(feature = "ktest")]
+            BUS_LOCKS.fetch_add(bus_lock.into(), Ordering::Relaxed);
+            return bus_lock;
         }
         let (leaf, sub) = (regs.gpr[RAX] as u32, regs.gpr[RCX] as u32);
         let r = core::arch::x86_64::__cpuid_count(leaf, sub);

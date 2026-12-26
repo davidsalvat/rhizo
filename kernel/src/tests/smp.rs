@@ -32,12 +32,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
-    ktest_case!(a_cell_beside_long_prints_gets_its_turns),
     ktest_case!(a_cut_unmapping_is_whole_for_other_threads),
     ktest_case!(cut_mappings_are_whole_for_other_threads),
     ktest_case!(a_cut_call_goes_on_without_its_code),
     ktest_case!(a_cut_call_leaves_no_old_memory),
-    ktest_case!(cut_reads_and_writes_are_whole_for_other_threads),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -313,9 +311,22 @@ fn a_sleeping_cell_wakes_while_the_host_works() {
         let mut host = Host::new();
         // It looks for the file every millisecond.
         let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
-        let mut seen = false;
-        host.run_until(now() + 30_000_000_000, |h| {
-            if !h.boot_leaves_sleeper(own_timer) {
+        let (mut seen, mut own) = (false, false);
+        host.run_until(now() + 10_000_000_000, |h| {
+            // After a wait on its own timer the boot CPU runs the cell with
+            // the others asleep all along: no timer covers it then.
+            let held = core::mem::replace(&mut own, h.boot_leaves_sleeper(true));
+            if !(if own_timer {
+                own
+            } else {
+                held && h.boot_leaves_sleeper(false)
+            }) {
+                // Another CPU's timer may cover it time after time. Awake as
+                // it fires, this one takes the cell before that CPU is, and
+                // its own timer is next.
+                if let Some(at) = h.others_timer() {
+                    while now() < at {}
+                }
                 return false;
             }
             seen = true;
@@ -528,10 +539,6 @@ fn parsum(threads: &[u8], millions: &[u8]) -> (alloc::string::String, u32) {
 /// speed-up itself is measured by `cell.thread_scaling_pct`, not here: it
 /// depends on the host's spare cores.
 fn threads_of_a_cell_run_on_several_cpus_at_once() {
-    in_both_table_modes(threads_run_at_once);
-}
-
-fn threads_run_at_once() {
     run_expected("parsum");
     let (one, _) = parsum(b"1", b"24");
     let (four, peak) = parsum(b"4", b"24");
@@ -553,11 +560,9 @@ fn threads_run_at_once() {
 fn unmapped_page_is_gone_on_every_cpu() {
     run_expected("shootdown");
     let before = free_or_in_heap();
-    in_both_table_modes(|| {
-        for _ in 0..4 {
-            run_expected("shootdown");
-        }
-    });
+    for _ in 0..4 {
+        run_expected("shootdown");
+    }
     assert_eq!(free_or_in_heap(), before, "every frame returned");
 }
 
@@ -766,14 +771,14 @@ fn long_calls_and_the_host_that_waits() {
 /// behind a cut unmapping" and "A cell saved in the middle"). With one CPU
 /// the unmapping goes on before the other thread and the host come to run.
 fn a_cut_unmapping_is_whole_for_other_threads() {
-    in_both_table_modes(|| cut_calls_are_whole(&[], true));
+    cut_calls_are_whole(&[], true);
 }
 
 /// The same with `mmap`, `brk` and `mprotect`: a thread reads memory another
 /// maps anew over itself and changes the permissions of, and never meets a
 /// hole; new memory is whole and zero, also when the cell is saved half way.
 fn cut_mappings_are_whole_for_other_threads() {
-    in_both_table_modes(|| cut_calls_are_whole(&[b"over"], true));
+    cut_calls_are_whole(&[b"over"], true);
 }
 
 /// Code that makes a call maps other code over itself, which has none: the
@@ -789,26 +794,10 @@ fn a_cut_call_goes_on_without_its_code() {
 /// where a flush in the kernel reaches a cell's translations only while its
 /// tables are loaded.
 fn a_cut_call_leaves_no_old_memory() {
-    in_both_table_modes(|| cut_calls_are_whole(&[b"stale"], false));
-}
-
-/// The same with a file: two threads read 4 MiB at a time from one
-/// descriptor, each a part of the file without a gap, while they read at
-/// offsets of their own and write the file anew (spec `scheduling`, "Two
-/// threads read on one descriptor").
-fn cut_reads_and_writes_are_whole_for_other_threads() {
-    cut_calls_are_whole(&[b"files"], true);
-}
-
-/// `f` with KPTI off and on, where there is a choice: without it a flush in
-/// the kernel reaches a cell's translations only on some CPUs' tables.
-fn in_both_table_modes(f: impl Fn()) {
-    if cfg!(target_arch = "x86_64") {
-        arch::user::set_kpti(false);
-        f();
-        arch::user::set_kpti(true);
+    for kpti in [false, true] {
+        crate::arch::user::set_kpti(kpti);
+        cut_calls_are_whole(&[b"stale"], false);
     }
-    f();
 }
 
 /// Runs `torn` with `args` while the host asks for it, until its calls were
@@ -848,32 +837,6 @@ fn fill(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>
         "longcall",
         &[b"fill", args[0].as_bytes(), args[1].as_bytes()],
     );
-    let turns = turns_until_it_ends(host, id, beside);
-    let (_, output) = ended(host, id);
-    (output.trim().parse().expect("nanoseconds"), turns)
-}
-
-/// Runs `longcall print` with `n` calls that write `len` bytes to the
-/// console, which nobody keeps, and returns how long one took and the turns
-/// `beside` got meanwhile.
-fn print(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>) -> (u64, u64) {
-    let args = [len, n].map(|n| alloc::format!("{n}"));
-    let image = crate::cell::test_image("longcall");
-    let argv: [&[u8]; 4] = [
-        b"longcall",
-        b"print",
-        args[0].as_bytes(),
-        args[1].as_bytes(),
-    ];
-    let start = now_ns();
-    let id = host.spawn(image, &argv, false, false).expect("spawned");
-    let turns = turns_until_it_ends(host, id, beside);
-    ((now_ns() - start) / n, turns)
-}
-
-/// Runs `host` until cell `id` ends well, and returns the turns `beside` got
-/// meanwhile.
-fn turns_until_it_ends(host: &mut Host, id: u32, beside: Option<&crate::cell::Watched>) -> u64 {
     let (mut seen, mut moved, mut turns) = (0, false, 0);
     host.run(|h| {
         if let Some(watched) = beside {
@@ -886,7 +849,7 @@ fn turns_until_it_ends(host: &mut Host, id: u32, beside: Option<&crate::cell::Wa
     });
     let (ending, output) = ended(host, id);
     assert_eq!(ending, Ending::Exit(0), "{output}");
-    turns
+    (output.trim().parse().expect("nanoseconds"), turns)
 }
 
 /// A cell that computes gets its turns beside one that makes calls of six
@@ -895,29 +858,20 @@ fn turns_until_it_ends(host: &mut Host, id: u32, beside: Option<&crate::cell::Wa
 /// `scheduling`, "Other cells on one CPU"). The calls are sized by what one
 /// takes on this machine, alone. With several CPUs each has its own.
 fn a_cell_beside_long_calls_gets_its_turns() {
-    turns_beside(fill);
-}
-
-/// The same beside a cell that prints a long list of buffers with one call.
-fn a_cell_beside_long_prints_gets_its_turns() {
-    turns_beside(print);
-}
-
-fn turns_beside(calls: fn(&mut Host, u64, u64, Option<&crate::cell::Watched>) -> (u64, u64)) {
     const PROBE: u64 = 2 << 20;
     const CALLS: u64 = 8;
     if crate::smp::count() > 1 {
         return;
     }
     let mut host = Host::new();
-    let (ns, _) = calls(&mut host, PROBE, 5, None);
+    let (ns, _) = fill(&mut host, PROBE, 5, None);
     let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, 32 << 20) & !0xffff;
     let (other, watched) = watched_progress(&mut host);
     // In turns, so that a machine that slows down does so for both.
     let (mut long, mut short) = (0, 0);
     for _ in 0..CALLS / 2 {
-        long += calls(&mut host, len, 2, Some(&watched)).1;
-        short += calls(&mut host, len / 16, 2 * 16, Some(&watched)).1;
+        long += fill(&mut host, len, 2, Some(&watched)).1;
+        short += fill(&mut host, len / 16, 2 * 16, Some(&watched)).1;
     }
     let turns = alloc::format!("{long} turns beside long calls, {short} beside short ones");
     arch::console::BootConsole

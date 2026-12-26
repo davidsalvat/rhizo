@@ -24,8 +24,7 @@ Each task is one pull request, after `add-signals` is merged.
 
 ## 3. Console writes
 
-- [x] 3.1 (Done as 3.1 of `bound-long-calls`, which gives the CPU up only when
-  it is wanted.) Console writes give up the CPU every 64 KiB (D3), and go
+- [ ] 3.1 Console writes give up the CPU every 64 KiB (D3), and go
   on from `done` in `files::write` as 2.1's do: a cell printing
   one 16 KiB buffer 1,024 times with `writev` next to a cell that runs a slice at
   its normal pace. Verify: it fails on main, the output is whole, and the

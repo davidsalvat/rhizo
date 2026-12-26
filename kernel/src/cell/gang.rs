@@ -192,7 +192,7 @@ impl GangCell {
         self.live.cpus |= 1 << cpu;
         self.live.cell.ran = true;
         if self.live.cell.threads.open == tid {
-            // As in `run_slice`: the kernel goes on with its cut call.
+            // As in `run_slice`: the kernel goes on with its cut memory call.
             let live = &mut *self.live;
             live.abi.go_on(&mut live.cell);
             *regs = *live.cell.regs();
@@ -397,6 +397,11 @@ impl GangCell {
                 *regs = *live.cell.regs();
                 return After::Switch(Some(tid));
             }
+        }
+        live.cell.threads.make_current(tid);
+        live.cell.threads.current_mut().regs = *regs;
+        if last_try(live, &pt, Some((gang, cpu)), fault) {
+            return After::Resume;
         }
         let mut services = KernelServices {
             capture: live.output.as_mut(),

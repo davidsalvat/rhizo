@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3]
+        n: [1, 2, 3, 4]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -52,18 +52,11 @@ jobs:
       - name: One test
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          sudo python3 probe-cpu.py; sudo sysctl kernel | grep -i mitigate | sed 's/^/RESULT /'
-          sed -i '/^\[profile.dev.package.rhizo-kernel\]/,/^opt-level/s/^opt-level = 1/opt-level = 3/' Cargo.toml
-          printf '\n[profile.dev]\nopt-level = 3\nlto = "fat"\ncodegen-units = 1\npanic = "abort"\ndebug = false\ndebug-assertions = false\noverflow-checks = false\n' >> Cargo.toml
-          run() { RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $1 --vmm qemu-q35 > log.txt 2>&1; r=$?
-            echo "RESULT $2 $1: exit $r"; grep -a 'PANIC\|COUNTS\|MiB pend\|PROBE\|^error\|test result' log.txt | sed "s/^/RESULT $2 $1: /"; }
-          for v in plain trap slow plain; do
-            git checkout -q HEAD -- kernel crates cells xtask
-            python3 probe-split.py "$PWD" $v; run ktest-smp $v
-          done
-          for v in old new; do
-            git checkout -q HEAD -- kernel crates cells xtask
-            python3 probe-only.py "$PWD" quotas:pages_given_up,smp:cut_reads,smp:a_cut_unmapping,smp:cut_mappings,smp:unmapped_page,smp:several_cpus_at_once $v; run ktest $v; run ktest-smp $v
+          grep -m1 'model name' /proc/cpuinfo | sed 's/^/RESULT /'
+          python3 probe-pick.py "$PWD" signals:a_step_of_any,signals:a_step_stays
+          for n in ktest ktest-smp ktest ktest-smp; do
+            RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $n --vmm qemu-q35 > log.txt 2>&1; r=$?
+            echo "RESULT $n: exit $r"; grep -a 'PANIC\|^error\|test result\|actual' log.txt | sed "s/^/RESULT $n: /"
           done
         shell: bash {0}
   report:

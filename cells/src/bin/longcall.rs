@@ -4,14 +4,10 @@
 //! `<kind> <first> <shortest>`, in nanoseconds.
 //! `fill <bytes> <n>` makes `n` calls of `getrandom` instead and prints how
 //! long the shortest took; `copied` one, to be copied in the middle.
-//! `print <bytes> <n>` makes `n` calls of `writev` to the console, each of
-//! 1,024 times one buffer. `pending <MiB>` maps that much in small pages,
-//! prints, sleeps, unmaps 32 of them one by one and then all but the last
-//! 2 MiB, and prints how long the shortest of the 32 calls took.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, now_ns, nr, print, sleep_ns, syscall};
+use rhizo_cells::{arg, check, now_ns, nr, print, syscall};
 
 #[cfg(target_arch = "aarch64")]
 mod call {
@@ -274,47 +270,8 @@ fn copied() {
     }
 }
 
-/// `print`.
-fn print_long(len: usize, n: usize) {
-    let buf = map(0, len / 1024, READ_WRITE, 0);
-    let entries = [[buf, len / 1024]; 1024];
-    for _ in 0..n {
-        let (r, _) = timed(call::WRITEV, [1, entries.as_ptr() as usize, 1024, 0, 0, 0]);
-        check(r == len / 1024 * 1024, "all of it");
-    }
-}
-
-/// `pending`.
-fn pending(len: usize) {
-    const PAGE: usize = 4096;
-    let at = map(0, len + 2 * STEP, 0, 0).next_multiple_of(2 * STEP);
-    for i in (0..len).step_by(STEP) {
-        map(at + i, STEP, READ_WRITE, FIXED);
-    }
-    for i in (0..len).step_by(PAGE) {
-        // SAFETY: mapped above, and nothing else is there.
-        unsafe { ((at + i) as *mut u8).write_volatile(1) };
-    }
-    print(b"mapped\n");
-    sleep_ns(200_000_000);
-    let calls = (0..32).map(|i| timed(nr::MUNMAP, [at + i * PAGE, PAGE, 0, 0, 0, 0]).1);
-    number(calls.min().unwrap_or(0));
-    print(b"\n");
-    ok(nr::MUNMAP, [at, len - 2 * STEP, 0, 0, 0, 0]);
-    print(b"unmapped\n");
-    sleep_ns(u64::MAX / 2);
-}
-
 fn main() -> i32 {
     let kind = arg(1).unwrap_or_default();
-    if kind == b"print" {
-        print_long(count(2), count(3));
-        return 0;
-    }
-    if kind == b"pending" {
-        pending(count(2) << 20);
-        return 0;
-    }
     if kind == b"copied" {
         copied();
         return 0;

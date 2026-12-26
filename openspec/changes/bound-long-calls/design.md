@@ -119,8 +119,7 @@ the host asks.
 | Work | Piece | Most instructions in it |
 |---|---|---|
 | `getrandom` | 16 KiB | 0.43 M |
-| `read`, `write`, `readv`, `writev` on files | 64 KiB, or 1,024 entries | 1.1 M |
-| console | 4 KiB | not counted: the device's time |
+| `read`, `write`, `readv`, `writev`, console | 64 KiB, or 1,024 entries | 1.1 M |
 | memory calls | up to the next 2 MiB boundary | 1.5 M (a file's first `mmap`) |
 | freeing a file's blocks (D5) | 512 blocks | 0.1 M |
 
@@ -163,18 +162,12 @@ result. The rule becomes:
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
 
-A count alone does not tell a call that was cut from one that waited, which
-a signal ends. So a call that counts bytes is marked when it is cut:
-`Wait::Cut`, a state of a thread that can run. The mark goes when the thread
-enters the kernel. A fault before that (its code page is gone) ends the call
-with its count.
-
 **Snapshots: no new format version.** Bits 29 to 31 never leave memory.
 When a cell is suspended between two pieces:
 
 | Call | In the snapshot | Why it is right |
 |---|---|---|
-| `read`, `write` and the like | the count | The thread goes on from it, as after a volume's wait (D6). With threads beside it, one cut at its descriptor's own offset is saved as a thread that computes, with its count: the others wait for its end after the load too |
+| `read`, `write` and the like | the count | A runnable thread with a count goes on from it, as after a volume's wait |
 | `getrandom` | nothing: made again from its start | the bytes are random either way |
 | memory calls | nothing: made again from its start | see below |
 
@@ -288,26 +281,7 @@ While such a call is cut:
 
 The mark is the thread's identifier, in the cell's threads. A copy has it
 too, as its tables are as far. In a snapshot it is gone with the progress
-(D2), and set again for a `read` or `write` with its count.
-
-The kernel goes on with a `read` or `write` at the own offset itself, as with
-a memory call. If that call comes to wait for a disk, the mark is gone and
-the others go on, as they do today.
-
-**A limit: other writers' bytes between two pieces.** Linux keeps one `write`
-to a file whole against another. Here a `write` of more than 64 KiB (a print
-of more than 4 KiB) that is cut keeps out only calls that wait for its end:
-
-| Writers of the same bytes, or of the same end of the file | Can they mix? |
-|---|---|
-| Two threads of a cell in `write` or `writev`, on one descriptor or two, `O_APPEND` or not | No: the second waits. Yes once the first waits for a disk half way, as before this change |
-| `pwrite64` beside any of them | Yes |
-| Two prints | Yes |
-| Two cells on a shared volume | Yes: the mark is of one cell |
-
-No byte is lost or written twice, and an append goes on at the end the file has
-by then. Processes that share files will be cells of their own, so the last row
-will hold for their logs too: an open question of `add-cell-processes`.
+(D2).
 
 This is looked at where a cell has several threads and takes its lock
 already, and at each turn of a cell. It comes with the memory calls
@@ -322,12 +296,8 @@ already, and at each turn of a cell. It comes with the memory calls
   first: 4 ms at most.
 - **Pages still in the snapshot.** `munmap` looks at every one of them on
   each call, whatever its length. They are sorted by address, so it looks
-  only at those of its range (task 2.1). In a cell with a memory limit
-  a page is marked when the limit counts its frames, and an unmapping takes
-  off those of its range that have the mark. A page table is taken off with
-  the last 2 MiB of its pages if one call drops them all. One that several
-  calls empty stays counted until the last page is restored or dropped: at most one
-  frame in 512, and never too few.
+  only at those of its range (task 2.1). In a cell with a memory limit it
+  still counts all that are left, to know what they will take: task 2.2.
 
 ## D6. A descriptor closed or replaced under a call
 
@@ -378,11 +348,6 @@ come first. Pending means waiting, or woken and not yet back in its call.
   its call may rightly mean the new file. So a wake marks the thread, and
   its next entry to the kernel clears the mark. Only cells with several
   threads mark or clear.
-- **A call cut between two pieces** (`pread64`, `pwrite64`, the console) can
-  run and was never woken. Its mark is `Wait::Cut` (D2), and a close ends it
-  as a woken one. With `O_SYNC` its bytes are made durable at each cut, as before
-  a wait. One at the descriptor's own offset cannot meet a close: the others
-  wait for its end.
 - **In a snapshot** a marked thread is saved as one that waits on descriptors,
   with the deadline it had. The format has that wait already, and a cell new
   to the scheduler makes all such calls again. A thread waiting for a disk

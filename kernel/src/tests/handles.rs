@@ -63,6 +63,7 @@ fn decode(bytes: &[u8]) -> (String, Vec<Message>) {
 fn cell_handles() {
     message_through_the_inbox();
     observe_and_input();
+    input_reaches_a_busy_cell();
     revoked_handles_refuse();
     control_handles();
     promotion_keeps_exposure();
@@ -143,6 +144,22 @@ fn observe_and_input() {
         "then how it ended: {messages:?}"
     );
     assert!(host.tree().is_empty());
+}
+
+/// A cell that never waits gets its input too, also when it runs as the
+/// input is sent.
+fn input_reaches_a_busy_cell() {
+    let mut host = Host::new();
+    let mut files = no_files();
+    files.host_input().expect("standard input");
+    let agent = handles(&mut host, files, &[b"busy"]);
+    host.run(|h| h.output(agent).is_some_and(|o| o == b"busy\n"));
+    let writer = handles(&mut host, no_files(), &[b"input", b"agent", b"hello"]);
+    host.grant(Actor::Host, writer, agent, Rights::INPUT, b"agent")
+        .expect("input right");
+    host.run(|_| false);
+    assert_eq!(output(&host, writer), "sent\n");
+    assert_eq!(output(&host, agent), "busy\necho hello\n", "input arrived");
 }
 
 /// Spec `cell-hierarchy`, revocation: what was opened through a revoked

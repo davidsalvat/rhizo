@@ -7,7 +7,6 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
-    ktest_case!(pages_given_up_in_the_snapshot_stop_counting),
     ktest_case!(a_copy_starts_with_no_cpu_time_used),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
@@ -27,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
     ktest_case!(refused_forks_do_not_clear_what_a_cell_copied),
+    ktest_case!(an_end_for_want_of_memory_says_who_refused),
     ktest_case!(a_cell_forked_often_goes_on),
     ktest_case!(giving_back_what_others_hold_gives_nothing),
     ktest_case!(copies_given_back_do_not_count),
@@ -314,50 +314,6 @@ fn quota_refuses_the_hog(args: &[&[u8]]) {
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
     drop(host);
-    assert_eq!(memory_balance(), before, "every frame came back");
-}
-
-/// A cell with a memory limit that unmaps memory still in its snapshot gives
-/// up what the limit counted for it, and no more; the time of a one-page
-/// call is printed (design D5 of `bound-long-calls`).
-fn pages_given_up_in_the_snapshot_stop_counting() {
-    const MIB: u64 = 1 << 20;
-    const PAGES: u64 = MIB / FRAME_SIZE;
-    let before = memory_balance();
-    for size in [4, 32] {
-        let mut host = Host::new();
-        host.look_every(Some(1_000_000));
-        let arg = alloc::format!("{size}");
-        let id = spawn(&mut host, "longcall", &[b"pending", arg.as_bytes()]);
-        let quota = Quota {
-            memory: 64 * MIB,
-            ..Quota::NONE
-        };
-        assert!(host.set_quota(id, quota));
-        host.run(|h| h.output(id) == Some(b"mapped\n"));
-        let all = host.counted_frames(id).expect("live");
-        assert!(all > size * PAGES, "{all}");
-        let snapshot = host.suspend(id).expect("live");
-        let id = host
-            .resume(snapshot, Resume::Lazy, true, false)
-            .expect("resumed");
-        assert!(host.pending_pages(id).expect("live") as u64 > size * PAGES);
-        let counted = host.counted_frames(id).expect("live");
-        assert!(counted.abs_diff(all) <= 16, "{counted} of {all}");
-        host.run(|h| h.output(id).is_some_and(|o| o.ends_with(b"unmapped\n")));
-        let gone = counted - host.counted_frames(id).expect("live");
-        let small = (size - 2) * PAGES;
-        // Their page tables too; what the cell touched since came back.
-        assert!(
-            gone >= small && gone <= small + size / 2 + 4,
-            "{gone} for {small}"
-        );
-        let text = alloc::string::String::from_utf8_lossy(host.output(id).expect("live"))
-            .replace('\n', " ");
-        arch::console::BootConsole
-            .write_bytes(alloc::format!("{size} MiB pending, one page: {text}\n").as_bytes());
-        assert!(host.kill(id));
-    }
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
@@ -852,6 +808,57 @@ fn refused_forks_do_not_clear_what_a_cell_copied() {
     host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"wrote\n")));
     assert_eq!(ended(&host, id).0, Ending::Fault);
     assert!(host.finished(copy).is_none(), "it copied little");
+}
+
+/// The host learns whether a cell ended at a page the rule refused it, or
+/// one there was no memory for, and what it copied (design D6 of
+/// `finite-default-limits`): the copy of a cell of 60 % of the memory writes
+/// all of it. A cell that ends at an address it does not have ended for
+/// neither, however little is left.
+/// One whose stack grows past its own limit ended for that.
+fn an_end_for_want_of_memory_says_who_refused() {
+    use memory::Refused;
+    for by in [Refused::Rule, Refused::Full] {
+        let _rule = (by == Refused::Rule).then(LeaveFree::on);
+        let mut host = Host::new();
+        let free = free_for_cells() >> 20;
+        let all = even_mib(free, 600);
+        let args: [&[u8]; 3] = [b"shares", all.as_bytes(), all.as_bytes()];
+        let id = spawn(&mut host, "hog", &args);
+        host.run(|h| h.output(id) == Some(b"filled\n"));
+        let copy = host.fork(id, 1).expect("forked")[0];
+        assert!(host.write_file(copy, b"/go", b""));
+        host.run(|h| h.finished(copy).is_some());
+        assert_eq!(ended(&host, copy).0, Ending::Fault);
+        let short = host.finished(copy).and_then(|f| f.short);
+        let short = short.expect("why it got no page");
+        assert_eq!(short.by, by, "{short:?}");
+        let copied = u64::from(short.copied);
+        // Of the 40 % left, about three quarters by the rule.
+        let least = if by == Refused::Rule { 250 } else { 300 };
+        assert!(copied * 1000 >= free * least, "{copied} MiB of {free}");
+        let left = free - all.parse::<u64>().expect("MiB");
+        assert!(copied <= left, "{copied} MiB of {left}");
+        let wild = spawn(&mut host, "fault_null", &[]);
+        host.run(|h| h.finished(wild).is_some());
+        assert_eq!(ended(&host, wild).0, Ending::Fault);
+        assert!(host.finished(wild).is_some_and(|f| f.short.is_none()));
+    }
+    // At its own limit, once its stack grows past it.
+    let mut host = Host::new();
+    let id = spawn(&mut host, "deep", &[]);
+    host.run_to_pause(id, b"deep", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
+    let memory = host.charged_frames(id).expect("live") * FRAME_SIZE;
+    let quota = Quota {
+        memory: memory.next_multiple_of(1 << 18),
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id).0, Ending::Fault);
+    let short = host.finished(id).and_then(|f| f.short);
+    assert_eq!(short.map(|s| s.by), Some(Refused::Limit));
 }
 
 /// A cell the host forks 400 times, each copy killed, writes its stack after

@@ -462,18 +462,6 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
 /// The result of a call on a descriptor closed under it.
 const EBADF: u64 = -9i64 as u64;
 
-/// What the words of a thread depend on in its cell.
-#[derive(Clone, Copy)]
-struct Around {
-    machine: Machine,
-    /// It has no other thread.
-    alone: bool,
-    /// It has signal state.
-    signaled: bool,
-    /// The thread whose call is open, 0 for none.
-    open: u32,
-}
-
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again. A
@@ -483,22 +471,16 @@ struct Around {
 /// which may replace the descriptor meanwhile, or signal state, as a signal
 /// may end the call, waits on descriptors in the format: whoever restores
 /// it has it make the call again (design D6 of `bound-long-calls`). A call a
-/// sibling ended already is over in it. One cut between two pieces waits the
-/// same way, but for one at its descriptor's own offset, for whose end its
-/// siblings wait (`open`): it is saved as one that computes, with its count.
+/// sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
-    around: Around,
+    machine: Machine,
+    alone: bool,
+    signaled: bool,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
-    let Around {
-        machine,
-        alone,
-        signaled,
-        open,
-    } = around;
     let left = |until: u64| until.saturating_sub(now).max(1);
     let over = matches!(t.wait, Wait::Closed).then_some(match t.done {
         0 => EBADF,
@@ -510,10 +492,7 @@ fn thread_words<'t>(
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
         Wait::Again if !alone || signaled => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Answered if !alone => (3, 0, 0, NO_DEADLINE),
-        Wait::Cut if !alone && t.tid != open => (3, 0, 0, NO_DEADLINE),
-        Wait::Ready | Wait::Again | Wait::Answered | Wait::Cut => {
-            (0, 0, 0, kept.map_or(NO_DEADLINE, left))
-        }
+        Wait::Ready | Wait::Again | Wait::Answered => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
@@ -728,16 +707,12 @@ impl Snapshot {
             cell.quota.files as u64 | (cell.quota.sockets as u64) << 32,
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
-        let around = Around {
-            machine,
-            alone: cell.threads.len() == 1,
-            signaled: cell.signals.is_some(),
-            open: cell.threads.open,
-        };
+        let alone = cell.threads.len() == 1;
+        let signaled = cell.signals.is_some();
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, around, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, signaled, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -1549,11 +1524,8 @@ impl Snapshot {
         };
         let next_tid = u64_at(&self.bytes, HEADER + 24) as u32;
         // Validated by `from_bytes` or written by `capture`: never empty.
-        let mut threads =
-            Threads::from_parts((0..self.thread_count()).map(thread).collect(), next_tid)
-                .unwrap_or_else(|| Threads::new(Thread::new(1, Registers::default())));
-        threads.reopen();
-        threads
+        Threads::from_parts((0..self.thread_count()).map(thread).collect(), next_tid)
+            .unwrap_or_else(|| Threads::new(Thread::new(1, Registers::default())))
     }
 
     /// The deadlines of the calls on descriptors the threads make again
