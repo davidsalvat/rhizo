@@ -14,8 +14,8 @@ the-server` (#686) is merged: both change `serve.rs`.
 
 ## 2. The host
 
-- [ ] 2.1 `Watches`: identifiers skip those in use; `connect` and `bytes` of clients refused, scoped or not. Verify with host tests, one that wraps the counter over an open connection
-- [ ] 2.2 `cli/src/publish.rs` (D2, D3, D5): listen, windows, limits, resets. Verify with host tests against a fake kernel: a busy port starts no cell; a client that goes before naming a cell; a client that reads nothing holds 256 KiB and stops no other; a link lost inside a frame resets
+- [x] 2.1 `Watches`: identifiers skip those in use; `connect` and `bytes` of clients refused, scoped or not. Verify with host tests, one that wraps the counter over an open connection
+- [x] 2.2 `cli/src/publish.rs` (D2, D3, D5): listen, windows, limits, resets. Verify with host tests against a fake kernel: a busy port starts no cell; a client that goes before naming a cell; a client that reads nothing holds 256 KiB and stops no other; a link lost inside a frame resets
 - [ ] 2.3 `--publish` and `--publish-beyond-this-host` on `run` and `load`, `ps`, the help, the message under WSL and the audit records (D2, D3, D8). Verify with host tests of the arguments, the refusals and the message for a given kernel release, and the `control` step: a page fetched through the port on QEMU and Firecracker, and the refusal without vsock
 
 ## 3. Figures and documents

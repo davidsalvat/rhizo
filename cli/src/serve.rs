@@ -13,6 +13,7 @@
 use crate::args::Up;
 use crate::audit::Log;
 use crate::peer::Peer;
+use crate::publish::Ports;
 use crate::state::{Dir, Info};
 use crate::watch::{Chunk, Client, Out, Watches};
 use rhizo_control::{Decoder, Error, Item, Message, PREVIOUS, VERSION};
@@ -32,7 +33,8 @@ use xtask::vmm::Vmm;
 /// The clients and the routes of their requests (design D2 and D3 of
 /// `end-watches`).
 struct Relay {
-    watches: Mutex<Watches>,
+    watches: Arc<Mutex<Watches>>,
+    ports: Arc<Ports>,
     clients: Mutex<HashMap<Client, Arc<Peer>>>,
     next: AtomicU64,
     kernel: Writer,
@@ -82,11 +84,12 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     let _ = console.write_all(&std::mem::take(&mut vm.console));
     // The deny floor, before any client can start a cell (design D7 of
     // `add-cell-hierarchy`).
-    let floor = up.floor.floor(vmm, &crate::floor::own_addresses()?)?;
-    let floor = match vm.call(&floor.request())?.0 {
-        Message::Done { .. } => Some(floor),
+    let mut own = crate::floor::own_addresses()?;
+    let floor = up.floor.floor(vmm, &own)?;
+    match vm.call(&floor.request())?.0 {
+        Message::Done { .. } => {}
         other => return Err(format!("the kernel refused the deny floor: {other:?}")),
-    };
+    }
     let boot = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -113,13 +116,16 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         cpus: up.cpus,
         boot_ms,
         protocol: Some(vm.protocol),
-        floor,
+        floor: Some(floor.clone()),
         unseen,
         pinned: up.pin,
         production: up.production,
     }
     .write(dir)?;
-    let relay = Relay::new(vm.writer());
+    own.extend(xtask::hostnet::host_address(vmm).parse::<std::net::Ipv4Addr>());
+    let relay = Relay::new(vm.writer(), |kernel, watches| {
+        Ports::new(kernel, watches, crate::audit::dir(&dir.0), floor, own)
+    });
     {
         let relay = Arc::clone(&relay);
         thread::spawn(move || {
@@ -144,10 +150,13 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
             }
             // Identifier 0: the kernel's own (an audit record).
             Some(Event::Frame(frame)) if frame.id == 0 => {
-                if let Ok(Message::Audit(record)) = Message::decode(&frame)
-                    && let Err(e) = audit.append(&record)
-                {
-                    let _ = writeln!(console, "[rhizo] audit record {}: {e}", record.seq);
+                if let Ok(Message::Audit(record)) = Message::decode(&frame) {
+                    if let Err(e) = audit.append(&record) {
+                        let _ = writeln!(console, "[rhizo] audit record {}: {e}", record.seq);
+                    }
+                    if let Some(cell) = crate::publish::ended(&record) {
+                        relay.ports.ended(cell);
+                    }
                 }
             }
             Some(Event::Frame(frame)) => relay.back(&frame),
@@ -183,7 +192,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Relay {
-    fn new(kernel: Writer) -> Arc<Self> {
+    fn new(
+        kernel: Writer,
+        ports: impl FnOnce(Writer, Arc<Mutex<Watches>>) -> Arc<Ports>,
+    ) -> Arc<Self> {
         let (own, frames) = channel::<Vec<u8>>();
         let to = kernel.clone();
         thread::spawn(move || {
@@ -192,8 +204,10 @@ impl Relay {
                 let _ = to.send(&bytes);
             }
         });
+        let watches = Arc::new(Mutex::new(Watches::new()));
         Arc::new(Relay {
-            watches: Mutex::new(Watches::new()),
+            ports: ports(kernel.clone(), Arc::clone(&watches)),
+            watches,
             clients: Mutex::default(),
             next: AtomicU64::new(1),
             kernel,
@@ -205,6 +219,7 @@ impl Relay {
     /// error, and later ones too until [`back_on`](Self::back_on).
     fn lost(&self) {
         self.kernel.close();
+        self.ports.lost();
         let out = lock(&self.watches).lost();
         self.run(out);
     }
@@ -216,8 +231,12 @@ impl Relay {
         self.run(out);
     }
 
-    /// Sends a kernel frame back to the client whose request it answers.
+    /// Sends a kernel frame back to the client whose request it answers, or
+    /// to the connection to a published port it is of.
     fn back(&self, frame: &rhizo_control::Frame) {
+        if self.ports.take(frame) {
+            return;
+        }
         let out = lock(&self.watches).kernel(frame);
         self.run(out);
     }
@@ -225,6 +244,9 @@ impl Relay {
     /// The kernel's reply to request `id` could not be read: its client gets
     /// the error, so that it does not wait for one.
     fn unreadable(&self, id: u32, error: Error) {
+        if self.ports.unreadable(id) {
+            return;
+        }
         let out = lock(&self.watches).failed(id, error, "unreadable reply");
         self.run(out);
     }
@@ -269,6 +291,7 @@ impl Relay {
             }
             out
         };
+        self.ports.gone(c);
         self.run(out);
     }
 
@@ -276,6 +299,9 @@ impl Relay {
     /// the writer held: it goes over the connection it was entered for, or
     /// over none.
     fn request(&self, c: Client, frame: &rhizo_control::Frame) -> Vec<Out> {
+        if let Some(reply) = self.ports.request(c, frame) {
+            return vec![Out::Client(c, reply)];
+        }
         self.kernel.with(|send| {
             let request = lock(&self.watches).request(c, frame);
             match request {
@@ -329,6 +355,7 @@ mod tests {
     use super::*;
     use crate::peer::{QUEUED, lost};
     use rhizo_control::{Body, Frame, HEADER_LEN, Request, State};
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -352,10 +379,15 @@ mod tests {
     const SOON: Duration = Duration::from_secs(20);
     const CELL: u32 = 5;
 
+    fn no_ports(kernel: Writer, watches: Arc<Mutex<Watches>>) -> Arc<Ports> {
+        let none = Default::default();
+        Ports::new(kernel, watches, PathBuf::new(), none, Vec::new())
+    }
+
     fn relay() -> (Arc<Relay>, Receiver<Frame>) {
         let (tx, requests) = channel();
         let kernel = Writer::new(Box::new(Kernel(tx, Decoder::new())));
-        (Relay::new(kernel), requests)
+        (Relay::new(kernel, no_ports), requests)
     }
 
     /// A client that sent `request`, and the relay's identifier for it.
@@ -614,7 +646,7 @@ mod tests {
         let (tx, requests) = channel();
         let gate = Arc::new((AtomicBool::new(false), Mutex::new(())));
         let link = Stuck(Kernel(tx, Decoder::new()), Arc::clone(&gate));
-        let relay = Relay::new(Writer::new(Box::new(link)));
+        let relay = Relay::new(Writer::new(Box::new(link)), no_ports);
         let (_watcher, watch) = attach(&relay, &requests);
         let (mut waits, list) = ask(&relay, &requests, &Request::List);
         let stop = lock(&gate.1);

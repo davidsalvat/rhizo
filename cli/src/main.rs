@@ -25,6 +25,7 @@ mod peer;
 mod pin;
 mod private;
 mod proxy;
+mod publish;
 mod review;
 mod scope;
 mod screen;

@@ -101,7 +101,8 @@ and no cell was made. If the client goes before it named a cell, the port
 closes. Until the cell is named the server accepts nothing on it.
 
 These requests never reach the kernel: the relay answers them, as it already
-refuses `unwatch`. The relay also refuses `connect` and `bytes` from every
+refuses `unwatch`. They are two kinds of frame of `rhizo`'s own (`listen` and
+`name`, in `cli/src/publish.rs`) and no part of the control protocol. The relay also refuses `connect` and `bytes` from every
 client, so that no client can write into another's connection. `rhizo scope`
 sends what its clients ask inside `scoped`, where the relay refuses all of
 them: a scoped client opens no port of the host. The audit log gets a record
@@ -232,6 +233,12 @@ neither side can tell. So the kernel resets every published connection when
 the host's connection changes, and the server resets every client: a reset,
 never an ordinary end, or a half request would be taken for a whole one.
 Nothing is sent again.
+
+**How the server learns of an end.** From the kernel's audit record, which
+every end of a cell leaves. If a lost link took that record, the port closes
+at the next client, whose `connect` finds no such cell; while the kernel still
+keeps the ended cell's row it says "not running", as for a suspended one, and
+the port stays, refusing.
 
 **A mark on the cell.** A cell that used the card may hold a secret, so its
 template is published for other domains only with `--attest`. A cell gets the
