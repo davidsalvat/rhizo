@@ -1138,7 +1138,8 @@ fn measure_cells(
             (Vec::new(), Vec::new(), Vec::new());
         let mut syscall_scaling = Vec::new();
         let (mut host_op_stall, mut host_op_stall_stopped) = (Vec::new(), Vec::new());
-        let (mut parallel_sets, mut host_wait) = (Vec::new(), Vec::new());
+        let (mut parallel_sets, mut host_wait, mut due_together) =
+            (Vec::new(), Vec::new(), Vec::new());
         let (mut covert, mut covert_sets) = (Vec::new(), Vec::new());
         for _ in 0..opts.runs.clamp(1, 3) {
             let smp = RunOptions {
@@ -1162,6 +1163,7 @@ fn measure_cells(
                     host_op_stall_stopped.push(s.host_op_stall_stopped_ns as f64 / 1000.0);
                     parallel_sets.push(s.parallel_sets_ns as f64 / cells / 1000.0);
                     host_wait.push(s.host_wait_ns as f64 / 1000.0);
+                    due_together.push(s.due_together_ns as f64 / 1000.0);
                     if let Some(c) = parse_covert_line(&out.output) {
                         covert.push(c.bps(c.errors));
                         if s.cpus >= 4 {
@@ -1277,6 +1279,7 @@ fn measure_cells(
             ("cell.futex_wake_ns", "ns", &mut futex_wake),
             ("cell.parallel_us", "us", &mut parallel),
             ("cell.parallel_sets_us", "us", &mut parallel_sets),
+            ("sched.due_together_us", "us", &mut due_together),
             ("covert.cpu_bps", "bps", &mut covert),
             ("covert.cpu_sets_bps", "bps", &mut covert_sets),
             ("cell.scaling_pct", "%", &mut scaling),
@@ -1880,6 +1883,9 @@ struct SmpLine {
     /// The 99th percentile of the host's waits for a cell that another CPU
     /// runs (design D4 of `bound-request-looks`).
     host_wait_ns: u64,
+    /// Four cells due at one moment, 2 ms of work each, until the last is
+    /// done (change `wake-idle-cpus`).
+    due_together_ns: u64,
 }
 
 /// The CPU-contention channel between two domains of a `bench-cell`
@@ -1937,6 +1943,7 @@ fn parse_smp_line(output: &str) -> Option<SmpLine> {
         host_op_stall_stopped_ns: field("host_op_stall_stopped_ns")?,
         parallel_sets_ns: field("parallel_sets_ns")?,
         host_wait_ns: field("host_wait_ns")?,
+        due_together_ns: field("due_together_ns")?,
     })
 }
 
@@ -4917,7 +4924,8 @@ mod tests {
                 "cpus: 4 online\nrhizo-smp cpus=4 serial_ns=800 parallel_ns=220 ipi_wake_ns=9000 \
                  threads1_ns=400 threads4_ns=110 shootdown_ns=3000 timer_error_ns=40000 \
                  syscalls_serial_ns=900 syscalls_parallel_ns=250 host_op_stall_ns=20000 \
-                 host_op_stall_stopped_ns=900000 parallel_sets_ns=240 host_wait_ns=5000\n"
+                 host_op_stall_stopped_ns=900000 parallel_sets_ns=240 host_wait_ns=5000 \
+                 due_together_ns=2100000\n"
             ),
             Some(SmpLine {
                 cpus: 4,
@@ -4934,6 +4942,7 @@ mod tests {
                 host_op_stall_stopped_ns: 900000,
                 parallel_sets_ns: 240,
                 host_wait_ns: 5000,
+                due_together_ns: 2_100_000,
             })
         );
         assert_eq!(parse_smp_line("rhizo-smp cpus=4 serial_ns=1\n"), None);

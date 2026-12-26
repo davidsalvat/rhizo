@@ -48,6 +48,13 @@ jobs:
       - name: Host wait
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+          for v in base fixed base fixed; do
+            git checkout -q HEAD -- kernel crates cells
+            [ $v = base ] && cp probe-base-host.rs kernel/src/cell/host.rs && cp probe-base-sched.rs kernel/src/cell/sched.rs
+            python3 probe-looks.py "$PWD" $v
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1; r=$?
+            grep -a 'looks 5\|actual\|^error' log.txt | sed "s/^/RESULT $v: $r /"
+          done
           for n in 1 2 3; do for v in base fixed; do
             git checkout -q HEAD -- kernel crates cells
             [ $v = base ] && cp probe-base-host.rs kernel/src/cell/host.rs && cp probe-base-sched.rs kernel/src/cell/sched.rs
