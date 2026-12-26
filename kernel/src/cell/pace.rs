@@ -159,7 +159,7 @@ impl Host {
         if !self.others {
             return None;
         }
-        let woken = self.working(|s| left_by_host(s));
+        let woken = self.working(left_by_host);
         wake_cpus(woken);
         // A CPU woken for a cell takes it once it is there: this one, back at
         // its cells before that, would take it again each time.
