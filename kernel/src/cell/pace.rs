@@ -3,7 +3,7 @@
 
 use super::*;
 use rhizo_control::{Decoder, Item};
-use rhizo_sched::{PASS_NS, Pace};
+use rhizo_sched::{PASS_NS, Pace, Turn};
 
 /// Longest gap between two bytes of a frame the host began.
 const FRAME_GAP_NS: u64 = 1_000_000_000;
@@ -83,15 +83,22 @@ pub fn frame_waits(
 }
 
 impl Host {
-    /// [`run`](Self::run), telling `pace` what the cells had of this CPU.
-    /// `stop` is also told, after each slice, whether bytes may move again:
-    /// the cells had their time since the last pass, or none is ready for
-    /// this CPU.
-    pub fn run_paced(&mut self, pace: &mut Pace, mut stop: impl FnMut(&mut Self, bool) -> bool) {
+    /// [`run`](Self::run), telling `pace` and `turn` what the cells had of
+    /// this CPU. `stop` is also told, after each slice, whether bytes may
+    /// move again: the cells had their time since the last pass, or none is
+    /// ready for this CPU; and is given `turn`.
+    pub fn run_paced(
+        &mut self,
+        pace: &mut Pace,
+        turn: &mut Turn,
+        mut stop: impl FnMut(&mut Self, bool, &Turn) -> bool,
+    ) {
         let mut since = now_ns();
         self.run(|h| {
-            pace.ran(now_ns() - since);
-            let stops = stop(h, pace.is_due() || !h.wants_cpu());
+            let ran = now_ns() - since;
+            pace.ran(ran);
+            turn.ran(ran);
+            let stops = stop(h, pace.is_due() || !h.wants_cpu(), turn);
             since = now_ns();
             stops
         });

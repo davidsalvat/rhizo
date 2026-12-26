@@ -25,6 +25,11 @@ impl Lock for Noting {
         f(self.0.try_lock().expect("never taken twice").tables());
     }
 
+    fn tree(&self, f: &mut dyn FnMut(&mut Tree)) -> bool {
+        f(&mut self.0.try_lock().expect("never taken twice"));
+        true
+    }
+
     fn copy(&self) -> Option<Box<dyn Lock>> {
         let tree = self.0.try_lock().expect("never taken twice").copy();
         Some(Box::new(Noting(Mutex::new(tree), self.1.clone())))
@@ -219,6 +224,46 @@ fn an_owner_s_own_copy_has_no_locks() {
     a.flock(other, Some(true), (1, false)).unwrap();
     b.lock(fb, PROCESS, byte(0), (2, false)).unwrap();
     assert!(take(&woken).is_empty());
+}
+
+/// The files of a view that ended, shared with a copy of the cell until one
+/// of them changes them: locks there copy nothing, the copy has none, and a
+/// close of what held one wakes who waits, before the files are copied too.
+#[test]
+fn locks_on_shared_files_copy_nothing() {
+    let (mut cells, volume, woken) = cells(1);
+    let (mut a, fa) = cells.pop().unwrap();
+    let [fb, fc] = [(); 2].map(|()| a.open(None, b"/v/f", RW, 2).unwrap());
+    drop(a.keep_own(&volume, &mut None).unwrap());
+    a.flock(fa, Some(true), (1, false)).unwrap();
+    a.lock(fa, DESCRIPTION, ALL, (1, false)).unwrap();
+    let mut copy = a.clone();
+    let cost = |fs: &Fs| fs.live(0).volume.cost();
+    let shared = cost(&a);
+    assert!(shared > 0, "the two share the tree");
+    assert_eq!(a.flock(fb, Some(true), (1, true)), Err(Error::Again));
+    let held = Held {
+        holder: DESCRIPTION,
+        elsewhere: false,
+        range: ALL,
+    };
+    assert_eq!(a.lock_on(fb, DESCRIPTION, ALL, 1), Ok(Some(held)));
+    assert_eq!(copy.write(fa, b"x", None), Err(Error::Io), "it held one");
+    assert_eq!(copy.lock_on(fb, DESCRIPTION, ALL, 2), Ok(None));
+    copy.flock(fb, Some(true), (2, false)).unwrap();
+    assert!(take(&woken).is_empty());
+    a.close(fa).unwrap();
+    assert_eq!(take(&woken), [1]);
+    a.flock(fb, Some(true), (1, true)).unwrap();
+    assert_eq!(cost(&a), shared, "nothing was copied");
+
+    // With files of its own again, the lock is still there.
+    assert_eq!(a.write(fb, b"x", None), Ok(1));
+    assert_eq!(cost(&a), 0);
+    assert_eq!(a.flock(fc, Some(true), (1, false)), Err(Error::Again));
+    drop(copy);
+    a.close(fb).unwrap();
+    a.flock(fc, Some(true), (1, false)).unwrap();
 }
 
 /// A view that may only be read gives no lock and tells of none.

@@ -30,6 +30,12 @@ only the kernel sees. What the process holds goes with the cell's mount
 (`Locker`), what a description holds with its `ViewFd`, so a cell that ends or
 loses its view leaves nothing, whichever way it goes.
 
+The list and the cells that wait are beside the volume's tables (`Locks`),
+under the same lock. A view that ended leaves files that the cell and its
+copies share until one changes them (`bound-file-copies`): a lock there only
+reads them, so it copies nothing and needs no memory for that, and a copy of
+the files has no locks to forget.
+
 `Tables::share`, which moves a directory of a cell into a volume, refuses one
 with a locked file in it (`Busy`): the host asks again. Alternative: move the
 locks too. Rejected for now: the locks would have to be counted anew and could
@@ -105,7 +111,7 @@ entry of its own.
   as it ends, is suspended or copied, is found in one pass over the locks and
   one over the waits: with 4,096 locks, 256 of them the cell's on 256 files,
   1,024 waits and 1,024 descriptors, the volume's lock is held
-  for about 25 us, and under 60 us in 99 of 100.
+  for about 25 us (median), and under 60 us in 99 of 100.
 - Freeing a lock takes no memory: the place to wake a cell from is there from
   when it waits.
 - **The holder pays.** Locks on own files count as names do

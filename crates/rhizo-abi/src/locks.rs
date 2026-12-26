@@ -8,14 +8,14 @@ const F_WRLCK: u16 = 1;
 const F_UNLCK: u16 = 2;
 const EOVERFLOW: i64 = 75;
 
-/// Runs `op` on the cell's files with room for what a lock through `fd` may
-/// take, or without it (`false`).
+/// Runs `op` on the cell's files with room for what a lock through `fd`, a
+/// `flock` one or a range, may take, or without it (`false`).
 fn with_room<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>, R>(
     cx: &mut Context<'_, F, M, T, A, S>,
-    fd: u32,
+    (fd, flock): (u32, bool),
     op: impl FnOnce(&mut rhizo_fs::Tables, bool) -> R,
 ) -> R {
-    let (before, most) = (cx.held(), cx.fs.lock_room(fd));
+    let (before, most) = (cx.held(), cx.fs.lock_room(fd, flock));
     let room = cx.store(most);
     let done = op(cx.fs, room);
     cx.settle(if room { most } else { 0 }, before);
@@ -38,7 +38,7 @@ pub(crate) fn flock<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         _ => return -EINVAL,
     };
     let wait = op & LOCK_NB == 0;
-    let done = with_room(cx, fd as u32, |fs, room| match exclusive {
+    let done = with_room(cx, (fd as u32, true), |fs, room| match exclusive {
         Some(_) if !room => Err(Error::NoLocks),
         _ => fs.flock(fd as u32, exclusive, (cell, wait)),
     });
@@ -154,7 +154,7 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         };
     }
     let wait = matches!(cmd, 7 | 38);
-    let done = with_room(cx, fd, |fs, room| match kind {
+    let done = with_room(cx, (fd, false), |fs, room| match kind {
         F_UNLCK => fs.unlock(fd, holder, range, room, cell),
         _ if room => fs.lock(fd, holder, range, (cell, wait)),
         _ => Err(Error::NoLocks),
