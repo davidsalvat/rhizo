@@ -110,6 +110,9 @@ pub struct Host {
     /// Whether other CPUs run cells: during a run on several CPUs (see
     /// [`locked`](Self::locked)).
     pub(super) others: bool,
+    /// The members of a bundle are being placed: their signals' senders keep
+    /// the numbers they had until each member has its own.
+    pub(super) bundling: bool,
     /// The time limit of the current run ([`run_until`](Self::run_until)):
     /// the boot CPU never waits past it (design D1 of
     /// `fix-lost-wakeup-smp`).
@@ -170,6 +173,7 @@ impl Watched {
 impl Host {
     /// An empty host for every CPU online.
     pub fn new() -> Self {
+        WEIGHTS.store(false, Ordering::Relaxed);
         Self {
             shared: Global::new(Shared {
                 sched: Scheduler::switchable(crate::smp::count()),
@@ -198,6 +202,7 @@ impl Host {
             unwatched: false,
             peeked: Vec::new(),
             others: false,
+            bundling: false,
             by_weight: false,
             late: None,
             room_left: 0,
@@ -229,6 +234,14 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn wait_unwatched(&mut self) {
         self.unwatched = true;
+    }
+
+    /// In-kernel tests, from the stop condition: whether every other CPU
+    /// found nothing to run and waits, or is about to.
+    #[cfg(feature = "ktest")]
+    pub fn others_idle(&self) -> bool {
+        let others = (1 << crate::smp::count()) - 2;
+        self.others && self.shared.with(|s| s.idle & others == others)
     }
 
     /// [`wait`], for [`WATCH_NS`] at most unless

@@ -149,7 +149,9 @@ pub(super) fn run_slice(
         return;
     }
     if !live.cell.threads.next(now) {
-        give_back(shared, cpu, live, Back::File); // nothing due yet after all
+        // Nothing due yet after all.
+        let back = check_cpu_quota(&mut live, cpu, Back::File);
+        give_back(shared, cpu, live, back);
         return;
     }
     live.cpus |= 1 << cpu;
@@ -339,10 +341,10 @@ pub(super) fn run_slice(
     // its quota ends at the end of the slice that used it up (design D2 of
     // `add-cell-quotas`). A cell that goes on as a gang is still in its
     // slice: this CPU counts it all as it leaves the gang.
-    let back = if live.cell.quota.cpu_ns == u64::MAX || matches!(back, Back::Share) {
-        back
-    } else {
+    let back = if live.cell.quota.cpu_ns <= QUOTAS.load(Ordering::Relaxed) {
         check_cpu_quota(&mut live, cpu, back)
+    } else {
+        back
     };
     if let Back::Share = back {
         // Every thread's FP/SIMD state goes to memory: another CPU may run
@@ -380,7 +382,14 @@ fn signaled(sig: u8) -> Back {
 #[cold]
 #[inline(never)]
 fn check_cpu_quota(live: &mut Live, cpu: usize, back: Back) -> Back {
-    if !live.cell.charge_cpu(slice(cpu).0) && !matches!(back, Back::End(_)) {
+    if live.cell.quota.cpu_ns == u64::MAX {
+        not_counted(cpu);
+        return back;
+    }
+    if let Back::Share = back {
+        return back; // counted as this CPU leaves the gang
+    }
+    if !live.cell.charge_cpu(count_slice(cpu)) && !matches!(back, Back::End(_)) {
         out_of_cpu(live);
         return Back::End(Ending::OutOfCpu);
     }

@@ -29,7 +29,8 @@ fn weight(inode: &Inode) -> u64 {
     }
 }
 
-/// What a cell does, on paths of a small tree and descriptors it opened.
+/// What a cell does, on paths of a small tree and descriptors it opened,
+/// and what the host does to its files.
 #[derive(Debug, Clone)]
 enum Op {
     Mkdir(u8),
@@ -46,6 +47,13 @@ enum Op {
     Drain(u8),
     Epoll,
     Watch(u8, u8),
+    Put(u8),
+    Take(u8),
+    WriteFile(u8, usize),
+    Clear,
+    Input,
+    Push(u8),
+    EndInput,
     Fork,
 }
 
@@ -66,6 +74,13 @@ fn op() -> impl Strategy<Value = Op> {
         1 => d().prop_map(Op::Drain),
         1 => Just(Op::Epoll),
         2 => (d(), d()).prop_map(|(e, d)| Op::Watch(e, d)),
+        2 => (0u8..4).prop_map(Op::Put),
+        1 => (0u8..4).prop_map(Op::Take),
+        2 => (p(), 0..3 * BLOCK).prop_map(|(p, n)| Op::WriteFile(p, n)),
+        1 => Just(Op::Clear),
+        1 => Just(Op::Input),
+        1 => (1u8..200).prop_map(Op::Push),
+        1 => Just(Op::EndInput),
         3 => Just(Op::Fork),
     ]
 }
@@ -77,6 +92,16 @@ fn path(p: u8) -> Vec<u8> {
         (x, y) => format!("/{x}/{}", y - 1),
     }
     .into_bytes()
+}
+
+/// An entry of `/run/rhizo` the kernel puts or takes.
+fn place(l: u8) -> Place<'static> {
+    match l {
+        0 => Place::Kernel,
+        1 => Place::Cell(b"a"),
+        2 => Place::Cell(b"b"),
+        _ => Place::Chan(b"a"),
+    }
 }
 
 fn apply(fs: &mut Fs, op: &Op) -> Result<()> {
@@ -97,6 +122,13 @@ fn apply(fs: &mut Fs, op: &Op) -> Result<()> {
         Op::Drain(d) => fs.read_pipe(d.into(), 50, &mut |_| true).map(drop),
         Op::Epoll => fs.epoll_create(false).map(drop),
         Op::Watch(e, d) => fs.epoll_ctl(e.into(), EpollOp::Add, d.into(), 1, 0),
+        Op::Put(l) => fs.rhizo_put(place(l), Kept::Grant(l.into())),
+        Op::Take(l) => fs.rhizo_take(place(l)).map(drop),
+        Op::WriteFile(p, n) => fs.write_file(&path(p), &vec![3; n]),
+        Op::Clear => fs.rhizo_clear().map(drop),
+        Op::Input => fs.host_input(),
+        Op::Push(n) => fs.push_input(&vec![3; n.into()]),
+        Op::EndInput => fs.close_input(),
         Op::Fork => Ok(()),
     }
 }
@@ -280,6 +312,57 @@ fn every_record_changed_is_asked_for() {
     }
 }
 
+/// What a copy is said to cost covers all the kernel changes in one before
+/// it runs: its sockets, and every entry of its `/run/rhizo`.
+#[test]
+fn a_copys_cost_covers_its_handles() {
+    let mut fs = Fs::new();
+    for i in 0..60u32 {
+        let name = format!("handle{i}");
+        fs.rhizo_put(Place::Cell(name.as_bytes()), Kept::Grant(i))
+            .unwrap();
+    }
+    for l in 0..4 {
+        fs.rhizo_put(place(l), Kept::Grant(100 + u32::from(l)))
+            .unwrap();
+    }
+    let mut copy = fs.clone();
+    let cost = copy.rhizo_cost();
+    copy.own();
+    let shared = shared_records(&copy);
+    copy.unasked(|t| {
+        t.map_sockets(|h| h + 1);
+        for l in 0..4 {
+            t.rhizo_take(place(l)).unwrap();
+            t.rhizo_put(place(l), Kept::Grant(0)).unwrap();
+        }
+    });
+    let copied = took(&copy, &shared);
+    assert!(copied > 60 * NAME_COST, "{copied}");
+    assert!(copied + copy.size() <= cost, "{copied} of {cost}");
+}
+
+/// Limits set on a copy are read at once and by its own copies, cost no
+/// copy of the tables, and hold for its calls.
+#[test]
+fn limits_of_a_copy_wait_for_its_own_tables() {
+    let source = Fs::new();
+    let mut copy = source.clone();
+    copy.set_limits(4, 1);
+    assert!(copy.shares_with(&source));
+    let mut second = copy.clone();
+    for fs in [&copy, &second] {
+        assert_eq!((fs.limits(), fs.sockets_left()), ((4, 1), 1));
+    }
+    second.own();
+    assert_eq!(second.dup(0, 0, false, false), Ok(3));
+    assert_eq!(second.dup(0, 0, false, false), Err(Error::TooManyFiles));
+    assert_eq!(second.limits(), (4, 1));
+    second.set_limits(5, 1);
+    assert_eq!(second.dup(0, 0, false, false), Ok(4));
+    assert_ne!(source.limits(), (4, 1), "the source's stay");
+}
+
 /// Owners of a view that lose it together share tables again: one that had
 /// counted its names does not count them again, whichever comes first, and
 /// a copy that had not still does.
@@ -304,6 +387,30 @@ fn owners_of_a_lost_view_count_their_names_once() {
         let counted = (given(&mut source, make), given(&mut copy, make));
         assert_eq!(counted, (0, names), "copy first: {copy_first}");
     }
+}
+
+/// Names a fork inherited and did not count are not counted after a suspend
+/// and a resume in place either, until it changes their directory.
+#[test]
+fn restored_names_stay_uncounted() {
+    let mut source = Fs::new();
+    source.mkdir(None, b"/d").unwrap();
+    source.mkdir(None, b"/d/one").unwrap();
+    source.mkdir(None, b"/d/two").unwrap();
+    let mut copy = source.clone();
+    assert_eq!((source.uncounted(), copy.uncounted()), (0, copy.names));
+    let first = given(&mut copy, |fs| fs.mkdir(None, b"/e"));
+    let left = copy.uncounted();
+    assert!(first > 0 && left > 0);
+    let mut back = Fs::decode(&encoded(&copy)).unwrap();
+    assert_eq!(back.uncounted(), 0);
+    back.count_tables();
+    back.set_uncounted(left);
+    let counted = given(&mut back, |fs| fs.unlink(None, b"/d/one", true));
+    assert_eq!((counted, back.uncounted()), (left, 0));
+    // Never more than it holds.
+    back.set_uncounted(u64::MAX);
+    assert_eq!(back.uncounted(), back.names);
 }
 
 /// Tables restored from a snapshot's bytes are counted once: at the

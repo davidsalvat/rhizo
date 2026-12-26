@@ -29,5 +29,5 @@ more.
 ## Impact
 
 - Specs: `isolation`.
-- Code: `kernel/src/cell/{sched,slice,gang,pause,live}.rs`,
+- Code: `kernel/src/cell/{sched,slice,gang,shares,host,live}.rs`,
   `crates/rhizo-sched`.

@@ -4,7 +4,7 @@
 use super::*;
 use crate::cell::{
     VolumeBind, VolumeError, abandon_volume_request, detach_volume, hold_volume_sends,
-    volume_asked, volume_commits, volume_result, volumes_change,
+    volume_asked, volume_commits, volume_number, volume_result, volumes_change, volumes_served,
 };
 use crate::disk;
 use alloc::string::String;
@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
+    ktest_case!(volumes_wait_for_the_disk_in_order),
     ktest_case!(volume_commit_halves_the_slices_beside_it),
     ktest_case!(volume_commit_moves_no_cpu_share, 90),
     ktest_case!(volume_larger_than_the_quota),
@@ -66,7 +67,7 @@ fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
 /// held.
 fn hold_in_fsync(host: &mut Host, cell: u32) {
     disk::hold_answers(true);
-    run_until(host, |h| h.waits(cell) && !h.asleep(cell));
+    run_until(host, |h| h.waits_on_disk(cell));
 }
 
 /// How the request under way ended, with the grant it made.
@@ -316,7 +317,7 @@ fn volume_commit_is_not_paid_by_another_domain() {
     assert!(host.kill(writer));
     let other = spawn(&mut host, "volume", &[b"rounds", b"1"]);
     grant(&mut host, b"small", other, true).expect("granted");
-    run_until(&mut host, |h| h.waits(other) && !h.asleep(other));
+    run_until(&mut host, |h| h.waits_on_disk(other));
     assert!(volume_commits(b"small"), "its own is begun by its call");
     assert!(!volume_commits(b"kept"), "begun by another domain's call");
     hold_volume_sends(false);
@@ -354,6 +355,63 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     assert!(host.write_file(idle, b"/go", b""));
     run_until(&mut host, |h| h.finished(idle).is_some());
     assert_eq!(ended(&host, idle).1, "ready\nacross\n");
+    detached(&mut host, before);
+}
+
+/// Two of [`waiters`] fill the disk's queue, and the others wait for room.
+const WAITERS: [&[u8]; 5] = [b"full0", b"full1", b"first", b"ends", b"last"];
+
+/// A cell for each volume of [`WAITERS`], ready to write more than the
+/// volume's requests carry at once.
+fn waiters(host: &mut Host) -> [u32; 5] {
+    let cells = WAITERS.map(|name| {
+        let cell = spawn(host, "volume", &[b"burst"]);
+        grant(host, name, cell, true).expect("granted");
+        run_until(host, |h| h.output(cell) == Some(b"ready\n"));
+        cell
+    });
+    run_until(host, |_| !volumes_change());
+    cells
+}
+
+/// Lets them write one after another, with the disk's answers held from here
+/// on; the numbers of the volumes that wait for room, in order.
+fn fill_the_disk(host: &mut Host, cells: [u32; 5]) -> Vec<u32> {
+    disk::hold_answers(true);
+    volumes_served();
+    for cell in cells {
+        assert!(host.write_file(cell, b"/go", b""));
+        run_until(host, |h| h.waits_on_disk(cell));
+    }
+    let mut waiting = volumes_served().0;
+    waiting.dedup(); // one volume's, from two CPUs at once
+    waiting
+}
+
+/// Hostile (design D11): volumes of other cells fill the disk's queue, and
+/// three more find no room, one after another; the cell of the second ends
+/// as it waits. The next requests the disk takes are one of each, in the
+/// order they came, though each has more to send.
+fn volumes_wait_for_the_disk_in_order() {
+    WAITERS.iter().for_each(|n| have(n, SMALL));
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cells = waiters(&mut host);
+    let numbers = WAITERS.map(volume_number);
+    let waiting = fill_the_disk(&mut host, cells);
+    assert_eq!(waiting, numbers[2..], "a full queue");
+    assert!(host.kill(cells[3]));
+    disk::hold_answers(false);
+    let mut served = Vec::new();
+    while served.len() < waiting.len() {
+        host.poll_disk(crate::cell::now_ns());
+        served.extend(volumes_served().1);
+    }
+    assert_eq!(served[..3], waiting, "in order, one of each");
+    for cell in cells.into_iter().filter(|&c| c != cells[3]) {
+        run_until(&mut host, |h| h.finished(cell).is_some());
+        assert_eq!(ended(&host, cell).1, "ready\nburst\n");
+    }
     detached(&mut host, before);
 }
 
@@ -1315,13 +1373,13 @@ fn volume_is_not_passed_to_a_child() {
 fn volume_attach_ends_with_the_disk() {
     have(b"small", SMALL);
     have(b"kept", SMALL);
+    WAITERS.iter().for_each(|n| have(n, SMALL));
     let empty = taken();
     let late = || crate::cell::now_ns() + 31_000_000_000;
     let mut host = Host::new();
     let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
     grant(&mut host, b"kept", cell, true).expect("granted");
     run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
-    let before = memory::RESERVE.frames();
     host.attach_volume(b"small").expect("started");
     let result = loop {
         settle_disk();
@@ -1332,10 +1390,17 @@ fn volume_attach_ends_with_the_disk() {
     };
     assert_eq!(result, Ok(None), "every request was answered");
     detach_volume(b"small").expect("detached");
-    disk::hold_answers(true);
+    let cells = waiters(&mut host);
+    let numbers = WAITERS.map(volume_number);
+    hold_in_fsync(&mut host, cell);
+    let waiting = fill_the_disk(&mut host, cells);
+    let last = waiting.ends_with(&numbers[2..]);
+    assert!(last, "a full queue: {waiting:?} of {numbers:?}");
+    let before = memory::RESERVE.frames();
     host.attach_volume(b"small").expect("started");
     host.poll_disk(late());
     disk::hold_answers(false);
+    assert_eq!(volumes_served().0, [], "none waits for a lost disk");
     assert_eq!(volume_result(), Some(Err(VolumeError::Disk)), "given up");
     assert_eq!(host.attach_volume(b"small"), Err(VolumeError::Disk));
     // Give or take what the volume in use held for its last requests.
@@ -1345,6 +1410,11 @@ fn volume_attach_ends_with_the_disk() {
     run_until(&mut host, |h| h.finished(cell).is_some());
     let says = "going\neio\n".into();
     assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+    for cell in cells {
+        run_until(&mut host, |h| h.finished(cell).is_some());
+        let says = "ready\neio\n".into();
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+    }
     drop(host);
     assert_eq!(taken(), empty, "detached all the same");
 

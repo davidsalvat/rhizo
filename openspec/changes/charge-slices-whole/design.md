@@ -38,8 +38,19 @@ before its cell was taken. Filing and taking took under 5 us on average in
 every case measured, and 20 us is 0.2 % of the shortest full slice (10 ms).
 The end of a large cell, which can take milliseconds, is bounded the same way.
 
+A longer gap counts 20 us, not nothing. It is long because of the host's work,
+or because of a cell's: many cells to wake, a CPU to interrupt. The two cannot
+be told apart without that second read of the clock, and if long gaps were
+free, a cell of 1 us slices that made each gap pass 20 us would pay for none of
+them, which is what this change ends. The cell that comes in pays at most
+0.2 % of a full slice for it. The same holds for the first slice of a run,
+whose CPU last ran a cell in the run before.
+
 What an idle CPU does before it takes a cell is not counted: the end of the
 last slice is forgotten when a CPU finds nothing to run.
+
+A slice nobody counted leaves no end behind, so the next one starts when its
+cell is taken.
 
 ## D3. The clock is read where it already was
 
@@ -47,7 +58,12 @@ The end of a slice is kept when something counts it: a quota, or sharing by
 weight. While cells share by turns, a cell without a quota reads no clock when
 it is put back, as before. After a slice nobody counted, the next one starts when
 its cell is taken: a cell with a quota that runs in turns with cells without
-one is charged its slices, not the gaps.
+one is charged its slices, not the gaps. Forgetting that end belongs to the
+comparison that finds a cell without a quota, and only once a quota counted a
+slice, so that a plain switch pays nothing for it.
+
+The start is worked out where the end is read, not where the cell is taken:
+taking a cell costs what it did, and a slice by weight six instructions more.
 
 With both a quota and weights, the end is read once, for the quota, and the
 shares use it: the two count the same, with one clock read less than before.
@@ -58,5 +74,9 @@ A CPU that runs a thread of a cell with several counts from when it took the
 cell, too, as it leaves the gang. A cell whose first new thread turns its slice
 into a gang (`Back::Share`) is not counted before that, so nothing may skip the
 count: `start_gang` has one way out, `run_gang`, and that has one too, which
-counts the slice whether or not it ran a thread. Work that grows with the number of threads is counted by
-`add-signals` (its requirement on timers no thread runs for).
+counts the slice whether or not it ran a thread.
+
+`add-signals` counts what filing a cell with several threads looks at against
+its quota, with its next slice. That work comes after the quota read the end of
+the slice, so the end moves: read again after the looks, for the quota and the
+shares alike.
