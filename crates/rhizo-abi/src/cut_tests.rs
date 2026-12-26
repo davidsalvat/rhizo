@@ -133,7 +133,7 @@ fn another_threads_call_waits_for_the_end() {
     assert_eq!(w.cell.threads.pick(0, me, |_| false), Some(me));
     assert_eq!(w.cell.threads.pick(0, me, |t| t == me), Some(other));
     // A copy of the cell goes on with it, as its tables are the same.
-    w.cell.threads.copied();
+    w.abi = Abi::new(Arch::Aarch64);
     assert_eq!(whole(&mut w, MUNMAP, &unmap), (0, 1));
     assert!(pages(&w, end).is_empty());
 

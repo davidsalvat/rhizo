@@ -183,7 +183,11 @@ progress in a copy, which has the same tables: none of the above is needed.
 cell copied goes on. Kept, the bytes given before the copy would be the same
 in the cell and in all its copies, in a call that returns after it. A
 program that reseeds because it was copied would trust them, and those in a
-wipe-on-fork range would read as zero.
+wipe-on-fork range would read as zero. The cut call pays for this, not the
+copy: a copy starts, as every cell, with a handler of its own (`Abi`), which
+says whether a `getrandom` was cut in this cell. The first time one is cut
+or goes on there, whatever progress its threads have is another cell's, and
+is dropped.
 
 An older kernel reads such a file rightly, as it holds nothing new.
 

@@ -1618,6 +1618,33 @@ mod tests {
         assert_eq!(w.cell.regs().pc, pc + 8);
     }
 
+    /// Two threads in the middle of their calls when the cell is copied: in
+    /// the copy both start again, whichever runs first and is cut again.
+    #[test]
+    fn signals_a_copy_makes_cut_calls_from_their_start() {
+        let (mut w, me, other) = long_call(SIGUSR1);
+        let regs = *w.cell.regs();
+        w.cell.threads.get_mut(other).unwrap().regs = regs;
+        for tid in [me, other] {
+            assert!(w.cell.threads.make_current(tid));
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+        }
+        w.services.random = 0;
+        // What a copy does not take from its source.
+        w.abi = crate::Abi::new(Arch::Aarch64);
+        for tid in [other, me, other, me] {
+            assert!(w.cell.threads.make_current(tid));
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+        }
+        w.services.wanted = false;
+        for tid in [me, other] {
+            assert!(w.cell.threads.make_current(tid));
+            assert_eq!(piece(&mut w).0, LONG as i64);
+        }
+        assert_eq!(w.services.random, 2 * LONG, "every byte its own");
+    }
+
     /// Another thread unmaps the buffer between two pieces.
     #[test]
     fn signals_a_cut_call_loses_its_buffer() {

@@ -110,7 +110,7 @@ impl Services for FakeServices {
 /// its heap starting at `HEAP`.
 pub(crate) struct World {
     pub(crate) cell: Cell,
-    abi: Abi,
+    pub(crate) abi: Abi,
     pub(crate) mem: FakePhysicalMemory,
     tlb: RecordingTlb,
     pub(crate) frames: CountingFrames,
