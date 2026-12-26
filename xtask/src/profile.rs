@@ -82,6 +82,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
     ("rhizo-volume", "suspend_copies_ns", "volume.suspend_copies"),
     ("rhizo-volume", "remove_open_ns", "volume.remove_open"),
+    ("rhizo-volume-hit", "read_ns", "volume.hit"),
     ("rhizo-signal", "raise_ns", "signal.raise"),
     ("rhizo-signal", "rtt_ns", "signal.rtt"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
@@ -764,13 +765,14 @@ mod tests {
 
     #[test]
     fn what_volumes_cost_others_is_counted() {
-        let line =
-            "rhizo-volume poll_ns=2 revoke_copies_ns=3 suspend_copies_ns=4 remove_open_ns=5\n";
+        let line = "rhizo-volume poll_ns=2 revoke_copies_ns=3 suspend_copies_ns=4 remove_open_ns=5\n\
+             rhizo-volume-hit read_ns=6\n";
         let c = counted(line, "insns");
         assert_eq!(find(&c, "volume.poll_insns"), Some(2.0));
         assert_eq!(find(&c, "volume.revoke_copies_insns"), Some(3.0));
         assert_eq!(find(&c, "volume.suspend_copies_insns"), Some(4.0));
         assert_eq!(find(&c, "volume.remove_open_insns"), Some(5.0));
+        assert_eq!(find(&c, "volume.hit_insns"), Some(6.0));
         assert!(counted("rhizo-volume no disk\n", "insns").is_empty());
     }
 

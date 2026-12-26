@@ -24,13 +24,15 @@ const DETERMINISTIC: [&str; 4] = [
 ];
 
 /// Metrics for which higher is better (every other metric: lower is).
-const HIGHER_IS_BETTER: [&str; 6] = [
+const HIGHER_IS_BETTER: [&str; 8] = [
     "control.published_down_mib_s",
     "control.published_up_mib_s",
     "density.cells",
     "density.ops_per_s",
     "density.oom_cells",
     "density.returned_bytes",
+    "volume.read_mib_s",
+    "volume.write_mib_s",
 ];
 
 /// Metrics reported and never gated, whatever the baseline holds: the
@@ -892,6 +894,7 @@ fn measure_cells(
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
         let mut fsync_busy = Vec::new();
+        let mut volume_speed: [Vec<f64>; 6] = Default::default();
         let mut exposure_check = Vec::new();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
@@ -1109,6 +1112,9 @@ fn measure_cells(
                     if let Some(ns) = field("rhizo-volume-busy", "fsync_ns") {
                         fsync_busy.push(ns as f64 / 1000.0);
                     }
+                    for (v, (key, figure)) in volume_speed.iter_mut().zip(VOLUME_SPEED) {
+                        v.extend(field("rhizo-volume-speed", key).map(|ns| figure(ns as f64)));
+                    }
                     if let Some(pct) = field("rhizo-share", "domain_share_pct") {
                         share_pct.push(pct as f64);
                     }
@@ -1208,6 +1214,14 @@ fn measure_cells(
             crowd_move,
         ] = &mut crowded;
         let [view_grant, view_read, own_read, view_end] = &mut viewed;
+        let [
+            volume_write,
+            volume_scan,
+            volume_read,
+            volume_fsync,
+            volume_load,
+            volume_attach,
+        ] = &mut volume_speed;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
             ("cell.run_us", "us", &mut run),
@@ -1263,6 +1277,12 @@ fn measure_cells(
             ("cell.own_read_us", "us", own_read),
             ("cell.child_spawn_us", "us", &mut child_spawn),
             ("volume.fsync_busy_us", "us", &mut fsync_busy),
+            ("volume.write_mib_s", "MiB/s", volume_write),
+            ("volume.read_mib_s", "MiB/s", volume_scan),
+            ("volume.read_us", "us", volume_read),
+            ("volume.fsync_us", "us", volume_fsync),
+            ("volume.load_us", "us", volume_load),
+            ("volume.attach_ms", "ms", volume_attach),
             ("cell.exposure_check_us", "us", &mut exposure_check),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
@@ -2312,6 +2332,24 @@ const CROWD_KEYS: [&str; 6] = [
 /// `add-cell-hierarchy`); the grant of a view's owner with forks revoked
 /// (change `keep-owned-copies`).
 const VIEW_KEYS: [&str; 4] = ["grant_ns", "read_ns", "own_read_ns", "end_ns"];
+
+type Figure = fn(f64) -> f64;
+
+/// The figures of the `rhizo-volume-speed` line, in the order of their
+/// metrics, and what makes the metric of the nanoseconds. The cell moves 64
+/// MiB in whole pieces of 100 KiB, 655 of them.
+const VOLUME_SPEED: [(&str, Figure); 6] = [
+    ("write_ns", mib_s),
+    ("scan_ns", mib_s),
+    ("read_ns", |ns| ns / 1e3),
+    ("fsync_ns", |ns| ns / 1e3),
+    ("load_ns", |ns| ns / 1e3),
+    ("attach_ns", |ns| ns / 1e6),
+];
+
+fn mib_s(ns: f64) -> f64 {
+    655.0 * 100.0 / 1024.0 / (ns / 1e9)
+}
 
 /// Memory of the cell benchmark VM, in MiB.
 pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 256;

@@ -1154,7 +1154,7 @@ pub fn abandon_volume_request() {
 
 /// Detaches volume `name`, which no cell holds, once its changes are
 /// durable.
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn detach_volume(name: &[u8]) -> Result<(), VolumeError> {
     let volume = STORE.with(|s| {
         let free = |a: &&Attached| a.name == name && a.view.is_none() && a.leaving.is_none();

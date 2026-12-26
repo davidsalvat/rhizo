@@ -678,12 +678,16 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.fsync_us` | A 4 KiB `write` and `fsync` |
 | `volume.read_mib_s`, `volume.write_mib_s` | 64 MiB in order, `fsync` at the end |
 | `volume.attach_ms` | Attach of a volume with 8,192 files and 1 GiB |
-| `volume.load_ms` | A cell loaded from bytes with its volume bound, attached already |
-| `volume.poll_insns` | A poll of the disk beside a commit, 32 volumes attached |
+| `volume.load_us` | A cell loaded from bytes with its volume bound, attached already |
+| `volume.poll_insns` | A poll of the disk beside a commit, 31 volumes attached |
 | `volume.fsync_busy_us` | A write, an `fsync`, a read and a short sleep beside a cell that never stops, on one CPU |
 | `volume.revoke_copies_insns` | A revoke that ends the mounts of 500 suspended copies |
 | `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
 | `volume.remove_open_insns` | A removal on a volume with 1,000 files open |
+
+`volume.write_mib_s` with more than 64 MiB of cache needs a VM larger than
+the 256 MiB of these benchmarks, where volumes may take a quarter: it is
+measured in the VM of the 1 GiB dataset (task 5.4).
 
 ## D11. Hostile inputs
 
