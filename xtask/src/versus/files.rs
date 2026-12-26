@@ -9,8 +9,10 @@ use crate::control::{Event, Transfer, Vm, run_options};
 use crate::vmm::{Accel, Vmm};
 use crate::{Result, report};
 use rhizo_control::{Body, Message, Placement, Request, Run};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Stdio;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long one step may take: a 128 MiB snapshot over TCP included.
@@ -49,6 +51,18 @@ pub fn measure(
         }
         vm.shutdown();
     }
+    // The parts of a whole save and load, as the host saw them: the
+    // bytes go by TCP through the VM's network card.
+    for ((name, _), values) in &samples {
+        if name.starts_with("file_save_") || name.starts_with("file_load_") {
+            let mut v = values.clone();
+            v.sort_by(f64::total_cmp);
+            report::text(&format!(
+                "compare: rhizo through files, {mib} MiB, {name}: median {:.0} µs",
+                v[v.len() / 2]
+            ));
+        }
+    }
     Ok(samples)
 }
 
@@ -85,9 +99,30 @@ fn round(
     let whole = dir.join("whole.rhz");
     let t0 = Instant::now();
     done(vm, &Request::Suspend(cell))?;
-    let (bytes, export_id) = save(vm, vmm, cell, None)?;
+    let suspended = Instant::now();
+    let (bytes, export_id, parts) = save(vm, vmm, cell, None)?;
+    let saved = Instant::now();
     write(&whole, &bytes)?;
     add(samples, "file_suspend_us", "us", micros(t0));
+    // Where the whole save's time goes, as the host sees it (not in the
+    // table: the design D17 figures are the ones above).
+    let gap = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1e6;
+    for (name, value) in [
+        ("file_save_suspend_us", gap(t0, suspended)),
+        (
+            "file_save_until_connect_us",
+            gap(suspended, parts.connected),
+        ),
+        (
+            "file_save_until_first_byte_us",
+            gap(parts.connected, parts.first),
+        ),
+        ("file_save_bytes_us", gap(parts.first, parts.last)),
+        ("file_save_until_reply_us", gap(parts.last, saved)),
+        ("file_save_disk_us", micros(saved)),
+    ] {
+        add(samples, name, "us", value);
+    }
     add(samples, "file_snapshot_bytes", "bytes", bytes.len() as f64);
 
     done(vm, &Request::Resume(cell))?;
@@ -95,7 +130,7 @@ fn round(
     let diff = dir.join("diff.rhz");
     let t0 = Instant::now();
     done(vm, &Request::Suspend(cell))?;
-    let (bytes, _) = save(vm, vmm, cell, Some(export_id))?;
+    let (bytes, _, _) = save(vm, vmm, cell, Some(export_id))?;
     write(&diff, &bytes)?;
     add(samples, "file_diff_us", "us", micros(t0));
     add(samples, "file_diff_bytes", "bytes", bytes.len() as f64);
@@ -104,12 +139,25 @@ fn round(
     let t0 = Instant::now();
     let bytes =
         std::fs::read(&whole).map_err(|e| format!("cannot read {}: {e}", whole.display()))?;
-    let loaded = load(vm, vmm, bytes)?;
+    let read = Instant::now();
+    let (loaded, sent) = load(vm, vmm, bytes)?;
+    let replied = Instant::now();
     done(vm, &Request::Resume(loaded))?;
     done(vm, &Request::Output(loaded))?;
+    let resumed = Instant::now();
     let mut out = Vec::new();
     check(expected, ask(vm, loaded, &mut out)?)?;
     add(samples, "file_resume_us", "us", micros(t0));
+    for (name, value) in [
+        ("file_load_disk_us", gap(t0, read)),
+        ("file_load_until_connect_us", gap(read, sent.0)),
+        ("file_load_bytes_us", gap(sent.0, sent.1)),
+        ("file_load_until_reply_us", gap(sent.1, replied)),
+        ("file_load_resume_us", gap(replied, resumed)),
+        ("file_load_answer_us", micros(resumed)),
+    ] {
+        add(samples, name, "us", value);
+    }
     forget(vm, loaded)?;
     for file in [&whole, &diff] {
         let _ = std::fs::remove_file(file);
@@ -204,12 +252,63 @@ fn line_or(
     }
 }
 
+/// When the bytes of a save reached the host: the guest's connection
+/// admitted, its first byte and its last.
+struct Arrival {
+    connected: Instant,
+    first: Instant,
+    last: Instant,
+}
+
 /// The snapshot of suspended `cell`, tracked from now on, or a diff since
-/// the tracked save `since`; and the export id of this save.
-fn save(vm: &mut Vm, vmm: Vmm, cell: u32, since: Option<u64>) -> Result<(Vec<u8>, u64)> {
+/// the tracked save `since`; the export id of this save; and when its
+/// bytes came.
+fn save(vm: &mut Vm, vmm: Vmm, cell: u32, since: Option<u64>) -> Result<(Vec<u8>, u64, Arrival)> {
     let transfer = Transfer::new(vmm)?;
     let host = transfer.host;
-    let received = transfer.receive(u64::from(MEMORY_MIB) << 20);
+    let most = u64::from(MEMORY_MIB) << 20;
+    let received = thread::spawn(move || -> Result<(Vec<u8>, Arrival)> {
+        let deadline = Instant::now() + STEP;
+        let mut stream = loop {
+            if let Some(stream) = transfer.admit()? {
+                break stream;
+            }
+            if Instant::now() > deadline {
+                return Err("the guest did not connect for the save".into());
+            }
+            thread::sleep(Duration::from_micros(100));
+        };
+        let connected = Instant::now();
+        stream
+            .set_read_timeout(Some(STEP))
+            .map_err(|e| e.to_string())?;
+        let (mut bytes, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+        let mut first = None;
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    first.get_or_insert_with(Instant::now);
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("transfer: {e}")),
+            }
+            if bytes.len() as u64 > most {
+                return Err(format!("transfer: the guest sends more than {most} bytes"));
+            }
+        }
+        let last = Instant::now();
+        let first = first.unwrap_or(last);
+        Ok((
+            bytes,
+            Arrival {
+                connected,
+                first,
+                last,
+            },
+        ))
+    });
     let (body, _) = done(
         vm,
         &Request::Save {
@@ -222,15 +321,33 @@ fn save(vm: &mut Vm, vmm: Vmm, cell: u32, since: Option<u64>) -> Result<(Vec<u8>
     let Body::Saved { export_id, .. } = body else {
         return Err(format!("a tracked `save` replied {body:?}"));
     };
-    let bytes = received.join().map_err(|_| "the transfer panicked")??;
-    Ok((bytes, export_id))
+    let (bytes, arrival) = received.join().map_err(|_| "the transfer panicked")??;
+    Ok((bytes, export_id, arrival))
 }
 
-/// Loads `bytes` as a suspended cell.
-fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>) -> Result<u32> {
+/// Loads `bytes` as a suspended cell; and when the guest connected for
+/// them and when the host had written them all.
+fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>) -> Result<(u32, (Instant, Instant))> {
     let transfer = Transfer::new(vmm)?;
     let (host, size) = (transfer.host, bytes.len() as u64);
-    let sent = transfer.send(bytes);
+    let sent = thread::spawn(move || -> Result<(Instant, Instant)> {
+        let deadline = Instant::now() + STEP;
+        let mut stream = loop {
+            if let Some(stream) = transfer.admit()? {
+                break stream;
+            }
+            if Instant::now() > deadline {
+                return Err("the guest did not connect for the load".into());
+            }
+            thread::sleep(Duration::from_micros(100));
+        };
+        let connected = Instant::now();
+        stream
+            .write_all(&bytes)
+            .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+            .map_err(|e| format!("transfer: {e}"))?;
+        Ok((connected, Instant::now()))
+    });
     let (body, _) = done(
         vm,
         &Request::Load {
@@ -242,9 +359,9 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>) -> Result<u32> {
             bind_accel: Vec::new(),
         },
     )?;
-    sent.join().map_err(|_| "the transfer panicked")??;
+    let sent = sent.join().map_err(|_| "the transfer panicked")??;
     match body {
-        Body::Cell(cell) => Ok(cell),
+        Body::Cell(cell) => Ok((cell, sent)),
         other => Err(format!("`load` replied {other:?}")),
     }
 }

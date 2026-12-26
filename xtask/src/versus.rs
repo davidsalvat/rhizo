@@ -89,9 +89,15 @@ type Samples = BTreeMap<(String, &'static str), Vec<f64>>;
 /// Runs the comparison.
 pub fn cmd(opts: &Options) -> Result {
     let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
+    // Rhizo through files on the host (design D17): a control kernel,
+    // copied aside, since every build writes the same image.
+    let built = build_kernel(Profile::Release, &["control"])?;
+    let mut control = crate::target_dir().join("compare-control-kernel");
+    if let Some(ext) = built.extension() {
+        control.set_extension(ext);
+    }
+    std::fs::copy(&built, &control).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
-    // Rhizo through files on the host (design D17).
-    let control = build_kernel(Profile::Release, &["control"])?;
     let cells = crate::build_cells()?;
     let guest = Guest::Rhizo(kernel);
     let firecracker_missing = Vmm::Firecracker.unavailable_reason(opts.accel);
@@ -106,6 +112,25 @@ pub fn cmd(opts: &Options) -> Result {
                 None
             }
         };
+        let what = format!("{mib}mib/linux/firecracker");
+        if let Some(why) = &firecracker_missing {
+            skipped.push((what, why.clone()));
+        } else {
+            let mut samples = Samples::new();
+            let agent = cells.join("agent_state");
+            match firecracker(
+                opts,
+                mib,
+                &agent,
+                digest.as_deref(),
+                &mut samples,
+                &mut skipped,
+            ) {
+                Ok(()) => push(&mut metrics, mib, "linux", "firecracker", samples),
+                Err(why) => skipped.push((what, why)),
+            }
+        }
+        // Last, so the rows above are measured as before (design D17).
         let dir = crate::target_dir().join(format!("compare-files-{mib}"));
         match files::measure(
             opts.vmm,
@@ -120,24 +145,6 @@ pub fn cmd(opts: &Options) -> Result {
             Err(why) => skipped.push((format!("{mib}mib/rhizo/{} files", opts.vmm.id()), why)),
         }
         let _ = std::fs::remove_dir_all(&dir);
-        let what = format!("{mib}mib/linux/firecracker");
-        if let Some(why) = &firecracker_missing {
-            skipped.push((what, why.clone()));
-            continue;
-        }
-        let mut samples = Samples::new();
-        let agent = cells.join("agent_state");
-        match firecracker(
-            opts,
-            mib,
-            &agent,
-            digest.as_deref(),
-            &mut samples,
-            &mut skipped,
-        ) {
-            Ok(()) => push(&mut metrics, mib, "linux", "firecracker", samples),
-            Err(why) => skipped.push((what, why)),
-        }
     }
     let results = crate::bench::results("compare", metrics, skipped);
     let text = serde_json::to_string_pretty(&results.to_json()).expect("serializable");
@@ -456,11 +463,22 @@ fn firecracker(
                 copies.push(vm);
             }
             add(samples, &format!("fork_{n}_us"), "us", micros(t0));
-            let pss = copies
-                .iter()
-                .map(|vm| vmm::process_pss_bytes(vm.child.id()))
-                .sum::<Option<u64>>()
-                .ok_or("cannot read the PSS of the Firecracker processes")?;
+            let mut pss = 0;
+            for (i, vm) in copies.iter_mut().enumerate() {
+                let pid = vm.child.id();
+                pss += vmm::process_pss_bytes(pid).ok_or_else(|| {
+                    let state = match vm.child.try_wait() {
+                        Ok(Some(status)) => format!("it ended: {status}"),
+                        Ok(None) => std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                            .err()
+                            .map_or("its smaps_rollup has no Pss line".into(), |e| e.to_string()),
+                        Err(e) => e.to_string(),
+                    };
+                    format!(
+                        "cannot read the PSS of Firecracker copy {i} of {n} (pid {pid}): {state}"
+                    )
+                })?;
+            }
             add(
                 samples,
                 &format!("host_bytes_{n}"),
