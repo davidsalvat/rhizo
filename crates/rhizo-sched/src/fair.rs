@@ -709,22 +709,23 @@ impl Share for Fair {
     }
 
     /// A domain that was idle on `cpu` starts at the CPU's virtual time, or
-    /// as far past it as it is past its home's, and a cell at the least of
-    /// its domain's cells there: time it did not use goes to the others and
-    /// is not owed back.
+    /// as far past it as it is past its home's, and a cell at the virtual
+    /// time of its domain's next cell there: time it did not use goes to the
+    /// others and is not owed back. That cell's is the least of them, or past
+    /// it by less than a slice of the cell that has the least.
     fn arrive(&mut self, cpu: usize, key: u32) {
         let Some(i) = self.cell_at(key) else {
             return;
         };
         let dom = &mut self.domains[self.cells[i].dom as usize];
-        if dom.lanes[cpu].heap.is_empty() {
-            dom.settle(cpu, &self.clocks);
-        } else {
-            let cells = &self.cells;
-            let vtime = |s: &Slot| cells[s.cell as usize].account.vtime;
-            let least = dom.lanes[cpu].heap.iter().map(vtime).min().unwrap_or(0);
-            let account = &mut self.cells[i].account;
-            account.vtime = account.vtime.max(least);
+        match dom.lanes[cpu].heap.first() {
+            None => dom.settle(cpu, &self.clocks),
+            Some(next) => {
+                crate::looked();
+                let vtime = self.cells[next.cell as usize].account.vtime;
+                let account = &mut self.cells[i].account;
+                account.vtime = account.vtime.max(vtime);
+            }
         }
     }
 
@@ -1274,7 +1275,7 @@ impl Fair {
 #[cfg(test)]
 mod fair_shares {
     use super::*;
-    use crate::{SLICE_NS, Scheduler};
+    use crate::{SLICE_NS, Scheduler, tests::LOOKS};
     use alloc::collections::BTreeMap;
     use proptest::prelude::*;
 
@@ -1995,5 +1996,23 @@ mod fair_shares {
             key != 1
         });
         assert!(slices.count() <= 7);
+    }
+
+    /// A cell that becomes runnable looks at one of its domain's cells there,
+    /// however many are queued.
+    #[test]
+    fn arrivals_do_not_walk_the_queue() {
+        const CELLS: u32 = 2000;
+        let mut s = Scheduler::<u32, Fair>::fair(1);
+        for key in 0..CELLS {
+            s.shares()
+                .set_cell(key, 0, WHOLE / u64::from(1 + key % 3), Vec::new());
+        }
+        s.place(0);
+        LOOKS.set(0);
+        (1..CELLS).for_each(|key| {
+            s.place(key);
+        });
+        assert!(LOOKS.get() <= CELLS as usize, "{} looks", LOOKS.get());
     }
 }
