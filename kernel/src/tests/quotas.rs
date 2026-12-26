@@ -1,6 +1,7 @@
 //! Quotas (spec `isolation`, change `add-cell-quotas`).
 
 use super::*;
+use core::sync::atomic::Ordering;
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
@@ -22,6 +23,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kernel_memory_leaves_memory_free),
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
     ktest_case!(channel_queues_leave_a_limits_memory),
+    ktest_case!(queues_find_the_room_they_count),
+    ktest_case!(queues_without_a_limit_leave_the_rest),
+    ktest_case!(card_sockets_find_the_room_they_count),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
@@ -648,6 +652,138 @@ fn channel_queues_leave_a_limits_memory() {
     }
 }
 
+/// The kinds of queue `hog late` fills, how many of them, the MiB of a limit
+/// that counts them all, and the MiB they take once full.
+const QUEUES: [(&[u8], &[u8], u64, u64); 4] = [
+    (b"pipes", b"500", 34, 31),
+    (b"pairs", b"200", 53, 50),
+    (b"tcp", b"200", 53, 50),
+    (b"datagrams", b"200", 53, 43),
+];
+
+/// A cell with a memory limit of `mib` MiB.
+fn limited(host: &mut Host, args: &[&[u8]], mib: u64) -> u32 {
+    let id = spawn(host, "hog", args);
+    let quota = Quota {
+        memory: mib << 20,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota), "a limit of {mib} MiB");
+    id
+}
+
+/// A `hog late` once it made its queues and another cell took all it could,
+/// and a cell promised [`PROMISED`] MiB that waits for them.
+fn late(host: &mut Host, kind: &[u8], n: &[u8], mib: Option<u64>) -> (u32, u32) {
+    let promised = limited(host, &[b"wait", b"hold"], PROMISED);
+    let args = [b"late", kind, n];
+    let id = match mib {
+        Some(mib) => limited(host, &args, mib),
+        None => spawn(host, "hog", &args),
+    };
+    assert!(host.set_egress(id, rhizo_cap::Egress::Full));
+    host.run(|h| h.output(id).is_none_or(|o| o.starts_with(b"made ")));
+    assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+    if mib.is_none() {
+        // Nobody writes it a file once the memory is taken.
+        assert!(host.write_file(id, b"/end", b""));
+    }
+    refused_hog(host, &[b"hold"]);
+    (id, promised)
+}
+
+const PROMISED: u64 = 16;
+
+/// Runs `host` until `stop`: the kernel's own reserve stays, and what was
+/// promised to a cell that has not taken it, and nothing is refused that was
+/// counted.
+fn run_short(host: &mut Host, mut stop: impl FnMut(&mut Host) -> bool) {
+    let broken = memory::BROKEN.load(Ordering::Relaxed);
+    host.run(|h| {
+        let free = memory::free_bytes();
+        // The kernel's records are its own.
+        let needs = (8 << 20) + (PROMISED << 20) - SLACK;
+        assert!(free >= needs, "{free} bytes free, {needs} kept");
+        stop(h)
+    });
+    assert_eq!(memory::BROKEN.load(Ordering::Relaxed), broken);
+}
+
+/// `promised` takes what it was promised, and gives it back. Not told by
+/// what it prints, which nobody keeps with so little memory.
+fn takes_its_own(host: &mut Host, promised: u32) {
+    let free = memory::free_bytes();
+    assert!(host.write_file(promised, b"/go", b""));
+    let most = (PROMISED << 20) - 2 * SLACK;
+    host.run(|h| {
+        assert!(h.finished(promised).is_none(), "{:?}", ended(h, promised));
+        free.saturating_sub(memory::free_bytes()) >= most
+    });
+    assert!(host.kill(promised));
+}
+
+/// Fills the queues of a cell with a limit, which take `takes` MiB, and ends
+/// it.
+fn fill_counted(kind: &[u8], n: &[u8], mib: u64, takes: u64) {
+    let mut host = Host::new();
+    let (id, promised) = late(&mut host, kind, n, Some(mib));
+    let free = memory::free_bytes();
+    assert!(host.write_file(id, b"/go", b""));
+    run_short(&mut host, |h| {
+        h.finished(id).is_some() || free - memory::free_bytes() >= takes << 20
+    });
+    takes_its_own(&mut host, promised);
+    assert!(host.write_file(id, b"/end", b""));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id).0, Ending::Exit(0), "none refused");
+    a_new_cell_runs(&mut host);
+}
+
+/// Pipes and sockets count against a limit as they are made and take memory
+/// as they fill: what they counted is there for them although other cells
+/// took all they could meanwhile, and nobody else pays for it (spec
+/// `isolation`, "Queues find the room they count").
+fn queues_find_the_room_they_count() {
+    let held = || {
+        let balance = memory_balance();
+        let aside = &memory::RESERVE;
+        (balance, aside.frames(), aside.promised())
+    };
+    // What the kernel makes on first use stays: a second round adds nothing.
+    let rounds = [(); 2].map(|()| {
+        for (kind, n, mib, takes) in QUEUES {
+            fill_counted(kind, n, mib, takes);
+        }
+        held()
+    });
+    assert_eq!(rounds[1], rounds[0], "all of it back");
+}
+
+/// The same queues of a cell without a limit are refused once the rest is
+/// promised or the kernel's (spec `isolation`, "Queues without a limit ask").
+fn queues_without_a_limit_leave_the_rest() {
+    let _rule = LeaveFree::on(); // or the cell has no page for itself
+    for (kind, n, ..) in QUEUES {
+        let mut host = Host::new();
+        let (id, promised) = late(&mut host, kind, n, None);
+        assert!(host.write_file(id, b"/go", b""));
+        run_short(&mut host, |h| h.finished(id).is_some());
+        // `ENOBUFS`; `ENOMEM` for a pipe's buffer.
+        let ending = ended(&host, id).0;
+        let pipe = kind == b"pipes" && ending == Ending::Exit(12);
+        assert!(pipe || ending == Ending::Exit(105), "{ending:?}");
+        takes_its_own(&mut host, promised);
+        a_new_cell_runs(&mut host);
+    }
+}
+
+/// Connections on the network card take their buffers from what their sockets
+/// counted, and give them back in time once their cell ends.
+fn card_sockets_find_the_room_they_count() {
+    fill_counted(b"cards", b"64", 24, 8);
+    settle_wire();
+}
+
 /// Spec `cell-hierarchy`, "Back with more than the rule allows": a cell
 /// that wrote 85 % of the memory without the rule is suspended and resumed
 /// under it, forked, and reads back every page, as its copy does; it is
@@ -852,7 +988,6 @@ fn copies_given_back_do_not_count() {
 /// runs is kept from the next page and the next question: the last frame
 /// left, the parking watermark and the rule each hold to the frame.
 fn memory_set_aside_counts_at_once() {
-    use core::sync::atomic::Ordering;
     // With all but `left` frames for cells set aside: whether a cell that
     // then holds `holds` gets a page, and whether little is left after it.
     let page = |left: u64, holds: u64| {

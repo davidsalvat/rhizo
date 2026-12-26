@@ -565,7 +565,11 @@ impl Host {
         to: u32,
     ) -> Result<[(u32, u32); 2], u16> {
         let room = rhizo_cap::ROOM;
-        let charged = |l: &mut Live| l.frames.charge(room).then(|| held::has_limit(&l.frames));
+        let charged = |l: &mut Live| {
+            l.frames
+                .charge_queue(room)
+                .then(|| held::has_limit(&l.frames))
+        };
         let Some(limited) = self.with_live(cell, charged).flatten() else {
             return Err(ENOMEM);
         };
@@ -612,7 +616,7 @@ impl Host {
         });
         made.map_err(|(e, created)| {
             if !created {
-                self.with_live(cell, |l| l.frames.credit(room));
+                self.with_live(cell, |l| l.frames.credit_queue(room));
             }
             e
         })

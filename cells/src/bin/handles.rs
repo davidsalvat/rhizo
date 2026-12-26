@@ -13,7 +13,8 @@
 //!   as it came (frames of the control protocol) until end of file, and
 //!   prints `end`;
 //! - `input LABEL TEXT`: opens its handle for writing (the input right),
-//!   writes `TEXT` and a newline, and prints `sent`;
+//!   writes `TEXT` and a newline, and prints `sent`; with a last argument
+//!   `late`, it prints `open` and waits before it writes, and waits after;
 //! - `echo`: reads one line from its standard input and prints `echo
 //!   LINE`;
 //! - `refused LABEL`: tries the three uses of its handle `LABEL` and prints
@@ -310,7 +311,7 @@ fn observe(label: &[u8]) {
     print(b"end\n");
 }
 
-fn input(label: &[u8], text: &[u8]) {
+fn input(label: &[u8], text: &[u8], late: bool) {
     let fd = open_handle(label, O_WRONLY);
     if fd < 0 {
         print_number(b"input ", fd, b"\n");
@@ -321,11 +322,18 @@ fn input(label: &[u8], text: &[u8]) {
     let n = text.len().min(line.len() - 1);
     line[..n].copy_from_slice(&text[..n]);
     line[n] = b'\n';
+    if late {
+        print(b"open\n");
+        wait();
+    }
     check(
         write(fd as usize, &line[..n + 1]) == n as isize + 1,
         "write",
     );
     print(b"sent\n");
+    if late {
+        wait();
+    }
 }
 
 fn echo() {
@@ -986,7 +994,7 @@ fn run(at: usize) -> i32 {
         Some(b"serve") => serve(),
         Some(b"client") => client(label),
         Some(b"observe") => observe(label),
-        Some(b"input") => input(label, arg(at + 2).unwrap_or(b"")),
+        Some(b"input") => input(label, arg(at + 2).unwrap_or(b""), arg(at + 3).is_some()),
         Some(b"echo") => echo(),
         Some(b"refused") => refused(label),
         Some(b"pair") => pair(label),

@@ -229,6 +229,7 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     // the copy's meter holds it meanwhile.
     let limit = live.frames.limit();
     let used = Meter::new(0, u64::MAX);
+    used.queue(live.frames.queues() as i64);
     memory::RESERVE.add(live.frames.move_limit(u64::MAX) + used.move_limit(limit));
     let back = |live: &Live| {
         memory::RESERVE.add(used.move_limit(u64::MAX) + live.frames.move_limit(limit));

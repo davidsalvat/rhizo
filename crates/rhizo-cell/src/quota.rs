@@ -109,6 +109,9 @@ pub struct Meter {
     /// Frames set aside beside the limit, which the cell itself may not
     /// take: what is left of its module budget.
     budget: Counter<u64>,
+    /// Of `heap`, the bytes counted for queues, which the kernel takes only
+    /// as they fill ([`queue`](Self::queue)).
+    queues: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
 }
@@ -131,6 +134,12 @@ const LARGE_COUNT: u64 = LARGE_PAGE_SIZE / FRAME_SIZE + 1;
 /// `add-cell-hierarchy`): what the limits of every live [`Meter`] leave
 /// unused, and what the kernel holds for suspended cells. The kernel's
 /// caches and cells without a limit may not take it.
+///
+/// What limited cells count for their queues stays here for as long as they
+/// have them: counted, but taken only as they fill, it would look free
+/// meanwhile. It also says how much that is ([`Reserve::promised`]), because
+/// a queue that filled is then both taken and here, which must not refuse a
+/// limited cell its own frames.
 pub static RESERVE: Reserve = Reserve::new();
 
 /// The frames a meter with `used` and `limit` sets aside in the
@@ -160,6 +169,7 @@ impl Meter {
             restoring: Counter::new(false),
             copied: Counter::new(0),
             budget: Counter::new(0),
+            queues: Counter::new(0),
             pot: None,
         }
     }
@@ -215,6 +225,7 @@ impl Meter {
             restoring: Counter::new(false),
             copied: Counter::new(0),
             budget: Counter::new(0),
+            queues: Counter::new(0),
             pot: Some(pot.clone()),
         })
     }
@@ -321,7 +332,9 @@ impl Meter {
     /// the pot. Returns the change of the [`RESERVE`] this makes.
     fn give_up(&self, shared: u64) -> i64 {
         let mut less = held(self.used(), self.limit()) + self.budget.get();
+        let queued = Reserve::queued(self.queued(self.limit()) as i64);
         self.budget.set(0);
+        self.queues.set(0);
         if let Some(pot) = &self.pot {
             pot.0.fetch_sub(shared as i64, Ordering::Relaxed);
             less += shared;
@@ -330,7 +343,7 @@ impl Meter {
         self.heap.set(0);
         self.ahead.set(0);
         self.put_limit(0);
-        -(less as i64)
+        -(less as i64) - queued
     }
 
     /// Frames of the count that are pages and page tables.
@@ -389,8 +402,9 @@ impl Meter {
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
         let was = held(self.used(), self.limit());
+        let queued = self.queued(limit) as i64 - self.queued(self.limit()) as i64;
         self.put_limit(limit);
-        held(self.used(), limit) as i64 - was as i64
+        held(self.used(), limit) as i64 - was as i64 + Reserve::queued(queued)
     }
 
     /// Frames set aside for the cell's modules.
@@ -406,6 +420,29 @@ impl Meter {
         let was = self.budget.get();
         self.budget.set(frames);
         frames as i64 - was as i64
+    }
+
+    /// The frames kept in the [`RESERVE`] for its queues, with a limit of
+    /// `limit` frames.
+    fn queued(&self, limit: u64) -> u64 {
+        match limit < Quota::NONE.frames() {
+            true => self.queues.get().div_ceil(FRAME_SIZE),
+            false => 0,
+        }
+    }
+
+    /// Of what the cell counts, `more` bytes more, or fewer, are for queues
+    /// that take them only as they fill: they stay set aside if it has a
+    /// limit. Said before they are [counted](Self::charge), and after they
+    /// are [given back](Self::credit), so no other CPU sees them free
+    /// between the two.
+    #[cold]
+    pub fn queue(&self, more: i64) {
+        let limit = self.limit();
+        let was = self.queued(limit) as i64;
+        let bytes = self.queues.get().saturating_add_signed(more);
+        self.queues.set(bytes);
+        RESERVE.add(Reserve::queued(self.queued(limit) as i64 - was));
     }
 
     #[inline(always)]
@@ -506,6 +543,27 @@ impl Meter {
         }
     }
 
+    /// Bytes counted for its [queues](Self::queue).
+    pub fn queues(&self) -> u64 {
+        self.queues.get()
+    }
+
+    /// [`charge`](Self::charge) of `bytes` for a [`queue`](Self::queue).
+    pub fn charge_queue(&self, bytes: u64) -> bool {
+        self.queue(bytes as i64);
+        let counted = self.charge(bytes);
+        if !counted {
+            self.queue(-(bytes as i64));
+        }
+        counted
+    }
+
+    /// Gives back what [`charge_queue`](Self::charge_queue) counted.
+    pub fn credit_queue(&self, bytes: u64) {
+        self.credit(bytes);
+        self.queue(-(bytes as i64));
+    }
+
     /// Gives back `bytes` counted by [`charge`](Self::charge), never more
     /// than were (what a cell inherited was never counted for it).
     pub fn credit(&self, bytes: u64) {
@@ -520,8 +578,10 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         match self.pot {
-            None => RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0),
-            Some(_) => RESERVE.add(self.leave()),
+            None if self.queues.get() == 0 => {
+                RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0)
+            }
+            _ => RESERVE.add(self.leave()),
         }
     }
 }
@@ -539,7 +599,34 @@ impl Reserve {
     /// page short for a moment.
     #[inline]
     pub fn frames(&self) -> u64 {
-        (self.0.load(Ordering::Relaxed) as i64).max(0) as u64
+        Self::both(self.0.load(Ordering::Relaxed)).0.max(0) as u64
+    }
+
+    /// Those of [`frames`](Self::frames) that no filled queue may have taken
+    /// already: a cell with a limit is refused none of its own for them.
+    #[inline]
+    pub fn promised(&self) -> u64 {
+        let (frames, queued) = Self::both(self.0.load(Ordering::Relaxed));
+        (frames - queued).max(0) as u64
+    }
+
+    /// The change to [`add`](Self::add) for `frames` more, or fewer, kept
+    /// for queues. The two counts are one word, so no CPU sees one changed
+    /// without the other.
+    const fn queued(frames: i64) -> i64 {
+        frames + (frames << Self::QUEUED_AT)
+    }
+
+    /// Where the frames kept for queues are counted: above 128 TiB of
+    /// memory, and up to 1 TiB of queues.
+    const QUEUED_AT: u32 = 36;
+
+    /// The frames set aside, and how many of them are for queues.
+    #[inline(always)]
+    fn both(word: u64) -> (i64, i64) {
+        const UP: u32 = u64::BITS - Reserve::QUEUED_AT;
+        let frames = (word << UP) as i64 >> UP;
+        (frames, (word as i64 - frames) >> Self::QUEUED_AT)
     }
 
     /// Sets `more` frames aside, or as many fewer if negative.
@@ -801,6 +888,10 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.meter.credit(bytes);
     }
 
+    fn queue(&mut self, more: i64) {
+        self.meter.queue(more);
+    }
+
     fn copied(&mut self, frames: u64) -> u64 {
         let copied = self.meter.copied() + frames;
         self.meter.set_copied(copied);
@@ -810,6 +901,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
 
 #[cfg(test)]
 mod family_tests;
+
+#[cfg(test)]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {

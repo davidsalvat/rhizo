@@ -17,7 +17,7 @@ impl Host {
     }
 
     /// [`poll_wire`](Self::poll_wire) once due; also refuses the adds
-    /// waiting past their deadline, tries again shares left for later, and
+    /// waiting past their deadline, tries again shares and input left for later, and
     /// polls the accelerators' link and the disk.
     #[inline(never)]
     fn poll_wire_due(&mut self, now: u64) {
@@ -25,6 +25,7 @@ impl Host {
             self.expire_approvals(now);
         }
         self.reshare_late();
+        super::handles::input_late(now);
         let _p = cost::scope(Part::Net);
         let (delay, addr) = with_net(|net| {
             // What the kernel's own calls looked at since the last poll:

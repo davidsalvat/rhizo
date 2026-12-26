@@ -63,6 +63,7 @@ fn decode(bytes: &[u8]) -> (String, Vec<Message>) {
 fn cell_handles() {
     message_through_the_inbox();
     observe_and_input();
+    input_waits_for_memory();
     revoked_handles_refuse();
     control_handles();
     promotion_keeps_exposure();
@@ -142,6 +143,44 @@ fn observe_and_input() {
         ),
         "then how it ended: {messages:?}"
     );
+    assert!(host.tree().is_empty());
+}
+
+/// Input for a cell that shares its standard input with a copy, while there
+/// is no memory left: it waits, and arrives whole once there is some
+/// (spec `isolation`, "A refused queue loses nothing").
+fn input_waits_for_memory() {
+    let mut host = Host::new();
+    let agent = handles_in(&mut host, &[b"echo"]);
+    let writer = handles_in(&mut host, &[b"input", b"agent", b"hello", b"late"]);
+    // Its messages are counted, and so not refused.
+    let quota = Quota {
+        memory: 16 << 20,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(writer, quota));
+    host.grant(Actor::Host, writer, agent, Rights::INPUT, b"agent")
+        .expect("input right");
+    until_printed(&mut host, writer, "open\n");
+    let copy = host.fork(agent, 1).expect("forked")[0];
+    // The agent's tables are its own again: without memory for them its own
+    // read is refused as it wakes.
+    assert!(host.write_file(agent, b"/x", b""));
+    go(&mut host, writer);
+    // And what comes back meanwhile.
+    let all = memory::free_for_cells() + 1024;
+    memory::RESERVE.hold(all);
+    let waits = || crate::cell::input_waits(agent);
+    host.run_until(crate::cell::now_ns() + 5_000_000_000, |_| waits());
+    host.run_until(crate::cell::now_ns() + 30_000_000, |_| false);
+    assert!(waits() && host.finished(agent).is_none(), "nothing yet");
+    memory::RESERVE.release(all);
+    host.run_until(crate::cell::now_ns() + 5_000_000_000, |h| {
+        h.finished(agent).is_some()
+    });
+    assert_eq!(output(&host, agent), "echo hello\n", "input arrived");
+    assert!(host.kill(writer), "never cut off");
+    assert!(host.kill(copy));
     assert!(host.tree().is_empty());
 }
 

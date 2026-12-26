@@ -45,6 +45,17 @@ pub struct Request {
     pub handles: Vec<Handle>,
 }
 
+/// The standard input of a cell, which takes whole messages
+/// ([`Net::take_input`]).
+pub trait Input {
+    /// Whether it has room for `len` bytes, and the memory for them; `true`
+    /// if it takes no input.
+    fn has_room(&mut self, len: usize) -> bool;
+    /// Takes `bytes`, which it has room for; `false` if it takes no input
+    /// (none from the host, or closed).
+    fn push(&mut self, bytes: &[u8]) -> bool;
+}
+
 impl Net {
     /// The kernel's channels.
     pub fn channels(&self) -> &Channels {
@@ -843,14 +854,15 @@ impl Net {
         &self.inputs
     }
 
-    /// Hands `push` the messages waiting as cell `cell`'s standard input,
-    /// oldest first, each whole and only while it fits in `room` bytes.
-    /// What is left waits for the next call. `push` returns `false` if the
-    /// cell takes no input (none from the host, or closed): the endpoints
-    /// held for its input then close, and their senders' writes fail with
-    /// `EPIPE`.
-    pub fn take_input(&mut self, cell: u32, mut room: usize, push: &mut dyn FnMut(&[u8]) -> bool) {
-        let mut left = false;
+    /// Hands `to` the messages waiting as cell `cell`'s standard input,
+    /// oldest first, each whole and only while it has room for it. What is
+    /// left waits for the next call. A cell handed some is among the
+    /// [woken](Self::drain_woken): it may have been left out when the message
+    /// woke it. If the cell takes no input, the
+    /// endpoints held for its input close, and their senders' writes fail
+    /// with `EPIPE`.
+    pub fn take_input(&mut self, cell: u32, to: &mut impl Input) {
+        let (mut left, mut handed) = (false, false);
         let mut buf = Vec::new();
         let mut i = 0;
         while let Some(&x) = self.held.get(i) {
@@ -860,7 +872,7 @@ impl Net {
             }
             let mut refused = false;
             while let Some(len) = self.channels.peek(x.end) {
-                if len > room || buf.try_reserve(len).is_err() {
+                if !to.has_room(len) || buf.try_reserve(len).is_err() {
                     left = true;
                     break;
                 }
@@ -873,11 +885,11 @@ impl Net {
                 if got.is_err() {
                     break;
                 }
-                if !push(&buf) {
+                if !to.push(&buf) {
                     refused = true;
                     break;
                 }
-                room -= len;
+                handed = true;
                 self.touch_end(x.end ^ 1);
             }
             // Refused, or its sender went and everything it sent was taken.
@@ -888,6 +900,9 @@ impl Net {
             } else {
                 i += 1;
             }
+        }
+        if handed {
+            self.woken.push(cell);
         }
         if !left {
             self.inputs.retain(|&c| c != cell);

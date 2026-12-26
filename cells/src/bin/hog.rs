@@ -50,6 +50,11 @@
 //! `blocks` (of files), or `writes`: it writes the ALL MiB of a file again
 //! instead, until refused.
 //!
+//! With `late KIND N`, it makes N empty queues of a KIND (`pipes`; `pairs`,
+//! `tcp` and `datagrams`: sockets on the loopback; `cards`: sockets for the
+//! card) and prints `made N`; once it has the file `/go`, fills each (`cards`
+//! connect), and once it has `/end` exits with the first error, or 0.
+//!
 //! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
 //! as long as which the server keeps its side of others open, prints `keeps`
 //! and sleeps. With `closes PORT IP TAG`, it opens 100 of those others,
@@ -61,7 +66,9 @@
 #![no_main]
 
 use core::ffi::CStr;
-use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall, yield_now};
+use rhizo_cells::{
+    arg, check, loopback, nr, number, print, sleep_ns, syscall, tcp_connect, tcp_listen, yield_now,
+};
 
 const ENOMEM: isize = -12;
 const ENOSPC: isize = -28;
@@ -400,7 +407,102 @@ fn reach_out(socks: &[usize], stream: bool) -> usize {
     socks.len()
 }
 
+/// Makes `n` empty queues of `kind` and fills them once the host says so;
+/// returns the first error, or 0.
+fn late(kind: &[u8], n: usize) -> isize {
+    const O_NONBLOCK: usize = 0o4000;
+    #[cfg(target_arch = "x86_64")]
+    const SOCKETPAIR: usize = 53;
+    #[cfg(target_arch = "aarch64")]
+    const SOCKETPAIR: usize = 199;
+    const PORT: u16 = 7000;
+    let made = |r: isize| {
+        check(r >= 0, "make a queue");
+        r as usize
+    };
+    let mut ends = [0usize; 1024];
+    let ends = &mut ends[..n];
+    let listener = made(syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]));
+    if kind == b"tcp" {
+        made(tcp_listen(listener, PORT));
+    }
+    let mut fds = [0i32; 2];
+    let out = fds.as_mut_ptr() as usize;
+    for i in 0..n {
+        ends[i] = match kind {
+            b"pipes" => {
+                made(syscall(nr::PIPE2, [out, O_NONBLOCK, 0, 0, 0, 0]));
+                fds[1] as usize
+            }
+            b"pairs" | b"tcp" if i % 2 == 1 => fds[1] as usize,
+            b"pairs" => {
+                made(syscall(SOCKETPAIR, [1, 1, 0, out, 0, 0]));
+                fds[0] as usize
+            }
+            b"tcp" => {
+                let s = made(syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]));
+                made(tcp_connect(s, PORT));
+                fds[1] = made(syscall(nr::ACCEPT4, [listener, 0, 0, 0, 0, 0])) as i32;
+                s
+            }
+            b"datagrams" => {
+                let s = made(syscall(nr::SOCKET, [2, 2, 0, 0, 0, 0]));
+                let at = loopback(PORT + i as u16);
+                made(syscall(nr::BIND, [s, at.as_ptr() as usize, 16, 0, 0, 0]));
+                s
+            }
+            _ => made(syscall(nr::SOCKET, [2, 1 | O_NONBLOCK, 0, 0, 0, 0])),
+        };
+    }
+    say(b"made", n);
+    print(b"\n");
+    wait_for(c"/go");
+    if kind == b"cards" {
+        return if reach_out(ends, true) == n {
+            0
+        } else {
+            -ENOMEM
+        };
+    }
+    fill_ends(ends, kind, |i| loopback(PORT + i as u16))
+}
+
+/// Writes to each of `ends` until its queue is full or refused, a datagram
+/// to the address `to` gives; returns the first error, or 0.
+fn fill_ends(ends: &[usize], kind: &[u8], to: impl Fn(usize) -> [u8; 16]) -> isize {
+    const MSG_DONTWAIT: usize = 0x40;
+    const EAGAIN: isize = -11;
+    let (at, len) = (CHUNK.as_ptr() as usize, CHUNK.len());
+    let mut error = 0;
+    for (i, &fd) in ends.iter().enumerate() {
+        let to = to(i);
+        // A datagram that does not fit is dropped: seven of 32 KiB do.
+        for _ in 0..if kind == b"datagrams" { 7 } else { 8 } {
+            let r = match kind {
+                b"pipes" => syscall(nr::WRITE, [fd, at, len, 0, 0, 0]),
+                b"datagrams" => {
+                    let to = to.as_ptr() as usize;
+                    syscall(nr::SENDTO, [fd, at, len / 2, MSG_DONTWAIT, to, 16])
+                }
+                _ => syscall(nr::SENDTO, [fd, at, len, MSG_DONTWAIT, 0, 0]),
+            };
+            if r < 0 {
+                if r != EAGAIN && error == 0 {
+                    error = -r;
+                }
+                break;
+            }
+        }
+    }
+    error
+}
+
 fn main() -> i32 {
+    if arg(1) == Some(b"late") {
+        let error = late(arg(2).unwrap_or(b""), arg(3).map_or(0, number));
+        wait_for(c"/end");
+        return error as i32;
+    }
     if arg(1) == Some(b"keeps") {
         tell(b"keep ");
         print(b"keeps\n");

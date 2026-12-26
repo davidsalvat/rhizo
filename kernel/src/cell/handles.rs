@@ -198,7 +198,7 @@ pub(super) fn after_handles(cell: &mut Cell, frames: &Meter, state: &mut CallSta
     }
     let ended = net.take_refunds(cell.id);
     if ended != 0 {
-        frames.credit(u64::from(ended) * rhizo_cap::ROOM);
+        frames.credit_queue(u64::from(ended) * rhizo_cap::ROOM);
     }
     if net.has_dropped()
         && let Some((_, grants)) = lent()
@@ -212,6 +212,61 @@ pub(super) fn after_handles(cell: &mut Cell, frames: &Meter, state: &mut CallSta
     }
 }
 
+/// Input waits for memory. No change of a socket announces that there is some:
+/// the boot CPU looks as it polls the wire, and wakes for it when idle. When
+/// it looks next, 0 if none waits.
+static INPUT_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// How long such input is left.
+const INPUT_RETRY_NS: u64 = 10_000_000;
+
+/// When input that waits for memory is tried again, if some does.
+pub(super) fn input_due() -> Option<u64> {
+    Some(INPUT_LATE.load(Ordering::Acquire)).filter(|&due| due != 0)
+}
+
+/// Whether input waits for cell `id`.
+#[cfg(feature = "ktest")]
+pub fn input_waits(id: u32) -> bool {
+    NET.with(|net| net.input_for(id))
+}
+
+/// Has the next look at the sockets try input that waits for memory again,
+/// once it is due.
+pub(super) fn input_late(now: u64) {
+    if input_due().is_some_and(|due| due <= now) {
+        INPUT_LATE.store(0, Ordering::Release);
+        WOKEN.store(true, Ordering::Release);
+    }
+}
+
+/// A cell's standard input, for the messages waiting in endpoints the kernel
+/// holds. Without the memory for one they wait, as they do while the cell
+/// leaves no room, and are tried again ([`input_late`]).
+struct Stdin<'a>(&'a mut Live);
+
+impl rhizo_net::Input for Stdin<'_> {
+    fn has_room(&mut self, len: usize) -> bool {
+        let live = &mut *self.0;
+        live.fs.input_room().is_none_or(|room| {
+            // Under the scheduler's lock: only the allocator is asked.
+            len <= room && {
+                let made = change_with(live, memory::set_aside, |l| l.fs.make_input_room(len));
+                if made.is_err()
+                    && INPUT_LATE.swap(now_ns() + INPUT_RETRY_NS, Ordering::AcqRel) == 0
+                    && crate::arch::cpu::index() != 0
+                {
+                    crate::smp::wake(0); // it may be waiting for nothing else
+                }
+                made.is_ok()
+            }
+        })
+    }
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        self.0.fs.push_input(bytes).is_ok()
+    }
+}
+
 /// Gives `live`, which a socket change woke while it ran, the input
 /// waiting for it in endpoints the kernel holds (task 2.5): from the
 /// scheduler's nudge, under its lock, then the sockets'.
@@ -220,7 +275,7 @@ pub(super) fn after_handles(cell: &mut Cell, frames: &Meter, state: &mut CallSta
 pub(super) fn take_input(live: &mut Live) {
     NET.with(|net| {
         if net.input_for(live.cell.id) {
-            rhizo_abi::deliver_input(net, live.cell.id, &mut live.fs);
+            net.take_input(live.cell.id, &mut Stdin(live));
         }
     });
 }
@@ -243,7 +298,7 @@ fn deliver_all(sched: &mut Scheduler<Box<Live>, Option<Fair>>, net: &mut Net) {
     let ids = net.input_cells().to_vec();
     for id in ids {
         if let Some(live) = sched.find_mut(id) {
-            rhizo_abi::deliver_input(net, id, &mut live.fs);
+            net.take_input(id, &mut Stdin(live));
         }
     }
 }

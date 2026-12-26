@@ -937,6 +937,18 @@ fn a_revoked_entry_reaches_no_other_grant() {
 /// on, for writing gives the cell's standard input, each with its right;
 /// unlinking the handle ends what was opened through it, revoking it too,
 /// and an entry a copy inherited names nothing (task 2.5).
+/// The standard input of a cell with these files, as the kernel fills it.
+struct Stdin<'a>(&'a mut rhizo_fs::Fs);
+
+impl rhizo_net::Input for Stdin<'_> {
+    fn has_room(&mut self, len: usize) -> bool {
+        self.0.input_room().is_none_or(|room| len <= room)
+    }
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        self.0.push_input(bytes).is_ok()
+    }
+}
+
 #[test]
 fn cell_handles_observe_and_give_input() {
     let mut c = Cells::roots(&[Egress::None, Egress::None]);
@@ -957,9 +969,9 @@ fn cell_handles_observe_and_give_input() {
     assert_eq!(c.on(0).write_msg(i, b"line\n"), 5);
     let id = c.id(1);
     let w = c.on(1);
-    assert!(deliver_input(&mut w.net, id, &mut w.fs));
+    w.net.take_input(id, &mut Stdin(&mut w.fs));
     assert_eq!(w.read_msg(0, 64), Ok(b"line\n".to_vec()));
-    assert!(!deliver_input(&mut w.net, id, &mut w.fs), "nothing left");
+    assert!(!w.net.input_for(id), "nothing left");
     // Each way needs its right.
     assert_eq!(c.on(0).open_cell("watch", 1), -EACCES);
     assert_eq!(c.on(0).open_cell("watch", 2), -EACCES);
@@ -993,7 +1005,7 @@ fn cell_handles_observe_and_give_input() {
     assert_eq!(c.on(0).read_msg(o, 64), Ok(b"still".to_vec()));
     assert_eq!(c.on(0).write_msg(i, b"more"), 4);
     let w = c.on(1);
-    assert!(deliver_input(&mut w.net, id, &mut w.fs));
+    w.net.take_input(id, &mut Stdin(&mut w.fs));
     assert_eq!(w.read_msg(0, 64), Ok(b"more".to_vec()));
     let opener = c.id(0);
     let refunds = c.kernel().net.take_refunds(opener);
