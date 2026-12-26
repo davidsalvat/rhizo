@@ -37,7 +37,7 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
         if cpus > 1 {
-            moves_beside_watched_output(vm, vmm).map_err(on)?;
+            moves_beside_watched_output(vm, vmm, cpus).map_err(on)?;
         }
     }
     Ok(())
@@ -303,24 +303,28 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     Ok(())
 }
 
-/// A save goes on while a cell computes and prints and its output is
+/// A save goes on while a cell for each CPU computes and prints and is
 /// watched: the kernel ends a run of cells for new output, so after each
-/// slice of this one, and a transfer without its part in each run stalls.
-fn moves_beside_watched_output(vm: &mut Vm, vmm: Vmm) -> Result {
-    let saved = ballast(vm, 0)?;
+/// slice of the boot CPU, and a transfer without its part in each run
+/// stalls.
+fn moves_beside_watched_output(vm: &mut Vm, vmm: Vmm, cpus: u32) -> Result {
+    let saved = ballast_of(vm, 0, "2")?;
     done(vm, &Request::Suspend(saved))?;
-    let spin = Request::Run(Run {
+    let loud = Request::Run(Run {
         image: b"spin".to_vec(),
         argv: Vec::from([b"spin".to_vec(), b"loud".to_vec()]),
         ..Run::default()
     });
-    let (Body::Cell(spinner), _) = done(vm, &spin)? else {
-        return Err("`run` names no cell".into());
-    };
-    done(vm, &Request::Output(spinner))?;
+    let mut cells = Vec::from([saved]);
+    for _ in 0..cpus {
+        let (Body::Cell(cell), _) = done(vm, &loud)? else {
+            return Err("`run` names no cell".into());
+        };
+        done(vm, &Request::Output(cell))?;
+        cells.push(cell);
+    }
     super::save(vm, vmm, saved).map_err(|e| format!("beside watched output: {e}"))?;
-    gone(vm, spinner)?;
-    gone(vm, saved)
+    cells.into_iter().try_for_each(|cell| gone(vm, cell))
 }
 
 /// Three scopes take the places scoped transfers may wait in; a fourth is
