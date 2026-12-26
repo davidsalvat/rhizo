@@ -77,6 +77,11 @@ static SETTLING: AtomicBool = AtomicBool::new(false);
 /// When they restarted, since counting started (nanoseconds; 0: never).
 static SETTLED_AFTER: AtomicU64 = AtomicU64::new(0);
 
+/// Probe: cells taken at a time before the one they were queued at.
+pub static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Probe: by how much at most.
+pub static EARLY_NS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether counting is on.
 #[inline]
 pub fn on() -> bool {
@@ -299,6 +304,10 @@ impl Ready {
         let start = STARTED_AT.load(Ordering::Relaxed);
         LATENCY.with(|l| {
             if let Some([sched, wake]) = l.as_deref_mut() {
+                if self.queued > now {
+                    EARLY.fetch_add(1, Ordering::Relaxed);
+                    EARLY_NS.fetch_max(self.queued - now, Ordering::Relaxed);
+                }
                 if self.queued >= start.max(1) && self.queued <= now {
                     sched.record(now - self.queued);
                 }

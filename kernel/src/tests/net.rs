@@ -444,6 +444,34 @@ fn only_the_cells_waiting_on_a_socket_wake() {
 fn latencies_count_from_the_first_idle_moment() {
     use crate::prof::{self, Count};
     const SLEEPERS: u64 = 4;
+    let mut c = crate::arch::console::BootConsole;
+    let mut missed = 0;
+    for round in 0..3000 {
+        let mut host = Host::new();
+        prof::start();
+        let cells = [(); 2].map(|()| {
+            host.spawn(
+                crate::cell::test_image("yielder"),
+                &[b"yielder"],
+                false,
+                false,
+            )
+            .expect("spawn")
+        });
+        host.run(|h| cells.iter().all(|&id| h.finished(id).is_some()));
+        let report = prof::stop();
+        let (sched, requeued) = (report.sched.count(), report.count(Count::Requeued));
+        missed += requeued - sched;
+        if round % 300 == 299 || requeued != sched {
+            use core::fmt::Write;
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(&mut c),
+                "ZZ round {round} requeued {requeued} sched {sched} missed {missed} early {} max_ns {}",
+                prof::EARLY.load(core::sync::atomic::Ordering::Relaxed),
+                prof::EARLY_NS.load(core::sync::atomic::Ordering::Relaxed)
+            );
+        }
+    }
     for settle in [false, true] {
         let mut host = Host::new();
         host.wait_unwatched();
