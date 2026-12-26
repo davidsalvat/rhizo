@@ -15,6 +15,7 @@
 mod busy;
 mod parts;
 mod ports;
+mod usage;
 
 use crate::bench::{Metric, summarize};
 use crate::report::Failure;
@@ -4986,6 +4987,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         for root in roots {
             ok(&["kill", &root.to_string()])?;
         }
+        usage::cells_use(rhizo, &state, &ok)
+            .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the

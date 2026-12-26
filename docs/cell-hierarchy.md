@@ -387,6 +387,7 @@ deadline.
 ```text
 rhizo run python --parent 3 --egress model --mem 256M --cells 4
 rhizo ps --tree
+rhizo stats 3                            # its CPU time, memory, sockets, sessions
 rhizo reparent 7 --to root
 rhizo policy 7 --egress allow:tcp:10.0.2.2/32:8080
 rhizo grant channel 3 7 --label tools
@@ -405,6 +406,14 @@ so it has no size limit. It is not a picture of one instant: a cell that
 was there throughout is shown, once, and one that started or ended
 meanwhile may or may not be. `rhizo ps --tree` shows a cell whose parent
 moved or ended meanwhile at the top level.
+
+`rhizo stats` reads what each cell uses the same way, and wakes no cell. The
+kernel counts CPU time from the first question on, so that one says
+`counting`; it stops once nobody asks for ten minutes. A copy's memory counts
+all that it maps, shared or not, so the rows can add up to more than the VM
+has. `rhizo stats --json` prints one object a line for programs, with `null`
+for what the kernel does not know. A scoped client gets the use of the cells
+of its subtree, and no figure in it says what other domains hold.
 
 A client of a `rhizo scope` socket speaks the control protocol. With a
 `save` or a `load` it passes a file or a pipe (`SCM_RIGHTS`), which the

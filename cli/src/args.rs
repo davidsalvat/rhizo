@@ -152,10 +152,16 @@ Commands:
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
-  stats                      Memory and cells of the VM. The free memory is
-                             what cells may still take: not the kernel's
+  stats [<id>] [--json]      Memory and cells of the VM, and what each cell
+                             uses (<id>: that cell alone). The free memory
+                             is what cells may still take: not the kernel's
                              reserve, nor what is set aside for cells with a
-                             memory limit
+                             memory limit. A copy's memory counts all that
+                             it maps, shared or not, so the cells' can add
+                             up to more than the VM has. CPU time is counted
+                             from the first question on, and until none came
+                             for ten minutes. --json: one object a line, the
+                             VM first, null for what is not known
   fork <id> [n] [options]    Fork a running cell into n (default 1), or
                              make n cells of a template, placed as `run`'s
   suspend <id> [--tree]      Suspend a running cell (--tree: its subtree)
@@ -475,7 +481,10 @@ pub enum Command {
     Ps,
     /// `ps --tree`.
     PsTree,
-    Stats,
+    Stats {
+        id: Option<u32>,
+        json: bool,
+    },
     Fork {
         id: u32,
         n: u32,
@@ -845,7 +854,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             [flag] if flag == "--tree" => Command::PsTree,
             _ => return Err("usage: rhizo ps [--tree]".into()),
         },
-        "stats" => Command::Stats,
+        "stats" => {
+            let json = args.iter().any(|a| a == "--json");
+            let ids: Vec<_> = args.iter().filter(|a| *a != "--json").collect();
+            let id = match ids[..] {
+                [] => None,
+                [id] if !id.starts_with('-') => Some(number("cell", id)?),
+                _ => return Err("usage: rhizo stats [<id>] [--json]".into()),
+            };
+            Command::Stats { id, json }
+        }
         "fork" => {
             let (words, place, _) = split(args, &[], "fork")?;
             if place.budgets()? != rhizo_control::Budgets::NONE {
@@ -2655,6 +2673,13 @@ mod tests {
     fn tree_commands_parse() {
         assert_eq!(command("ps --tree"), Command::PsTree);
         assert!(parse_words("ps --forest").is_err());
+        let stats = |id, json| Command::Stats { id, json };
+        assert_eq!(command("stats"), stats(None, false));
+        assert_eq!(command("stats 5 --json"), stats(Some(5), true));
+        assert_eq!(command("stats --json"), stats(None, true));
+        for words in ["stats --all", "stats 5 6", "stats x"] {
+            assert!(parse_words(words).is_err(), "{words}");
+        }
         assert_eq!(command("kill 3 --tree"), Command::KillTree(3));
         let signal = |id, sig, tree| Command::Signal { id, sig, tree };
         assert_eq!(command("kill --signal TERM 3"), signal(3, 15, false));

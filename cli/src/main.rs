@@ -31,6 +31,7 @@ mod scope;
 mod screen;
 mod serve;
 mod state;
+mod stats;
 mod tree;
 mod turns;
 mod unfinished;
@@ -151,7 +152,7 @@ fn main() -> ExitCode {
             Command::Chat(chat) => chat::run(&mut Client::connect(&dir)?, &chat),
             Command::Ps => cmd_ps(&dir, false),
             Command::PsTree => cmd_ps(&dir, true),
-            Command::Stats => cmd_stats(&dir),
+            Command::Stats { id, json } => stats::run(&dir, id, json),
             Command::Fork { id, n, place } => {
                 let mut client = Client::connect(&dir)?;
                 let request = match placement(&mut client, &place)? {
@@ -1557,27 +1558,6 @@ fn give_budgets(
         };
         format!("cell {id}'s budget: {e}; the cell is {killed}")
     })
-}
-
-fn cmd_stats(dir: &Dir) -> Result<(), String> {
-    let reply = Client::connect(dir)?.call(&Request::Stats)?;
-    let Body::Stats(s) = &reply.body else {
-        return Err(format!("unexpected reply {:?}", reply.body));
-    };
-    let mib = |b: u64| b as f64 / (1 << 20) as f64;
-    println!(
-        "cells: {} running, {} suspended ({:.1} MiB of snapshots), {} templates, {} ended\n\
-         memory: {:.1} MiB free for cells of {:.1} MiB\n(in {})",
-        s.running,
-        s.suspended,
-        mib(s.snapshot_bytes),
-        s.templates,
-        s.ended,
-        mib(s.memory_free),
-        mib(s.memory_total),
-        reply.timing()
-    );
-    Ok(())
 }
 
 #[cfg(test)]

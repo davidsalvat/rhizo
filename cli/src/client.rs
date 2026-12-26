@@ -228,8 +228,7 @@ impl Client {
         }
     }
 
-    /// Calls `list`, `grants` or `approvals` in parts (both versions this
-    /// `rhizo` speaks know them): every row, and the time of all the parts
+    /// Calls `list`, `grants`, `approvals` or `usage` in parts: every row, and the time of all the parts
     /// together.
     pub fn list(&mut self, request: &Request) -> Result<Reply, String> {
         in_parts(request, &mut |r| self.call(r))
@@ -312,9 +311,13 @@ fn in_parts(
     let mut progress = Progress::default();
     let mut all: Option<Reply> = None;
     loop {
-        let mut reply = call(&Request::From {
-            from: progress.from,
-            request: Box::new(request.clone()),
+        let from = progress.from;
+        let mut reply = call(&match *request {
+            Request::Usage { cell, .. } => Request::Usage { from, cell },
+            _ => Request::From {
+                from,
+                request: Box::new(request.clone()),
+            },
         })?;
         let (more, body) = match reply.body {
             Body::Part {
@@ -343,6 +346,7 @@ fn in_parts(
                     (Body::List(a), Body::List(b)) => a.extend(b),
                     (Body::Grants(a), Body::Grants(b)) => a.extend(b),
                     (Body::Approvals(a), Body::Approvals(b)) => a.extend(b),
+                    (Body::Usage(a), Body::Usage(b)) => a.extend(b),
                     (_, other) => return Err(format!("unexpected reply {other:?}")),
                 }
                 done.ns += reply.ns;
