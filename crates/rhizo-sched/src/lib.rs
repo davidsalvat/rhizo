@@ -1867,7 +1867,8 @@ mod tests {
             Some(3),
             "next fit: the search goes on after the last tag handed out"
         );
-        assert_eq!(TagPool::NONE.clone().alloc(), None, "no tags at all");
+        let mut none = TagPool::NONE;
+        assert_eq!(none.alloc(), None, "no tags at all");
     }
 
     #[test]
