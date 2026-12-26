@@ -338,6 +338,7 @@ fn encode_node(out: &mut impl Sink, links: u32, node: &Node) {
     match node {
         Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
         Node::Stored(_) => unreachable!("no cell owns a volume on disk"),
+        Node::Device(_) => unreachable!("/dev is in no table"),
         Node::Kept(kept) => {
             out.push(3);
             out.extend_from_slice(&links.to_le_bytes());
@@ -559,7 +560,9 @@ impl Tables {
             let offset = match (self.place(at as u32), d.target) {
                 (Some(last), Target::Inode(i)) => match &self.inode(i).node {
                     Node::Dir { entries, .. } => {
-                        2 + entries.keys().take_while(|n| n[..] <= *last).count() as u64
+                        let own = entries.keys().map(|n| &n[..]);
+                        let kernel = self.kernel_names(i).iter().map(|n| n.0);
+                        2 + own.chain(kernel).filter(|n| *n <= last).count() as u64
                     }
                     _ => d.offset,
                 },
@@ -951,10 +954,10 @@ impl Tables {
             )
         };
         if !is_dir(ROOT)
-            || !is_dir(self.cwd)
+            || !(is_dir(self.cwd) || self.cwd == dev::DEV)
             || self.rhizo == Some(ROOT)
             // Neither goes while it is one of these.
-            || self.links(self.cwd) != 1
+            || (self.cwd != dev::DEV && self.links(self.cwd) != 1)
             || self.rhizo.is_some_and(|r| self.links(r) != 1)
             || self.fds.len() > FD_MAX
             || self.used > DATA_MAX / BLOCK as u64
@@ -1002,6 +1005,7 @@ impl Tables {
                 return false;
             }
             match desc.target {
+                Target::Inode(ino) if dev::inode(ino).is_some() => {}
                 Target::Inode(ino) => match self.inodes.get(ino as usize) {
                     Some(Some(i)) if !matches!(i.node, Node::Socket(_) | Node::Kept(_)) => {
                         open[ino as usize] = true;
@@ -1093,6 +1097,7 @@ impl Tables {
                     0 => *parent == ino as Ino && entries.is_empty(),
                     n => n == 1,
                 },
+                Node::Device(_) => false,
                 Node::File(_) | Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {
                     !root && inode.links <= 1
                 }
