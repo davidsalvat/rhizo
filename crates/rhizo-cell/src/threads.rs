@@ -86,14 +86,21 @@ pub struct Thread {
     pub clear_tid: u64,
     /// What it waits for.
     pub wait: Wait,
-    /// Bytes the call the thread makes again has already moved, 0 at any
-    /// other time (design D1 of `complete-blocking-calls`). Half a word, as
+    /// Bytes the call the thread makes again has already moved, or with
+    /// [`CUT`](Self::CUT) the parts of a long one, 0 at any other time
+    /// (design D1 of `complete-blocking-calls`). Half a word, as
     /// no call moves more: it takes the room beside `tid`, and a switch of
     /// threads copies no more than without it.
     pub done: u32,
 }
 
 impl Thread {
+    /// Set in [`done`](Self::done) when it holds the progress of a call that
+    /// gave up the CPU and has no count to end with (design D2 of
+    /// `bound-long-calls`): handlers wait for its end, and no snapshot holds
+    /// it, as the call may be made from its start. No count is as high.
+    pub const CUT: u32 = 1 << 31;
+
     /// A runnable thread with no clear-tid address.
     pub fn new(tid: u32, regs: Registers) -> Self {
         Self {
@@ -210,6 +217,16 @@ impl Threads {
             alarm: u64::MAX,
             look,
         })
+    }
+
+    /// Every thread in the middle of a `getrandom` makes it from its start
+    /// (design D2 of `bound-long-calls`).
+    pub fn forget_cuts(&mut self) {
+        for t in self.iter_mut() {
+            if t.done & Thread::CUT != 0 {
+                t.done = 0;
+            }
+        }
     }
 
     /// The thread that runs, or ran last.
@@ -613,6 +630,35 @@ mod tests {
         assert!(!t.waits_on_io());
         assert!(t.next(60));
         assert!(!t.wake_io(), "nobody waits any more");
+    }
+
+    #[test]
+    fn only_threads_waiting_on_descriptors_make_their_calls_again() {
+        let commit = Wait::Commit {
+            result: 0,
+            mount: 1,
+            number: 2,
+        };
+        for wait in [
+            Wait::Sleep(1000),
+            Wait::Sleep(u64::MAX),
+            futex(0x2000, u32::MAX, None),
+            futex(0x2000, u32::MAX, Some(1000)),
+            Wait::Volume,
+            commit,
+        ] {
+            let mut t = three();
+            t.block(Wait::Io { until: None }); // 7
+            assert!(t.next(0));
+            t.block(wait); // 8
+            assert!(t.next(0));
+            assert!(t.wake_io());
+            let waits: Vec<Wait> = [7, 8, 9]
+                .iter()
+                .map(|&tid| t.get_mut(tid).unwrap().wait)
+                .collect();
+            assert_eq!(waits, [Wait::Again, wait, Wait::Ready]);
+        }
     }
 
     #[test]

@@ -453,6 +453,12 @@ pub trait Services: Console {
     fn realtime_ns(&mut self) -> u64;
     /// Fills `out` with random bytes.
     fn random(&mut self, out: &mut [u8]);
+    /// Asked by a long call of cell `cell` between two pieces: whether it is
+    /// to give up the CPU, as the host waits for the cell or its time slice
+    /// is over (design D1 of `bound-long-calls`).
+    fn wanted(&mut self, _cell: u32) -> bool {
+        false
+    }
     /// Whether the cell may take `bytes` more memory (pages, or kernel-held
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself; a cell without a memory
@@ -913,6 +919,10 @@ pub struct Abi {
     /// D2 of `close-cross-cell-leaks`): two bytes, so the handler, kept
     /// with every cell, does not grow.
     next_port: u16,
+    /// Whether a `getrandom` was cut in this cell: what its threads have of
+    /// one before that comes from the cell it is a copy of, which was given
+    /// the same bytes (design D2 of `bound-long-calls`).
+    cut: bool,
 }
 
 /// Kernel memory a pipe counts against the cell's memory, from `pipe2` to
@@ -953,6 +963,7 @@ impl Abi {
             arch,
             reported: [0; 16],
             next_port: 0,
+            cut: false,
         }
     }
 
@@ -1253,7 +1264,7 @@ impl Abi {
             Some(Sys::SchedGetscheduler) => sched_policy(cell, cx, a[0], None),
             // Declined on purpose, as `rseq`: libuv falls back to `epoll`.
             Some(Sys::IoUringSetup) => -ENOSYS,
-            Some(Sys::Getrandom) => getrandom(cx, a[0], a[1]),
+            Some(Sys::Getrandom) => return self.getrandom(cell, cx, a[0], a[1]),
             Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
             Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
@@ -1506,6 +1517,66 @@ impl Abi {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// `getrandom(buf, len, flags)`: fills all of it, giving up the CPU
+    /// between two pieces when it is wanted. The other threads of the cell go
+    /// on meanwhile (design D4 of `bound-long-calls`).
+    #[inline(never)]
+    fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        addr: u64,
+        len: u64,
+    ) -> Outcome {
+        const PIECE: u64 = 16 * 1024;
+        let was_cut = cell.threads.current().done & Thread::CUT != 0;
+        if was_cut {
+            self.own_cuts(cell);
+        }
+        let before = core::mem::take(&mut cell.threads.current_mut().done);
+        let mut done = match before & Thread::CUT {
+            0 => 0,
+            _ => u64::from(before & !Thread::CUT) * PIECE,
+        };
+        let result = 'call: loop {
+            let end = len.min(done + PIECE);
+            while done < end {
+                let n = (end - done).min(CHUNK as u64) as usize;
+                let mut buf = [0u8; CHUNK];
+                cx.services.random(&mut buf[..n]);
+                if cx.write(addr.wrapping_add(done), &buf[..n]).is_err() {
+                    break 'call if done == 0 { -EFAULT } else { done as i64 };
+                }
+                done += n as u64;
+            }
+            if done >= len {
+                break done as i64;
+            }
+            if cx.services.wanted(cell.id) {
+                self.own_cuts(cell);
+                let t = cell.threads.current_mut();
+                t.done = Thread::CUT | (done / PIECE) as u32;
+                t.regs.pc -= self.arch.syscall_len();
+                return Outcome::Yield;
+            }
+        };
+        cell.regs_mut().gpr[0] = result as u64;
+        // A signal that came between two pieces waited for the end.
+        match cell.signals {
+            Some(_) if was_cut => Outcome::Signal,
+            _ => Outcome::Resume,
+        }
+    }
+
+    /// The first time a `getrandom` is cut in this cell, or goes on: any
+    /// progress its threads have is that of the cell it is a copy of. Asked
+    /// here so that a copy, made far more often, pays nothing.
+    fn own_cuts(&mut self, cell: &mut Cell) {
+        if !core::mem::replace(&mut self.cut, true) {
+            cell.threads.forget_cuts();
         }
     }
 
@@ -2204,24 +2275,6 @@ fn sched_policy<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         Some(addr) => put(cx, addr, &[0; 4]),
         None => 0,
     }
-}
-
-fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-    cx: &mut Context<'_, F, M, T, A, S>,
-    addr: u64,
-    len: u64,
-) -> i64 {
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(CHUNK as u64) as usize;
-        let mut buf = [0u8; CHUNK];
-        cx.services.random(&mut buf[..n]);
-        if cx.write(addr.wrapping_add(done), &buf[..n]).is_err() {
-            return if done == 0 { -EFAULT } else { done as i64 };
-        }
-        done += n as u64;
-    }
-    done as i64
 }
 
 /// Monotonic deadline of a sleep on `clock` for the `timespec` at `addr`
