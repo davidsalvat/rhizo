@@ -419,6 +419,9 @@ impl Host {
             VIEWS.with(|t| {
                 let id = t.to_end.pop();
                 t.ending = id.is_some();
+                if !t.ending {
+                    t.to_end = Vec::new(); // its room too
+                }
                 id
             })
         };

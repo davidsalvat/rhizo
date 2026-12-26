@@ -522,6 +522,8 @@ fn copies_past_the_grants_share_the_files() {
 /// has anything of the view.
 fn a_view_is_taken_from_cells_without_memory() {
     const COPIES: usize = 200;
+    // The log's own memory, which stays, before memory is measured.
+    crate::audit::caused(crate::audit::Kind::Ended, 0, 0, b"");
     let before = memory_balance();
     let mut host = Host::new();
     let (owner, holder, g, mut ids) = many_names_and_a_view(&mut host, COPIES);
