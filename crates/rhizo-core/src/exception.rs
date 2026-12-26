@@ -637,6 +637,7 @@ mod tests {
         assert_eq!(s(at(16, 0, None)), Some((8, 0, 0x40_1000)), "x87");
         assert_eq!(s(at(19, 0, None)), Some((8, 0, 0x40_1000)), "SIMD");
         assert_eq!(s(at(3, 0, None)), Some((5, 0x80, 0)));
+        assert_eq!(s(at(1, 0, None)), Some((5, 0x80, 0)), "a step");
         assert_eq!(s(at(17, 0, None)), Some((7, 1, 0)));
         assert_eq!(s(at(DOUBLE_FAULT, 0, None)), None);
     }

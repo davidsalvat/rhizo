@@ -81,6 +81,8 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
     ("rhizo-volume", "suspend_copies_ns", "volume.suspend_copies"),
     ("rhizo-volume", "remove_open_ns", "volume.remove_open"),
+    ("rhizo-signal", "raise_ns", "signal.raise"),
+    ("rhizo-signal", "rtt_ns", "signal.rtt"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
     ("rhizo-save", "track_fault_ns", "cell.track_fault"),
 ];
