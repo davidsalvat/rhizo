@@ -265,11 +265,15 @@ one that is not a regular file and for `MAP_SHARED`.
 `mmap` with `MAP_FIXED` SHALL map at the page-aligned address given, in
 place of whatever was mapped there (anonymous memory, a file, or nothing);
 an address that is not page aligned or a range past the cell's addresses
-SHALL fail with `EINVAL`, and the first page with `EPERM`.
+SHALL fail with `EINVAL`, and an address below 64 KiB with `EPERM`.
 
 #### Scenario: Anonymous memory over a file
 - **WHEN** a cell maps a file and then anonymous memory over its last page with `MAP_FIXED`
 - **THEN** the call returns the address given and that page reads as zero
+
+#### Scenario: The lowest addresses
+- **WHEN** a cell maps a page at 60 KiB and one at 64 KiB, both with `MAP_FIXED`
+- **THEN** the first call returns `-EPERM` and the second the address given
 
 ### Requirement: Start-up calls of distribution programs
 The kernel SHALL implement `statx` (the fields `newfstatat` gives),
@@ -468,18 +472,29 @@ stack pages it had and its new pages counted against its own memory.
 `getpid` SHALL return the cell's identifier within its domain, counted
 from 1 for the domain's root in the order its cells are made, and thread
 identifiers SHALL derive from it, so that no identifier tells anything of
-other domains.
+other domains. It SHALL be at most 2^31 - 1, a positive `pid_t`, and never
+given twice: a domain that gave that one SHALL take no child, copy or moved
+cell, and a cell resumed there SHALL keep the number it had.
 
 #### Scenario: Busy neighbour
 - **WHEN** another domain makes and ends 500 cells between the start of two roots
 - **THEN** both roots read 1 from `getpid`
+
+#### Scenario: A domain out of numbers
+- **WHEN** a domain gave 2^31 - 1, and a child, a copy or a move into it is asked for
+- **THEN** each is refused with nothing changed and an audit record that names the reason, `ENOMEM` to a cell, and its cells still move to domains of their own
+
+#### Scenario: Resume in a domain out of numbers
+- **WHEN** a cell of such a domain is suspended and resumed
+- **THEN** it runs on, and reads from `getpid` what it read before
 
 ### Requirement: Copies are told apart
 `madvise` SHALL accept `MADV_WIPEONFORK` and `MADV_KEEPONFORK` on
 private anonymous memory: in every copy of a cell (fork, template copy,
 load of a snapshot file, resume) the wiped ranges SHALL read as zero,
 and the source SHALL keep its contents. A copy's `getpid` SHALL differ
-from its source's, so libraries that detect a fork by it reseed.
+from its source's, so libraries that detect a fork by it reseed, but for a
+cell resumed in a domain that has no number left ("Identifiers per domain").
 
 #### Scenario: Wiped page
 - **WHEN** a cell marks a page `MADV_WIPEONFORK`, writes 1 in it, and is forked, copied from a template of it and resumed from its snapshot

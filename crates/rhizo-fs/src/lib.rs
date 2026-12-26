@@ -1917,6 +1917,27 @@ impl Tables {
         self.unasked(|t| t.put_file_in(path, data))
     }
 
+    /// As [`put_file`](Self::put_file), into the files of a cell that runs:
+    /// `NoMemory`, with nothing changed, without room for the directory and
+    /// the file it would copy.
+    pub fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
+        let mut changed = [ROOT; 2];
+        for part in path.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+            let dir = changed[0];
+            match self.step(dir, part) {
+                Ok(next) => changed = [next; 2],
+                Err(_) => {
+                    if let Node::Dir { entries, .. } = &self.inode(dir).node {
+                        changed[1] = entries.get(part).copied().unwrap_or(dir);
+                    }
+                    break;
+                }
+            }
+        }
+        self.may_change(&changed)?;
+        self.put_file(path, data)
+    }
+
     fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
         let mut prefix = Vec::new();
         let parts: Vec<&[u8]> = path

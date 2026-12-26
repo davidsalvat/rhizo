@@ -15,9 +15,6 @@ pub(super) struct Shared {
     /// tree needs it, and within exclusive CPU sets once a domain has one
     /// ([`Host::reshare`]).
     pub(super) sched: Scheduler<Box<Live>, Option<Fair>>,
-    /// When each CPU took the cell it runs: the start of the slice charged
-    /// to it while cells share by weight.
-    pub(super) taken: [u64; MAX_CPUS],
     pub(super) tags: TagPool,
     /// Cells that ended since the host last looked ([`Host::collect`]).
     pub(super) ended: Vec<Finished>,
@@ -57,6 +54,13 @@ pub(super) struct Shared {
 /// `host-ops-per-cell`). Cell identifiers are never reused, so one word
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
+
+/// When each CPU took the cell it runs: the start of its slice, charged to
+/// the cell while cells share by weight, and past which the cell's long
+/// calls give up the CPU (design D1 of `bound-long-calls`). Only CPU `n`
+/// writes and reads entry `n` (those that run a gang each have their own),
+/// so relaxed accesses are enough.
+pub(super) static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Whether a host operation waits for cell `id`.
 pub(super) fn claimed(id: u32) -> bool {
@@ -182,7 +186,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
-            s.taken[cpu] = now;
+            TAKEN[cpu].store(now, Ordering::Relaxed);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now);
@@ -191,7 +195,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         }
         if !oldest && let Some(gang) = join(s, cpu, now) {
             s.on_cpu[cpu] = gang.1;
-            s.taken[cpu] = now; // the last CPU to leave gives the cell back
+            TAKEN[cpu].store(now, Ordering::Relaxed); // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now);
@@ -412,7 +416,6 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             if filed {
                 wake_woken(s, cpu, now_ns);
             }
-            let taken = s.taken[cpu];
             if claimed(live.cell.id) || filed {
                 charge_if_shared(s, cpu, live.cell.id);
                 if claimed(live.cell.id) {
@@ -421,7 +424,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                     file(s, Some(cpu), live);
                 }
             } else {
-                s.sched.requeue_charged(cpu, live, || slice(taken));
+                s.sched.requeue_charged(cpu, live, || slice(cpu));
             }
         }
         s.running -= 1;
@@ -463,8 +466,9 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
     wake | if over { others & 1 } else { 0 }
 }
 
-/// The length and end of a slice taken at `taken`, ending now.
-fn slice(taken: u64) -> (u64, u64) {
+/// The length and end of the slice `cpu` ran, ending now.
+fn slice(cpu: usize) -> (u64, u64) {
+    let taken = TAKEN[cpu].load(Ordering::Relaxed);
     let now = now_ns();
     (now.saturating_sub(taken), now)
 }
@@ -482,7 +486,7 @@ pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
 /// the run queues until its period ends. Only while cells share by weight.
 #[inline(never)]
 fn charge(s: &mut Shared, cpu: usize, id: u32) {
-    let (ns, now) = slice(s.taken[cpu]);
+    let (ns, now) = slice(cpu);
     s.sched.charge(cpu, id, ns, now);
 }
 
@@ -555,10 +559,15 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
         signals::forget_kept(live.cell.id);
+        let Captured {
+            bytes: output,
+            lost,
+        } = live.output.unwrap_or_default();
         let finished = Finished {
             id: live.cell.id,
             ending,
-            output: live.output.unwrap_or_default(),
+            output,
+            lost,
             cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,

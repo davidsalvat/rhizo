@@ -278,7 +278,7 @@ pub(super) fn rhizo_files(fs: &mut Fs) {
     // A tree with no room for two entries refuses the cell's own files
     // first: the directory then reads as missing.
     let _ = fs.rhizo_dir();
-    let _ = fs.rhizo_put(rhizo_fs::Place::Inbox, rhizo_fs::Kept::Inbox);
+    let _ = fs.unasked(|t| t.rhizo_put(rhizo_fs::Place::Inbox, rhizo_fs::Kept::Inbox));
 }
 
 impl Host {
@@ -391,7 +391,7 @@ impl Host {
             grants.grant(tree, net.channels(), by, object, ask)
         })?;
         let place = rhizo_fs::Place::Cell(label.as_bytes());
-        let put = self.with_live(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
+        let put = self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
         let refused = match put {
             Some(Ok(())) => return Ok(g),
             Some(Err(rhizo_fs::Error::Exists)) => CapError::Exists,
@@ -499,13 +499,14 @@ impl Host {
         })?;
         let place = rhizo_fs::Place::Chan(label.as_bytes());
         for (k, (&(_, s), holder)) in made.iter().zip([a, b]).enumerate() {
-            let put = self.with_live(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Socket(s)));
+            let put =
+                self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Socket(s)));
             if put == Some(Ok(())) {
                 continue;
             }
             // Take back the entries made, then let go of both ends.
             for &c in &[a, b][..k] {
-                let _ = self.with_live(c, |l| l.fs.rhizo_take(place));
+                let _ = self.change_files(c, |l| l.fs.rhizo_take(place));
             }
             self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &made));
             return Err(match put {

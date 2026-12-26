@@ -598,6 +598,55 @@ fn a_listener_not_parked_here_is_bound_again() {
     assert!(other.accept(l2).is_ok());
 }
 
+/// [`Net::abort`] resets the other end, whatever either still had to read
+/// and wherever that end is; it closes the caller's.
+#[test]
+fn an_aborted_connection_is_reset_at_the_other_end() {
+    for (theirs, ours) in [("", ""), ("unread", ""), ("", "unread"), ("a", "b")] {
+        let mut net = Net::new();
+        let (kernel, cell, _) = connection(&mut net, 21);
+        for (from, bytes) in [(kernel, theirs), (cell, ours)] {
+            if !bytes.is_empty() {
+                assert_eq!(net.send(from, bytes.as_bytes(), None), Ok(bytes.len()));
+            }
+        }
+        let open = net.open();
+        net.abort(kernel);
+        assert_eq!(net.open(), open - 1, "its own end is closed");
+        assert_reset_sequence(&mut net, cell);
+    }
+
+    // The cell shut its side first: a reset all the same.
+    let mut net = Net::new();
+    let (kernel, cell, _) = connection(&mut net, 21);
+    net.shutdown(cell, Shutdown::Write).unwrap();
+    net.abort(kernel);
+    assert_eq!(drain(&mut net, cell), Err(Error::ConnReset));
+
+    // The cell closed first: only the caller's end is left to close.
+    let (kernel, cell, _) = connection(&mut net, 22);
+    net.release(cell);
+    let open = net.open();
+    net.abort(kernel);
+    assert_eq!(net.open(), open - 1);
+
+    // Not accepted yet: accepted, then reset.
+    let l = listener(&mut net, 23);
+    let kernel = net.socket(Family::Inet, Type::Stream).unwrap();
+    net.connect(kernel, &inet(LOOPBACK, 23)).unwrap();
+    net.abort(kernel);
+    let cell = net.accept(l).unwrap();
+    assert_reset_sequence(&mut net, cell);
+
+    // Suspended: reported once the cell is back.
+    let (kernel, cell, _) = connection(&mut net, 24);
+    let r = net.export(cell, 0).unwrap();
+    net.release(cell);
+    net.abort(kernel);
+    let (back, _) = net.adopt(&r, 0, 0).unwrap();
+    assert_reset_sequence(&mut net, back);
+}
+
 /// The calls on a reset connection: `ECONNRESET` once, then the end of the
 /// stream for reads and `EPIPE` for writes.
 fn assert_reset_sequence(net: &mut Net, h: Handle) {
