@@ -13,6 +13,7 @@ use rhizo_control::{
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::thread;
 use std::time::{Duration, Instant};
 
 const SHAPE: VolumeShape = VolumeShape {
@@ -200,7 +201,7 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let mut vm = boot()?;
     life(&mut vm)?;
     refused_beside_another(&mut vm)?;
-    let file = saved_and_loaded(&mut vm, vmm)?;
+    let (file, tree) = saved_and_loaded(&mut vm, vmm)?;
     // Killed: what a cell made durable is there.
     drop(vm);
     let mut vm = boot()?;
@@ -224,6 +225,8 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         other => return Err(format!("a volume that changed since, unnamed: {other:?}")),
     }
     goes_on(&mut vm, cell, "loaded")?;
+    done(&mut vm, &Request::Kill(cell))?;
+    refused_beside_a_load(&mut vm, vmm, &tree)?;
     load_cut(&mut vm, vmm, &file)?;
     drop(vm);
     let vm = Vm::boot(vmm, kernel, on(path), Stdio::null())?;
@@ -289,8 +292,8 @@ fn refused_beside_another(vm: &mut Vm) -> Result {
     done(vm, &remove("spare")).map(drop)
 }
 
-/// The load of `file` with volume `spare` for its label.
-fn load_with_spare(size: usize, host: rhizo_control::Host) -> Request {
+/// The load of a file of `size` bytes with volume `name` for its label.
+fn load_with(name: &str, size: usize, host: rhizo_control::Host) -> Request {
     Request::Load {
         size: size as u64,
         template: false,
@@ -300,10 +303,35 @@ fn load_with_spare(size: usize, host: rhizo_control::Host) -> Request {
         bind_accel: Vec::new(),
         bind_volume: Vec::from([VolumeBind {
             label: b"data".to_vec(),
-            name: b"spare".to_vec(),
+            name: name.into(),
             write: true,
         }]),
     }
+}
+
+/// A request on the volume of a load that moves, of bundle `tree`, is
+/// refused: the load still gives it to its cell.
+fn refused_beside_a_load(vm: &mut Vm, vmm: Vmm, tree: &[u8]) -> Result {
+    let (cell, _) = run(vm, "missing", None)?;
+    let transfer = Transfer::new(vmm)?;
+    let load = vm.submit(&load_with("data", tree.len(), transfer.host))?;
+    let mut stream = transfer.accept()?;
+    let blind = grant(cell, "data", "blind", rights::WRITE);
+    refused(vm, &blind, Error::Invalid, "`read`")?;
+    // Not detached a little later either.
+    thread::sleep(Duration::from_millis(500));
+    stream
+        .write_all(tree)
+        .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+        .map_err(|e| format!("transfer: {e}"))?;
+    match next(vm, &[load])?.1 {
+        Message::Done {
+            body: Body::Newer { cells, .. },
+            ..
+        } if cells.len() == 1 => goes_on(vm, cells[0], "loaded")?,
+        other => return Err(format!("a load beside a refusal: {other:?}")),
+    }
+    done(vm, &Request::Kill(cell)).map(drop)
 }
 
 /// A load whose host closes halfway leaves its volume attached to nobody,
@@ -318,7 +346,7 @@ fn load_cut(vm: &mut Vm, vmm: Vmm, file: &[u8]) -> Result {
     let transfer = Transfer::new(vmm)?;
     let host = transfer.host;
     let sent = transfer.send(file[..file.len() / 2].to_vec());
-    match vm.call(&load_with_spare(file.len(), host))?.0 {
+    match vm.call(&load_with("spare", file.len(), host))?.0 {
         Message::Failed { .. } => {}
         other => return Err(format!("half a file, loaded: {other:?}")),
     }
@@ -359,7 +387,7 @@ fn connection_ends(mut vm: Vm, (vmm, accel): (Vmm, Accel), file: &[u8]) -> Resul
         return Err("`stats` gave none".into());
     };
     let transfer = Transfer::new(vmm)?;
-    vm.submit(&load_with_spare(file.len(), transfer.host))?;
+    vm.submit(&load_with("spare", file.len(), transfer.host))?;
     let mut stream = transfer.accept()?;
     stream
         .write_all(&file[..file.len() / 2])
@@ -554,8 +582,9 @@ fn life(vm: &mut Vm) -> Result {
     Ok(())
 }
 
-/// A cell saved with its volume, and loaded with it bound: its file.
-fn saved_and_loaded(vm: &mut Vm, vmm: Vmm) -> Result<Vec<u8>> {
+/// A cell saved with its volume, and loaded with it bound: its file, and its
+/// bundle.
+fn saved_and_loaded(vm: &mut Vm, vmm: Vmm) -> Result<(Vec<u8>, Vec<u8>)> {
     let (cell, watch) = run(vm, "across", Some(("data", true)))?;
     says(vm, watch, "ready")?;
     done(vm, &Request::Suspend(cell))?;
@@ -614,5 +643,5 @@ fn saved_and_loaded(vm: &mut Vm, vmm: Vmm) -> Result<Vec<u8>> {
     done(vm, &Request::Resume(cell))?;
     goes_on(vm, cell, "loaded")?;
     done(vm, &Request::VolumeRemove(b"other".to_vec()))?;
-    Ok(file)
+    Ok((file, tree))
 }

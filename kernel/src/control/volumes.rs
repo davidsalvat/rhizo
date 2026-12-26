@@ -227,15 +227,14 @@ impl Server {
         self.release_all(&names);
     }
 
-    /// Detaches those of `names` that no cell holds, and that neither the
-    /// load that moves nor a request that waits is to give one.
+    /// Detaches those of `names` that no cell holds, but those that the load
+    /// that moves is to give one: a request that waits attaches again what
+    /// it misses.
     pub(super) fn release_all(&mut self, names: &[Vec<u8>]) {
         if names.is_empty() {
             return;
         }
-        let moving = self.moving.iter().flat_map(|m| m.names(self));
-        let waiting = self.stored.iter().flat_map(|w| self.names(&w.request));
-        let wanted: Vec<Vec<u8>> = moving.chain(waiting).collect();
+        let wanted = self.moving.as_ref().map_or(Vec::new(), |m| m.names(self));
         for name in names.iter().filter(|n| !wanted.contains(n)) {
             self.host.release_volume(name);
         }

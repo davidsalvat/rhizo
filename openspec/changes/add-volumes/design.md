@@ -624,9 +624,18 @@ when done, cells running meanwhile, as a `load` does.
   requests are answered; those that wait take their turns, one step of the
   store at a time, at most 32 of them. A new connection of the host drops
   them with what they had done.
+- One that needs nothing more of the store does not wait for those before
+  it, nor does any wait behind a transfer that waits for another to end: a
+  slow host of one scope holds only transfers. `volumes` waits for one read
+  or write of the store's table at most.
+- **A disk that never answers** is given up 30 s after it was asked: every
+  request that waits is then refused, `volumes` with them, and the power
+  off goes on. A disk that is slow and answers has no such limit: requests
+  on volumes wait for its steps before theirs, and the power off for all
+  that is left to write.
 - `run`, a grant and a load first attach every volume they name, and are
   then executed whole. Whatever comes of them, a volume no cell holds is
-  detached.
+  detached, but one that the load in progress is to give a cell.
 - A loaded cell takes its volumes as it is resumed, as it takes its other
   bindings: its `resume` waits for the attach, and names the volumes that
   changed. A bundle runs from its load, whose reply names them. If the cell
@@ -641,9 +650,10 @@ when done, cells running meanwhile, as a `load` does.
   waited for: a file that then names a commit the disk lost is refused as it
   is bound.
 - `shutdown` stops the cells, then waits for every volume: for a disk that
-  never answers, until it counts as failed.
+  never answers, 30 s in all, as it is given up once for every volume.
 - A scoped client gets none of it, nor may it resume a loaded cell that is
-  to get volumes. It may save, which waits as above.
+  to get volumes. It may save, which waits as above, and list the grants
+  of its own cells: a volume's number, rights and label, not its name.
 
 ## D10. Cost
 
