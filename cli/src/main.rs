@@ -115,8 +115,8 @@ fn main() -> ExitCode {
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
-            Command::Help => {
-                print!("{}", args::USAGE);
+            Command::Help(text) => {
+                print!("{text}");
                 Ok(())
             }
             Command::Up(up) => cmd_up(&dir, &up),
