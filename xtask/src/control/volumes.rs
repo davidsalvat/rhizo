@@ -12,7 +12,7 @@ use rhizo_control::{
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -523,6 +523,119 @@ fn silent_disk(vm: &mut Vm) -> Result {
         true => Ok(()),
         false => Err(format!("a disk that never answers: {all:?}")),
     }
+}
+
+/// A VM's state directory and what is asked of it with `rhizo`; removed,
+/// and its VM powered off, with this.
+struct State<'a> {
+    rhizo: &'a Path,
+    dir: PathBuf,
+}
+
+impl State<'_> {
+    /// Whether `rhizo words` succeeded, and what it said.
+    fn ask(&self, words: &[&str]) -> Result<(bool, String)> {
+        let mut command = Command::new(self.rhizo);
+        command.arg("--state").arg(&self.dir).args(words);
+        let out = command.stdin(Stdio::null()).output();
+        let out = out.map_err(|e| format!("cannot run {}: {e}", self.rhizo.display()))?;
+        let said = [out.stdout, out.stderr].concat();
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        ))
+    }
+
+    /// Fails unless `rhizo words` ends as `ok` says, having said `what`.
+    fn says(&self, words: &[&str], ok: bool, what: &str) -> Result<String> {
+        match self.ask(words)? {
+            (is, said) if is == ok && said.contains(what) => Ok(said),
+            (_, said) => {
+                let words = words.join(" ");
+                Err(format!("`rhizo {words}`: expected `{what}`, said {said}"))
+            }
+        }
+    }
+}
+
+impl Drop for State<'_> {
+    fn drop(&mut self) {
+        let _ = self.ask(&["down"]);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The same with `rhizo` (spec `control-plane`, "Volume commands" and
+/// "Giving a cell a volume"): a store has one VM, and what a cell made
+/// durable is there after the VM was killed.
+pub(super) fn commands(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path) -> Result {
+    let tools = crate::tools::dir()?;
+    let named = |what: &str| tools.join(format!("volumes-{}-{what}", std::process::id()));
+    let store = Store(named("store.img"));
+    let saved = Store(named("cell.rhzc"));
+    let (path, saved) = (store.0.to_string_lossy(), saved.0.to_string_lossy());
+    let state = |what| State {
+        rhizo,
+        dir: named(what),
+    };
+    let (vm, other) = (state("a"), state("b"));
+    let kernel = kernel.to_string_lossy();
+    let arch = crate::arch::current().id();
+    let up = ["up", "--vmm", vmm.id(), "--arch", arch, "--accel"];
+    let up = [
+        &up[..],
+        &[accel.id(), "--kernel", &kernel, "--store", &path],
+    ]
+    .concat();
+    vm.says(&[&up[..], &["--store-size", "64M"]].concat(), true, "is up")?;
+    other.says(&up, false, "another VM uses it")?;
+    other.says(&["ps"], false, "")?;
+
+    let create = "volume create data --size 4M --files 64 --cache 1M";
+    let create: Vec<&str> = create.split(' ').collect();
+    vm.says(&create, true, "made volume data")?;
+    let keep = ["run", "volume", "--volume", "data:/v:rw", "--", "keep"];
+    vm.says(&keep, true, "kept")?;
+    // It checks that it cannot write there.
+    let find = ["run", "volume", "--volume", "data:/v", "--", "find"];
+    vm.says(&find, true, "found")?;
+    if !super::vmm_ends_with_its_server(&vm.dir)? {
+        return Err("the VMM outlived its server".into());
+    }
+    vm.says(&up, true, "is up")?;
+    vm.says(&find, true, "found")?;
+
+    // The identifier in `cell N started` and `as suspended cell N`.
+    let cell = |said: &str| -> Result<String> {
+        let after = said.split("cell ").nth(1).unwrap_or_default();
+        let id: String = after.chars().take_while(char::is_ascii_digit).collect();
+        (!id.is_empty())
+            .then_some(id)
+            .ok_or(format!("no cell in {said}"))
+    };
+    let run = ["run", "volume", "--detach", "--volume", "data:/v:rw"];
+    let id = cell(&vm.says(&[&run[..], &["--", "across"]].concat(), true, "started")?)?;
+    vm.says(&["suspend", &id], true, "suspended")?;
+    vm.says(&["save", &id, &saved], true, "")?;
+    vm.says(&["kill", &id], true, "killed")?;
+    let load = ["load", &saved, "--bind-volume", "data=data:rw"];
+    let id = cell(&vm.says(&load, true, "suspended cell")?)?;
+    vm.says(&["resume", &id], true, "resumed")?;
+    vm.says(&["grants", &id], true, "[read,write] as data")?;
+    vm.says(&["kill", &id], true, "killed")?;
+
+    let run = ["run", "volume", "--detach", "--", "rounds"];
+    let id = cell(&vm.says(&run, true, "started")?)?;
+    let grant = ["grant", "volume", "data", "--to", &id, "--at", "/v"];
+    let write = ["--rights", "read,write", "--label", "l"];
+    let granted = vm.says(&[&grant[..], &write].concat(), true, "[read,write] as l")?;
+    let grant = granted.split(' ').nth(1).unwrap_or_default();
+    vm.says(&["volume", "ls"], true, "4.0 MiB")?;
+    let remove = ["volume", "rm", "data"];
+    vm.says(&remove, false, "a cell holds it")?;
+    vm.says(&["revoke", grant], true, "revoked")?;
+    vm.says(&remove, true, "removed volume data")?;
+    vm.says(&["volume", "ls"], true, "0 volumes").map(drop)
 }
 
 /// Volumes made, granted, refused, revoked and removed.

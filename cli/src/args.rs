@@ -23,6 +23,12 @@ Commands:
       --accelerator <spec>   Register an accelerator the VM's broker serves,
                              which `run --accel` gives cells handles on
                              (protocol 6): fake (the deterministic engine)
+      --store <file>         The file that holds the VM's volumes, made if
+                             missing; one VM uses it at a time. What a cell
+                             made durable in a volume outlives the VM
+                             (protocol 16)
+      --store-size <size>    A new store's size (default 16G, which takes
+                             room only as volumes fill)
       --pin                  Each vCPU on a host core of its own, for
                              exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
@@ -112,6 +118,10 @@ Commands:
       --accel-kv <size>      Memory of the cell its sessions' KV may take
                              in its snapshots, so that a resume prefills
                              nothing again (default 0)
+      --volume <name>:<path>[:rw]
+                             Volume <name> as directory <path>, to read, or
+                             to write too with :rw. Repeated, several
+                             (protocol 16)
       --modules <file>       Its module policy (TOML: [budget], approver,
                              [[allow]] entries), with a kernel endpoint to
                              add modules on, before it first runs
@@ -180,6 +190,7 @@ Commands:
                              tracked in turn)
   load <file> [--template] [--bind <label>=<id>[:<r,..>]]...
        [--bind-accel <label>=<accelerator>]...
+       [--bind-volume <label>=<name>[:rw]]...
        [--publish [<address>:]<port>:<cell port>]... [options]
                              Load a saved file as a suspended cell, or as a
                              template, into this VM, placed as `run`'s;
@@ -197,6 +208,11 @@ Commands:
                              their KV imported, or their tokens prefilled
                              again on another model; a subtree's file
                              loads whole as running cells, its root a root;
+                             --bind-volume <label>=<name> gives it volume
+                             <name> for the one it held as <label>, to read,
+                             or with :rw to write too if it could; it must be
+                             the same volume, and no older than the save; one
+                             that changed since is said (protocol 16);
                              --publish as `run`'s, for one cell
   grant cell <id> --to <holder> --rights <r,..> --label <name>
                              Give running cell <holder> a handle on cell
@@ -216,6 +232,19 @@ Commands:
                              --accel-kv as `run` does; rights: infer,
                              compute, stats
                              (protocol 6)
+  grant volume <name> --to <holder> --at <path> [--rights <r,..>]
+               [--label <l>]
+                             Give running cell <holder> volume <name> as
+                             directory <path>; rights: read (default), write;
+                             the label is the name unless given (protocol 16)
+  volume create <name> --size <size> [--files <n>] [--cache <size>]
+                             Make an empty volume in the VM's store: room for
+                             <size> of file contents and <n> files and
+                             directories (default 4096); --cache (default 8M)
+                             is memory of the VM it takes while a cell has it
+  volume ls                  List the volumes, and what `grants` calls those
+                             that cells hold
+  volume rm <name>           Remove a volume no cell holds, with its files
   revoke <grant>             Revoke a grant and everything derived from it
   grants [<id>]              List the grants cell <id> holds or that are on
                              it (default: every grant)
@@ -398,6 +427,9 @@ pub struct Up {
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
     pub accelerator: Option<String>,
+    /// The volumes' file (`--store`), and its size if it is made.
+    pub store: Option<PathBuf>,
+    pub store_size: Option<u64>,
 }
 
 /// An accelerator handle `run` gives its cell (`--accel`).
@@ -447,6 +479,8 @@ pub struct Run {
     pub place: Place,
     /// An accelerator handle it holds from its start (protocol 6).
     pub accel: Option<RunAccel>,
+    /// Volumes it holds from its start (protocol 16).
+    pub volumes: Vec<rhizo_control::VolumeGrant>,
     /// Its module policy file (protocol 6, design D3 of
     /// `add-cell-modules`).
     pub modules: Option<PathBuf>,
@@ -516,6 +550,8 @@ pub enum Command {
         /// Accelerator handles its model sessions take under their labels
         /// (`--bind-accel`, protocol 6).
         bind_accel: Vec<rhizo_control::AccelGrant>,
+        /// Volumes for those it recorded (`--bind-volume`, protocol 16).
+        bind_volume: Vec<rhizo_control::VolumeBind>,
         publish: crate::publish::Publish,
     },
     /// Grants running cell `to` `object` with `rights` under `label`.
@@ -537,6 +573,7 @@ pub enum Command {
         sig: u8,
         tree: bool,
     },
+    Volume(crate::volume::Volume),
     /// Moves a cell under `to` (0: makes it a root, with the exclusive
     /// CPU set `cpus`, 0 for none).
     Reparent {
@@ -701,7 +738,7 @@ pub fn host_arch() -> Arch {
     }
 }
 
-fn number<T: std::str::FromStr>(what: &str, value: &str) -> Result<T, String> {
+pub fn number<T: std::str::FromStr>(what: &str, value: &str) -> Result<T, String> {
     value
         .parse()
         .map_err(|_| format!("{what}: `{value}` is not a number"))
@@ -921,11 +958,14 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             let (args, base) = valued(args, "--base")?;
             let (args, bind) = binds(&args)?;
             let (args, bind_accel) = accel_binds(&args)?;
+            let (args, bind_volume) = volume_binds(&args)?;
             let (args, publish) = published(&args)?;
             let (words, place, on) = split(&args, &["--template"], "load")?;
-            if on[0] && !(bind.is_empty() && bind_accel.is_empty()) {
+            if on[0] && !(bind.is_empty() && bind_accel.is_empty() && bind_volume.is_empty()) {
                 return Err(
-                    "a template holds no handle: --bind and --bind-accel are for a cell".into(),
+                    "a template holds no handle: --bind, --bind-accel and --bind-volume are for \
+                     a cell"
+                        .into(),
                 );
             }
             if on[0] && !publish.ports.is_empty() {
@@ -939,12 +979,14 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     place,
                     bind,
                     bind_accel,
+                    bind_volume,
                     publish,
                 },
                 _ => {
                     return Err(
                         "usage: rhizo load <file> [--template] [--bind <label>=<id>[:<r,..>]]... \
                          [--bind-accel <label>=<accelerator>]... \
+                         [--bind-volume <label>=<name>[:rw]]... \
                          [--publish [<address>:]<port>:<cell port>]... [options]"
                             .into(),
                     );
@@ -952,6 +994,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             }
         }
         "grant" => parse_grant(args)?,
+        "volume" => Command::Volume(crate::volume::parse(args)?),
         "revoke" => Command::Revoke(match args {
             [g] => number("grant", g)?,
             _ => return Err("usage: rhizo revoke <grant>".into()),
@@ -1187,13 +1230,29 @@ fn accel_binds(args: &[String]) -> Result<(Vec<String>, Vec<rhizo_control::Accel
     Ok((rest, bind))
 }
 
+/// `args` without its `--bind-volume` options, and those.
+fn volume_binds(args: &[String]) -> Result<(Vec<String>, Vec<rhizo_control::VolumeBind>), String> {
+    let (mut rest, mut bind) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--bind-volume" {
+            let value = it.next().ok_or("--bind-volume needs a value")?;
+            bind.push(crate::volume::bound(value)?);
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((rest, bind))
+}
+
 /// Rights by name, given to option `flag`: those of `kind` (`cell`,
-/// `channel` or `accelerator`) only.
+/// `channel`, `accelerator` or `volume`) only.
 fn rights(flag: &str, kind: &str, value: &str) -> Result<u16, String> {
-    use rhizo_control::rights::{ACCEL, CELL, CHANNEL, NAMES};
+    use rhizo_control::rights::{ACCEL, CELL, CHANNEL, NAMES, VOLUME};
     let of = match kind {
         "cell" => CELL,
         "accelerator" => ACCEL,
+        "volume" => VOLUME,
         _ => CHANNEL,
     };
     let names = NAMES.iter().filter(|(_, bit)| of & bit != 0);
@@ -1214,11 +1273,13 @@ fn rights(flag: &str, kind: &str, value: &str) -> Result<u16, String> {
 fn parse_grant(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "usage: rhizo grant cell <id> --to <holder> --rights <r,..> --label \
                          <name>, rhizo grant channel <a> <b> --label <name> [--rights <r,..>], \
-                         or rhizo grant accel <n> --to <holder> --rights <r,..> --label <name> \
+                         rhizo grant accel <n> --to <holder> --rights <r,..> --label <name> \
                          [--accel-mem <size>] [--accel-time <pct>] [--accel-sessions <n>] \
-                         [--accel-kv <size>]";
+                         [--accel-kv <size>], or rhizo grant volume <name> --to <holder> \
+                         --at <path> [--rights <r,..>] [--label <name>]";
     let (mut words, mut to, mut given, mut label) = (Vec::new(), None, None, None);
     let (mut budget, mut budgeted) = (default_accel_budget(), false);
+    let mut at = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -1226,6 +1287,7 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
             "--to" => to = Some(number("--to", value()?)?),
             "--rights" => given = Some(value()?.clone()),
             "--label" => label = Some(value()?.clone()),
+            "--at" => at = Some(value()?.clone()),
             flag if flag.starts_with("--accel-") => {
                 accel_budget_flag(&mut budget, flag, value()?)?;
                 budgeted = true;
@@ -1236,8 +1298,20 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
             word => words.push(word),
         }
     }
+    if let (["volume", name], None) = (words.as_slice(), &label) {
+        label = Some(name.to_string());
+    }
     let label = label.ok_or("--label is needed: the name the holder finds it under")?;
+    if at.is_some() && words.first() != Some(&"volume") {
+        return Err("--at is for `grant volume`".into());
+    }
     let (object, to, kind) = match (words.as_slice(), to) {
+        (["volume", name], Some(to)) => {
+            let at = at.filter(|at| at.starts_with('/'));
+            let at = at.ok_or("--at is needed: the absolute path it appears at")?;
+            let (name, at) = (name.as_bytes().to_vec(), at.into_bytes());
+            (rhizo_control::Grantable::Volume { name, at }, to, "volume")
+        }
         (["cell", id], Some(to)) => (
             rhizo_control::Grantable::Cell(number("cell", id)?),
             to,
@@ -1266,6 +1340,7 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
     }
     let rights = match (given, kind) {
         (Some(r), _) => rights("--rights", kind, &r)?,
+        (None, "volume") => rhizo_control::rights::READ,
         (None, "channel") => rhizo_control::rights::SEND | rhizo_control::rights::RECEIVE,
         (None, _) => return Err(format!("--rights is needed for a handle on a {kind}")),
     };
@@ -1626,6 +1701,8 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         unlimited: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
+        store: None,
+        store_size: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -1653,6 +1730,8 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
             "--cpus" => up.cpus = number("--cpus", value)?,
             "--accel" => up.accel = Accel::parse(value)?,
             "--kernel" => up.kernel = Some(PathBuf::from(value)),
+            "--store" => up.store = Some(PathBuf::from(value)),
+            "--store-size" => up.store_size = Some(size("--store-size", value)?),
             "--accelerator" if value == "fake" => up.accelerator = Some(value.clone()),
             "--accelerator" => {
                 return Err(format!(
@@ -1666,6 +1745,9 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
     }
     if up.memory_mib < 64 || up.cpus == 0 {
         return Err("the VM needs at least 64 MiB and one CPU".into());
+    }
+    if up.store_size.is_some() && up.store.is_none() {
+        return Err("--store-size goes with --store".into());
     }
     Ok(up)
 }
@@ -1702,6 +1784,11 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
         (Some(_), Some(_)) => Err("the model's name cannot be empty or hold spaces".into()),
         _ => Err(USAGE.into()),
     }
+}
+
+/// `value` of option `flag`: `256M`, `2G`, `64K` or bytes.
+pub fn size(flag: &str, value: &str) -> Result<u64, String> {
+    crate::tree::size(value).map_err(|_| format!("{flag} {value}: a size such as 256M or 2G"))
 }
 
 /// What an accelerator handle reserves unless told otherwise.
@@ -1771,6 +1858,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             flag @ ("--accel-mem" | "--accel-sessions" | "--accel-time" | "--accel-kv") => {
                 accel_budget_flag(&mut budget, flag, &value(flag)?)?;
             }
+            "--volume" => run.volumes.push(crate::volume::given(&value("--volume")?)?),
             "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
             "--detach" | "-d" => run.detach = true,
             "--builder" => run.builder = true,
@@ -1841,6 +1929,9 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
         }
         if !run.publish.ports.is_empty() {
             return Err("python-agent serves nothing: --publish is for other templates".into());
+        }
+        if !run.volumes.is_empty() {
+            return Err("--volume is for other templates than python-agent".into());
         }
     } else if run.model.is_some() || run.transcript {
         return Err("--model and --transcript are for python-agent".into());
@@ -2259,6 +2350,7 @@ mod tests {
                     place: Place::default(),
                     bind: Vec::new(),
                     bind_accel: Vec::new(),
+                    bind_volume: Vec::new(),
                     publish: Default::default(),
                 }
             );
@@ -2272,6 +2364,7 @@ mod tests {
                 place: Place::default(),
                 bind: Vec::new(),
                 bind_accel: Vec::new(),
+                bind_volume: Vec::new(),
                 publish: Default::default(),
             }
         );
@@ -2354,6 +2447,57 @@ mod tests {
         assert!(parse_words("kill x").is_err());
         assert!(parse_words("fork 1 2 3").is_err());
         assert!(parse_words("teleport 1").is_err());
+    }
+
+    /// The options about volumes, protocol 16: read-only unless told.
+    #[test]
+    fn volume_options_parse() {
+        use rhizo_control::{Grantable, rights};
+        let Command::Up(up) = command("up --store /s.img --store-size 2G") else {
+            panic!("not up");
+        };
+        assert_eq!(up.store, Some(PathBuf::from("/s.img")));
+        assert_eq!(up.store_size, Some(2 << 30));
+        assert!(parse_words("up --store-size 2G").is_err());
+        let Command::Run(run) = command("run hello --volume a:/a --volume b:/b:rw -- --volume")
+        else {
+            panic!("not run");
+        };
+        let writes: Vec<bool> = run.volumes.iter().map(|v| v.write).collect();
+        assert_eq!((writes, run.args.len()), (vec![false, true], 1));
+        let agent = "run python-agent --llm http://h:1 --model m --volume a:/a";
+        assert!(parse_words(agent).is_err());
+        let Command::Load { bind_volume, .. } = command("load f --bind-volume l=data:rw") else {
+            panic!("not load");
+        };
+        assert_eq!((bind_volume.len(), bind_volume[0].write), (1, true));
+        assert!(parse_words("load f --template --bind-volume l=data").is_err());
+        for (words, given, named) in [
+            ("", rights::READ, "data"),
+            (" --rights read,write --label l", rights::VOLUME, "l"),
+        ] {
+            assert_eq!(
+                command(&format!("grant volume data --to 3 --at /v{words}")),
+                Command::Grant {
+                    to: 3,
+                    object: Grantable::Volume {
+                        name: b"data".to_vec(),
+                        at: b"/v".to_vec(),
+                    },
+                    rights: given,
+                    label: named.into(),
+                }
+            );
+        }
+        for bad in [
+            "grant volume data --to 3",
+            "grant volume data --to 3 --at v",
+            "grant volume data --at /v",
+            "grant volume data --to 3 --at /v --rights observe",
+            "grant cell 2 --to 3 --at /v --rights observe --label l",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
     }
 
     /// `up --accelerator` and `run --accel` (protocol 6): the handle's

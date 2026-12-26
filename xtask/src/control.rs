@@ -3950,8 +3950,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .reproduce(reproduce)
             .into_error()
     })?;
-    volumes::check(vmm, accel, kernel).map_err(|why| {
-        Failure::new("control", "volumes, asked for in frames")
+    let volumes = volumes::check(vmm, accel, kernel)
+        .and_then(|()| volumes::commands(vmm, accel, kernel, rhizo));
+    volumes.map_err(|why| {
+        Failure::new("control", "volumes, asked for in frames and with `rhizo`")
             .expected("what `add-volumes` says of each request")
             .actual(why)
             .hint("`kernel/src/control/volumes.rs`")

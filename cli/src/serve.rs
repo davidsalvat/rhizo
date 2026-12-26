@@ -60,7 +60,17 @@ pub fn vmm_of(up: &Up) -> Result<Vmm, String> {
 pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     xtask::arch::select(up.arch);
     let vmm = vmm_of(up)?;
+    // Held for as long as this process.
+    let store = match &up.store {
+        Some(path) => {
+            let (path, lock) = crate::volume::store(path, up.store_size)?;
+            crate::volume::share_lock(&lock)?;
+            Some((path, lock))
+        }
+        None => None,
+    };
     let opts = xtask::vmm::RunOptions {
+        store: (store.as_ref()).map(|(path, _)| &*Box::leak(path.clone().into_boxed_path())),
         // For as long as this process, which serves one VM.
         broker: up
             .accelerator

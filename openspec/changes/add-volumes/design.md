@@ -605,7 +605,14 @@ Alternatives:
   instruction, read-only unless `rw`; the label is the volume's name.
 - `rhizo grant volume NAME --to CELL --at PATH --rights read[,write]
   [--label L]` for a running cell; `rhizo revoke` as for any grant.
-- `rhizo load --bind-volume LABEL=NAME`.
+- `rhizo load --bind-volume LABEL=NAME[:rw]`: read-only unless `rw`, as for
+  `run`; with it the cell writes if the file says that it could.
+- Unless told otherwise: a store of 16 GiB, sparse; a volume with 4,096
+  files and 8 MiB of cache.
+- The server of `up` locks the store (`flock`) before it starts the VMM,
+  which inherits the lock: if the server is killed, no other VM gets the
+  store until the VMM ended too. A path with a comma is refused: the VMMs
+  take it among their options.
 
 Protocol version 16: requests `volumes`, `volume-create` and
 `volume-remove`, a `Grantable` for volumes with a path, and lists of

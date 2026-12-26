@@ -33,6 +33,7 @@ mod serve;
 mod state;
 mod tree;
 mod unfinished;
+mod volume;
 mod watch;
 
 use args::{Command, FileValue};
@@ -185,6 +186,9 @@ fn main() -> ExitCode {
             Command::Resume(id) => {
                 let reply = Client::connect(&dir)?.call(&Request::Resume(id))?;
                 println!("resumed {id} in {}", reply.timing());
+                if let Some((_, Some(newer))) = volume::cells(&reply.body) {
+                    println!("{newer}");
+                }
                 Ok(())
             }
             Command::SuspendTree(id) => subtree(&dir, &Request::SuspendTree(id), "suspended"),
@@ -262,6 +266,7 @@ fn main() -> ExitCode {
                 place,
                 bind,
                 bind_accel,
+                bind_volume,
                 publish,
             } => {
                 // A diff is made whole before anything is sent.
@@ -271,7 +276,7 @@ fn main() -> ExitCode {
                     (&file, &digest, bytes),
                     template,
                     &place,
-                    (bind, bind_accel),
+                    (bind, bind_accel, bind_volume),
                     &publish,
                 )
             }
@@ -302,6 +307,7 @@ fn main() -> ExitCode {
                 println!("in {}", reply.timing());
                 Ok(())
             }
+            Command::Volume(v) => volume::run(&dir, v),
             Command::Revoke(g) => {
                 let reply = Client::connect(&dir)?.call(&Request::Revoke(g))?;
                 println!("revoked {g} in {}", reply.timing());
@@ -430,6 +436,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     if let Some(reason) = vmm.unavailable_reason(up.accel) {
         return Err(format!("{} is not available: {reason}", vmm.id()));
     }
+    // Refused here, before anything is built; the server takes it again.
+    if let Some(path) = &up.store {
+        volume::store(path, up.store_size)?;
+    }
     let kernel = match &up.kernel {
         Some(path) => path.clone(),
         None => xtask::build_kernel(xtask::Profile::Release, &["control"])?,
@@ -457,6 +467,11 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(up.clear_buffers.then_some("--clear-buffers"))
         .args(up.unlimited.then_some("--unlimited"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
+        .args(
+            up.store
+                .iter()
+                .flat_map(|s| ["--store".as_ref(), s.as_os_str()]),
+        )
         .args(up.floor.args())
         .stdin(Stdio::null())
         .stdout(log)
@@ -843,6 +858,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         placement,
         watch,
         accel: accel.collect(),
+        volumes: run.volumes.clone(),
         builder: run.builder,
         cpu_profile: run.cpu_profile,
         ..template(run)?
@@ -1063,17 +1079,31 @@ fn send_load(
     placement: Placement,
     bind: Vec<rhizo_control::Bind>,
 ) -> Result<Reply, String> {
-    send_bound_load(client, bytes, template, placement, (bind, Vec::new()))
+    send_bound_load(
+        client,
+        bytes,
+        template,
+        placement,
+        (bind, Vec::new(), Vec::new()),
+    )
 }
 
+/// What the options of `load` bind to the cell's labels: cells,
+/// accelerators and volumes.
+type Bound = (
+    Vec<rhizo_control::Bind>,
+    Vec<rhizo_control::AccelGrant>,
+    Vec<rhizo_control::VolumeBind>,
+);
+
 /// [`send_load`] whose cell's model sessions take accelerator handles
-/// (`--bind-accel`).
+/// (`--bind-accel`), and which takes volumes (`--bind-volume`).
 fn send_bound_load(
     client: &mut Client,
     bytes: Vec<u8>,
     template: bool,
     placement: Placement,
-    (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
+    (bind, bind_accel, bind_volume): Bound,
 ) -> Result<Reply, String> {
     let size = bytes.len() as u64;
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
@@ -1086,7 +1116,7 @@ fn send_bound_load(
         placement,
         bind,
         bind_accel,
-        bind_volume: Vec::new(),
+        bind_volume,
     })?;
     sent.join().map_err(|_| "the transfer panicked")??;
     Ok(reply)
@@ -1206,7 +1236,7 @@ fn load(
     (file, digest, bytes): (&std::path::Path, &str, Vec<u8>),
     template: bool,
     place: &tree::Place,
-    (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
+    (bind, bind_accel, bind_volume): Bound,
     publish: &publish::Publish,
 ) -> Result<(), String> {
     if !publish.ports.is_empty() && bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
@@ -1234,16 +1264,21 @@ fn load(
         _ => None,
     };
     publish.take(client)?;
-    let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let reply = send_bound_load(
+        client,
+        bytes,
+        template,
+        placement,
+        (bind, bind_accel, bind_volume),
+    )
+    .map_err(|e| format!("{}: {e}", file.display()))?;
     let published = match reply.body {
         Body::Cell(cell) => publish.name(client, cell)?,
         _ => Vec::new(),
     };
     let made: &[u32] = match &reply.body {
         Body::Cell(cell) => std::slice::from_ref(cell),
-        Body::Cells(cells) => cells,
-        _ => &[],
+        body => volume::cells(body).map_or(&[], |(cells, _)| cells),
     };
     audit_file(
         client,
@@ -1261,7 +1296,7 @@ fn load(
         (Body::Cell(cell), true) => format!("template {cell}"),
         (Body::Cell(cell), false) => format!("suspended cell {cell}"),
         // A subtree's file (design D13 of `add-cell-hierarchy`).
-        (Body::Cells(cells), _) => format!("running cells {cells:?}"),
+        (Body::Cells(_) | Body::Newer { .. }, _) => format!("running cells {made:?}"),
         _ => return Err(format!("unexpected reply {:?}", reply.body)),
     };
     // A subtree's file takes no placement, so no budget either.
@@ -1280,6 +1315,9 @@ fn load(
         println!("{over}");
     }
     print!("{bound}");
+    if let Some((_, Some(newer))) = volume::cells(&reply.body) {
+        println!("{newer}");
+    }
     Ok(())
 }
 
@@ -1444,10 +1482,11 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
 /// `suspend --tree` or `resume --tree`: the cells it reached.
 fn subtree(dir: &Dir, request: &Request, done: &str) -> Result<(), String> {
     let reply = Client::connect(dir)?.call(request)?;
-    let Body::Cells(cells) = &reply.body else {
+    let Some((cells, newer)) = volume::cells(&reply.body) else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
     println!("{done} {cells:?} in {}", reply.timing());
+    newer.iter().for_each(|line| println!("{line}"));
     Ok(())
 }
 
