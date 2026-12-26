@@ -36,11 +36,12 @@ jobs:
           mkdir -p ../w/target
           cp -r target/cpython ../w/target/ 2>/dev/null || true
           for r in 1 2; do
-            for v in base head headS headF base+16 head+16 base+32 head+32 base+48 head+48; do
+            for v in base head headSPN headP headN headC headK baseK; do
               python3 measure/variant.py ../w $v
               (cd ../w && cargo xtask --arch x86_64 bench --vmm fc --runs 3 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 ../w/log.txt
               if [ $r = 1 ]; then
                 for f in $(find ../w/target/x86_64-unknown-none/release -maxdepth 1 -type f -perm -100); do
+                  echo "ZZF $v $(objdump -d "$f" | awk '/slice9run_slice>:/{p=1} p&&/sub +\$0x[0-9a-f]+,%rsp/{print $NF; exit}')"
                   echo "ZZS $v $f $(nm "$f" | grep -i "run_slice\|give_back\|syscall_entry\|enter_user" | awk '{print $1":"$3}' | cut -c1-90 | tr '\n' ' ')"
                 done
               fi
