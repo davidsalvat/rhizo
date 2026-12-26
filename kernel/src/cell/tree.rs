@@ -976,20 +976,20 @@ impl Host {
         let still = if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             apply(cell);
             // A root's pages are the host's, also once it is a child.
-            Some((0, n.is_root()))
+            Some((0, 0, n.is_root()))
         } else if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
-            Some((s.frames, false))
+            Some((s.frames, s.queues, false))
         } else {
             None
         };
-        if let Some((used, root_template)) = still {
+        if let Some((used, queues, root_template)) = still {
             let limit = own.memory / FRAME_SIZE;
             return match self.held_aside.iter().find(|h| h.0 == id) {
                 Some((_, meter)) => meter.move_limit(limit) + meter.move_budget(budget),
                 None if limit < Quota::NONE.frames() && !root_template => {
                     let meter = Meter::new(used, u64::MAX);
-                    meter.bring_queues(0, s.queues);
+                    meter.bring_queues(0, queues);
                     let more = meter.move_limit(limit) + meter.move_budget(budget);
                     self.held_aside.push((id, meter));
                     more
