@@ -517,7 +517,7 @@ pub fn numpy_in_vm(accel: Accel, scratch: &Path) -> Result<Vec<Metric>> {
 
 /// Every file and directory under `dir` as initramfs entries named from
 /// `at` (directories end in `/`), in name order.
-fn collect(dir: &Path, at: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result {
+pub(crate) fn collect(dir: &Path, at: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
         .filter_map(|e| e.ok())

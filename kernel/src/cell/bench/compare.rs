@@ -3,6 +3,8 @@
 //! `cargo xtask compare` also takes a Firecracker microVM through. One
 //! `rhizo-compare` line per operation, with every sample; the host reads
 //! the VM's memory at each `rhizo-mark compare-fork-N` (design D10).
+//! With `agent=python`, the agent is `cells/python/agent_state.py` in
+//! CPython (design D18).
 
 use super::*;
 use alloc::string::String;
@@ -17,17 +19,24 @@ const MARK_WINDOW_NS: u64 = 200_000_000;
 /// Runs the comparison with the agent's state from `mib=` (16 MiB without).
 pub fn compare_with_vms(console: &mut impl Console) {
     use core::fmt::Write;
-    let mib = crate::wire::options().mib.unwrap_or(16);
+    let options = crate::wire::options();
+    let mib = options.mib.unwrap_or(16);
     let mut out = rhizo_hal::ConsoleWriter(console);
     let size = alloc::format!("{mib}");
-    let argv: [&[u8]; 2] = [b"agent_state", size.as_bytes()];
     let ready = alloc::format!("agent-ready {mib}");
     let mut host = Host::new();
+    let python = options.python;
+    let (c, py): ([&[u8]; 2], [&[u8]; 3]) = (
+        [b"agent_state", size.as_bytes()],
+        [b"/usr/bin/python3", b"/app/agent_state.py", size.as_bytes()],
+    );
+    let argv: &[&[u8]] = if python { &py } else { &c };
+    let agent = |host: &mut Host, argv: &[&[u8]], ready: &str| started(host, python, argv, ready);
     let ns = |t0: u64| bench_ns(bench_clock() - t0).unwrap_or(0);
 
     // Copies first: the VM's resident memory at each mark is then the
     // high-water mark of the template and N copies (design D10).
-    let template = agent(&mut host, &argv, &ready);
+    let template = agent(&mut host, argv, &ready);
     let digest = answer(&mut host, template);
     assert!(host.freeze(template));
     let free = memory::free_bytes();
@@ -61,7 +70,7 @@ pub fn compare_with_vms(console: &mut impl Console) {
     let mut cold = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let t0 = bench_clock();
-        let id = agent(&mut host, &argv, &ready);
+        let id = agent(&mut host, argv, &ready);
         check(&answer(&mut host, id), &digest);
         cold.push(ns(t0));
         assert!(host.kill(id));
@@ -70,7 +79,7 @@ pub fn compare_with_vms(console: &mut impl Console) {
     }
     print(&mut out, "cold", &cold);
 
-    let mut id = agent(&mut host, &argv, &ready);
+    let mut id = agent(&mut host, argv, &ready);
     let mut request = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let t0 = bench_clock();
@@ -150,10 +159,21 @@ pub fn compare_with_vms(console: &mut impl Console) {
 
 /// A new agent with host input, run until it is ready and waits.
 pub(super) fn agent(host: &mut Host, argv: &[&[u8]], ready: &str) -> u32 {
-    let mut files = no_files();
+    started(host, false, argv, ready)
+}
+
+/// [`agent`], in CPython with its files if `python` (design D18).
+fn started(host: &mut Host, python: bool, argv: &[&[u8]], ready: &str) -> u32 {
+    let (image, mut files) = match python {
+        true => (
+            test_image("cpython"),
+            cpython_files().expect("CPython built (RHIZO_CPYTHON_SRC)"),
+        ),
+        false => (test_image("agent_state"), no_files()),
+    };
     files.host_input().expect("host input");
     let id = host
-        .spawn_with_files(test_image("agent_state"), argv, files, true, false)
+        .spawn_with_files(image, argv, files, true, false)
         .expect("spawn the agent");
     host.run_to_pause(id, ready.as_bytes(), Pause::Waits)
         .unwrap_or_else(|why| panic!("{why}"));

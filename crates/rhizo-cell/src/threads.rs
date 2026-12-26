@@ -229,9 +229,16 @@ impl Threads {
     }
 
     /// Rebuilds a table from its parts, the current thread first (a
-    /// snapshot); `None` if `threads` is empty.
+    /// snapshot); `None` if `threads` is empty. One among several that can
+    /// run with a count was cut in a call for whose end the others wait.
     pub fn from_parts(threads: Vec<Thread>, next_tid: u32) -> Option<Self> {
         let look = threads.len() > 1;
+        // Before the table is made, which a caller builds in its place.
+        let mut open = 0;
+        if look {
+            let cut = |t: &&Thread| t.done != 0 && t.wait == Wait::Ready;
+            open = threads.iter().find(cut).map_or(0, |t| t.tid);
+        }
         let mut threads = threads.into_iter();
         let current = threads.next()?;
         Some(Self {
@@ -240,7 +247,7 @@ impl Threads {
             next_tid,
             alarm: u64::MAX,
             look,
-            open: 0,
+            open,
         })
     }
 
@@ -311,16 +318,6 @@ impl Threads {
         self.look = true;
         if own && !self.others.is_empty() {
             self.open = self.current.tid;
-        }
-    }
-
-    /// In a table read from a snapshot, a thread among several that can run
-    /// with a count was cut in a call for whose end the others wait.
-    pub fn reopen(&mut self) {
-        let cut = |t: &&Thread| t.done != 0 && t.wait == Wait::Ready;
-        if !self.others.is_empty() {
-            let tid = self.iter().find(cut).map(|t| t.tid);
-            self.open = tid.unwrap_or(0);
         }
     }
 

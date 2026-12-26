@@ -171,6 +171,10 @@ without that limit, and what moved then SHALL hold nothing back later.
 - **WHEN** a pass takes bytes of a cell that slept because its connection was full, and other cells have more to send
 - **THEN** that cell runs before more bytes move, unless cells had their time already
 
+#### Scenario: A sleep that ends while bytes move
+- **WHEN** the only cell sleeps, and its sleep ends while clients send without pause
+- **THEN** it runs before more bytes move, unless cells had their time already
+
 #### Scenario: No cell is ready
 - **WHEN** bytes moved, and every cell waits for something or has another CPU
 - **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
