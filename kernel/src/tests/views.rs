@@ -524,7 +524,8 @@ fn a_view_is_taken_from_cells_without_memory() {
     const COPIES: usize = 200;
     let before = memory_balance();
     let mut host = Host::new();
-    let (owner, _, g, ids) = many_names_and_a_view(&mut host, COPIES);
+    let (owner, holder, g, mut ids) = many_names_and_a_view(&mut host, COPIES);
+    ids.push(holder);
     crate::audit::forget();
     let revoked = super::collusion::with_spare(2 << 20, || host.revoke(Actor::Host, g));
     assert_eq!(revoked, Ok(()));
