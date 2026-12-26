@@ -492,6 +492,10 @@ fn resumes() {
         });
         assert_eq!(host.output(id), Some(said), "of cell {id}");
         assert_eq!(modules(host, id), 1, "a module of its own");
+        // While its child runs, which it does not wait for, the child's
+        // 16 MiB stay set aside: a third agent of 48 MiB would not fit.
+        host.run(|h| h.tree().children(id).count() == 1);
+        assert_eq!(host.tree().children(id).count(), 1, "its child ended");
     };
     // Wakes `id` once it sleeps: before, its next sleep would end too.
     let wake = |host: &mut Host, id| {
