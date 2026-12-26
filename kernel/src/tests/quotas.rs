@@ -7,6 +7,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
+    ktest_case!(a_copy_starts_with_no_cpu_time_used),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
     ktest_case!(pipes_count),
@@ -230,6 +231,25 @@ fn cpu_quota_ends_the_cell() {
         assert!(out.ends_with("killed: CPU time quota used up\n"), "{out}");
     }
     assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+}
+
+/// The CPU time a cell used is not counted to its copies, by a fork or from
+/// a template, and stays counted to it.
+fn a_copy_starts_with_no_cpu_time_used() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "spin", &[]);
+    let quota = Quota {
+        cpu_ns: 60_000_000_000,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(cell, quota));
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let copy = host.fork(cell, 1).expect("fork")[0];
+    assert_eq!(host.cpu_ns(copy), Some(0));
+    assert!(host.cpu_ns(cell) > Some(0));
+    assert!(host.freeze(cell));
+    let copy = host.spawn_from_template(cell, true, false).expect("copy");
+    assert_eq!(host.cpu_ns(copy), Some(0));
 }
 
 /// Quotas on descriptors and sockets: `getrlimit` reports them, sockets
