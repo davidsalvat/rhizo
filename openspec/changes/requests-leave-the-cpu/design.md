@@ -76,6 +76,21 @@ burst of 64 requests would take 64 slices, 0.64 s. **Considered: only a limit
 in the server.** It is a tool of the host, and the wait would then depend on
 how fast the host refills the queue (D4).
 
+**What the host pays.** Measured on KVM before and after, with one cell that
+computes on one CPU, in ms (median / worst; Firecracker, then Cloud
+Hypervisor):
+
+| | before | after |
+|---|---|---|
+| longest wait of the cell, 64 `list` always on their way | 978 / 4,020; 642 / 2,264 | 2.1 / 2.2; 2.2 / 5.3 |
+| one `list` at a time | 20 / 21; 20 / 24 | 20 / 22; 20 / 23 |
+| one of 64 `list` always on their way | 1.1 / 21; 1.6 / 25 | 19 / 39; 20 / 61 |
+
+One request at a time waits as long as before. One of many waits for the
+slices between those ahead of it, so it can take several slices, and such a
+host is answered about a tenth as often. With no cell ready nothing changes
+(0.11 ms).
+
 ## D3. Its place in the loop
 
 - `rhizo_sched` has `Pace` for bytes: a time owed to the cells, paid by the
