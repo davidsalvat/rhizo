@@ -76,8 +76,8 @@ impl UserFault {
         ((esr >> 26) & 0x3f == 0x20 && permission).then_some(self.0.far)
     }
 
-    /// Whether the thread rests after this fault, which the kernel answered:
-    /// after none.
+    /// Whether the thread may have to rest after this fault, which the
+    /// kernel answered: after none.
     pub fn rests(&self) -> bool {
         false
     }

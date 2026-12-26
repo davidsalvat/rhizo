@@ -621,13 +621,18 @@ fn run_gang(
                         )
                     }) =>
                 {
-                    if fault.rests() && !gang.ending.load(Ordering::Acquire) {
-                        break gang.locked(shared, ptr, |cell| {
-                            cell.put_back(cpu, tid, Some(&regs));
+                    if fault.rests()
+                        && let Some(next) = gang.locked(shared, ptr, |cell| {
                             let now = now_ns();
-                            cell.live.cell.threads.rest(tid, now, slice::REST_NS);
-                            cell.choose(gang, cpu, now, &mut regs)
-                        });
+                            let threads = &mut cell.live.cell.threads;
+                            if !threads.rest(tid, now, slice::REST_NS) {
+                                return None;
+                            }
+                            cell.put_back(cpu, tid, Some(&regs));
+                            Some(cell.choose(gang, cpu, now, &mut regs))
+                        })
+                    {
+                        break next;
                     }
                 }
                 Trap::Fault(fault) => {

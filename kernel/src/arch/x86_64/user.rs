@@ -98,9 +98,9 @@ impl UserFault {
             .flatten()
     }
 
-    /// Whether the thread rests after this fault, which the kernel answered
-    /// ([`emulate`](Self::emulate)): after a bus lock (design D3 of
-    /// `trap-bus-locks`).
+    /// Whether the thread may have to rest after this fault, which the
+    /// kernel answered ([`emulate`](Self::emulate)): after a bus lock
+    /// (design D3 of `trap-bus-locks`).
     pub fn rests(&self) -> bool {
         self.0.vector == DEBUG
     }
