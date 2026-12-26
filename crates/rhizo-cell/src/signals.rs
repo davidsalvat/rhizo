@@ -427,6 +427,30 @@ impl Signals {
         }
     }
 
+    /// The cell starts another program (`execve`): signals it caught get
+    /// their default action, and its alternate stacks go. What it ignores,
+    /// blocks and has pending stays.
+    pub fn new_program(&mut self) {
+        for a in &mut self.actions {
+            let handler = if a.handler == SIG_IGN {
+                SIG_IGN
+            } else {
+                SIG_DFL
+            };
+            *a = Action {
+                handler,
+                ..Action::default()
+            };
+        }
+        for t in &mut self.threads {
+            *t = ThreadSignals {
+                mask: t.mask,
+                pending: t.pending,
+                ..ThreadSignals::new(t.tid)
+            };
+        }
+    }
+
     /// Drops the entry of a thread that exited, and the real-time signals
     /// queued for it alone (lost with it, as on Linux), and the cell's
     /// ignored ones only its block held; returns the kernel memory this

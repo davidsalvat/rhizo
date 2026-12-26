@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod exec;
+mod execve;
 mod files;
 mod packets;
 mod pages;
@@ -38,6 +39,8 @@ use rhizo_net::Ports;
 pub mod errno {
     pub const EPERM: i64 = 1;
     pub const ENOENT: i64 = 2;
+    pub const E2BIG: i64 = 7;
+    pub const ENOEXEC: i64 = 8;
     pub const EBADF: i64 = 9;
     pub const EAGAIN: i64 = 11;
     pub const ENOMEM: i64 = 12;
@@ -202,6 +205,8 @@ enum Sys {
     SchedGetparam,
     SchedGetscheduler,
     IoUringSetup,
+    Execve,
+    Execveat,
 }
 
 impl Sys {
@@ -302,6 +307,8 @@ impl Arch {
             (Arch::X86_64, 33) => Dup2,
             (Arch::Aarch64, 24) | (Arch::X86_64, 292) => Dup3,
             (Arch::Aarch64, 436) | (Arch::X86_64, 436) => CloseRange,
+            (Arch::Aarch64, 221) | (Arch::X86_64, 59) => Execve,
+            (Arch::Aarch64, 281) | (Arch::X86_64, 322) => Execveat,
             (Arch::Aarch64, 25) | (Arch::X86_64, 72) => Fcntl,
             (Arch::Aarch64, 48) | (Arch::X86_64, 269) => Faccessat,
             (Arch::Aarch64, 439) | (Arch::X86_64, 439) => Faccessat2,
@@ -534,6 +541,11 @@ pub enum Outcome {
     /// deliverable to its threads ([`Abi::deliver`]; change `add-signals`,
     /// design D4). The thread's FP/SIMD state may have changed in memory.
     Signal,
+    /// The program an `execve` starts is whole, and takes the place of the
+    /// cell's once the kernel lets it ([`Abi::let_replace`]) and goes on with
+    /// the call, on one CPU and with no other in the cell. Else as
+    /// [`Yield`](Self::Yield).
+    Replace,
     /// The cell ends by this signal's default action (design D7).
     Signaled(u8),
 }
@@ -958,6 +970,9 @@ pub struct Abi {
     /// one before that comes from the cell it is a copy of, which was given
     /// the same bytes (design D2 of `bound-long-calls`).
     cut: bool,
+    /// The program an `execve` is loading (design D4 of
+    /// `add-cell-processes`): only while that call is cut.
+    exec: Option<alloc::boxed::Box<execve::Exec>>,
 }
 
 /// Kernel memory a pipe counts against the cell's memory, from `pipe2` to
@@ -999,6 +1014,7 @@ impl Abi {
             reported: [0; 16],
             next_port: 0,
             cut: false,
+            exec: None,
         }
     }
 
@@ -1287,6 +1303,26 @@ impl Abi {
             Some(Sys::Getsockopt) => sockets::getsockopt(cx, a),
             Some(Sys::Brk) => return memory_call(cell, cx, self.arch, a, brk),
             Some(Sys::Mmap) => return memory_call(cell, cx, self.arch, a, mmap),
+            Some(Sys::Execve) => {
+                let from = execve::From {
+                    dir: AT_FDCWD,
+                    path: a[0],
+                    argv: a[1],
+                    envp: a[2],
+                    flags: 0,
+                };
+                return execve::execve(&mut self.exec, cell, cx, self.arch, &from);
+            }
+            Some(Sys::Execveat) => {
+                let from = execve::From {
+                    dir: a[0],
+                    path: a[1],
+                    argv: a[2],
+                    envp: a[3],
+                    flags: a[4],
+                };
+                return execve::execve(&mut self.exec, cell, cx, self.arch, &from);
+            }
             Some(Sys::Munmap) => return memory_call(cell, cx, self.arch, a, munmap),
             Some(Sys::Getpid) => cell.pid as i64,
             Some(Sys::Gettid) => cell.threads.current().tid as i64,
@@ -1629,18 +1665,40 @@ impl Abi {
         cell.regs_mut().pc += self.arch.syscall_len();
     }
 
+    /// The program an `execve` loaded ([`Outcome::Replace`]) may take the
+    /// place of the cell's when the kernel goes on with that call: its root
+    /// is then another, and the old one is the kernel's to give back.
+    pub fn let_replace(&mut self) {
+        if let Some(exec) = &mut self.exec {
+            exec.replaces = true;
+        }
+    }
+
+    /// Gives the program an unfinished `execve` was loading back to `frames`:
+    /// the cell ends, or makes the call again from its start.
+    pub fn give_up_exec<F: EntryFormat>(
+        &mut self,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) {
+        if let Some(exec) = self.exec.take() {
+            exec.give_up::<F>(mem, frames);
+        }
+    }
+
     /// Called before `cell` is suspended or becomes a template: its memory
     /// call cut half way, if any, is made again from its start, and what the
     /// call mapped where that start would meet it goes (design D2 of
     /// `bound-long-calls`). `false` when memory for a table of its own ran
     /// out: the call then goes on, to fail for the same.
     pub fn undo_cut<F: EntryFormat>(
-        &self,
+        &mut self,
         cell: &mut Cell,
         mem: &mut impl PhysicalMemory,
         tlb: &mut impl Tlb,
         frames: &mut impl Frames,
     ) -> bool {
+        self.give_up_exec::<F>(mem, frames);
         let pt = PageTable::<F>::from_root(cell.root);
         let Some(t) = cell.threads.get(cell.threads.open) else {
             return true;

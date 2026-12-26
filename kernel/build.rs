@@ -15,7 +15,7 @@ const OPTIONAL: [&str; 7] = [
 /// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
 /// benchmark needs most of it). The C cells here are those no benchmark
 /// runs, but for `signals`.
-const TEST_ONLY: [&str; 20] = [
+const TEST_ONLY: [&str; 21] = [
     "cpuview",
     "distro-files",
     "exec",
@@ -32,6 +32,7 @@ const TEST_ONLY: [&str; 20] = [
     "libc_threads",
     "peers",
     "perfcount",
+    "replace",
     "rhizo-mod",
     "signals",
     "waits",

@@ -219,6 +219,29 @@ impl Cell {
         self.pid = pid;
     }
 
+    /// Its only thread starts another program at `layout` and stack `sp`, in
+    /// the hierarchy at `root` (`execve`). Whatever is not of the old program
+    /// stays: who the cell is, its limits and what it used, what it may have
+    /// learnt ([`exposed`](Self::exposed)).
+    pub fn start_program(&mut self, root: u64, layout: &Layout, sp: u64, machine: elf::Machine) {
+        self.root = root;
+        (self.brk_start, self.brk) = (layout.brk_start, layout.brk_start);
+        self.mmap_next = layout.mmap_next;
+        let regs = Registers {
+            pc: layout.pc,
+            sp,
+            fp: FpState::initial(machine),
+            ..Registers::default()
+        };
+        // It gets the first thread's identifier, if that one ended before.
+        let old = self.threads.current().tid;
+        self.threads.start_over(Thread::new(self.pid, regs));
+        if let Some(signals) = self.signals.as_deref_mut() {
+            signals.renumber(old, self.pid);
+            signals.new_program();
+        }
+    }
+
     /// Counts `ns` more CPU time; returns whether the cell is still within
     /// its quota.
     pub fn charge_cpu(&mut self, ns: u64) -> bool {
@@ -401,6 +424,16 @@ impl Load {
             (self.image, self.place) = (self.image + 1, (0, 0));
         }
         Ok(false)
+    }
+
+    /// Where the program will start.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// The hierarchy as it is so far.
+    pub fn table<F: EntryFormat>(&self) -> PageTable<F> {
+        PageTable::from_root(self.root)
     }
 
     /// The hierarchy (its user half only) and where the program starts, once

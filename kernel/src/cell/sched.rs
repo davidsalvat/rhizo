@@ -626,6 +626,11 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         if fp_owner() >> 32 == live.cell.id as u64 {
             set_fp_owner(FP_STALE);
         }
+        // The program an `execve` was loading: it is in no cell's tables.
+        sharing(live.shares, || {
+            live.abi
+                .give_up_exec::<Format>(&mut DirectMap, &mut KernelFrames);
+        });
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
             let (pt, meter) = (PageTable::from_root(live.cell.root), &live.frames);

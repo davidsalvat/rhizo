@@ -2,6 +2,7 @@
 //! linked executables): the executable, and the interpreter it names, mapped
 //! from their files' pages as Linux's `execve` maps them.
 
+use crate::errno::*;
 use crate::pages::FilePages;
 use core::cell::RefCell;
 use rhizo_cell::elf::{ElfError, Image, Machine};
@@ -27,26 +28,40 @@ impl From<ElfError> for ExecError {
     }
 }
 
+impl ExecError {
+    /// The error Linux gives, as a system call returns it.
+    pub(crate) fn errno(self) -> i64 {
+        match self {
+            // What is no regular file, or lies in a view.
+            Self::File(rhizo_fs::Error::IsDir | rhizo_fs::Error::NoDevice) => -EACCES,
+            Self::File(e) => crate::files::err(e),
+            Self::Elf(ElfError::OutOfMemory) => -ENOMEM,
+            Self::Elf(ElfError::BadInterpreter) => -ENOENT,
+            Self::Elf(_) => -ENOEXEC,
+        }
+    }
+}
+
 /// A program being loaded from the cell's files, a piece at a time (design
 /// D4 of `add-cell-processes`). It holds its files as they were at the
 /// start: a write to one meanwhile is not seen.
-struct Loading {
-    load: Load,
+#[derive(Debug)]
+pub(crate) struct Loading {
+    pub(crate) load: Load,
     main: HeldFile,
     interp: Option<HeldFile>,
 }
 
 impl Loading {
-    /// The executable at `path` in `fs` and its interpreter (`PT_INTERP`,
-    /// also from `fs`), with nothing mapped yet.
-    fn new<F: EntryFormat>(
+    /// The executable `main` and its interpreter (`PT_INTERP`, from `fs`),
+    /// with nothing mapped yet.
+    pub(crate) fn new<F: EntryFormat>(
         fs: &Fs,
-        path: &[u8],
+        main: HeldFile,
         machine: Machine,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
     ) -> Result<Self, ExecError> {
-        let main = fs.held_file(path).map_err(ExecError::File)?;
         let head = main.page(0);
         let image = Image::parse_file(head.bytes(), main.size(), machine)?;
         let mut interp = None;
@@ -54,7 +69,9 @@ impl Loading {
         let interp_image = match image.interpreter() {
             None => None,
             Some(path) => {
-                let file = fs.held_file(path).map_err(|_| ElfError::BadInterpreter)?;
+                let file = fs
+                    .held_file(None, path)
+                    .map_err(|_| ElfError::BadInterpreter)?;
                 interp_head = file.page(0);
                 let image = Image::parse_file(interp_head.bytes(), file.size(), machine);
                 interp = Some(file);
@@ -66,7 +83,7 @@ impl Loading {
     }
 
     /// Maps the next piece ([`Load::step`]) with pages from `pages`.
-    fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+    pub(crate) fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         &mut self,
         mem: &mut M,
         tlb: &mut impl Tlb,
@@ -109,7 +126,8 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
     envp: &[&[u8]],
     random: [u8; 16],
 ) -> Result<Cell, ExecError> {
-    let mut loading = Loading::new::<F>(fs, path, machine, mem, frames)?;
+    let main = fs.held_file(None, path).map_err(ExecError::File)?;
+    let mut loading = Loading::new::<F>(fs, main, machine, mem, frames)?;
     loop {
         match loading.step::<F, _, _>(mem, tlb, frames, pages) {
             Ok(true) => {}
@@ -268,8 +286,9 @@ mod tests {
             let mut frames = CountingFrames::new(1024);
             let mut cache = PageCache::new();
             let machine = rhizo_cell::elf::Machine::Aarch64;
+            let main = fs.held_file(None, b"/prog").unwrap();
             let mut load =
-                Loading::new::<Aarch64>(&fs, b"/prog", machine, &mut mem, &mut frames).unwrap();
+                Loading::new::<Aarch64>(&fs, main, machine, &mut mem, &mut frames).unwrap();
             let mut tlb = RecordingTlb::default();
             let mut left = true;
             for _ in 0..cut {

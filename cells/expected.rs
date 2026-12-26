@@ -171,6 +171,24 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "replace",
+        "no file: -1, errno 2\n\
+         a directory: -1, errno 13\n\
+         no path: -1, errno 14\n\
+         no arguments there: -1, errno 14\n\
+         still here: 9 9 1, open 1\n\
+         arguments: 8, last \"last one\", then \"\", environment A=1\n\
+         data 5, 0\n\
+         same process: 1 1\n\
+         open: 1 0\n\
+         end of the pipe: 0\n\
+         old memory: -1, errno 14\n\
+         actions: 1 1, stack 1\n\
+         blocked 1, pending 1\n\
+         the last one\n",
+        Ending::Exit(7),
+    ),
+    (
         "writes",
         "pipe write: wrote 1048576, read 1048576 in order\n\
          pipe writev: wrote 1048576, read 1048576 in order\n\

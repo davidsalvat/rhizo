@@ -9,7 +9,9 @@ use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence};
 /// `AT_FDCWD`, as the low 32 bits of the argument.
 const AT_FDCWD: i32 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
-const AT_EMPTY_PATH: u64 = 0x1000;
+pub(crate) const AT_EMPTY_PATH: u64 = 0x1000;
+/// Nothing here is a link: it changes nothing.
+pub(crate) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const RENAME_NOREPLACE: u64 = 1;
 const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0x40;
@@ -21,7 +23,7 @@ const O_NONBLOCK: u64 = 0x800;
 pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
 const O_SYNC: u64 = 0x10_1000;
-const PATH_MAX: usize = 4096;
+pub(crate) const PATH_MAX: usize = 4096;
 const ERANGE: i64 = 34;
 pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
@@ -66,7 +68,7 @@ impl Arch {
 }
 
 /// The directory a `*at` call starts from (`None`: the working directory).
-fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
+pub(crate) fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
     let fd = raw as i32;
     match fd {
         AT_FDCWD => Ok(None),
@@ -77,7 +79,7 @@ fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
 
 /// Copies the NUL-terminated path at `addr` (at most `PATH_MAX` bytes with
 /// its NUL) without reading past the page that holds the NUL.
-fn path<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+pub(crate) fn path<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<Vec<u8>, i64> {

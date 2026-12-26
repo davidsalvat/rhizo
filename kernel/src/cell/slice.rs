@@ -96,6 +96,40 @@ fn go_on(live: &mut Live) -> Outcome {
     outcome
 }
 
+/// Lets the program `live` loaded take the place of its own
+/// ([`Outcome::Replace`], design D4 of `add-cell-processes`), and gives the
+/// old address space back. The cell has one thread and this CPU alone: no
+/// other enters its tables before they are gone. Returns what the thread
+/// does next: the call may still fail, with the old program as it was.
+#[cold]
+#[inline(never)]
+fn replace(live: &mut Live) -> Outcome {
+    assert_eq!(live.cell.threads.len(), 1, "threads of the old program");
+    // The registers may hold the old program's FP/SIMD state: from here on
+    // they are nobody's, and it is in memory if the call fails.
+    sync_fp(live, true);
+    let old = live.cell.root;
+    live.abi.let_replace();
+    let outcome = go_on(live); // no CPU's TLB is clean after it
+    if live.cell.root == old {
+        return outcome;
+    }
+    user::release_user(old, live.tag);
+    // What was to come on demand was the old program's.
+    if let Some(lazy) = live.demand.lazy.as_mut() {
+        lazy.unmapped(&live.frames, 0, rhizo_cell::USER_END);
+    }
+    live.demand = OnDemand::default();
+    sharing(live.shares, || {
+        space::destroy(
+            PageTable::<Format>::from_root(old),
+            &mut DirectMap,
+            &mut cell_frames(&live.frames),
+        )
+    });
+    outcome
+}
+
 /// Whether calls of `live`'s threads woke threads of their own cell waiting
 /// on descriptors (two threads talking over loopback, design D5 of
 /// `add-cell-hierarchy`): then they are woken here, to run in this slice,
@@ -185,7 +219,7 @@ pub(super) fn run_slice(
     }
     live.cpus |= 1 << cpu;
     live.cell.ran = true;
-    let pt = PageTable::<Format>::from_root(live.cell.root);
+    let mut pt = PageTable::<Format>::from_root(live.cell.root);
     // Ticks seen in this slice: the first may have been pending since
     // before the cell was picked, so a cell is preempted at the second,
     // and always makes progress (design D4).
@@ -206,6 +240,11 @@ pub(super) fn run_slice(
                 Outcome::Yield => {
                     key = fp_key(live.cell.id, live.cell.threads.current().tid);
                     break 'thread Back::Requeue;
+                }
+                Outcome::Replace => {
+                    replace(&mut live);
+                    pt = PageTable::from_root(live.cell.root);
+                    continue 'thread;
                 }
                 _ => continue 'thread,
             }
@@ -254,6 +293,12 @@ pub(super) fn run_slice(
                         Outcome::Resume => continue,
                         Outcome::Signal => continue 'thread,
                         Outcome::Yield => break 'thread Back::Requeue,
+                        Outcome::Replace => {
+                            replace(&mut live);
+                            pt = PageTable::from_root(live.cell.root);
+                            fp_mine = false;
+                            continue 'thread;
+                        }
                         Outcome::Block => {
                             // Its FP/SIMD state goes to memory (the
                             // registers stay its until another thread

@@ -48,9 +48,9 @@ fn whole(w: &mut World, nr: u64, a: &[u64]) -> (i64, u32) {
 }
 
 /// As before a suspend: whether the cut call is to be made again.
-fn undo(w: &mut World) -> bool {
+pub(crate) fn undo(w: &mut World) -> bool {
     let mut tlb = rhizo_hal::testing::RecordingTlb::default();
-    let abi = &w.abi;
+    let abi = &mut w.abi;
     abi.undo_cut::<Aarch64>(&mut w.cell, &mut w.mem, &mut tlb, &mut w.frames)
 }
 

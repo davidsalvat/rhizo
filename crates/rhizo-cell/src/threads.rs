@@ -221,6 +221,14 @@ impl Threads {
         self.next_tid = tid.saturating_add(1);
     }
 
+    /// The only thread is now `first`, of a new program; identifiers go on
+    /// from where they were.
+    pub fn start_over(&mut self, first: Thread) {
+        assert!(self.others.is_empty(), "threads of the old program");
+        self.current = first;
+        self.look = false;
+    }
+
     /// Rebuilds a table from its parts, the current thread first (a
     /// snapshot); `None` if `threads` is empty.
     pub fn from_parts(threads: Vec<Thread>, next_tid: u32) -> Option<Self> {
