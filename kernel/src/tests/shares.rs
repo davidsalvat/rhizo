@@ -26,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
     ktest_case!(a_moved_cell_pays_where_it_ran, 25),
+    ktest_case!(time_used_is_paid_once_all_the_way_round, 25),
     ktest_case!(exclusive_sets_hold, 25),
     ktest_case!(idle_cpus_outside_a_set_wait, 25),
     ktest_case!(deadlines_in_a_set_are_met, 25),
@@ -818,6 +819,60 @@ fn a_moved_cell_pays_where_it_ran() {
         assert!(slices < 20, "it goes on with nothing left");
     }
     for id in [a, b, small] {
+        assert!(host.kill(id));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "CPU time is paid where it is used", all the way
+/// round: a cell uses time, is moved, uses more, is suspended, saved and
+/// loaded two times, and each copy uses more under a third parent. The
+/// budgets lost, in all, the time that was used, each part where it was;
+/// each copy starts with what the saved cell had left.
+fn time_used_is_paid_once_all_the_way_round() {
+    const SPIN: u64 = 20_000_000;
+    const LIMIT: u64 = 1_000_000_000;
+    const ALL: u64 = 4_000_000_000;
+    let mut host = Host::new();
+    let [a, b, c] = [(); 3].map(|()| {
+        let id = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 20 * MIB,
+            cpu_ns: ALL,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(id, quota, 4));
+        id
+    });
+    let limit = |host: &Host, id| host.tree().get(id).expect("there").limits().cpu_ns;
+    let lost = |host: &Host| [a, b, c].map(|id| ALL - limit(host, id));
+
+    let cell = spinner_under(&mut host, a, child(4, LIMIT, 0, u32::MAX));
+    let first = spin_for(&mut host, cell, SPIN);
+    host.reparent(cell, b, Actor::Host).expect("moved");
+    let second = spin_for(&mut host, cell, SPIN);
+    let mut snapshot = host.suspend(cell).expect("suspended");
+    host.record_suspended(&mut snapshot, cell);
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    assert_eq!(lost(&host), [first, second, 0], "paid once each");
+
+    let mut third = 0;
+    for _ in 0..2 {
+        let file = Snapshot::from_bytes(bytes.clone(), arch::user::MACHINE, crc).expect("valid");
+        let copy = host
+            .resume(file, Resume::Eager, false, false)
+            .unwrap_or_else(|_| panic!("not loaded"));
+        host.reparent(copy, c, Actor::Host).expect("moved");
+        let left = LIMIT - first - second;
+        assert_eq!((host.cpu_ns(copy), limit(&host, copy)), (Some(0), left));
+        third += spin_for(&mut host, copy, SPIN);
+        assert!(host.kill(copy));
+        assert_eq!(lost(&host), [first, second, third]);
+    }
+    for id in [a, b, c] {
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
