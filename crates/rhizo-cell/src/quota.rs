@@ -792,6 +792,9 @@ mod tests {
         fn is_shared(&self, _: u64, _: PageSize) -> bool {
             false
         }
+        fn is_shared_run(&self, _: u64, _: u64) -> bool {
+            false
+        }
     }
 
     /// Without a limit, the source is told what the cell would hold and may

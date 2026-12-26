@@ -257,10 +257,14 @@ Every reader of bits 52 to 58 of an entry, checked:
     under QEMU with `-icount` give the times in emulated time, which
     follows instruction counts, not wall time. Each entry is the sum over
     saves 2 to 7: diff KiB / the cell's run between saves, µs / eager
-    resume, µs. `never` is `N` above 512. Only the first 2 MiB page of
-    the mapping is written after the first save, so the fault of
-    neighbouring runs fixed below did not touch these figures: its
-    second page, written once, never had a run to join. The `N` at 32, 128, 256 and
+    resume, µs. `never` is `N` above 512. These figures were taken
+    before the fix of neighbouring runs (an aligned record starts a
+    run): where the second 2 MiB page lay on the frames after the first,
+    it stayed in 4 KiB pages from the first save on, in every column but
+    `never`. It is written only before the first save, so the diff KiB
+    and the cell's run do not change; each column but `never` would
+    resume one 2 MiB page more whole, the same for every `N`, so the
+    choice between `N` stands and `never` is if anything flattered. The `N` at 32, 128, 256 and
     never runs come from one tree (main at d086ddf, #593); the `K`
     127 and 255 runs and the "once" runs at 128, 256 and never come from
     main at b8f59db: the resume column moved
