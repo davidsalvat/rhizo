@@ -14,8 +14,10 @@
   limit and 1 MiB, a neighbour without a limit keeps its memory, and a limited
   child under a root without a limit does no better. Public pages are found
   still, and the `workload.*` counts do not change.
-- [ ] 4. The first limit of a live cell (D2). Verify in-kernel, for each of the
-  three ways, a limit set by the host, a copy placed under a limited cell and
+- [ ] 4. The first limit of a live cell, and the domain a child's program is
+  loaded for (D2). Verify in-kernel: twenty limited children started from one
+  private program take no more than their limits, and children without a limit
+  share its pages; and for each of the three ways a live cell gets a limit, a limit set by the host, a copy placed under a limited cell and
   a move there: the pages are counted, read the same, and the old frames come
   back; without memory for them it is refused and nothing changed. The same
   for a suspended cell and a template.

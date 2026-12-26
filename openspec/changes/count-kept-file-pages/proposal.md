@@ -19,6 +19,8 @@ page. This change is about the other half, the frame that is mapped.
   the host published, are shared as today.
 - A cell that gets its first limit, or is placed or moved where one holds,
   takes copies of its own of the kept pages it maps, once (D2).
+- The program a cell starts as its child is loaded with copies when the child
+  has a limit, and with the pages kept for its real domain when it has none (D2).
 - A cell without a limit keeps what it has today, but filling the cache asks
   for a frame as the cell itself would have to (D3).
 - A gated instruction count of one start of a dynamically linked program whose
@@ -34,7 +36,7 @@ page. This change is about the other half, the frame that is mapped.
 
 ## Impact
 
-- Several cells of one limited root, started apart on files that are private
+- Several cells of one limited root, started apart on files private
   to it, no longer share those pages. Copies made by fork do, as before. D4 has
   the cost.
 - Nothing changes for cells on files the host published, which is how every

@@ -57,11 +57,16 @@ a limit, places a copy or a new cell under a limited one, or moves one there.
 **`run` pays nothing.** It loads the program before it sets the limits, but
 the program is a static executable of the host's and the file sets it can be
 given are published, so a new cell maps no page kept for a domain. What it maps
-later it maps with its limit. So neither a limit set before the load nor a
-loader told to take copies is needed: both would be code without a use. A cell
-started from an executable in private files (`spawn_file`) exists only in tests
-and benchmarks today; if the control kernel gets such a start, the loader asks
-with no domain, as in D1, and its pages are not copied twice.
+later it maps with its limit. No limit set before the load is needed.
+
+**A program a cell starts as its child** (`spawn` on its kernel endpoint) is
+loaded from the parent's files, private ones too, and gets its place and limit
+after. The loader keeps those pages for a domain with the child's own number,
+which is not the domain it is then placed in: no sibling finds them, and each
+child brings a part of its own, of up to 65,536 pages, that nobody counts. (Read
+in the code, not measured.) The loader is told instead: no domain for a child
+that will have a limit, as in D1, so nothing is copied twice; its parent's
+domain for another, so its siblings find the pages.
 
 **A cell that already ran** takes copies of its own of the kept private pages it
 maps, before the limit holds. It is what a cell that changes domain already
@@ -160,12 +165,18 @@ alone goes from 28.6 to 67.5.
   for it.
 
 So a cell started alone, or first in its domain, gets faster than today, as it
-no longer fills the cache. Slower is only a second cell that maps the same
-private files, was not forked from the first and has a limit. No way of
-starting a cell with `rhizo` does that at its load: file sets are published, and
-the children a cell asks for are its copies, which share pages by fork. It
-takes two cells that map the same private file by themselves, such as copies of
-an agent that each load a package it installed before they were made.
+no longer fills the cache. Slower is a cell with a limit that maps private files
+another cell of its domain has mapped, unless it was forked from it:
+
+- children started as programs from their parent's files, when those are
+  private. Today they find the libraries their siblings mapped, but not the
+  program and its interpreter (D2), so they are slower by less than the table
+  says, which has both found;
+- copies of an agent that each load a package it installed before they were
+  made.
+
+`rhizo run` is not: its file sets are published. Nor are children that are copies
+of their parent or of a template: they share pages by fork.
 
 ### Before and after `drop-old-file-blocks`
 
