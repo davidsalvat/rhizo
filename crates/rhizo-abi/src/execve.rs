@@ -529,6 +529,35 @@ mod tests {
         assert!(limit > 6, "{limit}");
     }
 
+    /// A cell that shares its tables with a copy and may not have its own:
+    /// with a descriptor to close it goes on as it was, nothing closed; with
+    /// none it starts the next, and copies none.
+    #[test]
+    fn closing_asks_for_what_it_copies() {
+        for marked in [true, false] {
+            let mut w = world(&["new"]);
+            let read = rhizo_fs::OpenFlags::default();
+            let fd = w.fs.open(None, b"/bin/new", read, 0).unwrap();
+            w.fs.cloexec(fd, Some(marked)).unwrap();
+            let copy = w.fs.clone();
+            w.services.no_copies = true;
+            let held = (w.frames.outstanding(), w.frames.kernel);
+            let at = path(&mut w, "/bin/new");
+            let got = exec(&mut w, EXECVE, &[at, ARGV, ENVP]);
+            assert!(w.fs.shares_with(&copy) && w.fs.kind(fd).is_ok());
+            if marked {
+                assert_eq!(got, Err(-ENOMEM));
+                assert_eq!((w.frames.outstanding(), w.frames.kernel), held);
+                w.services.no_copies = false;
+                exec(&mut w, EXECVE, &[at, ARGV, ENVP]).unwrap();
+                assert!(w.fs.kind(fd).is_err());
+                assert!(copy.kind(fd).is_ok(), "the copy's stays open");
+            } else {
+                assert_eq!(got, Ok(()));
+            }
+        }
+    }
+
     /// A saved file may say that the call was cut, after any number of parts:
     /// it is made from its start all the same.
     #[test]
