@@ -228,8 +228,10 @@ fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 
 /// One session, from its first turn.
 struct Session {
-    /// The kernel's end of its channel.
+    /// The kernel's end of its channel, and where the sockets hold it
+    /// ([`Net::session_near`]).
     end: SessionEnd,
+    near: usize,
     domain: u32,
     model: Fingerprint,
     /// What it may hold on the device: its handle's `accel.mem` less what
@@ -284,6 +286,7 @@ impl Session {
     fn new(end: SessionEnd, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
         Self {
             end,
+            near: 0,
             domain,
             model,
             mem: 0,
@@ -1019,11 +1022,11 @@ impl Link {
     /// ended with their cell or handle).
     fn sweep(&mut self, net: &Net) {
         let mut i = 0;
-        while let Some(s) = self.sessions.get(i) {
-            if let Some((_, grant)) = net.session(s.end) {
+        while let Some(s) = self.sessions.get_mut(i) {
+            if let Some((_, grant)) = net.session_near(s.end, &mut s.near) {
                 // None once the handle was dropped: its number may name
                 // another one now.
-                self.sessions[i].grant = grant;
+                s.grant = grant;
                 i += 1;
                 continue;
             }
@@ -1772,7 +1775,9 @@ impl Host {
                 let mut any = false;
                 l.sweep(net);
                 for s in &mut l.sessions {
-                    s.hold = net.session(s.end).is_some_and(|x| x.0 == id);
+                    s.hold = net
+                        .session_near(s.end, &mut s.near)
+                        .is_some_and(|x| x.0 == id);
                     any |= s.hold;
                 }
                 any
