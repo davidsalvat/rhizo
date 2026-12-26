@@ -263,12 +263,13 @@ its effect cannot be confirmed there, and the cost per call below.
 | Xeon 8573C | 89 | 98 |
 | EPYC 7763 | 61 | 280 |
 | EPYC 9V45 | 50 | 254 |
-| EPYC 9V74 | Per call not timed; `VERW` alone 494 ticks | |
+| EPYC 9V74 | 52 | 247 |
 | Xeon 8370C (not affected, below) | Per call not timed; `VERW` alone 450 to 464 ticks | |
 
-No Xeon here is affected as far as cells go, and none needs it. The 8370C's
-Linux reports MMIO stale data, but it shows `MDS_NO` and `TAA_NO`, and there
-Intel asks for `VERW` "only for MMIO-capable attackers"
+No affected Intel CPU is timed: no runner has been one, and `VERW` may cost
+more there. No Xeon here is affected as far as cells go, and none needs it.
+The 8370C's Linux reports MMIO stale data, but it shows `MDS_NO` and
+`TAA_NO`, and there Intel asks for `VERW` "only for MMIO-capable attackers"
 ([Processor MMIO Stale Data](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/processor-mmio-stale-data-vulnerabilities.html)),
 so the kernel does not report it. *This rests on a condition: no cell
 reaches device memory.* A cell given a device of its own breaks it (D10).
@@ -279,8 +280,12 @@ their microcode *probably* clears: an inference, not a statement of AMD's.
   postponed. A call off the list may still load another cell's data
   speculatively, so the list would be our argument against AMD's plain
   advice, and that takes a need somebody measured.
-- *Forcing it by default when hidden*: lost. Four to five times the bare
-  call, for an effect nobody can confirm.
+- *Forcing it by default when hidden*: lost. It costs four to five times the
+  bare call and, main against forced on three machines (one EPYC 9V74, two
+  9V45), 7 to 12% on CPython's warm run, 1 to 5% on MicroPython's and 13 to
+  25% on `agent_fork`, for an effect nothing in the VM can confirm. That is
+  the operator's choice, as long as `rhizo up` says in clear words what stays
+  open, names the option and says what it costs.
 
 CI cannot show that the instruction clears anything on real hardware. The
 tests force the word and count clearings on each kind of return.
