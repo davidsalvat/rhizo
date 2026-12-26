@@ -702,6 +702,9 @@ proptest! {
     }
 }
 
+/// What a block counts for: its bytes, and its slot in the block list.
+const BLOCK_COST: u64 = BLOCK as u64 + SLOT_COST;
+
 /// Design D4 of `add-cell-hierarchy`: what the tables hold for the cell,
 /// its file blocks and names, is what the kernel counts against its memory.
 #[test]
@@ -715,22 +718,22 @@ fn metered_blocks_and_names() {
     assert_eq!(fs.charged(), name + NAME_COST + 4);
     assert_eq!(fs.write(fd, &[1; 5000], None), Ok(5000));
     let both = 2 * NAME_COST + 5;
-    assert_eq!(fs.charged(), both + 2 * BLOCK as u64, "two blocks");
+    assert_eq!(fs.charged(), both + 2 * BLOCK_COST, "two blocks");
     assert_eq!(fs.write(fd, &[2], Some(100_000)), Ok(1));
-    let both = both + 22 * HOLE_COST;
-    assert_eq!(fs.charged(), both + 3 * BLOCK as u64, "holes take slots");
+    let both = both + 22 * SLOT_COST;
+    assert_eq!(fs.charged(), both + 3 * BLOCK_COST, "holes take slots");
     let copy = fs.clone();
     fs.rename(None, b"/d/file", None, b"/d/longer").unwrap();
-    assert_eq!(fs.charged(), both + 2 + 3 * BLOCK as u64);
+    assert_eq!(fs.charged(), both + 2 + 3 * BLOCK_COST);
     assert_eq!(
         copy.charged(),
-        both + 3 * BLOCK as u64,
+        both + 3 * BLOCK_COST,
         "a fork keeps its own"
     );
     fs.truncate(fd, 10).unwrap();
-    assert_eq!(fs.charged(), 2 * NAME_COST + 7 + BLOCK as u64);
+    assert_eq!(fs.charged(), 2 * NAME_COST + 7 + BLOCK_COST);
     fs.unlink(None, b"/d/longer", false).unwrap();
-    assert_eq!(fs.charged(), name + BLOCK as u64, "open: its block stays");
+    assert_eq!(fs.charged(), name + BLOCK_COST, "open: its block stays");
     fs.close(fd).unwrap();
     assert_eq!(fs.charged(), name);
     fs.unlink(None, b"/d", true).unwrap();
@@ -804,8 +807,18 @@ proptest! {
                 holes += cost[..end].iter().filter(|&&c| c > 0).count() as u64;
                 fs.close(fd).unwrap();
             }
-            let held = fs.data_bytes() + holes * HOLE_COST;
+            let blocks = fs.data_bytes() / BLOCK as u64;
+            let slots = (blocks + holes) * SLOT_COST;
+            let held = fs.data_bytes() + slots;
             prop_assert_eq!(fs.charged(), held + NAME_COST + 3 + names);
+            // What counts for the slots covers the lists, but for the few
+            // slots a short one may have to spare, which its name covers.
+            let files = fs.inodes.iter().flatten().filter_map(|i| match &i.node {
+                Node::File(f) => Some(f),
+                _ => None,
+            });
+            let lists = files.clone().map(|f| (f.blocks.capacity() * 8) as u64);
+            prop_assert!(lists.sum::<u64>() <= slots + 64 * files.count() as u64);
         }
     }
 }
@@ -1088,29 +1101,32 @@ fn metered_holes() {
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     let (named, block) = (fs.charged(), BLOCK as u64);
     let last = DATA_MAX / block - 1;
-    assert_eq!(fs.write_cost(fd, DATA_MAX - 1).0, block + last * HOLE_COST);
+    assert_eq!(
+        fs.write_cost(fd, DATA_MAX - 1).0,
+        block + (last + 1) * SLOT_COST
+    );
     assert_eq!(fs.write(fd, b"x", Some(DATA_MAX - 1)), Ok(1));
-    assert_eq!(fs.charged(), named + block + last * HOLE_COST);
-    assert!(last * HOLE_COST >= 512 << 10, "what the list takes");
+    assert_eq!(fs.charged(), named + block + (last + 1) * SLOT_COST);
+    assert!(last * SLOT_COST >= 512 << 10, "what the list takes");
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     assert_eq!(Fs::decode(&bytes).unwrap().charged(), fs.charged());
     assert_eq!(fs.write_cost(fd, 0).0, block, "a hole filled");
     assert_eq!(fs.write(fd, b"x", Some(0)), Ok(1));
-    assert_eq!(fs.charged(), named + 2 * block + (last - 1) * HOLE_COST);
+    assert_eq!(fs.charged(), named + 2 * block + (last + 1) * SLOT_COST);
     assert_eq!(fs.write_cost(fd, 1).0, 0, "a block it has");
     // A write refused half way leaves nothing counted.
     fs.truncate(fd, 1).unwrap();
-    assert_eq!(fs.charged(), named + block);
+    assert_eq!(fs.charged(), named + BLOCK_COST);
     assert_eq!(fs.write_with(fd, DATA_MAX - 1, 1, |_| false), Ok(None));
-    assert_eq!(fs.charged(), named + block);
+    assert_eq!(fs.charged(), named + BLOCK_COST);
     fs.close(fd).unwrap();
     fs.unlink(None, b"/f", false).unwrap();
     assert_eq!(fs.charged(), 0, "everything given back");
 }
 
 /// A file full of holes takes one byte a hole in an encoding and
-/// [`HOLE_COST`] in memory: the room to decode it counts that, also when
+/// [`SLOT_COST`] in memory: the room to decode it counts that, also when
 /// the bytes end early (`tests/decode_room.rs` measures it).
 #[test]
 fn decode_room_counts_holes() {
@@ -1121,7 +1137,7 @@ fn decode_room_counts_holes() {
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     assert!((bytes.len() as u64) < slots + 2 * BLOCK as u64, "small");
-    let lists = slots * HOLE_COST;
+    let lists = slots * SLOT_COST;
     let room = Fs::decode_room(&bytes);
     assert!((lists..lists + (1 << 20)).contains(&room), "{room}");
     assert!(room >= Fs::decode(&bytes).unwrap().charged());

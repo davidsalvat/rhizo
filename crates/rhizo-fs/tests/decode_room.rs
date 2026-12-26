@@ -136,6 +136,8 @@ fn a_copied_directory_shares_its_names() {
     let start = HELD.get().0;
     HELD.set((start, start));
     copy.own();
+    let refused = copy.unlink(None, &name(1), false);
+    assert_eq!(refused, Err(Error::NoMemory));
     copy.grant();
     copy.unlink(None, &name(1), false).unwrap();
     copy.end_grant();

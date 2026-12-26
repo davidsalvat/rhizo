@@ -54,6 +54,14 @@ NOT be refused them, whatever other cells took.
 - **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
 - **THEN** what it counts does not grow from one resume to the next
 
+### Requirement: Block lists count
+What a cell's memory counts for a file SHALL cover the list of its blocks,
+written or not, and so SHALL what a volume's limit counts.
+
+#### Scenario: Files written, cut and removed
+- **WHEN** a cell writes, truncates, renames and removes files at random
+- **THEN** what counts for it covers the memory its files' block lists take, and is what a restored copy of its files counts
+
 ### Requirement: Closing without memory
 Unlike on Linux, a `close` refused because there is no memory for a copy
 SHALL leave the descriptor open, and `dup2` and `dup3` over an open

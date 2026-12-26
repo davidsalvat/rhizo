@@ -28,7 +28,7 @@ pub(crate) const ENOSPC: i64 = 28;
 /// side): asked of [`Services::can_store`] before one is made, so names
 /// count against memory like file data (spec `isolation`).
 const NAME_BYTES: u64 = 512;
-/// A file block: the most a write piece adds to what the files hold.
+/// A file block: the most data a write piece adds.
 pub(crate) const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
 /// Largest `getdents64` answer built at once (a caller asking for more gets
 /// fewer entries per call, as Linux allows).
@@ -515,13 +515,14 @@ fn generation<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         return Err(-EROFS);
     }
     let before = cx.held();
-    if !cx.store(FILE_BLOCK) {
+    let most = FILE_BLOCK + rhizo_fs::SLOT_COST;
+    if !cx.store(most) {
         return Err(-ENOSPC);
     }
     let opened = cx
         .fs
         .open_data(&cell.generation.to_le_bytes(), (flags & O_PATH) as u32);
-    cx.settle(FILE_BLOCK, before);
+    cx.settle(most, before);
     let fd = opened.map_err(err)?;
     if flags & O_CLOEXEC != 0 {
         let _ = cx.fs.cloexec(fd, Some(true));
