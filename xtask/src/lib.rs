@@ -42,6 +42,11 @@ const KERNEL_PACKAGE: &str = "rhizo-kernel";
 /// Test programs run as cells (bare-metal targets only).
 const CELLS_PACKAGE: &str = "rhizo-cells";
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30;
+/// A test VM runs for this many times the limit on its silence at most, 10
+/// minutes by default (spec `kernel-testing`). On CI the longest takes 6.4
+/// and the last starts 14.5 into a job, which GitHub cuts at 30, its output
+/// lost.
+const TEST_LIMIT_TIMEOUTS: u32 = 20;
 /// Virtual CPUs of the `ktest-smp` step (spec `multi-core`).
 pub(crate) const SMP_CPUS: u32 = 4;
 /// Memory of the `ktest` and `ktest-smp` VMs, in MiB. CI's test kernel
@@ -145,7 +150,9 @@ Global options:
                              failure, data, summary); other output on stderr
 
 Environment:
-  RHIZO_TEST_TIMEOUT         Seconds before a test VM is killed (default 30)
+  RHIZO_TEST_TIMEOUT         Seconds without output before a test VM is
+                             killed (default 30); one that goes on printing
+                             is killed after 20 times as long
   RHIZO_QEMU                 QEMU binary (default qemu-system-x86_64)
   RHIZO_FIRECRACKER, RHIZO_CLOUD_HYPERVISOR, RHIZO_REFERENCE_KERNEL
                              Use local files instead of downloading
@@ -347,6 +354,7 @@ impl RunArgs {
         RunOptions {
             stop_at_ready: false,
             timeout,
+            limit: None,
             echo: true,
             accel: self.accel,
             gdb: self.gdb,
@@ -496,7 +504,10 @@ fn cmd_test(args: &RunArgs) -> Result {
     let timeout = test_timeout()?;
     // VMs that share the host's CPUs run slower; the hang limit (time
     // without console output) grows with them.
-    let opts = args.run_options(if parallel > 1 { timeout * 2 } else { timeout });
+    let opts = RunOptions {
+        limit: (!args.gdb).then_some(timeout * TEST_LIMIT_TIMEOUTS),
+        ..args.run_options(if parallel > 1 { timeout * 2 } else { timeout })
+    };
     let mut jobs = Vec::new();
     if args.wants("host") && parallel > 1 {
         step("host tests (build)");
@@ -1292,12 +1303,12 @@ fn lint_all() -> Result {
 fn ci_q35() -> Result {
     step("boot check on qemu-q35");
     let kernel = build_kernel(Profile::Debug, &[])?;
-    let q35 = RunArgs::parse(&["--machine".into(), "q35".into()])?;
-    let run = vmm::run(
-        Vmm::QemuQ35,
-        &Guest::Rhizo(kernel),
-        q35.run_options(test_timeout()?),
-    )?;
+    let timeout = test_timeout()?;
+    let opts = RunOptions {
+        limit: Some(timeout * TEST_LIMIT_TIMEOUTS),
+        ..RunArgs::parse(&["--machine".into(), "q35".into()])?.run_options(timeout)
+    };
+    let run = vmm::run(Vmm::QemuQ35, &Guest::Rhizo(kernel), opts)?;
     report_timing(Vmm::QemuQ35, &run);
     check_vm(
         run.result == VmResult::Passed,
@@ -1320,7 +1331,7 @@ fn ci_q35() -> Result {
         RunOptions {
             network: true,
             memory_mib: KTEST_MEMORY_MIB,
-            ..q35.run_options(test_timeout()?)
+            ..opts
         },
     )?;
     check_vm(
@@ -1840,6 +1851,11 @@ fn check_vm(ok: bool, check: VmCheck, run: &VmRun) -> Result {
     } else if run.result == VmResult::TimedOut {
         failure =
             failure.hint("the kernel stopped making progress; the last console line shows where");
+    } else if let VmResult::PastLimit(_) = run.result {
+        failure = failure.hint(
+            "the VM went on printing until its limit in all: the last console lines show what \
+             it repeats",
+        );
     }
     Err(failure.actual(actual).into_error())
 }

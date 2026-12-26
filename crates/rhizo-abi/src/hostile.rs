@@ -198,7 +198,7 @@ impl<F: EntryFormat> Machine<F> {
             },
             fs,
             net: rhizo_net::Net::new(),
-            pages: PageCache::new(16),
+            pages: PageCache::new(),
             pager: Ranges::default(),
             kernel: kernel_frames,
             format: core::marker::PhantomData,

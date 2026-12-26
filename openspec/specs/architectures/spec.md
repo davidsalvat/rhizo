@@ -31,11 +31,11 @@ documented `arch` interface.
 
 ### Requirement: Both architectures pass every spec
 Every requirement of the kernel specs SHALL hold on both architectures, and CI
-SHALL run the full test suite for each on every pull request that changes
-code and on every push to main.
+SHALL run the full test suite for each before a pull request that changes
+code is merged, alone or joined with others, and on main every day.
 
 #### Scenario: Pull request
-- **WHEN** a pull request that changes code is opened
+- **WHEN** a pull request that changes code is to be merged
 - **THEN** CI runs `cargo xtask ci` for AArch64 and for x86_64, and both must pass
 
 ### Requirement: Page-table formats share one implementation

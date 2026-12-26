@@ -20,7 +20,7 @@ mod streams;
 mod threads;
 
 pub use exec::{ExecError, exec};
-pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
+pub use pages::{FilePages, PageCache, own_copy};
 pub use signals::frame;
 
 use core::fmt;
@@ -2131,7 +2131,6 @@ fn take_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 
 /// One part of [`map_parts`], of a range from `start` on.
 fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
-    domain: u32,
     cx: &mut Context<'_, F, M, T, A, S>,
     start: u64,
     part: core::ops::Range<u64>,
@@ -2154,7 +2153,7 @@ fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
         flags,
         &mut |i, mem, frames| {
             let page = fs.page(ino, first + i).ok()?;
-            pages.frame(&page, domain, mem, frames)
+            pages.frame(&page, mem, frames)
         },
     )
 }
@@ -2179,7 +2178,7 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     while !back {
         let to = part_end(at, end);
         if (replace && take_part(cx, at, to).is_err())
-            || map_part(cell.domain, cx, start, at..to, flags, file).is_err()
+            || map_part(cx, start, at..to, flags, file).is_err()
         {
             back = true;
             continue;

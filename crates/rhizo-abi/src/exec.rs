@@ -72,12 +72,11 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         frames,
         &mut |interp, i, mem, frames| {
             let page = fs.page(if interp { interp_ino } else { ino }, i).ok()?;
-            // A new cell is the root of a domain of its own: its identifier.
-            pages.borrow_mut().frame(&page, id, mem, frames)
+            pages.borrow_mut().frame(&page, mem, frames)
         },
         &mut |phys| pages.borrow_mut().code(phys),
     )?;
-    Ok(start_at(
+    Ok(start_at::<F, false>(
         id, &layout, machine, pt, kernel, mem, frames, argv, envp, random,
     )?)
 }
@@ -125,7 +124,7 @@ mod tests {
     }
 
     /// A program and its interpreter start from the cell's files; two
-    /// cells of it share its pages; what cannot start says why and leaves
+    /// cells of it map pages of their own; what cannot start says why and leaves
     /// nothing behind.
     #[test]
     fn programs_start_from_the_cells_files() {
@@ -155,7 +154,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
 
         let a = m.exec(b"/usr/bin/prog").unwrap();
@@ -173,7 +172,7 @@ mod tests {
                 .unwrap()
                 .phys
         };
-        assert_eq!(code(&a), code(&b), "one frame for both cells");
+        assert_ne!(code(&a), code(&b), "each cell counts its own");
         let s = m.exec(b"/usr/bin/static").unwrap();
         assert_eq!((s.regs().pc, s.mmap_next), (0x40_0000, MMAP_BASE));
         assert_eq!(&m.read(&s, 0x40_0000), b"STAT");
@@ -218,7 +217,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
         let mut limit = 0;
         let cell = loop {
@@ -259,7 +258,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
         assert_eq!(
             m.exec(b"/prog").unwrap_err(),
@@ -304,7 +303,7 @@ mod tests {
                 fs,
                 mem: FakePhysicalMemory::new(),
                 frames: CountingFrames::new(1 << 16),
-                cache: PageCache::new(64),
+                cache: PageCache::new(),
             };
             m.frames.limit = 256;
             if let Ok(cell) = m.exec(b"/prog") {

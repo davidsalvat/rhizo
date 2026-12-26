@@ -26,8 +26,42 @@ by every cell, as today.
 Those are the pages of executables and libraries in published files, filled when
 they are published. Other published files (`ld.so`'s cache, data files) have none:
 a domain that maps one keeps its pages for itself today, and each cell will have
-its copy. So will a cell that maps a published page which gave way for want of
-memory.
+its copy.
+
+**A published page that gave way comes back.** Short of memory, the frames of
+published pages no cell maps go, pinned or not. If nothing filled them again,
+one shortage would make every later start of the host's programs slower and
+charge the whole program to each cell, until the host published them again,
+which it has no reason to do. So the pins now mean something: while a
+publication pins a page, its entry (name and pins) outlives its frame, and the
+next mapping fills it for all, on the host's account. The memory for it is
+asked as at publication, so never from the kernel's reserve or what is set
+aside; without it the mapping takes a counted copy and a later one tries again.
+A page published without memory for it is pinned too, and filled the same way.
+
+What cells can make the host spend so is bounded by what it published. What a
+cell can learn grows in one way. Today a slow map of a published page says that
+memory was short since its own domain last mapped it, as each domain filled its
+own. Now the first cell of any domain fills it for all, so a fast map after a
+shortage says that some cell mapped the page since. A cell that can bring the
+shortage about may so ask which published pages others use. It learns nothing
+new: the frames are shared by every domain, and timing the CPU's caches on them
+tells the same, line by line and without a shortage (accepted: hardware caches).
+Nor does it show in what a cell counts, unless memory is still short. On main
+such a cell already learns which published pages others map at that moment, as
+those stay and hit; this widens it to any time since the shortage. A cell held
+to a memory limit cannot bring the shortage about by itself. The other way, the
+kernel filling pages nobody asked for, would take memory when it is scarcest.
+
+Trimming walks the frames kept, not the entries, so a cell that asks for memory
+in a loop once they are gone pays for no walk.
+
+What a start from files takes to load counts too: `spawn_file` and a child's
+start took it from the kernel's frames, on nobody's account (74 frames for
+"hello" on x86_64), where `spawn` of a static program counts it. A child loads
+under a limit lent from what is set aside for its parent, its own or what the
+parent has left if less. The loan ends in the step that enters it in the tree,
+or that refuses it, so its memory is set aside for one of the two all along.
 
 **Who loses a shared page.** Every parent and every child has a memory limit: a
 cell without one gets no child, module or moved cell, whoever asks
@@ -54,7 +88,8 @@ finds nothing to convert.
 | `isolation` | "File pages kept per domain" and "Mapped file pages stay within the domain's kept pages", which `drop-old-file-blocks` changed last |
 
 What stays: the published pages with their pins, `publish`, `withdraw` and
-`trim`, and `PageName`, which keeps a published page's key its own.
+`trim`, and `PageName`, which keeps a published page's key its own, with its
+frame or without.
 
 ## D3. Nothing needed one frame for its meaning
 
@@ -123,7 +158,7 @@ and Node.js 14 % less, but "hello" 11 to 20 % more (about 0.1 ms) and numpy 3 %
 more. Slower by the last column are, on private files another cell of the domain
 has mapped: children started as programs, copies of an agent that each
 load a package it installed, and copies the host makes of a cell without a
-limit.
+limit. These costs were accepted by the coordinator before the code.
 
 ### Before and after `drop-old-file-blocks`
 
