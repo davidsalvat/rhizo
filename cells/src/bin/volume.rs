@@ -341,6 +341,7 @@ fn main() -> i32 {
         }
         Some(b"rounds") => rounds(arg(2).map(number)),
         Some(b"burst") => {
+            unlink(c"/v/burst"); // an earlier cell's: writing over it reads
             let fd = made(c"/v/burst");
             write_pieces(fd, 1, true);
             print(b"ready\n");
