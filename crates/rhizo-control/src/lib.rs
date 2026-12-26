@@ -338,6 +338,13 @@ pub enum Item {
     Bad { id: u32, error: Error },
 }
 
+impl Item {
+    /// Whether it is a frame with bytes of a connection, for the kernel.
+    pub fn is_bytes(&self) -> bool {
+        matches!(self, Self::Frame(f) if f.kind == kind::BYTES)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
     Text,
@@ -398,6 +405,12 @@ impl Decoder {
     /// Whether the decoder is inside a frame (more bytes are due).
     pub fn in_frame(&self) -> bool {
         self.state != Phase::Text
+    }
+
+    /// Whether the decoder is inside a `bytes` request, past its header: it
+    /// may wait there, where a request that wants a reply may not.
+    pub fn in_bytes(&self) -> bool {
+        matches!(self.state, Phase::Payload { kind, .. } if kind == kind::BYTES)
     }
 
     /// Takes the next byte of the stream.

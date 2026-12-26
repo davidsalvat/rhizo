@@ -198,10 +198,16 @@ pub fn connection() -> Option<u32> {
     CHANNEL.with(|c| c.as_ref()?.stream.connection())
 }
 
-/// The next byte the host sent on connection `connection`, if one was
-/// received and that connection is still the host's.
-pub fn read_byte(connection: u32) -> Option<u8> {
-    CHANNEL.with(|c| c.as_mut()?.stream.read(connection))
+/// Gives `take` the bytes the host sent on connection `connection` and were
+/// received, while that connection is still the host's, until it returns
+/// `false`. It is called with the channel locked.
+pub fn read(connection: u32, take: &mut dyn FnMut(u8) -> bool) {
+    CHANNEL.with(|c| {
+        let Some(c) = c.as_mut() else { return };
+        while let Some(byte) = c.stream.read(connection)
+            && take(byte)
+        {}
+    });
 }
 
 /// Sends what is still queued for the host, polling the device, until the

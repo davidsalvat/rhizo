@@ -5,13 +5,14 @@
 //!   and closes it once its client sends no more; with `tell`, prints
 //!   `reset` for one that was reset; with `few`, its listener lets 5 wait
 //!   and not 16;
+//! - `server PORT take`: reads what comes on each connection and drops it;
 //! - `server PORT flood`: reads nothing and sends to every connection
 //!   without pause, byte `i` being `i % 251`;
 //! - `server PORT shut`: closes each connection at once;
 //! - `server PORT send N`: accepts one connection, sends `N` such bytes, as
 //!   far as the connection takes them, and exits with it open.
 //!
-//! Prints `listening` once it does. The first three never exit.
+//! Prints `listening` once it does. Only `send` exits.
 #![no_std]
 #![no_main]
 
@@ -56,11 +57,11 @@ impl Conn {
         self.fd = -1;
     }
 
-    /// Fills the empty buffer: with what the client sent (`echo`), or the
+    /// Fills the empty buffer: with what the client sent (`reads`), or the
     /// next bytes of the pattern. Whether it has some now.
-    fn fill(&mut self, echo: bool) -> bool {
+    fn fill(&mut self, reads: bool) -> bool {
         self.at = 0;
-        self.len = if echo {
+        self.len = if reads {
             let buf = self.buf.as_mut_ptr() as usize;
             match syscall(nr::READ, [self.fd as usize, buf, PIECE, 0, 0, 0]) {
                 EAGAIN => 0,
@@ -83,9 +84,13 @@ impl Conn {
         self.len > 0
     }
 
-    /// Sends and receives as far as it goes.
-    fn step(&mut self, echo: bool) {
-        while self.fd >= 0 && (self.at < self.len || self.fill(echo)) {
+    /// Sends and receives as far as it goes; with `take`, drops what came.
+    fn step(&mut self, reads: bool, take: bool) {
+        while self.fd >= 0 && (self.at < self.len || self.fill(reads)) {
+            if take {
+                self.at = self.len;
+                continue;
+            }
             let rest = &self.buf[self.at..self.len];
             let to = [self.fd as usize, rest.as_ptr() as usize, rest.len()];
             match syscall(nr::SENDTO, [to[0], to[1], to[2], MSG_NOSIGNAL, 0, 0]) {
@@ -103,7 +108,8 @@ fn accept(l: usize, flags: usize) -> i32 {
 
 fn main() -> i32 {
     let port = arg(1).map_or(0, number) as u16;
-    let echo = arg(2) == Some(b"echo");
+    let take = arg(2) == Some(b"take");
+    let reads = take || arg(2) == Some(b"echo");
     let l = tcp_socket(0);
     let backlog = if arg(3) == Some(b"few") { 5 } else { 16 };
     let listens = l >= 0 && tcp_listen_for(l as usize, port, backlog) == 0;
@@ -151,7 +157,7 @@ fn main() -> i32 {
         }
         for (c, p) in conns.iter().zip(&mut fds[1..]) {
             p.fd = c.fd;
-            p.events = if echo && c.at == c.len {
+            p.events = if reads && c.at == c.len {
                 POLLIN
             } else {
                 POLLOUT
@@ -167,7 +173,7 @@ fn main() -> i32 {
             (c.at, c.len, c.made) = (0, 0, 0);
         }
         for c in &mut conns {
-            c.step(echo);
+            c.step(reads, take);
         }
     }
 }

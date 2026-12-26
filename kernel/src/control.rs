@@ -66,8 +66,6 @@ const LOOK_SLOW_NS: u64 = 2_000_000;
 const FAST_FOR_NS: u64 = 200_000_000;
 /// Output of watched cells goes to the host at least this often.
 const OUTPUT_EVERY_NS: u64 = 10_000_000;
-/// The rest of a frame must come within this long of its last byte.
-const FRAME_GAP_NS: u64 = 1_000_000_000;
 /// Most output kept for a cell nobody watches (as a cell's own capture).
 const KEPT_OUTPUT: usize = 1 << 20;
 /// Most bytes that wait for the host in its queue while more output of cells
@@ -218,15 +216,15 @@ mod link {
         vsock::poll()
     }
 
-    /// The next byte the host sent on the channel `on` (a vsock
-    /// connection, else the serial line), if one is waiting; none once the
-    /// channel changed, so a new connection's bytes wait for its greeting
-    /// and a fresh decoder (`Server::read`).
-    pub fn read_byte(on: Option<u32>) -> Option<u8> {
+    /// Gives `take` the bytes the host sent on the channel `on` (a vsock
+    /// connection, else the serial line) and that wait, until it returns
+    /// `false`; none once the channel changed, so a new connection's bytes
+    /// wait for its greeting and a fresh decoder (`Server::read`).
+    pub fn read(on: Option<u32>, take: &mut dyn FnMut(u8) -> bool) {
         match (vsock::poll(), on) {
-            (Some(_), Some(on)) => vsock::read_byte(on),
-            (None, None) => serial::read_byte(),
-            _ => None,
+            (Some(_), Some(on)) => vsock::read(on, take),
+            (None, None) => while serial::read_byte().is_some_and(&mut *take) {},
+            _ => {}
         }
     }
 
@@ -294,10 +292,15 @@ pub fn serve() {
     send(0, &Message::Hello { version: VERSION });
     let mut fast_until = 0;
     loop {
-        server.read();
+        // Whether cells' bytes may move now, either way.
+        let moves = server.pace.is_due() || !server.host.wants_cpu();
+        let mut moved = server.read(moves);
         let busy = !server.items.is_empty();
         for item in core::mem::take(&mut server.items) {
-            if server.handle(item) {
+            let from = item.is_bytes().then(now_ns);
+            let over = server.handle(item);
+            moved += from.map_or(0, |t| now_ns() - t);
+            if over {
                 // The reply to the power off goes out before the VM does.
                 link::finish(server.vsock, FINISH_NS);
                 accel::report();
@@ -307,9 +310,10 @@ pub fn serve() {
         }
         server.reap();
         server.expire();
-        if server.pace.is_due() || !server.host.wants_cpu() {
-            server.flush();
+        if moves {
+            server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
         }
+        server.pace.moved(moved);
         // A record that waits still needs its cell's row.
         if server.audit() {
             server.forget();
@@ -351,13 +355,12 @@ pub fn serve() {
         let on = *vsock;
         host.look_every(Some(every));
         host.run_paced(pace, |h, moves| {
-            while let Some(byte) = link::read_byte(on) {
-                if let Some(item) = decoder.push(byte) {
-                    items.push(item);
-                }
+            let waits = cell::frame_waits(decoder, items, &mut |take| link::read(on, take), moves);
+            if !waits && decoder.in_bytes() {
+                // Nothing is read meanwhile, but what waits to go out goes.
+                crate::vsock::finish(0);
             }
-            !items.is_empty()
-                || decoder.in_frame()
+            waits
                 || crate::vsock::connection() != on
                 || h.has_finished()
                 || (moves
@@ -371,10 +374,11 @@ pub fn serve() {
 }
 
 impl Server {
-    /// Reads what the host sent; a frame begun is read to its end. A new
-    /// vsock connection, even one that replaced another between two looks,
-    /// is greeted, and frames go there from then on.
-    fn read(&mut self) {
+    /// Reads what the host sent, cells' bytes only if `moves`
+    /// ([`cell::read_frames`]); returns the time those took. A new vsock
+    /// connection, even one that replaced another between two looks, is
+    /// greeted, and frames go there from then on.
+    fn read(&mut self, moves: bool) -> u64 {
         let vsock = link::connection();
         if vsock != self.vsock {
             self.vsock = vsock;
@@ -384,21 +388,8 @@ impl Server {
                 send(0, &Message::Hello { version: VERSION });
             }
         }
-        let mut last = now_ns();
-        loop {
-            match link::read_byte(self.vsock) {
-                Some(byte) => {
-                    last = now_ns();
-                    if let Some(item) = self.decoder.push(byte) {
-                        self.items.push(item);
-                    }
-                }
-                None if self.decoder.in_frame() && now_ns() - last < FRAME_GAP_NS => {
-                    core::hint::spin_loop();
-                }
-                None => return,
-            }
-        }
+        let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(self.vsock, take);
+        cell::read_frames(&mut self.decoder, &mut self.items, link, moves)
     }
 
     /// Answers one frame; returns whether the host asked for the power off.
@@ -732,7 +723,7 @@ impl Server {
                     // watch it have its output and its end.
                     Place::Ended(state) => {
                         entry.place = Place::Ended(state);
-                        self.flush();
+                        self.flush(PASS_NS);
                         // No room for the rest of its output.
                         self.tell_end(target);
                         self.cut_ports(target);
@@ -1868,11 +1859,11 @@ impl Server {
     /// Sends watched cells' new output, and what cells sent on connections
     /// to their ports: an equal part of the room in the queue for each
     /// watcher and for all such connections of a cell together (design D6 of
-    /// `publish-ports`). Tells watchers when their cell ended. With too
+    /// `publish-ports`), for `most` nanoseconds or a little more. Tells watchers when their cell ended. With too
     /// little room or time for all, cells take turns.
-    fn flush(&mut self) {
+    fn flush(&mut self, most: u64) {
         let start = now_ns();
-        self.pass(start + PASS_NS);
+        self.pass(start + most);
         self.pace.moved(now_ns() - start);
     }
 
