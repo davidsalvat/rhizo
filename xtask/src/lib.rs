@@ -641,8 +641,8 @@ fn cmd_test(args: &RunArgs) -> Result {
         }
     }
     if args.wants("control") {
-        let kernel = keep_kernel("control", &build_kernel(Profile::Debug, &["control"])?)?;
-        check_kernel_reused(Profile::Debug, &["control"])?;
+        let kernel = keep_kernel("control", &build_kernel(Profile::Release, &["control"])?)?;
+        check_kernel_reused(Profile::Release, &["control"])?;
         jobs.push(Job {
             name: format!(
                 "control plane through `rhizo` on {}{}",
