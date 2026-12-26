@@ -661,11 +661,10 @@ log and tree, as for snapshots.
 - `fsync` in a loop: each waits for a commit, and calls that arrive
   together share one. One volume holds at most 8 of the 16 requests, and
   volumes take turns, so another volume always gets the device: requests
-  the disk has no room for wait in the order they came, one of each volume
-  (one more for each other CPU that asks for it at that moment), and no
-  other goes before them, whatever cells call meanwhile. So a volume waits
-  behind one request of each other, not behind all it has. Whether its cell
-  still lives makes no difference: the boot CPU's poll sends what waits.
+  the disk has no room for wait, one of each volume in turn, and no other
+  goes before them, whatever cells call meanwhile. So a volume waits behind
+  one request of each other, not behind all it has. Whether its cell still
+  lives makes no difference: the boot CPU's poll sends what waits.
 - A removed file's blocks, or a removed volume's, are never readable
   again: a block never written reads as zeros without touching the disk.
   The bytes stay in the host's file until overwritten.
