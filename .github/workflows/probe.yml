@@ -1,0 +1,22 @@
+name: Probe
+on:
+  push:
+    branches: [probe-top]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        vmm: [firecracker, cloud-hypervisor, qemu-microvm]
+        step: [control, ktest-smp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: cargo xtask --arch x86_64 test --only ${{ matrix.step }} --vmm ${{ matrix.vmm }}
