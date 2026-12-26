@@ -21,7 +21,7 @@ pub(super) struct Live {
     /// forked, or is a fork.
     pub(super) shares: bool,
     pub(super) abi: Abi,
-    pub(super) output: Option<Vec<u8>>,
+    pub(super) output: Option<Captured>,
     pub(super) echo: bool,
     /// Its generator: none until it first asks for random bytes, never in a
     /// snapshot, and never shared with a fork (design D2 of
