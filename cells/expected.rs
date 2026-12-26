@@ -162,6 +162,15 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "exec",
+        "marked: 3 4 5* 6* 7* 8* 9 10 11 12\n\
+         closed: 3 8* 9 10 11 12\n\
+         end of the pipe: 0\n\
+         all:\n\
+         backwards: -1, errno 22\n",
+        Ending::Exit(0),
+    ),
+    (
         "writes",
         "pipe write: wrote 1048576, read 1048576 in order\n\
          pipe writev: wrote 1048576, read 1048576 in order\n\
