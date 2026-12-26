@@ -58,7 +58,9 @@ The end of a slice is kept when something counts it: a quota, or sharing by
 weight. While cells share by turns, a cell without a quota reads no clock when
 it is put back, as before. After a slice nobody counted, the next one starts when
 its cell is taken: a cell with a quota that runs in turns with cells without
-one is charged its slices, not the gaps.
+one is charged its slices, not the gaps. Forgetting that end belongs to the
+comparison that finds a cell without a quota, and only once a quota counted a
+slice, so that a plain switch pays nothing for it.
 
 The start is worked out where the end is read, not where the cell is taken:
 taking a cell costs what it did, and a slice by weight six instructions more.
