@@ -112,6 +112,49 @@ pub fn kept_images() -> Vec<rhizo_cell::images::Key> {
     IMAGES.with(|images| images.keys().collect())
 }
 
+/// Panics if a read-only page of an executable kept loaded is not in use,
+/// or does not hold its file's bytes.
+#[cfg(feature = "ktest")]
+pub fn check_kept_images(when: &str) {
+    let mut wrong = None;
+    IMAGES.with(|images| {
+        for (key, root) in images.keys().zip(images.roots()) {
+            // SAFETY: a key is the address and length of a `'static` image.
+            let data = unsafe { core::slice::from_raw_parts(key.0 as *const u8, key.1 as usize) };
+            let Ok(image) = Image::parse(data, user::MACHINE) else {
+                continue;
+            };
+            let pt = PageTable::<Format>::from_root(root);
+            for s in image.segments().filter(|s| !s.flags.is_writable()) {
+                let mut at = 0;
+                while at < s.file_size {
+                    let virt = s.vaddr + at;
+                    let n = (FRAME_SIZE - virt % FRAME_SIZE).min(s.file_size - at);
+                    let file = &data[(s.file_offset + at) as usize..][..n as usize];
+                    let mut page = [0; FRAME_SIZE as usize];
+                    let page = &mut page[..n as usize];
+                    let t = pt.translate(&DirectMap, virt);
+                    let phys = t.map_or(0, |t| t.phys);
+                    if phys != 0 {
+                        rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, phys, page);
+                    }
+                    let used = memory::with_frames(|f| f.is_allocated(phys)) == Some(true);
+                    if !used || page != file {
+                        let i = page.iter().zip(file).position(|(a, b)| a != b);
+                        wrong = wrong.or(Some((key, virt, phys, used, i)));
+                    }
+                    at += n;
+                }
+            }
+        }
+    });
+    if let Some((key, virt, phys, used, i)) = wrong {
+        panic!(
+            "{when}: image {key:x?} at {virt:#x}, frame {phys:#x}, in use {used}, wrong from {i:?}"
+        );
+    }
+}
+
 /// The read-only pages of the executables kept loaded, sorted: frames of
 /// public objects, which copies into other domains share (design D21 of
 /// `add-cell-hierarchy`). Gathered on demand, by the rare operations that
