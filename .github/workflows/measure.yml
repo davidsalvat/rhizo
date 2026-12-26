@@ -1,0 +1,39 @@
+name: measure
+on:
+  push:
+    branches: [measure-716]
+permissions:
+  contents: read
+jobs:
+  counts:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-arm
+          sources: "true"
+      - name: Run
+        run: |
+          mkdir -p k
+          for v in head files bench-only main; do
+            git checkout -q HEAD -- kernel xtask
+            F="kernel/src/cell/handles.rs kernel/src/cell/sched.rs kernel/src/cell/volumes.rs"
+            [ $v = files ] && git checkout -q 3ec85fc -- $F
+            [ $v = bench-only ] && git checkout -q 3ec85fc -- kernel/src/cell/bench.rs kernel/src/cell/bench
+            [ $v = main ] && git checkout -q 3ec85fc -- kernel xtask
+            cargo xtask --arch aarch64 bench --icount-only > log.txt 2>&1 || tail -20 log.txt
+            grep "icount " log.txt | awk '{print $1,$2}' | sort -u > k/$v.counts
+            grep "channel_rtt\|loopback_rtt\|crowded_kill\|crowded_resume\|handle_pass" k/$v.counts | sed "s/^/COUNT $v /"
+            ls -la target/aarch64-unknown-none-softfloat/release/rhizo-kernel*
+            cargo build -q --release -p rhizo-kernel --target aarch64-unknown-none-softfloat --features bench-cell
+            cp target/aarch64-unknown-none-softfloat/release/rhizo-kernel k/$v
+          done
+          for v in head files bench-only; do echo "== main against $v"; python3 measure/sym.py k/main k/$v | grep -v "assert_failed\|OUTLINED\|cell::bench" | sed "s/^/SYM /"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels
+          path: k
