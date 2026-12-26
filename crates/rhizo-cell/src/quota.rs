@@ -101,6 +101,9 @@ pub struct Meter {
     cap: Counter<u64>,
     /// Whether frames are taken for a page that is being restored.
     restoring: Counter<bool>,
+    /// Frames set aside beside the limit, which the cell itself may not
+    /// take: what is left of its module budget.
+    budget: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
 }
@@ -150,6 +153,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            budget: Counter::new(0),
             pot: None,
         }
     }
@@ -203,6 +207,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            budget: Counter::new(0),
             pot: Some(pot.clone()),
         })
     }
@@ -290,7 +295,8 @@ impl Meter {
     /// Counts nothing and has no limit left, with `shared` frames less in
     /// the pot. Returns the change of the [`RESERVE`] this makes.
     fn give_up(&self, shared: u64) -> i64 {
-        let mut less = held(self.used(), self.limit());
+        let mut less = held(self.used(), self.limit()) + self.budget.get();
+        self.budget.set(0);
         if let Some(pot) = &self.pot {
             pot.0.fetch_sub(shared as i64, Ordering::Relaxed);
             less += shared;
@@ -360,6 +366,21 @@ impl Meter {
         let was = held(self.used(), self.limit());
         self.put_limit(limit);
         held(self.used(), limit) as i64 - was as i64
+    }
+
+    /// Frames set aside for the cell's modules.
+    pub fn budget(&self) -> u64 {
+        self.budget.get()
+    }
+
+    /// Sets aside `frames` for the cell's modules, beside its limit.
+    /// Returns the change of the [`RESERVE`] this makes, for the caller to
+    /// add as [`move_limit`](Self::move_limit)'s.
+    #[must_use]
+    pub fn move_budget(&self, frames: u64) -> i64 {
+        let was = self.budget.get();
+        self.budget.set(frames);
+        frames as i64 - was as i64
     }
 
     #[inline(always)]
@@ -450,7 +471,7 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         match self.pot {
-            None => RESERVE.shift(held(self.used(), self.limit()), 0),
+            None => RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0),
             Some(_) => RESERVE.add(self.leave()),
         }
     }
@@ -831,6 +852,24 @@ mod tests {
         assert_eq!((parent.limit(), child.limit()), (70, 30));
         RESERVE.add(child.move_limit(u64::MAX) + parent.move_limit(100));
         assert_eq!(RESERVE.frames(), 90);
+    }
+
+    /// A module budget is set aside beside the limit, which does not grow,
+    /// and goes with the meter.
+    #[test]
+    fn a_module_budget_is_set_aside_with_its_cell() {
+        let _serial = serial();
+        let agent = Meter::new(10, 100);
+        RESERVE.add(agent.move_limit(60) + agent.move_budget(40));
+        assert_eq!((agent.limit(), RESERVE.frames()), (60, 90));
+        let module = Meter::new(0, u64::MAX);
+        RESERVE.add(module.move_limit(30) + agent.move_budget(10));
+        assert_eq!((agent.budget(), RESERVE.frames()), (10, 90));
+        drop(module);
+        RESERVE.add(agent.move_budget(40));
+        assert_eq!(RESERVE.frames(), 90);
+        drop(agent);
+        assert_eq!(RESERVE.frames(), 0);
     }
 
     #[test]
