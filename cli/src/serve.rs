@@ -15,9 +15,8 @@ use crate::audit::Log;
 use crate::peer::Peer;
 use crate::publish::Ports;
 use crate::state::{Dir, Info};
-use crate::turns::Turns;
 use crate::watch::{Chunk, Client, Out, Watches};
-use rhizo_control::{Decoder, Error, Item, Message, PREVIOUS, Request, VERSION};
+use rhizo_control::{Decoder, Error, Item, Message, PREVIOUS, VERSION};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -36,8 +35,6 @@ use xtask::vmm::Vmm;
 struct Relay {
     watches: Arc<Mutex<Watches>>,
     ports: Arc<Ports>,
-    /// Of scoped requests: whoever sends one waits for its turn first.
-    turns: Mutex<Turns>,
     clients: Mutex<HashMap<Client, Arc<Peer>>>,
     next: AtomicU64,
     kernel: Writer,
@@ -214,7 +211,6 @@ impl Relay {
         Arc::new(Relay {
             ports: ports(kernel.clone(), Arc::clone(&watches)),
             watches,
-            turns: Mutex::default(),
             clients: Mutex::default(),
             next: AtomicU64::new(1),
             kernel,
@@ -229,7 +225,6 @@ impl Relay {
         self.ports.lost();
         let out = lock(&self.watches).lost();
         self.run(out);
-        lock(&self.turns).lost();
     }
 
     /// Requests go to the kernel over `link` from now on.
@@ -245,8 +240,6 @@ impl Relay {
         if self.ports.take(frame) {
             return;
         }
-        // The first frame a request gets is its reply.
-        lock(&self.turns).answered(frame.id);
         let out = lock(&self.watches).kernel(frame);
         self.run(out);
     }
@@ -257,7 +250,6 @@ impl Relay {
         if self.ports.unreadable(id) {
             return;
         }
-        lock(&self.turns).answered(id);
         let out = lock(&self.watches).failed(id, error, "unreadable reply");
         self.run(out);
     }
@@ -308,39 +300,19 @@ impl Relay {
 
     /// Sends client `c`'s request to the kernel. It is entered and sent with
     /// the writer held: it goes over the connection it was entered for, or
-    /// over none. A scoped one waits for its turn, and its client's next
-    /// requests with it, unread.
+    /// over none.
     fn request(&self, c: Client, frame: &rhizo_control::Frame) -> Vec<Out> {
         if let Some(reply) = self.ports.request(c, frame) {
             return vec![Out::Client(c, reply)];
         }
-        let scope = match Request::decode(frame) {
-            Ok(Request::Scoped { root, .. }) => Some(root),
-            _ => None,
-        };
-        if let Some(root) = scope {
-            let turn = lock(&self.turns).wait(root);
-            let _ = turn.recv();
-        }
         self.kernel.with(|send| {
             let request = lock(&self.watches).request(c, frame);
             match request {
-                Ok((id, bytes)) => {
-                    if let Some(root) = scope {
-                        lock(&self.turns).sent(root, id);
-                    }
-                    if send(&bytes).is_ok() {
-                        return Vec::new();
-                    }
-                    lock(&self.turns).answered(id);
-                    lock(&self.watches).failed(id, Error::Failed, NOT_SENT)
-                }
-                Err(refusal) => {
-                    if let Some(root) = scope {
-                        lock(&self.turns).leave(root);
-                    }
-                    vec![Out::Client(c, refusal)]
-                }
+                Ok((id, bytes)) => match send(&bytes) {
+                    Ok(()) => Vec::new(),
+                    Err(_) => lock(&self.watches).failed(id, Error::Failed, NOT_SENT),
+                },
+                Err(refusal) => vec![Out::Client(c, refusal)],
             }
         })
     }
@@ -385,8 +357,7 @@ impl Relay {
 mod tests {
     use super::*;
     use crate::peer::{QUEUED, lost};
-    use crate::turns::{PER_SCOPE, PLACES};
-    use rhizo_control::{Body, Frame, HEADER_LEN, State};
+    use rhizo_control::{Body, Frame, HEADER_LEN, Request, State};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -704,135 +675,5 @@ mod tests {
             Request::decode(&unwatch),
             Ok(Request::Unwatch { .. })
         ));
-    }
-
-    /// A client of the relay.
-    fn client(relay: &Arc<Relay>) -> UnixStream {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        ours.set_read_timeout(Some(SOON)).unwrap();
-        let relay = Arc::clone(relay);
-        thread::spawn(move || relay.client(theirs));
-        ours
-    }
-
-    /// A `list` in the scope of `root`.
-    fn scoped(root: u32) -> Request {
-        Request::Scoped {
-            root,
-            save: false,
-            request: Box::new(Request::List),
-        }
-    }
-
-    /// Sends `n` requests of the scope of `root` over a new connection.
-    fn busy(relay: &Arc<Relay>, root: u32, n: u32) -> UnixStream {
-        let mut client = client(relay);
-        for id in 1..=n {
-            client.write_all(&scoped(root).encode(id)).unwrap();
-        }
-        client
-    }
-
-    /// The next request that goes to the kernel.
-    fn sent(requests: &Receiver<Frame>) -> (u32, Request) {
-        let frame = requests.recv_timeout(SOON).expect("a request sent");
-        (frame.id, Request::decode(&frame).unwrap())
-    }
-
-    /// That nothing more goes to the kernel.
-    fn nothing(requests: &Receiver<Frame>) {
-        let more = requests.recv_timeout(Duration::from_millis(100));
-        assert!(more.is_err(), "{more:?}");
-    }
-
-    /// However many connections a scope has, 8 of its requests are on their
-    /// way, and 16 of all scopes; another scope's and the operator's pass it
-    /// (spec `control-plane`, "Scopes share the way to the kernel" and "The
-    /// operator does not wait for scopes").
-    #[test]
-    fn scoped_requests_share_the_way() {
-        let (relay, requests) = relay();
-        let _first: Vec<_> = (0..3).map(|_| busy(&relay, 1, 5)).collect();
-        let late: Vec<u32> = (0..PER_SCOPE)
-            .map(|_| {
-                let (id, request) = sent(&requests);
-                assert_eq!(request, scoped(1));
-                id
-            })
-            .collect();
-        nothing(&requests);
-        let mut once = busy(&relay, 2, 1);
-        let (id, request) = sent(&requests);
-        assert_eq!(request, scoped(2));
-        relay.back(&frame(&done(), id));
-        assert_eq!(read(&mut once), done());
-        let _others: Vec<_> = (3..=5).map(|root| busy(&relay, root, 5)).collect();
-        for _ in PER_SCOPE..PLACES {
-            assert_ne!(sent(&requests).1, scoped(1));
-        }
-        nothing(&requests);
-        let mut operator = client(&relay);
-        operator.write_all(&Request::Kill(7).encode(1)).unwrap();
-        let (id, request) = sent(&requests);
-        assert_eq!(request, Request::Kill(7));
-        relay.back(&frame(&done(), id));
-        assert_eq!(read(&mut operator), done());
-        nothing(&requests);
-        relay.back(&frame(&done(), late[0]));
-        sent(&requests);
-        nothing(&requests);
-    }
-
-    /// Requests beyond the places are answered in order, none refused.
-    #[test]
-    fn a_thousand_scoped_requests_are_answered() {
-        let (relay, requests) = relay();
-        let mut client = client(&relay);
-        let mut writes = client.try_clone().unwrap();
-        thread::spawn(move || {
-            for id in 1..=1000 {
-                writes.write_all(&scoped(1).encode(id)).unwrap();
-            }
-        });
-        for _ in 0..1000 {
-            let (id, _) = sent(&requests);
-            relay.back(&frame(&done(), id));
-        }
-        let mut decoder = Decoder::new();
-        let mut byte = [0];
-        for id in 1..=1000 {
-            let reply = loop {
-                client.read_exact(&mut byte).unwrap();
-                if let Some(Item::Frame(f)) = decoder.push(byte[0]) {
-                    break f;
-                }
-            };
-            assert_eq!((reply.id, Message::decode(&reply)), (id, Ok(done())));
-        }
-    }
-
-    /// The connection to the kernel ends while requests wait for a turn:
-    /// each gets an error, and those after are answered.
-    #[test]
-    fn turns_outlive_a_lost_connection() {
-        const N: u32 = 20;
-        let (relay, requests) = relay();
-        let mut client = busy(&relay, 1, N);
-        for _ in 0..PER_SCOPE {
-            sent(&requests);
-        }
-        relay.lost();
-        for _ in 0..N {
-            assert!(matches!(read(&mut client), Message::Failed { .. }));
-        }
-        let (tx, again) = channel();
-        relay.back_on(Writer::new(Box::new(Kernel(tx, Decoder::new()))));
-        for id in 1..=N {
-            client.write_all(&scoped(1).encode(id)).unwrap();
-        }
-        for _ in 0..N {
-            relay.back(&frame(&done(), sent(&again).0));
-            assert_eq!(read(&mut client), done());
-        }
     }
 }

@@ -152,20 +152,14 @@ pub fn has_crc32() -> bool {
 /// instructions where the CPU has them, else the portable table.
 #[cfg(feature = "cells")]
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    crc32c_on(0, bytes)
-}
-
-/// The CRC-32C of `bytes` after others whose own is `sum`.
-#[cfg(feature = "cells")]
-pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
     if !has_crc32() {
-        return rhizo_snapshot::crc32c_on(sum, bytes);
+        return rhizo_snapshot::crc32c(bytes);
     }
     // The loads are in the assembly: the target is built `strict-align`,
     // so the compiler would assemble an unaligned word from single bytes,
     // while the CPU loads it at once from normal memory (`SCTLR_EL1.A` is
     // clear).
-    let mut c = !sum;
+    let mut c = !0u32;
     let (blocks, words) = (bytes.len() / 32, bytes.len() % 32 / 8);
     let mut p = bytes.as_ptr();
     if blocks > 0 {

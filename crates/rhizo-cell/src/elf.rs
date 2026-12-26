@@ -559,6 +559,35 @@ impl Aux {
             hwcap: 0,
         }
     }
+
+    /// The vector's pairs, its end included, those this program is not
+    /// [`told`](Self::told) among them.
+    #[inline(always)]
+    pub(crate) fn pairs(&self) -> [(u64, u64); 9] {
+        [
+            (auxv::AT_PHDR, self.phdr),
+            (auxv::AT_PHENT, self.phent),
+            (auxv::AT_PHNUM, self.phnum),
+            (auxv::AT_PAGESZ, FRAME_SIZE),
+            (auxv::AT_BASE, self.base.unwrap_or(0)),
+            (auxv::AT_ENTRY, self.entry),
+            (auxv::AT_HWCAP, self.hwcap),
+            (auxv::AT_RANDOM, STACK_TOP - 16), // on top of the stack
+            (auxv::AT_NULL, 0),
+        ]
+    }
+
+    /// Whether the program gets the pair of `key`: `AT_BASE` only with an
+    /// interpreter (static ones keep the stack they had), `AT_HWCAP` only
+    /// where the machine has one.
+    #[inline(always)]
+    pub(crate) fn told(&self, key: u64) -> bool {
+        match key {
+            auxv::AT_BASE => self.base.is_some(),
+            auxv::AT_HWCAP => self.hwcap != 0,
+            _ => true,
+        }
+    }
 }
 
 /// Writes the initial stack below [`STACK_TOP`]: `argc`, `argv`, `envp`,
@@ -584,24 +613,8 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     if count > string_addrs.len() {
         return Err(ElfError::OutOfMemory);
     }
-    let all = [
-        (auxv::AT_PHDR, aux.phdr),
-        (auxv::AT_PHENT, aux.phent),
-        (auxv::AT_PHNUM, aux.phnum),
-        (auxv::AT_PAGESZ, FRAME_SIZE),
-        (auxv::AT_BASE, aux.base.unwrap_or(0)),
-        (auxv::AT_ENTRY, aux.entry),
-        (auxv::AT_HWCAP, aux.hwcap),
-        (auxv::AT_RANDOM, STACK_TOP - random.len() as u64), // pushed first
-        (auxv::AT_NULL, 0),
-    ];
-    // `AT_BASE` only for a program with an interpreter (static ones keep
-    // the stack they had), `AT_HWCAP` only where the machine has one.
-    let aux = all.iter().copied().filter(|&(key, _)| match key {
-        auxv::AT_BASE => aux.base.is_some(),
-        auxv::AT_HWCAP => aux.hwcap != 0,
-        _ => true,
-    });
+    let all = aux.pairs();
+    let aux = all.iter().copied().filter(|&(key, _)| aux.told(key));
     // Where everything goes, before a page is mapped: the random bytes and
     // the strings from the top down, then argc + argv + NULL + envp + NULL
     // + auxv pairs, as 8-byte words, below them.

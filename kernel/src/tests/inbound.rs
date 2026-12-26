@@ -6,7 +6,7 @@ use crate::cell::{Inbound, Refusal, frame_waits, now_ns, read_frames};
 use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{Decoder, End, Item, MAX_PIECE, Piece, Request};
-use rhizo_sched::{PASS_NS, Pace, Turn};
+use rhizo_sched::{PASS_NS, Pace};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -602,7 +602,7 @@ fn cells_run_five_times_as_long_as_their_bytes_move() {
         passes += u32::from(client.got.len() > before);
         pace.moved(took);
         let from = now_ns();
-        host.run_paced(&mut pace, &mut Turn::new(), |h, moves, _| {
+        host.run_paced(&mut pace, |h, moves| {
             assert!(h.wants_cpu(), "a cell that computes is ready");
             moves && inbound.is_ready(cell)
         });
@@ -621,13 +621,13 @@ fn bytes_wait_only_while_a_cell_is_ready() {
     step_until(&mut host, "a cell that sleeps", |h| !h.wants_cpu());
     let mut pace = Pace::new();
     pace.moved(3_600_000_000_000);
-    host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
+    host.run_paced(&mut pace, |_, moves| {
         assert!(moves, "no cell is ready");
         true
     });
     let spins = spin_everywhere(&mut host);
     let mut looks = 0;
-    host.run_paced(&mut pace, &mut Turn::new(), |h, moves, _| {
+    host.run_paced(&mut pace, |h, moves| {
         looks += 1;
         if looks == 4 {
             assert!(spins.iter().all(|&id| h.kill(id)));
@@ -655,7 +655,7 @@ fn a_cell_with_a_cpu_of_its_own_does_not_hold_bytes() {
     let mut pace = Pace::new();
     pace.moved(3_600_000_000_000);
     // Queued for its CPU at first, then computing on it.
-    host.run_paced(&mut pace, &mut Turn::new(), |h, moves, _| {
+    host.run_paced(&mut pace, |h, moves| {
         assert!(moves, "the boot CPU has nothing to run");
         h.take_output(spin).is_some_and(|o| !o.bytes.is_empty())
     });
@@ -678,7 +678,7 @@ fn a_cell_woken_by_a_pass_has_its_time() {
     assert!(!client.send(&mut host, &mut inbound, b"", End::Open));
     deliver(&mut host, &mut inbound, cell, &mut [&mut client]);
     assert_eq!(client.got.len(), 2 * WINDOW);
-    host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
+    host.run_paced(&mut pace, |_, moves| {
         assert!(!moves, "the cell can send again");
         true
     });
@@ -693,7 +693,7 @@ fn a_cell_whose_sleep_ended_has_its_time() {
     step_until(&mut host, "a cell that sleeps", |h| !h.wants_cpu());
     let mut pace = Pace::new();
     pace.moved(3_600_000_000_000);
-    host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
+    host.run_paced(&mut pace, |_, moves| {
         assert!(moves, "no cell is ready");
         true
     });
@@ -703,7 +703,7 @@ fn a_cell_whose_sleep_ended_has_its_time() {
     }
     // Later another CPU may run it, and none is ready for this one.
     let mut first = true;
-    host.run_paced(&mut pace, &mut Turn::new(), |h, moves, _| {
+    host.run_paced(&mut pace, |h, moves| {
         assert!(!(first && moves), "its sleep ended");
         first = false;
         h.has_finished()
@@ -738,13 +738,13 @@ fn cells_run_five_times_as_long_as_bytes_arrive() {
     let (mut decoder, mut items, mut pace) = (Decoder::new(), Vec::new(), Pace::new());
     for _ in 0..20 {
         assert!(pace.is_due() && host.wants_cpu());
-        let took = read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
+        let took = read_frames(&mut decoder, &mut items, &mut link, true);
         assert!(items.iter().all(Item::is_bytes) && !items.is_empty());
         items.clear();
         pace.moved(took);
         let from = now_ns();
-        host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
-            frame_waits(&mut decoder, &mut items, &mut link, moves, true)
+        host.run_paced(&mut pace, |_, moves| {
+            frame_waits(&mut decoder, &mut items, &mut link, moves)
         });
         assert!(now_ns() - from >= 5 * took, "the cells had their time");
     }
@@ -773,30 +773,24 @@ fn only_bytes_wait_for_the_cells() {
         };
         items.iter().map(id).collect()
     };
-    host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
+    host.run_paced(&mut pace, |_, moves| {
         assert!(!moves);
-        frame_waits(&mut decoder, &mut items, &mut link, moves, true)
+        frame_waits(&mut decoder, &mut items, &mut link, moves)
     });
     assert_eq!(ids(&items), [(1, false)]);
     items.clear();
     assert_eq!(
-        read_frames(&mut decoder, &mut items, &mut link, 0, true),
+        read_frames(&mut decoder, &mut items, &mut link, false),
         0,
         "nothing moved"
     );
     let mut looks = 0;
-    host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
+    host.run_paced(&mut pace, |_, moves| {
         looks += 1;
-        assert!(!frame_waits(
-            &mut decoder,
-            &mut items,
-            &mut link,
-            moves,
-            true
-        ));
+        assert!(!frame_waits(&mut decoder, &mut items, &mut link, moves));
         looks == 3
     });
     assert!(items.is_empty());
-    read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
+    read_frames(&mut decoder, &mut items, &mut link, true);
     assert_eq!(ids(&items), [(1, true), (2, false)]);
 }

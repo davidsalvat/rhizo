@@ -55,7 +55,6 @@ mod node;
 mod packages;
 mod prof;
 mod quotas;
-mod requests;
 mod shares;
 mod sharing;
 mod signals;
@@ -109,7 +108,6 @@ const AREAS: &[&[TestCase]] = &[
     micropython::ALL,
     net::ALL,
     inbound::ALL,
-    requests::ALL,
     cpython::ALL,
     dynamic::ALL,
     wasm::ALL,

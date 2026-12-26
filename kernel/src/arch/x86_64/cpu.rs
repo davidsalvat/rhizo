@@ -618,7 +618,8 @@ pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
         // at the kernel's first instruction after a SYSCALL. And a cell's
         // TF traps after each instruction, not each branch.
         asm!("mov dr7, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
-        wrmsr(DEBUGCTL, 0);
+        asm!("mov dr6, {}", in(reg) DR6, options(nomem, nostack, preserves_flags));
+        wrmsr(DEBUGCTL, debug_control());
     }
 }
 
@@ -635,6 +636,36 @@ pub(super) const CR4: u32 = 1 << 5 | 1 << 9 | 1 << 10;
 pub(super) const EFER_BITS: u32 = 1 | 1 << 8 | 1 << 11;
 
 const DEBUGCTL: u32 = 0x1d9;
+/// `DR6` with nothing to report. Bit 11, always 1 on a CPU that does not
+/// trap bus locks, is 0 after one.
+const DR6: u64 = 0xffff_0ff0;
+
+/// `DEBUGCTL` as every CPU runs with it: each operation of a cell that
+/// locks the bus raises `#DB` right after it (bit 2), on the CPUs that can
+/// (CPUID leaf 7, ECX bit 24); nothing else (change `trap-bus-locks`).
+pub(super) fn debug_control() -> u64 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let traps = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & (1 << 24) != 0;
+    u64::from(traps) << 2
+}
+
+/// Whether the `#DB` this CPU just took reports a bus lock and nothing
+/// else. Readies `DR6` for the next one: the CPU sets it back by itself
+/// for none.
+#[cfg(feature = "cells")]
+#[cold]
+pub(super) fn was_bus_lock() -> bool {
+    const BUS_LOCK: u64 = 1 << 11;
+    const STEP: u64 = 1 << 14;
+    let status: u64;
+    // SAFETY: the kernel sets no breakpoint, so `DR6` changes nothing but
+    // what the next `#DB` finds there.
+    unsafe {
+        asm!("mov {}, dr6", out(reg) status, options(nomem, nostack, preserves_flags));
+        asm!("mov dr6, {}", in(reg) DR6, options(nomem, nostack, preserves_flags));
+    }
+    status & (BUS_LOCK | STEP) == 0
+}
 const SYSENTER_CS: u32 = 0x174;
 #[cfg(feature = "cells")]
 pub(super) const EFER: u32 = 0xC000_0080;

@@ -17,7 +17,7 @@
 //! in the bundle), and the messages queued on each end are in the section
 //! of exactly one member that holds it. Every value is little endian.
 
-use crate::{CHECKSUM, Crc32c, FormatError, Release, Snapshot, crc32c_on, u64_at};
+use crate::{CHECKSUM, Crc32c, FormatError, Snapshot, u64_at};
 use alloc::vec::Vec;
 use rhizo_cap::limits::CELLS_MAX;
 use rhizo_cell::elf::Machine;
@@ -88,168 +88,67 @@ pub fn decode(
     machine: Machine,
     crc: Crc32c,
 ) -> Result<Vec<(Option<u32>, Snapshot)>, BundleError> {
-    let sum = bytes
-        .len()
-        .checked_sub(CHECKSUM)
-        .map(|end| crc(&bytes[..end]));
-    let mut reader = Reader::open(bytes, sum.unwrap_or(0), machine)?;
-    let sums = Sums {
-        whole: crc,
-        on: crc32c_on,
-    };
-    while reader.part(bytes, usize::MAX, sums, |_, _| {}, &mut |_, _| false)? {}
-    reader.finish()
-}
-
-/// The CRC-32C of bytes, and of bytes after others ([`crc32c_on`]).
-#[derive(Debug, Clone, Copy)]
-pub struct Sums {
-    pub whole: Crc32c,
-    pub on: fn(u32, &[u8]) -> u32,
-}
-
-/// A bundle being decoded in parts (design D6 of
-/// `speed-up-snapshot-transfers`): nobody but its holder sees its members
-/// until [`finish`](Self::finish).
-#[derive(Debug)]
-pub struct Reader {
-    machine: Machine,
-    count: usize,
-    /// Where the next member starts, or goes on.
-    at: usize,
-    /// The member being copied out: its parent, its end, its bytes so far
-    /// and their checksum but for its own.
-    copying: Option<(Option<u32>, usize, Vec<u8>, u32)>,
-    /// The next page of the last member to move, while some are left.
-    moving: Option<usize>,
-    members: Vec<(Option<u32>, Snapshot)>,
-}
-
-impl Reader {
-    /// Checks the header of `bytes`, a bundle whose checksum is `sum` (of
-    /// all but its last four bytes).
-    pub fn open(bytes: &[u8], sum: u32, machine: Machine) -> Result<Self, BundleError> {
-        let bad = |e| Err(BundleError::Bundle(e));
-        if bytes.len() < HEADER + CHECKSUM {
-            return bad(FormatError::Truncated);
-        }
-        if &bytes[..8] != MAGIC {
-            return bad(FormatError::BadMagic);
-        }
-        let version = u32_at(bytes, 8);
-        if version != VERSION {
-            return bad(FormatError::Version(version));
-        }
-        let found = u16::from_le_bytes([bytes[12], bytes[13]]);
-        if found != machine as u16 {
-            return bad(FormatError::Machine {
-                expected: machine as u16,
-                found,
-            });
-        }
-        let end = bytes.len() - CHECKSUM;
-        if sum != u32_at(bytes, end) {
-            return bad(FormatError::Checksum);
-        }
-        let count = u32_at(bytes, 16) as usize;
-        if bytes[14..16] != [0, 0] || count == 0 || count > CELLS_MAX as usize {
-            return bad(FormatError::Truncated);
-        }
-        if count > (end - HEADER) / MEMBER {
-            return bad(FormatError::Truncated);
-        }
-        Ok(Self {
-            machine,
-            count,
-            at: HEADER,
-            copying: None,
-            moving: None,
-            members: Vec::with_capacity(count),
-        })
+    let bad = BundleError::Bundle;
+    if bytes.len() < HEADER + CHECKSUM {
+        return Err(bad(FormatError::Truncated));
     }
-
-    /// Decodes up to `most` bytes more of `bytes`, the same as at
-    /// [`open`](Self::open); returns whether there is more to do. `settle`
-    /// is given each member once it is validated, with the next of its
-    /// pages to move, until it returns `false`
-    /// ([`Snapshot::into_frames`]). Its frames go back through `release`.
-    pub fn part(
-        &mut self,
-        bytes: &[u8],
-        most: usize,
-        sums: Sums,
-        release: Release,
-        settle: &mut impl FnMut(&mut Snapshot, &mut usize) -> bool,
-    ) -> Result<bool, BundleError> {
-        let end = bytes.len() - CHECKSUM;
-        if let (Some(next), Some((_, member))) = (&mut self.moving, self.members.last_mut()) {
-            if !settle(member, next) {
-                self.moving = None;
-            }
-            return Ok(true);
-        }
-        let index = self.members.len();
-        if index == self.count {
-            return match self.at == end {
-                true => Ok(false),
-                false => Err(BundleError::Bundle(FormatError::Truncated)),
-            };
-        }
-        let (_, until, member, sum) = match &mut self.copying {
-            Some(c) => c,
-            None => {
-                let (parent, len) = self.member(bytes, index).map_err(BundleError::Bundle)?;
-                self.at += MEMBER;
-                let member = Vec::with_capacity(len);
-                self.copying.insert((parent, self.at + len, member, 0))
-            }
-        };
-        let to = self.at.saturating_add(most).min(*until);
-        let part = &bytes[self.at..to];
-        // Its last bytes are its checksum.
-        let summed = part.len().min(until.saturating_sub(CHECKSUM + self.at));
-        *sum = (sums.on)(*sum, &part[..summed]);
-        member.extend_from_slice(part);
-        self.at = to;
-        if to == *until
-            && let Some((parent, _, member, sum)) = self.copying.take()
-        {
-            let base = |_: &_| None::<&Snapshot>;
-            let read =
-                Snapshot::from_summed(member, Some(sum), self.machine, sums.whole, base, release);
-            let snapshot = read.map_err(|e| BundleError::Member(index, e))?;
-            self.members.push((parent, snapshot));
-            self.moving = Some(0);
-        }
-        Ok(true)
+    if &bytes[..8] != MAGIC {
+        return Err(bad(FormatError::BadMagic));
     }
-
-    /// The parent and the length of member `index`, which starts here.
-    fn member(&self, bytes: &[u8], index: usize) -> Result<(Option<u32>, usize), FormatError> {
-        let left = (bytes.len() - CHECKSUM - self.at)
-            .checked_sub(MEMBER)
-            .ok_or(FormatError::Truncated)?;
-        let len = u64_at(bytes, self.at + 4);
-        if len > left as u64 {
-            return Err(FormatError::Truncated);
+    let word =
+        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let version = word(8);
+    if version != VERSION {
+        return Err(bad(FormatError::Version(version)));
+    }
+    let found = u16::from_le_bytes([bytes[12], bytes[13]]);
+    if found != machine as u16 {
+        return Err(bad(FormatError::Machine {
+            expected: machine as u16,
+            found,
+        }));
+    }
+    let end = bytes.len() - CHECKSUM;
+    if crc(&bytes[..end]) != word(end) {
+        return Err(bad(FormatError::Checksum));
+    }
+    let count = word(16) as usize;
+    if bytes[14..16] != [0, 0] || count == 0 || count > CELLS_MAX as usize {
+        return Err(bad(FormatError::Truncated));
+    }
+    if count > (end - HEADER) / MEMBER {
+        return Err(bad(FormatError::Truncated));
+    }
+    let mut members = Vec::with_capacity(count);
+    let mut at = HEADER;
+    for index in 0..count {
+        if end - at < MEMBER {
+            return Err(bad(FormatError::Truncated));
         }
-        let parent = match (index, u32_at(bytes, self.at)) {
+        let parent = word(at);
+        let mut l = [0; 8];
+        l.copy_from_slice(&bytes[at + 4..at + 12]);
+        let len = u64::from_le_bytes(l);
+        at += MEMBER;
+        if len > (end - at) as u64 {
+            return Err(bad(FormatError::Truncated));
+        }
+        let parent = match (index, parent) {
             (0, ROOT) => None,
             (i, p) if i > 0 && (p as usize) < i => Some(p),
-            _ => return Err(FormatError::BadTree),
+            _ => return Err(bad(FormatError::BadTree)),
         };
-        Ok((parent, len as usize))
+        let member = bytes[at..at + len as usize].to_vec();
+        at += len as usize;
+        let snapshot = Snapshot::from_bytes(member, machine, crc)
+            .map_err(|e| BundleError::Member(index, e))?;
+        members.push((parent, snapshot));
     }
-
-    /// The members, once no part is left and if their links hold.
-    pub fn finish(self) -> Result<Vec<(Option<u32>, Snapshot)>, BundleError> {
-        check_links(&self.members).map_err(BundleError::Bundle)?;
-        Ok(self.members)
+    if at != end {
+        return Err(bad(FormatError::Truncated));
     }
-}
-
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    check_links(&members).map_err(bad)?;
+    Ok(members)
 }
 
 /// The links of `members` hold: each one's other end is held by a member,

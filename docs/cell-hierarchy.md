@@ -418,11 +418,6 @@ memory, and the disk needs room for them: one that would leave less than
 256 MiB free there, for the audit log, fails. On a `tmpfs` they take the
 host's memory.
 
-One `rhizo scope` serves 64 clients at once and tells one more so. Of the
-requests of all scopes, 16 at most are on their way to the kernel, 8 of one
-scope. The others wait, each scope in its turn; none is refused for it, and
-the operator's requests do not wait for them.
-
 A scope's client cannot save a cell or a template, only drive the cells and
 read what they print: the kernel refuses each save and audits it. With
 `--save` it can take the memory of the cells in the subtree out, keys

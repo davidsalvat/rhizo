@@ -197,6 +197,7 @@ impl Net {
             CapError::Pipe => Error::Pipe,
             CapError::TooBig => Error::MsgSize,
             CapError::TooManyRefs => Error::TooManyRefs,
+            CapError::NoMemory => Error::NoMemory,
             _ => Error::Invalid,
         })?;
         self.touch_end(end ^ 1);
@@ -925,13 +926,14 @@ impl Net {
     /// observers read end of file without a last word, its input senders'
     /// writes fail with `EPIPE`); its inbox stays, and channels opened to
     /// it wait there, up to their bound, until it is resumed. Its
-    /// accelerator sessions stay held with their parked ends, and their
+    /// kernel endpoint (change `keep-kernel-endpoint`) and its accelerator
+    /// sessions stay held with their parked ends, and its requests and
     /// turns wait (change `add-accelerators`, design D10): they end with
     /// those ends, if its snapshot is dropped.
     pub fn cell_suspended(&mut self, cell: u32) {
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
-            if x.cell == cell && !x.session {
+            if x.cell == cell && !x.session && x.kernel == 0 {
                 self.unhold(i);
             } else {
                 i += 1;
@@ -941,12 +943,15 @@ impl Net {
         self.asked.retain(|&c| c != cell);
     }
 
-    /// Suspended cell `old` was resumed as `new`: its inbox, its
-    /// accelerator sessions and the room of channels it made that ended
+    /// Suspended cell `old` was resumed as `new`: its inbox, its kernel
+    /// endpoint with the requests waiting there, its accelerator sessions and the room of channels it made that ended
     /// meanwhile follow it.
     pub fn rekey_cell(&mut self, old: u32, new: u32) {
-        for x in self.held.iter_mut().filter(|x| x.session && x.cell == old) {
+        for x in self.held.iter_mut().filter(|x| x.cell == old) {
             x.cell = new;
+            if x.kernel != 0 && self.channels.peek(x.end).is_some() {
+                self.asked.push(new);
+            }
         }
         if let Some(i) = self.inboxes.iter().position(|x| x.0 == old) {
             let h = self.inboxes[i].1;

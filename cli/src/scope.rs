@@ -23,12 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use transfer::{Running, Slot};
+use transfer::Running;
 use xtask::vmm::Vmm;
-
-/// Most clients one `rhizo scope` serves at once: each costs a thread here
-/// and one in the VM's server.
-const CLIENTS: usize = 64;
 
 /// The client's `request` as one scoped to host cell `root`'s subtree, or
 /// its refusal. Its identifier stays: the client's connection to the server
@@ -128,29 +124,16 @@ pub fn serve(dir: &Dir, root: u32, save: bool, socket: &Path) -> Result<(), Stri
         "[rhizo] serving cell {root}'s subtree on {}; Ctrl-C to stop",
         socket.display()
     );
-    clients(&listener, &dir.socket(), &of);
-    Ok(())
-}
-
-/// Serves the clients that connect to `listener`, [`CLIENTS`] at once, each
-/// over its own connection to `server`.
-fn clients(listener: &UnixListener, server: &Path, of: &Arc<Scope>) {
-    let places = Arc::default();
+    let server = dir.socket();
     for client in listener.incoming().flatten() {
-        let Some(place) = Slot::take(&places, CLIENTS) else {
-            let why = format!("{CLIENTS} clients are connected: try again once one leaves");
-            // Room for this much is there: nothing was written to it yet.
-            let _ = (&client).write_all(&refusal(Error::Failed, &why).encode(0));
-            continue;
-        };
-        let (server, of) = (server.to_path_buf(), Arc::clone(of));
+        let (server, of) = (server.clone(), Arc::clone(&of));
         thread::spawn(move || {
-            let _place = place;
             if let Ok(vm) = UnixStream::connect(&server) {
                 relay(&client, &vm, &of);
             }
         });
     }
+    Ok(())
 }
 
 /// What the threads of a client share: the two of its relay, and one for

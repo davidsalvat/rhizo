@@ -9,7 +9,7 @@ use rhizo_mm::paging::{Aarch64, PageSize};
 
 #[derive(Default)]
 pub(crate) struct FakeServices {
-    console: RecordingConsole,
+    pub(crate) console: RecordingConsole,
     log: String,
     pub(crate) clock: u64,
     /// Bytes the cell may still store (`None`: unlimited).
@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    fn pt(&self) -> PageTable<Aarch64> {
+    pub(crate) fn pt(&self) -> PageTable<Aarch64> {
         PageTable::from_root(self.cell.root)
     }
 

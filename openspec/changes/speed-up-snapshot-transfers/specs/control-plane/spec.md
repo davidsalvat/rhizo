@@ -1,25 +1,13 @@
 ## ADDED Requirements
 
 ### Requirement: Cells run during a transfer
-A `save` or a `load` SHALL move its bytes in parts. Between two parts the
-control kernel SHALL answer other requests and run its other cells. Parts
-and requests together SHALL take at most 2 ms (and the part or request at
-hand) before cells that want the CPU have a slice. A save's file SHALL be
-the cell as it was when its transfer started.
+While a `save` or a `load` moves its bytes, the control kernel SHALL keep
+running its other cells: none SHALL wait more than 5 ms for a CPU because
+of the transfer.
 
-#### Scenario: The operator answered during a save
-- **WHEN** a suspended cell is saved to a host that reads nothing yet, and the operator asks for `list`, kills a cell, and resumes, forks and kills the saved cell
-- **THEN** each is answered before the save, and the file, once the host reads it, loads
-
-### Requirement: Loads checked at their end
-A load SHALL check again at its end the scope that asked, its parent and
-its bound cells, and keep nothing if one of them ended. At most 4
-transfers SHALL wait while one moves, one per scope at most, the
-operator's first; a transfer past that SHALL be refused at once.
-
-#### Scenario: A load whose parent ended
-- **WHEN** a load under a parent waits for its host, and the parent is killed before its bytes come
-- **THEN** the load is refused, and the memory cells may take is what it was before the load
+#### Scenario: A whole save beside a waking cell
+- **WHEN** a cell that wakes every millisecond runs while another cell with 128 MiB of state is saved whole
+- **THEN** its largest wait during the save is at most 5 ms, and the save completes
 
 ### Requirement: Transfer rate measured
 `cargo xtask bench` SHALL report the rate of a whole `save` and a whole

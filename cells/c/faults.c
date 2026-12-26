@@ -16,7 +16,10 @@
 // `step` (it traps after each of its own instructions, system calls among
 // them, for longer), `flags` (it sleeps and prints the flags it wakes with)
 // and, on x86_64, `step_entry K` (it steps the instruction K of `entry`
-// without a handler: the program ends by it).
+// without a handler: the program ends by it), `bus_locks N` (N atomic
+// additions across two cache lines in each of two threads, with a system
+// call after each), `few_bus_locks N` (it computes, with N of them on the
+// way) and `step_bus_lock` (it steps one).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -249,6 +252,59 @@ static void entry(int k) {
     printf("still here\n");
 }
 
+static char lines[192] __attribute__((aligned(64)));
+
+static void *lock_bus(void *n) {
+    // Lines of its own for each thread.
+    static int threads;
+    unsigned long *at = (void *)(lines + 60 + 64 * __sync_fetch_and_add(&threads, 1));
+    for (long i = 0; i < (long)n; i++) {
+        long call = 24; // sched_yield
+        __asm__ volatile("lock addq $1, (%1)\n"
+                         "syscall\n"
+                         : "+a"(call)
+                         : "r"(at)
+                         : "rcx", "r11", "cc", "memory");
+        if (call != 0)
+            fail("yield");
+    }
+    return NULL;
+}
+
+static void bus_locks(long n) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, lock_bus, (void *)n) != 0)
+        fail("thread");
+    lock_bus((void *)n);
+    pthread_join(t, NULL);
+    printf("bus locks ok\n");
+}
+
+static void few_bus_locks(int n) {
+    volatile unsigned long sum = 0;
+    for (int part = 0; part < 32; part++) {
+        for (unsigned long i = 0; i < 1000000; i++)
+            sum += i;
+        if (part < n)
+            __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
+    }
+    printf("bus locks ok\n");
+}
+
+static int steps_of(char *at) {
+    steps = 0;
+    __asm__ volatile(SET_TF "lock addq $1, (%0)\n nop\n" CLEAR_TF ::"r"(at) : "cc", "memory");
+    return steps;
+}
+
+static void step_bus_lock(void) {
+    signal(SIGTRAP, count_step);
+    int plain = steps_of(lines), across = steps_of(lines + 60);
+    if (plain < 3 || across != plain || *(long *)(lines + 60) != 1)
+        fail("step");
+    printf("bus locks ok\n");
+}
+
 static unsigned long flags_after_sleep(struct timespec *t) {
     long call = 35; // nanosleep
     unsigned long flags;
@@ -372,6 +428,18 @@ int main(int argc, char **argv) {
 #if defined(__x86_64__)
     if (strcmp(part, "step_entry") == 0 && argc > 2) {
         entry(atoi(argv[2]));
+        return 0;
+    }
+    if (strcmp(part, "bus_locks") == 0 && argc > 2) {
+        bus_locks(atol(argv[2]));
+        return 0;
+    }
+    if (strcmp(part, "few_bus_locks") == 0 && argc > 2) {
+        few_bus_locks(atoi(argv[2]));
+        return 0;
+    }
+    if (strcmp(part, "step_bus_lock") == 0) {
+        step_bus_lock();
         return 0;
     }
 #endif

@@ -71,16 +71,10 @@ pub fn has_crc32() -> bool {
 /// where the CPU has it, else the portable table.
 #[cfg(feature = "cells")]
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    crc32c_on(0, bytes)
-}
-
-/// The CRC-32C of `bytes` after others whose own is `sum`.
-#[cfg(feature = "cells")]
-pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
     if !has_crc32() {
-        return rhizo_snapshot::crc32c_on(sum, bytes);
+        return rhizo_snapshot::crc32c(bytes);
     }
-    let mut c = u64::from(!sum);
+    let mut c = u64::from(!0u32);
     let (blocks, words) = (bytes.len() / 32, bytes.len() % 32 / 8);
     let mut p = bytes.as_ptr();
     if blocks > 0 {
