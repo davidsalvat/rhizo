@@ -21,8 +21,8 @@ jobs:
         run: |
           grep -m1 "model name" /proc/cpuinfo; ls -l /dev/kvm
           for r in 1 2; do
-            RHIZO_TEST_TIMEOUT=300 cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1 || true
+            RHIZO_JOBS=1 RHIZO_TEST_TIMEOUT=300 cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1 || true
             grep -a -i "accel\|kvm" log.txt | head -3 || true
-            grep -a "^ZZ" log.txt || tail -30 log.txt
+            grep -a "ZZ" log.txt || tail -30 log.txt
             tail -2 log.txt
           done
