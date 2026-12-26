@@ -2099,17 +2099,19 @@ impl Tables {
                 }
             }
         }
-        let (mut held, mut holes, mut alone) = (0, 0, 0);
+        let (block, blocks) = (BLOCK as u64, len.div_ceil(BLOCK) as u64);
+        let (mut held, mut freed) = (0, 0);
         if let Some(ino) = old
             && let Node::File(file) = &self.inode(ino).node
         {
-            (held, holes) = file.held();
+            let (kept, holes) = file.held();
             let own = |b: &&Shared| !self.others_hold(ino, b);
-            alone = file.blocks.iter().flatten().filter(own).count() as u64;
+            let alone = file.blocks.iter().flatten().filter(own).count() as u64;
+            let slots = (kept + holes) * SLOT_COST;
+            (held, freed) = (kept * block + slots, alone * block + slots);
         }
-        let blocks = len.div_ceil(BLOCK) as u64;
-        let more = |less: u64| names + blocks.saturating_sub(less) * BLOCK as u64;
-        (more(alone), more(held).saturating_sub(holes * HOLE_COST))
+        let new = names + blocks * (block + SLOT_COST);
+        (new.saturating_sub(freed), new.saturating_sub(held))
     }
 
     fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {

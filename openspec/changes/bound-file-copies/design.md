@@ -163,8 +163,8 @@ its source has removed them.
   as it is refused today when it fails. It counts for the cell what the
   cell's own call would.
 - **A file the host writes** says before what it adds
-  (`Tables::write_file_cost`): the names it makes and its blocks, less those
-  of a file it writes over. That is asked for and counted together with what
+  (`Tables::write_file_cost`): the names it makes and its blocks with
+  their slots, less those of a file it writes over. That is asked for and counted together with what
   the write copies, and set right by what the files hold after it. A block
   others hold gives no memory back, so it is asked for although a cell with a
   limit counts no more. Through a view, where the volume counts, the ask may
