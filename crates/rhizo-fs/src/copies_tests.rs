@@ -157,7 +157,16 @@ proptest! {
             prop_assert_eq!(fs.own_cost(), (0, 0));
             let (before, charged) = (encoded(fs), fs.charged());
             let shared = shared_records(fs);
+            let kept = fs.kept();
+            let cost = match &op {
+                Op::WriteFile(p, n) => Some(fs.write_file_cost(&path(*p), *n)),
+                _ => None,
+            };
             let result = apply(fs, &op);
+            if let Some((bytes, counted)) = cost {
+                prop_assert!(fs.charged() <= charged + counted, "{:?}", op);
+                prop_assert!(fs.charged() + fs.kept() <= charged + kept + bytes, "{:?}", op);
+            }
             prop_assert_eq!(took(fs, &shared), 0, "not asked: {:?}", op);
             if result == Err(Error::NoMemory) {
                 prop_assert_eq!(&encoded(fs), &before, "refused: {:?}", op);
