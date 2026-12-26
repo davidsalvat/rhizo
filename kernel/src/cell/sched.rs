@@ -513,7 +513,10 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             (Some(end(live, ending)), None)
         }
         Back::Requeue => {
-            live.ready = ready_now();
+            // Else as `take` left it: the default.
+            if prof::on() {
+                live.ready = ready_now();
+            }
             (None, Some((live, false)))
         }
         Back::File | Back::Share => (None, Some((live, true))),
