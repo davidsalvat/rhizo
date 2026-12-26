@@ -527,7 +527,7 @@
       "cell.syscall_scaling_pct/rhizo/firecracker": 293.97175914438594,
       "cell.syscall_scaling_pct/rhizo/qemu-microvm": 285.3001931722176,
       "cell.syscall_scaling_pct/rhizo/qemu-q35": 277.09465052371587,
-      "cell.tcp_resume_insns/rhizo/qemu-microvm-icount": 43332.0,
+      "cell.tcp_resume_insns/rhizo/qemu-microvm-icount": 44221.0,
       "cell.timer_error_us/rhizo/cloud-hypervisor": 72.777,
       "cell.timer_error_us/rhizo/firecracker": 82.209,
       "cell.timer_error_us/rhizo/qemu-microvm": 82.475,
