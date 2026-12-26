@@ -430,6 +430,12 @@ pub fn serve() {
         let on = *vsock;
         host.look_every(Some(every));
         host.run_paced(pace, asks, |h, moves, asks| {
+            // One that moves does so here while cells run on the other CPUs,
+            // ahead of what may end the run: cells' output does at the end
+            // of a slice, and the next run would begin with another slice.
+            if let Some(m) = moving {
+                end = h.part_meanwhile(&mut m.stream, asks);
+            }
             let may = h.may_ask(asks);
             let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(on, take);
             let waits = cell::frame_waits(decoder, items, link, moves, may);
@@ -447,14 +453,8 @@ pub fn serve() {
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
                 || (transfer && h.moves_alone(asks))
-                || match moving {
-                    // It moves here while cells run, on the other CPUs.
-                    Some(m) => {
-                        end = h.part_meanwhile(&mut m.stream, asks);
-                        end.is_some()
-                    }
-                    None => transfer && may,
-                }
+                || end.is_some()
+                || (transfer && moving.is_none() && may)
         });
         if let Some(end) = end {
             server.ended(end);
