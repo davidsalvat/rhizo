@@ -628,10 +628,18 @@ impl Net {
     /// at `end`; `None` once it ended (its grant is none once the handle
     /// was dropped, [`forget_grant`](Self::forget_grant)).
     pub fn session(&self, end: SessionEnd) -> Option<(u32, u32)> {
-        self.held
-            .iter()
-            .find(|x| x.is(end))
-            .map(|x| (x.cell, x.grant))
+        self.session_near(end, &mut 0)
+    }
+
+    /// [`session`](Self::session), looked for first at `near`, where it was
+    /// found last: a session moves only when another one ends, so asking for
+    /// each of many costs one walk, not one each.
+    pub fn session_near(&self, end: SessionEnd, near: &mut usize) -> Option<(u32, u32)> {
+        if !self.held.get(*near).is_some_and(|x| x.is(end)) {
+            *near = self.held.iter().position(|x| x.is(end))?;
+        }
+        let x = &self.held[*near];
+        Some((x.cell, x.grant))
     }
 
     /// The oldest turn of the next accelerator session: the kernel's end,

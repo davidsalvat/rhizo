@@ -5,7 +5,8 @@
 //! idle CPU keeps a timer ([`IdleTimer`], design D1 of `add-tickless-idle`);
 //! and how domains and cells share the CPUs by weight, within caps
 //! ([`fair`], design D23 of `add-cell-hierarchy`); and which CPUs each
-//! domain may run on ([`Sets`], design D17 there).
+//! domain may run on ([`Sets`], design D17 there); and the cells that walks
+//! over a subtree stopped ([`Stopped`], design D3 of `tree-in-parts`).
 //!
 //! The scheduler never reads a clock and never asks which CPU runs it:
 //! every operation that depends on time takes `now` in nanoseconds, and
@@ -24,10 +25,12 @@ pub mod fair;
 mod gangs;
 mod idle;
 mod sets;
+mod stopped;
 pub use fair::{Fair, Share};
 pub use gangs::Gangs;
 pub use idle::IdleTimer;
 pub use sets::Sets;
+pub use stopped::Stopped;
 
 /// Length of a time slice: how long a cell runs before it is preempted.
 pub const SLICE_NS: u64 = 10_000_000;
