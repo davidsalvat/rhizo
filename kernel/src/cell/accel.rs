@@ -427,6 +427,11 @@ static LINK_HELD: AtomicBool = AtomicBool::new(false);
 const PART: usize = rhizo_cap::limits::MESSAGE_MAX as usize / 4;
 const _: () = assert!(PART <= frame::TOKENS_MAX);
 
+/// Most tokens a turn may ask for: those of the longest answer, a channel
+/// message whose first word is 0.
+const ANSWER_MAX: u32 = rhizo_cap::limits::MESSAGE_MAX / 4 - 1;
+const _: () = assert!(ANSWER_MAX as usize <= frame::TOKENS_MAX);
+
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
     /// A turn's, answered to the cell.
@@ -582,6 +587,10 @@ impl Link {
                     let turn = s.turns.pop_front().expect("a turn waits");
                     if turn.max == 0 && turn.tokens.is_empty() {
                         let _ = net.answer_turn(s.end, &Answer::Tokens(Vec::new()).encode());
+                        continue;
+                    }
+                    if turn.max > ANSWER_MAX {
+                        let _ = net.answer_turn(s.end, &Answer::Failed(EINVAL).encode());
                         continue;
                     }
                     s.busy = true;
