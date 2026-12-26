@@ -382,7 +382,7 @@ impl Host {
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
-        lazy.snapshot_mut().give_back();
+        lazy.give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
         let (mut fs, tables) = files_of(snapshot);

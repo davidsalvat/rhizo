@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(file_holes_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
+    ktest_case!(the_meter_counts_split_pages),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
@@ -22,6 +23,18 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
 ];
+
+/// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
+/// what its tables hold through splits, copies and promotions, and
+/// at its limit a clean 2 MiB page is written whole. A first round
+/// warms up what the kernel grows on first use (the heap, the tables of
+/// references); the second gives every frame back.
+fn the_meter_counts_split_pages() {
+    crate::cell::meter_balances_through_splits();
+    let before = memory::free_bytes();
+    crate::cell::meter_balances_through_splits();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
 
 /// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
 /// it: its page tables' tail and what the kernel keeps for it in records.

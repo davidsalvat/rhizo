@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copy_writing_one_byte_of_a_large_page_takes_one_page),
     ktest_case!(parts_of_a_split_page_come_back_one_by_one),
     ktest_case!(a_page_split_alone_comes_back_whole),
+    ktest_case!(shared_runs_agree_with_each_frame),
     ktest_case!(a_templates_large_page_credits_nobody),
     ktest_case!(sharing_a_page_takes_no_memory),
     ktest_case!(spawn_from_template_runs_like_the_program),
@@ -177,6 +178,15 @@ fn a_page_split_alone_comes_back_whole() {
     crate::cell::split_a_page_alone(); // the counts have room now
     let before = memory::free_bytes();
     crate::cell::split_a_page_alone();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// `is_shared_run` says what `is_shared` of each frame says (design D1 of
+/// `smaller-diffs`), and every frame comes back.
+fn shared_runs_agree_with_each_frame() {
+    crate::cell::shared_runs_agree(); // the counts have room now
+    let before = memory::free_bytes();
+    crate::cell::shared_runs_agree();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
 }
 
