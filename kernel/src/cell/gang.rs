@@ -272,7 +272,8 @@ impl GangCell {
                 self.end(gang, cpu, Ending::Signal(sig.into()));
                 After::Leave
             }
-            Outcome::Yield => {
+            // The last thread of a gang goes on in a slice of its own.
+            Outcome::Yield | Outcome::Replace => {
                 self.put_back(cpu, tid, None);
                 After::Leave
             }
