@@ -1,0 +1,24 @@
+name: Probe
+on:
+  push:
+    branches: [probe-main-output]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      - run: cargo xtask --arch x86_64 test --only control --vmm firecracker
+      - if: always()
+        run: cargo xtask --arch x86_64 test --only control --vmm cloud-hypervisor
