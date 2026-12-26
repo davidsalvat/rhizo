@@ -37,13 +37,23 @@ pub(super) fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter
     if !frames.charge(rhizo_cap::ROOM) {
         return None;
     }
-    let made = net
-        .channels_mut()
-        .create(tree, Actor::Cell(owner), &|_| Limits::ZERO);
-    if made.is_err() {
-        frames.credit(rhizo_cap::ROOM);
+    let limited = has_limit(frames);
+    let channels = net.channels_mut();
+    let made = match limited || cells_may_take(rhizo_cap::ROOM) {
+        true => channels.create(tree, Actor::Cell(owner), &|_| Limits::ZERO),
+        false => Err(rhizo_cap::Error::NoMemory),
+    };
+    match made {
+        Ok(ch) if limited => channels.counted(ch),
+        Ok(_) => {}
+        Err(_) => frames.credit(rhizo_cap::ROOM),
     }
     made.ok()
+}
+
+/// Whether `frames` counts within a memory limit.
+pub(super) fn has_limit(frames: &Meter) -> bool {
+    frames.limit() < Quota::NONE.frames()
 }
 
 /// Queues `messages` on endpoint `end` of a channel just made, oldest

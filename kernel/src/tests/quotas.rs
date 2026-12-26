@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
+    ktest_case!(channel_queues_leave_a_limits_memory),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
@@ -464,6 +465,79 @@ fn a_limit_is_all_a_cells_own_beside_the_rule() {
     }
     let took = free - memory::free_bytes();
     assert!(took >= quota.memory - 2 * SLACK, "took {took} of its own");
+}
+
+/// The queues of channels grow as messages wait, long after the channels
+/// were made, by cells without a limit that live or have ended: they leave a
+/// limited cell all it was promised, the kernel its own memory, and room for
+/// a new cell.
+fn channel_queues_leave_a_limits_memory() {
+    use crate::tests::handles::{go, handles_in};
+    use rhizo_cap::{Actor, Rights};
+    let _rule = LeaveFree::on();
+    for ended_first in [false, true] {
+        let mut host = Host::new();
+        let quota = Quota {
+            memory: free_for_cells() / 4,
+            ..Quota::NONE
+        };
+        let reserved = spawn(&mut host, "hog", &[b"wait", b"hold"]);
+        assert!(host.set_quota(reserved, quota));
+        // Each fills queues of 15 MiB, or of both ends of its channels,
+        // together more than all that is free.
+        let each = if ended_first { 30 << 20 } else { 15 << 20 };
+        let fillers: Vec<u32> = (0..free_for_cells() / each + 6)
+            .map(|_| match ended_first {
+                false => {
+                    let id = handles_in(&mut host, &[b"fill", b"self", b"60"]);
+                    host.grant(Actor::Host, id, id, Rights::MESSAGE, b"self")
+                        .expect("a handle on itself");
+                    host.run(|h| h.output(id) == Some(b"made 60\n"));
+                    id
+                }
+                true => {
+                    let id = handles_in(
+                        &mut host,
+                        &[b"await", b"chan/carry", b"fills", b"carry", b"60"],
+                    );
+                    let maker = handles_in(
+                        &mut host,
+                        &[b"await", b"chan/carry", b"leaves", b"to", b"carry", b"60"],
+                    );
+                    host.grant(Actor::Host, maker, id, Rights::MESSAGE, b"to")
+                        .expect("a handle on the filler");
+                    let carry = Rights::SEND | Rights::RECEIVE | Rights::CARRY;
+                    host.grant_channel(maker, id, carry, b"carry")
+                        .expect("a channel");
+                    host.run(|h| h.output(id) == Some(b"made 60\n") && h.finished(maker).is_some());
+                    id
+                }
+            })
+            .collect();
+        fillers.iter().for_each(|&id| go(&mut host, id));
+        host.run(|h| {
+            let kept = memory::with_frames(|f| memory::kept_frames(f)).expect("frames");
+            let free = memory::free_bytes() / rhizo_mm::FRAME_SIZE;
+            assert!(free >= kept, "{free} frames free, {kept} kept");
+            let full = |&id| {
+                h.output(id)
+                    .is_none_or(|o| o.starts_with(b"made 60\nfull "))
+            };
+            fillers.iter().all(full)
+        });
+        for &id in &fillers {
+            assert!(host.finished(id).is_none(), "{:?}", ended(&host, id));
+        }
+        a_new_cell_runs(&mut host);
+        let free = memory::free_bytes();
+        assert!(host.write_file(reserved, b"/go", b""));
+        host.run(|h| {
+            h.output(reserved)
+                .is_none_or(|o| o.ends_with(b"exhausted\n"))
+        });
+        let took = free.saturating_sub(memory::free_bytes());
+        assert!(took >= quota.memory - 2 * SLACK, "took {took} of its own");
+    }
 }
 
 /// Spec `cell-hierarchy`, "Back with more than the rule allows": a cell

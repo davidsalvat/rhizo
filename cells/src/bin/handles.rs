@@ -86,6 +86,13 @@
 //! - `hold CARRY`: takes a handle on `chan/CARRY` and prints `took K`,
 //!   waits, then prints `held read R write R` on it, then `later K read
 //!   R` for the next message's handle (`later 0` if it has none);
+//! - `fill LABEL N`: opens `N` channels to its handle `LABEL`, prints
+//!   `made N`, waits, sends 64 KiB messages on each until refused, prints
+//!   `full E` (the last refusal but "queue full", 0 for none) and sleeps;
+//! - `leaves LABEL CARRY N`: opens `N` channels to its handle `LABEL`, sends
+//!   its end of each on `chan/CARRY`, then ends;
+//! - `fills CARRY N`: accepts `N` channels on its inbox and takes the other
+//!   end of each on `chan/CARRY`, then does as `fill` with all it has;
 //! - `after LABEL`: waits, then prints `after read R write R` on
 //!   `chan/LABEL` (a read that would wait is `-11`).
 //!
@@ -398,6 +405,62 @@ fn accept2() {
         write(ch, b"meanwhile");
     }
     print(b"sent\n");
+}
+
+fn fill(label: &[u8], n: usize) {
+    let mut fds = [0usize; 64];
+    for fd in &mut fds[..n] {
+        let s = connect(label);
+        check(s >= 0, "a channel");
+        *fd = s as usize;
+    }
+    print_number(b"made ", n as isize, b"\n");
+    fill_all(&fds[..n]);
+}
+
+fn leaves(label: &[u8], carry: &[u8], n: usize) {
+    let ch = endpoint(carry);
+    for _ in 0..n {
+        let s = connect(label);
+        check(s >= 0, "a channel");
+        check(send_fds(ch, b"end", &[s as u32]) == 3, "send its end");
+        syscall(nr::CLOSE, [s as usize, 0, 0, 0, 0, 0]);
+    }
+}
+
+fn fills(carry: &[u8], n: usize) {
+    let ch = endpoint(carry);
+    let mut fds = [0usize; 128];
+    let mut buf = [0u8; 8];
+    for pair in fds[..2 * n].chunks_exact_mut(2) {
+        pair[0] = accept();
+        let (r, got, k, _) = recv_fds(ch, &mut buf, 0);
+        check(r > 0 && k == 1, "the other end");
+        pair[1] = got[0] as usize;
+    }
+    print_number(b"made ", n as isize, b"\n");
+    fill_all(&fds[..2 * n]);
+}
+
+/// Waits, then sends 64 KiB messages on each of `fds` until refused, says
+/// how the last refusal but "queue full" reads, and sleeps.
+fn fill_all(fds: &[usize]) {
+    static MESSAGE: [u8; 64 << 10] = [0; 64 << 10];
+    const EAGAIN: isize = -11;
+    wait();
+    let mut last = 0;
+    for &fd in fds {
+        let (at, len) = (MESSAGE.as_ptr() as usize, MESSAGE.len());
+        let mut r = 0;
+        while r >= 0 {
+            r = syscall(nr::SENDTO, [fd, at, len, MSG_DONTWAIT, 0, 0]);
+        }
+        if r != EAGAIN {
+            last = r;
+        }
+    }
+    print_number(b"full ", last, b"\n");
+    sleep_ns(3_600_000_000_000);
 }
 
 fn agent() {
@@ -904,6 +967,13 @@ fn run(at: usize) -> i32 {
             wait();
             client(label)
         }
+        Some(b"fill") => fill(label, number(arg(at + 2).unwrap_or(b"")) as usize),
+        Some(b"leaves") => leaves(
+            label,
+            arg(at + 2).unwrap_or(b""),
+            number(arg(at + 3).unwrap_or(b"")) as usize,
+        ),
+        Some(b"fills") => fills(label, number(arg(at + 2).unwrap_or(b"")) as usize),
         Some(b"agent") => agent(),
         Some(b"tool") => tool(),
         Some(b"sockets") => {
