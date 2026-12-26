@@ -339,7 +339,20 @@ pub fn serve() {
     crate::vsock::init();
     send(0, &Message::Hello { version: VERSION });
     let mut fast_until = 0;
+    let mut from = now_ns();
     loop {
+        let mut lap = |what: &str| {
+            let now = now_ns();
+            if now - from > 3_000_000 {
+                cell::probe(format_args!(
+                    "lap {what} {} to {} = {} us",
+                    from / 1000,
+                    now / 1000,
+                    (now - from) / 1000
+                ));
+            }
+            from = now;
+        };
         // Whether cells' bytes may move now, either way.
         let moves = server.pace.is_due() || !server.host.wants_cpu();
         // Reading them has half of a pass, so that the other way has its
@@ -379,9 +392,12 @@ pub fn serve() {
             }
             moved += bytes;
         }
+        lap("requests");
         server.reap();
         server.expire();
+        lap("reap");
         let transfer = server.part();
+        lap("part");
         if moves {
             moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
             server.pace.moved(moved);
@@ -429,6 +445,7 @@ pub fn serve() {
         let mut end = None;
         let on = *vsock;
         host.look_every(Some(every));
+        lap("before run");
         host.run_paced(pace, asks, |h, moves, asks| {
             // One that moves does so here while cells run on the other CPUs,
             // ahead of what may end the run: cells' output does at the end
@@ -456,10 +473,16 @@ pub fn serve() {
                 || end.is_some()
                 || (transfer && moving.is_none() && may)
         });
+        from = now_ns();
         if let Some(end) = end {
             server.ended(end);
             fast_until = now_ns() + FAST_FOR_NS;
         }
+        let now = now_ns();
+        if now - from > 3_000_000 {
+            cell::probe(format_args!("lap ended {} to {}", from / 1000, now / 1000));
+        }
+        from = now;
     }
 }
 

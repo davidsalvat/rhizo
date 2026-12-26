@@ -359,3 +359,15 @@ pub fn run(image: &'static [u8], argv: &[&[u8]]) -> Result<(Ending, Vec<u8>), El
 }
 
 include!(concat!(env!("OUT_DIR"), "/cells.rs"));
+
+/// Measurement only: when each cell last left a CPU.
+pub static PROBE_LEFT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Measurement only.
+pub fn probe(what: core::fmt::Arguments) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(&mut crate::BootConsole),
+        "PROBE {what}"
+    );
+}

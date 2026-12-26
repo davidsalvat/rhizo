@@ -130,6 +130,17 @@ pub(super) fn run_slice(
     now: u64,
     share: bool,
 ) {
+    let slot = &crate::cell::PROBE_LEFT[live.cell.id as usize % 16];
+    let (left, at) = (slot.load(Ordering::Relaxed), now_ns());
+    if left != 0 && at - left > 8_000_000 {
+        crate::cell::probe(format_args!(
+            "wait cell {} cpu {cpu} {} to {} = {} us",
+            live.cell.id,
+            left / 1000,
+            at / 1000,
+            (at - left) / 1000
+        ));
+    }
     barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
         let start = Counter.cycles();
@@ -370,6 +381,7 @@ pub(super) fn run_slice(
         start_gang(shared, cpu, live, now_ns(), true);
         return;
     }
+    slot.store(now_ns(), Ordering::Relaxed);
     // An ended cell's state is moot: `end` lets go of it.
     let ended = matches!(back, Back::End(_));
     if !ended && crate::smp::count() > 1 {

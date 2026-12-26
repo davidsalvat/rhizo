@@ -453,8 +453,8 @@ pub fn ab(
         all.push((label.to_string(), Samples::new()));
         all.push((format!("{label} 2 CPUs"), Samples::new()));
     }
-    let mut expected = None;
-    for boot in 0..0 * runs {
+    let mut expected: Option<Vec<u8>> = None;
+    for boot in 0..2 * runs {
         let (label, kernel) = kernels[boot % 2];
         report::text(&format!("ab: {label}, {mib} MiB, boot {}", boot / 2 + 1));
         let mut vm = Vm::start(
@@ -464,10 +464,14 @@ pub fn ab(
             Stdio::null(),
         )?;
         let samples = &mut all[2 * (boot % 2)].1;
-        for _ in 0..SAMPLES {
-            round(&mut vm, vmm, mib, &mut expected, dir, samples)?;
-        }
+        let _ = (&mut expected, SAMPLES, round);
         beside_a_spinner(&mut vm, vmm, mib, samples)?;
+        for l in String::from_utf8_lossy(&vm.console)
+            .lines()
+            .filter(|l| l.contains("PROBE"))
+        {
+            report::text(&format!("ab: {l}"));
+        }
         vm.shutdown();
     }
     for (i, (_, kernel)) in kernels.into_iter().enumerate().cycle().take(12) {
