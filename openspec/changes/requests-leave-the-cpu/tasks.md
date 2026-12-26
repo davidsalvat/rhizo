@@ -7,7 +7,9 @@
       and slices; an in-kernel test on both architectures, with 1 and 4 CPUs,
       where a request is always waiting and more cells compute than there are
       CPUs: a slice ran after each 2 ms of requests. It fails without the
-      rule on any machine, as it times nothing.
+      rule on any machine, as no slice runs at all. Also: requests with
+      pauses, and a cell that a request woke. After #774, whose file it
+      touches.
 - [ ] 1.2 The two metrics (design D6). Verify: seen on KVM, on Firecracker
       and Cloud Hypervisor, to show the fault on main and not after 1.1, on
       at least five machines, one of the class of D4 if one is drawn;

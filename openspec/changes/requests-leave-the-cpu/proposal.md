@@ -16,7 +16,7 @@ too. Measured on KVM, cells outside its subtree waited up to 0.4 s, against
 ## What changes
 
 - **Kernel:** cells wait for at most 2 ms of requests, and the one being
-  answered; then one slice of a ready cell runs before the next request.
+  answered; then cells that are ready have the CPU for a slice before the next.
   What did not fit waits, in order.
 - **Server:** all the scopes together have at most 16 requests on their way
   to the kernel, and take turns. The rest waits in the server, unread from
@@ -34,7 +34,7 @@ tool to be modest.
 - Code: the main loop of `kernel/src/control.rs`, `cli/src/{watch,serve}.rs`,
   `cli/src/scope.rs`. No frame changes: the control protocol keeps its
   version.
-- Order: the code goes after `publish-ports` 1.7, whose pace of bytes runs in
-  the same loop.
+- Order: the code goes after `publish-ports` (#788), whose pace of bytes runs
+  in the same loop, and after #774.
 - Not here: a single long request (design D2), and the time cells' own
   requests take (`bound-request-looks`).

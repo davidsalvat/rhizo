@@ -4,13 +4,22 @@
 
 ### Requirement: Requests leave the CPU to cells
 However many requests of the host arrive, the kernel SHALL answer them for at
-most 2 ms, and the one it is at, before a slice of a cell that is ready runs.
+most 2 ms, and the one it is at, before cells that are ready have the CPU for
+the length of a slice. A cell whose wait ended SHALL count as ready at once.
 Requests that wait SHALL be answered in the order they came. While no cell is
 ready on any CPU, requests SHALL be answered without that limit.
 
 #### Scenario: Requests that never stop
 - **WHEN** two cells compute, and there is always one more request for the kernel to answer
 - **THEN** each time requests took 2 ms a slice of a cell runs before the next one is answered, and both cells advance
+
+#### Scenario: Requests with short pauses
+- **WHEN** a cell computes, and the host sends 1 ms of requests, pauses until the kernel looked once, and goes on so
+- **THEN** the cell has a whole slice after each 2 ms of requests
+
+#### Scenario: A cell a request woke
+- **WHEN** every cell waits, and among requests that never stop one ends a cell's wait
+- **THEN** that cell runs once requests took 2 ms
 
 #### Scenario: Cells on other CPUs only
 - **WHEN** the only ready cell has CPUs of its own, and there is always one more request
