@@ -146,6 +146,7 @@ fn calls_on_a_volume_round_trip() {
         (0, Wait::Volume, again),
         (4096, Wait::Volume, again),
         (0, Wait::Again, again),
+        (70, Wait::Cut, again),
         (0x7fff_f000, Wait::Ready, Wait::Ready),
         (3, io, io),
         // The progress of a call cut between two pieces stays in memory.
@@ -171,6 +172,34 @@ fn calls_on_a_volume_round_trip() {
         let t = threads.get_mut(tid).unwrap();
         let count = if done & Thread::CUT != 0 { 0 } else { done };
         assert_eq!((t.done, t.wait), (count, wait), "thread {tid}");
+    }
+}
+
+/// A call cut at its descriptor's own offset, for whose end the other
+/// threads wait: they do after a load too, and an only thread goes on itself.
+#[test]
+fn a_call_cut_at_its_own_offset_is_first_after_a_load() {
+    let (fs, h, _) = holder(&on_disk());
+    for others in [0, 2] {
+        let mut me = 0;
+        let bytes = exported_as(
+            |cell| {
+                for _ in 0..others {
+                    me = cell.threads.spawn(Registers::default(), 0).unwrap();
+                }
+                me = cell.threads.current().tid.max(me);
+                assert!(cell.threads.make_current(me));
+                cell.threads.current_mut().done = 70;
+                cell.threads.cut(true);
+            },
+            &fs,
+            &h,
+        );
+        let mut threads = read(&bytes).unwrap().threads(0);
+        assert_eq!(threads.open, if others == 0 { 0 } else { me });
+        assert!(threads.next(0));
+        let t = threads.current();
+        assert_eq!((t.tid, t.done, t.wait), (me, 70, Wait::Ready));
     }
 }
 

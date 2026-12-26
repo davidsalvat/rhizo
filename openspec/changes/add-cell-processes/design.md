@@ -744,3 +744,12 @@ packed tree (the differential check):
 12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
     a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for
     processes; Ctrl-C goes to the attached cell's group.
+
+## Open questions
+
+- **Should an append hold off other appends to the same file until it ends?** A
+  `write` of more than 64 KiB can give up its CPU between two pieces, and only the
+  threads of its own cell wait for its end (`bound-long-calls` D4). Two
+  processes are two cells, so long records that they append to one log could mix,
+  where Linux keeps each `write` whole. To be answered before the processes of a
+  crew share files (D5).

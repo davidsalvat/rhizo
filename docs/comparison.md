@@ -145,6 +145,53 @@ Kept in the Rhizo VM's memory, no file on the host:
 | Diff snapshot size in memory | 8 KiB | 1.3 MiB (1.3 MiB, 3) | 167× |
 | Resume from memory until the answer | 334 µs (537 µs, 21) | 332 ms (338 ms, 7) | not the same work |
 
+### The same agent in CPython
+
+The agent above does almost nothing between requests. This one
+([`cells/python/agent_state.py`](../cells/python/agent_state.py), design
+D18) has the same protocol and the same digests, in the same static
+CPython 3.13 on both sides, so each instance also carries an interpreter.
+
+Run [51975320814](https://github.com/davidsalvat/rhizo/actions/runs/51975320814)
+on commit `ae63a14`, 2026-12-26, runner class
+`amd-epyc-7763-64-core-processor` (4 CPUs, KVM): another run and another
+class of machine than the tables above, so do not compare times across
+them. The rows through files are missing: the control kernel, which makes
+them, does not carry CPython.
+
+| Operation | State | Rhizo | Firecracker | Firecracker / Rhizo |
+|---|---|---|---|---|
+| Cold start until the answer | 16 MiB | 11.6 ms (12.4 ms, 21) | 399 ms (474 ms, 7) | 34× |
+| | 128 MiB | 38.4 ms (39.3 ms, 21) | 900 ms (943 ms, 7) | 23× |
+| One request to a running agent | 16 MiB | 871 µs (911 µs, 21) | 2.0 ms (2.3 ms, 21) | 2.3× |
+| | 128 MiB | 6.9 ms (7.0 ms, 21) | 7.6 ms (7.9 ms, 21) | 1.1× |
+| Fork 1 until it answered | 16 MiB | 1.9 ms (2.0 ms, 3) | 70.0 ms (71.6 ms, 3) | 36× |
+| | 128 MiB | 8.0 ms (8.1 ms, 3) | 379 ms (384 ms, 3) | 47× |
+| Fork 100 until all answered | 16 MiB | 147 ms (147 ms, 3) | 7,254 ms (7,331 ms, 3) | 49× |
+| | 128 MiB | 728 ms (761 ms, 3) | 38,669 ms (38,779 ms, 3) | 53× |
+| Host memory per instance at 1 | 16 MiB | 61.2 MiB | 34.1 MiB | 0.56× (Rhizo larger) |
+| | 128 MiB | 173.3 MiB | 146.6 MiB | 0.85× (Rhizo larger) |
+| Host memory per instance at 10 | 16 MiB | 6.3 MiB | 5.6 MiB | 0.89× (Rhizo larger) |
+| | 128 MiB | 17.6 MiB | 16.2 MiB | 0.92× (Rhizo larger) |
+| Host memory per instance at 100 | 16 MiB | 872 KiB | 2.4 MiB | 2.9× |
+| | 128 MiB | 2.0 MiB | 3.2 MiB | 1.6× |
+| Kernel memory per cell at 100 | both | 247 KiB | — | — |
+
+- **The advantage is smaller than with the C agent.** On the same machine
+  the C agent starts 201 and 45 times faster in Rhizo, and one copy of it
+  answers 124 times faster at 16 MiB. What the interpreter does costs the
+  same on both sides, and it is now a large part of the time.
+- **A request at 128 MiB is a tie.** Nearly all of it is Python reading
+  one word of each page.
+- **Up to 10 instances, Rhizo takes more host memory.** A copy costs four
+  times the kernel memory of a copy of the C agent (247 against 63 KiB).
+- **Diffs are larger too.** After one request the diff file made in the
+  VM's memory holds 1.6 MiB, against Firecracker's 1.2 MiB and 918 KiB
+  diff snapshots (16 and 128 MiB of state), and against 38 and 40 KiB for
+  the C agent.
+- Kept in the VM's memory, which is not Firecracker's work: suspend 271
+  and 278 µs, resume until the answer 1.0 and 7.0 ms.
+
 ### Where a whole save and load spend their time
 
 As the host sees them, in the same run (medians; not in the tables,
