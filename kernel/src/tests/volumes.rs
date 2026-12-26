@@ -443,14 +443,24 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         assert_ne!(host.domain(flood), host.domain(probe));
         flood
     });
+    // Neither ends before it is told to: what it printed says why.
+    let live = |h: &Host, cell| {
+        if h.finished(cell).is_some() {
+            panic!("{:?}", ended(h, cell));
+        }
+    };
     for go in [b"/go0", b"/go1"] {
         run_until(&mut host, |h| {
+            live(h, probe);
             h.output(probe).is_some_and(|o| o.ends_with(b"ready\n"))
         });
         if let Some(flood) = flood {
             let rounds = |h: &mut Host| h.output(flood).map_or(0, <[u8]>::len);
             let done = rounds(&mut host);
-            run_until(&mut host, |h| rounds(h) > done);
+            run_until(&mut host, |h| {
+                live(h, flood);
+                rounds(h) > done
+            });
         }
         assert!(host.write_file(probe, go, b""));
         // Past the `ready` just seen.
