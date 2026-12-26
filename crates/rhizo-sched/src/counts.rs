@@ -111,7 +111,7 @@ mod tests {
         s.set_shares(Some(<Fair as crate::Share>::new(cpus)));
         let f = s.shares().as_mut().unwrap();
         // Some under a cap that their slices use up.
-        f.set_cap(7, Some(S / 1000));
+        f.set_cap(7, Some(S / 1000), 0);
         for key in 0..entries {
             f.set_domain(key % 3, 100 * (key % 3 + 1));
             let caps = if key % 4 == 0 {

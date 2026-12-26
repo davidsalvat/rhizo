@@ -1570,6 +1570,7 @@ fn busy_spec() -> rhizo_cap::Spec {
         cpu_max: 1500,
         cpus: 0b1100,
         modules: rhizo_cap::modules::Policy::EMPTY,
+        modules_spent: 0,
     }
 }
 
