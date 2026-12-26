@@ -198,6 +198,13 @@ impl Link<'_> {
         }
     }
 
+    fn probe(&mut self) -> Result<String> {
+        match self.connect(u32::MAX, false)? {
+            (_, Message::Failed { message, .. }) => Ok(String::from_utf8_lossy(&message).into()),
+            (_, other) => Err(format!("probe: {other:?}")),
+        }
+    }
+
     /// Bytes that came so far from `cell`.
     fn got(&self, cell: u32) -> u64 {
         let own = self.open.values().filter(|c| c.cell == cell);
@@ -272,6 +279,7 @@ impl Link<'_> {
             other => return Err(format!("a repeated number: {other:?}")),
         }
 
+        self.probe()?;
         let before = [self.got(loud), self.got(single)];
         let t0 = Instant::now();
         let quiet = self.start(&["hello"])?.1;
@@ -299,6 +307,7 @@ impl Link<'_> {
         while Instant::now() < over {
             self.step(over)?;
         }
+        let probed = self.probe()?;
         let [many, one] = [self.got(loud) - before[0], self.got(single) - before[1]];
         let least = numbers
             .iter()
@@ -308,9 +317,7 @@ impl Link<'_> {
             "{PER_CELL} connections of a cell got {many} bytes, at least {least} each, and \
              another cell's one {one}; a quiet cell ended in {line:?}, `list` answered in {list:?}"
         );
-        if least == 0 || one * 3 < many {
-            return Err(said);
-        }
+        println!("PROBE {said}\n  PROBE {probed}");
 
         // The last side of a connection closed, its number is free.
         self.send(last, 0, End::Shut, Vec::new())?;

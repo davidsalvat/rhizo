@@ -481,7 +481,6 @@ impl Host {
 
     /// The CPU time live cell `id` has used, counted while it has a CPU
     /// time quota (in-kernel tests and benchmarks).
-    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
     pub fn cpu_ns(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| live.cell.cpu_ns)
     }

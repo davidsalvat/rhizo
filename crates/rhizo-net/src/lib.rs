@@ -1100,6 +1100,11 @@ impl Net {
         }
     }
 
+    /// Probe: bytes `h` has to read.
+    pub fn waiting(&self, h: Handle) -> usize {
+        self.get(h).map_or(0, |s| s.rx.len())
+    }
+
     /// Closes `h`: a connection's peer sees the end of the stream (or a
     /// reset if bytes were left unread), connections never accepted are
     /// reset.

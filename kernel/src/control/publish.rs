@@ -45,6 +45,9 @@ impl Server {
         if self.vsock.is_none() {
             return failed("published ports need the control channel over vsock");
         }
+        if cell == u32::MAX {
+            return failed(&self.probe_report());
+        }
         if number == 0 {
             return Err((Error::Invalid, String::from("0 numbers no connection")));
         }
@@ -93,6 +96,126 @@ impl Server {
     pub(super) fn cut_ports(&mut self, id: u32) {
         let cell = self.kernel_of(id);
         self.ports_ended(cell, false);
+    }
+}
+
+/// Probe: what `flush` found of each cell with connections.
+#[derive(Default)]
+pub(super) struct Probe {
+    since: u64,
+    last: u64,
+    turns: u64,
+    /// Bytes queued for the host at each turn, and the most.
+    queued: (u64, u64),
+    /// Kernel cells `flush` sent of in this turn, in order.
+    pub(super) order: Vec<(u32, u64)>,
+    cells: alloc::collections::BTreeMap<u32, Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    conns: u64,
+    cpu: u64,
+    /// Turns it was ready and sent first, sent after another cell, sent
+    /// nothing with room, sent nothing without room.
+    first: u64,
+    after: u64,
+    passed: u64,
+    no_room: u64,
+    /// Turns with bytes behind a shut window, and with nothing.
+    shut: u64,
+    empty: u64,
+    /// Time before turns that found it ready, shut, empty.
+    ns: [u64; 3],
+    bytes: u64,
+    untold: u64,
+    waiting: u64,
+}
+
+impl Server {
+    pub(super) fn flush(&mut self) {
+        let seen = self.inbound.probe();
+        let queued = crate::vsock::queued().unwrap_or(0) as u64;
+        let now = crate::cell::now_ns();
+        self.probe.order.clear();
+        self.flush_really();
+        let p = &mut self.probe;
+        let dt = now - p.last;
+        p.last = now;
+        p.turns += 1;
+        p.queued = (p.queued.0 + queued, p.queued.1.max(queued));
+        for (cell, [conns, ready, shut, untold, waiting]) in seen {
+            let at = p.order.iter().position(|o| o.0 == cell);
+            let s = p.cells.entry(cell).or_default();
+            s.conns = conns;
+            s.untold += untold;
+            s.waiting += waiting;
+            let state = if ready == 1 {
+                match at {
+                    Some(i) => {
+                        s.bytes += p.order[i].1;
+                        *if i == 0 { &mut s.first } else { &mut s.after } += 1;
+                    }
+                    None if queued + super::ROOM_MIN as u64 > super::OUTPUT_QUEUED as u64 => {
+                        s.no_room += 1
+                    }
+                    None => s.passed += 1,
+                }
+                0
+            } else if shut == 1 {
+                s.shut += 1;
+                1
+            } else {
+                s.empty += 1;
+                2
+            };
+            s.ns[state] += dt;
+        }
+    }
+
+    /// The counts since the last report, which start again.
+    fn probe_report(&mut self) -> String {
+        let now = crate::cell::now_ns();
+        let p = core::mem::take(&mut self.probe);
+        let ms = |ns: u64| ns / 1_000_000;
+        let n = p.turns.max(1);
+        let mut out = format!(
+            "{} ms, {} turns, queued {} KiB mean {} KiB most",
+            ms(now - p.since),
+            p.turns,
+            p.queued.0 / n >> 10,
+            p.queued.1 >> 10
+        );
+        self.probe.since = now;
+        self.probe.last = now;
+        for (cell, s) in p.cells {
+            let cpu = self.host.cpu_ns(cell).unwrap_or(0);
+            let seen = (s.first + s.after + s.passed + s.no_room + s.shut + s.empty).max(1);
+            out += &format!(
+                "\n  PROBE cell {cell} conns {}: first {} after {} passed {} no-room {} shut {} \
+                 empty {}; ms ready {} shut {} empty {}; {} KiB sent, untold {} KiB mean, \
+                 waiting {} KiB mean, cpu {} ms",
+                s.conns,
+                s.first,
+                s.after,
+                s.passed,
+                s.no_room,
+                s.shut,
+                s.empty,
+                ms(s.ns[0]),
+                ms(s.ns[1]),
+                ms(s.ns[2]),
+                s.bytes >> 10,
+                s.untold / seen >> 10,
+                s.waiting / seen >> 10,
+                ms(cpu.saturating_sub(s.cpu)),
+            );
+        }
+        for cell in self.inbound.cells() {
+            let cpu = self.host.cpu_ns(cell).unwrap_or(0);
+            self.probe.cells.entry(cell).or_default().cpu = cpu;
+        }
+        out
     }
 }
 

@@ -196,6 +196,7 @@ struct Server {
     stuck: bool,
     /// Connections to cells' published ports (module `publish`).
     inbound: cell::Inbound,
+    probe: publish::Probe,
 }
 
 /// The control channel: the serial line until the host connects to the
@@ -273,6 +274,7 @@ pub fn serve() {
         scope: None,
         stuck: false,
         inbound: cell::Inbound::new(),
+        probe: publish::Probe::default(),
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -1865,7 +1867,7 @@ impl Server {
     /// watcher and for all such connections of a cell together (design D6 of
     /// `publish-ports`). Tells watchers when their cell ended. With too
     /// little room for all, cells take turns.
-    fn flush(&mut self) {
+    fn flush_really(&mut self) {
         let mut room = room(OUTPUT_QUEUED);
         let watchers: usize = self.cells.iter().map(|e| e.watchers.len()).sum();
         let ports = self.inbound.ready();
@@ -1883,7 +1885,9 @@ impl Server {
                 return;
             }
             if sends {
-                room -= publish::send_part(&mut self.inbound, &mut self.host, entry.cell, part);
+                let n = publish::send_part(&mut self.inbound, &mut self.host, entry.cell, part);
+                room -= n;
+                self.probe.order.push((entry.cell, n as u64));
             }
             if entry.watchers.is_empty() {
                 continue;

@@ -174,6 +174,36 @@ impl Inbound {
         looking(|net| self.open.iter().any(|c| ready(c, net)))
     }
 
+    /// Probe: for each cell with connections, how many, whether one is
+    /// ready, whether one has bytes behind a shut window, the bytes untold
+    /// on the wire and the bytes in its queues.
+    pub fn probe(&self) -> Vec<(u32, [u64; 5])> {
+        if self.open.is_empty() {
+            return Vec::new();
+        }
+        let mut seen: Vec<(u32, [u64; 5])> = Vec::new();
+        looking(|net| {
+            for c in &self.open {
+                let Some(h) = c.socket else { continue };
+                let i = match seen.iter().position(|s| s.0 == c.cell) {
+                    Some(i) => i,
+                    None => {
+                        seen.push((c.cell, [0; 5]));
+                        seen.len() - 1
+                    }
+                };
+                let s = &mut seen[i].1;
+                let waiting = net.waiting(h) as u64;
+                s[0] += 1;
+                s[1] |= u64::from(c.is_ready(net));
+                s[2] |= u64::from(waiting > 0 && c.window() == 0);
+                s[3] += u64::from(c.sent.wrapping_sub(c.taken));
+                s[4] += waiting;
+            }
+        });
+        seen
+    }
+
     fn cells_where(&self, f: impl Fn(&Connection) -> bool) -> Vec<u32> {
         let mut cells: Vec<u32> = self.open.iter().filter(|c| f(c)).map(|c| c.cell).collect();
         cells.sort_unstable();
