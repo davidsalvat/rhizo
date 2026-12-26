@@ -524,6 +524,7 @@ fn resumes() {
     let snapshot = host.suspend(agent).expect("suspended");
     let crc = arch::mem::crc32c;
     let bytes = snapshot.export(&DirectMap, crc);
+    crate::cell::close_parked(&snapshot);
     host.drop_snapshot(&snapshot);
     drop(snapshot);
     let file = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("valid");

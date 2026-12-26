@@ -7,7 +7,7 @@ children (#794). The suspension closes the kernel's end of its kernel
 endpoint, and nothing makes it again: a request fails with `EPIPE`, and the
 host cannot give the cell another one, because the entry `/run/rhizo/kernel`
 is still there (`Exists`). It never worked: suspended cells keep their other
-handles since #194's task 2.6, and the kernel endpoint came the day after
+handles since task 2.6 of `add-cell-hierarchy`, and the kernel endpoint came the day after
 (#195) without a case for them.
 
 ## What changes
