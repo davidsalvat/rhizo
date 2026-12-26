@@ -398,6 +398,11 @@ impl GangCell {
                 return After::Switch(Some(tid));
             }
         }
+        live.cell.threads.make_current(tid);
+        live.cell.threads.current_mut().regs = *regs;
+        if last_try(live, &pt, Some((gang, cpu)), fault) {
+            return After::Resume;
+        }
         let mut services = KernelServices {
             capture: live.output.as_mut(),
             echo: live.echo,

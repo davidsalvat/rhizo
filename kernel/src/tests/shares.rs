@@ -20,6 +20,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(what_comes_before_a_slice_weighs_little),
     ktest_case!(timers_no_thread_runs_for_are_charged),
     ktest_case!(an_ended_cell_is_charged),
+    ktest_case!(a_count_is_the_time_cells_ran),
+    ktest_case!(a_count_adds_the_cpus_of_a_cell),
+    ktest_case!(a_count_sees_what_the_kernel_does_for_a_cell),
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
     ktest_case!(exclusive_sets_hold, 25),
@@ -401,6 +404,88 @@ fn timers_no_thread_runs_for_are_charged() {
         for id in [storm, root] {
             assert!(host.kill(id));
         }
+    }
+}
+
+/// Spec `scheduling`, "CPU time counted on request": two spinning roots, scheduled round robin,
+/// count the time one CPU gave them, within 5 %; a copy of one starts at
+/// nothing, and one that ended has no count.
+fn a_count_is_the_time_cells_ran() {
+    let mut host = Host::new();
+    let cells = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
+    let t0 = now_ns();
+    for id in cells {
+        assert_eq!(host.count_cpu(id), None, "the first question");
+    }
+    while now_ns() - t0 < 1_000_000_000 {
+        host.step();
+    }
+    let counted: u64 = cells
+        .map(|id| host.count_cpu(id).expect("counted").ns)
+        .iter()
+        .sum();
+    let passed = now_ns() - t0;
+    assert!(
+        counted <= passed && counted >= passed / 100 * 95,
+        "{counted} ns counted of {passed}"
+    );
+    let copy = host.fork(cells[0], 1).expect("a copy")[0];
+    assert_eq!(host.count_cpu(copy), None, "a copy starts at nothing");
+    for id in [copy, cells[0], cells[1]] {
+        assert!(host.kill(id));
+        assert_eq!(host.count_cpu(id), None, "{id} ended");
+    }
+}
+
+/// Spec `scheduling`, "CPU time counted on request": a cell with a thread spinning on each of
+/// two CPUs counts both. As a thread moves to another CPU, the one it leaves
+/// is still in the cell and counts too.
+fn a_count_adds_the_cpus_of_a_cell() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let id = spawn(&mut host, "threads", &[b"spin", b"2"]);
+    host.run_until(now_ns() + 50_000_000, |_| false); // both threads run
+    assert_eq!(host.count_cpu(id), None);
+    let t0 = now_ns();
+    host.run_until(t0 + 1_000_000_000, |_| false);
+    let counted = host.count_cpu(id).expect("counted").ns;
+    let passed = now_ns() - t0;
+    assert!(
+        counted >= passed / 2 * 3 && counted <= passed * crate::smp::count() as u64,
+        "{counted} ns counted in {passed}"
+    );
+    assert!(host.kill(id));
+}
+
+/// Spec `scheduling`, "CPU time counted on request": a cell without a CPU time limit, whose
+/// time is all the kernel's (`timers_no_thread_runs_for_are_charged`),
+/// counts nine tenths at least of what its domain is charged.
+fn a_count_sees_what_the_kernel_does_for_a_cell() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 20 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert_eq!(quota.cpu_ns, u64::MAX, "no limit");
+    assert!(host.set_limits(root, quota, 1), "limits of {root}");
+    let storm = spawn(&mut host, "signals", &[b"timer-storm", b"1"]);
+    let spec = child(8, u64::MAX, 0, u32::MAX);
+    host.adopt(storm, root, spec, Actor::Host).expect("placed");
+    host.run(|h| h.output(storm) == Some(b"storming\n"));
+    assert_eq!(host.count_cpu(storm), None);
+    let before = host.charged_ns(root).expect("shared by weight");
+    host.run_until(now_ns() + 1_000_000_000, |_| false);
+    let counted = host.count_cpu(storm).expect("counted").ns;
+    let charged = host.charged_ns(root).expect("shared by weight") - before;
+    assert!(
+        charged > 0 && counted >= charged / 10 * 9 && counted <= charged,
+        "{counted} ns counted of {charged} charged"
+    );
+    for id in [storm, root] {
+        assert!(host.kill(id));
     }
 }
 

@@ -118,6 +118,8 @@ pub use host::*;
 pub use image::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use inbound::{Inbound, Refusal};
+#[cfg(feature = "control")]
+pub use live::Short;
 use live::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use pace::{frame_waits, read_frames};

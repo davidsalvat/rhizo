@@ -147,6 +147,7 @@ pub(super) fn run_slice(
         match park::unpark(&mut live) {
             // Its tables do not fit: it ends as a fault on memory would.
             park::Unparked::Refused => {
+                live.short = short(&live.frames);
                 give_back(shared, cpu, live, Back::End(Ending::Fault));
                 return;
             }
@@ -350,6 +351,10 @@ pub(super) fn run_slice(
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
                         continue 'thread;
+                    }
+                    if last_try(&mut live, &pt, None, &fault) {
+                        live.clean = flushed_by_kernel_on(cpu);
+                        continue;
                     }
                     let mut services = KernelServices {
                         capture: live.output.as_mut(),
