@@ -3861,6 +3861,10 @@ fn modules_part(p: &ModulesPart) -> Result {
 /// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
+    if std::env::var("P_UP").is_ok() {
+        let kernel = build_kernel(Profile::Release, &["control"])?;
+        return ports::probe_uploads(vmm, accel, &kernel);
+    }
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
     let fail = |why: String| {
         Failure::new("control", "the kernel records each save before it sends it")
