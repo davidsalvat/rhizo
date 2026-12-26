@@ -20,6 +20,12 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(glibc_handlers_behave_as_on_linux),
     ktest_case!(fault_to_handler),
     ktest_case!(a_fault_blocked_or_ignored_ends_the_cell),
+    ktest_case!(a_cell_that_steps_itself_steps_nothing_else),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_step_of_any_entry_ends_its_cell_alone),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_step_stays_with_its_thread_in_copies),
+    ktest_case!(a_loaded_snapshot_brings_no_flag_of_the_kernel),
     ktest_case!(sigpipe_default_ends),
     ktest_case!(sigpipe_ignored),
     ktest_case!(sa_restart_read),
@@ -157,6 +163,128 @@ fn a_fault_blocked_or_ignored_ends_the_cell() {
         assert!(text.starts_with("faulting\n"), "{text}");
         assert!(!text.contains("still here"), "{text}");
     }
+}
+
+/// Hostile: cells that trap after each of their own instructions (x86_64's
+/// `RFLAGS.TF`; on AArch64 they ask for it, in vain) enter the kernel in
+/// every way they can, among cells that do not: no trap comes in the
+/// kernel, and none to another cell, which would end by it; with and
+/// without KPTI, whose entries differ (spec `isolation`).
+fn a_cell_that_steps_itself_steps_nothing_else() {
+    for kpti in [false, true] {
+        crate::arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let ids: Vec<(u32, &str)> = (0..12)
+            // One in three, so that each of 4 CPUs gets both kinds.
+            .map(|i| match i % 3 {
+                0 => (spawn(&mut host, "faults", &[b"step"]), "step ok\n"),
+                _ => {
+                    let id = spawn(&mut host, "registers", &[b"look", b"300"]);
+                    (id, "registers clean\n")
+                }
+            })
+            .collect();
+        host.run(|_| false);
+        for (id, out) in ids {
+            let end = ended(&host, id);
+            assert_eq!(end, (Ending::Exit(0), out.into()), "kpti {kpti}");
+        }
+    }
+}
+
+/// Hostile: cells set `RFLAGS.TF` right before each way into the kernel
+/// there is (`int3`, `int1`, `int 0x80`, `sysenter`, `syscall`), also with
+/// SS loaded in between, and before a plain instruction, without a handler:
+/// each ends, and nothing else does.
+#[cfg(target_arch = "x86_64")]
+fn a_step_of_any_entry_ends_its_cell_alone() {
+    for kpti in [false, true] {
+        crate::arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let look = spawn(&mut host, "registers", &[b"look", b"300"]);
+        let ids: Vec<u32> = (b'0'..=b'9')
+            .map(|k| spawn(&mut host, "faults", &[b"step_entry", &[k]]))
+            .collect();
+        host.run(|_| false);
+        for (k, id) in ids.into_iter().enumerate() {
+            let (ending, out) = ended(&host, id);
+            assert_eq!(ending, Ending::Fault, "entry {k}: {out}");
+            assert!(out.starts_with("stepping\n"), "entry {k}: {out}");
+            assert!(!out.contains("still here"), "entry {k}: {out}");
+        }
+        assert_eq!(ended(&host, look).0, Ending::Exit(0), "kpti {kpti}");
+    }
+}
+
+/// `snapshot` as a file, and where the flags of its thread are in it: the
+/// cell holds a mark in x28 or r15 while they matter (`cells/c/faults.c`).
+/// None if it does not hold it now.
+fn file_and_flags(snapshot: &Snapshot) -> (Vec<u8>, Option<usize>) {
+    let mark = 0x5afe_c0de_51e9_f1a6_u64.to_le_bytes();
+    let register = if cfg!(target_arch = "x86_64") { 14 } else { 28 };
+    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+    // The threads come before the pages: 31 registers, the thread pointer
+    // and the flags.
+    let at = bytes.windows(8).position(|w| w == mark);
+    let at = at.map(|at| at + (31 - register + 1) * 8);
+    (bytes, at)
+}
+
+fn load(host: &mut Host, bytes: Vec<u8>) -> u32 {
+    let crc = crate::arch::mem::crc32c;
+    let snapshot = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+    let resumed = host.resume(snapshot, Resume::Eager, true, true);
+    resumed.expect("memory for the cell")
+}
+
+/// A cell suspended while it steps itself goes on stepping when it comes
+/// back, and so does its fork (`step` looks at the flag after each call).
+#[cfg(target_arch = "x86_64")]
+fn a_step_stays_with_its_thread_in_copies() {
+    let mut host = Host::new();
+    let mut id = spawn(&mut host, "faults", &[b"step"]);
+    let mut copies = Vec::new();
+    while copies.len() < 3 {
+        host.step();
+        let snapshot = host.suspend(id).expect("it still steps");
+        let (bytes, at) = file_and_flags(&snapshot);
+        id = load(&mut host, bytes.clone());
+        if at.is_some_and(|at| bytes[at + 1] & 1 != 0) {
+            copies.extend(host.fork(id, 1).expect("memory for a fork"));
+        }
+    }
+    host.run(|_| false);
+    copies.push(id);
+    for id in copies {
+        let (ending, out) = ended(&host, id);
+        assert_eq!((ending, &*out), (Ending::Exit(0), "step ok\n"));
+    }
+}
+
+/// Hostile: a snapshot whose thread has every flag set runs with those a
+/// cell may set and no other: on x86_64 not `IOPL`, `NT`, `RF`, `VM` nor
+/// `AC`; on AArch64 `NZCV` alone, so at EL0 and without a step.
+fn a_loaded_snapshot_brings_no_flag_of_the_kernel() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "faults", &[b"flags"]);
+    while host.output(id) != Some(b"sleeping\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("it sleeps");
+    let (mut bytes, at) = file_and_flags(&snapshot);
+    let at = at.expect("the mark");
+    bytes[at..at + 8].fill(0xff);
+    let end = bytes.len() - 4;
+    let sum = crate::arch::mem::crc32c(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum.to_le_bytes());
+    let id = load(&mut host, bytes);
+    host.run(|_| false);
+    let want = if cfg!(target_arch = "x86_64") {
+        "flags 0xfd7, stepped\n"
+    } else {
+        "flags 0xf0000000, not stepped\n"
+    };
+    assert_eq!(ended(&host, id), (Ending::Exit(0), want.into()));
 }
 
 /// A write to a pipe without a reader at `SIGPIPE`'s default action ends
