@@ -672,9 +672,14 @@ fn a_cut_call_goes_on_without_its_code() {
 }
 
 /// What a cut call replaced is gone for its thread too, whichever CPU went on
-/// with it (spec `multi-core`, TLB coherence across CPUs).
+/// with it (spec `multi-core`, TLB coherence across CPUs): also without KPTI,
+/// where a flush in the kernel reaches a cell's translations only while its
+/// tables are loaded.
 fn a_cut_call_leaves_no_old_memory() {
-    cut_calls_are_whole(&[b"stale"], false);
+    for kpti in [false, true] {
+        crate::arch::user::set_kpti(kpti);
+        cut_calls_are_whole(&[b"stale"], false);
+    }
 }
 
 /// Runs `torn` with `args` while the host asks for it, until its calls were
