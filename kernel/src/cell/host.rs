@@ -906,8 +906,7 @@ impl Host {
             s.nudged.remove(&live.cell.id);
             s.sched.uncount(live.cell.id);
         });
-        let (finished, tag) = end(live, ending);
-        free_tag(tag);
+        let finished = end(live, ending);
         self.ended(&finished);
         self.finished.push(finished);
         self.settle();

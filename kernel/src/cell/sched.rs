@@ -536,8 +536,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
         s.running -= 1;
         s.on_cpu[cpu] = 0;
-        if let Some((finished, tag)) = ended {
-            free_tag(tag);
+        if let Some(finished) = ended {
             s.ended.push(finished);
         }
         let others = s.idle & !(1 << cpu);
@@ -674,10 +673,10 @@ fn ready_now() -> Ready {
 }
 
 /// Ends `live`: drops the CPU's hold on its address space and FP/SIMD
-/// state, frees its memory, and returns what the host keeps of it and the
-/// tag to free. Then gives the kernel heap's free pages back if enough of
+/// state, frees its memory and its tag, and returns what the host keeps of
+/// it. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
-pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
+pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;
@@ -711,7 +710,8 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
-        (finished, live.tag)
+        free_tag(live.tag);
+        finished
     };
     crate::heap::trim_if_due();
     crate::balloon::report_if_due();
