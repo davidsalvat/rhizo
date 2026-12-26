@@ -16,5 +16,5 @@ reads a cell waiting for a CPU SHALL NOT move it to another one.
 - **THEN** the cell finds the file and ends while the host still works
 
 #### Scenario: A computing cell read at each pass
-- **WHEN** on 4 vCPUs the run's stop condition reads the output of a cell that computes, at each of 100 passes
-- **THEN** CPUs leave their waits fewer than 50 times
+- **WHEN** on 4 vCPUs the run's stop condition reads the output of a cell that computes at each pass, for up to ten times 50 passes
+- **THEN** in one of those times CPUs leave their waits fewer than 25 times: the cell stays on the boot CPU

@@ -454,6 +454,8 @@ fn installs(files: &rhizo_fs::Fs, url: &str) {
         .map(|o| alloc::string::String::from_utf8_lossy(o).into_owned());
     let why = out.is_none().then(|| ended(&host, agent));
     assert_eq!(out.as_deref(), Some("installed 42\ndone\n"), "{why:?}");
+    // Progress: on a slow machine a silent test is taken for a hung one.
+    arch::console::BootConsole.write_bytes(b"installed\n");
     let sibling = look(&mut host);
     host.adopt(sibling, parent, child(rhizo_cap::Egress::None), Actor::Host)
         .expect("placed");

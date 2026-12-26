@@ -287,7 +287,8 @@ fn a_sleeping_cell_wakes_while_the_host_works() {
 /// A stop condition that reads a computing cell at each pass leaves it to
 /// the CPU that runs it (change `hand-over-while-host-works`): given to an
 /// idle CPU each time, it would be interrupted there by the next pass and
-/// hardly run.
+/// hardly run. It may start on another CPU and be interrupted until the boot
+/// CPU has it: then a pass wakes nobody.
 fn a_cell_read_at_each_pass_stays_on_its_cpu() {
     use crate::prof::{self, Count};
     if crate::smp::count() == 1 {
@@ -297,14 +298,20 @@ fn a_cell_read_at_each_pass_stays_on_its_cpu() {
     host.wait_unwatched();
     host.look_every(Some(1_000_000));
     let id = spawn(&mut host, "progress", &[]);
-    let (before, mut passes) = (prof::get(Count::IdleWakeups), 0);
-    host.run(|h| {
-        assert!(h.output(id).is_some(), "it runs for ever");
-        passes += 1;
-        passes == 100
-    });
-    let woken = prof::get(Count::IdleWakeups) - before;
-    assert!(woken < 50, "CPUs woken {woken} times in 100 passes");
+    let mut woken = Vec::new();
+    while woken.len() < 10 && woken.last().is_none_or(|&n| n >= 25) {
+        let (before, mut passes) = (prof::get(Count::IdleWakeups), 0);
+        host.run(|h| {
+            assert!(h.output(id).is_some(), "it runs for ever");
+            passes += 1;
+            passes == 50
+        });
+        woken.push(prof::get(Count::IdleWakeups) - before);
+    }
+    assert!(
+        woken.last().is_some_and(|&n| n < 25),
+        "CPUs woken {woken:?} times in 50 passes each"
+    );
 }
 
 /// Cells that sleep an hour while every CPU idles: a run limited to 50 ms
