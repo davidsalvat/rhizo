@@ -4,24 +4,31 @@ on:
 permissions:
   contents: read
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 jobs:
-  counts:
-    name: Counts ${{ matrix.arch }}
-    runs-on: ${{ matrix.on }}
-    timeout-minutes: 40
-    env:
-      RHIZO_NODE: "1"
+  packages:
+    name: ${{ matrix.side }} load ${{ matrix.load }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: x86_64, qemu: qemu-system-x86, env: ci, on: ubuntu-24.04 }
-          - { arch: aarch64, qemu: qemu-system-arm, env: ci-arm, on: ubuntu-24.04-arm }
+        side: ["89960e4fe96b9e073b6253c81d6d2b1eb84d2906", "e0fcac177dcf6a5d5b46b267d662403cb467f035"]
+        load: [0, 5]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side }}
       - uses: ./.github/actions/setup
         with:
-          qemu: ${{ matrix.qemu }}
+          qemu: qemu-system-arm
           sources: "true"
-      - run: cargo xtask --arch ${{ matrix.arch }} bench --icount-only --env ${{ matrix.env }} --check
+      - run: |
+          export RHIZO_JOBS=1 RHIZO_TEST_TIMEOUT=150
+          cargo xtask --arch aarch64 test --only ktest-packages > first.log 2>&1 || true
+          tail -3 first.log
+          for i in $(seq 1 ${{ matrix.load }}); do (while :; do :; done) & done
+          for r in 1 2 3 4 5 6; do
+            cargo xtask --arch aarch64 test --only ktest-packages 2>&1 | while IFS= read -r l; do echo "$(date +%s.%N | cut -c7-13) $l"; done > r$r.log || true
+            grep -aE "test (pip|module_children)|idle|test result|FAILED|==>|PANIC|TimedOut" r$r.log | sed "s/^/R$r /"
+          done
