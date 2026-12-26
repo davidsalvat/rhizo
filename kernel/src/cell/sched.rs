@@ -382,7 +382,7 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
     // Lock order: the host's, then the sockets.
     NET.with(|net| {
         // Input sent to a cell wakes it: it is in its standard input first.
-        deliver_waiting(&mut s.sched, net);
+        deliver_waiting(s, net);
         net.drain_woken(|id| {
             let waited = s.sched.wake(cpu, id, |live| {
                 live.cell.threads.wake_io();
