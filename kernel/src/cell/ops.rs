@@ -101,14 +101,16 @@ impl Host {
     }
 
     /// Creates or replaces file `path` with `data` in live cell `id`'s
-    /// files; returns whether it could (how a host hands a forked cell its
-    /// part, design D3 of `add-agent-workload`).
+    /// files, counted against its memory; returns whether it could (how a
+    /// host hands a forked cell its part, design D3 of
+    /// `add-agent-workload`).
     #[cfg_attr(
         not(any(feature = "ktest", feature = "bench-cell")),
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        self.change_files(id, |l| l.fs.write_file(path, data)) == Some(Ok(()))
+        let adds = |fs: &Fs| Some(fs.write_file_cost(path, data.len()));
+        self.change_counted(id, adds, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 
     /// The contents of file `path` in live cell `id`'s files, as the cell
@@ -120,7 +122,7 @@ impl Host {
                 read: true,
                 ..rhizo_fs::OpenFlags::default()
             };
-            let fd = l.fs.open(None, path, flags, 0)?;
+            let fd = l.fs.unasked(|t| t.open(None, path, flags, 0))?;
             let mut out = Vec::new();
             let mut buf = [0u8; 256];
             let read = loop {

@@ -16,13 +16,16 @@ proposal gives; the pull request shows both results.
 
 ## 2. The host and live views
 
-- [x] 2.1 The host's operations ask, limits wait for a cell's own tables, and a fork's memory is set aside before its copies are made (D3). Verify the host tests `copies_are_asked_for` with the host's operations among the cells', `limits_of_a_copy_wait_for_its_own_tables` and `a_copys_cost_covers_its_handles`, and in-kernel `the_hosts_changes_to_copies_ask_for_memory`, `copies_with_handles_ask_for_their_tables` and `a_child_without_views_asks_for_its_files` on both architectures
+- [x] 2.1 The host's operations ask, limits wait for a cell's own tables, and a fork's memory is set aside before its copies are made (D3). Verify the host tests `copies_are_asked_for` with the host's operations among the cells', `limits_of_a_copy_wait_for_its_own_tables` and `a_copys_cost_covers_its_handles`, and in-kernel `the_hosts_changes_to_copies_ask_for_memory` and `copies_with_handles_ask_for_their_tables` on both architectures
 - [ ] 2.2 A source's own copies (a directory, a block list, a pipe) are counted for it while a copy of it holds the old ones, or left to D7 of `count-inherited-memory`, whichever is in main first. Verify an in-kernel test of a limited source, forked, beside a cell that took every frame it could
-- [ ] 2.3 A live view's tables and directories (D3). Verify a host test with a lock that fails if memory is asked for while it is held, and an in-kernel test of copies that end while a view is shared, on both architectures
+- [x] 2.3 A live view's tables and directories (D3). Verify the host tests `a_kept_volume_is_asked_for` and `calls_on_a_kept_volume_are_refused_and_then_work`, and in-kernel `a_lost_view_is_copied_within_memory`, whose copies end without memory, on both architectures
+- [x] 2.7 A view taken from a cell without the memory for tables of its own (D3): the cell ends, a template is dropped, and the revocation still succeeds. Verify in-kernel `a_view_is_taken_from_cells_without_memory` and `a_view_is_taken_from_a_template_without_memory` on both architectures
 - [x] 2.5 Names not counted yet survive a resume in place: `Fs::uncounted` and `Fs::set_uncounted`. Verify the host test `restored_names_stay_uncounted`; `count-inherited-memory` calls them
-- [ ] 2.6 A fork by the host whose copies inherit no view asks for the files made anew for them, or they share the source's blocks (D3). Verify an in-kernel test of such a fork without memory for them
+- [x] 2.6 Copies that inherit no view share the source's files (D3). Verify the host test `copies_that_leave_their_views`, and in-kernel `copies_past_the_grants_share_the_files` and `a_child_without_views_shares_its_files`, with less memory left than the files take, on both architectures
 - [ ] 2.4 The slot of each block in a file's list counts for the cell (D2). Verify a host test that what a cell counts covers its lists' capacity, and `cargo xtask bench --icount-only`
+
+- [ ] 2.8 A file the host writes into a cell counts against the cell's memory (D3). Verify the host test `copies_are_asked_for`, which compares what a write adds with what it said, and in-kernel `what_the_host_writes_into_files_counts` on both architectures
 
 ## 3. Cheaper copies
 
-- [ ] 3.1 Names shared by a directory's copies (D4). Verify the figures of D4, and `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold
+- [x] 3.1 Names shared by a directory's copies (D4). Verify the figures of D4, and `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold

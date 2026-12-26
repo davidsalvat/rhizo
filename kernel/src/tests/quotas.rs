@@ -31,7 +31,53 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
     ktest_case!(groups_stop_at_the_low_mark),
+    ktest_case!(what_the_host_writes_into_files_counts),
 ];
+
+/// Spec `isolation`, "Files the host writes": they count against the cell's
+/// memory as the cell's own do, a file written over gives back what it held,
+/// and one that does not fit changes and counts nothing, for want of the
+/// cell's limit or of the machine's memory.
+fn what_the_host_writes_into_files_counts() {
+    const BLOCKS: u64 = 10;
+    let data = |blocks: u64| alloc::vec![7; (blocks * FRAME_SIZE) as usize];
+    let mut host = Host::new();
+    let limited = spawn(&mut host, "idle", &[]);
+    let open = spawn(&mut host, "idle", &[]);
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let used = |host: &mut Host, id| host.charged_frames(id).expect("live");
+    let memory = (used(&mut host, limited) + 2 * BLOCKS) * FRAME_SIZE;
+    let quota = Quota {
+        memory,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(limited, quota));
+    for id in [limited, open] {
+        let before = used(&mut host, id);
+        // Two names, in at most a frame more than the data.
+        let holds = |host: &mut Host, blocks| {
+            let more = used(host, id) - before;
+            assert!((blocks..=blocks + 1).contains(&more), "{more} for {blocks}");
+        };
+        assert!(host.write_file(id, b"/made/file", &data(BLOCKS)));
+        holds(&mut host, BLOCKS);
+        assert!(host.write_file(id, b"/made/file", &data(BLOCKS + BLOCKS / 2)));
+        holds(&mut host, BLOCKS + BLOCKS / 2);
+        assert!(host.write_file(id, b"/made/file", b"short"));
+        holds(&mut host, 1);
+        let refused = match id == limited {
+            true => !host.write_file(id, b"/made/file", &data(4 * BLOCKS)),
+            false => super::collusion::with_spare(64 << 10, || {
+                !host.write_file(id, b"/made/file", &data(4 * BLOCKS))
+            }),
+        };
+        assert!(refused, "four times as much");
+        holds(&mut host, 1);
+        let left = host.read_file(id, b"/made/file").expect("live");
+        assert_eq!(left.as_deref(), Ok(&b"short"[..]));
+        assert!(host.kill(id));
+    }
+}
 
 /// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
 /// what its tables hold through splits, copies and promotions, and
