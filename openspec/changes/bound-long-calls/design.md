@@ -229,6 +229,9 @@ These return no count, so a program must not see that they were cut.
   held goes in the same turn as its new pages come. Today all goes first.
   Another thread that reads the range meanwhile without a lock can see new
   memory in one part and old memory in a later one.
+  And a part has no use of the memory that later parts give back: near the
+  cell's limit, a file mapped over a range that is empty at its start and
+  full at its end can find no memory where today it does.
 - **A part done is not done again** while the cell stays in memory.
 - **Ranges change** at the end of `munmap` and of an `mprotect` that makes
   write-or-execute pages, and at the start of `mmap` and of any other
@@ -292,9 +295,9 @@ already, and at each turn of a cell. It comes with the memory calls
   and counts against its memory until it is freed. A suspend frees it
   first: 4 ms at most.
 - **Pages still in the snapshot.** `munmap` looks at every one of them on
-  each call, whatever its length. It is made to look only at those of its
-  range, if they are sorted by address. If not, the pass is cut as above;
-  task 2.2 finds out.
+  each call, whatever its length. They are sorted by address, so it looks
+  only at those of its range (task 2.1). In a cell with a memory limit it
+  still counts all that are left, to know what they will take: task 2.2.
 
 ## D6. A descriptor closed or replaced under a call
 

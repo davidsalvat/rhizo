@@ -39,8 +39,9 @@ Each task is one pull request. No metric may get worse; `syscall`,
   another maps, and `MAP_FIXED` over memory another thread reads, while the
   host asks for the cell and saves it; code that maps other code over itself; a loaded count before `mprotect` skips
   no check for write-and-execute pages.
-- [ ] 2.2 `munmap` looks only at its own pages still in the snapshot (D5).
-  Verify: counted before and after with 33,240 pages pending.
+- [ ] 2.2 `munmap` in a cell with a memory limit counts only its own pages
+  still in the snapshot (D5). Verify: counted before and after with 33,240
+  pages pending.
 
 ## 3. Files
 

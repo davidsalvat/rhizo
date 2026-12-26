@@ -1304,20 +1304,24 @@ impl Snapshot {
         self.u32_at(16)
     }
 
-    /// Whether a page record is at address `virt` (records are sorted by
-    /// address).
-    fn has_page(&self, virt: u64) -> bool {
-        let at = |i: usize| u64_at(&self.bytes, self.records() + i * RECORD);
+    /// Index of the first page record at address `virt` or past it (records
+    /// are sorted by address).
+    pub fn first_from(&self, virt: u64) -> usize {
         let (mut lo, mut hi) = (0, self.page_count());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match at(mid).cmp(&virt) {
-                core::cmp::Ordering::Equal => return true,
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
+            match u64_at(&self.bytes, self.records() + mid * RECORD) < virt {
+                true => lo = mid + 1,
+                false => hi = mid,
             }
         }
-        false
+        lo
+    }
+
+    /// Whether a page record is at address `virt`.
+    fn has_page(&self, virt: u64) -> bool {
+        let i = self.first_from(virt);
+        i < self.page_count() && self.page(i).virt == virt
     }
 
     fn thread_count(&self) -> usize {
