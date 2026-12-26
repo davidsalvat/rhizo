@@ -72,5 +72,9 @@ A CPU that runs a thread of a cell with several counts from when it took the
 cell, too, as it leaves the gang. A cell whose first new thread turns its slice
 into a gang (`Back::Share`) is not counted before that, so nothing may skip the
 count: `start_gang` has one way out, `run_gang`, and that has one too, which
-counts the slice whether or not it ran a thread. Work that grows with the number of threads is counted by
-`add-signals` (its requirement on timers no thread runs for).
+counts the slice whether or not it ran a thread.
+
+`add-signals` counts what filing a cell with several threads looks at against
+its quota, with its next slice. That work comes after the quota read the end of
+the slice, so the end moves: read again after the looks, for the quota and the
+shares alike.

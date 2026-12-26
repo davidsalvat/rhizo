@@ -149,7 +149,12 @@ pub(super) fn run_slice(
         return;
     }
     if !live.cell.threads.next(now) {
-        give_back(shared, cpu, live, Back::File); // nothing due yet after all
+        // Nothing due yet after all.
+        let back = match live.cell.quota.cpu_ns {
+            u64::MAX => Back::File,
+            _ => check_cpu_quota(&mut live, cpu, Back::File),
+        };
+        give_back(shared, cpu, live, back);
         return;
     }
     live.cpus |= 1 << cpu;

@@ -112,7 +112,7 @@ pub(super) fn volumes() -> Option<[u64; 3]> {
     grant(&mut host, &names[0], busy, true);
     run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
     crate::disk::hold_answers(true);
-    run_until(&mut host, |h| h.waits(busy) && !h.asleep(busy));
+    run_until(&mut host, |h| h.waits_on_disk(busy));
     let t0 = bench_clock();
     for _ in 0..POLLS {
         host.poll_disk(now_ns());

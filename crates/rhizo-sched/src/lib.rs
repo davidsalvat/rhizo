@@ -623,6 +623,16 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             self.compact();
         }
         let at = self.sleeping.partition_point(|e| e.0 <= wake_at);
+        // A hole right before its place, as an entry taken out and put back
+        // at once leaves: it fills it, behind every sleeper that wakes at
+        // that time, with nothing to shift.
+        if let Some(e) = at.checked_sub(1).and_then(|i| self.sleeping.get_mut(i))
+            && e.3.is_none()
+        {
+            (e.0, e.2, e.3) = (wake_at, key, Some(entry));
+            self.holes -= 1;
+            return self.hints.set(key, wake_at, e.1);
+        }
         let order = self.order;
         self.sleeping.insert(at, (wake_at, order, key, Some(entry)));
         self.order = order + 1;
@@ -884,6 +894,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// How many times an entry joined a queue: between two reads, how many
+    /// did.
+    pub fn arrivals(&self) -> u64 {
+        self.arrivals
     }
 
     /// Number of runnable entries, in every queue.
@@ -1982,24 +1998,38 @@ mod tests {
         /// Sleepers removed in any order, from the middle too, leave the
         /// others in their order: they wake by time, equal times in the
         /// order they went to sleep, and the count and the next wake agree
-        /// throughout (design D3 of `tree-in-parts`).
+        /// throughout (design D3 of `tree-in-parts`). Some are put back at
+        /// once at their time, as a cell taken out and put back is: each
+        /// then wakes behind the others of its time, as a sleeper that
+        /// came last. Checked against a plain sorted list.
         #[test]
         fn removed_sleepers_leave_the_others_in_order(
             wakes in proptest::collection::vec(0u64..8, 1..300),
-            gone in proptest::collection::vec(any::<prop::sample::Index>(), 0..300),
+            gone in proptest::collection::vec((any::<prop::sample::Index>(), any::<bool>()), 0..300),
             later in proptest::collection::vec(0u64..8, 0..20),
         ) {
             let mut s = Scheduler::new(1);
             for (id, &t) in wakes.iter().enumerate() {
                 s.sleep(id as u32, t);
             }
-            let mut model: Vec<(u64, usize)> = wakes.iter().copied().zip(0..).collect();
-            for g in gone {
+            // (wake time, when it went to sleep, id), in waking order.
+            let mut model: Vec<(u64, usize, usize)> =
+                wakes.iter().enumerate().map(|(id, &t)| (t, id, id)).collect();
+            model.sort();
+            let mut slept = wakes.len();
+            for (g, back) in gone {
                 if model.is_empty() {
                     break;
                 }
-                let (t, id) = model.remove(g.index(model.len()));
+                let (t, _, id) = model.remove(g.index(model.len()));
                 prop_assert_eq!(s.remove(id as u32), Some((id as u32, Some(t))));
+                if back {
+                    s.sleep(id as u32, t);
+                    let at = model.partition_point(|e| e.0 <= t);
+                    model.insert(at, (t, slept, id));
+                    slept += 1;
+                    prop_assert_eq!(s.find(id as u32), Some(&(id as u32)));
+                }
                 prop_assert_eq!(s.len(), model.len());
                 prop_assert_eq!(s.next_wake(), model.iter().map(|e| e.0).min());
             }
@@ -2007,7 +2037,8 @@ mod tests {
             for (i, &t) in later.iter().enumerate() {
                 let id = wakes.len() + i;
                 s.sleep(id as u32, t);
-                model.push((t, id));
+                model.push((t, slept, id));
+                slept += 1;
             }
             model.sort();
             let mut woke = Vec::new();
@@ -2016,9 +2047,9 @@ mod tests {
                     woke.push((now, id as usize));
                 }
             }
-            let want: Vec<usize> = model.iter().map(|e| e.1).collect();
+            let want: Vec<usize> = model.iter().map(|e| e.2).collect();
             prop_assert_eq!(woke.iter().map(|e| e.1).collect::<Vec<_>>(), want);
-            prop_assert!(woke.iter().all(|&(now, id)| model.iter().any(|e| e.1 == id && e.0 == now)));
+            prop_assert!(woke.iter().all(|&(now, id)| model.iter().any(|e| e.2 == id && e.0 == now)));
             prop_assert!(s.is_empty());
         }
 
