@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod devices;
 mod exec;
 mod files;
 mod packets;
@@ -150,6 +151,8 @@ enum Sys {
     Rename,
     Getcwd,
     Chdir,
+    Fchdir,
+    Utimensat,
     Ftruncate,
     Fsync,
     Dup,
@@ -295,6 +298,8 @@ impl Arch {
             (Arch::X86_64, 82) => Rename,
             (Arch::Aarch64, 17) | (Arch::X86_64, 79) => Getcwd,
             (Arch::Aarch64, 49) | (Arch::X86_64, 80) => Chdir,
+            (Arch::Aarch64, 50) | (Arch::X86_64, 81) => Fchdir,
+            (Arch::Aarch64, 88) | (Arch::X86_64, 280) => Utimensat,
             (Arch::Aarch64, 46) | (Arch::X86_64, 77) => Ftruncate,
             // fsync, fdatasync
             (Arch::Aarch64, 82 | 83) | (Arch::X86_64, 74 | 75) => Fsync,
@@ -983,6 +988,8 @@ const BLOCK: i64 = i64::MIN;
 const VOLUME: i64 = BLOCK + 1;
 /// As [`BLOCK`], with the thread's [`Wait::Commit`] already set.
 const COMMIT: i64 = BLOCK + 2;
+/// As [`BLOCK`]: a read of a device, which [`Abi::read_device`] makes.
+const DEVICE: i64 = BLOCK + 3;
 /// Bytes copied per step when moving data between a cell and the kernel.
 const CHUNK: usize = 256;
 const MAP_PRIVATE: u64 = 0x02;
@@ -1155,6 +1162,7 @@ impl Abi {
                 | Sys::Renameat2
                 | Sys::Rename
                 | Sys::Chdir
+                | Sys::Fchdir
                 | Sys::Ftruncate
                 | Sys::Dup
                 | Sys::Dup2
@@ -1306,7 +1314,7 @@ impl Abi {
             Some(Sys::SchedGetscheduler) => sched_policy(cell, cx, a[0], None),
             // Declined on purpose, as `rseq`: libuv falls back to `epoll`.
             Some(Sys::IoUringSetup) => -ENOSYS,
-            Some(Sys::Getrandom) => return self.getrandom(cell, cx, a[0], a[1]),
+            Some(Sys::Getrandom) => return self.fill_all(cell, cx, true, a[0], a[1]),
             Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
             Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
@@ -1411,6 +1419,8 @@ impl Abi {
             Some(Sys::Rename) => files::renameat(cx, [AT_FDCWD, a[0], AT_FDCWD, a[1], 0, 0], 0),
             Some(Sys::Getcwd) => files::getcwd(cx, a[0], a[1]),
             Some(Sys::Chdir) => files::chdir(cx, a[0]),
+            Some(Sys::Fchdir) => (cx.fs.fchdir(a[0] as u32)).map_or_else(files::err, |()| 0),
+            Some(Sys::Utimensat) => files::utimensat(cx, a),
             Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
             Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
@@ -1501,6 +1511,9 @@ impl Abi {
         // One comparison with a number the instruction holds: no Linux result
         // is that low.
         if result <= -4096 {
+            if result == DEVICE {
+                return self.read_device(cell, cx, a);
+            }
             if result != BLOCK {
                 let outcome = self.wait_for_disk(cell, result);
                 cx.services.disk_wanted(cx.fs);
@@ -1566,10 +1579,17 @@ impl Abi {
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
             let (nr, a) = self.arch.call_in(&t.regs);
-            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, gone)) {
+            let Some(sys) = self.arch.decode(nr).filter(|sys| sys.uses(a, gone)) else {
                 continue;
-            }
+            };
             match &mut t.wait {
+                // Between two pieces of a read of a device: it gave these.
+                Wait::Ready
+                    if t.done & Thread::CUT != 0 && matches!(sys, Sys::Read | Sys::Pread) =>
+                {
+                    t.done = devices::given(t.done) as u32;
+                    t.wait = Wait::Closed;
+                }
                 Wait::Again | Wait::Answered | Wait::Io { .. } | Wait::Volume => {
                     t.wait = Wait::Closed;
                 }
@@ -1580,45 +1600,6 @@ impl Abi {
                 _ => {}
             }
         }
-    }
-
-    /// `getrandom(buf, len, flags)`: fills all of it, giving up the CPU
-    /// between two pieces when it is wanted. The other threads of the cell go
-    /// on meanwhile (design D4 of `bound-long-calls`).
-    #[inline(never)]
-    fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-        &mut self,
-        cell: &mut Cell,
-        cx: &mut Context<'_, F, M, T, A, S>,
-        addr: u64,
-        len: u64,
-    ) -> Outcome {
-        const PIECE: u64 = 16 * 1024;
-        let was_cut = cell.threads.current().done & Thread::CUT != 0;
-        if was_cut {
-            self.own_cuts(cell);
-        }
-        let mut done = parts_done(cell).unwrap_or(0) * PIECE;
-        let result = 'call: loop {
-            let end = len.min(done + PIECE);
-            while done < end {
-                let n = (end - done).min(CHUNK as u64) as usize;
-                let mut buf = [0u8; CHUNK];
-                cx.services.random(&mut buf[..n]);
-                if cx.write(addr.wrapping_add(done), &buf[..n]).is_err() {
-                    break 'call if done == 0 { -EFAULT } else { done as i64 };
-                }
-                done += n as u64;
-            }
-            if done >= len {
-                break done as i64;
-            }
-            if cx.services.wanted(cell.id) {
-                self.own_cuts(cell);
-                return cut(cell, self.arch, done / PIECE);
-            }
-        };
-        end_call(cell, result, was_cut)
     }
 
     /// Readies `cell`, one of whose threads was cut in the middle of a memory
@@ -1816,7 +1797,13 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         let base = base.wrapping_add(skipped);
         let len = (len - skipped).min(files::MAX_COUNT.saturating_sub(total as u64));
         let n = if read {
-            files::read(cx, thread, fd, base, len, None)
+            match files::read(cx, thread, fd, base, len, None) {
+                // Ends short, never to be gone on with: a copy would share
+                // the random bytes given.
+                DEVICE if total >= devices::PIECE as i64 && cx.services.wanted(cell) => break,
+                DEVICE => devices::read_some(cx, cell, fd, base, len),
+                n => n,
+            }
         } else {
             files::write_entry(cx, thread, cell, fd, base, len)
         };
@@ -1976,7 +1963,11 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
 ) -> Turn {
     const MAP_SHARED: u64 = 0x01;
     let (hint, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4], a[5]);
-    let anonymous = flags & MAP_ANONYMOUS != 0;
+    // A private mapping of `/dev/zero` is anonymous memory.
+    let anonymous = flags & MAP_ANONYMOUS != 0
+        || flags & MAP_SHARED == 0
+            && cx.fs.kind(fd as u32) == Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero))
+            && cx.fs.status_flags(fd as u32).is_ok_and(|f| f & 3 != 1);
     if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE == 0 && !anonymous {
         return Turn::Done(-ENODEV); // shared file mappings are not supported
     }
@@ -2002,7 +1993,10 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
         match (cx.fs.kind(fd as u32), cx.fs.status_flags(fd as u32)) {
             (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return Turn::Done(-EBADF),
             (Ok(rhizo_fs::Kind::File), Ok(f)) if f & 3 != 1 => {}
-            (Ok(rhizo_fs::Kind::File), _) => return Turn::Done(-EACCES), // write-only
+            (Ok(rhizo_fs::Kind::File), _)
+            | (Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero)), _) => {
+                return Turn::Done(-EACCES); // write-only
+            }
             _ => return Turn::Done(-ENODEV),
         }
         match cx.fs.file(fd as u32) {
