@@ -19,20 +19,28 @@ jobs:
       - name: Run
         run: |
           mkdir -p k
-          for v in files main; do
+          for v in files; do
             git checkout -q HEAD -- kernel xtask
             F="kernel/src/cell/handles.rs kernel/src/cell/sched.rs kernel/src/cell/volumes.rs"
             [ $v = files ] && git checkout -q 3ec85fc -- $F
             [ $v = bench-only ] && git checkout -q 3ec85fc -- kernel/src/cell/bench.rs kernel/src/cell/bench
             [ $v = main ] && git checkout -q 3ec85fc -- kernel xtask
+            sed -i 's|let out = vmm::run(vmm, guest, opts)?;|let out = vmm::run(vmm, guest, opts)?; eprintln!("RAWRUN {guest:?}"); for l in out.output.lines().filter(\|l\| l.contains("rhizo-net") \|\| l.contains("rhizo-chan") \|\| l.contains("rhizo-crowd")) { eprintln!("RAW {l}"); }|' xtask/src/profile.rs
+            sed -i 's|    let mut cmd = Command::new(arch::current().qemu());|&|' xtask/src/vmm.rs
+            (while sleep 1; do ps -eo args | grep "^qemu-system" ; done > ps.txt) & P=$!
             cargo xtask --arch aarch64 bench --icount-only > log.txt 2>&1 || tail -20 log.txt
-            grep "icount " log.txt | awk '{print $1,$2}' | sort -u > k/$v.counts
-            grep "channel_rtt\|loopback_rtt\|crowded_kill" k/$v.counts | sed "s/^/COUNT $v /"
+            kill $P; git checkout -q -- xtask
+            grep "RAW\|^error" log.txt | cut -c1-400 | sed "s/^/OUT $v /"; sort ps.txt | uniq -c | cut -c1-900 | sed "s/^/PS /"
+            grep "channel_rtt\|loopback_rtt\|crowded_kill" log.txt | sed "s/^/COUNT $v /"
             RHIZO_CELLS_DIR=$PWD/target/cells/aarch64-unknown-none-softfloat/release cargo build -q --release -p rhizo-kernel --target aarch64-unknown-none-softfloat --features bench-cell
+            K=target/aarch64-unknown-none-softfloat/release/rhizo-kernel; objcopy -O binary $K k.img; ls -la k.img ${K}*
+            truncate -s 256M d.img
+            timeout 60 qemu-system-aarch64 -M virt,gic-version=3 -machine mem-merge=off -cpu max -m 256M -nodefaults -no-user-config -smp 1 -display none -no-reboot -accel tcg -icount shift=0,sleep=off -semihosting -serial stdio -drive file=d.img,if=none,id=d0,format=raw,cache=writeback -device virtio-blk-device,drive=d0 -global virtio-mmio.force-legacy=false -kernel k.img -append "console=serial exit=semihosting leave-free" > man.txt < /dev/null || true
+            grep -a "rhizo-net\|rhizo-chan" man.txt | sed "s/^/MAN $v /"
             ls -la target/aarch64-unknown-none-softfloat/release/rhizo-kernel*
             cp target/aarch64-unknown-none-softfloat/release/rhizo-kernel k/$v
           done
-          for v in files; do echo "== main against $v"; python3 measure/sym.py k/main k/$v | grep -v "assert_failed\|OUTLINED\|cell::bench" | sed "s/^/SYM /"; done
+          for v in; do echo "== main against $v"; python3 measure/sym.py k/main k/$v | grep -v "assert_failed\|OUTLINED\|cell::bench" | sed "s/^/SYM /"; done
       - uses: actions/upload-artifact@v4
         with:
           name: kernels
