@@ -665,7 +665,7 @@ impl Cursor {
                         ino: node,
                         name,
                     });
-                    last = Some(name.clone());
+                    last = Some(name.to_vec());
                 }
                 self.name = last.unwrap_or_default();
                 !self.name.is_empty()
@@ -967,7 +967,7 @@ impl Tables {
                     return None;
                 };
                 let same = d.made[*dir as usize] == *made;
-                let ino = *entries.get(name).filter(|_| same)?;
+                let ino = *entries.get(&name[..]).filter(|_| same)?;
                 Some(d.id_of(ino))
             })
             .collect();
