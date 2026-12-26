@@ -46,6 +46,7 @@ fn scope() -> Scope {
         vmm: Vmm::QemuMicrovm,
         log: None,
         dir: std::env::temp_dir(),
+        free: |_| Ok(1 << 40),
         memory: 4 << 20,
         slots: Arc::default(),
     }
@@ -571,6 +572,42 @@ fn a_transfer_larger_than_the_vm_is_refused() {
     rig.ends();
 }
 
+/// Transfers leave room for the audit log beside their files: one that
+/// finds too little is refused before a byte, and one that comes to it ends
+/// there.
+#[test]
+fn transfers_leave_room_for_the_audit_log() {
+    let mut full = with(Scope {
+        free: |_| Ok(transfer::MARGIN),
+        ..scope()
+    });
+    let (mut from, mut into) = std::io::pipe().unwrap();
+    into.write_all(b"kept").unwrap();
+    full.pass(&load(4).encode(1), &from);
+    let why = failed(&full.answer());
+    assert!(why.contains("256 MiB would be left free"), "{why}");
+    from.read_exact(&mut [0; 4]).expect("nothing was read");
+    full.pass(&save(nowhere()).encode(2), &into);
+    let why = failed(&full.answer());
+    assert!(why.contains("no room on the host"), "{why}");
+
+    // Room for 2 MiB, which its own file uses.
+    let mut fills = with(Scope {
+        free: |own| Ok(transfer::MARGIN + (2 << 20) - own.metadata()?.len()),
+        ..scope()
+    });
+    fills.pass(&load(3 << 20).encode(1), &from);
+    drop(from);
+    let sent = into.write_all(&vec![0; 3 << 20]);
+    assert!(sent.is_err(), "the relay took it all");
+    let why = failed(&fills.answer());
+    assert!(why.contains("256 MiB would be left free"), "{why}");
+    fills.ends();
+
+    let here = std::fs::File::open(std::env::temp_dir()).unwrap();
+    assert!(transfer::free(&here).unwrap() > 0);
+}
+
 /// A host's disk that takes no more fails the transfer that needed it, and
 /// no other. In a process of its own, whose files are 1 MiB at most.
 #[test]
@@ -715,6 +752,7 @@ fn a_transfer_leaves_no_thread_or_descriptor() {
         ("full pipe", a_full_pipe_holds_no_transfer),
         ("slow save", a_slow_descriptor_holds_no_kernel_in_a_save),
         ("too large", a_transfer_larger_than_the_vm_is_refused),
+        ("no room", transfers_leave_room_for_the_audit_log),
         ("short", a_descriptor_that_ends_early_is_an_error_of_its_own),
         ("wrong kind", a_descriptor_of_the_wrong_kind_is_refused),
         ("too many", a_fifth_transfer_at_once_is_refused),

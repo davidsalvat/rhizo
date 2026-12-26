@@ -9,6 +9,7 @@ use super::{Client, Scope, lock, refusal};
 use crate::audit;
 use rhizo_control::audit::Kind;
 use rhizo_control::{Error, Frame, Host, Message, Request, encode_frame_as};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::net::TcpStream;
@@ -31,6 +32,13 @@ const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// Bytes copied at a time.
 const CHUNK: usize = 64 << 10;
+
+/// What transfers leave free where the relay's files are, for the audit log
+/// beside them: four of its files, which are 64 MiB each.
+pub const MARGIN: u64 = 256 << 20;
+
+/// Bytes the relay writes between two looks at what is free.
+const STRETCH: u64 = 1 << 20;
 
 /// What a request transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +123,8 @@ pub(super) fn start(
     }
     let file = usable(passed, load).map_err(|why| (Error::Invalid, why))?;
     let at = |e: io::Error| (Error::Failed, format!("cannot start the transfer: {e}"));
-    let own = own_file(&of.dir).map_err(at)?;
+    let own = Own::new(&of.dir, of.free).map_err(at)?;
+    own.room().map_err(|e| no_room(&e))?;
     let (signal, ended) = UnixStream::pair().map_err(at)?;
     let reply = Arc::default();
     let running = Running {
@@ -176,19 +185,82 @@ pub(super) fn start(
 type Failed = (Error, String);
 
 /// A file of the relay's for a transfer's bytes, that no path names: in the
-/// state directory, which its user alone reaches.
-fn own_file(dir: &Path) -> io::Result<File> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("transfer-{}-{n}", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    std::fs::remove_file(&path)?;
-    Ok(file)
+/// state directory, which its user alone reaches. It takes no byte that
+/// would leave less than [`MARGIN`] free there.
+struct Own {
+    file: File,
+    free: fn(&File) -> io::Result<u64>,
+    /// Bytes it takes before the next look at what is free.
+    left: Cell<u64>,
+}
+
+impl Own {
+    fn new(dir: &Path, free: fn(&File) -> io::Result<u64>) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("transfer-{}-{n}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(Self {
+            file,
+            free,
+            left: Cell::new(0),
+        })
+    }
+
+    /// Whether it may take [`STRETCH`] bytes more.
+    fn room(&self) -> io::Result<()> {
+        if (self.free)(&self.file)? < MARGIN + STRETCH {
+            let why = format!("less than {} MiB would be left free", MARGIN >> 20);
+            return Err(io::Error::new(ErrorKind::StorageFull, why));
+        }
+        Ok(())
+    }
+}
+
+impl AsRawFd for Own {
+    fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
+impl Read for &Own {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.file).read(buf)
+    }
+}
+
+impl Write for &Own {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.left.get() == 0 {
+            self.room()?;
+            self.left.set(STRETCH);
+        }
+        let most = buf.len().min(self.left.get() as usize);
+        let n = (&self.file).write(&buf[..most])?;
+        self.left.set(self.left.get() - n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes a process without privileges may still write where `file` is.
+pub(super) fn free(file: &File) -> io::Result<u64> {
+    // SAFETY: a `statvfs` of zeros is a valid one.
+    let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open, and the call writes `found` alone.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut found) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(found.f_bavail.saturating_mul(found.f_frsize))
 }
 
 /// The kernel's record of a save still to be asked for (design D7 of
@@ -378,8 +450,7 @@ struct Moving {
     reply: Arc<Mutex<Option<Frame>>>,
     /// The client's descriptor.
     file: File,
-    /// The relay's own file ([`own_file`]).
-    own: File,
+    own: Own,
 }
 
 /// The relay's own file took no more.
@@ -406,7 +477,7 @@ impl Moving {
             Err(Stop::Read(e, n)) => return failed(format!("the descriptor: {e} after {n} bytes")),
             Err(Stop::Write(e)) => return Err(no_room(&e)),
         }
-        self.own.rewind().map_err(|e| no_room(&e))?;
+        self.own.file.rewind().map_err(|e| no_room(&e))?;
         let listener = Transfer::new(vmm).map_err(|why| (Error::Failed, why))?;
         ask(listener.host)?;
         if let Some(kernel) = self.watched.connection(&listener) {
@@ -451,7 +522,7 @@ impl Moving {
         if !matches!(Message::decode(&reply), Ok(Message::Done { .. })) {
             return Ok(Some(reply));
         }
-        self.own.rewind().map_err(|e| no_room(&e))?;
+        self.own.file.rewind().map_err(|e| no_room(&e))?;
         self.watched.ended = None; // the kernel's part is over
         match self.watched.copy(&self.own, &self.file, u64::MAX) {
             Ok(_) => Ok(Some(reply)),

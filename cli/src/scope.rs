@@ -93,6 +93,8 @@ struct Scope {
     /// Where the bytes of a transfer are kept on their way: a directory
     /// its user alone reaches.
     dir: PathBuf,
+    /// The bytes free where a file is ([`transfer::free`]).
+    free: fn(&std::fs::File) -> std::io::Result<u64>,
     /// The VM's memory in bytes: no transfer is larger.
     memory: u64,
     /// The transfers under way.
@@ -113,6 +115,7 @@ pub fn serve(dir: &Dir, root: u32, save: bool, socket: &Path) -> Result<(), Stri
         vmm: Vmm::parse(&info.vmm)?,
         log: Some(crate::audit::dir(&dir.0)),
         dir: dir.0.clone(),
+        free: transfer::free,
         memory: u64::from(info.memory_mib) << 20,
         slots: Arc::default(),
     });

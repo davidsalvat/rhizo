@@ -34,6 +34,15 @@ request.
 - **WHEN** the host's disk takes no more bytes during a scoped `load` or `save`
 - **THEN** that request fails and says so, its client gets no byte, and a smaller transfer after it succeeds
 
+### Requirement: Scoped transfers leave room for the audit log
+Scoped transfers SHALL leave at least 256 MiB free on the file system of the
+state directory, where the audit log is, but for the MiB each is at. One that
+would leave less SHALL fail with that reason.
+
+#### Scenario: Room for the audit log
+- **WHEN** a scoped client's transfer comes to where less than 256 MiB would be left free beside the audit log
+- **THEN** it fails and says so, its client gets no byte, and its file is gone; and one that starts then is refused before a byte is read
+
 ## MODIFIED Requirements
 
 ### Requirement: Scoped transfers end
