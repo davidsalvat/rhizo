@@ -100,6 +100,9 @@ pub struct BootOptions {
     pub accel: Option<([u8; 4], u16)>,
     /// The share of the in-kernel tests to run (`shard=I/N`): `(I, N)`.
     pub shard: Option<(u16, u16)>,
+    /// Clear the CPU's buffers although it does not show that it can
+    /// (`clear-buffers`, change `contain-speculation`).
+    pub clear_buffers: bool,
     /// Cells without a memory limit leave memory free (`leave-free`, change
     /// `finite-default-limits`).
     pub leave_free: bool,
@@ -120,6 +123,7 @@ impl Default for BootOptions {
             llm: None,
             accel: None,
             shard: None,
+            clear_buffers: false,
             leave_free: false,
         }
     }
@@ -216,6 +220,7 @@ impl BootOptions {
                 b"exit=ch-acpi" => options.exit = ExitKind::CloudHypervisorAcpi,
                 b"exit=psci" => options.exit = ExitKind::Psci,
                 b"exit=semihosting" => options.exit = ExitKind::Semihosting,
+                b"clear-buffers" => options.clear_buffers = true,
                 b"bench=laptop" => options.bench = Some(Workload::Laptop),
                 b"bench=server" => options.bench = Some(Workload::Server),
                 b"bench=compare" => options.bench = Some(Workload::Compare),
@@ -324,6 +329,8 @@ mod tests {
     #[test]
     fn cpu_limit() {
         assert_eq!(BootOptions::parse(b"smp=4").smp, Some(4));
+        assert!(BootOptions::parse(b"smp=4 clear-buffers").clear_buffers);
+        assert!(!BootOptions::parse(b"smp=4 clear-buffers=0").clear_buffers);
         assert_eq!(BootOptions::parse(b"shard=0/3").shard, Some((0, 3)));
         assert_eq!(
             BootOptions::parse(b"shard=2/3 console=e9").shard,

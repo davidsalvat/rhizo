@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use rhizo_cap::{self as cap, Object, Rights};
 use rhizo_control::cell::Approval;
 use rhizo_control::part::{Names, Part};
-use rhizo_control::{GrantInfo, Grantable, Held};
+use rhizo_control::{Bind, GrantInfo, Grantable, Held, rights};
 use rhizo_snapshot::{HandleKind, Handles};
 
 /// A refusal of the grant table, for people.
@@ -43,15 +43,24 @@ fn grant_error(e: cap::Error) -> (Error, String) {
     (error, String::from(why))
 }
 
+/// The rights a loaded cell's snapshot `recorded` for its cell handle
+/// `label`, if it has one.
+fn asked(recorded: &Handles, label: &[u8]) -> Option<u16> {
+    let mut cells = recorded
+        .handles
+        .iter()
+        .filter(|h| h.kind == HandleKind::Cell);
+    let handle = cells.find(|h| h.label.as_bytes() == label)?;
+    Some(handle.rights.bits())
+}
+
 /// Checks the bindings of a loaded cell against the cell handles its
-/// snapshot `recorded`: each label names one, at most once.
-pub(super) fn recorded(recorded: &Handles, bind: &[(Vec<u8>, u32)]) -> Result<(), (Error, String)> {
-    for (i, (label, _)) in bind.iter().enumerate() {
-        let named = recorded
-            .handles
-            .iter()
-            .any(|h| h.kind == HandleKind::Cell && h.label.as_bytes() == label.as_slice());
-        if !named {
+/// snapshot `recorded`: each label names one, at most once, that recorded
+/// some of the rights stated (design D2 of `bind-states-the-rights`).
+pub(super) fn recorded(recorded: &Handles, bind: &[Bind]) -> Result<(), (Error, String)> {
+    for (i, b) in bind.iter().enumerate() {
+        let label = &b.label;
+        let Some(asked) = asked(recorded, label) else {
             return Err((
                 Error::Invalid,
                 format!(
@@ -59,11 +68,23 @@ pub(super) fn recorded(recorded: &Handles, bind: &[(Vec<u8>, u32)]) -> Result<()
                     String::from_utf8_lossy(label)
                 ),
             ));
-        }
-        if bind[..i].iter().any(|(l, _)| l == label) {
+        };
+        if bind[..i].iter().any(|b| b.label == *label) {
             return Err((
                 Error::Invalid,
                 format!("`{}` bound twice", String::from_utf8_lossy(label)),
+            ));
+        }
+        if asked & b.rights == 0 {
+            return Err((
+                Error::Invalid,
+                format!(
+                    "binding `{}` to cell {}: the file asks for {}, and {} was given",
+                    String::from_utf8_lossy(label),
+                    b.cell,
+                    rights::text(asked),
+                    rights::text(b.rights)
+                ),
             ));
         }
     }
@@ -231,20 +252,22 @@ impl Server {
 
     /// Binds the labels `bind` names, of the cell handles `recorded`, of
     /// host cell `id`, kernel cell `cell`, just resumed: each a grant on
-    /// the cell it is bound to with the rights recorded. On a refusal the
+    /// the cell it is bound to with the rights stated that are recorded
+    /// too. On a refusal the
     /// grants made are revoked.
     pub(super) fn bind(
         &mut self,
         id: u32,
         cell: u32,
         recorded: &Handles,
-        bind: &[(Vec<u8>, u32)],
+        bind: &[Bind],
     ) -> Result<(), (Error, String)> {
         let mut made = Vec::new();
-        for (label, to) in bind {
-            let bound = self.node_of(*to).and_then(|target| {
+        for b in bind {
+            let (label, to) = (&b.label, b.cell);
+            let bound = self.node_of(to).and_then(|target| {
                 self.host
-                    .bind(cell, recorded, label, target)
+                    .bind(cell, recorded, label, target, Rights::from_bits(b.rights))
                     .map_err(grant_error)
             });
             match bound {
@@ -261,10 +284,12 @@ impl Server {
         for row in self.rows(None, |g, _| made.contains(&g))?.0.rows {
             let Held::Cell(to) = row.object else { continue };
             let detail = format!(
-                "bound `{}` of loaded cell {id} to cell {to}: grant {}, rights {:#x}",
-                String::from_utf8_lossy(&row.label),
+                "grant {} on cell {to} bound to loaded cell {id}, rights {} (the file asked for \
+                 {}), label `{}`",
                 row.id,
-                row.rights
+                rights::text(row.rights),
+                rights::text(asked(recorded, &row.label).unwrap_or(0)),
+                String::from_utf8_lossy(&row.label)
             );
             audit::record(Kind::Granted, cell, 0, detail.as_bytes());
         }

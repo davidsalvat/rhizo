@@ -584,12 +584,33 @@ fn cell_handles_across_suspend_and_load() {
     let server = handles(&mut host, no_files(), &[b"serve"]);
     let (bound, recorded) = load(&mut host);
     assert_eq!(
-        host.bind(bound, &recorded, b"elsewhere", server),
+        host.bind(bound, &recorded, b"elsewhere", server, Rights::MESSAGE),
         Err(CapError::NotFound),
         "only a recorded label"
     );
-    host.bind(bound, &recorded, b"server", server)
+    host.bind(bound, &recorded, b"server", server, Rights::MESSAGE)
         .expect("bound by the host");
+    // A file that records every right gives none the host does not state
+    // (change `bind-states-the-rights`).
+    let all = [
+        Rights::OBSERVE,
+        Rights::INPUT,
+        Rights::MESSAGE,
+        Rights::CONTROL,
+    ];
+    for stated in [Rights::MESSAGE, Rights::OBSERVE] {
+        let (claims, mut every) = load(&mut host);
+        for h in &mut every.handles {
+            h.rights = all.into_iter().fold(Rights::SIGNAL, Rights::union);
+        }
+        let g = host
+            .bind(claims, &every, b"server", server, stated)
+            .expect("bound by the host");
+        let mut held = None;
+        host.grants_from(g, |id, x| held = held.or((id == g).then(|| x.rights())));
+        assert_eq!(held, Some(stated));
+        host.kill(claims);
+    }
     go(&mut host, bound);
     host.run(|h| h.finished(bound).is_some() && h.finished(server).is_some());
     assert_eq!(output(&host, bound), "reply pong\n", "bound");

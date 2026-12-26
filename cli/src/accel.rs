@@ -881,6 +881,10 @@ impl<E: Engine> Broker<E> {
             }
             Request::Generate { tokens, params, .. } => {
                 room(tokens.len() as u64 + u64::from(params.max))?;
+                // Its answer goes in one frame.
+                if params.max as usize > frame::TOKENS_MAX {
+                    return Err(on(Failure::Refused));
+                }
                 let turn = engine.generate(held.inner, &tokens, params).map_err(on)?;
                 return Ok(match turn {
                     Turn::Done(out, time) => Ran::Replies(self.turn(id, tokens.len(), out, time)),

@@ -398,7 +398,8 @@ impl Host {
     /// Grants cell `id`, loaded from a snapshot that recorded `handles`, a
     /// handle on cell `target` under `label` (spec `snapshots`, loaded
     /// snapshots hold no authority: the host binds a label to an object of
-    /// this kernel), with the rights the record names, as the host grants
+    /// this kernel), with those of `rights` the record names too (change
+    /// `bind-states-the-rights`), as the host grants
     /// any handle. `NotFound` if no cell handle was recorded under `label`.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
@@ -410,13 +411,15 @@ impl Host {
         handles: &Handles,
         label: &[u8],
         target: u32,
+        rights: Rights,
     ) -> Result<u32, CapError> {
         let r = handles
             .handles
             .iter()
             .find(|h| h.kind == HandleKind::Cell && h.label.as_bytes() == label)
             .ok_or(CapError::NotFound)?;
-        self.grant(Actor::Host, id, target, r.rights, label)
+        let rights = rights.intersection(r.rights);
+        self.grant(Actor::Host, id, target, rights, label)
     }
 
     /// A bundle of the suspended subtree whose cells and snapshots are
@@ -547,6 +550,11 @@ impl Host {
         bytes: &[u8],
         binds: &mut Binds<'_>,
     ) -> Result<Vec<u32>, BundleError> {
+        // The members are admitted before they are placed under their
+        // parents: a CPU that ran one in between would run it with the
+        // egress its file claims. No other CPU runs cells now, as the
+        // callers are between two runs of the host.
+        assert!(!self.others, "a bundle loaded while other CPUs run cells");
         // Its members are copied out of it, and each one's files once more
         // as they are checked: refused `NoMemory` when that does not fit.
         if !cells_may_take(bundle::decode_room(bytes)) {

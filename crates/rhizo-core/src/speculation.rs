@@ -19,6 +19,10 @@ pub const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
 /// The name of [`Missing::clearing`].
 pub const CLEARING: &str = "a clearing of the buffers this CPU leaks";
 
+/// The kernel's line when the host has it clear buffers all the same.
+pub const FORCED: &str = "rhizo: speculation: clearing this CPU's buffers, as the host asks; \
+                          the CPU does not show that it does";
+
 /// What an x86_64 CPU says of itself. A leaf it does not have reads 0.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct X86 {
@@ -134,6 +138,7 @@ impl X86 {
                 | bit(stibp != 0 && !ibrs, STIBP)
                 | bit(bhi_dis_s, BHI_DIS_S),
             auto_ibrs,
+            clearing: self.leaks_buffers() && self.shows_clearing(),
             missing: Missing {
                 separation: !ibrs && !auto_ibrs,
                 history: !self.amd && !bhi_dis_s && !self.capable(20), // BHI_NO
@@ -151,6 +156,9 @@ pub struct Plan {
     pub spec_ctrl: u64,
     /// Whether to set `EFER.AIBRSE`.
     pub auto_ibrs: bool,
+    /// Whether to clear the CPU's buffers before every return to a cell
+    /// and before a halt.
+    pub clearing: bool,
     /// What it does not show.
     pub missing: Missing,
 }
@@ -449,7 +457,10 @@ mod tests {
                 ..X86::default()
             };
             assert!(!cpu.leaks_buffers(), "{name}");
-            assert!(!cpu.plan().missing.clearing, "{name}");
+            assert!(
+                !cpu.plan().missing.clearing && !cpu.plan().clearing,
+                "{name}"
+            );
         }
     }
 
@@ -464,12 +475,14 @@ mod tests {
             };
             assert!(hidden.leaks_buffers(), "{signature:#x}");
             assert!(hidden.plan().missing.clearing, "{signature:#x}");
+            assert!(!hidden.plan().clearing, "{signature:#x}");
             let shown = X86 {
                 ext21_eax: 1 << 5,
                 ..hidden
             };
             assert!(shown.leaks_buffers() && shown.shows_clearing());
             assert!(!shown.plan().missing.clearing, "{signature:#x}");
+            assert!(shown.plan().clearing, "{signature:#x}");
         }
     }
 

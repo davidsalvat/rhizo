@@ -260,6 +260,7 @@ pub fn wake(dest: u32) {
 /// Waits for an interrupt (a wake-up), with interrupts enabled for the
 /// length of `hlt` only.
 pub fn wait() {
+    super::user::clear_before_halt();
     // SAFETY: as in `wait_ns`.
     unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
     acknowledge();
@@ -310,6 +311,7 @@ pub fn wait_ns(ns: u64) {
     for (reg, value) in wait_writes(ns) {
         write(reg, value); // one-shot for the wait
     }
+    super::user::clear_before_halt();
     // SAFETY: `sti; hlt` enables interrupts only for the halt (the
     // instruction after `sti` runs before any interrupt), and the stub for
     // vectors 32 and 255 in ring 0 just returns.

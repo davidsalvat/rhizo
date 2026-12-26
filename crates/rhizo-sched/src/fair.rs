@@ -4,9 +4,10 @@
 //! subtree, over periods of [`PERIOD_NS`].
 //!
 //! Domains, cells and capped nodes are plain identifiers: the tree is the
-//! caller's. [`flatten`] turns a tree into what the scheduler keeps per
+//! caller's. [`Flat`] turns a tree into what the scheduler keeps per
 //! cell, when the tree changes, never when a cell runs.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -20,73 +21,150 @@ pub const PERIOD_NS: u64 = 100_000_000;
 /// The flattened share of a cell that has its whole domain to itself.
 pub const WHOLE: u64 = 1 << 32;
 
-/// One node of a tree of cells, as [`flatten`] reads it.
+/// The most cells from a cell up to its domain's root.
+pub const DEPTH: usize = 16;
+
+/// One node of a tree of cells, as [`Flat`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Node {
-    /// Its parent's index in the same slice; `None` for a domain's root.
-    pub parent: Option<usize>,
+    /// Its identifier.
+    pub key: u32,
+    /// Its parent's; `None` for a domain's root.
+    pub parent: Option<u32>,
     /// Its CPU weight (1 to 10,000).
     pub weight: u32,
     /// Its CPU cap, in nanoseconds of CPU time per [`PERIOD_NS`].
     pub cap_ns: Option<u64>,
 }
 
-/// What the scheduler keeps of a node's place in its tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Place {
-    /// The index of its domain's root.
-    pub domain: usize,
-    /// Its part of its domain's CPU time, out of [`WHOLE`]: the product of
-    /// its shares at each level (at least 1).
-    pub share: u64,
-    /// The indices of the capped nodes its CPU time counts against: itself
-    /// and its ancestors that have a cap, nearest first.
-    pub capped: Vec<usize>,
-}
-
-/// The place of every node of a forest of trees (indices into `nodes`,
-/// parents may come in any order).
+/// A forest of trees, to place each of its nodes in. Its memory is taken
+/// at once ([`with_room`](Self::with_room)): what follows takes none.
 ///
 /// A node's part is shared by the node itself and its children, in
 /// proportion to their weights: a root of weight 100 with two children of
 /// weight 100 runs a third of its domain's time, as each child does.
-pub fn flatten(nodes: &[Node]) -> Vec<Place> {
-    let weight = |i: usize| u128::from(nodes[i].weight.max(1));
-    let mut children = alloc::vec![0u128; nodes.len()];
-    for n in nodes {
-        if let Some(p) = n.parent {
-            children[p] += u128::from(n.weight.max(1));
+#[derive(Debug)]
+pub struct Flat {
+    nodes: Vec<Node>,
+    /// The sum of the weights of each node's children.
+    children: Vec<u128>,
+}
+
+impl Flat {
+    /// Bytes per node of its room.
+    pub const NODE: usize = size_of::<Node>() + size_of::<u128>();
+
+    /// An empty forest with room for `n` nodes; `None` without memory.
+    pub fn with_room(n: usize) -> Option<Self> {
+        Some(Self {
+            nodes: with_room(n)?,
+            children: with_room(n)?,
+        })
+    }
+
+    /// Fills it with `nodes`, in the order of their identifiers.
+    pub fn fill(&mut self, nodes: impl Iterator<Item = Node>) {
+        self.nodes.extend(nodes);
+        self.children.resize(self.nodes.len(), 0);
+        for i in 0..self.nodes.len() {
+            let n = self.nodes[i];
+            if let Some(p) = n.parent.and_then(|p| self.at(p)) {
+                self.children[p] += u128::from(n.weight.max(1));
+            }
         }
     }
-    (0..nodes.len())
-        .map(|i| {
-            // The path from the root down to `i` (bounded: no cycle loops).
-            let mut path = alloc::vec![i];
-            while let Some(p) = nodes[*path.last().unwrap()].parent {
-                if path.len() > nodes.len() {
-                    break;
-                }
-                path.push(p);
+
+    /// The position of node `key`.
+    pub fn at(&self, key: u32) -> Option<usize> {
+        self.nodes.binary_search_by_key(&key, |n| n.key).ok()
+    }
+
+    /// Node `i`'s part of its domain's CPU time, out of [`WHOLE`]: the
+    /// product of its shares at each level (at least 1). `capped` gets the
+    /// capped nodes its CPU time counts against: itself and its ancestors
+    /// that have a cap, nearest first.
+    pub fn place(&self, i: usize, capped: &mut Vec<u32>) -> u64 {
+        // The path from `i` up to the root (bounded: no cycle loops).
+        let mut path = [i; DEPTH];
+        let mut n = 1;
+        while n < DEPTH
+            && let Some(p) = self.nodes[path[n - 1]].parent.and_then(|p| self.at(p))
+        {
+            path[n] = p;
+            n += 1;
+        }
+        let path = &path[..n];
+        let weight = |i: usize| u128::from(self.nodes[i].weight.max(1));
+        let mut part = u128::from(WHOLE);
+        for pair in path.windows(2).rev() {
+            let (child, parent) = (pair[0], pair[1]);
+            part = part * weight(child) / (weight(parent) + self.children[parent]);
+        }
+        let nodes = path.iter().map(|&n| self.nodes[n]);
+        capped.extend(nodes.filter(|n| n.cap_ns.is_some()).map(|n| n.key));
+        let share = part * weight(i) / (weight(i) + self.children[i]);
+        (share as u64).max(1)
+    }
+}
+
+/// An empty vector with room for `n`; `None` without memory.
+pub fn with_room<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    Some(v)
+}
+
+/// Room for entries to come, first measured, then taken, by the same walk
+/// over the tables ([`Fair::room`], `Scheduler::room`): once taken,
+/// queueing those entries allocates nothing.
+#[derive(Debug, Default)]
+pub struct Room {
+    /// Whether to take it, not only to measure it.
+    pub take: bool,
+    /// The bytes the tables that must grow will have.
+    pub bytes: usize,
+    /// Whether the memory ran out as it was taken.
+    pub short: bool,
+}
+
+impl Room {
+    /// A table of `T` with room for `cap` is to hold `n`: whether it grows
+    /// now, and by how much. Doubles, so that entries joining one at a time
+    /// do not each copy the table.
+    fn grows<T>(&mut self, (len, cap): (usize, usize), n: usize) -> Option<usize> {
+        if n <= cap {
+            return None;
+        }
+        let n = n.max(2 * cap);
+        self.bytes += n * size_of::<T>();
+        (self.take && !self.short).then_some(n - len)
+    }
+
+    pub(crate) fn vec<T>(&mut self, v: &mut Vec<T>, n: usize) {
+        if let Some(more) = self.grows::<T>((v.len(), v.capacity()), n) {
+            self.short |= v.try_reserve_exact(more).is_err();
+        }
+    }
+
+    pub(crate) fn deque<T>(&mut self, v: &mut VecDeque<T>, n: usize) {
+        if let Some(more) = self.grows::<T>((v.len(), v.capacity()), n) {
+            self.short |= v.try_reserve_exact(more).is_err();
+        }
+    }
+
+    /// `lanes` are to be one for each of `cpus`, holding `n` cells each.
+    fn lanes(&mut self, lanes: &mut Vec<Lane>, cpus: usize, n: usize) {
+        self.vec(lanes, cpus);
+        for cpu in 0..cpus {
+            if self.take && !self.short && cpu == lanes.len() {
+                lanes.push(Lane::default());
             }
-            let domain = *path.last().unwrap();
-            let mut part = u128::from(WHOLE);
-            for pair in path.windows(2).rev() {
-                let (child, parent) = (pair[0], pair[1]);
-                part = part * weight(child) / (weight(parent) + children[parent]);
+            match lanes.get_mut(cpu) {
+                Some(lane) => self.vec(&mut lane.heap, n),
+                None => self.vec(&mut Vec::<Slot>::new(), n),
             }
-            let share = part * weight(i) / (weight(i) + children[i]);
-            let capped = path
-                .iter()
-                .copied()
-                .filter(|&n| nodes[n].cap_ns.is_some())
-                .collect();
-            Place {
-                domain,
-                share: (share as u64).max(1),
-                capped,
-            }
-        })
-        .collect()
+        }
+    }
 }
 
 /// A cell's CPU time used, divided by its share of its domain.
@@ -432,8 +510,8 @@ pub trait Share {
     }
 
     /// The capped nodes whose cap the last charges used up.
-    fn spent(&mut self) -> Vec<u32> {
-        Vec::new()
+    fn spent(&mut self) -> Option<u32> {
+        None
     }
 
     /// Whether the entry known by `key` counts against `node`'s cap.
@@ -514,8 +592,8 @@ impl Share for Option<Fair> {
             .is_some_and(|f| f.charge_queued(cpu, to, key, ns, arrival))
     }
 
-    fn spent(&mut self) -> Vec<u32> {
-        self.as_mut().map_or_else(Vec::new, Share::spent)
+    fn spent(&mut self) -> Option<u32> {
+        self.as_mut()?.spent()
     }
 
     fn under(&self, key: u32, node: u32) -> bool {
@@ -537,6 +615,8 @@ pub struct Fair {
     longest: u64,
     /// Set by every change of the tables: the queues are learnt again.
     dirty: bool,
+    /// The lanes of domains to come ([`Fair::room`]).
+    spare: Vec<Vec<Lane>>,
     spent: Vec<u32>,
     stamp: u32,
     /// Queued cells [`Share::dequeued`] walked past since the queues were
@@ -553,6 +633,7 @@ impl Share for Fair {
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
             longest: 0,
             dirty: true,
+            spare: Vec::new(),
             spent: Vec::new(),
             stamp: 0,
             passed: 0,
@@ -738,8 +819,8 @@ impl Share for Fair {
         true
     }
 
-    fn spent(&mut self) -> Vec<u32> {
-        core::mem::take(&mut self.spent)
+    fn spent(&mut self) -> Option<u32> {
+        self.spent.pop()
     }
 
     /// Whether the cell known by `key` counts against `node`'s cap.
@@ -749,6 +830,71 @@ impl Share for Fair {
 }
 
 impl Fair {
+    /// How many cells it knows.
+    #[allow(clippy::len_without_is_empty, reason = "nobody asks")]
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Room for `cells` cells and `caps` caps in all; in each of `domains`,
+    /// for as many cells as it says queued on any one CPU; and for `new`
+    /// domains not known yet, of `each` cells.
+    pub fn room(
+        &mut self,
+        room: &mut Room,
+        (cells, caps): (usize, usize),
+        domains: impl Iterator<Item = (u32, usize)> + Clone,
+        (new, each): (usize, usize),
+    ) {
+        let cpus = self.clocks.len();
+        let at = |f: &Self, id: u32| f.domains.binary_search_by_key(&id, |d| d.id);
+        let unknown = domains.clone().filter(|d| at(self, d.0).is_err()).count();
+        let listed = self.domains.len() + unknown + new;
+        room.vec(&mut self.cells, cells);
+        room.vec(&mut self.caps, caps);
+        room.vec(&mut self.spent, caps);
+        room.vec(&mut self.domains, listed);
+        for clock in &mut self.clocks {
+            room.vec(&mut clock.present, listed);
+        }
+        room.vec(&mut self.spare, new);
+        for i in 0..new {
+            if room.take && !room.short && i == self.spare.len() {
+                self.spare.push(Vec::new());
+            }
+            match self.spare.get_mut(i) {
+                Some(lanes) => room.lanes(lanes, cpus, each),
+                None => room.lanes(&mut Vec::new(), cpus, each),
+            }
+        }
+        for (id, n) in domains {
+            match at(self, id) {
+                Ok(at) => room.lanes(&mut self.domains[at].lanes, cpus, n),
+                Err(at) => {
+                    let mut lanes = Vec::new();
+                    room.lanes(&mut lanes, cpus, n);
+                    if room.take && !room.short {
+                        self.add_domain(at, id, lanes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds `domain`, new, with the default weight, at its place `at`.
+    fn add_domain(&mut self, at: usize, domain: u32, lanes: Vec<Lane>) {
+        let dom = Dom {
+            id: domain,
+            account: Paced::new(DEFAULT_WEIGHT.into(), self.longest),
+            lanes,
+            stamp: 0,
+            #[cfg(any(test, feature = "ktest"))]
+            charged: 0,
+        };
+        self.domains.insert(at, dom);
+        self.dirty = true;
+    }
+
     /// Sets the CPU weight of `domain` (1 to 10,000): domains share each
     /// CPU in proportion to their weights.
     pub fn set_domain(&mut self, domain: u32, weight: u32) {
@@ -768,8 +914,8 @@ impl Fair {
     }
 
     /// Shares the cell known by `key` by weight: it belongs to `domain`,
-    /// runs `share` of its domain's time (out of [`WHOLE`], as [`flatten`]
-    /// gives it) and counts against the caps of the `capped` nodes.
+    /// runs `share` of its domain's time (out of [`WHOLE`], as [`Flat`]
+    /// places it) and counts against the caps of the `capped` nodes.
     pub fn set_cell(&mut self, key: u32, domain: u32, share: u64, capped: Vec<u32>) {
         let at = match self.cells.binary_search_by_key(&key, |m| m.key) {
             Ok(at) => at,
@@ -823,9 +969,13 @@ impl Fair {
     pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
         self.cells.retain(|m| keep(m.key));
         self.caps.retain(|c| keep(c.node));
-        let mut used: Vec<u32> = self.cells.iter().map(|m| m.domain).collect();
-        used.sort_unstable();
-        self.domains.retain(|d| used.binary_search(&d.id).is_ok());
+        self.stamp = self.stamp.wrapping_add(1);
+        for m in &self.cells {
+            if let Ok(at) = self.domains.binary_search_by_key(&m.domain, |d| d.id) {
+                self.domains[at].stamp = self.stamp;
+            }
+        }
+        self.domains.retain(|d| d.stamp == self.stamp);
         self.dirty = true;
     }
 
@@ -1068,16 +1218,9 @@ impl Fair {
         match self.domains.binary_search_by_key(&domain, |d| d.id) {
             Ok(at) => at,
             Err(at) => {
-                let dom = Dom {
-                    id: domain,
-                    account: Paced::new(DEFAULT_WEIGHT.into(), self.longest),
-                    lanes: alloc::vec![Lane::default(); self.clocks.len()],
-                    stamp: 0,
-                    #[cfg(any(test, feature = "ktest"))]
-                    charged: 0,
-                };
-                self.domains.insert(at, dom);
-                self.dirty = true;
+                let mut lanes = self.spare.pop().unwrap_or_default();
+                lanes.resize_with(self.clocks.len(), Lane::default);
+                self.add_domain(at, domain, lanes);
                 at
             }
         }
@@ -1206,28 +1349,61 @@ mod fair_shares {
     fn flattened_shares_split_each_part_by_weight() {
         // 0 (100) has children 1 (100, capped) and 2 (200); 1 has child 3
         // (100, capped); 4 is another domain's root.
-        let node = |parent, weight, cap_ns| Node {
+        let node = |key, parent, weight, cap_ns| Node {
+            key,
             parent,
             weight,
             cap_ns,
         };
-        let places = flatten(&[
-            node(None, 100, None),
-            node(Some(0), 100, Some(5)),
-            node(Some(0), 200, None),
-            node(Some(1), 100, Some(7)),
-            node(None, 1, None),
-        ]);
-        let shares: Vec<u64> = places.iter().map(|p| p.share).collect();
+        let mut flat = Flat::with_room(5).unwrap();
+        flat.fill(
+            [
+                node(0, None, 100, None),
+                node(1, Some(0), 100, Some(5)),
+                node(2, Some(0), 200, None),
+                node(3, Some(1), 100, Some(7)),
+                node(4, None, 1, None),
+            ]
+            .into_iter(),
+        );
+        let mut capped = alloc::vec![Vec::new(); 5];
+        let shares: Vec<u64> = (0..5).map(|i| flat.place(i, &mut capped[i])).collect();
         assert_eq!(
             shares,
             [WHOLE / 4, WHOLE / 8, WHOLE / 2, WHOLE / 8, WHOLE],
             "a quarter for 0 and for 1's subtree, half for 2"
         );
-        let domains: Vec<usize> = places.iter().map(|p| p.domain).collect();
-        assert_eq!(domains, [0, 0, 0, 0, 4]);
-        assert_eq!(places[3].capped, [3, 1], "nearest first");
-        assert!(places[2].capped.is_empty());
+        assert_eq!(capped[3], [3, 1], "nearest first");
+        assert!(capped[2].is_empty());
+    }
+
+    /// Once the room for them is taken, no number of cells in one queue,
+    /// asleep or in a new domain needs more.
+    #[test]
+    fn room_taken_holds_every_cell() {
+        let mut s = Scheduler::fair(2);
+        domains(&mut s, &[100, 100], &[1, 1]);
+        let walk = |s: &mut Scheduler<u32, Fair>, take| {
+            let mut room = Room {
+                take,
+                ..Room::default()
+            };
+            for table in 0.. {
+                if !s.room(&mut room, table, 100) {
+                    break;
+                }
+            }
+            let known = [(0, 40), (1, 1)].into_iter();
+            s.shares().room(&mut room, (100, 3), known, (2, 30));
+            assert!(!room.short);
+            room.bytes
+        };
+        let bytes = walk(&mut s, false);
+        assert!(bytes > 0 && s.room_for() < 100, "measured, not taken");
+        assert_eq!(walk(&mut s, false), bytes);
+        walk(&mut s, true);
+        assert!(s.room_for() >= 100);
+        assert_eq!(walk(&mut s, false), 0, "nothing more to take");
     }
 
     #[test]

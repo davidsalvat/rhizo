@@ -40,7 +40,7 @@ pub fn guest_endpoint(url: &str, vmm: Vmm) -> Result<String, String> {
 /// the model endpoint `endpoint` (`IP:PORT`) and nothing else, as `rhizo
 /// chat` and the agent templates pass `--egress model` themselves; the
 /// rule opens the endpoint in the deny floor for the cell.
-pub fn agent_placement(client: &mut Client, endpoint: &str) -> Result<Placement, String> {
+pub fn agent_placement(client: &Client, endpoint: &str) -> Result<Placement, String> {
     let model = crate::floor::opening(client, endpoint)?;
     Ok(Placement {
         egress: Egress::Rules(vec![model]),
