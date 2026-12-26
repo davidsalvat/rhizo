@@ -292,27 +292,51 @@ impl Host {
         self.shared.with(|s| !s.ended.is_empty())
     }
 
-    /// Whether, in a run's stop condition, a cell sleeps, another CPU idles
-    /// and only the boot CPU's timer (`own_timer`), or none, covers its
-    /// deadline.
+    /// In a run's stop condition: leaves the earliest deadline of the
+    /// sleeping cells to the boot CPU, which holds a timer for it
+    /// (`own_timer`, as after its own wait) or none does (as after its last
+    /// slice), while the others idle, none of them with its hardware timer
+    /// on. Returns whether it is so: not while another CPU works, no cell
+    /// sleeps, or one of them wakes meanwhile.
     #[cfg(feature = "ktest")]
-    pub fn boot_leaves_sleeper(&self, own_timer: bool) -> bool {
-        self.others
+    pub fn leave_sleeper_to_boot(&self, own_timer: bool) -> bool {
+        let others = (1 << crate::smp::count()) - 2;
+        // The others look again with the deadline covered, and turn the
+        // timers off that they had: such a timer would wake the cell for the
+        // boot CPU.
+        let left = self.others
             && self.shared.with(|s| {
-                s.sched.next_wake().is_some()
-                    && s.idle & !1 != 0
-                    && match s.timer.armed() {
-                        Some((cpu, _)) => own_timer && cpu == 0,
-                        None => !own_timer,
-                    }
-            })
-    }
-
-    /// When the timer that another CPU holds for the sleeping cells fires.
-    #[cfg(feature = "ktest")]
-    pub fn others_timer(&self) -> Option<u64> {
-        let armed = self.shared.with(|s| s.timer.armed());
-        armed.filter(|&(cpu, _)| cpu != 0).map(|(_, at)| at)
+                let next = s.sched.next_wake();
+                if next.is_none() || s.idle & others != others {
+                    return false;
+                }
+                s.timer = IdleTimer::new();
+                s.timer.idle(0, next);
+                s.idle &= !others;
+                true
+            });
+        if !left {
+            return false;
+        }
+        wake_cpus(others);
+        let t0 = now_ns();
+        while now_ns() - t0 < 1_000_000_000 {
+            let idle = self.shared.with(|s| {
+                // One that took a cell comes back to it, or files it first.
+                let idle = s.idle & others == others;
+                let kept = s.timer.armed().is_some_and(|(cpu, _)| cpu == 0);
+                let sleeps = s.sched.next_wake().is_some();
+                if idle && !own_timer {
+                    s.timer.leave(0);
+                }
+                idle.then_some(kept && sleeps)
+            });
+            if let Some(left) = idle {
+                return left;
+            }
+            core::hint::spin_loop();
+        }
+        false
     }
 
     /// Ends live cell `id` if it exists; returns whether it did.
