@@ -1253,13 +1253,8 @@ impl Tables {
         len: usize,
         drain: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Option<usize>> {
-        if self.views.is_some()
-            && let Some(file) = self.through(fd)?
-        {
-            if file.stored() {
-                return file.with(|t, fd| t.read_stored(fd, at, len, drain));
-            }
-            return file.read(|t, fd| Ok(t.file_of(fd)?.1.read_with(at, len, drain)));
+        if self.views.is_some() && self.through(fd)?.is_some() {
+            return self.read_through(fd, at, len, drain);
         }
         let (_, file, _) = self.file_of(fd)?;
         Ok(file.read_with(at, len, drain))

@@ -827,6 +827,23 @@ impl Tables {
         self.changed(done)
     }
 
+    /// [`read_with`](Self::read_with) through a live view, out of line as
+    /// [`write_through`](Self::write_through) is.
+    #[inline(never)]
+    pub(crate) fn read_through(
+        &self,
+        fd: Fd,
+        at: u64,
+        len: usize,
+        drain: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Option<usize>> {
+        let file = self.through(fd)?.ok_or(Error::Io)?;
+        if file.stored() {
+            return file.with(|t, fd| t.read_stored(fd, at, len, drain));
+        }
+        file.read(|t, fd| Ok(t.file_of(fd)?.1.read_with(at, len, drain)))
+    }
+
     /// The result of [`Volume::change`], what it needs kept for the caller
     /// to ask for.
     pub(crate) fn changed<R>(
