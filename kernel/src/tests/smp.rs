@@ -312,15 +312,19 @@ fn a_sleeping_cell_wakes_while_the_host_works() {
     for round in 0..8 {
         let own_timer = round % 2 == 0;
         let mut host = Host::new();
-        // It looks for the file every millisecond.
-        let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        let mut id = spawn(&mut host, "sleeper", &[b"200"]);
         let mut seen = false;
-        host.run_until(now() + 30_000_000_000, |h| {
-            if !h.boot_leaves_sleeper(own_timer) {
+        host.run_until(now() + 10_000_000_000, |h| {
+            if h.finished(id).is_some() {
+                // Its sleep ended before the others were idle.
+                id = spawn(h, "sleeper", &[b"200"]);
+                return false;
+            }
+            if !h.leave_sleeper_to_boot(own_timer) {
                 return false;
             }
             seen = true;
-            assert!(h.write_file(id, b"/go", b""));
+            assert!(h.charged_frames(id).is_some());
             let t0 = now();
             while !h.end_waits() && now() - t0 < 1_000_000_000 {}
             assert!(h.end_waits(), "own timer {own_timer}: asleep for 1 s");
@@ -921,15 +925,20 @@ fn turns_until_it_ends(host: &mut Host, id: u32, beside: Option<&crate::cell::Wa
 /// `scheduling`, "Other cells on one CPU"). The calls are sized by what one
 /// takes on this machine, alone. With several CPUs each has its own.
 fn a_cell_beside_long_calls_gets_its_turns() {
-    turns_beside(fill);
+    turns_beside(fill, 32 << 20);
 }
 
 /// The same beside a cell that prints a long list of buffers with one call.
 fn a_cell_beside_long_prints_gets_its_turns() {
-    turns_beside(print);
+    turns_beside(print, 1 << 30);
 }
 
-fn turns_beside(calls: fn(&mut Host, u64, u64, Option<&crate::cell::Watched>) -> (u64, u64)) {
+/// `most`: the bytes a call may take, what it holds of them at once in
+/// memory.
+fn turns_beside(
+    calls: fn(&mut Host, u64, u64, Option<&crate::cell::Watched>) -> (u64, u64),
+    most: u64,
+) {
     const PROBE: u64 = 2 << 20;
     const CALLS: u64 = 8;
     if crate::smp::count() > 1 {
@@ -937,7 +946,7 @@ fn turns_beside(calls: fn(&mut Host, u64, u64, Option<&crate::cell::Watched>) ->
     }
     let mut host = Host::new();
     let (ns, _) = calls(&mut host, PROBE, 5, None);
-    let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, 32 << 20) & !0xffff;
+    let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, most) & !0xffff;
     let (other, watched) = watched_progress(&mut host);
     // In turns, so that a machine that slows down does so for both.
     let (mut long, mut short) = (0, 0);
