@@ -1252,10 +1252,19 @@ impl Tree {
     /// The outermost top of a walk at or above `id`, sealed, closing or
     /// pending, if any (design D1 of `tree-in-parts`): at most
     /// [`DEPTH_MAX`] looks, and none while no walk is open.
+    #[inline]
     pub fn closing_top(&self, id: u32) -> Option<u32> {
-        if self.tops == 0 {
-            return None;
+        match self.tops {
+            0 => None,
+            _ => self.climb(id),
         }
+    }
+
+    /// [`closing_top`](Self::closing_top) while a walk is open: out of the
+    /// way of the paths that run without one.
+    #[cold]
+    #[inline(never)]
+    fn climb(&self, id: u32) -> Option<u32> {
         let (mut top, mut at) = (None, id);
         while let Some(n) = self.get(at) {
             if n.is_sealed() {
@@ -1267,8 +1276,18 @@ impl Tree {
     }
 
     /// [`Error::Closing`] if `id` is in the subtree of a walk's top.
+    #[inline(always)]
     fn unsealed(&self, id: u32) -> Result<(), Error> {
-        match self.closing_top(id) {
+        match self.tops {
+            0 => Ok(()),
+            _ => self.unsealed_climb(id),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsealed_climb(&self, id: u32) -> Result<(), Error> {
+        match self.climb(id) {
             Some(_) => Err(Error::Closing),
             None => Ok(()),
         }
@@ -2213,25 +2232,42 @@ impl Tree {
     /// while a walk's top or a dead node is below it: the walk removes
     /// those first.
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
-        let n = self.get(id).ok_or(Error::NotFound)?;
-        if !n.is_dead() && self.closing_top(id).is_some() {
+        match self.tops {
+            0 => self.remove::<false>(id, now, fresh),
+            _ => self.end_in_walk(id, now, fresh),
+        }
+    }
+
+    /// [`end`](Self::end) while a walk is open.
+    #[cold]
+    #[inline(never)]
+    fn end_in_walk(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
+        let i = self.index(id).ok_or(Error::NotFound)?;
+        let n = &self.nodes[i];
+        let top = n.is_sealed();
+        if !n.is_dead() && self.climb(id).is_some() {
             // Under a walk's top (design D1 of `tree-in-parts`): the node
             // stays, with its charges and its children, for the walk.
-            let i = self.index(id).expect("a cell of the tree");
             self.nodes[i].set(DEAD, true);
             return Ok(Ended::default());
         }
-        let top = n.is_sealed();
-        let ended = self.remove(id, now, fresh)?;
+        let ended = self.remove::<true>(id, now, fresh)?;
         if top {
             self.tops -= 1; // a dead top, which its walk removes
         }
         Ok(ended)
     }
 
-    /// [`end`](Self::end) of a cell under no walk's top, or of a dead node.
-    fn remove(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
-        let n = self.node(id);
+    /// [`end`](Self::end) of a cell under no walk's top, or of a dead node;
+    /// `WALK` while a walk is open.
+    #[inline(always)]
+    fn remove<const WALK: bool>(
+        &mut self,
+        id: u32,
+        now: u64,
+        fresh: Fresh,
+    ) -> Result<Ended, Error> {
+        let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
             let domain = n.domain;
             let mut policed = self.policed;
@@ -2283,7 +2319,7 @@ impl Tree {
         // removes its dead nodes from the leaves up (D2): none is below.
         let below = ended.gone[1..].iter().chain(subs.iter().flatten());
         let walked = |c: &u32| self.node(*c).flags & (TOP | DEAD) != 0;
-        if self.tops > 0 && below.into_iter().any(walked) {
+        if WALK && below.into_iter().any(walked) {
             return Err(Error::Closing);
         }
         // Where they go, and what they get of the caps that end.
