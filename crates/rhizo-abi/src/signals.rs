@@ -532,7 +532,7 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A
 ) -> Result<(), BadFrame> {
     // Its memory call is made again from its start: nobody waits for it.
     if cell.threads.open == cell.threads.current().tid {
-        cell.threads.open = 0;
+        crate::undo_cut(cell, arch, &cx.pt, cx.mem, cx.tlb, cx.frames);
     }
     // A call that moved bytes and waited ends with their count, before the
     // handler makes calls of its own (design D2 of `complete-blocking-calls`).
