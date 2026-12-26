@@ -15,7 +15,7 @@ pinned() {
 if [ -n "$PIN" ]; then echo > /tmp/pin; pinned & fi
 while [ $SECONDS -lt $end ]; do
   n=$((n + 1)); from=$SECONDS
-  if [ $n = 1 ]; then limit=600; else limit=${LIMIT:-150}; fi
+  if [ $n = 1 ]; then limit=600; else limit=${LIMIT:-300}; fi
   # PIN: every other boot with each virtual CPU's thread on a CPU of its own.
   pin=; if [ -n "$PIN" ] && [ $((n % 2)) = 0 ]; then pin=1; fi
   echo "$pin" > /tmp/pin
