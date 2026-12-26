@@ -432,7 +432,7 @@ impl Host {
     /// with their messages (design D13, subtree snapshots). The snapshots
     /// stay as they were, the signals held for them now in them. `None` if a
     /// member's parent is no member (the root's excepted), or without
-    /// memory for those signals.
+    /// memory for those signals or for the links and messages.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -498,15 +498,16 @@ impl Host {
             // a resume goes back to what it recorded.
             let linked = handles[k].handles.iter().any(|h| h.link.is_some());
             let recorded = linked.then(|| snapshot.handles());
-            if linked {
-                snapshot.set_handles(&handles[k]);
+            if linked && !snapshot.set_handles(&handles[k]) {
+                return None;
             }
             out.push((
                 parent,
                 snapshot.export(&DirectMap, crate::arch::mem::crc32c),
             ));
             if let Some(recorded) = recorded {
-                snapshot.set_handles(&recorded);
+                let back = snapshot.set_handles(&recorded);
+                assert!(back, "no longer than with the links: no memory asked for");
             }
         }
         Some(bundle::encode(

@@ -176,7 +176,7 @@ fn signals_follow_the_sections_around_them() {
         let tree = snap.tree();
         let mut fs = Fs::new();
         fs.put_file(b"/more", &[1; 9000]).unwrap();
-        snap.set_files(&fs);
+        assert!(snap.set_files(&fs));
         assert_eq!(resumed(&snap, 0).signals, c.signals);
         let handles = Handles {
             handles: vec![Handle {
@@ -189,7 +189,7 @@ fn signals_follow_the_sections_around_them() {
             }],
             ..Handles::default()
         };
-        snap.set_handles(&handles);
+        assert!(snap.set_handles(&handles));
         assert_eq!(snap.handles(), handles);
         assert_eq!(resumed(&snap, 0).signals, c.signals);
         assert_eq!(snap.tree(), tree);

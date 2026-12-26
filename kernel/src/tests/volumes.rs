@@ -918,7 +918,7 @@ fn loaded(host: &mut Host, file: Snapshot, volume: VolumeBind) -> (u32, Vec<Vec<
 fn forge(file: &mut Snapshot, change: impl FnOnce(&mut Handle)) {
     let mut handles = file.handles();
     change(&mut handles.handles[0]);
-    file.set_handles(&handles);
+    assert!(file.set_handles(&handles));
 }
 
 /// Spec `snapshots`, "Loaded in another VM": a cell loaded from bytes with
@@ -1017,7 +1017,7 @@ fn volume_refused_at_load() {
         panic!("two volumes");
     };
     (second.kind, second.label) = (first.kind, first.label.clone());
-    twice.set_handles(&handles);
+    assert!(twice.set_handles(&handles));
     let refused = load(&mut host, cpu::reloaded(&twice), &[bind(b"small", true)]);
     let why = VolumeError::Grant(CapError::Exists);
     assert_eq!(refused.expect_err("twice").1, why);

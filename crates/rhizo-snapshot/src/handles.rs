@@ -188,9 +188,9 @@ impl Handles {
 /// Bytes of the empty section, its length included.
 pub(crate) const EMPTY: usize = 8 + 8;
 
-/// Appends the section for `h` (its length first) to `out`.
-pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
-    let len = 8
+/// The length of what [`encode`] appends for `h`.
+pub(crate) fn encoded_len(h: &Handles) -> usize {
+    8 + 8
         + h.handles
             .iter()
             .map(|x| RECORD + x.label.as_bytes().len() + x.kind.tail())
@@ -216,9 +216,14 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
                     .map(|m| QUEUED + m.len())
                     .sum::<usize>()
             }
-        };
-    out.reserve(8 + len);
-    out.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+}
+
+/// Appends the section for `h` (its length first) to `out`.
+pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
+    let len = encoded_len(h);
+    out.reserve(len);
+    out.extend_from_slice(&((len - 8) as u64).to_le_bytes());
     out.extend_from_slice(&(h.handles.len() as u32).to_le_bytes());
     for x in &h.handles {
         let label = x.label.as_bytes();

@@ -630,8 +630,7 @@ impl Host {
                 h.socket = kept.binary_search(&at).ok().map(|at| at as u32);
             }
         }
-        out.set_files(&fs);
-        out.set_handles(&handles);
-        Some(out.export(&DirectMap, crc))
+        let set = out.set_files(&fs) && out.set_handles(&handles);
+        set.then(|| out.export(&DirectMap, crc))
     }
 }
