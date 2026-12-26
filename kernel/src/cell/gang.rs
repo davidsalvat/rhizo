@@ -524,7 +524,7 @@ fn run_gang(
     let gang = unsafe { ptr.0.as_ref() };
     // As in `run_slice`: the first tick may predate the slice.
     let mut ticks = 0;
-    let start = now_ns();
+    let taken = TAKEN[cpu].load(Ordering::Relaxed);
     let mut next = first;
     user::cpu_view(|| gang.hides);
     while let Some(tid) = next.take() {
@@ -561,7 +561,7 @@ fn run_gang(
                         cost::sample(gang.id, regs.pc);
                     }
                     ticks += 1;
-                    if (ticks >= cost::ticks_per_slice() || volumes::cuts_slice(cpu, start))
+                    if (ticks >= cost::ticks_per_slice() || volumes::cuts_slice(cpu, taken))
                         && !gang.ending.load(Ordering::Acquire)
                     {
                         // The end of this CPU's slice: it looks at the run
@@ -597,7 +597,7 @@ fn run_gang(
         };
     }
     // Every CPU's time in the cell counts (design D2 of `add-cell-quotas`).
-    let used = now_ns().saturating_sub(start);
+    let (used, _) = slice(cpu);
     gang.locked(shared, ptr, |cell| cell.charge_cpu(gang, cpu, used));
     leave_gang(shared, cpu, ptr);
 }

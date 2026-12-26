@@ -32,10 +32,6 @@ pub(super) struct Live {
     pub(super) demand: OnDemand,
     /// Frames counted against its memory quota.
     pub(super) frames: Meter,
-    /// The counter at the start of the running slice, negated, then the
-    /// slice's ticks until they are counted into `cell.cpu_ns` at its end
-    /// (only for a cell with a CPU quota; design D2 of `add-cell-quotas`).
-    pub(super) cpu_ticks: u64,
     /// Its files and open descriptors (spec `files`).
     pub(super) fs: Fs,
     /// Deadlines of its threads' calls waiting on descriptors, kept for
@@ -64,14 +60,6 @@ pub(super) struct Live {
 }
 
 impl Live {
-    /// Counts the CPU ticks not yet counted into the cell's CPU time;
-    /// returns whether it is still within its quota.
-    pub(super) fn count_cpu(&mut self) -> bool {
-        let ticks = core::mem::take(&mut self.cpu_ticks);
-        self.cell
-            .charge_cpu(timer::cycles_to_ns(ticks).unwrap_or(0))
-    }
-
     /// The deadline thread `tid`'s call keeps, if it waited with one.
     pub(super) fn take_deadline(&mut self, tid: u32) -> Option<u64> {
         let i = self.deadlines.iter().position(|&(t, _)| t == tid)?;

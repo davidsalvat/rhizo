@@ -154,12 +154,6 @@ pub(super) fn run_slice(
     }
     live.cpus |= 1 << cpu;
     live.cell.ran = true;
-    // The slice's CPU time, for a cell with a CPU quota: its start now, its
-    // end added in `check_cpu_quota`, so nothing stays in a register across
-    // the slice (design D2 of `add-cell-quotas`).
-    if live.cell.quota.cpu_ns != u64::MAX {
-        live.cpu_ticks = live.cpu_ticks.wrapping_sub(Counter.cycles());
-    }
     let pt = PageTable::<Format>::from_root(live.cell.root);
     // Ticks seen in this slice: the first may have been pending since
     // before the cell was picked, so a cell is preempted at the second,
@@ -343,11 +337,12 @@ pub(super) fn run_slice(
     };
     // CPU time counts for the whole slice, its calls included; a cell past
     // its quota ends at the end of the slice that used it up (design D2 of
-    // `add-cell-quotas`). Without a quota, the ticks are only added up.
-    let back = if live.cell.quota.cpu_ns == u64::MAX {
+    // `add-cell-quotas`). A cell that goes on as a gang is still in its
+    // slice: this CPU counts it all as it leaves the gang.
+    let back = if live.cell.quota.cpu_ns == u64::MAX || matches!(back, Back::Share) {
         back
     } else {
-        check_cpu_quota(&mut live, back)
+        check_cpu_quota(&mut live, cpu, back)
     };
     if let Back::Share = back {
         // Every thread's FP/SIMD state goes to memory: another CPU may run
@@ -384,9 +379,8 @@ fn signaled(sig: u8) -> Back {
 /// and ends it past its quota (design D2 of `add-cell-quotas`).
 #[cold]
 #[inline(never)]
-fn check_cpu_quota(live: &mut Live, back: Back) -> Back {
-    live.cpu_ticks = live.cpu_ticks.wrapping_add(Counter.cycles());
-    if !live.count_cpu() && !matches!(back, Back::End(_)) {
+fn check_cpu_quota(live: &mut Live, cpu: usize, back: Back) -> Back {
+    if !live.cell.charge_cpu(slice(cpu).0) && !matches!(back, Back::End(_)) {
         out_of_cpu(live);
         return Back::End(Ending::OutOfCpu);
     }

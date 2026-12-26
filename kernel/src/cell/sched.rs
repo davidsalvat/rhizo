@@ -55,12 +55,30 @@ pub(super) struct Shared {
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
-/// When each CPU took the cell it runs: the start of its slice, charged to
-/// the cell while cells share by weight, and past which the cell's long
-/// calls give up the CPU (design D1 of `bound-long-calls`). Only CPU `n`
-/// writes and reads entry `n` (those that run a gang each have their own),
-/// so relaxed accesses are enough.
+/// When each CPU took the cell it runs ([`started`]): the start of its
+/// slice, charged to the cell while cells share by weight and against its
+/// CPU quota, and past which the cell's long calls give up the CPU (design
+/// D1 of `bound-long-calls`). Only CPU `n` writes and reads entry `n` (those
+/// that run a gang each have their own), so relaxed accesses are enough.
 pub(super) static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// When the count of each CPU's last slice ended, until its next take; 0:
+/// not counted. Accessed as [`TAKEN`].
+static ENDED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// `cpu` takes a cell at `now`: its slice starts where the last one counted
+/// there ended, so that putting a cell back and taking one count too (change
+/// `charge-slices-whole`).
+#[inline(always)]
+pub(super) fn started(cpu: usize, now: u64) -> u64 {
+    match ENDED[cpu].load(Ordering::Relaxed) {
+        0 => now,
+        ended => {
+            ENDED[cpu].store(0, Ordering::Relaxed);
+            rhizo_sched::slice_start(ended, now)
+        }
+    }
+}
 
 /// Whether a host operation waits for cell `id`.
 pub(super) fn claimed(id: u32) -> bool {
@@ -165,6 +183,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             return Take::Stop;
         }
         let now = now_ns();
+        let start = started(cpu, now);
         wake_woken(s, cpu, || now);
         if prof::on() {
             // When each due cell joins a queue, for its latency.
@@ -186,7 +205,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
-            TAKEN[cpu].store(now, Ordering::Relaxed);
+            TAKEN[cpu].store(start, Ordering::Relaxed);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now);
@@ -195,7 +214,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         }
         if !oldest && let Some(gang) = join(s, cpu, now) {
             s.on_cpu[cpu] = gang.1;
-            TAKEN[cpu].store(now, Ordering::Relaxed); // the last CPU to leave gives the cell back
+            TAKEN[cpu].store(start, Ordering::Relaxed); // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now);
@@ -467,9 +486,10 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
 }
 
 /// The length and end of the slice `cpu` ran, ending now.
-fn slice(cpu: usize) -> (u64, u64) {
+pub(super) fn slice(cpu: usize) -> (u64, u64) {
     let taken = TAKEN[cpu].load(Ordering::Relaxed);
     let now = now_ns();
+    ENDED[cpu].store(now, Ordering::Relaxed);
     (now.saturating_sub(taken), now)
 }
 

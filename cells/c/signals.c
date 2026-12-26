@@ -384,7 +384,7 @@ static void part_timer_threads(int blocked) {
 }
 
 // `timer-storm`: `SIGALRM` ignored, a timer every microsecond, and both
-// threads in `pause` for ever. `sleep-storm`: both threads sleep 1 ns at
+// threads (`timer-storm 0`: its only one) in `pause` for ever. `sleep-storm`: both threads sleep 1 ns at
 // a time for ever, what the first should cost at most.
 static void *sleeps(void *arg) {
     struct timespec ns = {0, 1};
@@ -396,14 +396,14 @@ static void *sleeps(void *arg) {
     return NULL;
 }
 
-static void part_storm(int timer) {
+static void part_storm(int timer, int threads) {
     pthread_t t;
     if (timer) {
         struct itimerval it = {{0, 1}, {0, 1}};
         signal(SIGALRM, SIG_IGN);
         setitimer(ITIMER_REAL, &it, NULL);
     }
-    if (pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
+    if (threads && pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
         fail("start");
     printf("storming\n");
     sleeps(timer ? &t : NULL);
@@ -430,9 +430,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "timer-threads") == 0)
         part_timer_threads(argc > 2);
     if (argc > 1 && strcmp(argv[1], "timer-storm") == 0)
-        part_storm(1);
+        part_storm(1, argc > 2 ? atoi(argv[2]) : 1);
     if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
-        part_storm(0);
+        part_storm(0, 1);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);
