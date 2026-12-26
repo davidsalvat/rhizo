@@ -21,6 +21,10 @@ host SHALL be refused in the same way.
 - **WHEN** a cell that holds a handle is forked 100 times and there is no memory for the files of all copies
 - **THEN** the fork is refused, no copy is left, and every frame comes back
 
+#### Scenario: Copies of a view's owner
+- **WHEN** a cell that owned a view with a thousand names lost it, and 200 copies of the cell each add a file there with little memory left
+- **THEN** those that do not fit are refused and change nothing, reading the files needs no memory, and neither does the end of a copy
+
 #### Scenario: Several CPUs at once
 - **WHEN** copies of a cell change a large directory on 4 CPUs at once with little memory left
 - **THEN** the kernel's reserve is not spent on their copies

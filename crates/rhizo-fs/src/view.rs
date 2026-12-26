@@ -51,6 +51,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub trait Lock: Send + Sync {
     fn with(&self, f: &mut dyn FnMut(&mut Tables));
 
+    /// Runs `f` once on the tree of a view in memory, alone, copying
+    /// nothing. `false`, and `f` not run, for a volume on disk, which shares
+    /// its tables with nobody.
+    fn tree(&self, _f: &mut dyn FnMut(&mut Tree)) -> bool {
+        false
+    }
+
     /// A lock of its own on a copy of the tree ([`Tree::copy`]), for
     /// [`Fs::keep_own`]. `None` for a volume on disk, which nobody copies.
     fn copy(&self) -> Option<Box<dyn Lock>> {
@@ -65,6 +72,9 @@ pub trait Lock: Send + Sync {
 pub struct Tree {
     own: Option<Tables>,
     shared: Option<Arc<Tables>>,
+    /// Descriptors closed while others share the tables, closed there once
+    /// they are copied: a close, and so the end of a cell, needs no memory.
+    closed: Vec<Fd>,
 }
 
 impl Tree {
@@ -72,17 +82,47 @@ impl Tree {
         Self {
             own: Some(tables),
             shared: None,
+            closed: Vec::new(),
         }
     }
 
-    /// The tables, copied first if a copy still shares them: under the
-    /// volume's lock, up to [`INODES_MAX`] files, with allocations that may
-    /// not fail, as the first change after a fork copies a cell's own.
+    /// The tables, copied first if a copy still shares them ([`cost`] bytes,
+    /// under the volume's lock, with allocations that may not fail).
+    ///
+    /// [`cost`]: Self::cost
     pub fn tables(&mut self) -> &mut Tables {
-        let shared = &mut self.shared;
-        self.own.get_or_insert_with(|| {
-            Arc::unwrap_or_clone(shared.take().expect("tables, its own or shared"))
+        let Self {
+            own,
+            shared,
+            closed,
+        } = self;
+        own.get_or_insert_with(|| {
+            let shared = shared.take().expect("tables, its own or shared");
+            let mut tables = Arc::unwrap_or_clone(shared);
+            for fd in core::mem::take(closed) {
+                let _ = tables.close(fd);
+            }
+            tables
         })
+    }
+
+    /// The tables, to read them.
+    fn look(&self) -> &Tables {
+        let shared = || self.shared.as_deref().expect("tables, its own or shared");
+        self.own.as_ref().unwrap_or_else(shared)
+    }
+
+    /// Bytes [`tables`](Self::tables) copies now.
+    fn cost(&self) -> u64 {
+        let shared = self.shared.as_ref().filter(|t| Arc::strong_count(t) > 1);
+        shared.map_or(0, |t| t.size())
+    }
+
+    fn close(&mut self, fd: Fd) {
+        match self.cost() {
+            0 => _ = self.tables().close(fd),
+            _ => self.closed.push(fd),
+        }
     }
 
     /// Another tree with the same tables, shared until either is used.
@@ -93,6 +133,7 @@ impl Tree {
         Self {
             own: None,
             shared: self.shared.clone(),
+            closed: self.closed.clone(),
         }
     }
 }
@@ -106,6 +147,8 @@ struct Shared {
     tree: Box<dyn Lock>,
     /// Bytes the volume may hold (data blocks and names).
     limit: AtomicU64,
+    /// Whether it is on disk.
+    stored: bool,
 }
 
 impl core::fmt::Debug for Volume {
@@ -122,6 +165,73 @@ impl Volume {
         out.expect("a volume's lock runs the closure")
     }
 
+    /// As [`with`](Self::with), to read it: copies nothing.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&Tables) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        let mut run = |t: &Tables| out = f.take().map(|f| f(t));
+        if !self.0.tree.tree(&mut |t| run(t.look())) {
+            self.0.tree.with(&mut |t| run(t));
+        }
+        out.expect("a volume's lock runs the closure")
+    }
+
+    /// Runs `f`, a cell's change of it, with `room` for what it copies of
+    /// what other volumes share (module `copies`), less what its tables take
+    /// of it from then on; without enough, what it needs, and nothing
+    /// changed.
+    fn change<R>(
+        &self,
+        room: &mut u64,
+        f: impl FnOnce(&mut Tables) -> Result<R>,
+    ) -> core::result::Result<Result<R>, Copies> {
+        let mut f = Some(f);
+        let mut out = None;
+        let mut run = |t: &mut Tables, room| {
+            let was = core::mem::replace(&mut t.room, room);
+            let done = f.take().map(|f| f(t));
+            t.room = was;
+            out = done.map(|done| match done {
+                Err(Error::NoMemory) => Err(t.copies()),
+                done => Ok(done),
+            });
+        };
+        let mut needs = None;
+        let tree = self.0.tree.tree(&mut |t| match t.cost() {
+            bytes if bytes > *room => {
+                needs = Some(Copies {
+                    bytes,
+                    ..Copies::default()
+                })
+            }
+            bytes => {
+                *room -= if *room == u64::MAX { 0 } else { bytes };
+                run(t.tables(), *room)
+            }
+        });
+        if !tree {
+            self.0.tree.with(&mut |t| run(t, u64::MAX));
+        }
+        match needs {
+            Some(needs) => Err(needs),
+            None => out.expect("a volume's lock runs the closure"),
+        }
+    }
+
+    /// Bytes its next change copies whole.
+    fn cost(&self) -> u64 {
+        let mut cost = 0;
+        self.0.tree.tree(&mut |t| cost = t.cost());
+        cost
+    }
+
+    /// Closes its descriptor `fd`. Needs no memory.
+    fn close(&self, fd: Fd) {
+        if !self.0.tree.tree(&mut |t| t.close(fd)) {
+            let _ = self.with(|t| t.close(fd));
+        }
+    }
+
     /// A volume of its own with what this one holds ([`Lock::copy`]), its
     /// descriptors under the same numbers; what it may grow by is for the
     /// memory of the cell that holds it to say.
@@ -129,6 +239,7 @@ impl Volume {
         Some(Volume(Arc::new(Shared {
             tree: self.0.tree.copy()?,
             limit: AtomicU64::new(u64::MAX),
+            stored: false,
         })))
     }
 
@@ -142,14 +253,14 @@ impl Volume {
     /// Kernel memory the volume holds, charged to its owner: its file
     /// blocks and names.
     pub fn charged(&self) -> u64 {
-        self.with(|t| t.charged())
+        self.read(|t| t.charged())
     }
 
     /// Bytes of its memory ([`Shape::memory`](store::format::Shape::memory))
     /// this volume on disk holds now, at least: its cached blocks, its
     /// block maps and its nodes, without their names.
     pub fn held(&self) -> u64 {
-        self.with(|t| t.held())
+        self.read(|t| t.held())
     }
 
     /// Whether `self` and `other` are the same volume.
@@ -160,7 +271,7 @@ impl Volume {
     /// Its whole tree for a snapshot view, as [`Tables::snapshot`] takes a
     /// directory: what a receiver exported with its views holds of it.
     pub fn snapshot(&self) -> Result<Subtree> {
-        self.with(|t| t.snapshot_in(None, b"/"))
+        self.read(|t| t.snapshot_in(None, b"/"))
     }
 
     /// Volume `t` on disk, as [`store::attach`] read it, behind `lock`.
@@ -168,12 +279,14 @@ impl Volume {
         Volume(Arc::new(Shared {
             tree: lock(t),
             limit: AtomicU64::new(u64::MAX),
+            stored: true,
         }))
     }
 
     /// For a volume on disk, its identity and the commit that holds every
     /// change made so far, durable or not.
     pub fn stored(&self) -> Option<(store::format::Id, u64)> {
+        self.0.stored.then_some(())?;
         self.with(|t| Some((t.disk()?.id(), t.sync_disk(false))))
     }
 
@@ -296,6 +409,25 @@ impl ViewFd {
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Tables, Fd) -> R) -> R {
         self.volume.with(|t| f(t, self.fd))
     }
+
+    /// Whether its volume is on disk.
+    pub(crate) fn stored(&self) -> bool {
+        self.volume.0.stored
+    }
+
+    /// As [`with`](Self::with), to read it: copies nothing.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&Tables, Fd) -> R) -> R {
+        self.volume.read(|t| f(t, self.fd))
+    }
+
+    /// [`Volume::change`] through this descriptor.
+    pub(crate) fn change<R>(
+        &self,
+        room: u64,
+        f: impl FnOnce(&mut Tables, Fd) -> Result<R>,
+    ) -> core::result::Result<Result<R>, Copies> {
+        self.volume.change(&mut { room }, |t| f(t, self.fd))
+    }
 }
 
 impl ViewFd {
@@ -307,7 +439,7 @@ impl ViewFd {
     /// The node it is open on and the commit that made it, on a volume on
     /// disk.
     pub(crate) fn node(&self) -> Option<(Ino, u64)> {
-        self.with(|t, fd| match t.desc(fd).ok()?.target {
+        self.read(|t, fd| match t.desc(fd).ok()?.target {
             Target::Inode(ino) => Some((ino, t.disk()?.made(ino)?)),
             _ => None,
         })
@@ -371,7 +503,7 @@ impl Clone for ViewFd {
 
 impl Drop for ViewFd {
     fn drop(&mut self) {
-        let _ = self.with(|t, fd| t.close(fd));
+        self.volume.close(self.fd);
     }
 }
 
@@ -486,6 +618,17 @@ fn view_ino(m: u32, ino: u64) -> u64 {
     ((u64::from(m) + 2) << 32) | ino
 }
 
+/// Bytes a copy of a directory's entries takes in the kernel's heap, its
+/// names shared: nodes of 11 entries, at least 5 of them in use, in blocks
+/// of 256 bytes, and one of 340 over at least 6 of those. And room for one
+/// name more.
+pub(crate) fn copy_of(entries: &Entries) -> u64 {
+    match entries.len() as u64 {
+        0 => 0,
+        n => 1024 + 64 * n,
+    }
+}
+
 /// Bytes the names of a directory's entries take.
 pub(crate) fn names_of(entries: &Entries) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
@@ -522,7 +665,7 @@ impl Fs {
     pub fn only_read_volumes(&mut self) {
         let written = |m: &Mount| {
             let live = m.live.as_ref().filter(|l| l.write);
-            live.is_some_and(|l| l.volume.with(|t| t.disk().is_some()))
+            live.is_some_and(|l| l.volume.0.stored)
         };
         let mounts = self.views().map_or(&[][..], |v| &v.mounts);
         if !mounts.iter().flatten().any(written) {
@@ -629,11 +772,31 @@ impl Tables {
         }
     }
 
+    /// The result of [`Volume::change`], what it needs kept for the caller
+    /// to ask for.
+    pub(crate) fn changed<R>(
+        &mut self,
+        done: core::result::Result<Result<R>, Copies>,
+    ) -> Result<R> {
+        done.unwrap_or_else(|needs| {
+            self.copies = needs;
+            Err(Error::NoMemory)
+        })
+    }
+
+    /// Runs `f`, which reads, on the volume of live mount `m`.
+    fn read_volume<R>(&self, m: u32, f: impl FnOnce(&Tables) -> Result<R>) -> Result<R> {
+        self.live(m).volume.read(|t| {
+            t.disk_works()?;
+            f(t)
+        })
+    }
+
     /// Runs `f` on the volume of live mount `m`: `ReadOnly` for a change
     /// through a read-only view, `NoSpace` if `grow` bytes more would pass
-    /// the volume's limit.
+    /// the volume's limit, `NoMemory` without room for what it copies.
     fn in_volume<R>(
-        &self,
+        &mut self,
         m: u32,
         change: bool,
         grow: u64,
@@ -644,7 +807,8 @@ impl Tables {
             return Err(Error::ReadOnly);
         }
         let limit = &live.volume.0.limit;
-        live.volume.with(|t| {
+        let mut room = self.room;
+        let done = live.volume.change(&mut room, |t| {
             t.disk_works()?;
             if change {
                 t.admit_change()?;
@@ -653,7 +817,9 @@ impl Tables {
                 Volume::room(t, limit, grow)?;
             }
             f(t)
-        })
+        });
+        self.room = room;
+        self.changed(done)
     }
 
     fn live(&self, m: u32) -> &Live {
@@ -706,7 +872,8 @@ impl Tables {
     ) -> Result<Fd> {
         let write = self.live(m).write;
         let change = write && (flags.write || flags.truncate || flags.create);
-        let limit = &self.live(m).volume.0.limit;
+        let volume = self.live(m).volume.clone();
+        let limit = &volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
             if !write {
                 t.makes_no_dir(base, rest, flags)?;
@@ -719,7 +886,7 @@ impl Tables {
         })?;
         let file = ViewFd {
             mount: m,
-            volume: self.live(m).volume.clone(),
+            volume,
             fd,
         };
         let slot = self.views.get_or_insert_default().add_open(file);
@@ -729,26 +896,25 @@ impl Tables {
     }
 
     pub(crate) fn stat_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<Stat> {
-        let mut stat = self.in_volume(m, false, 0, |t| t.stat(base, rest))?;
+        let mut stat = self.read_volume(m, |t| t.stat(base, rest))?;
         stat.ino = view_ino(m, stat.ino);
         Ok(stat)
     }
 
-    pub(crate) fn mkdir_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<()> {
+    pub(crate) fn mkdir_view(&mut self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<()> {
         if !self.live(m).write {
             let new = OpenFlags {
                 create: true,
                 exclusive: true,
                 ..OpenFlags::default()
             };
-            let refused = |t: &mut Tables| t.without_change(base, rest, new);
-            return self.in_volume(m, false, 0, refused);
+            return self.read_volume(m, |t| t.without_change(base, rest, new));
         }
         self.in_volume(m, true, NAME_COST, |t| t.mkdir(base, rest))
     }
 
     pub(crate) fn unlink_view(
-        &self,
+        &mut self,
         m: u32,
         base: Option<Fd>,
         rest: &[u8],
@@ -758,7 +924,12 @@ impl Tables {
     }
 
     /// `rename` with a side in a live view: only within one volume.
-    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>, replace: bool) -> Result<()> {
+    pub(crate) fn rename_view(
+        &mut self,
+        from: Route<'_>,
+        to: Route<'_>,
+        replace: bool,
+    ) -> Result<()> {
         match (from, to) {
             (
                 Route::View {
@@ -814,7 +985,7 @@ impl Tables {
     pub(crate) fn view_cwd(&self) -> Option<Vec<u8>> {
         let views = self.views()?;
         let file = views.file(views.cwd?)?;
-        Some(file.with(|t, fd| match t.desc(fd).map(|d| d.target) {
+        Some(file.read(|t, fd| match t.desc(fd).map(|d| d.target) {
             Ok(Target::Inode(ino)) => t.path_of(ino),
             _ => b"/".to_vec(),
         }))
@@ -822,7 +993,7 @@ impl Tables {
 
     /// `fstat` of a descriptor opened through a live view.
     pub(crate) fn fstat_view(file: &ViewFd) -> Result<Option<Stat>> {
-        let stat = file.with(|t, fd| {
+        let stat = file.read(|t, fd| {
             t.disk_works()?;
             t.fstat(fd)
         })?;
@@ -843,7 +1014,7 @@ impl Tables {
     ) -> Result<(usize, Option<Vec<u8>>)> {
         let file = self.through(fd)?.ok_or(Error::NotDir)?;
         let m = file.mount;
-        file.with(|t, vfd| {
+        file.read(|t, vfd| {
             t.disk_works()?;
             let Target::Inode(ino) = t.desc(vfd)?.target else {
                 return Err(Error::NotDir);
@@ -860,12 +1031,13 @@ impl Tables {
     /// `write_with` through a live view, within its volume's limit.
     pub(crate) fn write_view(
         file: &ViewFd,
+        room: u64,
         at: u64,
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> bool,
-    ) -> Result<Option<usize>> {
+    ) -> core::result::Result<Result<Option<usize>>, Copies> {
         let limit = &file.volume.0.limit;
-        file.with(|t, fd| {
+        file.change(room, |t, fd| {
             match t.write_cost(fd, at).0 {
                 0 => {}
                 _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
@@ -891,6 +1063,9 @@ impl Tables {
         let Some(file) = self.through(fd)? else {
             return Ok(None);
         };
+        if !file.stored() {
+            return Ok(None);
+        }
         let (mount, write) = (file.mount, self.live(file.mount).write);
         file.with(|t, _| {
             t.disk_works()?;
@@ -906,7 +1081,7 @@ impl Tables {
             .views()
             .and_then(|v| v.mounts.get(mount as usize)?.as_ref()?.live.as_ref())
             .ok_or(Error::Io)?;
-        live.volume.with(|t| match t.durable() >= number {
+        live.volume.read(|t| match t.durable() >= number {
             true => Ok(true),
             false => t.disk_works().map(|()| false),
         })
@@ -930,7 +1105,20 @@ impl Tables {
     pub fn on_disk(&self) -> bool {
         self.views().is_some_and(|v| {
             let mut live = v.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
-            live.any(|l| l.volume.with(|t| t.disk().is_some()))
+            live.any(|l| l.volume.0.stored)
+        })
+    }
+
+    /// Bytes a copy of these tables copies of volumes it has files open on,
+    /// for a descriptor of its own on each.
+    pub(crate) fn volumes_cost(&self) -> u64 {
+        self.views().map_or(0, |v| {
+            let live = |(m, x): (usize, &Option<Mount>)| {
+                let live = x.as_ref()?.live.as_ref().filter(|l| !l.alone)?;
+                let open = v.open.iter().flatten().any(|f| f.mount == m as u32);
+                open.then(|| live.volume.cost())
+            };
+            v.mounts.iter().enumerate().filter_map(live).sum()
         })
     }
 
@@ -941,7 +1129,7 @@ impl Tables {
                 .iter()
                 .flatten()
                 .filter_map(|m| m.live.as_ref().filter(|l| l.owner))
-                .map(|l| l.volume.with(|t| of(t)))
+                .map(|l| l.volume.read(|t| of(t)))
                 .sum()
         })
     }
@@ -984,7 +1172,7 @@ impl Tables {
     /// mount point. `Busy` for a subtree holding `/run/rhizo`.
     pub fn snapshot(&self, path: &[u8]) -> Result<Subtree> {
         if let Route::View { mount, base, rest } = self.route(None, path)? {
-            return self.in_volume(mount, false, 0, |t| t.snapshot_in(base, rest));
+            return self.read_volume(mount, |t| t.snapshot_in(base, rest));
         }
         self.snapshot_in(None, path)
     }
@@ -1264,6 +1452,7 @@ impl Tables {
         let volume = Volume(Arc::new(Shared {
             tree: lock(tree),
             limit: AtomicU64::new(u64::MAX),
+            stored: false,
         }));
         let m = self.add_mount(Mount {
             at: root,

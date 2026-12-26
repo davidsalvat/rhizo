@@ -132,7 +132,7 @@ impl Fs {
         let size = self.tables.size();
         let copied = match Arc::strong_count(&self.tables) {
             1 => 0,
-            _ => size,
+            _ => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
     }
@@ -354,10 +354,7 @@ impl Tables {
             }
             let held = self.record(ino);
             let (bytes, names) = match &held.node {
-                Node::Dir { entries, .. } => {
-                    let names = view::names_of(entries);
-                    (names, names)
-                }
+                Node::Dir { entries, .. } => (view::copy_of(entries), view::names_of(entries)),
                 Node::File(f) => (list(f.blocks.len()), 0),
                 _ => (0, 0),
             };
