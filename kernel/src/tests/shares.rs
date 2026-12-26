@@ -408,8 +408,9 @@ fn timers_no_thread_runs_for_are_charged() {
 }
 
 /// Spec `scheduling`, "CPU time counted on request": two spinning roots, scheduled round robin,
-/// count the time one CPU gave them, within 5 %; a copy of one starts at
-/// nothing, and one that ended has no count.
+/// count the time one CPU gave them, within 5 %, the first slice from
+/// `GAP_NS` before it at most; a copy of one starts at nothing, and one that
+/// ended has no count.
 fn a_count_is_the_time_cells_ran() {
     let mut host = Host::new();
     let cells = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
@@ -426,7 +427,7 @@ fn a_count_is_the_time_cells_ran() {
         .sum();
     let passed = now_ns() - t0;
     assert!(
-        counted <= passed && counted >= passed / 100 * 95,
+        counted <= passed + rhizo_sched::GAP_NS && counted >= passed / 100 * 95,
         "{counted} ns counted of {passed}"
     );
     let copy = host.fork(cells[0], 1).expect("a copy")[0];
