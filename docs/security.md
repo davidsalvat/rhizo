@@ -229,9 +229,12 @@ and at most 256 sockets (S21).
   and fuzzed with the other control frames (`any_bytes_never_panic`,
   `any_payload_never_panics`).
 
-## Speculation (Meltdown, LazyFP)
+## Speculation (Meltdown, LazyFP, branch predictors, CPU buffers)
 
 `add-kpti` closed the Meltdown part of O3, `lazy-fp-switch` LazyFP.
+`contain-speculation` added the rest of this section. What a cell could
+still read depends on the CPU and on what the hypervisor shows of it, so
+`rhizo up` says what is missing on the machine it runs on.
 
 - **x86_64: KPTI.** On CPUs open to rogue data cache load (Intel CPUs
   without `IA32_ARCH_CAPABILITIES.RDCL_NO`, unknown vendors; not AMD or
@@ -267,9 +270,64 @@ and at most 256 sockets (S21).
   whether or not the CPU is affected. The in-kernel test
   `fp_registers_hold_nothing_of_another_cell` reads the registers after
   a cell that never used FP/SIMD ran right after one that filled them.
-- **Left open.** Spectre v1/v2, L1TF, MDS and their mitigations; the entry
-  pages themselves are readable by speculation (they hold per-CPU stack
-  pointers and the cell's own saved RDI, no other cell's data).
+- **Kernel predictions (Spectre v2).** Each x86_64 CPU turns on at start,
+  where it is offered, what keeps the kernel's indirect branches from
+  following what a cell trained: enhanced IBRS, `BHI_DIS_S` and STIBP, or
+  AMD's AutoIBRS. On AArch64, CSV2 does it with nothing to turn on; a CPU
+  without it is named at boot.
+- **Branch predictions between tenants.** A CPU that goes from one tenant's
+  (domain's) cell to another's forgets its branch predictions first, where
+  the CPU offers a barrier (IBPB). Cells of one domain take none: they are
+  one tenant. AArch64 has no such barrier for a kernel to issue; CSV2 keeps
+  predictions apart by address-space tag, which each cell has of its own
+  while there are tags for all. In-kernel tests count the barriers
+  (`a_change_of_domain_takes_one_barrier`, `one_domain_takes_no_barrier`,
+  `a_moved_cell_takes_a_barrier_on_every_cpu`).
+- **Branch history on AArch64.** A cell's branch history does not follow it
+  into the kernel: the core keeps it apart, or the kernel clears it on
+  every entry. Cores where only firmware can clear it are named at boot.
+- **Numbers a cell chooses (Spectre v1).** A descriptor number, the block of
+  a file an offset falls in, and an address a system call copies to or from
+  are bounded without a branch after their check (`rhizo_hal::index`), so a
+  mispredicted check does not reach past the table or into the kernel's
+  half. This covers those lookups, not every branch of the kernel.
+- **Data left in the CPU's buffers.** Some CPUs keep data of the kernel or
+  of another cell in internal buffers that a cell can read by speculation:
+  on Intel MDS, TAA and register file sampling, on AMD the transient
+  scheduler attacks. On x86_64 CPUs that are affected and show that `VERW`
+  clears those buffers, the kernel clears them before every return to a
+  cell and before a CPU halts. No test shows that the buffers are really
+  cleared; the tests count the clearings.
+- **Open by default: those buffers on EPYC 7763, 9V74 and 9V45** in the
+  clouds we measured. AMD lists these CPUs as affected, and the hypervisor
+  there does not show the clearing, so the kernel does not clear. A cell
+  may then read what the kernel or another cell of the same VM left in the
+  buffers of the CPU it runs on. `rhizo up` warns of it. What passes
+  between VMs, or between a VM and its host, is for the host to stop. (For
+  the 9V45 the Linux of our CI machine says `Not affected`; we follow AMD's
+  list.) `rhizo up --clear-buffers` clears there anyway, for the whole VM.
+  Nothing in the VM can confirm that this has an effect. A system call then
+  took 223 and 249 ns instead of 46 and 50 on two EPYC 9V45, and 247
+  instead of 52 on an EPYC 9V74; a CPython program took 7 to 12 % longer.
+  An affected Intel CPU has not been timed.
+- **Open: the kernel's indirect branches where the hypervisor hides IBRS**,
+  as on most cloud machines we measured (EPYC 7763, 9V74 and 9V45, Xeon
+  8573C, 8370C and 6973P-C). A cell may then steer what the kernel does
+  speculatively, and so read memory that is not its own. The kernel maps
+  the memory of every domain. No software answer was worth its cost on a
+  stable compiler (design D8). Those machines hide IBPB too, so what one
+  tenant trained can also steer another's code. The boot and `rhizo up`
+  say both. How hard a leak is there is not known.
+- **Also open.** L1TF, on old Intel CPUs, is not handled in the kernel:
+  `rhizo up` only repeats what the host's Linux says of it. Spectre v1
+  outside the lookups above. x86_64 CPUs that show IBRS without
+  `BHI_DIS_S` keep the cell's branch history in the kernel, and the boot
+  says so. Leaks between cells of one domain, attacks not published yet,
+  Rowhammer, and the caches and memory bus that VMs of one host share. The
+  entry pages are readable by speculation (they hold per-CPU stack pointers
+  and the cell's own saved RDI, no other cell's data).
+- **What to do about it.** Tenants that do not trust each other get a VM
+  each; see [`cell-hierarchy.md`](cell-hierarchy.md#tenants-hostile-to-each-other-one-vm-each).
 
 ## Randomness
 
@@ -921,7 +979,7 @@ isolates, and two agents that must not collude belong in two domains.
 | 13 | Frames of host forks | — | Same | Within a domain: accepted | — |
 | 14 | Free 2 MiB blocks | — | Large-page fallback | **Accepted** | — |
 | 15 | CPUs and scheduler | — | **High** | **Accepted, measured**: `covert.cpu_bps` below; exclusive CPU sets (D17) take the scheduler out of it, not the host cores the vCPUs share (`covert.cpu_sets_bps`) | `exclusive_sets_hold` |
-| 16 | Caches, TLB, predictors, memory bus | — | High | Out of scope (O3); CPU sets reduce private-cache sharing | — |
+| 16 | Caches, TLB, predictors, memory bus | — | High | **Predictors**: flushed when a CPU changes domain, where the CPU shows a barrier; open where it is hidden, as on most cloud machines measured (see *Speculation*). **The rest**: open (O3); CPU sets reduce private-cache sharing | `a_change_of_domain_takes_one_barrier` |
 | 17 | `CNTVCT_EL0`, `rdtsc` | — | The stopwatch | **Accepted** | — |
 | 18 | Monotonic and real time | — | — | No channel: no cell changes them | — |
 | 19, 20 | Cell and thread identifiers | Counted every cell (O6) | — | **Eliminated**: numbered from 1 in each domain, a copy unlike its source | `identifiers_are_per_domain`, `differential_colluders` |
@@ -1621,7 +1679,7 @@ These are not fixed by this change; each needs its own design.
 |---|---|---|
 | O1 | — | **Closed by `add-cell-quotas`** (see *Quotas*). What remains: a cell without a quota may still take all memory down to the reserve, as before; file data (up to `DATA_MAX`) and names are bounded per cell but not by the memory quota, so a cell holds at most its memory quota plus `DATA_MAX` of file data; a cell may hold its quota plus what it inherited from a fork. |
 | O2 | Medium | **Kernel time proportional to what a cell holds.** A call runs without preemption: reading or writing up to 64 MiB of file data, `getrandom` or `write` over gigabytes of the cell's own memory, or mapping and zeroing a large region delays every other cell for as long as it takes. Bounded by the cell's own memory, not by a time slice. |
-| O3 | Medium | **Side channels other than Meltdown are out of scope.** Meltdown is closed by `add-kpti` (KPTI on x86_64 where needed, E0PD on AArch64; see *Speculation*). Caches, branch predictors, other speculation attacks (Spectre, L1TF, MDS) and timing are not reviewed. An AArch64 CPU with neither E0PD nor CSV3 is reported, not protected. Cells see a nanosecond clock. |
+| O3 | Medium | **Side channels are closed in part.** Meltdown: closed by `add-kpti` (KPTI on x86_64 where needed, E0PD on AArch64; an AArch64 CPU with neither E0PD nor CSV3 is reported, not protected). Branch predictors and CPU buffers: `contain-speculation` uses what the CPU shows, and where a hypervisor hides it, as on most cloud machines measured, a cell may still read memory of the kernel or of another domain by speculation; the boot and `rhizo up` say so (see *Speculation*). Open: L1TF, caches and timing, which no change has reviewed. Cells see a nanosecond clock. Tenants hostile to each other need a VM each. |
 | O4 | — | **Closed by `add-crypto-random`** (see *Randomness*). What remains: a CPU without a hardware random source (an AArch64 host without FEAT_RNG under KVM) falls back to the cycle counter, and the boot says `getrandom is predictable`; there is no virtio-rng driver yet. |
 | O5 | Low | **SMEP, SMAP and PAN closed by `add-user-access-guards`.** Left: SMAP and PAN cannot see accesses through the direct map (software checks guard it); on x86_64, NMI and machine-check have no stack of their own (IST): one arriving in the two instructions of the `SYSCALL` entry before the stack switch would be pushed onto the cell's stack (the platform sends neither today). |
 | O6 | — | **Closed by `add-cell-hierarchy`** (phase 1, see [Colluding cells](#colluding-cells-add-cell-hierarchy-phase-1)). Identifiers are numbered from 1 within each domain, and a copy's differs from its source's: nothing another domain does shows in them (`identifiers_are_per_domain`, `differential_colluders`). |

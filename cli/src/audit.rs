@@ -173,6 +173,10 @@ pub struct Log {
     size: u64,
     /// The hash of the last line.
     last: [u8; 32],
+    /// The number of the kernel's last record here, 0 if none.
+    seq: u64,
+    /// The server connected to the kernel again after it.
+    reconnected: bool,
     /// Lines written since the last sync, and when that was.
     unsynced: bool,
     synced: Instant,
@@ -227,6 +231,8 @@ impl Log {
             index,
             size: 0,
             last,
+            seq: 0,
+            reconnected: false,
             unsynced: false,
             synced: Instant::now(),
         })
@@ -245,9 +251,23 @@ impl Log {
         if full {
             let after = name(&self.path);
             self.sync();
-            *self = Self::create(&self.dir, self.boot, self.index + 1, self.last)?;
+            *self = Log {
+                seq: self.seq,
+                reconnected: self.reconnected,
+                ..Self::create(&self.dir, self.boot, self.index + 1, self.last)?
+            };
             self.start(&after)?;
         }
+        let missing = record.seq.saturating_sub(self.seq + 1 + record.dropped);
+        if self.reconnected && missing > 0 {
+            self.line(json!({ "host": {
+                "kind": "records-lost",
+                "after": self.seq,
+                "before": record.seq,
+                "count": missing,
+            } }))?;
+        }
+        self.reconnected = false;
         self.line(json!({
             "seq": record.seq,
             "ns": record.ns,
@@ -257,7 +277,18 @@ impl Log {
             "count": record.count,
             "dropped": record.dropped,
             "detail": String::from_utf8_lossy(&record.detail),
-        }))
+        }))?;
+        self.seq = record.seq;
+        Ok(())
+    }
+
+    /// The server lost its connection to the kernel and has another: says so,
+    /// and after which record some may be lost. If the kernel's next one shows
+    /// that they are, [`append`](Self::append) says between which two.
+    pub fn reconnected(&mut self) -> Result<(), String> {
+        self.reconnected = true;
+        let after = self.seq;
+        append_host(&self.dir, &json!({ "kind": "reconnected", "after": after }))
     }
 
     /// Takes up a record of its own the host appended to this file
@@ -787,6 +818,38 @@ mod tests {
         log.size = FILE_MAX; // as if it were full
         overtaken(&dir, || log.append(&record(2, Kind::Moved, 4, 0)).unwrap());
         assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// After the server connected to the kernel again the log says so, and
+    /// between which two records some are missing, if they are (spec
+    /// `control-plane`, "The server connects again").
+    #[test]
+    fn records_lost_with_a_connection_are_said() {
+        let dir = temp("reconnected");
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(1, Kind::Policy, 3, 0)).unwrap();
+        log.reconnected().unwrap();
+        log.append(&record(2, Kind::Policy, 3, 0)).unwrap();
+        log.reconnected().unwrap();
+        // The kernel counts 2 of the 5 missing as dropped itself.
+        log.append(&record(8, Kind::Moved, 4, 2)).unwrap();
+        let said: Vec<Value> = lines(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|l| l.value?.get("host").cloned())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                json!({ "kind": "reconnected", "after": 1 }),
+                json!({ "kind": "reconnected", "after": 2 }),
+                json!({ "kind": "records-lost", "after": 2, "before": 8, "count": 3 }),
+            ]
+        );
+        let problems = verify(&dir).unwrap().problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("missing: 3 records between seq 2 and 8"));
         let _ = fs::remove_dir_all(dir);
     }
 

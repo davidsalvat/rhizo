@@ -561,7 +561,9 @@ fn run_gang(
                         cost::sample(gang.id, regs.pc);
                     }
                     ticks += 1;
-                    if ticks >= cost::ticks_per_slice() && !gang.ending.load(Ordering::Acquire) {
+                    if (ticks >= cost::ticks_per_slice() || volumes::cuts_slice(cpu, start))
+                        && !gang.ending.load(Ordering::Acquire)
+                    {
                         // The end of this CPU's slice: it looks at the run
                         // queues again (a waiting cell goes first).
                         gang.locked(shared, ptr, |cell| cell.put_back(cpu, tid, Some(&regs)));

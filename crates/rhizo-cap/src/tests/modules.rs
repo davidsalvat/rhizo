@@ -389,6 +389,18 @@ fn agent_tree() -> Tree {
     t
 }
 
+/// A cell keeps limits as long as it has a module budget to carve from them.
+#[test]
+fn no_module_budget_without_limits() {
+    let mut t = agent_tree();
+    let none = Limits::UNLIMITED;
+    let set = |t: &mut Tree| t.set_limits(1, none, Actor::Host, &no_use);
+    assert_eq!(set(&mut t), Err(Error::Unlimited));
+    t.set_modules(1, Policy::EMPTY, Actor::Host, &no_use)
+        .unwrap();
+    assert_eq!(set(&mut t), Ok(()));
+}
+
 /// The module children above a number, as the host's table enters them: no
 /// other child, none that ended, and those of one subtree if asked.
 #[test]

@@ -193,7 +193,8 @@ pub fn unseen_warnings(unseen: &str) -> Vec<String> {
              clear them, so the kernel does not: a cell may read what the kernel or another cell \
              left there. Give tenants that do not trust each other a VM each, or start with \
              --clear-buffers, which clears them anyway: nothing here can confirm that it has an \
-             effect, and system calls take longer"
+             effect, and on the AMD CPUs measured each system call takes about 0.2 us longer, a \
+             CPython program 7 to 12%"
                 .into(),
         );
     }
@@ -390,7 +391,10 @@ mod tests {
             }
         }
         assert!(unseen_warnings(&predictions.to_string())[0].contains("another VMM"));
-        assert!(unseen_warnings(&clearing.to_string())[0].contains("--clear-buffers"));
+        let hidden = &unseen_warnings(&clearing.to_string())[0];
+        for part in ["--clear-buffers", "0.2 us longer"] {
+            assert!(hidden.contains(part), "{hidden}");
+        }
     }
 
     #[test]

@@ -402,6 +402,11 @@ static TURNS_HELD: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ktest")]
 static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
 
+/// The replies are left until so many requests are answered, then taken as
+/// if the broker had answered the last one first (tests); 0: as they come.
+#[cfg(feature = "ktest")]
+static LAST_FIRST: AtomicU32 = AtomicU32::new(0);
+
 /// The copies the broker makes are closed, and their cells told that it
 /// refused them, as one with too much to do does (tests).
 #[cfg(feature = "ktest")]
@@ -421,6 +426,11 @@ static LINK_HELD: AtomicBool = AtomicBool::new(false);
 /// turn.
 const PART: usize = rhizo_cap::limits::MESSAGE_MAX as usize / 4;
 const _: () = assert!(PART <= frame::TOKENS_MAX);
+
+/// Most tokens a turn may ask for: those of the longest answer, a channel
+/// message whose first word is 0.
+const ANSWER_MAX: u32 = rhizo_cap::limits::MESSAGE_MAX / 4 - 1;
+const _: () = assert!(ANSWER_MAX as usize <= frame::TOKENS_MAX);
 
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
@@ -577,6 +587,10 @@ impl Link {
                     let turn = s.turns.pop_front().expect("a turn waits");
                     if turn.max == 0 && turn.tokens.is_empty() {
                         let _ = net.answer_turn(s.end, &Answer::Tokens(Vec::new()).encode());
+                        continue;
+                    }
+                    if turn.max > ANSWER_MAX {
+                        let _ = net.answer_turn(s.end, &Answer::Failed(EINVAL).encode());
                         continue;
                     }
                     s.busy = true;
@@ -867,6 +881,10 @@ impl Link {
                 Err(_) => return false,
             }
         }
+        #[cfg(feature = "ktest")]
+        if self.proved && !self.last_first() {
+            return true;
+        }
         loop {
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
@@ -884,6 +902,35 @@ impl Link {
                 Err(_) => return false,
             }
         }
+    }
+
+    /// Once as many requests are answered as [`LAST_FIRST`] says, puts the
+    /// replies to the last one first, each request's in their order; `false`
+    /// until then.
+    #[cfg(feature = "ktest")]
+    fn last_first(&mut self) -> bool {
+        let asked = LAST_FIRST.load(Ordering::Relaxed);
+        if asked == 0 {
+            return true;
+        }
+        let (mut at, mut done) = (0, 0);
+        let mut answers = Vec::<(u32, Vec<u8>)>::new();
+        while let Ok((header, reply, used)) = Reply::decode(&self.inbound[at..]) {
+            done += u32::from(!matches!(reply, Reply::Tokens { .. }));
+            let frame = &self.inbound[at..at + used];
+            match answers.iter_mut().find(|a| a.0 == header.id) {
+                Some((_, frames)) => frames.extend_from_slice(frame),
+                None => answers.push((header.id, frame.to_vec())),
+            }
+            at += used;
+        }
+        if done < asked {
+            return false;
+        }
+        LAST_FIRST.store(0, Ordering::Relaxed);
+        let frames = answers.iter().rev().flat_map(|a| a.1.iter().copied());
+        self.inbound.splice(..at, frames.collect::<Vec<u8>>());
+        true
     }
 
     /// Starts the proof on a new connection to `port` (design D1 of
@@ -1170,6 +1217,19 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn hold_accel_replies(hold: bool) {
         REPLIES_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Leaves the replies to the next `requests` until all are there, and
+    /// takes them as from a broker that answers the last one first (tests).
+    #[cfg(feature = "ktest")]
+    pub fn reverse_accel_replies(requests: u32) {
+        LAST_FIRST.store(requests, Ordering::Relaxed);
+    }
+
+    /// Whether they were taken so (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_replies_reversed() -> bool {
+        LAST_FIRST.load(Ordering::Relaxed) == 0
     }
 
     /// Has copies refused while `refuse`, as by a broker with too much to
