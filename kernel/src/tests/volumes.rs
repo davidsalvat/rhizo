@@ -67,7 +67,7 @@ fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
 /// held.
 fn hold_in_fsync(host: &mut Host, cell: u32) {
     disk::hold_answers(true);
-    run_until(host, |h| h.waits(cell) && !h.asleep(cell));
+    run_until(host, |h| h.waits_on_disk(cell));
 }
 
 /// How the request under way ended, with the grant it made.
@@ -317,7 +317,7 @@ fn volume_commit_is_not_paid_by_another_domain() {
     assert!(host.kill(writer));
     let other = spawn(&mut host, "volume", &[b"rounds", b"1"]);
     grant(&mut host, b"small", other, true).expect("granted");
-    run_until(&mut host, |h| h.waits(other) && !h.asleep(other));
+    run_until(&mut host, |h| h.waits_on_disk(other));
     assert!(volume_commits(b"small"), "its own is begun by its call");
     assert!(!volume_commits(b"kept"), "begun by another domain's call");
     hold_volume_sends(false);
@@ -381,7 +381,7 @@ fn fill_the_disk(host: &mut Host, cells: [u32; 5]) -> Vec<u32> {
     volumes_served();
     for cell in cells {
         assert!(host.write_file(cell, b"/go", b""));
-        run_until(host, |h| h.waits(cell) && !h.asleep(cell));
+        run_until(host, |h| h.waits_on_disk(cell));
     }
     let mut waiting = volumes_served().0;
     waiting.dedup(); // one volume's, from two CPUs at once
@@ -1394,7 +1394,8 @@ fn volume_attach_ends_with_the_disk() {
     let numbers = WAITERS.map(volume_number);
     hold_in_fsync(&mut host, cell);
     let waiting = fill_the_disk(&mut host, cells);
-    assert!(waiting.ends_with(&numbers[2..]), "a full queue");
+    let last = waiting.ends_with(&numbers[2..]);
+    assert!(last, "a full queue: {waiting:?} of {numbers:?}");
     let before = memory::RESERVE.frames();
     host.attach_volume(b"small").expect("started");
     host.poll_disk(late());
