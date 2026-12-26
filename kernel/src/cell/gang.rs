@@ -610,6 +610,8 @@ fn run_gang(
                 cell.offer(shared, ptr); // nothing any more
             }
         });
+    } else {
+        not_counted(cpu);
     }
     leave_gang(shared, cpu, ptr);
 }

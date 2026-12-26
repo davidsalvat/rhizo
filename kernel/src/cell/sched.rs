@@ -70,10 +70,13 @@ static ENDED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NOT_COUNTED) }; MA
 
 const NOT_COUNTED: u64 = u64::MAX;
 
-/// Whether a slice was ever counted on this machine: until then no entry of
-/// [`ENDED`] holds an end, and a slice nothing counts pays one test for it.
-/// Each CPU stores its own ends only, so it never misses the first.
+/// Whether a quota ever counted a slice on this machine: until then, a slice
+/// nothing counts has no end to forget, and pays one test for it. Each CPU
+/// stores its own ends only, so it never misses the first.
 static COUNTS: AtomicBool = AtomicBool::new(false);
+
+/// Cells share by weight: every slice is counted.
+pub(super) static WEIGHTS: AtomicBool = AtomicBool::new(false);
 
 /// Whether a host operation waits for cell `id`.
 pub(super) fn claimed(id: u32) -> bool {
@@ -447,9 +450,6 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             } else if filed {
                 file(s, Some(cpu), live);
             } else {
-                if COUNTS.load(Ordering::Relaxed) && s.sched.shares().is_none() {
-                    forget_end(cpu);
-                }
                 s.sched.requeue_charged(cpu, live, || slice(cpu));
             }
         }
@@ -514,7 +514,6 @@ fn slice_apart(cpu: usize, taken: u64, ended: u64) -> (u64, u64) {
     if ended > taken && ended != NOT_COUNTED {
         return (ended - taken, ended);
     }
-    COUNTS.store(true, Ordering::Relaxed);
     let end = now_ns();
     ENDED[cpu].store(end, Ordering::Relaxed);
     (end.saturating_sub(slice_start(ended, taken)), end)
@@ -523,15 +522,16 @@ fn slice_apart(cpu: usize, taken: u64, ended: u64) -> (u64, u64) {
 /// The length of the slice `cpu` ran, for a quota: the shares, asking after
 /// it, count the same.
 pub(super) fn count_slice(cpu: usize) -> u64 {
+    COUNTS.store(true, Ordering::Relaxed);
     let (ns, end) = slice(cpu);
     TAKEN[cpu].store(end - ns, Ordering::Relaxed);
     ns
 }
 
-/// The slice `cpu` ran is over and no share counts it: the next starts when
-/// its cell is taken, unless a quota counted this one.
+/// `cpu` ran a slice no quota counts: while cells share by turns, the next
+/// starts when its cell is taken.
 #[inline(always)]
-fn unshared(cpu: usize) {
+pub(super) fn not_counted(cpu: usize) {
     if COUNTS.load(Ordering::Relaxed) {
         forget_end(cpu);
     }
@@ -540,7 +540,7 @@ fn unshared(cpu: usize) {
 #[cold]
 #[inline(never)]
 fn forget_end(cpu: usize) {
-    if ENDED[cpu].load(Ordering::Relaxed) <= TAKEN[cpu].load(Ordering::Relaxed) {
+    if !WEIGHTS.load(Ordering::Relaxed) {
         ENDED[cpu].store(NOT_COUNTED, Ordering::Relaxed);
     }
 }
@@ -548,9 +548,8 @@ fn forget_end(cpu: usize) {
 /// [`charge`], only while cells share by weight.
 #[inline(always)]
 pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
-    match s.sched.shares() {
-        Some(_) => charge(s, cpu, id),
-        None => unshared(cpu),
+    if s.sched.shares().is_some() {
+        charge(s, cpu, id);
     }
 }
 
