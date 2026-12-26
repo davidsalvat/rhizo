@@ -2367,9 +2367,13 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
 
 /// Cells that print, and an audit log that cannot be written, do not take the
 /// VM in `state` away from its operator ([`answers_past_output`],
-/// [`answers_past_a_stuck_log`]).
+/// [`answers_past_a_stuck_log`]). Over a serial line, not `over_vsock`, four
+/// cells that print do (issue #693): that case is skipped there, which is
+/// said. On a CI runner with KVM the step fails without a vsock
+/// ([`vsock_required`]).
 fn operator_keeps_the_way(
     state: &Path,
+    over_vsock: bool,
     must: &dyn Fn(bool, &str, &str) -> Result,
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
@@ -2379,6 +2383,13 @@ fn operator_keeps_the_way(
         (1, Serving::Slowly),
         (1, Serving::Stopped),
     ] {
+        if cells > 1 && !over_vsock {
+            report::text(
+                "[xtask] control: SKIPPED 4 cells that print over a serial line: they hold up \
+                 the operator (issue #693)",
+            );
+            continue;
+        }
         let answered = answers_past_output(state, cells, serving);
         let (Ok(said) | Err(said)) = &answered;
         report::text(&format!("[xtask] control: {said}"));
@@ -2397,19 +2408,20 @@ fn operator_keeps_the_way(
         "cells that print do not end the connection to the kernel",
         "the same connection all along",
     )?;
-    let answered = answers_past_a_stuck_log(state);
+    let answered = answers_past_a_stuck_log(state, over_vsock);
     report::text(&format!(
         "[xtask] control: the audit log stuck: {answered:?}, connection ended: {}",
         ended()
     ));
     must(
-        answered.as_ref().is_ok_and(|a| a.0 > 0) && ended(),
-        &format!("requests are answered after the kernel ended the connection: {answered:?}"),
-        "one answer to each request, some an error, and a reply to one made after",
+        answered.as_ref().is_ok_and(|a| (a.0 > 0) == over_vsock) && ended() == over_vsock,
+        &format!("requests are answered after the server read nothing: {answered:?}"),
+        "one answer to each request, over vsock some an error as the connection ended, and a \
+         reply to one made after",
     )?;
     ok(&["ps"])?;
     must(
-        ok(&["audit", "tail"])?.contains("host reconnected"),
+        !over_vsock || ok(&["audit", "tail"])?.contains("host reconnected"),
         "the audit log says that the server connected again",
         "a `reconnected` record in `rhizo audit tail`",
     )
@@ -2449,9 +2461,7 @@ enum Serving {
 /// `list` is answered after. It bites on Firecracker: an emulated CPU prints
 /// too slowly to fill the kernel's queue before the host has read it.
 fn answers_past_output(state: &Path, cells: usize, serving: Serving) -> Result<String> {
-    let info = std::fs::read_to_string(state.join("state")).map_err(|e| e.to_string())?;
-    let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
-    let pid: i32 = pid.and_then(|p| p.parse().ok()).ok_or("no server")?;
+    let pid = server_pid(state)?;
     let signal = |signal| {
         // SAFETY: a signal to one process, the server this step started.
         unsafe { libc::kill(pid, signal) };
@@ -2536,84 +2546,137 @@ fn answers_past_output(state: &Path, cells: usize, serving: Serving) -> Result<S
 struct Frames(stdio::BufReader<UnixStream>, Decoder);
 
 impl Frames {
-    /// The next one, and the request it answers.
-    fn next(&mut self) -> Result<(u32, Message)> {
+    /// The next one within `wait`, and the request it answers.
+    fn within(&mut self, wait: Duration) -> Result<Option<(u32, Message)>> {
         let mut byte = [0];
+        let _ = self.0.get_ref().set_read_timeout(Some(wait));
         loop {
-            let read = self.0.read_exact(&mut byte);
-            read.map_err(|e| format!("no more from the server: {e}"))?;
+            match self.0.read_exact(&mut byte) {
+                Err(e) if e.kind() == stdio::ErrorKind::WouldBlock => return Ok(None),
+                read => read.map_err(|e| format!("no more from the server: {e}"))?,
+            }
             if let Some(Item::Frame(f)) = self.1.push(byte[0]) {
                 let message = Message::decode(&f).map_err(|e| e.as_str().to_string())?;
-                return Ok((f.id, message));
+                return Ok(Some((f.id, message)));
             }
         }
     }
+
+    /// The next one within a minute.
+    fn next(&mut self) -> Result<(u32, Message)> {
+        let next = self.within(Duration::from_secs(60))?;
+        next.ok_or_else(|| "nothing from the server for a minute".into())
+    }
+}
+
+/// The process of the background server of the VM in `state`.
+fn server_pid(state: &Path) -> Result<i32> {
+    let info = std::fs::read_to_string(state.join("state")).map_err(|e| e.to_string())?;
+    let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
+    pid.and_then(|p| p.parse().ok())
+        .ok_or_else(|| "the state names no server".into())
 }
 
 /// Spec `control-plane`, "The server connects again": the audit log of the VM
 /// in `state` cannot be written (its lock is taken), so the server reads no
-/// more, and the replies to a client's `list`s are more than the kernel's
-/// queue holds. Each request gets one answer once the log can be written, and
-/// so does one made after. Returns how many got an error, and when the last
-/// one was answered.
-fn answers_past_a_stuck_log(state: &Path) -> Result<(usize, Duration)> {
+/// more from the kernel. With `ends`, a client then asks for lists until one
+/// is refused for want of a connection: their replies filled the kernel's
+/// queue and all there is before it, and the kernel ended the connection.
+/// Without (a serial line, which only waits), it asks for 512 KiB of them.
+/// Once the log can be written each request gets one answer, and so does one
+/// made after. Returns how many got an error, and what happened in figures.
+fn answers_past_a_stuck_log(state: &Path, ends: bool) -> Result<(usize, String)> {
+    let server = server_pid(state)?.to_string();
     let stream = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let mut to = stream.try_clone().map_err(|e| e.to_string())?;
     let mut frames = Frames(stdio::BufReader::new(stream), Decoder::any_version());
+    let mut ask = |request: &Request, ids: std::ops::Range<u32>| {
+        let all: Vec<u8> = ids.flat_map(|id| request.encode(id)).collect();
+        to.write_all(&all).map_err(|e| e.to_string())
+    };
     let run = Request::Run(Run {
         image: b"idle".to_vec(),
         argv: vec![b"idle".to_vec()],
         ..Run::default()
     });
-    for id in 1..=16 {
-        to.write_all(&run.encode(id)).map_err(|e| e.to_string())?;
+    for id in 1..17 {
+        ask(&run, id..id + 1)?;
         match frames.next()? {
             (_, Message::Done { .. }) => {}
             other => return Err(format!("`run idle`: {other:?}")),
         }
     }
-    to.write_all(&Request::List.encode(17))
-        .map_err(|e| e.to_string())?;
-    let (_, list) = frames.next()?;
-    let n = (6 << 20) / list.encode(17).len() as u32;
+    ask(&Request::List, 17..18)?;
+    let list = frames.next()?.1.encode(17).len();
 
     let log = std::fs::File::open(state.join("audit/lock")).map_err(|e| e.to_string())?;
     log.lock().map_err(|e| e.to_string())?;
-    // The first request's record is what the server waits to write.
-    let first = 18;
-    let mut left: std::collections::HashSet<u32> = (first..=first + n).collect();
-    let mut all = run.encode(first);
-    all.extend((first + 1..=first + n).flat_map(|id| Request::List.encode(id)));
-    let sent = thread::spawn(move || to.write_all(&all).map(|()| to));
-    thread::sleep(Duration::from_secs(10));
-    drop(log);
-    let t0 = Instant::now();
-    let mut failed = 0;
-    while !left.is_empty() {
-        let next = frames.next();
-        let (id, message) = next.map_err(|e| format!("{} of {n} not answered: {e}", left.len()))?;
+    // The record of this start is what the server waits to write. Only then
+    // does it surely read no more: the kernel sends the replies to all it was
+    // asked at once before their records.
+    ask(&run, 18..19)?;
+    let waits = |line: &str| line.contains("-> FLOCK") && line.split(' ').any(|w| w == server);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string("/proc/locks")
+        .map_err(|e| e.to_string())?
+        .lines()
+        .any(waits)
+    {
+        if Instant::now() > deadline {
+            return Err("the server does not wait for the audit log's lock".into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut left = std::collections::HashSet::from([18]);
+    let (mut next, mut failed) = (19, 0);
+    let mut answer = |left: &mut std::collections::HashSet<u32>, id, message: Message| {
         failed += usize::from(matches!(message, Message::Failed { .. }));
-        if !left.remove(&id) {
-            return Err(format!("request {id} answered twice: {message:?}"));
+        match left.remove(&id) {
+            true => Ok(failed),
+            false => Err(format!("request {id} answered twice: {message:?}")),
+        }
+    };
+    let mut refused = 0;
+    while refused == 0 && (ends || (next as usize - 19) * list < 512 << 10) {
+        if Instant::now() > deadline + Duration::from_secs(60) {
+            let asked = left.len() * list;
+            return Err(format!("{asked} bytes of replies did not end it"));
+        }
+        ask(&Request::List, next..next + 100)?;
+        left.extend(next..next + 100);
+        next += 100;
+        while let Some((id, message)) = frames.within(Duration::from_millis(20))? {
+            refused = answer(&mut left, id, message)?;
         }
     }
-    let answered = t0.elapsed();
-    let sent = sent.join().map_err(|_| "the client panicked")?;
-    let mut to = sent.map_err(|e| e.to_string())?;
-    let mut id = first + n;
+    drop(log);
+    let t0 = Instant::now();
+    while !left.is_empty() {
+        let (id, message) = frames
+            .next()
+            .map_err(|e| format!("{} of {next} not answered: {e}", left.len()))?;
+        refused = answer(&mut left, id, message)?;
+    }
+    let said = format!(
+        "{} requests, {} KiB of replies asked for, {refused} errors, the last answer {:?} after \
+         the log could be written",
+        next - 18,
+        ((next as usize - 19) * list) >> 10,
+        t0.elapsed()
+    );
     loop {
-        id += 1;
-        to.write_all(&Request::List.encode(id))
-            .map_err(|e| e.to_string())?;
+        ask(&Request::List, next..next + 1)?;
         match frames.next()? {
-            (of, Message::Done { .. }) if of == id => return Ok((failed, answered)),
+            (of, Message::Done { .. }) if of == next => return Ok((refused, said)),
             // Not connected again yet.
-            (of, Message::Failed { .. }) if of == id && t0.elapsed() < Duration::from_secs(60) => {
+            (of, Message::Failed { .. })
+                if of == next && ends && t0.elapsed() < Duration::from_secs(60) =>
+            {
                 thread::sleep(Duration::from_millis(20));
             }
-            other => return Err(format!("`list` {id} once connected again: {other:?}")),
+            other => return Err(format!("`list` {next} once connected again: {other:?}")),
         }
+        next += 1;
     }
 }
 
@@ -6193,22 +6256,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
         "no listener, 1 child, nothing built",
     )?;
-    // Cells that print, what is left for the operator (issue #669), and the
-    // audit log stuck: about the queue of the vsock connection.
+    // Cells that print and an audit log stuck, and what is left for the
+    // operator (issue #669).
     up_with(&[])?;
     report::text(&format!(
         "[xtask] control: `list` with nothing printed: {:?}",
         list_time(&state)?
     ));
-    let console = || std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
-    if console().contains("control frames over vsock") {
-        operator_keeps_the_way(&state, &must, &ok)?;
-    } else {
-        report::text(
-            "[xtask] control: SKIPPED cells that fill the way to the host, and a stuck audit \
-             log: they need a vsock, as a serial line has no queue",
-        );
-    }
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    let over_vsock = console.contains("[rhizo] control frames over vsock");
+    operator_keeps_the_way(&state, over_vsock, &must, &ok)?;
     ok(&["down"])?;
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");

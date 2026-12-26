@@ -56,6 +56,11 @@ On the serial line the kernel has no queue, so a full one stops the VM's CPU
 until the disk goes on. That is what a serial line does with any reader, and
 it is used only where there is no vsock.
 
+Nor does the bound of `keep-room-for-the-operator` help there: it is one on the
+kernel's queue. On a serial line several cells that print still hold up the
+operator, though they do not end the connection (issue #693). The `control`
+step runs that one case over vsock only, and says so.
+
 ## D3: What the log says
 
 At each new connection the server appends
