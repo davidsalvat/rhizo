@@ -165,6 +165,29 @@ fn a_locked_directory_is_not_shared() {
 }
 
 proptest! {
+    /// A saved file with any lock bits on its descriptions is read only if a
+    /// cell could have left them: refused if a device, the console or a
+    /// file twice over has them.
+    #[test]
+    fn forged_flocks_are_refused(bits in prop::collection::vec(prop_oneof![9 => Just(0u32), 1 => 1..4u32], 7)) {
+        let (mut fs, [a, b, dup]) = files();
+        fs.close(dup).unwrap();
+        let c = fs.open(None, b"/f", RDONLY, 0).unwrap();
+        let g = fs.open(None, b"/g", CREATE, 2).unwrap();
+        let null = fs.open(None, b"/dev/null", RW, 2).unwrap();
+        let (pipe, _) = fs.pipe(false, false).unwrap();
+        let fds = [a, b, c, g, null, pipe, 0];
+        for (&fd, &bits) in fds.iter().zip(&bits) {
+            fs.desc_mut(fd).unwrap().flags |= bits << 28;
+        }
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let on_f = &bits[..3];
+        let alone = !on_f.contains(&2) || on_f.iter().filter(|&&b| b != 0).count() == 1;
+        let legal = alone && !bits.contains(&3) && bits[4..] == [0; 3];
+        prop_assert_eq!(Fs::decode(&bytes).is_ok(), legal);
+    }
+
     /// Against a model of one entry for each byte and holder.
     #[test]
     fn ranges_are_the_bytes_locked(

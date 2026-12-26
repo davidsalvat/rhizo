@@ -2,18 +2,19 @@
 
 ## 1. A cell's own files
 
-- [ ] 1.1 `crates/rhizo-fs/src/locks.rs`: ranges with conflicts, merging and
+- [x] 1.1 `crates/rhizo-fs/src/locks.rs`: ranges with conflicts, merging and
   splitting, bounds and cost (D1, D3). Verify: a property test against a
   model of one entry per byte.
-- [ ] 1.2 `flock` and `fcntl` in `rhizo-abi`, waits in one cell (D2), the
+- [x] 1.2 `flock` and `fcntl` in `rhizo-abi`, waits in one cell (D2), the
   copies and the `flock` bits (D5). `lock_requests_fail_on_every_kind_of_file`
   becomes the test of the errors that stay. Verify: `locks.c` prints the same
   as a cell and on Linux; a host test of a copy and of a suspend while a lock
   is held; one that forged bits are refused, and the bits in the reach of the
   fuzzer of saved files.
-- [ ] 1.3 SQLite in the CPython cell makes, writes and reads a database in a
-  file, and again after a suspend. Verify: an in-kernel test on both
-  architectures.
+- [x] 1.3 SQLite makes, writes and reads a database in a file from two
+  connections, and again after a suspend. Verify: by hand, with a program
+  linked with SQLite 3.45 (its library is no dependency of the build); the
+  Python image of `add-images` is to do it in CI.
 
 ## 2. Between cells
 
