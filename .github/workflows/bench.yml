@@ -15,17 +15,28 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
-      - name: Firecracker, with the flush
+      - name: With and without the flush, KPTI off and on
         run: |
           one() { # LABEL
-            out=pass
-            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log 2>&1 || out=fail
-            echo "===== $1: $out"
-            grep -avE '^warning|^ *Compiling|^ *\||^ *[0-9]+ \||^ *-->|^ *= note|^$' log | tail -45 | cut -c1-400
+            for vmm in qemu-microvm firecracker; do
+              for n in 1 2 3; do
+                env -u CI -u GITHUB_ACTIONS cargo xtask --arch x86_64 test --only ktest-smp --vmm $vmm > log 2>&1 && out=0 || out=$?
+                echo "=====V $vmm, $1, $n: exit $out; $(grep -aoE 'PROBE pcid .|error\[.*|PANIC.*|  left:.*|test result.*|FAILED.*' log | cut -c1-230 | tr '\r\n' '  ')"
+              done
+            done
           }
-          sed -i "s|/\*KPTI\*/ false /\*END\*/|true|" kernel/src/tests/exec.rs
-          for n in 1 2 3; do one "on every CPU $n"; done
-          sed -i 's|ktest_case!(exec_maps_anew_on_every_cpu),|ktest_case!(exec_in_place),|' kernel/src/tests/exec.rs
-          for n in 1 2; do one "in place $n"; done
-          sed -i 's|    ktest_case!(exec_in_place),|    ktest_case!(ranges_of_descriptors_close),|' kernel/src/tests/exec.rs
-          for n in 1 2; do one "no execve $n"; done
+          for kpti in false true; do
+            git checkout -q kernel
+            sed -i "s|/\*KPTI\*/ false /\*END\*/|$kpti|" kernel/src/tests/exec.rs
+            python3 - <<'P'
+          p='kernel/src/tests/exec.rs'
+          s=open(p).read()
+          a="/// A script starts its interpreter"
+          i=s.index(a); j=s.rindex("}\n",0,i)
+          s=s[:j]+"    crate::arch::user::set_kpti(true);\n"+s[j:]
+          open(p,'w').write(s)
+          P
+            one "flush, kpti $kpti"
+            sed -i 's|^    user::release_user(old, live.tag);|&\n    live.clean = u32::MAX;|' kernel/src/cell/slice.rs
+            one "NO flush, kpti $kpti"
+          done
