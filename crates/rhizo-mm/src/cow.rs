@@ -193,6 +193,12 @@ pub trait Frames {
     fn credit(&mut self, bytes: u64) {
         let _ = bytes;
     }
+    /// Counts `frames` more copied of what whoever these frames are for
+    /// shares; returns all it copied (0 if they are not metered).
+    fn copied(&mut self, frames: u64) -> u64 {
+        let _ = frames;
+        0
+    }
 }
 
 const ENTRIES: u64 = 512;

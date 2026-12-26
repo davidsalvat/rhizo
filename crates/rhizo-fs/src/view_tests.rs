@@ -873,7 +873,7 @@ fn live_view_kept_by_its_owners() {
         let mine = [b'a' + i as u8];
         assert_eq!(fs.write(long, &mine, Some(0)), Ok(1));
         write_file(fs, b"/work/mine", &mine).unwrap();
-        assert!(fs.write_cost(long, 1 << 20) > 0, "its memory's to pay");
+        assert!(fs.write_cost(long, 1 << 20).0 > 0, "its memory's to pay");
     }
     for (i, fs) in all.iter_mut().enumerate() {
         let mine = [b'a' + i as u8];

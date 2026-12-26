@@ -787,7 +787,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
             Some(left) => ((counted + list.min(left)).min(bytes), 0),
-            None => (0, self.holds() + counted.div_ceil(FRAME_SIZE)),
+            None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
             self.services.make_room();
@@ -798,13 +798,42 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         let charged = self.frames.charge(counted);
         if !charged {
             self.services.release();
+        } else if !self.reserved() {
+            self.frames.copied(bytes / FRAME_SIZE);
         }
         charged
     }
 
-    /// [`files_hold`] of the cell's files.
+    /// [`files_hold`] of the cell's files, and without a memory limit what
+    /// they gave back that others hold: it freed nothing, so it is not
+    /// credited (design D3 of `finite-default-limits`).
     fn held(&self) -> u64 {
-        files_hold(self.fs)
+        files_hold(self.fs) + if self.reserved() { 0 } else { self.fs.kept() }
+    }
+
+    /// What a cell without a memory limit is asked by for `bytes` it copies
+    /// of what its files share: what it copied and those (a source that
+    /// holds much goes on), half as much again. So it is refused at twice
+    /// what is left free and not at three times, as a page: a refusal here
+    /// is an error the cell sees, and it still can write its pages, where a
+    /// refusal ends it (design D3 of `finite-default-limits`).
+    fn copied_with(&mut self, bytes: u64) -> u64 {
+        let copied = self.frames.copied(0) + bytes.div_ceil(FRAME_SIZE);
+        copied + copied / 2
+    }
+
+    /// Before a cell without a memory limit copies a file block that others
+    /// hold: whether it may, by all it copied, and counts it (design D3 of
+    /// `finite-default-limits`).
+    #[cold]
+    #[inline(never)]
+    fn copy_block(&mut self) -> bool {
+        let copied = self.copied_with(files::FILE_BLOCK);
+        let given = self.services.can_store(files::FILE_BLOCK, copied);
+        if given {
+            self.frames.copied(files::FILE_BLOCK / FRAME_SIZE);
+        }
+        given
     }
 
     /// Makes the tables of the cell's files its own, which a copy of the cell
