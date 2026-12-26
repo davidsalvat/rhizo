@@ -757,6 +757,10 @@ impl Server {
             }
             None => {}
         }
+        // Task 4.2 of `add-volumes` serves them.
+        if request.names_volumes() {
+            return refuse(Error::UnknownKind);
+        }
         match request {
             Request::Run(run) => self.run(id, run),
             Request::List => self.list(None, None),
@@ -935,6 +939,9 @@ impl Server {
             }
             Request::Connect { cell, port } => self.connect(id, cell, port),
             Request::Bytes { .. } => refuse(Error::Invalid), // taken by `handle`
+            Request::Volumes | Request::VolumeCreate { .. } | Request::VolumeRemove(_) => {
+                refuse(Error::UnknownKind)
+            }
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => Ok(Body::None),
             Request::Input { cell, data } => self.input(cell, Some(&data)),
@@ -985,6 +992,7 @@ impl Server {
                 placement,
                 bind,
                 bind_accel,
+                bind_volume: _,
             } => {
                 // A bundle is loaded from here, past `load`'s frame: a
                 // debug build's stack holds the deeper path of its members.
@@ -1008,7 +1016,7 @@ impl Server {
                 object,
                 rights,
                 label,
-            } => self.grant(to, object, rights, &label),
+            } => self.grant(to, &object, rights, &label),
             Request::Revoke(grant) => self.revoke(grant),
             Request::Grants(cell) => self.grants(cell, None),
             Request::Accel {
@@ -2213,6 +2221,9 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Unwatch { .. } => ("unwatch", 0),
         Request::Connect { cell, .. } => ("connect", *cell),
         Request::Bytes { .. } => ("bytes", 0),
+        Request::Volumes => ("volumes", 0),
+        Request::VolumeCreate { .. } => ("volume create", 0),
+        Request::VolumeRemove(_) => ("volume rm", 0),
         Request::CloseInput(cell) => ("close input", *cell),
         Request::Freeze(cell) => ("freeze", *cell),
         Request::WriteFile { cell, .. } => ("write file", *cell),
