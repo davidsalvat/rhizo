@@ -121,7 +121,7 @@ pub enum Change {
 }
 
 /// One stream socket listening on a port.
-#[derive(Debug)]
+
 pub struct Stream {
     cid: u64,
     port: u32,
@@ -378,6 +378,24 @@ impl Stream {
         self.rx.clear();
         self.left += self.tx.len() as u64;
         self.tx.clear();
+    }
+}
+
+impl core::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(
+            f,
+            "peer {:?} rx {} tx {} left {} tx_cnt {} fwd {} told {} asked {} control {}",
+            self.peer,
+            self.rx.len(),
+            self.tx.len(),
+            self.left,
+            self.tx_cnt,
+            self.fwd_cnt,
+            self.told,
+            self.asked,
+            self.control.len()
+        )
     }
 }
 

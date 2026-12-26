@@ -595,7 +595,14 @@ impl Server {
         }
         match request {
             Request::Run(run) => self.run(id, run),
-            Request::List => self.list(None, None),
+            Request::List => {
+                let d = format!(
+                    "{:?} pace {:?} on {:?}",
+                    self.inbound, self.pace, self.vsock
+                );
+                crate::vsock::dump(&d);
+                self.list(None, None)
+            }
             Request::From { from, request } => match *request {
                 Request::List => self.list(Some(from), None),
                 Request::Grants(cell) => self.grants(cell, Some(from)),

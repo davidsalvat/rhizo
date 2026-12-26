@@ -1,7 +1,7 @@
 name: Probe
 on:
   push:
-    branches: [probe-uploads]
+    branches: [probe-stall]
 permissions:
   contents: read
 jobs:
@@ -21,8 +21,6 @@ jobs:
       - run: lscpu | grep -E 'Model name|^CPU\(s\)'
       - if: always()
         run: |
-          for vmm in firecracker cloud-hypervisor; do
+          for vmm in cloud-hypervisor firecracker; do
             P_UP=1 cargo xtask --arch x86_64 test --only control --vmm $vmm
           done
-      - if: always()
-        run: cargo xtask --arch x86_64 bench --workload control --vmm firecracker,cloud-hypervisor --runs 1

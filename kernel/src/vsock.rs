@@ -193,6 +193,15 @@ pub fn poll() -> Option<u32> {
     })
 }
 
+/// Probe.
+pub fn dump(more: &str) {
+    CHANNEL.with(|c| {
+        if let Some(c) = c.as_ref() {
+            report(format_args!("PROBE {:?} | {more}", c.stream));
+        }
+    });
+}
+
 /// The number of the host's connection, as last polled.
 pub fn connection() -> Option<u32> {
     CHANNEL.with(|c| c.as_ref()?.stream.connection())
