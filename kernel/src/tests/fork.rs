@@ -575,8 +575,14 @@ fn loads_of_a_copied_template_see_new_generations() {
 }
 
 /// Runs `f` with every free frame taken but `keep`, the kernel's reserve
-/// too, then gives them back.
+/// too, then gives them back. No report of free memory to the host is under
+/// way meanwhile: the blocks it holds would come back as `f` asks for more.
 pub(super) fn short_of_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
+    crate::balloon::paused(|| short_of_all_frames(keep, f))
+}
+
+/// [`short_of_frames`], reports paused.
+fn short_of_all_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
     while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {

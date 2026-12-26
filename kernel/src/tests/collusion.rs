@@ -273,18 +273,22 @@ fn with_many_names(host: &mut Host) -> u32 {
 /// checks that it left what is set aside alone, but for the kernel's own
 /// small needs.
 pub(super) fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
-    let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
-    memory::RESERVE.hold(held);
-    let r = f();
-    let (free, kept) = memory::with_frames(|m| (m.free_frames() as u64, memory::kept_frames(m)))
-        .expect("memory is set up");
-    memory::RESERVE.release(held);
-    let short = kept.saturating_sub(free) * FRAME_SIZE;
-    assert!(
-        short <= 512 << 10,
-        "{short} bytes of what is set aside taken"
-    );
-    r
+    // Blocks a report holds would come back as `f` asks for more.
+    crate::balloon::paused(|| {
+        let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
+        memory::RESERVE.hold(held);
+        let r = f();
+        let (free, kept) =
+            memory::with_frames(|m| (m.free_frames() as u64, memory::kept_frames(m)))
+                .expect("memory is set up");
+        memory::RESERVE.release(held);
+        let short = kept.saturating_sub(free) * FRAME_SIZE;
+        assert!(
+            short <= 512 << 10,
+            "{short} bytes of what is set aside taken"
+        );
+        r
+    })
 }
 
 /// The most cells without a limit may find free while memory is promised to
