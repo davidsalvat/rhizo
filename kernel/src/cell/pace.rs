@@ -159,16 +159,19 @@ impl Host {
         if !self.others {
             return None;
         }
-        self.admit(|_| ());
-        let wanted = self.wants_cpu();
-        let ns = if wanted { turn.left_ns() } else { ASKS_NS };
+        let woken = self.working(|s| left_by_host(s));
+        wake_cpus(woken);
+        // A CPU woken for a cell takes it once it is there: this one, back at
+        // its cells before that, would take it again each time.
+        let own = woken == 0 && self.wants_cpu();
+        let ns = if own { turn.left_ns() } else { ASKS_NS };
         if ns == 0 {
             return None;
         }
         let from = now_ns();
         let end = self.part(stream, from + ns);
         let took = now_ns() - from;
-        if wanted {
+        if own || self.wants_cpu() {
             turn.moved(took);
         } else {
             turn.ran(took);
