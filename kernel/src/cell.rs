@@ -79,7 +79,7 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
-#[cfg(feature = "control")]
+#[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
 mod tree;
 #[cfg(any(feature = "ktest", feature = "control"))]
