@@ -6,7 +6,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rhizo_fs::{BLOCK, DATA_MAX, EpollOp, FD_MAX, Fs, INODES_MAX, OpenFlags};
+use rhizo_fs::{
+    BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Lock, OpenFlags, Result, Tables, Tree,
+};
 
 /// Counts the bytes this thread holds, and the most it held.
 struct Counting;
@@ -139,6 +141,204 @@ fn a_copied_directory_shares_its_names() {
     copy.end_grant();
     let took = HELD.get().1 - start;
     assert!(took < 256 << 10, "{took} bytes");
+}
+
+/// What a change to a shared directory asks for covers what its copy takes,
+/// and is near it, however full the nodes of its tree are: near the end of
+/// memory nothing that fits is refused.
+#[test]
+fn a_directorys_copy_asks_for_what_it_takes() {
+    const NAMES: usize = 4000;
+    let name = |i: usize| format!("/{i:0>255}").into_bytes();
+    let up: Vec<usize> = (0..NAMES).collect();
+    let down: Vec<usize> = (0..NAMES).rev().collect();
+    let mixed: Vec<usize> = (0..NAMES).map(|i| i * 1601 % NAMES).collect();
+    for (order, names) in [("up", up), ("down", down), ("mixed", mixed)] {
+        for kept in [1, 2, 3, 8, 64, NAMES] {
+            let mut fs = Fs::new();
+            for &i in &names {
+                fs.put_file(&name(i), b"").unwrap();
+            }
+            for i in (0..NAMES).filter(|i| i % kept != 0) {
+                fs.unlink(None, &name(i), false).unwrap();
+            }
+            let mut copy = fs.clone();
+            copy.own();
+            let refused = copy.unlink(None, &name(0), false);
+            assert_eq!(refused, Err(Error::NoMemory));
+            let asked = copy.copies().bytes as i64;
+            copy.grant();
+            let (took, _) = takes(|| copy.unlink(None, &name(0), false).unwrap());
+            let what = format!("{order}, 1 of {kept}: {took} of {asked}");
+            assert!(took <= asked, "{what}");
+            assert!(2 * asked <= 5 * took + 2048, "{what}");
+        }
+    }
+}
+
+/// A volume's lock, under which nothing asks for memory.
+struct Locked(std::sync::Mutex<Tree>);
+
+fn locked(tree: Tree) -> Box<dyn Lock> {
+    Box::new(Locked(tree.into()))
+}
+
+impl Lock for Locked {
+    fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+        f(self.0.try_lock().expect("never locked twice").tables());
+    }
+    fn tree(&self, f: &mut dyn FnMut(&mut Tree)) -> bool {
+        f(&mut self.0.try_lock().expect("never locked twice"));
+        true
+    }
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        Some(locked(self.0.try_lock().ok()?.copy()))
+    }
+}
+
+/// What `f` takes at most, and leaves held.
+fn takes(f: impl FnOnce()) -> (i64, i64) {
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    f();
+    (HELD.get().1 - start, HELD.get().0 - start)
+}
+
+/// What a change to an inherited directory asks for covers what the change
+/// takes, from an empty directory up, whatever its names. And a cell with a
+/// memory limit asks the machine for none of it: its names count for it, and
+/// what a few names do not pay for, less than 1.1 KB, the room its limit
+/// leaves does.
+#[test]
+fn a_small_directorys_copy_is_paid_by_the_cell() {
+    const MARGIN: u64 = 1100;
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut Fs) -> Result<()>);
+    for len in [1, 20, 200] {
+        let name = |i: usize| format!("/d/{i:x<len$}").into_bytes();
+        for made in (0..=40).chain([100, 1000]) {
+            for left in [made, made / 2, 1.min(made)] {
+                let mut source = Fs::new();
+                source.mkdir(None, b"/d").unwrap();
+                for i in 0..made {
+                    source.put_file(&name(i), b"").unwrap();
+                }
+                for i in left..made {
+                    source.unlink(None, &name(i), false).unwrap();
+                }
+                let changes: [Change<'_>; 3] = [
+                    ("create", &|fs| fs.write_file(&name(made), b"")),
+                    ("mkdir", &|fs| fs.mkdir(None, &name(made))),
+                    ("unlink", &|fs| fs.unlink(None, &name(0), false)),
+                ];
+                for (what, change) in &changes[..if left > 0 { 3 } else { 2 }] {
+                    let mut copy = source.clone();
+                    copy.own();
+                    let before = copy.charged();
+                    let what = format!("{what}, {left} of {made} names of {len}");
+                    assert_eq!(change(&mut copy), Err(Error::NoMemory), "{what}");
+                    let asked = copy.copies();
+                    assert_eq!(asked.bytes.saturating_sub(asked.names + asked.list), 0);
+                    assert!(asked.list <= MARGIN, "{what}: {asked:?}");
+                    copy.grant();
+                    let (took, _) = takes(|| change(&mut copy).unwrap());
+                    let new = copy.charged().saturating_sub(before);
+                    let paid = (asked.bytes + new) as i64;
+                    assert!(took <= paid, "{what}: {took} of {paid}");
+                }
+            }
+        }
+    }
+}
+
+/// Copies of a cell with a volume of its own share its tree as they share
+/// the cell's tables: reading it copies nothing, a change says what it
+/// copies before it takes it, and neither a close nor the end of a copy
+/// takes any memory.
+#[test]
+fn a_kept_volume_is_asked_for() {
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    for i in 0..2000 {
+        owner
+            .put_file(format!("/work/{i:0>200}").as_bytes(), b"text")
+            .unwrap();
+    }
+    let volume = owner.share(b"/work", |t| locked(Tree::new(t))).unwrap();
+    let path = format!("/work/{:0>200}", 7).into_bytes();
+    let read = OpenFlags {
+        read: true,
+        ..Default::default()
+    };
+    let fd = owner.open(None, &path, read, 0).unwrap();
+    let mut source = owner.clone();
+    let mut last = None;
+    drop(owner.keep_own(&volume, &mut last).unwrap());
+    drop(source.keep_own(&volume, &mut last).unwrap());
+    drop((last, volume, owner));
+
+    let mut copies: Vec<Fs> = (0..8).map(|_| source.clone()).collect();
+    for fs in &mut copies {
+        fs.own();
+    }
+    let small = 4 << 10;
+    let (most, left) = takes(|| {
+        for fs in &mut copies {
+            assert!(fs.charged() > 2000 * 256);
+            assert_eq!(fs.stat(None, &path).unwrap().size, 4);
+            assert_eq!(fs.read(fd, &mut [0; 8], Some(0)), Ok(4));
+            assert!(fs.fstat(fd).unwrap().is_some());
+        }
+    });
+    assert!(
+        most < small && left == 0,
+        "reading took {most}, left {left}"
+    );
+
+    let new = OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    type Change<'a> = &'a dyn Fn(&mut Fs) -> Result<()>;
+    let changes: [(&str, Change<'_>); 7] = [
+        ("open", &|fs| fs.open(None, &path, read, 0).map(drop)),
+        ("create", &|fs| {
+            fs.open(None, b"/work/new", new, 1).map(drop)
+        }),
+        ("mkdir", &|fs| fs.mkdir(None, b"/work/dir")),
+        ("unlink", &|fs| fs.unlink(None, &path, false)),
+        ("rename", &|fs| fs.rename(None, &path, None, b"/work/moved")),
+        ("chdir", &|fs| fs.chdir(b"/work")),
+        ("host's write", &|fs| fs.write_file(b"/work/new", b"new")),
+    ];
+    for ((what, change), fs) in changes.iter().zip(&mut copies) {
+        let mut asked = 0;
+        let mut asks = 0;
+        loop {
+            let mut done = Ok(());
+            let (most, left) = takes(|| done = change(fs));
+            fs.end_grant();
+            assert!(most < small + asked, "{what}: {most} of {asked}");
+            match done {
+                Err(Error::NoMemory) => asks += 1,
+                done => {
+                    assert_eq!(done, Ok(()), "{what}");
+                    break;
+                }
+            }
+            assert!(asks < 3, "{what} asks on");
+            assert!(left <= asked, "{what}: left {left}");
+            asked = fs.copies().bytes as i64;
+            assert!(asked > 0, "{what}");
+            fs.grant();
+        }
+        assert!(asks > 0, "{what} did not ask");
+    }
+    let (most, _) = takes(|| {
+        copies[7].close(fd).unwrap();
+        drop(copies);
+    });
+    assert!(most < small, "ending took {most}");
 }
 
 /// Files' blocks and holes.

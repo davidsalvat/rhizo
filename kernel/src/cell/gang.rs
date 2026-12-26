@@ -144,6 +144,8 @@ impl Gang {
             None
         } else {
             let flush = self.clean.load(Ordering::SeqCst) & (1 << cpu) == 0;
+            #[cfg(feature = "ktest")]
+            check_holder(cpu, self.tag, self.id, flush);
             if flush {
                 self.clean.fetch_or(flushed_on(cpu), Ordering::SeqCst);
             }
