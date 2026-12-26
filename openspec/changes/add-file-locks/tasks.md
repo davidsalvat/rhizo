@@ -9,7 +9,8 @@
   copies and the `flock` bits (D5). `lock_requests_fail_on_every_kind_of_file`
   becomes the test of the errors that stay. Verify: `locks.c` prints the same
   as a cell and on Linux; a host test of a copy and of a suspend while a lock
-  is held.
+  is held; one that forged bits are refused, and the bits in the reach of the
+  fuzzer of saved files.
 - [ ] 1.3 SQLite in the CPython cell makes, writes and reads a database in a
   file, and again after a suspend. Verify: an in-kernel test on both
   architectures.
@@ -26,4 +27,5 @@
   cells add to one counter under a lock 1,000 times each, and none is lost;
   one in which the holder is killed while another waits.
 - [ ] 2.4 Counts and time: no gated count over its baseline, and a look
-  through the locks of 64 cells with 256 each stays under 1 ms.
+  through the locks of 64 cells with 256 each stays under 20 us, or the locks
+  get a list for each inode.

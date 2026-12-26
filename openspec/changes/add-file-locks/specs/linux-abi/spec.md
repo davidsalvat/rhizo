@@ -22,7 +22,8 @@ lock as held that it does not keep.
 
 ### Requirement: Waiting for a lock
 A thread that waits for a lock SHALL use no CPU, SHALL go on once the lock is
-free, and SHALL be interrupted by signals as on Linux.
+free, and SHALL be interrupted by signals as on Linux. Its cell SHALL be
+killed and suspended as one that waits for a pipe.
 
 #### Scenario: The holder is killed
 - **WHEN** a cell waits for a lock on a shared file and the cell that holds it is killed

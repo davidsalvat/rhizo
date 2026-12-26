@@ -52,6 +52,20 @@ Signals and `SA_RESTART` then work as for those calls.
   `Lock::freed` runs with the cell's files held, so it takes only the list's
   own lock, never the host's nor the sockets'.
 
+**A cell that takes and frees a lock without pause** wakes all that wait for
+that inode each time. It costs each of them one look, in its own CPU time:
+the call made again and one pass through the volume's locks (D3). The cell
+that frees pays for the list of those it wakes. A thread waits on one inode at
+a time, and an entry stands for a cell and an inode however many of its
+threads wait, so a volume has at most as many entries as its cells have
+threads.
+
+**Deadlocks.** Linux answers `EDEADLK` to an `F_SETLKW` that would close a
+circle of processes. Within a cell there is none to close: `F_SETLK` locks of
+one process never exclude each other. Between cells it is not told: both wait
+until one ends, frees its lock or gets a signal. A cell that waits can always
+be killed and suspended, as one that waits for a pipe.
+
 All that wait for the inode try again, and the first one wins. There is no
 queue, so a cell can be overtaken. Alternative: grant the lock to the first
 that waits at the moment it is freed. Rejected: that cell may have a signal
@@ -66,9 +80,10 @@ leaves nothing.
   middle makes two.
 - At most **1,024** locks on a cell's own files, and at most **256** of one
   cell in one volume. Past that, `ENOLCK`. Every operation looks through the
-  locks of its tables, so the bound is one of time too: 1,024 take
-  microseconds. A volume that many cells write has 256 for each of them, so
-  the look is measured at 64 cells (task 2.4).
+  locks of its tables, so the bound is one of time too. A volume that many
+  cells write has 256 for each of them, and the look is made under its lock:
+  the time at 64 cells is measured (task 2.4), and over 20 us the locks get a
+  list for each inode before the change is merged.
 - **The holder pays.** A lock on own files counts as a name does
   (`Tables::charged`), 48 bytes. In a volume, the owner must not pay for what
   others lock: a cell's first lock there adds the room of all its 256
@@ -86,7 +101,8 @@ stop the owner's writers: a cell that may only read could hold the owner up,
 and signal to it by taking and leaving locks. Nothing flows from a reader to
 an owner today. The other way, telling the reader that it has the lock while
 the writer goes on, is a lock granted falsely. SQLite opens a database it can
-only read with `immutable=1`.
+only read with `immutable=1`. `F_GETLK` is refused too: a reader does not learn
+what the owner locks.
 
 A snapshot view is a copy in the receiver's own files: its locks are the
 receiver's own.
@@ -115,14 +131,16 @@ The rule: **no program goes on as if it held a lock it has lost.**
 - **`flock` on own files** is kept in two bits of the description's flags,
   which version 22 writes whole and does not check. `F_GETFL` does not show
   them. An older kernel reads such a snapshot and does not have the lock.
+  A saved file is not trusted: bits on a description that is on no regular file
+  or directory of the cell's, both bits at once, and two descriptions that
+  exclude each other on one inode are refused as corrupt.
 - **Byte ranges on own files are lost.** Nobody else can reach those files, so
   the loss is one of order among the cell's own threads. With `F_SETLK` not
   even that, as threads of one process never exclude each other with it. With
   `F_OFD_*`, two threads can hold the same range after a resume. The next
   version of the format can add them.
 - When `add-cell-processes` saves a crew, its members do exclude each other
-  with `F_SETLK`: its section of the format has to hold the ranges. That
-  change is told so.
+  with `F_SETLK`: its section of the format (version 24) holds the ranges.
 - A thread that waits for a lock makes its call again in the copy or after
   the resume.
 
