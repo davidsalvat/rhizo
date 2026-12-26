@@ -18,6 +18,10 @@ queues outside its own limit and theirs, up to 32 MiB for each cell that holds
   their queues take no more messages: a send fails with `EPIPE`. What waits is
   still delivered.
 
+- The text of "Revocation" says what is so: a cell revokes what was derived from a
+  handle it holds, and the host any handle. That an ancestor revokes what its
+  subtree granted was never within reach of a cell. No behaviour changes.
+
 ## Capabilities
 
 ### Modified Capabilities

@@ -32,3 +32,22 @@ that wait SHALL still be delivered, followed by end of file.
 #### Scenario: A root that ended
 - **WHEN** a root makes a channel between two other cells, one of them sends a message, and the root ends
 - **THEN** the other still reads the message and then end of file, and a send on either end fails with `EPIPE`
+
+## MODIFIED Requirements
+
+### Requirement: Revocation
+A cell SHALL be able to revoke every handle derived from one it holds, and
+the host any handle, at once: a revoked endpoint SHALL read end of file and
+fail writes with `EPIPE`, a revoked cell handle SHALL refuse operations with
+`EACCES`, and a revoked view SHALL disappear. Dropping a handle SHALL NOT
+revoke the handles derived from it: they stay revocable by whoever could
+revoke them before. A cell takes from its descendants what others granted
+them only by ending them.
+
+#### Scenario: Revoked while passed on
+- **WHEN** A grants B a channel, B passes it to C, and A revokes it
+- **THEN** both B and C read end of file on it and their writes fail with `EPIPE`
+
+#### Scenario: Passed on, then closed
+- **WHEN** A grants B a channel, B passes it to C and closes its own, and A revokes it
+- **THEN** C keeps using the channel until A's revocation, then reads end of file on it
