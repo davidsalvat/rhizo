@@ -383,31 +383,36 @@ fn remove_files(n: usize) {
     }
 }
 
-/// Checks that the block of `fd` at `at` reads whole and as zeros; if not,
-/// prints what it read, twice: whether it was the read or the memory.
+/// Prints ` key=n`, how many of `data` are not zero, and the first of them
+/// with its word.
+fn wrong(key: &[u8], data: &[u8; BLOCK]) {
+    field(key, data.iter().filter(|&&b| b != 0).count());
+    if let Some(first) = data.iter().position(|&b| b != 0) {
+        field(b"first", first);
+        let mut word = [0; 8];
+        word.copy_from_slice(&data[first & !7..][..8]);
+        field(b"word", u64::from_le_bytes(word) as usize);
+    }
+}
+
+/// Checks that the block of `fd` at `at` reads whole and as zeros. If not,
+/// prints what it read, twice (whether it was the read or the memory), and
+/// what it was compared with, a page every cell of this program maps. If all
+/// that is right, a register was not.
 fn zeros(fd: usize, back: &mut [u8; BLOCK], at: usize) {
-    let mut whole = true;
-    for _ in 0..2 {
-        let n = pread(fd, back, at);
-        let wrong = back.iter().position(|&b| b != 0);
-        if whole && n == BLOCK as isize && wrong.is_none() {
-            return;
+    static ZEROS: [u8; BLOCK] = [0; BLOCK];
+    let n = pread(fd, back, at);
+    if n == BLOCK as isize && *back == ZEROS {
+        return;
+    }
+    field(b"at", at);
+    for n in [Some(n), None] {
+        match n.unwrap_or_else(|| pread(fd, back, at)) {
+            n @ 0.. => field(b"read", n as usize),
+            n => field(b"errno", n.unsigned_abs()),
         }
-        whole = false;
-        field(b"at", at);
-        match n {
-            0.. => field(b"read", n as usize),
-            _ => field(b"errno", n.unsigned_abs()),
-        }
-        field(b"buffer", back.as_ptr() as usize);
-        if let Some(first) = wrong {
-            let word = first & !7;
-            field(b"wrong", back.iter().filter(|&&b| b != 0).count());
-            field(b"first", first);
-            let mut value = [0; 8];
-            value.copy_from_slice(&back[word..word + 8]);
-            field(b"word", u64::from_le_bytes(value) as usize);
-        }
+        wrong(b"wrong", back);
+        wrong(b"zeros", &ZEROS);
     }
     check(false, "zeros");
 }
