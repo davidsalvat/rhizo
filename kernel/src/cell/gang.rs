@@ -272,6 +272,9 @@ impl GangCell {
         if self.ending.is_some() {
             return false;
         }
+        if self.live.cell.threads.waits_for_open(tid) {
+            return true; // no frame is written meanwhile: at its next turn
+        }
         let threads = &mut self.live.cell.threads;
         threads.make_current(tid);
         threads.current_mut().regs = *regs;
@@ -302,6 +305,13 @@ impl GangCell {
     ) -> After {
         if self.ending.is_some() {
             return After::Leave;
+        }
+        if self.live.cell.threads.waits_for_open(tid) {
+            // It faults again, or not, once the other's memory call ended,
+            // which this CPU goes on with if none does (design D4 of
+            // `bound-long-calls`).
+            self.put_back(cpu, tid, Some(regs));
+            return After::Switch(self.choose(gang, cpu, now_ns(), regs));
         }
         let pc = regs.pc;
         let live = &mut *self.live;

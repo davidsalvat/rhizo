@@ -528,6 +528,9 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A
 ) -> Result<(), BadFrame> {
     // A call that moved bytes and waited ends with their count, before the
     // handler makes calls of its own (design D2 of `complete-blocking-calls`).
+    if cell.threads.current().done & Thread::CUT != 0 {
+        cell.threads.open = 0;
+    }
     let current = cell.threads.current_mut();
     let tid = current.tid;
     if current.done & Thread::CUT != 0 {
