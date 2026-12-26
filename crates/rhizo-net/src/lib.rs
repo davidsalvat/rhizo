@@ -1091,6 +1091,15 @@ impl Net {
         self.release(h);
     }
 
+    /// Bytes sent on loopback connection `h` that its other end has not
+    /// read; `None` once that end is closed or reset.
+    pub fn unread(&self, h: Handle) -> Option<usize> {
+        match self.get(h).ok()?.state {
+            State::Connected { peer: Some(p) } => Some(self.get(p).ok()?.rx.len()),
+            _ => None,
+        }
+    }
+
     /// Closes `h`: a connection's peer sees the end of the stream (or a
     /// reset if bytes were left unread), connections never accepted are
     /// reset.

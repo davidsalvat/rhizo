@@ -58,6 +58,8 @@ mod handles;
 mod held;
 mod host;
 mod image;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod inbound;
 mod live;
 mod modules;
 mod ops;
@@ -110,6 +112,8 @@ use gang::*;
 use handles::*;
 pub use host::*;
 pub use image::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use inbound::{Inbound, Refusal};
 use live::*;
 pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]

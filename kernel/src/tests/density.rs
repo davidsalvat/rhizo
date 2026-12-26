@@ -419,7 +419,7 @@ fn run_to_end(host: &mut Host, ids: &[u32]) {
 /// stepping the host until then: a step ends with its slice, which can
 /// come before the wait on a loaded host. Returns the free memory right
 /// before and right after the `park` that took it.
-fn park_when_waiting(host: &mut Host, id: u32) -> (u64, u64) {
+pub(super) fn park_when_waiting(host: &mut Host, id: u32) -> (u64, u64) {
     for _ in 0..100 {
         let live = memory::free_bytes();
         if host.park(id) {

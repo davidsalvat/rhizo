@@ -69,7 +69,9 @@ a scope, publish SHALL be refused.
 
 ### Requirement: Connections never mix
 The number of a published connection SHALL not be given to anything else
-while it is open, and a frame for a number that is not open SHALL be ignored.
+while it is open. The kernel SHALL refuse a second connection under a number
+in use, and SHALL ignore, without an answer, a frame for a number that is not
+open.
 
 #### Scenario: The numbers wrap
 - **WHEN** the relay's request numbers wrap while a published connection is open
@@ -78,6 +80,10 @@ while it is open, and a frame for a number that is not open SHALL be ignored.
 #### Scenario: A late frame
 - **WHEN** the server sends bytes for a connection the cell has just closed
 - **THEN** no cell and no other connection reads them
+
+#### Scenario: A repeated number
+- **WHEN** the server asks for a connection under the number of an open one, to the same cell or another
+- **THEN** the kernel refuses it, and the open one goes on and loses no byte
 
 ### Requirement: Bounded connections
 A published connection SHALL hold at most 272 KiB of the server and, for its

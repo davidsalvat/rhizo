@@ -130,13 +130,15 @@ From the kernel, `bytes` with the same fields, under the connection's number.
 The relay gives every request an identifier of its own and never one that is
 in use: `Watches::id` counts up and, after 4,294,967,295 requests, would
 return to numbers that may still name a connection, so it learns to skip
-those. The kernel refuses a `connect` under a number it has open, and ignores
-`bytes` for one it does not have. So a late frame of a connection that ended
-reaches no other.
+those. The kernel does not rely on that: it refuses a `connect` under a
+number it has open, whose connection goes on untouched, and under 0, which
+its own frames have. It ignores `bytes` for a number it does not have. So a
+late frame of a connection that ended reaches no other.
 
-A `bytes` request has no reply: `taken` says all a reply would. One that
-sends past its window, or for a direction already ended, resets its
-connection.
+A `bytes` request has no reply, whatever becomes of it: `taken` says all a
+reply would. One that sends past its window, or for a direction already
+ended, resets its connection, which the kernel says once with a reset under
+its number. From then on the number is unknown and nothing answers.
 
 ## D5. Windows, and what one connection holds
 
@@ -153,6 +155,10 @@ cell pays for those: from `connect` to the close the kernel's end counts as
 one socket (`SOCKET_BYTES`) in the cell's memory, and a cell without that
 room refuses the connection. After that the cell's own `write` waits, as for
 any slow reader.
+
+When a cell exits, nobody pays for what it sent and the host has not had yet.
+At most 16 connections of ended cells, 4 MiB, may hold such bytes in the
+kernel; the others that do are reset.
 
 At most 64 connections per cell and 256 per VM are open; the server closes
 others at once. That is 68 MiB of the server at worst, and 1/8 of the
@@ -214,8 +220,9 @@ its spread.
 | `rhizo down` | closes | reset | |
 | The link to the kernel ends | stays taken | all reset, both sides | refused until the server is connected again |
 
-A resumed cell's meter starts from its files, so the kernel counts its ends
-of open connections again there.
+What a suspended cell counts besides its files stays counted and comes back
+at its resume, so the kernel's ends of its connections are counted all along,
+once.
 
 **A lost link in the middle of a frame.** With `reconnect-the-server` (#686)
 the server connects again. A `bytes` that arrived in part is dropped whole:

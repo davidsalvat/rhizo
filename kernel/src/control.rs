@@ -31,6 +31,7 @@
 mod accel;
 mod budgets;
 mod grants;
+mod publish;
 mod signals;
 mod tree;
 
@@ -79,8 +80,8 @@ const RECORDS_QUEUED: usize = TX_MAX / 8 * 5;
 /// everyone, cells take turns.
 const PART_MIN: usize = 4 << 10;
 /// Least room in the queue for more output: a part for all watchers of any
-/// cell.
-const ROOM_MIN: usize = WATCHERS * PART_MIN;
+/// cell, and one for the connections to its ports.
+const ROOM_MIN: usize = (WATCHERS + 1) * PART_MIN;
 /// More than the header and fixed fields of an `output` frame and a whole
 /// `ended` frame take.
 const FRAMES: usize = 64;
@@ -193,6 +194,8 @@ struct Server {
     scope: Option<u32>,
     /// The last save was refused because its record did not leave.
     stuck: bool,
+    /// Connections to cells' published ports (module `publish`).
+    inbound: cell::Inbound,
 }
 
 /// The control channel: the serial line until the host connects to the
@@ -269,6 +272,7 @@ pub fn serve() {
         fetched: None,
         scope: None,
         stuck: false,
+        inbound: cell::Inbound::new(),
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -313,12 +317,12 @@ pub fn serve() {
         // Watched cells' output goes out as soon as they wait for something
         // (an agent's reply, then its read of the next line), else every
         // `OUTPUT_EVERY_NS` (design D3 of `add-interactive-chat`).
-        let mut watched: Vec<u32> = Vec::new();
+        let mut watched = server.with_ports();
         // Whether output or an end waited for room in the queue.
         let mut left = false;
         for e in server.cells.iter().filter(|e| !e.watchers.is_empty()) {
             match e.place {
-                Place::Live(cell) => watched.push(cell),
+                Place::Live(cell) => watched.push(publish::Watched::Output(cell)),
                 Place::Ended(_) => left = true,
                 _ => {}
             }
@@ -330,6 +334,7 @@ pub fn serve() {
             decoder,
             items,
             vsock,
+            inbound,
             ..
         } = &mut server;
         let on = *vsock;
@@ -346,7 +351,7 @@ pub fn serve() {
                 || h.has_finished()
                 || (room(OUTPUT_QUEUED) >= ROOM_MIN
                     && (((left || !watched.is_empty()) && now_ns() >= flush_at)
-                        || watched.iter().any(|&cell| h.has_output(cell))))
+                        || watched.iter().any(|w| w.has_news(h, inbound))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
         });
@@ -362,6 +367,7 @@ impl Server {
         if vsock != self.vsock {
             self.vsock = vsock;
             self.decoder = Decoder::new();
+            self.inbound.cut_all(&mut self.host);
             if vsock.is_some() {
                 send(0, &Message::Hello { version: VERSION });
             }
@@ -395,6 +401,11 @@ impl Server {
         };
         let t0 = Counter.cycles();
         self.reap();
+        // No reply, whatever becomes of it.
+        if let Ok(Request::Bytes { connection, piece }) = &request {
+            self.bytes(*connection, piece);
+            return false;
+        }
         let shutdown = request == Ok(Request::Shutdown);
         let outcome = match request {
             Ok(request) => self.execute(id, request),
@@ -712,6 +723,7 @@ impl Server {
                         self.flush();
                         // No room for the rest of its output.
                         self.tell_end(target);
+                        self.cut_ports(target);
                         self.cells.retain(|e| e.id != target);
                         self.ended.retain(|&id| id != target);
                     }
@@ -745,8 +757,8 @@ impl Server {
                     Err((Error::Failed, String::from("cannot write the file")))
                 }
             }
-            // Task 1.3 of `publish-ports` serves them.
-            Request::Connect { .. } | Request::Bytes { .. } => refuse(Error::UnknownKind),
+            Request::Connect { cell, port } => self.connect(id, cell, port),
+            Request::Bytes { .. } => refuse(Error::Invalid), // taken by `handle`
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => Ok(Body::None),
             Request::Input { cell, data } => self.input(cell, Some(&data)),
@@ -988,6 +1000,7 @@ impl Server {
                 return Err((Error::NoMemory, String::from("the cell does not fit")));
             }
         };
+        self.inbound.resumed(self.kernel_of(target), cell);
         let entry = self.entry(target)?;
         (entry.place, entry.cell) = (Place::Live(cell), cell);
         let Some(pending) = entry.pending.take() else {
@@ -1735,6 +1748,7 @@ impl Server {
                 }
                 let id = entry.id;
                 ended(record, finished.id, state);
+                self.ports_ended(finished.id, matches!(finished.ending, Ending::Exit(_)));
                 self.end(id, state);
             }
         }
@@ -1763,6 +1777,7 @@ impl Server {
     fn end_suspended(&mut self, id: u32, snapshot: &Snapshot) {
         cell::close_parked(snapshot);
         self.host.drop_snapshot(snapshot);
+        self.cut_ports(id);
         match self.kernel_of(id) {
             // Never resumed: the kernel has no cell to name.
             0 => {
@@ -1829,9 +1844,11 @@ impl Server {
             *row = self.ended[*row] as usize;
         }
         gone.sort_unstable();
-        // A row whose watchers do not know its end yet only loses its output.
+        // A row whose watchers do not know its end yet, or with bytes left for
+        // connections to its ports, only loses its output.
+        let ports = self.inbound.cells();
         gone.retain(|&id| match self.entry(id as u32) {
-            Ok(e) if !e.watchers.is_empty() => {
+            Ok(e) if !e.watchers.is_empty() || ports.binary_search(&e.cell).is_ok() => {
                 e.cut += core::mem::take(&mut e.out).len() as u64;
                 self.news.1 = true;
                 false
@@ -1843,25 +1860,33 @@ impl Server {
         self.ended.retain(kept);
     }
 
-    /// Sends watched cells' new output, an equal part of the room in the
-    /// queue for each watcher, and tells them when their cell ended. With too
+    /// Sends watched cells' new output, and what cells sent on connections
+    /// to their ports: an equal part of the room in the queue for each
+    /// watcher and for all such connections of a cell together (design D6 of
+    /// `publish-ports`). Tells watchers when their cell ended. With too
     /// little room for all, cells take turns.
     fn flush(&mut self) {
         let mut room = room(OUTPUT_QUEUED);
         let watchers: usize = self.cells.iter().map(|e| e.watchers.len()).sum();
-        if watchers == 0 || room < ROOM_MIN {
+        let ports = self.inbound.ready();
+        let takers = watchers + ports.len();
+        if takers == 0 || room < ROOM_MIN {
             return;
         }
-        let part = (room / watchers).max(PART_MIN);
+        let part = (room / takers).max(PART_MIN);
         let first = self.cells.partition_point(|e| e.id < self.turn);
         for i in (first..self.cells.len()).chain(0..first) {
             let entry = &mut self.cells[i];
-            if entry.watchers.is_empty() {
-                continue;
-            }
-            if part * entry.watchers.len() > room {
+            let sends = ports.binary_search(&entry.cell).is_ok();
+            if part * (entry.watchers.len() + usize::from(sends)) > room {
                 self.turn = entry.id;
                 return;
+            }
+            if sends {
+                room -= publish::send_part(&mut self.inbound, &mut self.host, entry.cell, part);
+            }
+            if entry.watchers.is_empty() {
+                continue;
             }
             // What waits here goes first; the rest waits in the cell's own
             // capture, which is bounded.

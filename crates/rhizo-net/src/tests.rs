@@ -598,6 +598,19 @@ fn a_listener_not_parked_here_is_bound_again() {
     assert!(other.accept(l2).is_ok());
 }
 
+#[test]
+fn unread_counts_what_the_other_end_has_not_read() {
+    let mut net = Net::new();
+    let (kernel, cell, _) = connection(&mut net, 21);
+    assert_eq!(net.unread(kernel), Some(0));
+    assert_eq!(net.send(kernel, b"unread", None), Ok(6));
+    assert_eq!((net.unread(kernel), net.unread(cell)), (Some(6), Some(0)));
+    assert_eq!(drain(&mut net, cell).unwrap(), b"unread");
+    assert_eq!(net.unread(kernel), Some(0));
+    net.release(cell);
+    assert_eq!(net.unread(kernel), None);
+}
+
 /// [`Net::abort`] resets the other end, whatever either still had to read
 /// and wherever that end is; it closes the caller's.
 #[test]
