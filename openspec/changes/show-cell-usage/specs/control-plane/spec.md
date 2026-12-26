@@ -33,12 +33,21 @@ is unknown.
 
 ### Requirement: Questions of use change nothing
 Asking for use SHALL wake no cell and SHALL NOT be audited; it SHALL be
-answered in parts as lists are. A scoped client SHALL get the cells of its
+answered in parts as lists are, and no part SHALL go on to another cell after
+5 ms. A scoped client SHALL get the cells of its
 subtree only, and a question about another SHALL be refused and audited.
 
 #### Scenario: Asked every second
 - **WHEN** a program asks for the use of all cells every second for a minute, among them a parked one
 - **THEN** the audit log has no record of it, and the parked cell is still parked
+
+#### Scenario: Cells in long system calls
+- **WHEN** the operator asks for the use of all cells while cells on every other CPU make long system calls without end
+- **THEN** each part ends with the first row done 5 ms or more after it began, and every cell that lived through the listing is shown once
+
+#### Scenario: Asked again after an hour
+- **WHEN** the operator runs `rhizo stats` twice, an hour apart, and nobody asks between them
+- **THEN** the second shows the CPU time as `counting`, not a time that leaves out most of the hour
 
 #### Scenario: Outside the scope
 - **WHEN** a client scoped to cell 3 asks for the use of cell 9 of another domain

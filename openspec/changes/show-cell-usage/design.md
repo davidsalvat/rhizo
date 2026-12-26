@@ -50,8 +50,9 @@ Three accounts exist, and none serves as it is:
 
 So the scheduler gets a **count per cell asked about**, fed where the shares
 are fed: the same slices, from taking the cell to giving it back, on each CPU
-that runs it. It is a sorted table of cell and nanoseconds beside the shares,
-and empty until the first question.
+that runs it. It is a `BTreeMap` of cell and nanoseconds beside the shares, as
+the scheduler keeps its waiting cells, and it is not there until the first
+question.
 
 **What it costs those who do not ask: nothing.** A CPU that gives a cell
 back tests today whether cells share by weight (`shares().is_some()`,
@@ -60,8 +61,17 @@ slices", for weights or for this. Round robin with a count charges and queues
 as round robin: the count never changes who runs next.
 
 **What it costs after a question:** a clock read and a search in the table at
-the end of each slice, for every cell of the VM, counted or not, until the
-last counted cell ends. Task 1.2 gives the figure.
+the end of each slice, for every cell of the VM, counted or not. Task 1.2
+gives the figure.
+
+**One look does not cost for ever.** The count stops once nobody has asked for
+ten minutes. The slice that ends past that time finds out, since it has just
+read the clock: nothing else has to look, and a VM where no cell runs pays
+nothing meanwhile. From then on nobody pays, and the next question starts
+again, with `counting` and a new time since when; it checks the time too, in
+case no slice ended meanwhile. A program that asks at
+least every ten minutes never sees it. What is left: a scoped client that
+keeps asking keeps the whole VM paying that figure.
 
 **Considered: a mark in the cell**, counting through the quota's branch
 ("counted, but no limit"). Only the cells asked about would pay. But it has
@@ -73,9 +83,24 @@ nothing, and a file has none.
 **Its life.** The number of a cell changes when it resumes. The control
 kernel's row of the cell keeps what was counted before the suspend and adds
 the two, so `rhizo stats` shows one time across suspends. A cell loaded from a
-file starts at nothing. The table's entry goes when the control kernel takes
-the cell's end or its suspend. Without memory for an entry the CPU time stays
-unknown, and the rest of the row is shown.
+file starts at nothing. What the row keeps names the start of the count it
+belongs to, so when the count stops no row has to be visited. Room for an
+entry is looked for first, as a list does for its rows: without it the CPU
+time stays unknown, and the rest of the row is shown.
+
+**No step grows with the cells counted** (bounds from the structure, not
+measured):
+
+| Step | Under the scheduler's lock |
+|---|---|
+| A slice ends | one search: at most 7 nodes of up to 11 entries, at 262,144 cells |
+| A cell ends or suspends | one removal, along the same 7 nodes; in a sorted vector it would move up to 1 MiB at 65,000 cells |
+| A question adds a cell | one insertion, along the same nodes |
+| The count stops | the table is moved aside, whole |
+
+The table moved aside is freed by the control loop, outside the lock, an entry
+at a time and for at most 5 ms a pass. Ends in bulk (`kill --tree`) add one
+removal to each cell's own end, inside the parts of `tree-in-parts`.
 
 **How exact.** A slice counts when it ends, so a running cell's figure can be
 one slice behind on each CPU it runs on. Work the kernel does for a cell
@@ -94,9 +119,23 @@ is short), with rows of its own: `list` does not grow, and neither does what
 `ps` costs. A row names its cell, and nothing of the tree or the image; the
 client puts the names of `list` beside them.
 
-For a cell that runs, the kernel reads its row between two slices, as a
-change of its limits does (`Host::with_live`): the cell is not stopped for
-longer than the reading, and a sleeping or parked one is not woken.
+The kernel reads a row with `Host::with_live`, as a change of limits does. A
+cell that sleeps, waits, is parked or is queued is read where it is, under the
+lock, which is let go between two rows; it is not woken. Only a cell that a
+CPU runs at that moment is waited for, until it leaves its system call.
+
+**What a part may take.** It stops at the first of these, and always gives at
+least one row:
+- 64 KiB of rows: some 600, so about 110 parts for 65,000 cells (estimated,
+  at 100 bytes a row);
+- 2,048 numbers examined, shown or not (`PART_ENTRIES`);
+- 5 ms, the clock read after each row, as #624 bounds a look at requests.
+
+So a part takes 5 ms and one row, and that row may wait for one system call of
+its cell, whose length is `bound-long-calls`' to bound. The next part is a
+request of its own: between two, the run loop goes round as between any two
+requests, and cells run. `list` has no such limit of time because it waits for
+no cell.
 
 A scoped client gets its subtree, and a refusal for a cell outside it.
 
@@ -121,5 +160,6 @@ be added later; none changes its meaning.
 
 `cell.syscall_insns`, the counts of a switch between cells
 (`cell.switch_insns`, `cell.switch_domains_insns`, `cell.channel_rtt_insns`)
-and `cell.loopback_rtt_insns` unchanged on both architectures. `control.roundtrip_us` within its spread.
+and `cell.loopback_rtt_insns` unchanged on both architectures.
+`control.roundtrip_us` within its spread.
 No new gated metric: what the count costs once asked is in the pull request.

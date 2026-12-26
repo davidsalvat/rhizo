@@ -20,3 +20,16 @@ this feature. A copy SHALL start uncounted.
 #### Scenario: The same order
 - **WHEN** the same cells run round robin with and without a counted one among them
 - **THEN** they run in the same order
+
+### Requirement: Counting ends and stays cheap
+Counting SHALL stop once the host has not asked for any cell's CPU time for
+ten minutes. No step under the scheduler's lock SHALL grow in proportion to
+the number of cells counted.
+
+#### Scenario: One look
+- **WHEN** the host asks once, and cells run for more than ten minutes
+- **THEN** no cell is counted any more, and the next question starts a new count
+
+#### Scenario: Many counted cells end
+- **WHEN** 65,000 counted cells end one after another
+- **THEN** no end looks at more than 200 entries of the count
