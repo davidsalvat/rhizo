@@ -629,6 +629,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             ending,
             output,
             lost,
+            short: live.short,
             cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,

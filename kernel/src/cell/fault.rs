@@ -417,6 +417,61 @@ pub(super) fn wx_fault(
     resolved
 }
 
+/// Asks once more for the page of `fault`, about to end `live`, and leaves in
+/// [`Live::short`] why it gets none, if that is for want of memory. `true`
+/// if it got it: others gave memory back meanwhile, and the cell goes on.
+#[cold]
+#[inline(never)]
+pub(super) fn last_try(
+    live: &mut Live,
+    pt: &PageTable<Format>,
+    gang: Option<(&Gang, usize)>,
+    fault: &UserFault,
+) -> bool {
+    let _ = memory::refused(); // of an earlier call
+    let mut tlb = CellTlb::new(gang);
+    let got = if let Some(addr) = fault.missing_page() {
+        // Elsewhere it has no page to get.
+        let stack = rhizo_cell::STACK_TOP - rhizo_cell::STACK_LIMIT..rhizo_cell::STACK_TOP;
+        (live.demand.owed(addr).is_some() || live.demand.wx.contains(addr) || stack.contains(&addr))
+            && (live
+                .demand
+                .lazy
+                .as_mut()
+                .is_some_and(|l| l.page_in(pt, &live.frames, addr))
+                || grow_live(live, pt, gang, addr)
+                || back_wx(live, pt, &mut tlb, addr))
+    } else if let Some(addr) = fault.write_denied()
+        && !writes_own_code(pt, live.cell.regs().pc, addr)
+    {
+        sharing(live.shares, || {
+            resolve_write(pt, &mut tlb, &live.frames, addr)
+                || resolve_write_wx(pt, &mut tlb, &live.frames, addr)
+        })
+    } else {
+        false
+    };
+    if live.demand.lazy.as_ref().is_some_and(|l| l.left == 0) {
+        live.demand.lazy = None; // fully restored: drop the snapshot
+    }
+    if !got {
+        live.short = short(&live.frames);
+    }
+    got
+}
+
+/// Why the cell of `meter` was just refused memory on this CPU, if it was.
+pub(super) fn short(meter: &Meter) -> Option<Box<Short>> {
+    let mib = |frames: u64| (frames * FRAME_SIZE / (1 << 20)) as u32;
+    memory::refused().map(|by| {
+        Box::new(Short {
+            by,
+            held: mib(meter.used()),
+            copied: mib(meter.copied()),
+        })
+    })
+}
+
 /// Makes the write-or-execute page holding `addr`, writing, running for an
 /// instruction fetch (design D3 of `node-jit`): read-only and executable,
 /// its old translation flushed through `tlb` from every CPU that may hold

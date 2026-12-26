@@ -5,7 +5,7 @@ use crate::arch::cpu::{self, CpuTlb};
 use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 #[cfg(feature = "cells")]
 use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
@@ -365,9 +365,37 @@ fn leaves_plenty(f: &FrameAllocator<'_>, count: u64) -> bool {
 #[cold]
 #[inline(never)]
 fn leaves_enough(f: &FrameAllocator<'_>, count: u64, holds: u64) -> bool {
-    (f.free_frames() as u64)
-        .checked_sub(kept_frames(f) + count)
-        .is_some_and(|left| left >= PLENTY.load(Ordering::Relaxed) || holds <= 3 * left)
+    let left = (f.free_frames() as u64).checked_sub(kept_frames(f) + count);
+    if left.is_some_and(|left| left >= PLENTY.load(Ordering::Relaxed) || holds <= 3 * left) {
+        return true;
+    }
+    let by = left.map_or(Refused::Full, |_| Refused::Rule);
+    REFUSED[cpu::index()].store(by as u8, Ordering::Relaxed);
+    false
+}
+
+/// Who refused a cell memory (change `finite-default-limits`, design D6).
+#[cfg(feature = "cells")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The rule for cells without a memory limit.
+    Rule = 1,
+    /// Nothing is left for cells.
+    Full = 2,
+}
+
+/// The last [`Refused`] on each CPU, 0 for none.
+#[cfg(feature = "cells")]
+static REFUSED: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+
+/// Who last refused a cell memory on this CPU since the last call.
+#[cfg(feature = "cells")]
+pub fn refused() -> Option<Refused> {
+    match REFUSED[cpu::index()].swap(0, Ordering::Relaxed) {
+        0 => None,
+        1 => Some(Refused::Rule),
+        _ => Some(Refused::Full),
+    }
 }
 
 /// [`leaves_enough`] for an allocation, which notes in [`LOW`] that little

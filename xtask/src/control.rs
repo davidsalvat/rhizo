@@ -6368,6 +6368,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "`rhizo up --unlimited` says what it means and records it",
         "its warning, a `host unlimited` record, no `(default)` in `rhizo ps --tree`",
     )?;
+    if crate::cpython::root().join("usr/bin/python3").exists() {
+        out_of_memory("the VM has none left", (rhizo, &state), &ok)?;
+    }
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !cleared.contains("--clear-buffers")
@@ -6946,13 +6949,7 @@ fn big_cells(
     (rhizo, state): (&Path, &Path),
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
-    let free = || -> Result<u64> {
-        let out = ok(&["stats"])?;
-        let free = out
-            .split_once("memory: ")
-            .and_then(|(_, r)| r.split('.').next()?.parse().ok());
-        free.ok_or_else(|| format!("`rhizo stats` said:\n{out}"))
-    };
+    let free = || free_mib(ok);
     let python = |name: &str, source: &str| -> Result<String> {
         let (path, file) = (
             format!("/app/{name}.py"),
@@ -7036,7 +7033,62 @@ fn big_cells(
         ok(&["kill", cell])?;
     }
     let _ = std::fs::remove_file(&file);
-    Ok(())
+    out_of_memory("a cell without a memory limit", (rhizo, state), ok)
+}
+
+/// `rhizo run` prints why a cell ended for want of memory and names `--mem`,
+/// and the audit record of its end says it: a cell that holds 60 % of the
+/// free memory writes all of it over and over, so it copies it once the host
+/// forked it, until it is refused for `why` (change `finite-default-limits`,
+/// design D6). Its copy, which its generation tells apart, writes no more:
+/// else either could be the one refused. The cell goes on once it is refused
+/// the memory to look, which comes as an error it can catch.
+fn out_of_memory(
+    why: &str,
+    (rhizo, state): (&Path, &Path),
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let source = format!(
+        "/app/writes.py=import os, time\nheld = bytearray({} << 20)\nstep = 1 << 20\n\
+         new = b'x' * (step >> 12)\n\
+         def read():\n    f = os.open('/run/rhizo/generation', os.O_RDONLY)\n    \
+         try: return os.read(f, 8)\n    finally: os.close(f)\n\
+         mine = read()\ndef copy():\n    \
+         try: return read() != mine\n    except OSError: return False\n\
+         print('held', flush=True)\nwhile True:\n    \
+         for at in range(0, len(held), step):\n        \
+         while copy(): time.sleep(1)\n        \
+         held[at:at + step:4096] = new\n",
+        free_mib(ok)? * 6 / 10
+    );
+    let run = ["run", "python", "--file", &source, "--", "/app/writes.py"];
+    let log = std::cell::RefCell::new(String::new());
+    let mut output = Chat::start(rhizo, state, &run, &log)?;
+    let cell = cell_in(&output.until("held")?)?.to_string();
+    let copy = ok(&["fork", &cell])?;
+    let faulted = format!("[rhizo] cell {cell} faulted");
+    let reason = format!("[rhizo] cell {cell} ran out of memory: {why}");
+    let said = output
+        .until(&faulted)
+        .and_then(|_| output.until(&reason))
+        .map_err(|e| format!("a cell refused memory: {e}"))?;
+    let record = ok(&["audit", "tail", "--cell", &cell, "--kind", "ended"])?;
+    if !said.contains("`--mem`") || !record.contains(&format!("out of memory: {why}")) {
+        return Err(format!(
+            "a cell refused memory: {said}and its record: {record}"
+        ));
+    }
+    let copy = copy.split(['[', ']']).nth(1).unwrap_or_default();
+    ok(&["kill", copy]).map(|_| ())
+}
+
+/// The free memory `rhizo stats` shows, in MiB.
+fn free_mib(ok: &dyn Fn(&[&str]) -> Result<String>) -> Result<u64> {
+    let out = ok(&["stats"])?;
+    let free = out
+        .split_once("memory: ")
+        .and_then(|(_, r)| r.split('.').next()?.parse().ok());
+    free.ok_or_else(|| format!("`rhizo stats` said:\n{out}"))
 }
 
 /// A module made in a cell from wheels the host writes (change

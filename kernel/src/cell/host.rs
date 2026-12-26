@@ -15,6 +15,12 @@ pub struct Finished {
         allow(dead_code, reason = "used by the control kernel")
     )]
     pub lost: u64,
+    /// Why, if it ended for want of memory.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub short: Option<Box<Short>>,
     /// The CPU time it used, while it had a quota on it.
     pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
@@ -505,6 +511,7 @@ impl Host {
             peak: 1,
             hold: false,
             parked: None,
+            short: None,
         })
     }
 

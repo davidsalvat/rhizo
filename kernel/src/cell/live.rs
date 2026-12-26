@@ -61,6 +61,19 @@ pub(super) struct Live {
     /// Its tables while it is parked, and then `cell.root` is 0 (change
     /// `park-idle-cells`, module [`park`]).
     pub(super) parked: Option<rhizo_mm::cow::Parked>,
+    /// It ends for want of memory.
+    pub(super) short: Option<Box<Short>>,
+}
+
+/// Why a cell that ended for want of memory got none, for the host (change
+/// `finite-default-limits`, design D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Short {
+    pub by: memory::Refused,
+    /// The memory counted for it, in MiB, which leaves out what it
+    /// inherited, and what it copied of that.
+    pub held: u32,
+    pub copied: u32,
 }
 
 impl Live {
