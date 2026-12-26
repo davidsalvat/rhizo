@@ -1665,6 +1665,73 @@ mod tests {
         assert_eq!(w.services.random, 2 * LONG, "every byte its own");
     }
 
+    /// Spec `linux-abi`, "Device files": a long read of a device gives up the
+    /// CPU as `getrandom` does, a copy's bytes are its own, and a descriptor
+    /// closed under it ends it with the bytes it gave.
+    #[test]
+    fn signals_a_long_read_of_a_device_is_cut() {
+        for path in [&b"/dev/urandom"[..], b"/dev/zero"] {
+            let (mut w, me, other) = long_call(SIGUSR1);
+            let flags = rhizo_fs::OpenFlags {
+                read: true,
+                ..Default::default()
+            };
+            let fd = u64::from(w.fs.open(None, path, flags, 0).unwrap());
+            let read = |w: &mut World| {
+                w.cell.regs_mut().pc += 4;
+                w.call(63 /* read */, &[fd, BUFFER, LONG])
+            };
+            let pc = w.cell.regs().pc;
+            for _ in 0..4 {
+                assert_eq!(read(&mut w).1, Outcome::Yield);
+                assert_eq!(w.cell.regs().pc, pc, "back at its call");
+            }
+            assert_eq!(read(&mut w).0, LONG as i64);
+            let given = if path == b"/dev/zero" { 0 } else { LONG };
+            assert_eq!(w.services.random, given);
+            // A copy in the middle starts again.
+            assert_eq!(read(&mut w).1, Outcome::Yield);
+            w.abi = crate::Abi::new(Arch::Aarch64);
+            w.services.random = 0;
+            w.services.wanted = false;
+            assert_eq!(read(&mut w).0, LONG as i64);
+            assert_eq!(w.services.random, given, "every byte its own");
+            // `readv` may end short.
+            w.services.wanted = true;
+            let iov = [BUFFER, LONG].map(u64::to_le_bytes).concat();
+            w.poke(DATA, &iov);
+            assert_eq!(w.call(65 /* readv */, &[fd, DATA, 1]).0, 16 * 1024);
+            // Of many small buffers too, and it leaves no count, with which a
+            // copy would go on after bytes its source has.
+            let small: Vec<u8> = (0..1024u64)
+                .flat_map(|i| [BUFFER + i * 100, 100].map(u64::to_le_bytes).concat())
+                .collect();
+            w.poke(BUFFER + LONG - 16 * 1024, &small);
+            let (n, out) = w.call(65 /* readv */, &[fd, BUFFER + LONG - 16 * 1024, 1024]);
+            assert!(
+                out == Outcome::Resume && n < 20 * 1024,
+                "{n} bytes in one go"
+            );
+            assert_eq!(w.cell.threads.current().done, 0);
+            // Closed by another thread between two pieces.
+            assert_eq!(read(&mut w).1, Outcome::Yield);
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(57 /* close */, &[fd]).0, 0);
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(read(&mut w).0, 16 * 1024, "the bytes given");
+            // In a copy, whose own bytes are to come, it gave none yet.
+            let fd = u64::from(w.fs.open(None, path, flags, 0).unwrap());
+            w.cell.regs_mut().pc += 4;
+            assert_eq!(w.call(63, &[fd, BUFFER, LONG]).1, Outcome::Yield);
+            w.abi = crate::Abi::new(Arch::Aarch64);
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(57, &[fd]).0, 0);
+            assert!(w.cell.threads.make_current(me));
+            w.cell.regs_mut().pc += 4;
+            assert_eq!(w.call(63, &[fd, BUFFER, LONG]).0, -9);
+        }
+    }
+
     /// Another thread unmaps the buffer between two pieces.
     #[test]
     fn signals_a_cut_call_loses_its_buffer() {

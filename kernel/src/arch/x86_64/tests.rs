@@ -76,8 +76,8 @@ fn bus_locks_of_cells_are_trapped() {
 }
 
 /// A cell that computes and locks the bus 8 times on the way ends in about
-/// the time it takes without, beside a cell that never stops too, though it
-/// rests after each (design D3 of `trap-bus-locks`).
+/// the time it takes without, beside a cell that never stops too, as they
+/// are further apart than the rest (design D3 of `trap-bus-locks`).
 fn a_few_bus_locks_cost_a_cell_little() {
     use crate::cell::{Ending, Host, now_ns, test_image};
     let time = |locks: &[u8]| {

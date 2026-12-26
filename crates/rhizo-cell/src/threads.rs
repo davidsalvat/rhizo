@@ -201,6 +201,9 @@ pub struct Threads {
     /// so the scheduler sees it through [`wake_at`](Self::wake_at) and
     /// [`next`](Self::next) (design D2).
     pub alarm: u64,
+    /// When the last rest of a thread ends ([`rest`](Self::rest)). No
+    /// snapshot holds it.
+    rested: u64,
     /// Whether a system call looks at its thread's [`Wait`] first: the cell
     /// has several threads, or the only one left is [`Wait::Closed`] or
     /// [`Wait::Cut`].
@@ -220,6 +223,7 @@ impl Threads {
             others: Vec::new(),
             next_tid,
             alarm: u64::MAX,
+            rested: 0,
             look: false,
             open: 0,
         }
@@ -251,6 +255,7 @@ impl Threads {
             others: threads.collect(),
             next_tid,
             alarm: u64::MAX,
+            rested: 0,
             look,
             open,
         })
@@ -386,18 +391,19 @@ impl Threads {
         self.current.wait = wait;
     }
 
-    /// Thread `tid` rests for `ns` from `now`, or from the end of the rests
-    /// the cell's other threads have: they rest in turn, so the cell ends no
-    /// more than one rest every `ns`, however many threads it has.
-    pub fn rest(&mut self, tid: u32, now: u64, ns: u64) {
-        let ends = self.iter().filter_map(|t| match t.wait {
-            Wait::Rest(until) => Some(until),
-            _ => None,
-        });
-        let until = ends.fold(now, u64::max).saturating_add(ns);
-        if let Some(t) = self.get_mut(tid) {
+    /// Thread `tid` did what a cell may do once every `ns`, at `now`. If its
+    /// cell did it less than `ns` before, the thread rests until that time is
+    /// over, after the rests the other threads have: in the long run the cell
+    /// does it once every `ns` at most, however many threads it has. Returns
+    /// whether it rests.
+    pub fn rest(&mut self, tid: u32, now: u64, ns: u64) -> bool {
+        let until = self.rested;
+        self.rested = until.max(now).saturating_add(ns);
+        let rests = now < until;
+        if rests && let Some(t) = self.get_mut(tid) {
             t.wait = Wait::Rest(until);
         }
+        rests
     }
 
     /// Wakes up to `n` threads waiting on the futex word at `addr` with a
@@ -767,8 +773,9 @@ mod tests {
     #[test]
     fn a_cell_s_threads_rest_in_turn() {
         let mut t = three();
-        t.rest(7, 100, 50);
-        t.rest(9, 110, 50);
+        assert!(!t.rest(7, 100, 50), "the first");
+        assert!(t.rest(7, 101, 50));
+        assert!(t.rest(9, 110, 50));
         assert_eq!(t.get(7).unwrap().wait, Wait::Rest(150));
         assert_eq!(t.get(9).unwrap().wait, Wait::Rest(200), "after 7's");
         let regs = t.get(7).unwrap().regs;
@@ -780,8 +787,9 @@ mod tests {
         assert!(t.next(150));
         assert_eq!(t.current().tid, 7);
         assert_eq!(t.current().regs, regs, "as it was");
-        t.rest(7, 1_000, 50);
-        assert_eq!(t.current().wait, Wait::Rest(1_050), "none is owed");
+        assert!(t.rest(7, 249, 50), "9's counts too");
+        assert_eq!(t.current().wait, Wait::Rest(250));
+        assert!(!t.rest(8, 1_000, 50), "none is owed");
     }
 
     #[test]

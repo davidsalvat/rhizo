@@ -30,26 +30,37 @@ the kernel writes `DR6` back after each `#DB` of a cell.
 - A `#DB` in kernel code never comes here: it goes on being the kernel's
   own error. The CPU reports no bus lock at CPL 0.
 
-## D3. A rest after each
+## D3. One a millisecond
 
-The time of the trap is charged to the cell, like that of any of its faults,
-and the thread then rests for 1 ms (`REST_NS`). The threads of a cell rest in
-turn (`Threads::rest`), so in the long run a cell makes one bus lock per
-millisecond at most, whatever its threads and CPUs.
+The time of the trap is charged to the cell, like that of any of its faults.
+A cell may lock the bus once a millisecond (`REST_NS`). One less than a
+millisecond after the one before it makes its thread rest until that
+millisecond is over. The threads of a cell rest in turn (`Threads::rest`), so
+in the long run the cell makes no more than one a millisecond, whatever its
+threads and CPUs.
 
 - The slice ends as it does when a thread sleeps: the cell pays for what it
-  used and loses nothing else. The cell's other threads that can run do. In a
-  gang only the thread that trapped leaves its CPU, which takes another of the
-  cell's or looks at the run queues, as after a call that waits.
+  used and loses nothing else, and no CPU and no lock is held meanwhile. The
+  cell's other threads that can run do. In a gang only the thread that trapped
+  leaves its CPU, which takes another of the cell's or looks at the run
+  queues, as after a call that waits.
 - The rest is a new kind of wait (`Wait::Rest`), as the thread is in no call:
   its registers stay as they are and no signal ends it. A handler runs after
   the rest. No snapshot holds it: the cell goes on without what was left.
-- A program with a rare one loses 1 ms at each. One that makes thousands
-  runs slowly, but right.
-- The bound is per cell. Cells that do this side by side each have theirs.
+- A program with a rare one, further apart than a millisecond, pays the trap
+  and nothing else. One that makes them close together loses up to a
+  millisecond at each and, where another cell wants the CPU, the rest of its
+  turn. It runs slowly, but right.
+- The rate is per cell, and copies and children are cells of their own. A
+  domain with n cells that can all run reaches n times the rate of one, so
+  what limits it is how many cells its budgets and its owner allow.
 
 **Rejected:** ending the slice and no more. Measured: with a free CPU the
 cell comes straight back, and nothing but the trap limits it.
+
+**Rejected:** a rest after each, however far apart. Measured: beside another
+cell on one CPU, a program with 8 of them took three times as long, as it lost
+the rest of its turn 8 times.
 
 **Rejected:** one turn for the whole machine. A cell could then make another
 one wait for it.
