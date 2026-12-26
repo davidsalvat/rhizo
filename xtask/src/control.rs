@@ -1652,8 +1652,16 @@ fn output_stays_in_its_frames(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: 
             Some(Event::Frame(f)) => match Message::decode(&f) {
                 Ok(Message::Output { data, .. }) if f.id == watch => got.extend(data),
                 Ok(Message::Ended { .. }) if f.id == watch => {
-                    let all = file.repeat(times);
-                    if got[..] == all[..1 << 20] {
+                    let mut all = file.repeat(times);
+                    let lost = all.split_off(1 << 20).len();
+                    all.extend(
+                        format!(
+                            "\n[rhizo: {lost} bytes of output lost, as the kernel had no room \
+                             for them]\n"
+                        )
+                        .bytes(),
+                    );
+                    if got == all {
                         a_forgotten_cell_tells_its_end(&mut vm, &file, reproduce)?;
                         vm.shutdown();
                         return Ok(());
@@ -1672,7 +1680,7 @@ fn output_stays_in_its_frames(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: 
         "control",
         "over 1 MiB a cell printed reaches the host in output frames only",
     )
-    .expected("the first MiB of what it printed, then its end")
+    .expected("the first MiB of what it printed, how many bytes were lost, then its end")
     .actual(why)
     .hint("`Server::flush` splits the output into frames of at most `MAX_OUTPUT` bytes")
     .reproduce(reproduce)

@@ -146,7 +146,8 @@ impl Host {
     /// was not given: a copy of template `template` in another domain
     /// shares none of its private pages (design D21), copied within the
     /// child's own limit (`ENOMEM`); it holds no handle (design D13, fork
-    /// from inside), nothing in its wipe ranges (design D22), and no live mount of a view it was not given (D11).
+    /// from inside), nothing in its wipe ranges (design D22), and no live
+    /// mount of a view it was not given (D11).
     pub(super) fn bare_child(
         &mut self,
         child: &mut Live,

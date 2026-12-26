@@ -23,6 +23,10 @@ const _: () = {
     assert!(cell_row_max(LABEL_MAX, RULES_MAX, MODULE_ENTRIES_MAX) <= PART_BYTES);
 };
 
+/// Why a domain takes no more cells (change `bound-domain-numbers`).
+pub(super) const NO_NUMBER: &str = "the domain has given its last cell number: make new cells as \
+     roots";
+
 /// A tree refusal, for people.
 pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
     if e == cap::Error::TooComplex {
@@ -57,6 +61,7 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         ),
         cap::Error::Exists => (Error::Failed, "the cell is in the tree already"),
         cap::Error::NoMemory => (Error::NoMemory, "the tree's records do not fit"),
+        cap::Error::NoNumber => (Error::NoMemory, NO_NUMBER),
         // Refusals of handles and channels, which tree requests never make.
         cap::Error::TooManyHandles
         | cap::Error::Full
@@ -67,6 +72,11 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
     };
     (error, String::from(why))
 }
+
+/// The refusal of no limits for a cell that gave part of them away.
+const CARVED: &str = "it has children or a module budget, carved from its limits: give it \
+                      memory, sockets and descendants (--mem, --sockets, --cells), or end its \
+                      children first";
 
 /// How the refusal of an exposure check past its bound begins.
 pub(super) const TOO_COMPLEX: &str = "exposure check too complex";
@@ -569,7 +579,10 @@ impl Server {
         let old = self.host.tree().get(cell).map(|n| n.limits());
         self.host
             .set_tree_limits(cell, limits_of(limits), Actor::Host)
-            .map_err(tree_error)?;
+            .map_err(|e| match e {
+                cap::Error::Unlimited => (Error::Invalid, String::from(CARVED)),
+                e => tree_error(e),
+            })?;
         if budgets != wire::Budgets::NONE
             && let Err(e) = self.set_budgets(cell, budgets)
         {

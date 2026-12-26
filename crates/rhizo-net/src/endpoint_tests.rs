@@ -870,6 +870,28 @@ fn restored_sessions_take_their_kept_turns() {
     assert_eq!(net.restore_session(closed, 5, 42), Err(Error::Invalid));
 }
 
+/// Each session is found as others end and move, wherever it was before,
+/// and one that ended is not, whoever took its place.
+#[test]
+fn sessions_are_found_where_they_moved() {
+    let mut net = Net::new();
+    let mut open: Vec<_> = (0..8)
+        .map(|i| {
+            let [a, b] = channel(&mut net);
+            let cell = net.endpoint(a, i, ALL).unwrap();
+            (cell, net.hold_session(b, i, 40 + i).unwrap(), i, 0)
+        })
+        .collect();
+    for ends in [0, 3, 5, 0, 1] {
+        for (_, end, i, near) in &mut open {
+            assert_eq!(net.session_near(*end, near), Some((*i, 40 + *i)));
+        }
+        let (cell, end, _, mut near) = open.remove(ends);
+        net.release(cell);
+        assert_eq!(net.session_near(end, &mut near), None);
+    }
+}
+
 /// A session that takes the end number of one that ended is another one:
 /// what was meant for the first (an answer, a fork) does not reach it.
 #[test]
