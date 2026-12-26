@@ -744,7 +744,7 @@ fn a_bundle_without_room_for_its_messages() {
     let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap();
     let room = kept as usize + 2 * held.div_ceil(FRAME_SIZE) as usize;
     let before: Vec<_> = members.iter().map(|m| m.1.handles()).collect();
-    for more in [1, 140, 220] {
+    for more in [1, 100, 160] {
         let refused = short_of_frames(room + more, || host.bundle(&mut members));
         assert!(refused.is_none(), "no room for the messages: {more}");
         let after: Vec<_> = members.iter().map(|m| m.1.handles()).collect();
