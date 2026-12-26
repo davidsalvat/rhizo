@@ -1,0 +1,262 @@
+# Design
+
+Read, not measured, unless a line says so: this change has no code yet.
+
+## The threat
+
+Publishing opens a cell in two directions. **Out:** a cell with egress
+`none` can hand what it holds to whoever connects, and any local user and
+any program of the host can connect to a loopback port. **In:** whoever
+connects speaks to a program that may trust its loopback network, as
+databases often do. A web page is a client too: any page open in the
+operator's browser can send requests to the port, and with DNS rebinding
+(its own name made to point to the port's address) read the answers. The
+server carries bytes and does not know HTTP, so only the program in the cell
+can refuse those, by checking `Host` and `Origin`. **And the page the cell
+serves is itself hostile**: it runs in the operator's browser, next to the
+operator's other local services (D2). None of this gives the cell a way to
+open a connection: to another cell, to the host or to the outside it reaches
+exactly what it reached before.
+
+## D1. The server listens, the kernel connects inside the cell
+
+The server of `rhizo up` listens on the host. For each connection it takes
+it asks the kernel to `connect` to the cell's port. The kernel makes a
+stream socket in the cell's own loopback network and connects it, with the
+calls of `rhizo-net` a cell's `connect` uses. The cell's server accepts a
+connection from 127.0.0.1 and an ephemeral port. It works for a program that
+listens on 127.0.0.1 and for one on 0.0.0.0, and the cell is not told who
+the client is.
+
+**Considered: the network card.** The kernel would listen on it, with QEMU's
+`hostfwd` or a rule on the tap device in front. Today `listen` never makes a
+listener on the card: a SYN from outside is reset and leaves no state
+(`docs/security.md`, "Frames from the network"). That would end for every
+cell. QEMU also wants its ports when it starts, and Firecracker and Cloud
+Hypervisor would need changes to the host's firewall.
+
+**Considered: a vsock stream per connection.** It would skip the framing and
+leave the control channel alone. The kernel's vsock parser holds one
+connection today, on purpose; it would hold hundreds. Everything else here
+stays the same if it is done later. The metrics of D9 say whether it should.
+
+**Considered: `rhizo run` listening itself.** The port would close with the
+terminal, and `--detach` could not have one.
+
+## D2. The address: 127.0.0.2 by default
+
+`--publish [ADDRESS:]HOST:CELL`. Without an address, 127.0.0.2.
+
+Cookies belong to a host, not to a port: "Cookies do not provide isolation
+by port" (RFC 6265, section 8.5). On `localhost` or 127.0.0.1 the page of a
+hostile cell would read the cookies of the operator's other services there,
+those not marked `HttpOnly`, and could set them. Its requests to those
+services would count as coming from the same site, so `SameSite` would not
+stop them. 127.0.0.2 is another host and another site to a browser. It needs
+no set-up on Linux, the only system the server runs on, where all of
+127.0.0.0/8 is loopback, and browsers treat it as trustworthy like 127.0.0.1
+(W3C Secure Contexts, 3.1), so pages that need that work.
+
+A second reason: under QEMU's user network the gateway the guest sees stands
+for the host's 127.0.0.1. A port on 127.0.0.2 is not there at all.
+
+What it costs: `localhost:8080` does not work, which people will try. So
+`run` and `ps` print the whole address, and the help says it. Who needs
+`localhost`, for a program with the address written into it, writes
+`--publish 127.0.0.1:8080:80`. Cells published on the same address share
+their cookies with each other: two that must not do so get two addresses,
+such as 127.0.0.3. One address per cell by itself was considered: it would
+follow the cell's identifier, which changes at each load, so bookmarks would
+break and a new cell would get the cookies of an old one.
+
+**The browser on another system.** Who runs this inside WSL 2 has the browser
+on Windows. Microsoft documents two ways in, both by `localhost`:
+
+- NAT, the default: `localhostForwarding` says "if ports bound to wildcard or
+  localhost in the WSL 2 VM should be connectable from the host via
+  localhost:port" ([settings](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)).
+- Mirrored: Windows and the VM "can connect to each other using localhost
+  (127.0.0.1) as the destination address"
+  ([networking](https://learn.microsoft.com/en-us/windows/wsl/networking)).
+
+Neither page says anything of a listener on 127.0.0.2, so we take it as not
+reached. **Not verified:** that needs a Windows machine, and so does whether
+the form below works. When the server runs under WSL (the kernel's release
+names `microsoft`), `run` and `load` print after the address that a browser
+on Windows may not reach it, and that `--publish 127.0.0.1:8080:80` is the
+form Microsoft documents. It is a hint and not another default: with it the
+cell's page shares its cookies with what else Windows opens as `localhost`,
+and the message says that too.
+
+**Beyond this host.** An address outside 127.0.0.0/8 (0.0.0.0 among them) is
+refused unless the command also has `--publish-beyond-this-host`. Nothing
+encrypts or authenticates those connections, and the message says so.
+
+## D3. The port is taken before the cell starts
+
+`run` and `load` first ask the server to listen, then start the cell, then
+name the cell to the server, all on one connection. A port in use, one this
+user may not take or an address the host does not have fails the command,
+and no cell was made. If the client goes before it named a cell, the port
+closes. Until the cell is named the server accepts nothing on it.
+
+These requests never reach the kernel: the relay answers them, as it already
+refuses `unwatch`. The relay also refuses `connect` and `bytes` from every
+client, so that no client can write into another's connection. `rhizo scope`
+sends what its clients ask inside `scoped`, where the relay refuses all of
+them: a scoped client opens no port of the host. The audit log gets a record
+of the server's own when a port is published and when it ends.
+
+**Not over the floor.** Under QEMU a cell whose policy allows it reaches the
+host's 127.0.0.1 where `--model`, `--allow` or `--allow-host-port` opened the
+floor. A cell published on such an endpoint would pose as the model to the
+others. On 127.0.0.1 and beyond loopback the server refuses a port that the
+floor opens for any address of the host. A later `run --llm` that names a
+published port is the operator's own choice and is not looked at.
+
+## D4. The frames
+
+Version 16. To the kernel:
+
+- `connect {cell, port}`. Its identifier is the connection's number from
+  then on. The reply says it is open or why not: no such cell, not running,
+  nobody listens, too many, no room in the cell.
+- `bytes {connection, taken, end, data}`, at most 16 KiB of data. `taken`
+  counts the bytes the server handed to its client since the start,
+  wrapping. `end`: none, no more bytes this way, or reset.
+
+From the kernel, `bytes` with the same fields, under the connection's number.
+
+The relay gives every request an identifier of its own and never one that is
+in use: `Watches::id` counts up and, after 4,294,967,295 requests, would
+return to numbers that may still name a connection, so it learns to skip
+those. The kernel refuses a `connect` under a number it has open, and ignores
+`bytes` for one it does not have. So a late frame of a connection that ended
+reaches no other.
+
+A `bytes` request has no reply: `taken` says all a reply would. One that
+sends past its window, or for a direction already ended, resets its
+connection.
+
+## D5. Windows, and what one connection holds
+
+| Where | What | Bound |
+|---|---|---|
+| Server, client to cell | read from the client, not sent yet | 16 KiB, read only when the window has room |
+| Server, cell to client | not taken by the client | 256 KiB: the kernel sends no more until `taken` moves |
+| Kernel, client to cell | the queue of the cell's end | 256 KiB, one of the cell's sockets as any other |
+| Kernel, cell to client | the queue of the kernel's end | 256 KiB (`STREAM_BUF`), counted in the cell |
+
+A client that opens a connection and reads nothing holds at most 256 KiB of
+the server, and in the kernel at most the 256 KiB of the kernel's end. The
+cell pays for those: from `connect` to the close the kernel's end counts as
+one socket (`SOCKET_BYTES`) in the cell's memory, and a cell without that
+room refuses the connection. After that the cell's own `write` waits, as for
+any slow reader.
+
+At most 64 connections per cell and 256 per VM are open; the server closes
+others at once. That is 68 MiB of the server at worst, and 1/8 of the
+kernel's sockets with both ends. There is no time limit on a connection that
+says nothing: a local user can hold a cell's 64, and stops nobody but those
+who want that port.
+
+The server uses two threads per connection, one per direction. The thread
+that reads the kernel never waits for a client: it puts what came in the
+connection's queue, which the window bounds.
+
+## D6. Who gets the channel
+
+`bytes` from the kernel goes into the queue to the host under the rule for
+the output of cells (change `keep-room-for-the-operator`): only while less
+than 2 MiB wait. The other half stays for replies and audit records.
+
+The room is shared **by cell**: all connections of a cell together are one
+taker beside the watchers there are, and inside its part they take turns,
+starting after the one served last. So a cell with 64 connections that send
+without pause gets the same part as a cell with one, and as the watcher of
+another cell's output. The scenario of #670 with that load is in the spec:
+`list` is answered, the quiet cell's line arrives, the audit records leave.
+
+From the host, the kernel reads frames to their end while no cell runs on
+that CPU, a byte at a time. The 16 KiB limit of D4 bounds each stop, and the
+window bounds them together: a client gets to send more only when the cell
+read what it sent. Task 3.2 measures what an upload takes from the other
+cells of a VM with one CPU. If it is more than an equal part, the reader
+takes the bytes in slices before this merges.
+
+## D7. When the kernel looks
+
+The control loop already has a list of cells whose output is watched, and
+asks for each whether it has some. A cell with connections is one more entry
+of that list, and asks the kernel's ends instead. With no published
+connection the list and its test are what they are today: no instruction
+more per turn, in the control kernel, and none at all in the others.
+
+`connect` and `bytes` wake the cell through its sockets' wait queues, as a
+client inside the cell does. So a cell that sleeps or is parked
+(`park-idle-cells`) wakes for them.
+
+**No cost for the others.** No path of a cell's system calls changes.
+`cell.loopback_rtt_insns` and `cell.syscall_insns` must be the same before
+and after, on both architectures. `control.roundtrip_us` must stay within
+its spread.
+
+## D8. Life of the port and of a connection
+
+| What happens | The port | Open connections | New ones |
+|---|---|---|---|
+| Suspend | stays taken | stay open, parked as today's loopback connections; bytes wait up to the bounds | refused: the cell is not woken |
+| Resume | stays | go on, no byte lost | served |
+| Loaded, not resumed yet | taken | none | refused |
+| Fork, template, copies | the source's | the source's go on; reset in the copy, as today | the source's |
+| Save | not in the file | not in the file | |
+| Kill, or the cell ends | closes | end after what was sent, or reset if killed | |
+| `rhizo down` | closes | reset | |
+| The link to the kernel ends | stays taken | all reset, both sides | refused until the server is connected again |
+
+A resumed cell's meter starts from its files, so the kernel counts its ends
+of open connections again there.
+
+**A lost link in the middle of a frame.** With `reconnect-the-server` (#686)
+the server connects again. A `bytes` that arrived in part is dropped whole:
+the decoder of a new connection starts empty, on both sides, and no part of
+a frame is ever used. What was sent before may have arrived or not, and
+neither side can tell. So the kernel resets every published connection when
+the host's connection changes, and the server resets every client: a reset,
+never an ordinary end, or a half request would be taken for a whole one.
+Nothing is sent again.
+
+**A mark on the cell.** A cell that used the card may hold a secret, so its
+template is published for other domains only with `--attest`. A cell gets the
+same mark at the first `connect`, since what comes in may be one.
+
+**Without vsock** (QEMU when `/dev/vhost-vsock` cannot be used) `--publish`
+is refused before anything starts. The frames would take the serial line,
+where each byte stops the VM's CPU. The message says that, and to give this
+user access to `/dev/vhost-vsock` and start the VM again.
+
+`load --template --publish` is refused: a template never runs. With a kernel
+before version 16, `--publish` fails with the message for old kernels.
+
+## D9. Metrics
+
+Taken with the control kernel, like `control.roundtrip_us`, against a cell
+that echoes:
+
+- `control.published_rtt_us`: a client connects, sends 100 bytes and reads
+  the answer.
+- `control.published_down_mib_s` and `control.published_up_mib_s`: 64 MiB
+  from the cell, and to it.
+
+The direction to the cell is the slower one by its code: each byte is taken
+from the vsock queue and put through the decoder by itself. That is the
+number that decides about D1's stream per connection.
+
+## Later
+
+- **`rhizo port <id>`**, for a cell that runs already or is a copy: the
+  requests of D3 without the start, one more to end a port, and what the
+  command prints. The kernel needs nothing.
+- A connection that resumes a suspended cell. It would let anybody who
+  reaches the port spend the VM's memory and CPU, so it wants limits of its
+  own.
