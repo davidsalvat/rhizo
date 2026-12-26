@@ -878,10 +878,12 @@ impl Net {
     /// room before the endpoints the kernel held for it close (its
     /// observers read end of file once they read what was queued, its
     /// input senders' writes fail with `EPIPE`), its inbox closes with the
-    /// channels waiting there, and the room of channels it made that ended
-    /// is forgotten.
+    /// channels waiting there, and the room of the channels it made is
+    /// forgotten, that of those others still hold too.
     pub fn cell_ended(&mut self, cell: u32, last: &[u8]) {
         self.tell(cell, last);
+        // Nobody is left to take their room back when they end.
+        self.channels.rekey(cell, rhizo_cap::HOST);
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
             if x.cell == cell {

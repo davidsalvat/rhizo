@@ -47,6 +47,7 @@ mod barrier;
 #[cfg(feature = "bench-cell")]
 mod bench;
 mod budgets;
+mod changes;
 mod children;
 mod cpu;
 mod fault;
@@ -95,6 +96,7 @@ pub use barrier::domain_changes;
 pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
+use changes::*;
 use cpu::seen;
 #[cfg(feature = "ktest")]
 pub use fault::meter_balances_through_splits;

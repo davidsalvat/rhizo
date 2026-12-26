@@ -152,8 +152,38 @@ its source has removed them.
 ## D3. The host's operations and live views
 
 - An operation of the host on a cell's files (a file put in, an entry of
-  `/run/rhizo`, input, new limits) asks in the same way and is refused as it
-  is refused today when it fails.
+  `/run/rhizo`, input, a module's mount) asks in the same way and is refused
+  as it is refused today when it fails. It counts for the cell what the
+  cell's own call would.
+- Under the host's lock only the allocator is asked. If it says no, the lock
+  is let go, what the kernel keeps for speed is dropped and a report of free
+  blocks waited for, and the change is made again, four times at most.
+- **New limits** need no memory. Those set on files that share their tables
+  are kept beside them, and the tables take them once they are the cell's
+  own. Reads and copies see them at once.
+- **An entry that cannot be taken away.** Taking an entry of `/run/rhizo`
+  can be refused too, but leaves no name without its handle: each take
+  undoes a put just made, whose directory is the cell's own by then, or
+  comes before the rest of a request, which then fails whole (`ENOMEM`), or
+  is made in a fork, whose memory is set aside already. A handle revoked
+  leaves its name, as before this change.
+- **Forks that copy tables at once.** Each copy of a cell with sockets names
+  its own in its tables, and so does one with handles in its `/run/rhizo`,
+  before it runs. The memory for all copies of the call is set aside once,
+  before the first is made. Without it the whole fork fails, as it does
+  without memory for page tables. The ask is at most the copies of the call
+  times their records, 66 KB of tables and the names of `/run/rhizo`: about
+  70 MB for 1,024 copies. A fork of a cell without sockets or handles asks
+  nothing, whatever other cells hold.
+- **Copies without the source's views** get files made anew, contents
+  included (`private_files`). A child a cell asks for is refused without the
+  memory for them. A fork by the host whose copies inherit no view (the
+  grant table refuses their grants) is not asked for it: at worst the
+  source's 256 MiB of files for each of 1,024 copies, and as much again
+  while one is made. Task 2.6.
+- **Names not counted yet** (`owed`) are kept over a suspend and resume in
+  place by `Fs::uncounted` and `Fs::set_uncounted`: a snapshot does not hold
+  them.
 - The tree of a live view copies its tables while it holds the volume's
   spinlock (`Tree::tables`). It says what it needs, the lock is let go, the
   kernel is asked, and the operation runs again. The copy itself stays under
@@ -174,6 +204,17 @@ callgrind over 1,000 rounds, 100 files in the directory:
 
 The checks here are a prototype of D1 for inodes. The tables' check and the
 counting of D2 are not in these figures.
+
+With the final code of the first part (all checks, the counting of D2
+and D4's two), against main just before it:
+
+| | before | after |
+|---|---|---|
+| open and close | 1,877 | 1,838 |
+| create, close, remove | 7,606 | 6,867 |
+| put a file, remove | 9,697 | 9,127 |
+| rename there and back | 10,515 | 10,550 |
+| fork, then remove a file | 41,818 | 45,851 |
 
 - `open` with `O_CREAT` finds the parent directory twice. Once is enough.
 - Removing the last name of a file nobody has open copies its record (up to
