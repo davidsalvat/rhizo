@@ -8,8 +8,8 @@
 //! hole, and new memory is all zero. Then the code that makes the call maps
 //! the file it comes from over itself. With `code` only that, and the file
 //! has no call: the thread runs only what comes after it.
-//! `stale`: one maps a file and fresh memory in turns over the 8 MiB beside a
-//! thread that computes, and reads each time what it mapped last.
+//! `stale`: one maps a file and fresh memory in turns over the same range
+//! beside a thread that computes, and reads each time what it mapped last.
 #![no_std]
 #![no_main]
 
@@ -175,27 +175,24 @@ extern "C" fn spinner(_: usize) -> usize {
     }
 }
 
-/// `stale`. Few pages are read, so that the CPU keeps their translations.
+/// `stale`. The call has a long part, in which it is cut, and a last one of
+/// one page, whose translation the CPU still holds from the read before.
 fn stale(at: usize) -> i32 {
     let fd = file(c"/twos", &[]);
-    for i in (0..LEN).step_by(PART) {
-        let two = [2u8];
-        let n = syscall(nr::PWRITE64, [fd, two.as_ptr() as usize, 1, i, 0, 0]);
-        check(n == 1, "pwrite");
-    }
-    let all = |byte: u8| {
-        for i in (0..LEN).step_by(PART) {
-            // SAFETY: mapped and readable.
-            let got = unsafe { ((at + i) as *const u8).read_volatile() };
-            check(got == byte, "stale");
-        }
+    let two = [2u8];
+    let n = syscall(nr::PWRITE64, [fd, two.as_ptr() as usize, 1, PART, 0, 0]);
+    check(n == 1, "pwrite");
+    let last = |byte: u8| {
+        // SAFETY: mapped and readable.
+        let got = unsafe { ((at + PART) as *const u8).read_volatile() };
+        check(got == byte, "stale");
     };
     loop {
-        let r = syscall(nr::MMAP, [at, LEN, 1, 0x12, fd, 0]);
+        let r = syscall(nr::MMAP, [at, PART + 1, 1, 0x12, fd, 0]);
         check(r == at as isize, "mmap of the file");
-        all(2);
-        map(at, LEN, 3, 0x10);
-        all(0);
+        last(2);
+        map(at, PART + 1, 3, 0x10);
+        last(0);
     }
 }
 
