@@ -33,9 +33,9 @@
   in-kernel test of "More than an answer carries" and the host test of
   "One domain asks for more than a frame carries", which fail without the
   change.
-- [ ] 1.8 The transcripts of hosted sessions are bounded: `accel.mem` counts
+- [x] 1.8 The transcripts of hosted sessions are bounded: `accel.mem` counts
   them, a byte for a byte, with `EDQUOT` past it, and all of them together
-  and each domain's have bounds of their own, with `EIO` past them.
+  and each domain's have bounds of their own, with `EIO` past them (D7).
   Verify: host tests that reach each bound, through turns and through
   forks, where the session refused goes on as it was and another domain's
   is answered; the help of `--accel-mem` says what it counts.
