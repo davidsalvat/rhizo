@@ -432,7 +432,7 @@
       "cell.crowded_suspend_us/rhizo/firecracker": 6.035,
       "cell.crowded_suspend_us/rhizo/qemu-microvm": 5.982,
       "cell.crowded_suspend_us/rhizo/qemu-q35": 5.964,
-      "cell.file_write_read_insns/rhizo/qemu-microvm-icount": 3881734.0,
+      "cell.file_write_read_insns/rhizo/qemu-microvm-icount": 3960678.0,
       "cell.file_write_read_us/rhizo/cloud-hypervisor": 337.068,
       "cell.file_write_read_us/rhizo/firecracker": 321.842,
       "cell.file_write_read_us/rhizo/qemu-microvm": 321.338,
