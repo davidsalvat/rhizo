@@ -418,6 +418,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
     RunOptions {
         stop_at_ready: false,
         timeout: BOOT_TIMEOUT,
+        limit: None,
         echo: false,
         accel,
         gdb: false,
