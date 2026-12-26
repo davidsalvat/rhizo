@@ -261,7 +261,9 @@ fn a_sleeping_cell_wakes_while_the_host_works() {
         return; // only the boot CPU could run it
     }
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
-    for own_timer in [true, false] {
+    // An idle CPU looks by itself within 2 s: some rounds start well before.
+    for round in 0..8 {
+        let own_timer = round % 2 == 0;
         let mut host = Host::new();
         // It looks for the file every millisecond.
         let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
@@ -273,7 +275,6 @@ fn a_sleeping_cell_wakes_while_the_host_works() {
             seen = true;
             assert!(h.write_file(id, b"/go", b""));
             let t0 = now();
-            // An idle CPU looks by itself seconds after memory was freed.
             while !h.end_waits() && now() - t0 < 1_000_000_000 {}
             assert!(h.end_waits(), "own timer {own_timer}: asleep for 1 s");
             true
