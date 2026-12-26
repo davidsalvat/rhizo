@@ -3865,6 +3865,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     if let Ok(old) = std::env::var("P_OLD") {
         let new = build_kernel(Profile::Release, &["control"])?;
+        for (case, k) in [("old", Path::new(&old)), ("new", new.as_path())] {
+            for _ in 0..2 {
+                let said = ports::share_the_way(vmm, accel, k);
+                report::text(&format!("PROBE-STEP {case} {said:?}"));
+            }
+        }
         report::text("PROBE-CASE old");
         ports::probe_uploads(vmm, accel, Path::new(&old))?;
         report::text("PROBE-CASE new");

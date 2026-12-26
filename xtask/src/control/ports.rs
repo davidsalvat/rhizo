@@ -709,26 +709,33 @@ pub(super) fn probe_uploads(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
                     });
                 }
                 let up = sink == "take";
-                let run = |l: &mut Link, words: &[&str]| -> Result<(u32, f64)> {
+                let moved = |l: &Link| -> u64 {
+                    let of = |c: &Open| u64::from(if up { c.read } else { c.got });
+                    l.open.values().map(of).sum()
+                };
+                let run = |l: &mut Link, words: &[&str]| -> Result<(u32, f64, f64)> {
                     let (_, watch) = l.start(words)?;
                     let t0 = Instant::now();
                     let deadline = t0 + Duration::from_secs(90);
+                    let mut from = None;
                     while !l.ended.contains(&watch) {
                         if Instant::now() > deadline {
                             return Err("probe: no end".into());
+                        }
+                        if from.is_none() && t0.elapsed() > Duration::from_millis(500) {
+                            from = Some((Instant::now(), moved(l)));
                         }
                         if up {
                             l.upload(&numbers)?;
                         }
                         l.step(Instant::now() + Duration::from_millis(5))?;
                     }
-                    Ok((watch, t0.elapsed().as_secs_f64()))
+                    let mibs = from.map_or(0.0, |(at, n)| {
+                        (moved(l) - n) as f64 / at.elapsed().as_secs_f64() / f64::from(1 << 20)
+                    });
+                    Ok((watch, t0.elapsed().as_secs_f64(), mibs))
                 };
-                let moved = |l: &Link| -> u64 {
-                    let of = |c: &Open| u64::from(if up { c.read } else { c.got });
-                    l.open.values().map(of).sum()
-                };
-                let (w, _) = run(&mut l, &["spin", "gap", "1500"])?;
+                let (w, _, mibs) = run(&mut l, &["spin", "gap", "3000"])?;
                 let gap = String::from_utf8_lossy(&l.output.remove(&w).unwrap_or_default())
                     .trim()
                     .to_string();
@@ -745,9 +752,7 @@ pub(super) fn probe_uploads(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
                     l.replies.remove(&id);
                     l.until("spin", |l| l.ended.contains(&w))?;
                 }
-                let before = moved(&l);
-                let (_, took) = run(&mut l, &["spin", "1000"])?;
-                let mibs = (moved(&l) - before) as f64 / took / f64::from(1 << 20);
+                let (_, took, _) = run(&mut l, &["spin", "1000"])?;
                 report::text(&format!(
                     "PROBE {round} {} k={k} gap_us={gap} spin_s={took:.3} mib_s={mibs:.1} lists={}",
                     if up { "up" } else { "down" },
