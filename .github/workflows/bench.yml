@@ -49,15 +49,15 @@ jobs:
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
           git fetch -q --depth 1 origin 8e4759cc377e4c7410ef4d1bc8ae6473043112a3
-          for v in base green noopen green base; do
-            git checkout -q HEAD -- kernel crates cells
-            [ $v = base ] && git checkout -q FETCH_HEAD -- kernel crates cells
-            python3 probe-mk.py "$PWD" $v
-            for s in ktest ktest-smp; do
-              [ $s$v = ktestnoopen ] && continue
-              for n in 1 2 3; do
+          for v in green noopen looks; do
+            git checkout -q HEAD -- kernel crates cells; f=probe-mk.py
+            [ $v = looks ] && git checkout -q FETCH_HEAD -- kernel crates cells && f=probe-looks.py
+            python3 $f "$PWD" $v
+            for s in ktest-smp ktest; do
+              [ $s = ktest ] && [ $v != green ] && continue
+              for n in 1 2 3 4 5; do
                 cargo xtask --arch x86_64 test --only $s --vmm firecracker > log.txt 2>&1; r=$?
-                echo "::notice title=$v $s $n: $r::$(grep -a 'long call: \|between two parts\|torn\|test result\|actual\|^error' log.txt | tr '\n' ';' | cut -c1-900)"
+                echo "RESULT $v $s $n: $r $(grep -a 'looks \|between two parts\|torn\|test result\|actual\|^error' log.txt | grep -v '^test ' | sort -u | tr '\n' ';' | cut -c1-1500)"
                 tail -c 1500 log.txt | tail -12
               done
             done
