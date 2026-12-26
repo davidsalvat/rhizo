@@ -176,7 +176,7 @@ fn a_write_without_memory_for_the_block_list_is_refused() {
     assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
     w.services.room = Some(1);
     assert_eq!(w.call(64, &[FILE, DATA, 1]).0, -28, "ENOSPC");
-    w.services.room = Some(1000);
+    w.services.room = Some(files::FILE_BLOCK + 1000);
     assert_eq!(w.call(64, &[FILE, DATA, 1]).0, 1);
 }
 
@@ -244,22 +244,104 @@ fn a_reserved_cell_asks_the_kernel_for_a_shared_list() {
 }
 
 /// A cell without a memory limit is refused the tables it shares with a copy
-/// by what it would hold with their names (design D2 of
+/// by what it copied with them, not by what it holds (design D3 of
 /// `finite-default-limits`), to the frame; one with a limit is not.
 #[test]
-fn a_copy_of_tables_asks_what_the_cell_would_hold() {
+fn a_copy_of_tables_asks_what_the_cell_copied() {
     let no_limit = Quota::NONE.frames();
     for (limit, more, want) in [(no_limit, 0, 0), (no_limit, 1, -ENOMEM), (1 << 20, 1, 0)] {
         let mut w = world(Arch::Aarch64);
         let source = w.fs.clone();
-        let (_, names) = w.fs.own_cost();
-        let used = 500;
-        w.frames.metered = Some((used + more, limit));
-        w.services.most = Some(used + names.div_ceil(FRAME_SIZE));
+        let (bytes, _) = w.fs.own_cost();
+        w.frames.metered = Some((1 << 19, limit));
+        w.frames.copied = 500 + more;
+        let copied = 500 + bytes.div_ceil(FRAME_SIZE);
+        w.services.most = Some(copied + copied / 2);
         // Close: changes the tables and asks for nothing else.
         assert_eq!(w.call(57, &[FILE]).0, want, "{limit} {more}");
         assert_eq!(w.fs.shares_with(&source), want != 0);
         assert_eq!(w.services.aside, None, "nothing kept");
+    }
+}
+
+/// Design D3 of `finite-default-limits`: a cell without a memory limit is
+/// asked for a block that it copies, by all it copied, and counts it; it is
+/// credited for the file data it drops only if no other cell holds it. With
+/// a limit, as before.
+#[test]
+fn shared_file_data_counts_when_copied_and_not_when_dropped() {
+    const BLOCK: u64 = files::FILE_BLOCK;
+    for limit in [Quota::NONE.frames(), 1 << 20] {
+        let free = limit == Quota::NONE.frames();
+        let world = || {
+            let mut w = world(Arch::Aarch64);
+            w.frames.metered = Some((0, limit));
+            w.poke(DATA, b"/f\0");
+            w
+        };
+        // Two blocks of five written, one of them twice.
+        let mut w = world();
+        let source = w.fs.clone();
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        w.frames.copied = 0;
+        for at in [0, 100, BLOCK] {
+            assert_eq!(w.call(68, &[FILE, DATA, 1, at]).0, 1);
+        }
+        assert_eq!(w.frames.copied, if free { 2 } else { 0 });
+        if free {
+            w.services.most = Some(3); // two copied, half as much again
+            assert_eq!(w.call(68, &[FILE, DATA, 1, 2 * BLOCK]).0, -28, "ENOSPC");
+            assert_eq!(w.call(46, &[FILE, 2 * BLOCK + 1]).0, -28, "ENOSPC");
+            assert_eq!(w.call(68, &[FILE, DATA, 1, 0]).0, 1, "a block of its own");
+            w.services.most = None;
+        }
+        // Dropped: two of its own, three of the source's.
+        w.frames.kernel = 100 * BLOCK;
+        assert_eq!(w.call(46, &[FILE, 0]).0, 0, "ftruncate");
+        let left = if free { 98 } else { 95 };
+        assert_eq!(w.frames.kernel, left * BLOCK, "{limit}");
+        drop(source);
+
+        // A whole record shared: opened with `O_TRUNC`, or its last name and
+        // descriptor gone. Alone, all comes back.
+        for (alone, unlink) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut w = world();
+            let source = w.fs.clone();
+            assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+            let _source = (!alone).then_some(source);
+            w.frames.kernel = 100 * BLOCK;
+            let named = rhizo_fs::NAME_COST + 1;
+            let left = if unlink {
+                assert_eq!(w.call(35, &[AT_FDCWD, DATA, 0]).0, 0, "unlinkat");
+                assert_eq!(w.call(57, &[FILE]).0, 0, "close");
+                100 * BLOCK - named
+            } else {
+                assert!(w.call(56, &[AT_FDCWD, DATA, 0o1001, 0]).0 > 0);
+                100 * BLOCK
+            };
+            let back = if free && !alone { 0 } else { 5 * BLOCK };
+            assert_eq!(w.frames.kernel, left - back, "{limit} {alone} {unlink}");
+        }
+    }
+}
+
+/// The other side: a cell without a limit whose files others hold in part
+/// writes, maps and cuts a file of its own 100 times, and holds no more for
+/// it: a mapping, and the page kept for it, are no other holder.
+#[test]
+fn data_mapped_and_dropped_comes_back() {
+    let mut w = world(Arch::Aarch64);
+    let _source = w.fs.clone();
+    w.frames.metered = Some((0, Quota::NONE.frames()));
+    let own = w.call(56, &[AT_FDCWD, A, 0o102, 0o600]).0 as u64;
+    let start = w.frames.kernel;
+    for _ in 0..100 {
+        assert_eq!(w.call(68, &[own, DATA, 100, 0]).0, 100);
+        let p = w.call(222, &[0, 4096, 1, 2, own, 0]).0;
+        assert!(p > 0, "mmap: {p}");
+        assert_eq!(w.call(46, &[own, 0]).0, 0);
+        assert_eq!(w.call(215, &[p as u64, 4096]).0, 0, "munmap");
+        assert_eq!(w.frames.kernel, start);
     }
 }
 

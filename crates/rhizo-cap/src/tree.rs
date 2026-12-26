@@ -277,15 +277,34 @@ pub struct Node {
     children: u16,
     depth: u8,
     on_parent_end: OnParentEnd,
-    /// Whether it is a module child: its limits are carved from its
-    /// parent's module budget, not from the rest of its limits.
-    module: bool,
-    /// Whether its module policy is not the empty one: what has no module
-    /// policy skips every module check, at no cost.
-    moduled: bool,
+    /// [`MODULE`], [`MODULED`], and the bits of the walks over a subtree
+    /// ([`SEALED`], [`CLOSING`], [`PENDING`], [`DEAD`]).
+    flags: u8,
     limits: Limits,
     policy: Arc<Policy>,
 }
+
+/// A module child: its limits are carved from its parent's module budget,
+/// not from the rest of its limits.
+const MODULE: u8 = 1;
+/// Its module policy is not the empty one: what has no module policy skips
+/// every module check, at no cost.
+const MODULED: u8 = 1 << 1;
+/// The top of a walk over its subtree (design D1 of `tree-in-parts`):
+/// nothing is added to the subtree, moved in or out, or given new limits,
+/// egress or CPU set; a cell that ends in it leaves a dead node.
+const SEALED: u8 = 1 << 2;
+/// A sealed top whose walk has marked it: its cells stop (design D3).
+const CLOSING: u8 = 1 << 3;
+/// The top of a kill or an end that waits for memory for its walk (design
+/// D5): a seal for what it refuses.
+const PENDING: u8 = 1 << 4;
+/// A cell that ended under a sealed top: no cell behind it, its children
+/// still under it and its charges on its parent, until its walk reaches
+/// it.
+const DEAD: u8 = 1 << 5;
+/// The bits that make a node a top.
+const TOP: u8 = SEALED | CLOSING | PENDING;
 
 // The kernel keeps one node per cell (`cell.idle_bytes`), and copies one
 // at each fork: it stays within a cache line.
@@ -378,7 +397,33 @@ impl Node {
     /// Whether it is a module child, carved from its parent's module
     /// budget.
     pub fn is_module(&self) -> bool {
-        self.module
+        self.flags & MODULE != 0
+    }
+    fn moduled(&self) -> bool {
+        self.flags & MODULED != 0
+    }
+    fn set(&mut self, bit: u8, on: bool) {
+        match on {
+            true => self.flags |= bit,
+            false => self.flags &= !bit,
+        }
+    }
+    /// Whether it is the top of a walk: sealed, closing or pending.
+    pub fn is_sealed(&self) -> bool {
+        self.flags & TOP != 0
+    }
+    /// Whether its walk has marked it: its cells stop.
+    pub fn is_closing(&self) -> bool {
+        self.flags & CLOSING != 0
+    }
+    /// Whether it is the top of a kill or an end waiting for memory.
+    pub fn is_pending(&self) -> bool {
+        self.flags & PENDING != 0
+    }
+    /// Whether its cell ended under a sealed top, its node kept for the
+    /// walk.
+    pub fn is_dead(&self) -> bool {
+        self.flags & DEAD != 0
     }
 }
 
@@ -674,6 +719,10 @@ pub struct Tree {
     /// not `Full`: with none of either, no exposure can leave a ceiling
     /// (design D10 of `park-idle-cells`, the check's fast path).
     policed: Policed,
+    /// Nodes that are the top of a walk (sealed, closing or pending): with
+    /// none, no look up the parents is needed (design D1 of
+    /// `tree-in-parts`).
+    tops: u32,
 }
 
 /// How many cells have an egress other than `None`, and a ceiling other
@@ -758,6 +807,7 @@ impl Tree {
             unreserved: 0,
             room: u32::MAX,
             policed: Policed::default(),
+            tops: 0,
         }
     }
 
@@ -808,8 +858,7 @@ impl Tree {
             children: 0,
             depth: GONE,
             on_parent_end: OnParentEnd::Cascade,
-            module: false,
-            moduled: false,
+            flags: 0,
             limits: Limits::ZERO,
             policy: self.default.clone(),
         };
@@ -885,7 +934,7 @@ impl Tree {
         let first = self.nodes.partition_point(|n| n.id <= id);
         let after = self.nodes[first..].iter().filter(|n| n.depth != GONE);
         after
-            .filter(move |n| n.module && top.is_none_or(|t| self.is_ancestor(t, n.id)))
+            .filter(move |n| n.is_module() && top.is_none_or(|t| self.is_ancestor(t, n.id)))
             .map(|n| n.id)
     }
 
@@ -974,7 +1023,7 @@ impl Tree {
         // One look for the cell and one for each child: the tree holds
         // thousands of cells, and every move and quota sync sums this.
         let n = self.node(id);
-        let mut sum = match n.moduled {
+        let mut sum = match n.moduled() {
             true => n.modules().budget().as_limits(),
             false => Limits::ZERO,
         };
@@ -982,7 +1031,7 @@ impl Tree {
         let mut at = n.first_child;
         while at != HOST {
             let c = self.node(at);
-            match c.module {
+            match c.is_module() {
                 true => modules = modules.saturating_add(c.limits.charge().memory),
                 false => sum = sum.add(c.limits.charge()),
             }
@@ -995,7 +1044,7 @@ impl Tree {
     fn modules_used(&self, id: u32) -> Limits {
         self.children(id)
             .map(|c| self.node(c))
-            .filter(|c| c.module)
+            .filter(|c| c.is_module())
             .fold(Limits::ZERO, |sum, c| sum.add(c.limits.charge()))
     }
 
@@ -1011,7 +1060,7 @@ impl Tree {
     /// whole.
     pub fn in_module(&self, mut id: u32) -> bool {
         while let Some(n) = self.get(id) {
-            if n.module {
+            if n.is_module() {
                 return true;
             }
             id = n.parent;
@@ -1057,7 +1106,7 @@ impl Tree {
     pub fn own_with_modules(&self, id: u32) -> Option<(Limits, u64)> {
         self.get(id).map(|n| {
             let (reserved, modules) = self.reserved_with_modules(id);
-            let budget = match n.moduled {
+            let budget = match n.moduled() {
                 true => n.modules().budget().memory,
                 false => 0,
             };
@@ -1212,6 +1261,94 @@ impl Tree {
         }
     }
 
+    /// The outermost top of a walk at or above `id`, sealed, closing or
+    /// pending, if any (design D1 of `tree-in-parts`): at most
+    /// [`DEPTH_MAX`] looks, and none while no walk is open.
+    #[inline]
+    pub fn closing_top(&self, id: u32) -> Option<u32> {
+        match self.tops {
+            0 => None,
+            _ => self.climb(id),
+        }
+    }
+
+    /// [`closing_top`](Self::closing_top) while a walk is open: out of the
+    /// way of the paths that run without one.
+    #[cold]
+    #[inline(never)]
+    fn climb(&self, id: u32) -> Option<u32> {
+        let (mut top, mut at) = (None, id);
+        while let Some(n) = self.get(at) {
+            if n.is_sealed() {
+                top = Some(at);
+            }
+            at = n.parent;
+        }
+        top
+    }
+
+    /// [`Error::Closing`] if `id` is in the subtree of a walk's top.
+    #[inline(always)]
+    fn unsealed(&self, id: u32) -> Result<(), Error> {
+        match self.tops {
+            0 => Ok(()),
+            _ => self.unsealed_climb(id),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsealed_climb(&self, id: u32) -> Result<(), Error> {
+        match self.climb(id) {
+            Some(_) => Err(Error::Closing),
+            None => Ok(()),
+        }
+    }
+
+    /// Sets or clears `bit` of the walk on cell `id`, counting the tops.
+    fn set_top(&mut self, id: u32, bit: u8, on: bool) -> Result<(), Error> {
+        let n = self
+            .index(id)
+            .map(|i| &mut self.nodes[i])
+            .ok_or(Error::NotFound)?;
+        let was = n.is_sealed();
+        n.set(bit, on);
+        let now = n.is_sealed();
+        self.tops = self.tops + u32::from(now) - u32::from(was);
+        Ok(())
+    }
+
+    /// Seals cell `id`, the top of a walk (design D1 of `tree-in-parts`):
+    /// from now on its subtree, itself included, takes no child, module
+    /// or copy, nothing moves into it or out of it, and its limits, egress
+    /// and CPU sets do not change ([`Error::Closing`]); a cell that ends in
+    /// it leaves a dead node.
+    pub fn seal(&mut self, id: u32) -> Result<(), Error> {
+        self.set_top(id, SEALED, true)
+    }
+
+    /// Marks sealed cell `id` closing: its walk has counted and reserved,
+    /// and the cells of its subtree stop (design D3). `Invalid` unless it
+    /// is sealed.
+    pub fn mark(&mut self, id: u32) -> Result<(), Error> {
+        if self.get(id).ok_or(Error::NotFound)?.flags & SEALED == 0 {
+            return Err(Error::Invalid);
+        }
+        self.set_top(id, CLOSING, true)
+    }
+
+    /// Sets `pending` on cell `id`: a kill or an end waits there for memory
+    /// for its walk, and seals what it refuses (design D5).
+    pub fn pend(&mut self, id: u32) -> Result<(), Error> {
+        self.set_top(id, PENDING, true)
+    }
+
+    /// Clears the seal, the mark and `pending` of cell `id`: its walk
+    /// ended or gave up.
+    pub fn clear(&mut self, id: u32) -> Result<(), Error> {
+        self.set_top(id, TOP, false)
+    }
+
     /// Adds cell `id` as a child of `parent`, at `by`'s request: its limits
     /// are carved from the parent's free budget (the parent uses
     /// `usage(parent)` itself), its egress and ceiling must be within the
@@ -1288,6 +1425,7 @@ impl Tree {
         module: bool,
     ) -> Result<(), Error> {
         let p = self.get(parent).ok_or(Error::NotFound)?;
+        self.unsealed(parent)?;
         if by != Actor::Host && by != Actor::Cell(parent) && !self.controls(by, parent) {
             return Err(Error::Denied);
         }
@@ -1322,7 +1460,7 @@ impl Tree {
             ..spec
         };
         let mut node = self.made(id, parent, domain, spec)?;
-        node.module = module;
+        node.set(MODULE, module);
         let i = self.insert_at(id)?;
         node.pid = match number {
             Number::Unlike(skip) => self.enroll(domain, skip, 1)?,
@@ -1410,8 +1548,11 @@ impl Tree {
             children: 0,
             depth,
             on_parent_end: spec.on_parent_end,
-            module: false,
-            moduled: !policy.modules.is_empty(),
+            flags: if policy.modules.is_empty() {
+                0
+            } else {
+                MODULED
+            },
             limits: spec.limits,
             policy: self.shared(policy)?,
         })
@@ -1489,7 +1630,7 @@ impl Tree {
         let n = self.node_mut(id);
         n.parent = HOST;
         n.next_sibling = HOST;
-        n.module = false;
+        n.set(MODULE, false);
     }
 
     /// `count` cells join domain `domain` and take its next numbers, the
@@ -1545,13 +1686,14 @@ impl Tree {
         placed: &mut dyn FnMut(usize, u32, u32),
     ) -> Result<(), Error> {
         let si = self.index(source).ok_or(Error::NotFound)?;
+        self.unsealed(source)?;
         let s = &self.nodes[si];
         let (parent, pid, domain) = (s.parent, s.pid, s.domain);
         let count = u32::try_from(ids.len()).map_err(|_| Error::Invalid)?;
         // Copies of a root without a memory limit are such roots too.
         let free = if unreserved(s) { count } else { 0 };
         if parent != HOST {
-            self.room_for(parent, s.module, s.limits.charge(), count, usage)?;
+            self.room_for(parent, s.is_module(), s.limits.charge(), count, usage)?;
             if !self.net_copies(source, count) {
                 return Err(Error::Budget);
             }
@@ -1717,15 +1859,19 @@ impl Tree {
             reserve(&mut self.extras, 1)?; // and its budget, deadline and lender
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
+        self.unsealed(id)?;
+        if to != HOST {
+            self.unsealed(to)?;
+        }
         if !self.controls(by, id)
-            || (n.module && by != Actor::Host)
+            || (n.is_module() && by != Actor::Host)
             || (to == HOST && by != Actor::Host && self.in_module(id))
         {
             return Err(Error::Denied);
         }
         if to != HOST {
             let t = self.get(to).ok_or(Error::NotFound)?;
-            if n.moduled && !n.modules().within(t.modules()) {
+            if n.moduled() && !n.modules().within(t.modules()) {
                 return Err(Error::Denied);
             }
             if let Actor::Cell(a) = by
@@ -1834,6 +1980,7 @@ impl Tree {
     /// would once made: `Invalid` unless the cell is a root then.
     pub fn plan_cpus(&self, change: &mut Change, set: u64) -> Result<(), Error> {
         let n = self.get(change.top).ok_or(Error::NotFound)?;
+        self.unsealed(change.top)?;
         let root = change.moved.as_ref().map_or(n.is_root(), |m| m.to == HOST);
         if !root {
             return Err(Error::Invalid); // exclusive sets go to roots
@@ -2014,7 +2161,7 @@ impl Tree {
         while at != HOST {
             let n = self.node_mut(at);
             n.limits = n.limits.left(spent);
-            at = if n.module { HOST } else { n.parent };
+            at = if n.is_module() { HOST } else { n.parent };
         }
     }
 
@@ -2093,7 +2240,49 @@ impl Tree {
     /// gets the reservation back. CPU time the cells used is spent for the
     /// whole subtree: the kernel takes it out of the parent's limit
     /// ([`spend`](Self::spend); [`Ended::gone`] names whose).
+    ///
+    /// Under a walk's top (design D1 of `tree-in-parts`) a cell's end only
+    /// makes its node dead: it keeps its children and its charges on its
+    /// parent, and nothing ends or is promoted. The end of a dead node,
+    /// which its walk makes, then does all the above. [`Error::Closing`]
+    /// while a walk's top or a dead node is below it: the walk removes
+    /// those first.
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
+        match self.tops {
+            0 => self.remove::<false>(id, now, fresh),
+            _ => self.end_in_walk(id, now, fresh),
+        }
+    }
+
+    /// [`end`](Self::end) while a walk is open.
+    #[cold]
+    #[inline(never)]
+    fn end_in_walk(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
+        let i = self.index(id).ok_or(Error::NotFound)?;
+        let n = &self.nodes[i];
+        let top = n.is_sealed();
+        if !n.is_dead() && self.climb(id).is_some() {
+            // Under a walk's top (design D1 of `tree-in-parts`): the node
+            // stays, with its charges and its children, for the walk.
+            self.nodes[i].set(DEAD, true);
+            return Ok(Ended::default());
+        }
+        let ended = self.remove::<true>(id, now, fresh)?;
+        if top {
+            self.tops -= 1; // a dead top, which its walk removes
+        }
+        Ok(ended)
+    }
+
+    /// [`end`](Self::end) of a cell under no walk's top, or of a dead node;
+    /// `WALK` while a walk is open.
+    #[inline(always)]
+    fn remove<const WALK: bool>(
+        &mut self,
+        id: u32,
+        now: u64,
+        fresh: Fresh,
+    ) -> Result<Ended, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
             let domain = n.domain;
@@ -2140,6 +2329,14 @@ impl Tree {
         reserve(&mut subs, ended.promoted.len())?;
         for &p in &ended.promoted {
             subs.push(self.subtree(p)?);
+        }
+        // A walk open below waits for its own end (design D5 of
+        // `tree-in-parts`): only it removes or moves its top. A walk
+        // removes its dead nodes from the leaves up (D2): none is below.
+        let below = ended.gone[1..].iter().chain(subs.iter().flatten());
+        let walked = |c: &u32| self.node(*c).flags & (TOP | DEAD) != 0;
+        if WALK && below.into_iter().any(walked) {
+            return Err(Error::Closing);
         }
         // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
@@ -2324,23 +2521,24 @@ impl Tree {
         usage: Usage,
     ) -> Result<(), Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
+        self.unsealed(id)?;
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
         // As `set_modules`: no budget without limits to carve it from.
-        let budgeted = n.moduled && n.modules().budget() != modules::Budget::ZERO;
+        let budgeted = n.moduled() && n.modules().budget() != modules::Budget::ZERO;
         if (n.children > 0 || budgeted) && !limits.bounded() {
             return Err(Error::Unlimited);
         }
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
             return Err(Error::Budget);
         }
-        if n.moduled && !n.modules().budget().as_limits().fits(limits) {
+        if n.moduled() && !n.modules().budget().as_limits().fits(limits) {
             return Err(Error::Budget);
         }
         let parent = n.parent;
         if parent != HOST {
-            let free = match n.module {
+            let free = match n.is_module() {
                 true => self.modules_free(parent),
                 false => self.free(parent, usage(parent)),
             };
@@ -2385,6 +2583,7 @@ impl Tree {
         by: Actor,
     ) -> Result<Change, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
+        self.unsealed(id)?;
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
@@ -2435,6 +2634,7 @@ impl Tree {
     /// the other roots' sets is the host's to check.
     pub fn set_cpus(&mut self, id: u32, set: u64) -> Result<(), Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
+        self.unsealed(id)?;
         if !n.is_root() {
             return Err(Error::Invalid); // exclusive sets go to roots
         }
@@ -2508,7 +2708,8 @@ impl Tree {
             ..Policy::clone(&n.policy)
         })?;
         let n = self.node_mut(id);
-        (n.policy, n.moduled) = (policy, moduled);
+        n.policy = policy;
+        n.set(MODULED, moduled);
         Ok(())
     }
 
@@ -2568,7 +2769,7 @@ impl Tree {
                 {
                     return Err("a child's policy is wider than its parent's");
                 }
-                match c.module {
+                match c.is_module() {
                     true => modules = modules.add(c.limits.charge()),
                     false => sum = sum.add(c.limits.charge()),
                 }
@@ -2576,10 +2777,10 @@ impl Tree {
             if !sum.fits(n.limits) || !modules.fits(budget) {
                 return Err("reserved more than the limits");
             }
-            if n.module && n.is_root() {
+            if n.is_module() && n.is_root() {
                 return Err("a root module child");
             }
-            if n.moduled == n.modules().is_empty() {
+            if n.moduled() == n.modules().is_empty() {
                 return Err("a module policy flagged wrongly");
             }
             if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
@@ -2608,6 +2809,18 @@ impl Tree {
         }
         if policed != self.policed {
             return Err("policed cells counted other than afresh");
+        }
+        if self.iter().filter(|n| n.is_sealed()).count() != self.tops as usize {
+            return Err("walks' tops miscounted");
+        }
+        if self.iter().any(|n| n.is_closing() && n.flags & SEALED == 0) {
+            return Err("a closing top not sealed");
+        }
+        if self
+            .iter()
+            .any(|n| n.is_dead() && self.closing_top(n.id).is_none())
+        {
+            return Err("a dead node under no walk's top");
         }
         if self.iter().filter(|n| unreserved(n)).count() != self.unreserved as usize {
             return Err("roots without a memory limit miscounted");

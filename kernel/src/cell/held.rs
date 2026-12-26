@@ -431,8 +431,8 @@ impl Host {
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
     /// stay as they were, the signals held for them now in them. `None` if a
-    /// member's parent is no member (the root's excepted), or without
-    /// memory for those signals.
+    /// member's parent is no member (the root's excepted), or if
+    /// memory cannot hold it.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -452,8 +452,14 @@ impl Host {
                 return None;
             }
         }
+        // Every member's export, and the bundle made of them, without the
+        // messages: each is asked for again when its size is known.
+        let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+        if !cells_may_take(2 * held) {
+            return None;
+        }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
-        self.with_handles(|net, _, grants| {
+        let fits = self.with_handles(|net, _, grants| {
             // Each member's endpoint records, with the endpoint they hold.
             let mut ends: Vec<(usize, usize, u32)> = Vec::new();
             for (k, (id, snapshot)) in members.iter().enumerate() {
@@ -477,6 +483,13 @@ impl Host {
                     channels.push(c);
                 }
             }
+            let both = channels.iter().flat_map(|&c| [2 * c, 2 * c + 1]);
+            let (number, bytes) = both
+                .filter_map(|end| net.channels().queued(end))
+                .fold((0, 0), |sum, q| (sum.0 + q.0, sum.1 + q.1));
+            if !cells_may_take(Handles::messages_room(number, bytes)) {
+                return false;
+            }
             let mut queued: Vec<u32> = Vec::new();
             for &(k, i, end) in &ends {
                 let Some(n) = channels.iter().position(|&c| c == end >> 1) else {
@@ -491,29 +504,30 @@ impl Host {
                     }
                 }
             }
+            true
         });
+        if !fits {
+            return None;
+        }
         let mut out = Vec::with_capacity(members.len());
         for ((k, (_, snapshot)), parent) in members.iter_mut().enumerate().zip(parents) {
             // Links and messages only in the bundle: the snapshot kept for
             // a resume goes back to what it recorded.
             let linked = handles[k].handles.iter().any(|h| h.link.is_some());
             let recorded = linked.then(|| snapshot.handles());
-            if linked {
-                snapshot.set_handles(&handles[k]);
+            if linked && !snapshot.set_handles(&handles[k]) {
+                return None;
             }
-            out.push((
-                parent,
-                snapshot.export(&DirectMap, crate::arch::mem::crc32c),
-            ));
+            let export = cells_may_take(snapshot.held_bytes())
+                .then(|| snapshot.export(&DirectMap, crate::arch::mem::crc32c));
             if let Some(recorded) = recorded {
-                snapshot.set_handles(&recorded);
+                let back = snapshot.set_handles(&recorded);
+                assert!(back, "no longer than with the links: no memory asked for");
             }
+            out.push((parent, export?));
         }
-        Some(bundle::encode(
-            user::MACHINE,
-            &out,
-            crate::arch::mem::crc32c,
-        ))
+        cells_may_take(out.iter().map(|m| m.1.len() as u64).sum())
+            .then(|| bundle::encode(user::MACHINE, &out, crate::arch::mem::crc32c))
     }
 
     /// Loads `bytes`, a bundle (design D13, subtree snapshots): each member

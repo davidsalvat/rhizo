@@ -799,7 +799,7 @@ proptest! {
             let mut holes = 0;
             for name in self::names(&mut fs, b"/dir").into_iter().skip(2) {
                 let fd = fs.open(None, &[b"/dir/", &name[..]].concat(), RDONLY, 0).unwrap();
-                let cost: Vec<u64> = (0..8).map(|b| fs.write_cost(fd, b * BLOCK as u64)).collect();
+                let cost: Vec<u64> = (0..8).map(|b| fs.write_cost(fd, b * BLOCK as u64).0).collect();
                 let end = cost.iter().rposition(|&c| c == 0).unwrap_or(0);
                 holes += cost[..end].iter().filter(|&&c| c > 0).count() as u64;
                 fs.close(fd).unwrap();
@@ -1088,17 +1088,17 @@ fn metered_holes() {
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     let (named, block) = (fs.charged(), BLOCK as u64);
     let last = DATA_MAX / block - 1;
-    assert_eq!(fs.write_cost(fd, DATA_MAX - 1), block + last * HOLE_COST);
+    assert_eq!(fs.write_cost(fd, DATA_MAX - 1).0, block + last * HOLE_COST);
     assert_eq!(fs.write(fd, b"x", Some(DATA_MAX - 1)), Ok(1));
     assert_eq!(fs.charged(), named + block + last * HOLE_COST);
     assert!(last * HOLE_COST >= 512 << 10, "what the list takes");
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     assert_eq!(Fs::decode(&bytes).unwrap().charged(), fs.charged());
-    assert_eq!(fs.write_cost(fd, 0), block, "a hole filled");
+    assert_eq!(fs.write_cost(fd, 0).0, block, "a hole filled");
     assert_eq!(fs.write(fd, b"x", Some(0)), Ok(1));
     assert_eq!(fs.charged(), named + 2 * block + (last - 1) * HOLE_COST);
-    assert_eq!(fs.write_cost(fd, 1), 0, "a block it has");
+    assert_eq!(fs.write_cost(fd, 1).0, 0, "a block it has");
     // A write refused half way leaves nothing counted.
     fs.truncate(fd, 1).unwrap();
     assert_eq!(fs.charged(), named + block);

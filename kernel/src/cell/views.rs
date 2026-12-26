@@ -573,12 +573,15 @@ impl Host {
     )]
     pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Option<Vec<u8>> {
         let crc = crate::arch::mem::crc32c;
-        // A first export, and its files decoded from it.
+        // A first export, and what is decoded from it.
         let held = snapshot.held_bytes();
-        if !cells_may_take(2 * held) {
+        if !cells_may_take(held) {
             return None;
         }
         let bytes = snapshot.export(&DirectMap, crc);
+        if !cells_may_take(Snapshot::decode_room(&bytes)) {
+            return None;
+        }
         let mut out = Snapshot::from_bytes(bytes, user::MACHINE, crc).ok()?;
         let mut handles = out.handles();
         let mut fs = out.files();
@@ -630,8 +633,8 @@ impl Host {
                 h.socket = kept.binary_search(&at).ok().map(|at| at as u32);
             }
         }
-        out.set_files(&fs);
-        out.set_handles(&handles);
-        Some(out.export(&DirectMap, crc))
+        let set =
+            out.set_files(&fs) && out.set_handles(&handles) && cells_may_take(out.held_bytes());
+        set.then(|| out.export(&DirectMap, crc))
     }
 }

@@ -650,16 +650,22 @@ fn copies_that_write_what_they_share_leave_memory_free() {
 
 /// Hostile (spec `cell-hierarchy`, "Giving back what others hold"): a copy
 /// of a cell of half the memory, or a cell of a template of as much, takes
-/// memory until refused, unmaps as much of what it shares, which frees
-/// nothing, and starts again. A sixteenth is left, as with any other cell.
+/// memory until refused, gives back as much of what it shares, in pages or
+/// in a file, which frees nothing, and starts again; or writes the shared
+/// file anew. A sixteenth is left, as with any other cell.
 fn giving_back_what_others_hold_gives_nothing() {
     let before = memory_balance();
     let _rule = LeaveFree::on();
-    for template in [false, true] {
+    for (what, template) in [
+        (&b"pages"[..], false),
+        (b"pages", true),
+        (b"blocks", false),
+        (b"writes", false),
+    ] {
         let mut host = Host::new();
         let free = free_for_cells();
         let all = even_mib(free >> 20, 500);
-        let source = spawn(&mut host, "hog", &[b"trades", all.as_bytes()]);
+        let source = spawn(&mut host, "hog", &[b"trades", what, all.as_bytes()]);
         host.run(|h| h.output(source) == Some(b"filled\n"));
         let copy = if template {
             assert!(host.freeze(source));
