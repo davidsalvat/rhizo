@@ -32,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_limited_root_restored_elsewhere_copies_within_its_limit),
     ktest_case!(a_cell_past_its_limit_comes_back_whole),
     ktest_case!(copies_of_a_root_without_room_leave_nothing),
+    ktest_case!(what_is_set_aside_is_what_a_family_leaves),
     ktest_case!(a_suspended_cell_keeps_what_it_holds),
     ktest_case!(a_reserved_root_copies_file_pages),
     ktest_case!(a_copy_wipes_pages_within_its_limit),
@@ -1163,6 +1164,115 @@ fn copies_of_a_root_without_room_leave_nothing() {
     assert_eq!(host.spawn_from_template(cell, true, false), None);
     assert_eq!(held(&host), was, "all back of the template's");
     assert!(host.drop_template(cell));
+}
+
+/// Checks that what is set aside for limits is, to the frame, those of the
+/// roots less what their cells use. `away`: a suspended cell and what it
+/// used.
+fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) {
+    let cells: Vec<(u32, bool, u64)> = (host.tree().iter())
+        .filter(|n| n.limits().memory != u64::MAX)
+        .map(|n| (n.id(), n.is_root(), n.limits().memory / FRAME_SIZE))
+        .collect();
+    let limits: u64 = cells.iter().filter(|c| c.1).map(|c| c.2).sum();
+    let used = |c: &(u32, bool, u64)| match away {
+        Some((id, used)) if id == c.0 => used,
+        // One that ended, which the host has not looked at, uses nothing.
+        _ => host.charged_frames(c.0).unwrap_or(0),
+    };
+    let used: u64 = cells.iter().map(used).sum();
+    assert_eq!(memory::RESERVE.promised(), limits - used, "{step}");
+}
+
+/// Spec `cell-hierarchy`, "What is set aside": whatever is done to the cells
+/// of a root of 64 MiB, what its limit leaves unused is set aside, once: a
+/// child placed, a grandchild adopted, limits changed, cells moved, one
+/// suspended, limited and resumed, copied and ended, one promoted as its
+/// parent ends, and children made from inside, one from a template.
+fn what_is_set_aside_is_what_a_family_leaves() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    host.wait_unwatched();
+    assert_eq!(memory::RESERVE.promised(), 0, "nothing else has a limit");
+    let [root, kid, grand] = [(); 3].map(|()| idle(&mut host));
+    assert!(host.set_limits(root, quota(64), 8));
+    aside_is_what_is_left(&mut host, None, "limited");
+    let mut spec = child(32, 4);
+    spec.limits.sockets = 64;
+    host.place(kid, root, spec, 0).expect("placed");
+    aside_is_what_is_left(&mut host, None, "placed");
+    let spec = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..child(8, 0)
+    };
+    host.adopt(grand, kid, spec, Actor::Host).expect("adopted");
+    aside_is_what_is_left(&mut host, None, "adopted");
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    aside_is_what_is_left(&mut host, None, "run");
+    let with = |host: &mut Host, id: u32, mib: u64| {
+        let old = host.tree().get(id).expect("a cell").limits();
+        let memory = mib * MIB;
+        host.set_tree_limits(id, Limits { memory, ..old }, Actor::Host)
+            .expect("they fit");
+    };
+    with(&mut host, kid, 40);
+    aside_is_what_is_left(&mut host, None, "raised");
+    with(&mut host, kid, 24);
+    aside_is_what_is_left(&mut host, None, "lowered");
+    for (to, step) in [(root, "moved up"), (kid, "moved down")] {
+        host.reparent(grand, to, Actor::Host).expect("moved");
+        aside_is_what_is_left(&mut host, None, step);
+    }
+    let used = host.charged_frames(grand).expect("live");
+    let snapshot = host.suspend(grand).expect("suspended");
+    aside_is_what_is_left(&mut host, Some((grand, used)), "suspended");
+    with(&mut host, grand, 6);
+    aside_is_what_is_left(&mut host, Some((grand, used)), "lowered, suspended");
+    let grand = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("not resumed"));
+    aside_is_what_is_left(&mut host, None, "resumed");
+    let copy = host.fork(grand, 1).expect("a copy")[0];
+    aside_is_what_is_left(&mut host, None, "copied");
+    assert!(host.kill(copy));
+    aside_is_what_is_left(&mut host, None, "the copy ended");
+    assert!(host.kill(kid));
+    assert!(host.tree().get(grand).is_some_and(|n| n.is_root()));
+    aside_is_what_is_left(&mut host, None, "promoted");
+    assert!(host.kill(grand));
+    aside_is_what_is_left(&mut host, None, "ended");
+
+    let template = idle(&mut host);
+    assert!(host.freeze(template));
+    let asker = spawn(&mut host, "asker", &[b"spawn"]);
+    let mut spec = child(48, 5);
+    spec.limits.sockets = 64;
+    host.place(asker, root, spec, 0).expect("placed");
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    let mut copied = false;
+    host.run(|h| {
+        // With more CPUs a cell may take a page between two looks at it.
+        if crate::smp::count() == 1 {
+            aside_is_what_is_left(h, None, "made from inside");
+        }
+        let out = h.output(asker).unwrap_or(b"");
+        copied |= out.windows(11).any(|w| w == b"template 0 ");
+        out.ends_with(b"gone 13\n")
+    });
+    assert!(copied, "one from the template");
+    // It promoted one of them.
+    let promoted = (host.tree().iter().filter(|n| n.is_root()))
+        .map(|n| n.id())
+        .find(|&id| id != root && id != template);
+    assert!(host.kill(root));
+    aside_is_what_is_left(&mut host, None, "their root ended");
+    assert!(host.kill(promoted.expect("a root of its own")));
+    assert!(host.drop_template(template));
+    assert_eq!(memory::RESERVE.promised(), 0, "all of it back");
 }
 
 /// Spec `cell-hierarchy`, "Limits changed while suspended": a suspended
