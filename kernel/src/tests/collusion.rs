@@ -307,9 +307,10 @@ fn a_limited_source_pays_for_what_its_copy_holds() {
 }
 
 /// The other way round: the source changed its 1500 directories, so the copy
-/// is the only one left with the old ones, and changes them beside a cell
-/// that took every frame it could. With a memory limit it can. Without one
-/// it is refused, and takes nothing of what the kernel keeps for itself.
+/// is the only one left with the old ones, which move as it changes them.
+/// With a memory limit it can beside a cell that took every frame it could,
+/// and without one within the little that is left, taking no more of what
+/// is set aside than the kernel's own small needs.
 fn a_copy_asks_for_what_its_source_points_to() {
     let before = memory_balance();
     for limited in [true, false] {
@@ -318,36 +319,31 @@ fn a_copy_asks_for_what_its_source_points_to() {
         assert!(host.set_quota(source, reserved(16, 1)));
         host.run(|h| h.asleep(source));
         let copy = host.fork(source, 1).expect("fork namer")[0];
-        let quota = if limited {
-            reserved(16, 1)
-        } else {
-            Quota::NONE
+        let quota = match limited {
+            true => reserved(16, 1),
+            false => Quota::NONE,
         };
         assert!(host.set_quota(copy, quota));
         for id in [source, source, copy] {
             assert!(host.wake(id));
             host.run(|h| h.asleep(id));
         }
-        assert!(
-            host.output(source)
-                .is_some_and(|o| o.ends_with(b"changed\n"))
-        );
-        let hog = spawn(&mut host, "hog", &[b"hold"]);
-        until_said(&mut host, hog, b"exhausted\n");
-        let free = memory::free_bytes();
-        assert!(host.wake(copy));
-        host.run(|h| {
-            h.finished(copy).is_some() || h.output(copy).is_some_and(|o| o.ends_with(b"changed\n"))
-        });
+        let changed = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"changed\n"));
+        assert!(changed(&mut host, source) && !changed(&mut host, copy));
+        let change = |host: &mut Host| {
+            assert!(host.wake(copy));
+            host.run(|h| h.finished(copy).is_some() || changed(h, copy));
+            assert!(host.finished(copy).is_none(), "{:?}", ended(host, copy));
+        };
         if limited {
-            assert!(host.finished(copy).is_none(), "{:?}", ended(&host, copy));
+            let hog = spawn(&mut host, "hog", &[b"hold"]);
+            until_said(&mut host, hog, b"exhausted\n");
+            change(&mut host);
+            assert!(host.kill(hog));
         } else {
-            assert_eq!(ended(&host, copy).0, Ending::Exit(1));
-            let took = free.saturating_sub(memory::free_bytes());
-            assert!(took < 1500 * 128 / 2, "{took} bytes");
+            with_spare(2 << 20, || change(&mut host));
         }
-        assert!(host.kill(source) && host.kill(hog));
-        host.kill(copy);
+        assert!(host.kill(source) && host.kill(copy));
         drop(host);
     }
     assert_eq!(memory_balance(), before, "every frame came back");

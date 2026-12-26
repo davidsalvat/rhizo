@@ -351,16 +351,18 @@ fn what_a_lender_points_to_is_asked_for_too() {
             let (_, took) = takes(|| {
                 for i in 0..DIRS + 2 {
                     let before = fs.charged();
-                    assert_eq!(change(fs, i), Err(Error::NoMemory), "{i}");
-                    let asked = fs.copies();
-                    assert!(asked.bytes <= asked.names + asked.list + asked.lent);
-                    assert!(!alone || asked.lent == 0, "{i}: nobody else reads it");
-                    fs.grant();
-                    fs.lend(asked.lent);
-                    change(fs, i).unwrap();
-                    fs.end_grant();
-                    let _ = fs.end_lend();
-                    paid += asked.bytes + fs.charged().saturating_sub(before);
+                    if change(fs, i) == Err(Error::NoMemory) {
+                        let asked = fs.copies();
+                        assert!(asked.bytes <= asked.names + asked.list + asked.lent);
+                        assert!(!alone || asked.lent == 0, "{i}: nobody else reads it");
+                        fs.grant();
+                        fs.lend(asked.lent);
+                        change(fs, i).unwrap();
+                        fs.end_grant();
+                        let _ = fs.end_lend();
+                        paid += asked.bytes;
+                    }
+                    paid += fs.charged().saturating_sub(before);
                 }
             });
             assert!(took <= paid as i64 + LISTS, "{took} of {paid}");
