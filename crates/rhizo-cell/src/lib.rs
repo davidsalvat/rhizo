@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod elf;
 pub mod images;
 pub mod memory;
+pub mod procs;
 pub mod quota;
 pub mod signals;
 pub mod space;
