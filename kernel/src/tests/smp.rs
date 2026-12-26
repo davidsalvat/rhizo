@@ -578,9 +578,9 @@ fn long_calls_and_the_host_that_waits() {
 /// loads it back: either call takes effect as a whole, however often the
 /// unmapping gave up the CPU half way (spec `scheduling`, "Memory mapped
 /// behind a cut unmapping" and "A cell saved in the middle"). With one CPU
-/// the host asks only between slices, so it finds few cut.
+/// the unmapping goes on before the other thread and the host come to run.
 fn a_cut_unmapping_is_whole_for_other_threads() {
-    let enough = if crate::smp::count() > 1 { 20 } else { 2 };
+    let alone = crate::smp::count() == 1;
     let mut host = Host::new();
     host.look_every(Some(200_000));
     let mut id = spawn(&mut host, "torn", &[]);
@@ -594,7 +594,8 @@ fn a_cut_unmapping_is_whole_for_other_threads() {
             let resumed = h.resume(snapshot, Resume::Lazy, true, true);
             id = resumed.expect("resumed");
         }
-        cut == enough || h.finished(id).is_some()
+        let enough = if alone { asks == 50 } else { cut == 20 };
+        enough || h.finished(id).is_some()
     });
     assert!(host.kill(id), "it ended: {}", ended(&host, id).1);
 }

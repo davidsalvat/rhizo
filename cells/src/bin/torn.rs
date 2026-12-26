@@ -39,8 +39,8 @@ extern "C" fn mapper(_: usize) -> usize {
         while STARTED.load(Ordering::Acquire) != round {
             yield_now();
         }
-        // From the start of the unmapping to its end, over the rounds.
-        for _ in 0..(round % 10) * 2000 {
+        // Soon after the unmapping began: before its end on any machine.
+        for _ in 0..(round % 10) * 20 {
             core::hint::spin_loop();
         }
         map(RANGE.load(Ordering::Relaxed), LEN, 3, 0x10);
