@@ -482,7 +482,8 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: K
     drop_ignored(cell, cx, tid);
     // Between two pieces of a call only what ends the cell comes (design D2
     // of `bound-long-calls`).
-    if cell.threads.current().done & Thread::CUT != 0 {
+    let current = cell.threads.current();
+    if current.done & Thread::CUT != 0 || current.wait == Wait::Cut {
         let ends = cell.signals.as_deref().and_then(|s| s.fatal(tid));
         return ends.map_or(Delivered::Nothing, Delivered::Ends);
     }
@@ -1718,6 +1719,16 @@ mod tests {
             assert_eq!(w.call(57 /* close */, &[fd]).0, 0);
             assert!(w.cell.threads.make_current(me));
             assert_eq!(read(&mut w).0, 16 * 1024, "the bytes given");
+            // In a copy, whose own bytes are to come, it gave none yet.
+            let fd = u64::from(w.fs.open(None, path, flags, 0).unwrap());
+            w.cell.regs_mut().pc += 4;
+            assert_eq!(w.call(63, &[fd, BUFFER, LONG]).1, Outcome::Yield);
+            w.abi = crate::Abi::new(Arch::Aarch64);
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(57, &[fd]).0, 0);
+            assert!(w.cell.threads.make_current(me));
+            w.cell.regs_mut().pc += 4;
+            assert_eq!(w.call(63, &[fd, BUFFER, LONG]).0, -9);
         }
     }
 
@@ -1757,6 +1768,40 @@ mod tests {
         assert_eq!(w.deliver(), Delivered::Handler);
         w.call(139, &[]);
         assert_eq!(waiting(&w, me), (Wait::Ready, LONG as i64, pc + 4));
+    }
+
+    /// The same for a write to the console, which has a count; with one
+    /// thread too, whose calls otherwise look at nothing first.
+    #[test]
+    fn signals_wait_for_the_end_of_a_cut_write() {
+        const LEN: u64 = 3 * 4096 + 5;
+        for alone in [false, true] {
+            let (mut w, me, other) = long_call(SIGUSR1);
+            if alone {
+                assert!(w.cell.threads.make_current(other));
+                assert!(w.cell.threads.exit_current().is_some());
+            }
+            let piece = |w: &mut World| {
+                w.cell.regs_mut().pc += 4;
+                w.call(64, &[1, BUFFER, LEN])
+            };
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            if alone {
+                notify(&mut w, SIGUSR1);
+            } else {
+                send(&mut w, other, me, SIGUSR1);
+            }
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            let regs = *w.cell.regs();
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            assert_eq!(w.cell.regs().pc, regs.pc);
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            assert_eq!(piece(&mut w), (LEN as i64, Outcome::Signal));
+            assert_eq!(w.deliver(), Delivered::Handler);
+            assert_eq!(w.services.console.bytes().len() as u64, LEN);
+        }
     }
 
     #[test]
