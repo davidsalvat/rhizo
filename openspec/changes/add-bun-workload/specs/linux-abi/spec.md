@@ -48,6 +48,8 @@ on working as any open file.
 `/proc/self/maps` SHALL hold the areas of the cell's memory when it is
 opened, in Linux's format and address order, ending with the main thread's
 stack. Its text SHALL be at most 64 KiB and count against the cell's memory.
+At most 32,768 pages and holes SHALL be looked at for it, so that the call's
+time is bounded; areas past either bound are left out, the stack's never.
 It SHALL be read only.
 
 #### Scenario: Bounds of the main stack
@@ -57,3 +59,7 @@ It SHALL be read only.
 #### Scenario: More areas than fit
 - **WHEN** a cell with 3,000 areas opens `/proc/self/maps`
 - **THEN** the text is at most 64 KiB and its last line is the stack
+
+#### Scenario: More pages than are looked at
+- **WHEN** a cell with 200 MiB of 4 KiB pages opens `/proc/self/maps`
+- **THEN** its later areas are missing and its last line is the stack

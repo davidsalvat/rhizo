@@ -59,8 +59,13 @@ its blocks are counted once.
 
 **`maps`** is the layout the cell has: its mapped pages, joined where the
 permissions are the same, its write-or-execute ranges whole, and its stack.
-It walks the cell's page tables once. The text is at most 64 KiB (some 1,300
-lines; the stack's is always there) and counts against the cell's memory. An
+The text is at most 64 KiB (some 1,300 lines) and counts against the cell's
+memory. The walk stops once the text is full or it has looked at 32 Ki pages
+and holes, 128 MiB of 4 KiB pages: a cell chooses how many pages it has, and
+the call is not cut. A look took at most 139 instructions on x86_64 and 104 on
+AArch64, lines included. The stack is found by a walk of its own 8 MiB, so
+its line is always there. With those 2,048 looks the whole call takes at most
+4.9 M and 3.6 M instructions: 1.6 ms at 3 per nanosecond, under 5 ms at one. An
 open descriptor keeps the text it had. Offsets, devices and file names read
 as an anonymous area's. Left out are addresses reserved with `PROT_NONE` and,
 in a cell just resumed, pages it has not touched yet.
