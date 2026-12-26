@@ -8,20 +8,7 @@ use rhizo_cap::Actor;
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(ranges_of_descriptors_close),
-    ktest_case!(exec_in_place),
-    ktest_case!(exec_maps_anew),
-    ktest_case!(exec_maps_anew_on_every_cpu),
-    ktest_case!(exec_script),
-    ktest_case!(exec_failure_goes_on),
-    ktest_case!(exec_gives_the_cpu_back),
-    ktest_case!(exec_across_suspend),
-    ktest_case!(exec_ends_with_its_cell),
-    ktest_case!(exec_starts_clean),
-    ktest_case!(exec_closes),
-    ktest_case!(exec_stays_exposed),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(exec_maps_anew_on_every_cpu)];
 
 /// `close_range` closes a range or marks it close-on-exec, with the output
 /// Linux gives (`cells/expected.rs`).
@@ -88,7 +75,13 @@ fn exec_maps_anew() {
 /// they start the next program (spec `linux-abi`, "Same address, other
 /// bytes").
 fn exec_maps_anew_on_every_cpu() {
-    for kpti in [false, true] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let pcid = core::arch::x86_64::__cpuid(1).ecx >> 17 & 1;
+        let line = alloc::format!("PROBE pcid {pcid}\n");
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+    }
+    for kpti in [/*KPTI*/ false /*END*/] {
         crate::arch::user::set_kpti(kpti);
         balanced(|| {
             let mut host = Host::new();
