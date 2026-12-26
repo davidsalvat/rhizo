@@ -2,9 +2,11 @@
 //! spec `networking`), as the control kernel makes them.
 
 use super::*;
-use crate::cell::{Inbound, Refusal};
+use crate::cell::{Inbound, Refusal, now_ns};
+use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{End, MAX_PIECE, Piece};
+use rhizo_sched::{PASS_NS, Pace};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -22,6 +24,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_piece_without_memory_lets_the_cells_run),
     ktest_case!(a_connection_wakes_a_parked_cell),
     ktest_case!(a_lost_host_resets_the_cells_side),
+    ktest_case!(cells_run_five_times_as_long_as_their_bytes_move),
+    ktest_case!(bytes_wait_only_while_a_cell_is_ready),
+    ktest_case!(a_cell_with_a_cpu_of_its_own_does_not_hold_bytes),
+    ktest_case!(a_cell_woken_by_a_pass_has_its_time),
 ];
 
 /// Bytes the host takes unread, and the cell's queue.
@@ -523,5 +529,122 @@ fn a_lost_host_resets_the_cells_side() {
         c.end.is_some()
     });
     assert_eq!(next.got, b"whole");
+    finish(host, inbound);
+}
+
+/// Starts a cell that computes for each CPU, so that one is always ready for
+/// the boot CPU while it runs none itself.
+fn spin_everywhere(host: &mut Host) -> Vec<u32> {
+    (0..crate::smp::count())
+        .map(|_| spawn(host, "spin", &[]))
+        .collect()
+}
+
+/// A cell sends without end to a client that takes everything at once, and
+/// others compute. However soon the first has more, the cells had the CPU
+/// five times as long as its bytes took before they move again. Certain on
+/// a slow machine too: it shows as longer passes, and those count.
+fn cells_run_five_times_as_long_as_their_bytes_move() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let mut client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
+    spin_everywhere(&mut host);
+    let mut pace = Pace::new();
+    let mut passes = 0;
+    while passes < 20 {
+        let before = client.got.len();
+        let start = now_ns();
+        let end = start + PASS_NS;
+        while let Some((_, piece)) = inbound.next(&mut host, cell, MAX_PIECE) {
+            client.take(&piece);
+            assert!(!client.send(&mut host, &mut inbound, b"", End::Open));
+            if now_ns() >= end {
+                break;
+            }
+        }
+        let took = now_ns() - start;
+        passes += u32::from(client.got.len() > before);
+        pace.moved(took);
+        let from = now_ns();
+        host.run_paced(&mut pace, |h, moves| {
+            assert!(h.wants_cpu(), "a cell that computes is ready");
+            moves && inbound.is_ready(cell)
+        });
+        assert!(now_ns() - from >= 5 * took, "the cells had their time");
+    }
+    finish(host, inbound);
+}
+
+/// While no cell is ready, bytes move whatever the cells are owed; asked
+/// anew at each look, so one that becomes ready has its time.
+fn bytes_wait_only_while_a_cell_is_ready() {
+    let mut host = Host::new();
+    // As the control kernel does: with nothing to run it looks again soon.
+    host.look_every(Some(1_000_000));
+    spawn(&mut host, "idle", &[]);
+    step_until(&mut host, "a cell that sleeps", |h| !h.wants_cpu());
+    let mut pace = Pace::new();
+    pace.moved(3_600_000_000_000);
+    host.run_paced(&mut pace, |_, moves| {
+        assert!(moves, "no cell is ready");
+        true
+    });
+    let spins = spin_everywhere(&mut host);
+    let mut looks = 0;
+    host.run_paced(&mut pace, |h, moves| {
+        looks += 1;
+        if looks == 4 {
+            assert!(spins.iter().all(|&id| h.kill(id)));
+            return false;
+        }
+        assert_eq!(moves, looks > 4, "look {looks}");
+        moves
+    });
+}
+
+/// While every ready cell has a CPU of its own, bytes move whatever the
+/// cells are owed: the boot CPU moves them, and no exclusive set holds it.
+fn a_cell_with_a_cpu_of_its_own_does_not_hold_bytes() {
+    if crate::smp::count() < 4 {
+        return;
+    }
+    let mut host = Host::new();
+    let spin = spawn(&mut host, "spin", &[b"ms", b"3600000"]);
+    let spec = Spec {
+        cpus: 0b1100,
+        ..Spec::default()
+    };
+    host.place(spin, HOST, spec, 0).expect("its set");
+    host.look_every(Some(1_000_000));
+    let mut pace = Pace::new();
+    pace.moved(3_600_000_000_000);
+    // Queued for its CPU at first, then computing on it.
+    host.run_paced(&mut pace, |h, moves| {
+        assert!(moves, "the boot CPU has nothing to run");
+        h.take_output(spin).is_some_and(|o| !o.bytes.is_empty())
+    });
+    assert!(host.kill(spin));
+}
+
+/// A cell waits until its connection takes more. The pass that takes its
+/// bytes makes it ready: no more bytes of anyone move until it had its time,
+/// or a cell with more to send than a pass takes keeps it from running.
+fn a_cell_woken_by_a_pass_has_its_time() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let mut client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
+    step_until(&mut host, "a cell with all its bytes waiting", |h| {
+        deliver(h, &mut inbound, cell, &mut [&mut client]);
+        client.got.len() == WINDOW && !h.wants_cpu()
+    });
+    let mut pace = Pace::new();
+    pace.moved(3_600_000_000_000);
+    assert!(!client.send(&mut host, &mut inbound, b"", End::Open));
+    deliver(&mut host, &mut inbound, cell, &mut [&mut client]);
+    assert_eq!(client.got.len(), 2 * WINDOW);
+    host.run_paced(&mut pace, |_, moves| {
+        assert!(!moves, "the cell can send again");
+        true
+    });
     finish(host, inbound);
 }

@@ -812,6 +812,11 @@ impl<F: EntryFormat> PageTable<F> {
 
     /// Number of table frames used by the lower (user) half, root included.
     pub fn lower_half_tables(&self, mem: &impl PhysicalMemory) -> usize {
+        1 + self.tables_below(mem, 0..ENTRIES / 2)
+    }
+
+    /// Number of table frames below the root's entries `slots`.
+    pub fn tables_below(&self, mem: &impl PhysicalMemory, slots: core::ops::Range<u64>) -> usize {
         fn walk<F: EntryFormat>(
             mem: &impl PhysicalMemory,
             table: u64,
@@ -824,7 +829,7 @@ impl<F: EntryFormat> PageTable<F> {
                 .map(|e| 1 + walk::<F>(mem, F::address(e), level - 1, 0..ENTRIES))
                 .sum()
         }
-        1 + walk::<F>(mem, self.root, 3, 0..ENTRIES / 2)
+        walk::<F>(mem, self.root, 3, slots)
     }
 
     /// End (exclusive, saturating) of the unmapped region around `virt`, as

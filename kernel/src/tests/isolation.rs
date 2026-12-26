@@ -213,7 +213,8 @@ fn names_cannot_fill_kernel_memory() {
 /// Hostile (spec `isolation`, "Loud cells with no memory left"): beside a
 /// cell that took all the memory it could, cells print 1 MiB each, far more
 /// in all than the kernel keeps for itself, and stay. The kernel still has
-/// memory for its own work, and a cell that prints little loses nothing.
+/// memory for its own work, a cell that prints little loses nothing, and what
+/// the others lose is counted.
 fn output_cannot_fill_kernel_memory() {
     let mut host = Host::new();
     // Memory for the printing cells to start in, given back below.
@@ -254,6 +255,15 @@ fn output_cannot_fill_kernel_memory() {
         ended(&host, quiet),
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
+    // What the loud ones lost is counted, though each printed no more than
+    // the kernel keeps of one cell.
+    let mut lost = 0;
+    for &id in &printers {
+        let taken = host.take_output(id).expect("it is live");
+        assert_eq!(taken.bytes.len() + taken.lost as usize, 1 << 20);
+        lost += taken.lost;
+    }
+    assert!(lost > 0, "not all of it fits");
 }
 
 /// What a cell prints past what the kernel keeps is counted (spec
@@ -346,6 +356,15 @@ fn copies_of_names_cannot_fill_kernel_memory() {
         };
         ids.iter().chain([&reserved]).all(waits)
     });
+    // All but 24 MiB is taken: a copy takes about 200 KiB.
+    let rest = memory::free_for_cells() * FRAME_SIZE - (24 << 20);
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    let own = rhizo_cell::quota::Quota {
+        memory: rest,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_quota(hog, own));
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
     for &c in &ids {
         assert!(host.wake(c));
     }
@@ -371,10 +390,10 @@ fn copies_of_names_cannot_fill_kernel_memory() {
     makes(&mut host, reserved);
     let reserve =
         memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
-    // The kernel's own small needs may take a little of it; a copy is over
-    // 1 MiB.
+    // The kernel's own small needs may take a little of it; a copy takes
+    // more.
     assert!(
-        lowest + (256 << 10) >= reserve,
+        lowest + (128 << 10) >= reserve,
         "{lowest} bytes free, of a reserve of {reserve}"
     );
     drop(ids);

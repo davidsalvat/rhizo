@@ -88,7 +88,7 @@ Which parts are private is in the table: an entry that is writable, or not copy-
 ## D4. Memory refused, and what a limited cell is charged
 
 - **The written part goes first.** `copy_group` runs after the written part is copied and mapped. So the fault is resolved whatever the group gets.
-- **The group never takes from the reserve, nor waits.** Its parts come from `Frames::alloc_spare`, new, whose default is `alloc`.
+- **The group never takes from the reserve, nor waits.** Its parts come from `Frames::alloc_spare`, new, whose default is `alloc_copy`: a part copied replaces a shared reference as the written part's copy does, and goes back with `free_copied`, so a family's meter (`Metered::alloc_copy`) counts it as it counts that copy.
   - In the kernel, `CopyFrames::alloc_spare` takes a frame only while memory is above its low mark (`memory::low()` false: free frames at least the kept frames plus `WATERMARK`).
   - It never drops the images kept loaded, and never waits for a balloon report, as `KernelFrames::alloc` does for a frame a cell asked for.
   - So a VM near its reserve stops copying groups at the low mark, before the reserve. Its writes keep copying one part each, from the reserve as today.
