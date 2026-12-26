@@ -97,6 +97,51 @@ pub fn cmd(opts: &Options) -> Result {
         control.set_extension(ext);
     }
     std::fs::copy(&built, &control).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    // A/B of #805 (measurement only): the control kernel of the checkout
+    // `RHIZO_BEFORE` against this one, and nothing else.
+    if let Some(before) = std::env::var_os("RHIZO_BEFORE") {
+        let target = crate::target_dir().join("before");
+        let triple = crate::arch::current().target();
+        let status = std::process::Command::new("cargo")
+            .args([
+                "build",
+                "-p",
+                "rhizo-kernel",
+                "--target",
+                triple,
+                "--release",
+            ])
+            .args(["--features", "control", "--target-dir"])
+            .arg(&target)
+            .env(
+                "RHIZO_CELLS_DIR",
+                crate::target_dir()
+                    .join("cells")
+                    .join(triple)
+                    .join("release"),
+            )
+            .current_dir(&before)
+            .status()
+            .map_err(|e| format!("cannot build the kernel before: {e}"))?;
+        if !status.success() {
+            return Err("the kernel before did not build".into());
+        }
+        let elf = target.join(triple).join("release").join("rhizo-kernel");
+        let before = crate::arch::current().bootable_image(&elf)?;
+        for &mib in &opts.sizes {
+            let dir = crate::target_dir().join(format!("ab-files-{mib}"));
+            files::ab(
+                opts.vmm,
+                opts.accel,
+                [("before", &before), ("after", &control)],
+                opts.runs,
+                mib,
+                &dir,
+            )?;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        return Ok(());
+    }
     let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
     let cells = crate::build_cells()?;
     let guest = Guest::Rhizo(kernel);
