@@ -944,8 +944,8 @@ impl Net {
     }
 
     /// Suspended cell `old` was resumed as `new`: its inbox, its kernel
-    /// endpoint with the requests waiting there, its accelerator sessions and the room of channels it made that ended
-    /// meanwhile follow it.
+    /// endpoint with the requests waiting there, its accelerator sessions
+    /// and the room of channels it made that ended meanwhile follow it.
     pub fn rekey_cell(&mut self, old: u32, new: u32) {
         for x in self.held.iter_mut().filter(|x| x.cell == old) {
             x.cell = new;
