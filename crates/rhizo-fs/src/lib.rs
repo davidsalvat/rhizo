@@ -2069,7 +2069,10 @@ impl Tables {
                 }
             }
         }
-        self.may_change(&changed)?;
+        // A volume asks for its own, not for the directory it is mounted on.
+        if let view::Route::Own = self.route(None, path)? {
+            self.may_change(&changed)?;
+        }
         self.put_file_in(path, data)
     }
 
