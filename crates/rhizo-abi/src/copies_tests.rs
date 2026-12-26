@@ -334,22 +334,69 @@ fn a_reserved_cell_grows_its_file_when_the_kernel_is_short() {
     }
 }
 
-/// The other side: a block list shared with a copy of the cell is asked of
-/// the kernel, whatever the limit leaves. Refused, nothing changed, and the
-/// cell goes on writing in a file of its own.
+/// So does a block list shared with a copy of the cell: what the limit
+/// leaves pays for its copy, and counts. At the limit the kernel is asked.
+/// Refused, nothing changed, and the cell goes on writing in a file of its
+/// own.
 #[test]
-fn a_reserved_cell_asks_the_kernel_for_a_shared_list() {
-    let mut w = world(Arch::Aarch64);
-    let _source = w.fs.clone();
-    let own = w.call(56, &[AT_FDCWD, A, 0o102, 0o600]).0 as u64;
-    w.services.room = Some(0);
-    w.frames.metered = Some((0, 1024));
-    let before = encoded(&w.fs);
-    assert_eq!(w.call(64, &[FILE, DATA, 1]).0, -28, "ENOSPC");
-    assert_eq!(encoded(&w.fs), before);
-    assert_eq!(w.call(64, &[own, DATA, 100]).0, 100);
-    assert_eq!(w.call(68, &[own, DATA, 100, 50]).0, 100);
-    assert_eq!(w.services.aside, None);
+fn a_reserved_cell_copies_a_shared_list_within_its_limit() {
+    for (limit, works) in [((0, 1024), true), ((1024, 1024), false)] {
+        let mut w = world(Arch::Aarch64);
+        let _source = w.fs.clone();
+        let own = w.call(56, &[AT_FDCWD, A, 0o102, 0o600]).0 as u64;
+        w.services.room = Some(0);
+        w.frames.metered = Some(limit);
+        let before = encoded(&w.fs);
+        let got = w.call(64, &[FILE, DATA, 1]).0;
+        assert_eq!(got, if works { 1 } else { -28 }, "{limit:?}");
+        assert_eq!(encoded(&w.fs) == before, !works);
+        assert_eq!(w.call(64, &[own, DATA, 100]).0, 100);
+        assert_eq!(w.call(68, &[own, DATA, 100, 50]).0, 100);
+        assert_eq!(w.services.aside, None);
+    }
+}
+
+/// What a cell with a memory limit copies while a copy of it holds the old
+/// one counts for it, whatever kind it is and however often it forks, and no
+/// more once the copy lets go. It is not asked of the kernel, which has no
+/// memory here.
+#[test]
+fn what_a_source_copies_counts_while_its_copy_holds_the_old() {
+    let calls: [(&str, u64, [u64; 5], i64); 4] = [
+        ("directory", 34, [AT_FDCWD, B, 0o700, 0, 0], -17),
+        ("name", 35, [AT_FDCWD, B, 0x200, 0, 0], 0),
+        ("list", 68, [FILE, DATA, 1, 0, 0], 1),
+        ("pipe", 64, [PIPE_W, DATA, 1, 0, 0], 1),
+    ];
+    for (what, nr, args, want) in calls {
+        let mut w = world(Arch::Aarch64);
+        w.frames.metered = Some((0, 1024));
+        drop(w.fs.clone());
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        w.services.room = Some(0);
+        let start = w.frames.kernel;
+        let copy = w.fs.clone();
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0);
+        let tables = w.frames.kernel - start;
+        assert!(tables >= 1000, "{what}: the tables {tables}");
+        assert_eq!(w.call(nr, &args).0, want, "{what}");
+        let more = w.frames.kernel as i64 - (start + tables) as i64;
+        match what {
+            "directory" => assert_eq!(more, 0, "nothing copied"),
+            _ => assert!(more >= 100, "{what}: {more}"),
+        }
+        assert_eq!(w.services.aside, None, "{what}");
+        // The copy ends, and the cell comes to its limit.
+        drop(copy);
+        w.frames.metered = Some((1024, 1024));
+        assert!(w.call(222, &[0, 4096, 3, 0x22, u64::MAX, 0]).0 < 0, "full");
+        let gone = if what == "name" {
+            rhizo_fs::NAME_COST + 1
+        } else {
+            0
+        };
+        assert_eq!(w.frames.kernel, start - gone, "{what}: all back");
+    }
 }
 
 /// A cell without a memory limit is refused the tables it shares with a copy
@@ -431,7 +478,14 @@ fn shared_file_data_counts_when_copied_and_not_when_dropped() {
                 100 * BLOCK
             };
             let back = LIST + if free && !alone { 0 } else { 5 * BLOCK };
-            assert_eq!(w.frames.kernel, left - back, "{limit} {alone} {unlink}");
+            // The directory it copied while its source holds the old one.
+            let lent = w.fs.lent();
+            assert_eq!(lent > 0, !free && !alone && unlink, "{limit} {alone}");
+            assert_eq!(
+                w.frames.kernel,
+                left - back + lent,
+                "{limit} {alone} {unlink}"
+            );
         }
     }
 }

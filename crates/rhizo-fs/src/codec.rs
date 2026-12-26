@@ -933,6 +933,7 @@ impl Tables {
             own_bytes: 0,
             room: u64::MAX,
             copies: Default::default(),
+            sharing: Vec::new(),
         })
     }
 

@@ -5,7 +5,10 @@
 //! whether the kernel had memory for that, and sleeps. `room` does the
 //! same with 16 names given back first. With `make`, it
 //! prints `ready`, and once the host wakes it makes one directory and one
-//! file, and prints `made`. Never run on Linux.
+//! file, and prints `made`. With `each` it makes 1500 directories, prints
+//! `ready`, makes one in each of them once woken, prints `changed`, and once
+//! woken again asks for more memory than there is and prints `full`. Never
+//! run on Linux.
 #![no_std]
 #![no_main]
 
@@ -46,6 +49,30 @@ fn main() -> i32 {
         made(nr::OPENAT, c"/file", 0o102); // O_RDWR | O_CREAT
         print(b"made\n");
         return 0;
+    }
+    if arg(1) == Some(b"each") {
+        let make = |inner: bool| {
+            let mut path = *b"/0000/x\0";
+            path[5] = if inner { b'/' } else { 0 };
+            for i in 0usize..1500 {
+                for (d, b) in path[1..5].iter_mut().enumerate() {
+                    *b = b"0123456789abcdef"[(i >> (4 * d)) & 15];
+                }
+                let at = path.as_ptr() as usize;
+                let r = syscall(MKDIRAT, [AT_FDCWD, at, 0o755, 0, 0, 0]);
+                check(r == 0, "makes each directory");
+            }
+        };
+        make(false);
+        print(b"ready\n");
+        sleep_ns(3_600_000_000_000);
+        make(true);
+        print(b"changed\n");
+        sleep_ns(3_600_000_000_000);
+        let r = syscall(nr::MMAP, [0, 1 << 40, 3, 0x22, usize::MAX, 0]);
+        check(r < 0, "more memory than there is");
+        print(b"full\n");
+        sleep_ns(3_600_000_000_000);
     }
     let mut name = [b'n'; 256];
     name[255] = 0;

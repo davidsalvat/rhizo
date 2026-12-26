@@ -718,7 +718,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// Counted first, a cell with a memory limit takes them out of what is
     /// set aside for it.
     fn store(&mut self, bytes: u64) -> bool {
-        if !self.frames.charge(bytes) {
+        if !self.frames.charge(bytes) && !(self.lent_back(bytes) && self.frames.charge(bytes)) {
             return false;
         }
         if self.has_counted(bytes) {
@@ -763,6 +763,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
+        self.lent_back(bytes);
         let (room, holds) = match self.limit_left() {
             Some(room) => (room, 0),
             None => (0, self.holds() + bytes.div_ceil(FRAME_SIZE)),
@@ -781,24 +782,41 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         }
     }
 
-    /// Counts `counted` against the cell's memory and holds the memory of a
-    /// copy of `bytes`, until `release`. What a cell with a memory limit
-    /// counts is set aside for it already, and so is the room its limit
-    /// leaves, which `list` of them may take: only the rest is asked of the
-    /// kernel (design D2 of `bound-file-copies`).
-    fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
-        let (own, holds) = match self.limit_left() {
-            Some(left) => (
-                (counted + list.min(left.saturating_sub(counted))).min(bytes),
-                0,
-            ),
-            None => (0, self.copied_with(bytes)),
+    /// Credits what the cell counts for others that hold what it copied, if
+    /// they no longer do; looks only if its limit leaves less than `bytes`,
+    /// or there is much of it. Returns whether it looked.
+    #[inline]
+    fn lent_back(&mut self, bytes: u64) -> bool {
+        let short = self.limit_left().is_none_or(|left| left < bytes);
+        let looks = self.fs.may_have_back(short);
+        if looks {
+            let back = self.fs.lent_back();
+            self.frames.credit(back);
+        }
+        looks
+    }
+
+    /// Holds the memory of the copies `c` until `release`, and counts what a
+    /// cell counts of them against its memory. What a cell with a memory
+    /// limit counts is set aside for it already, and so is the room its limit
+    /// leaves: only the rest is asked of the kernel (design D2 of
+    /// `bound-file-copies`). Returns the bytes counted that others hold, or
+    /// `None` without the memory.
+    fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<u64> {
+        let bytes = c.bytes;
+        self.lent_back(c.names + c.lent + c.list);
+        let (counted, own, holds) = match self.limit_left() {
+            Some(left) => {
+                let (counted, list) = c.paid(left);
+                (counted, (counted + list).min(bytes), 0)
+            }
+            None => (c.names, 0, self.copied_with(bytes)),
         };
         if own > 0 {
             self.services.make_room();
         }
         if bytes > 0 && !self.services.set_aside(bytes - own, own, holds) {
-            return false;
+            return None;
         }
         let charged = self.frames.charge(counted);
         if !charged {
@@ -806,7 +824,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         } else if !self.reserved() {
             self.frames.copied(bytes / FRAME_SIZE);
         }
-        charged
+        charged.then_some(counted - c.names)
     }
 
     /// [`files_hold`] of the cell's files, and without a memory limit what
@@ -855,13 +873,12 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     fn own_tables(&mut self) -> bool {
-        let (bytes, counted) = self.fs.own_cost();
-        let given = self.take_copy(bytes, counted, 0);
-        if given {
-            self.fs.own();
-            self.services.release();
-        }
-        given
+        let Some(lent) = self.take_copy(self.fs.own_copies()) else {
+            return false;
+        };
+        self.fs.own_lent(lent);
+        self.services.release();
+        true
     }
 
     /// The error of call `sys`, with arguments `a`, on a cell that shares its
@@ -923,6 +940,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[inline(never)]
     fn end_copies(&mut self) {
         self.fs.end_grant();
+        let back = self.fs.end_lend();
+        self.frames.credit(back);
         self.services.release();
     }
 
@@ -931,12 +950,12 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     fn give_copies(&mut self) -> bool {
-        let copies = self.fs.copies();
-        let given = self.take_copy(copies.bytes, copies.names, copies.list);
-        if given {
-            self.fs.grant();
-        }
-        given
+        let Some(lent) = self.take_copy(self.fs.copies()) else {
+            return false;
+        };
+        self.fs.grant();
+        self.fs.lend(lent);
+        true
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
