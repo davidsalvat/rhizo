@@ -607,10 +607,15 @@ Alternatives:
   [--label L]` for a running cell; `rhizo revoke` as for any grant.
 - `rhizo load --bind-volume LABEL=NAME`.
 
-The next free protocol version (given when task 4.1 starts): requests
-`volumes`, `volume-create` and `volume-remove`, a `Grantable` for volumes with a path, and lists of
-volumes at the end of `run` and `load`, written only when not empty.
-Encoded for the version before, each is refused. An attach that reads a large log answers
+Protocol version 16: requests `volumes`, `volume-create` and
+`volume-remove`, a `Grantable` for volumes with a path, and lists of
+volumes in `run` and `load`, written only when not empty, so either keeps
+its bytes without them: in `load` at the end, in `run` after the byte of
+`watch`, which says that they follow (its end tells what is there by what
+is left). A label bound twice, or a volume given twice to a cell, is
+refused as the frame is read. A reply can name the volumes that changed
+after a save (D8). Encoded for the version before, each is refused, and
+none is read there. An attach that reads a large log answers
 when done, cells running meanwhile, as a `load` does.
 
 ## D10. Cost

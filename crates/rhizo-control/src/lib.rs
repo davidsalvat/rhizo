@@ -69,11 +69,12 @@ use alloc::vec::Vec;
 /// that hold it, design D6 of `floor-openings-per-cell`; 14: the save right
 /// of a scope, design D5 of `record-saves-in-the-kernel`, and the rights of a
 /// binding, design D3 of `bind-states-the-rights`; 15: connections to
-/// published ports, design D4 of `publish-ports`).
-pub const VERSION: u8 = 15;
+/// published ports, design D4 of `publish-ports`; 16: volumes, design D9 of
+/// `add-volumes`).
+pub const VERSION: u8 = 16;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 14;
+pub const PREVIOUS: u8 = 15;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -186,6 +187,10 @@ mod kind {
     pub const UNWATCH: u8 = 0x23;
     pub const CONNECT: u8 = 0x24;
     pub const BYTES: u8 = 0x25;
+    // 0x26 to 0x2a: a cell's requests.
+    pub const VOLUMES: u8 = 0x2b;
+    pub const VOLUME_CREATE: u8 = 0x2c;
+    pub const VOLUME_REMOVE: u8 = 0x2d;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -565,6 +570,9 @@ impl Writer {
     fn accel_budget(&mut self, b: &AccelBudget) -> &mut Self {
         self.u64(b.mem).u64(b.kv_host).u32(b.time).u32(b.sessions)
     }
+    fn volume_shape(&mut self, s: &VolumeShape) -> &mut Self {
+        self.u32(s.blocks).u32(s.files).u32(s.cache)
+    }
     fn accel_grants(&mut self, grants: &[AccelGrant]) -> &mut Self {
         self.list(grants, |w, a| {
             w.bytes(&a.accel).u16(a.rights).bytes(&a.label);
@@ -696,6 +704,27 @@ impl<'a> Reader<'a> {
             time: self.u32()?,
             sessions: self.u32()?,
         })
+    }
+    fn volume_shape(&mut self) -> Result<VolumeShape, Error> {
+        Ok(VolumeShape {
+            blocks: self.u32()?,
+            files: self.u32()?,
+            cache: self.u32()?,
+        })
+    }
+    /// A list about volumes (version 16), which is written only when it
+    /// holds some.
+    fn volumes<T>(
+        &mut self,
+        each: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
+        if !self.1 {
+            return Err(Error::Malformed);
+        }
+        match self.list(each)? {
+            some if !some.is_empty() => Ok(some),
+            _ => Err(Error::Malformed),
+        }
     }
     fn accel_grants(&mut self) -> Result<Vec<AccelGrant>, Error> {
         self.list(|r| {
@@ -1013,9 +1042,15 @@ pub mod rights {
     pub const STATS: u16 = 1 << 9;
     /// Every right of an accelerator handle.
     pub const ACCEL: u16 = INFER | COMPUTE | STATS;
+    /// Volume: read it (version 16).
+    pub const READ: u16 = 1 << 10;
+    /// Volume: change it.
+    pub const WRITE: u16 = 1 << 11;
+    /// Every right of a grant on a volume.
+    pub const VOLUME: u16 = READ | WRITE;
 
     /// Each right by its name for people.
-    pub const NAMES: [(&str, u16); 11] = [
+    pub const NAMES: [(&str, u16); 13] = [
         ("observe", OBSERVE),
         ("input", INPUT),
         ("message", MESSAGE),
@@ -1027,6 +1062,8 @@ pub mod rights {
         ("infer", INFER),
         ("compute", COMPUTE),
         ("stats", STATS),
+        ("read", READ),
+        ("write", WRITE),
     ];
 
     /// The names of `bits`, with commas; those without one as a number, and
@@ -1117,9 +1154,51 @@ pub struct AccelUse {
     pub sessions: u32,
 }
 
+/// The size of a volume, fixed when it is created (version 16, design D4 of
+/// `add-volumes`). The kernel checks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeShape {
+    /// Blocks of 4 KiB its files may span.
+    pub blocks: u32,
+    /// Files and directories, the root included.
+    pub files: u32,
+    /// Blocks of its cache.
+    pub cache: u32,
+}
+
+/// A volume a [`Run`] gives its cell before its first instruction (version
+/// 16), labeled with its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeGrant {
+    pub name: Vec<u8>,
+    /// The directory of the cell it appears at.
+    pub at: Vec<u8>,
+    /// Whether the cell may also change it.
+    pub write: bool,
+}
+
+/// A label of a loaded snapshot's volumes, bound to volume `name` of this
+/// VM's store (version 16, `load --bind-volume`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeBind {
+    pub label: Vec<u8>,
+    pub name: Vec<u8>,
+    /// Whether the cell may also change it, if the file says that it could.
+    pub write: bool,
+}
+
+/// One volume in a [`Body::Volumes`] (version 16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub name: Vec<u8>,
+    pub shape: VolumeShape,
+    /// The number that [`Held::Volume`] names it by, while cells hold it.
+    pub held: Option<u32>,
+}
+
 /// What a [`Request::Grant`] gives its holder (version 4): a handle on a
 /// cell, or one end of a new channel whose other end goes to another cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grantable {
     /// A handle on this cell (or template).
     Cell(u32),
@@ -1130,15 +1209,18 @@ pub enum Grantable {
     /// [`AccelInfo::id`]) reserving `budget`, as `/run/rhizo/accel/<label>`
     /// (version 6; a reader that predates it refuses the frame).
     Accel { accel: u32, budget: AccelBudget },
+    /// Volume `name`, at directory `at` of the holder (version 16).
+    Volume { name: Vec<u8>, at: Vec<u8> },
 }
 
 impl Grantable {
     /// Every right a grant of it may hold.
-    pub fn rights(self) -> u16 {
+    pub fn rights(&self) -> u16 {
         match self {
             Grantable::Cell(_) => rights::CELL,
             Grantable::Channel(_) => rights::CHANNEL,
             Grantable::Accel { .. } => rights::ACCEL,
+            Grantable::Volume { .. } => rights::VOLUME,
         }
     }
 }
@@ -1152,6 +1234,8 @@ pub enum Held {
     Endpoint(u32),
     /// An accelerator, by its number (version 6).
     Accel(u32),
+    /// A volume, by its number ([`VolumeInfo::held`], version 16).
+    Volume(u32),
 }
 
 impl Held {
@@ -1160,6 +1244,7 @@ impl Held {
             Held::Cell(_) => rights::CELL,
             Held::Endpoint(_) => rights::CHANNEL,
             Held::Accel(_) => rights::ACCEL,
+            Held::Volume(_) => rights::VOLUME,
         }
     }
 }
@@ -1205,6 +1290,9 @@ pub struct Run {
     pub watch: bool,
     /// Accelerator handles it holds from its start (version 6).
     pub accel: Vec<AccelGrant>,
+    /// Volumes it holds from its start (version 16), each named once.
+    /// Written after `watch`, whose byte says so, only when there are some.
+    pub volumes: Vec<VolumeGrant>,
     /// Its module policy (version 6, `run --modules`, design D3 of
     /// `add-cell-modules`), with a kernel endpoint to add modules on, both
     /// set before it first runs. Written only when there is one, so a run
@@ -1231,6 +1319,11 @@ pub enum CpuProfile {
     Baseline,
 }
 
+/// The bits of `run`'s `watch` byte: whether it watches, and whether volumes
+/// follow (version 16).
+const WATCH: u8 = 1;
+const VOLUMES: u8 = 2;
+
 /// The bits of `run`'s last byte (version 6): the builder flag, then the
 /// CPU profile in two bits; the others are zero.
 const BUILDER: u8 = 1;
@@ -1252,6 +1345,7 @@ impl Default for Run {
             placement: Placement::root(),
             watch: false,
             accel: Vec::new(),
+            volumes: Vec::new(),
             modules: None,
             builder: false,
             cpu_profile: CpuProfile::Host,
@@ -1442,6 +1536,10 @@ pub enum Request {
         /// only when there are some, after `bind` (then written even if
         /// empty): a load without them reads as before.
         bind_accel: Vec<AccelGrant>,
+        /// Volumes bound to the labels its snapshot records, each label
+        /// once (version 16). Written only when there are some, after
+        /// `bind_accel` (then written even if empty).
+        bind_volume: Vec<VolumeBind>,
     },
     /// The deny floor no egress policy reaches (version 4, design D7 of
     /// `add-cell-hierarchy`), in place of the one before: `deny`, beyond
@@ -1510,6 +1608,14 @@ pub enum Request {
     /// A piece of `connection`, to its cell. No reply, and nothing happens
     /// if there is no such connection. Only the host's server sends it.
     Bytes { connection: u32, piece: Piece },
+    /// The volumes of the VM's store (version 16, design D9 of
+    /// `add-volumes`); replies [`Body::Volumes`].
+    Volumes,
+    /// Make volume `name`, empty (version 16); replies [`Body::None`].
+    VolumeCreate { name: Vec<u8>, shape: VolumeShape },
+    /// Remove volume `name`, which no cell holds (version 16); replies
+    /// [`Body::None`].
+    VolumeRemove(Vec<u8>),
 }
 
 /// A lockfile a cell asked for a module with, in a
@@ -1565,6 +1671,16 @@ pub struct Bind {
     pub rights: u16,
 }
 
+/// Refuses `items` if two have the same `key`.
+fn distinct<T>(items: &[T], key: impl Fn(&T) -> &Vec<u8>) -> Result<(), Error> {
+    let mut keys: Vec<_> = items.iter().map(key).collect();
+    keys.sort_unstable();
+    match keys.windows(2).any(|k| k[0] == k[1]) {
+        true => Err(Error::Malformed),
+        false => Ok(()),
+    }
+}
+
 impl Request {
     /// The payload of a `bytes` request without data: connection, count,
     /// end and length.
@@ -1586,15 +1702,30 @@ impl Request {
         self.encode_as(VERSION, id).unwrap_or_default()
     }
 
+    /// Whether it lists, makes, removes, grants or binds a volume (version
+    /// 16). What a scope wraps is asked itself.
+    pub fn names_volumes(&self) -> bool {
+        match self {
+            Request::Run(run) => !run.volumes.is_empty(),
+            Request::Load { bind_volume, .. } => !bind_volume.is_empty(),
+            Request::Grant { object, .. } => matches!(object, Grantable::Volume { .. }),
+            Request::Volumes | Request::VolumeCreate { .. } | Request::VolumeRemove(_) => true,
+            _ => false,
+        }
+    }
+
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] for another, and for what is of a
-    /// published connection in the one before, which has none.
+    /// [`PREVIOUS`]); [`Error::Version`] for another, and for what names a
+    /// volume in the one before, which has none.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         let current = match version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
         };
+        if !current && self.names_volumes() {
+            return Err(Error::Version);
+        }
         let mut w = Writer::default();
         let kind = match self {
             Request::Run(run) => {
@@ -1610,7 +1741,12 @@ impl Request {
                 });
                 w.u8(run.input as u8)
                     .placement(&run.placement)
-                    .u8(run.watch as u8);
+                    .u8((run.watch as u8 * WATCH) | (!run.volumes.is_empty() as u8 * VOLUMES));
+                if !run.volumes.is_empty() {
+                    w.list(&run.volumes, |w, v| {
+                        w.bytes(&v.name).bytes(&v.at).u8(v.write as u8);
+                    });
+                }
                 w.accel_grants(&run.accel);
                 if let Some(m) = &run.modules {
                     w.modules(m);
@@ -1710,16 +1846,23 @@ impl Request {
                 placement,
                 bind,
                 bind_accel,
+                bind_volume,
             } => {
                 w.u64(*size).u8(*template as u8).host(host);
                 w.placement(placement);
-                if !bind.is_empty() || !bind_accel.is_empty() {
+                let accel = !bind_accel.is_empty() || !bind_volume.is_empty();
+                if !bind.is_empty() || accel {
                     w.list(bind, |w, b| {
                         w.bytes(&b.label).u32(b.cell).u16(b.rights);
                     });
                 }
-                if !bind_accel.is_empty() {
+                if accel {
                     w.accel_grants(bind_accel);
+                }
+                if !bind_volume.is_empty() {
+                    w.list(bind_volume, |w, b| {
+                        w.bytes(&b.label).bytes(&b.name).u8(b.write as u8);
+                    });
                 }
                 kind::LOAD
             }
@@ -1776,6 +1919,7 @@ impl Request {
                     Grantable::Cell(c) => w.u8(0).u32(*c),
                     Grantable::Channel(c) => w.u8(1).u32(*c),
                     Grantable::Accel { accel, budget } => w.u8(2).u32(*accel).accel_budget(budget),
+                    Grantable::Volume { name, at } => w.u8(3).bytes(name).bytes(at),
                 };
                 w.u16(*rights).bytes(label);
                 kind::GRANT
@@ -1858,9 +2002,6 @@ impl Request {
                 });
                 kind::UNWATCH
             }
-            Request::Connect { .. } | Request::Bytes { .. } if !current => {
-                return Err(Error::Version);
-            }
             Request::Connect { cell, port } => {
                 w.u32(*cell).u16(*port);
                 kind::CONNECT
@@ -1868,6 +2009,15 @@ impl Request {
             Request::Bytes { connection, piece } => {
                 piece.write(w.u32(*connection));
                 kind::BYTES
+            }
+            Request::Volumes => kind::VOLUMES,
+            Request::VolumeCreate { name, shape } => {
+                w.bytes(name).volume_shape(shape);
+                kind::VOLUME_CREATE
+            }
+            Request::VolumeRemove(name) => {
+                w.bytes(name);
+                kind::VOLUME_REMOVE
             }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
@@ -1895,16 +2045,31 @@ impl Request {
             files: r.list(|r| Ok((r.bytes()?, r.bytes()?)))?,
             input: r.flag()?,
             placement: r.placement()?,
-            watch: r.flag()?,
-            accel: r.accel_grants()?,
-            // Present only when there is one: one encoding each. A
-            // policy takes more than the one byte of the flags.
-            modules: match r.0.len() > 1 {
-                true => Some(alloc::boxed::Box::new(r.modules()?)),
-                false => None,
-            },
             ..Run::default()
         };
+        let watch = r.u8()?;
+        if watch & !(WATCH | VOLUMES) != 0 {
+            return Err(Error::Malformed);
+        }
+        run.watch = watch & WATCH != 0;
+        if watch & VOLUMES != 0 {
+            run.volumes = r.volumes(|r| {
+                Ok(VolumeGrant {
+                    name: r.bytes()?,
+                    at: r.bytes()?,
+                    write: r.flag()?,
+                })
+            })?;
+            // One cell holds one grant on a volume.
+            distinct(&run.volumes, |v| &v.name)?;
+        }
+        run.accel = r.accel_grants()?;
+
+        // Present only when there is one: one encoding each. A policy takes
+        // more than the one byte of the flags.
+        if r.0.len() > 1 {
+            run.modules = Some(alloc::boxed::Box::new(r.modules()?));
+        }
         // The flags byte, present only when a flag is set: one encoding.
         if !r.0.is_empty() {
             let flags = r.u8()?;
@@ -2032,12 +2197,29 @@ impl Request {
                     true => Some(r.accel_grants()?),
                     false => None,
                 };
-                let bind = match (bind, &bind_accel) {
-                    (Some(b), None) if b.is_empty() => return Err(Error::Malformed),
-                    (_, Some(a)) if a.is_empty() => return Err(Error::Malformed),
-                    (b, _) => b.unwrap_or_default(),
+                let bind_volume = match !r.0.is_empty() {
+                    true => r.volumes(|r| {
+                        Ok(VolumeBind {
+                            label: r.bytes()?,
+                            name: r.bytes()?,
+                            write: r.flag()?,
+                        })
+                    })?,
+                    false => Vec::new(),
                 };
-                let bind_accel = bind_accel.unwrap_or_default();
+                // The second would stay attached for no cell.
+                distinct(&bind_volume, |b| &b.label)?;
+                // The last list written holds some.
+                let last = match (&bind, &bind_accel) {
+                    _ if !bind_volume.is_empty() => 1,
+                    (_, Some(a)) => a.len(),
+                    (Some(b), None) => b.len(),
+                    (None, None) => 1,
+                };
+                if last == 0 {
+                    return Err(Error::Malformed);
+                }
+                let (bind, bind_accel) = (bind.unwrap_or_default(), bind_accel.unwrap_or_default());
                 if bind.iter().any(|b| b.rights & !rights::CELL != 0) {
                     return Err(Error::Malformed); // unknown rights
                 }
@@ -2048,6 +2230,7 @@ impl Request {
                     placement,
                     bind,
                     bind_accel,
+                    bind_volume,
                 }
             }
             kind::REPARENT => Request::Reparent {
@@ -2082,6 +2265,10 @@ impl Request {
                     2 => Grantable::Accel {
                         accel: r.u32()?,
                         budget: r.accel_budget()?,
+                    },
+                    3 if r.1 => Grantable::Volume {
+                        name: r.bytes()?,
+                        at: r.bytes()?,
                     },
                     _ => return Err(Error::Malformed),
                 };
@@ -2191,14 +2378,20 @@ impl Request {
                 id: r.u32()?,
                 cells: r.list(Reader::u32)?,
             },
-            kind::CONNECT if r.1 => Request::Connect {
+            kind::CONNECT => Request::Connect {
                 cell: r.u32()?,
                 port: r.u16()?,
             },
-            kind::BYTES if r.1 => Request::Bytes {
+            kind::BYTES => Request::Bytes {
                 connection: r.u32()?,
                 piece: Piece::read(r)?,
             },
+            kind::VOLUMES if r.1 => Request::Volumes,
+            kind::VOLUME_CREATE if r.1 => Request::VolumeCreate {
+                name: r.bytes()?,
+                shape: r.volume_shape()?,
+            },
+            kind::VOLUME_REMOVE if r.1 => Request::VolumeRemove(r.bytes()?),
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
@@ -2342,6 +2535,15 @@ pub enum Body {
         sent: Vec<u32>,
         pending: Vec<u32>,
     },
+    /// The volumes of the store (version 16).
+    Volumes(Vec<VolumeInfo>),
+    /// The cells a request made or resumed, bound to volumes that changed
+    /// after the cells were saved: the names of those, at least one
+    /// (version 16, design D8 of `add-volumes`).
+    Newer {
+        cells: Vec<u32>,
+        volumes: Vec<Vec<u8>>,
+    },
     /// Part of a listing, the rows from a number on (version 8, design D1
     /// of `list-in-parts`): `body` has them.
     Part {
@@ -2385,6 +2587,7 @@ impl GrantInfo {
             Held::Cell(c) => w.u8(0).u32(c),
             Held::Endpoint(e) => w.u8(1).u32(e),
             Held::Accel(a) => w.u8(2).u32(a),
+            Held::Volume(v) => w.u8(3).u32(v),
         };
         w.u16(self.rights).bytes(&self.label).u32(self.grantor);
         match self.parent {
@@ -2486,6 +2689,23 @@ impl Body {
                     });
                 }
             }
+            Body::Volumes(volumes) => {
+                w.u8(14).list(volumes, |w, v| {
+                    w.bytes(&v.name).volume_shape(&v.shape);
+                    match v.held {
+                        None => w.u8(0),
+                        Some(n) => w.u8(1).u32(n),
+                    };
+                });
+            }
+            Body::Newer { cells, volumes } => {
+                w.u8(15).list(cells, |w, id| {
+                    w.u32(*id);
+                });
+                w.list(volumes, |w, v| {
+                    w.bytes(v);
+                });
+            }
         }
     }
 
@@ -2540,6 +2760,7 @@ impl Body {
                     0 => Held::Cell(r.u32()?),
                     1 => Held::Endpoint(r.u32()?),
                     2 => Held::Accel(r.u32()?),
+                    3 if r.1 => Held::Volume(r.u32()?),
                     _ => return Err(Error::Malformed),
                 };
                 let rights = r.u16()?;
@@ -2611,6 +2832,17 @@ impl Body {
             13 => Body::Signaled {
                 sent: r.list(Reader::u32)?,
                 pending: r.list(Reader::u32)?,
+            },
+            14 if r.1 => Body::Volumes(r.list(|r| {
+                Ok(VolumeInfo {
+                    name: r.bytes()?,
+                    shape: r.volume_shape()?,
+                    held: if r.flag()? { Some(r.u32()?) } else { None },
+                })
+            })?),
+            15 if r.1 => Body::Newer {
+                cells: r.list(Reader::u32)?,
+                volumes: r.volumes(Reader::bytes)?,
             },
             _ => return Err(Error::Malformed),
         })
@@ -2750,7 +2982,7 @@ impl Message {
                 },
             },
             kind::AUDIT => Message::Audit(audit::Record::read(&mut r)?),
-            kind::BYTES_BACK if r.1 => Message::Bytes(Piece::read(&mut r)?),
+            kind::BYTES_BACK => Message::Bytes(Piece::read(&mut r)?),
             _ => return Err(Error::UnknownKind),
         };
         r.end()?;

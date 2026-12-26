@@ -192,6 +192,7 @@ fn load(size: u64) -> Request {
         placement: rhizo_control::Placement::root(),
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     }
 }
 

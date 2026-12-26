@@ -22,8 +22,9 @@ cell's own files.
 A volume SHALL hold at most its size in file data, holes before a file's
 last written block included, and at most its number of files and
 directories, both fixed when it is created; past either, a
-write or a new name SHALL fail with `ENOSPC`. Overwriting data a file
-holds SHALL NOT fail for lack of space.
+write or a new name SHALL fail with `ENOSPC`. `ftruncate` to more than the
+volume's size SHALL fail with `EFBIG`. Overwriting data a file holds SHALL
+NOT fail for lack of space.
 
 #### Scenario: Full volume
 - **WHEN** a cell fills a volume, writes one block more, and then overwrites a file and calls `fsync`
