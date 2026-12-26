@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rhizo_abi::{Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, own_copy};
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
@@ -34,7 +34,9 @@ use rhizo_mm::paging::{PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 use rhizo_net::Net;
 use rhizo_prof::Part;
-use rhizo_sched::{Fair, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool};
+use rhizo_sched::{
+    Fair, GAP_NS, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool, slice_start,
+};
 use rhizo_snapshot::{Data, Snapshot};
 
 mod accel;
@@ -77,6 +79,8 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
+#[cfg(feature = "control")]
+pub use transfer::Stream;
 mod tree;
 mod views;
 mod volumes;
@@ -247,8 +251,17 @@ pub fn random_bytes(out: &mut [u8]) -> bool {
 static WIRE_ADDR: AtomicU32 = AtomicU32::new(0);
 /// Shortest time between two polls of the network card while cells run.
 const WIRE_PERIOD_NS: u64 = 20_000;
-/// Highest address-space tag (set by [`init`]).
-static MAX_TAG: AtomicU16 = AtomicU16::new(0);
+/// The address-space tags of every cell (made by [`init`]): one pool for the
+/// machine, as its TLBs are, whatever host a cell belongs to (change
+/// `one-tag-pool`).
+static TAGS: Global<TagPool> = Global::new(TagPool::NONE);
+
+/// Gives back the tag of a cell that ended or never ran (0: it had none).
+fn free_tag(tag: u16) {
+    if tag != 0 {
+        TAGS.with(|t| t.free(tag));
+    }
+}
 
 /// Sets up preemption and address-space tags on the boot CPU, then starts
 /// the other CPUs, at most `smp` in all (spec `multi-core`), and turns KPTI
@@ -272,7 +285,8 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         );
     }
     irq::init(SLICE_NS);
-    MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
+    let tags = TagPool::new(user::init_tags());
+    TAGS.with(|t| *t = tags);
     let mut missing = crate::arch::speculation::init_cpu();
     if missing.clearing && clear_buffers {
         user::set_clearing(true);

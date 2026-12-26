@@ -20,7 +20,8 @@ impl Host {
     /// `bound-long-calls`), for the test that wants it to.
     #[cfg(feature = "ktest")]
     pub fn in_a_cut_call(&mut self, id: u32) -> bool {
-        let cut = |t: &rhizo_cell::threads::Thread| t.done & rhizo_cell::threads::Thread::CUT != 0;
+        use rhizo_cell::threads::{Thread, Wait};
+        let cut = |t: &Thread| t.done & Thread::CUT != 0 || t.wait == Wait::Cut;
         self.with_live(id, |live| live.cell.threads.iter().any(cut)) == Some(true)
     }
 
@@ -128,7 +129,7 @@ impl Host {
                 read: true,
                 ..rhizo_fs::OpenFlags::default()
             };
-            let fd = l.fs.open(None, path, flags, 0)?;
+            let fd = l.fs.unasked(|t| t.open(None, path, flags, 0))?;
             let mut out = Vec::new();
             let mut buf = [0u8; 256];
             let read = loop {

@@ -36,12 +36,24 @@ pub use counts::{Count, Counts, KEEP_NS};
 pub use fair::{Fair, Share};
 pub use gangs::Gangs;
 pub use idle::IdleTimer;
-pub use pace::{PASS_NS, Pace};
+pub use pace::{ASKS_NS, PASS_NS, Pace, Turn};
 pub use sets::Sets;
 pub use stopped::Stopped;
 
 /// Length of a time slice: how long a cell runs before it is preempted.
 pub const SLICE_NS: u64 = 10_000_000;
+
+/// Most of the time before a slice that counts as part of it: putting the
+/// last cell back and taking the next takes under 5 us on hardware, and what
+/// the host does for itself between two slices must not weigh on a cell
+/// (design D2 of `charge-slices-whole`).
+pub const GAP_NS: u64 = 20_000;
+
+/// When a slice taken at `now` starts for its cell's account, on a CPU where
+/// the last one counted ended at `ended`: there, but at most [`GAP_NS`] ago.
+pub fn slice_start(ended: u64, now: u64) -> u64 {
+    ended.max(now.saturating_sub(GAP_NS)).min(now)
+}
 
 /// What the scheduler knows an entry by: a key unique among its entries
 /// (a cell's identifier), read once as the entry is added and kept next to
@@ -1101,6 +1113,13 @@ pub struct TagPool {
 }
 
 impl TagPool {
+    /// No tags: every cell gets 0.
+    pub const NONE: Self = Self {
+        used: Vec::new(),
+        max: 0,
+        next: 1,
+    };
+
     /// Tags `1..=max` (`max` = 0: no tags, every cell gets 0).
     pub fn new(max: u16) -> Self {
         Self {
@@ -1146,6 +1165,20 @@ impl TagPool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Design D2 of `charge-slices-whole`: slices taken one after another on
+    /// a CPU leave nothing between them uncounted, a long gap weighs at most
+    /// `GAP_NS` on the slice after it, and none starts after it was taken.
+    #[test]
+    fn a_slice_starts_where_the_last_one_ended() {
+        let now = 1_000_000;
+        assert_eq!(slice_start(now - 700, now), now - 700);
+        assert_eq!(slice_start(now - GAP_NS, now), now - GAP_NS);
+        assert_eq!(slice_start(now - GAP_NS - 1, now), now - GAP_NS);
+        assert_eq!(slice_start(3, now), now - GAP_NS);
+        assert_eq!(slice_start(now + 5, now), now);
+        assert_eq!(slice_start(3, 10), 3, "soon after boot");
+    }
 
     impl Keyed for usize {
         fn key(&self) -> u32 {
@@ -1952,7 +1985,8 @@ mod tests {
             Some(3),
             "next fit: the search goes on after the last tag handed out"
         );
-        assert_eq!(TagPool::new(0).alloc(), None, "no tags at all");
+        let mut none = TagPool::NONE;
+        assert_eq!(none.alloc(), None, "no tags at all");
     }
 
     #[test]

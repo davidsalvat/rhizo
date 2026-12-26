@@ -32,10 +32,6 @@ pub(super) struct Live {
     pub(super) demand: OnDemand,
     /// Frames counted against its memory quota.
     pub(super) frames: Meter,
-    /// The counter at the start of the running slice, negated, then the
-    /// slice's ticks until they are counted into `cell.cpu_ns` at its end
-    /// (only for a cell with a CPU quota; design D2 of `add-cell-quotas`).
-    pub(super) cpu_ticks: u64,
     /// Its files and open descriptors (spec `files`).
     pub(super) fs: Fs,
     /// Deadlines of its threads' calls waiting on descriptors, kept for
@@ -78,14 +74,6 @@ pub struct Short {
 }
 
 impl Live {
-    /// Counts the CPU ticks not yet counted into the cell's CPU time;
-    /// returns whether it is still within its quota.
-    pub(super) fn count_cpu(&mut self) -> bool {
-        let ticks = core::mem::take(&mut self.cpu_ticks);
-        self.cell
-            .charge_cpu(timer::cycles_to_ns(ticks).unwrap_or(0))
-    }
-
     /// The deadline thread `tid`'s call keeps, if it waited with one.
     pub(super) fn take_deadline(&mut self, tid: u32) -> Option<u64> {
         let i = self.deadlines.iter().position(|&(t, _)| t == tid)?;
@@ -153,6 +141,9 @@ const PENDING: u8 = 1;
 /// joined (design D1 of `smaller-diffs`): told apart where a pending page
 /// is told from a done one, so a resume that joins nothing pays no test.
 const JOINS: u8 = 2;
+/// Set beside either of these in a page whose frames the cell's meter counts
+/// ([`Lazy::needs`]): whether others share them may change later.
+const COUNTED: u8 = 4;
 
 /// The snapshot of a lazily resumed cell and which of its pages are still
 /// only in the snapshot.
@@ -230,8 +221,8 @@ impl Lazy {
             return false;
         };
         match self.pending[i] {
-            PENDING => {}
             DONE => return false,
+            p if p & JOINS == 0 => {}
             _ => {
                 if self.restore_joined(i, pt, frames) {
                     return true;
@@ -273,7 +264,7 @@ impl Lazy {
         frames: &mut impl Frames,
     ) -> bool {
         let run = self.snapshot.joined(i).unwrap_or(i..i + 1);
-        if self.pending[run.clone()].iter().all(|&p| p == JOINS)
+        if self.pending[run.clone()].iter().all(|&p| p & JOINS != 0)
             && self
                 .snapshot
                 .restore_run(run.clone(), pt, &mut DirectMap, frames)
@@ -283,25 +274,31 @@ impl Lazy {
             return true;
         }
         for p in &mut self.pending[run] {
-            if *p == JOINS {
-                *p = PENDING;
+            if *p & JOINS != 0 {
+                *p ^= JOINS | PENDING;
             }
         }
         false
     }
 
     /// Frames the pages still pending take as they are restored: theirs,
-    /// but for those others share, and their page tables.
-    pub(super) fn needs(&self) -> u64 {
+    /// but for those others share, and their page tables. For a meter to
+    /// count: [`unmapped`](Self::unmapped) takes from it what it finds here.
+    pub(super) fn needs(&mut self) -> u64 {
         let mut frames = 0;
         let mut last = [u64::MAX; 3];
-        for i in (0..self.pending.len()).filter(|&i| self.pending[i] != DONE) {
+        for i in 0..self.pending.len() {
+            if self.pending[i] == DONE {
+                continue;
+            }
             let page = self.snapshot.page(i);
             let shared = match page.data {
                 Data::Frame(phys) => KernelFrames.is_shared(phys, page.size),
                 Data::Bytes(_) => false,
             };
+            self.pending[i] &= !COUNTED;
             if !shared {
+                self.pending[i] |= COUNTED;
                 frames += page.size.bytes() / FRAME_SIZE;
             }
             // A table of each level but the root, which is there; a 2 MiB
@@ -328,12 +325,43 @@ impl Lazy {
     }
 
     /// Drops pending pages inside `addr..addr + len` (the cell unmapped
-    /// them), which `meter` counts no longer.
+    /// them), which `meter` counts no longer. It looks only at those pages
+    /// (design D5 of `bound-long-calls`), so a page table goes with them if
+    /// it held no other page of the snapshot; one emptied by several calls
+    /// stays counted until the last page is restored or dropped.
     pub(super) fn unmapped(&mut self, meter: &Meter, addr: u64, len: u64) {
-        let left = self.left;
+        if meter.limit() >= Quota::NONE.frames() {
+            return self.discard(addr, len);
+        }
+        let first = self.snapshot.first_from(addr);
+        let mut end = first;
+        let (mut frames, mut whole) = (0, true);
+        while end < self.pending.len() {
+            let page = self.snapshot.page(end);
+            if page.virt + page.size.bytes() > addr + len {
+                break;
+            }
+            if self.pending[end] & COUNTED != 0 {
+                frames += page.size.bytes() / FRAME_SIZE;
+            }
+            whole &= self.pending[end] != DONE;
+            end += 1;
+        }
+        // Parts of a call end where a last table does.
+        let table = |i: usize| self.snapshot.page(i).virt >> 21;
+        if whole
+            && first < end
+            && self.snapshot.page(first).size == PageSize::Small
+            && table(first) == table(end - 1)
+            && (first == 0 || table(first - 1) != table(first))
+            && (end == self.pending.len() || table(end) != table(first))
+        {
+            frames += 1;
+        }
         self.discard(addr, len);
-        if self.left != left && meter.limit() < Quota::NONE.frames() {
-            meter.expect(self.needs());
+        meter.expect_less(frames);
+        if self.left == 0 {
+            meter.expect(0);
         }
     }
 
