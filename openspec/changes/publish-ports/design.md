@@ -116,7 +116,7 @@ published port is the operator's own choice and is not looked at.
 
 ## D4. The frames
 
-Version 16. To the kernel:
+Version 15. To the kernel:
 
 - `connect {cell, port}`. Its identifier is the connection's number from
   then on. The reply says it is open or why not: no such cell, not running,
@@ -236,7 +236,7 @@ where each byte stops the VM's CPU. The message says that, and to give this
 user access to `/dev/vhost-vsock` and start the VM again.
 
 `load --template --publish` is refused: a template never runs. With a kernel
-before version 16, `--publish` fails with the message for old kernels.
+before version 15, `--publish` fails with the message for old kernels.
 
 ## D9. Metrics
 

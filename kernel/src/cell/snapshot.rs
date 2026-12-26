@@ -382,7 +382,7 @@ impl Host {
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
-        lazy.snapshot_mut().give_back();
+        lazy.give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
         let (mut fs, tables) = files_of(snapshot);
@@ -568,6 +568,11 @@ impl Host {
                 break;
             };
             children.push(child);
+        }
+        if siblings {
+            // The host's fork: a cell must not clear its count by asking
+            // for a copy of itself, even one that is refused.
+            parent.frames.set_copied(0);
         }
         parent.cell.quota.memory = memory;
         // The parent lost write access to everything it shares: drop what its

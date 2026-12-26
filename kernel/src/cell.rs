@@ -96,6 +96,8 @@ pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
 use cpu::seen;
+#[cfg(feature = "ktest")]
+pub use fault::meter_balances_through_splits;
 use fault::*;
 pub use files::*;
 use fp::*;
@@ -103,7 +105,7 @@ use fp::*;
 pub use frames::KernelFrames;
 use frames::*;
 #[cfg(feature = "ktest")]
-pub use frames::{cell_frames, split_a_page_alone};
+pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
 use gang::*;
 use handles::*;
 pub use host::*;
