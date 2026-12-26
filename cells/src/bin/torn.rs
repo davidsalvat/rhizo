@@ -9,7 +9,8 @@
 //! the file it comes from over itself. With `code` only that, and the file
 //! has no call: the thread runs only what comes after it.
 //! `stale`: one maps a file and fresh memory in turns over the same range
-//! beside a thread that computes, and reads each time what it mapped last.
+//! beside a thread that reads its last page, and reads there each time what
+//! it mapped last.
 #![no_std]
 #![no_main]
 
@@ -169,15 +170,18 @@ fn over(at: usize) -> i32 {
     }
 }
 
-extern "C" fn spinner(_: usize) -> usize {
+extern "C" fn last_reader(last: usize) -> usize {
     loop {
-        core::hint::spin_loop();
+        // SAFETY: mapped and readable from before this thread began.
+        let byte = unsafe { (last as *const u8).read_volatile() };
+        check(byte == 0 || byte == 2, "last page");
     }
 }
 
 /// `stale`. The call has a long part, in which it is cut, and a last one of
-/// one page, whose translation the CPU still holds from the read before.
-fn stale(at: usize) -> i32 {
+/// one page. Whichever CPU goes on with it holds that page's translation
+/// from a read before: both threads do nothing but read there.
+fn stale(at: usize, stack: usize) -> i32 {
     let fd = file(c"/twos", &[]);
     let two = [2u8];
     let n = syscall(nr::PWRITE64, [fd, two.as_ptr() as usize, 1, PART, 0, 0]);
@@ -187,9 +191,15 @@ fn stale(at: usize) -> i32 {
         let got = unsafe { ((at + PART) as *const u8).read_volatile() };
         check(got == byte, "stale");
     };
-    loop {
+    let twos = || {
         let r = syscall(nr::MMAP, [at, PART + 1, 1, 0x12, fd, 0]);
         check(r == at as isize, "mmap of the file");
+    };
+    twos();
+    let other = spawn_thread(last_reader, at + PART, stack, 0, &TID);
+    check(other > 0, "clone");
+    loop {
+        twos();
         last(2);
         map(at, PART + 1, 3, 0x10);
         last(0);
@@ -207,8 +217,7 @@ fn main() -> i32 {
     RANGE.store(at, Ordering::Relaxed);
     let stack = core::ptr::addr_of_mut!(OTHER) as usize + STACK;
     if arg(1) == Some(b"stale") {
-        check(spawn_thread(spinner, 0, stack, 0, &TID) > 0, "clone");
-        return stale(at);
+        return stale(at, stack);
     }
     if arg(1).is_some() {
         map(at, LEN, 3, 0x10);
