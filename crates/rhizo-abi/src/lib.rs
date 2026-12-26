@@ -1601,18 +1601,12 @@ impl Abi {
         end_call(cell, result, was_cut)
     }
 
-    /// Called before `cell` is suspended or becomes a template: its memory
-    /// call cut half way, if any, is made again from its start, and what the
-    /// call mapped goes (design D2 of `bound-long-calls`).
-    pub fn undo_cut<F: EntryFormat>(
-        &self,
-        cell: &mut Cell,
-        mem: &mut impl PhysicalMemory,
-        tlb: &mut impl Tlb,
-        frames: &mut impl Frames,
-    ) {
-        let pt = PageTable::<F>::from_root(cell.root);
-        undo_cut(cell, self.arch, &pt, mem, tlb, frames);
+    /// Readies `cell`, one of whose threads was cut in the middle of a memory
+    /// call, for the next [`handle`](Self::handle), which goes on with it,
+    /// without the thread making the call again.
+    pub fn go_on(&self, cell: &mut Cell) {
+        cell.threads.make_current(cell.threads.open);
+        cell.regs_mut().pc += self.arch.syscall_len();
     }
 
     /// The first time a `getrandom` is cut in this cell, or goes on: any
@@ -1971,7 +1965,12 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
         }
         hint
     } else {
-        let addr = next_free(cell, len, anonymous);
+        let align = if len >= LARGE_PAGE_SIZE && anonymous {
+            LARGE_PAGE_SIZE
+        } else {
+            FRAME_SIZE
+        };
+        let addr = align_up(cell.mmap_next, align);
         if addr
             .checked_add(len)
             .is_none_or(|end| end > rhizo_cell::KV_BASE)
@@ -2014,16 +2013,6 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
         cell.mmap_next = end;
     }
     Turn::Done(addr as i64)
-}
-
-/// Where a `mmap` of `len` bytes without `MAP_FIXED` goes. Nothing is ever
-/// mapped from `mmap_next` on.
-fn next_free(cell: &Cell, len: u64, anonymous: bool) -> u64 {
-    let large = len >= LARGE_PAGE_SIZE && anonymous;
-    align_up(
-        cell.mmap_next,
-        if large { LARGE_PAGE_SIZE } else { FRAME_SIZE },
-    )
 }
 
 /// How a turn of a memory call ends (design D3 of `bound-long-calls`).
@@ -2080,35 +2069,6 @@ fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
             cut(cell, arch, parts)
         }
     }
-}
-
-/// The memory call cut half way is made again from its start, and nobody
-/// waits for it. What it mapped where that start will map again goes: no one
-/// was told of it.
-fn undo_cut<F: EntryFormat>(
-    cell: &mut Cell,
-    arch: Arch,
-    pt: &PageTable<F>,
-    mem: &mut impl PhysicalMemory,
-    tlb: &mut impl Tlb,
-    frames: &mut impl Frames,
-) {
-    let open = core::mem::take(&mut cell.threads.open);
-    let Some(t) = cell.threads.iter_mut().find(|t| t.tid == open) else {
-        return;
-    };
-    let progress = u64::from(core::mem::take(&mut t.done) & !Thread::CUT);
-    let (nr, a) = arch.call_in(&t.regs);
-    let start = match arch.decode(nr) {
-        _ if progress & (SECOND | BACK) == 0 => return,
-        Some(Sys::Brk) => align_up(cell.brk, FRAME_SIZE),
-        Some(Sys::Mmap) if a[3] & MAP_FIXED == 0 => {
-            next_free(cell, a[1], a[3] & MAP_ANONYMOUS != 0)
-        }
-        _ => return,
-    };
-    let end = part_start(start, progress);
-    let _ = space::unmap(pt, mem, tlb, frames, start, end - start);
 }
 
 /// Maps `start..end`, a hole, with `flags`: fresh zeroed memory, or the

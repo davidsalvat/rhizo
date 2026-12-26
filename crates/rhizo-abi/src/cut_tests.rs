@@ -5,7 +5,6 @@ use super::tests::World;
 use super::*;
 use proptest::prelude::*;
 use rhizo_cell::threads::Wait;
-use rhizo_mm::paging::Aarch64;
 
 const MUNMAP: u64 = 215;
 const MPROTECT: u64 = 226;
@@ -43,13 +42,6 @@ fn call(w: &mut World, nr: u64, a: &[u64]) -> (i64, Outcome) {
 
 /// The call from start to end, and how often it gave up the CPU.
 fn whole(w: &mut World, nr: u64, a: &[u64]) -> (i64, u32) {
-    whole_saved(w, nr, a, 0)
-}
-
-/// [`whole`], with the cell saved and loaded back at the first `saves` cuts:
-/// no snapshot holds the progress of a memory call (design D2), and the
-/// suspend takes back what the call mapped.
-fn whole_saved(w: &mut World, nr: u64, a: &[u64], saves: u32) -> (i64, u32) {
     let pc = w.cell.regs().pc;
     let mut cuts = 0;
     loop {
@@ -57,14 +49,6 @@ fn whole_saved(w: &mut World, nr: u64, a: &[u64], saves: u32) -> (i64, u32) {
             (_, Outcome::Yield) => {
                 assert_eq!(w.cell.regs().pc, pc, "back at its call");
                 cuts += 1;
-                if cuts <= saves {
-                    let mut tlb = rhizo_hal::testing::RecordingTlb::default();
-                    let abi = &w.abi;
-                    abi.undo_cut::<Aarch64>(&mut w.cell, &mut w.mem, &mut tlb, &mut w.frames);
-                    assert_eq!((w.cell.threads.open, w.cell.threads.current().done), (0, 0));
-                    let next = w.cell.mmap_next;
-                    assert!(w.translate(next).is_none(), "nothing past the last mapping");
-                }
             }
             (result, out) => {
                 assert_eq!((out, w.cell.regs().pc), (Outcome::Resume, pc + 4));
@@ -134,8 +118,8 @@ fn request(kind: u8, from: u64, len: u64, fd: u64, heap: u64) -> (u64, [u64; 6])
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Cut after every part, saved or not, a memory call does what it does
-    /// uncut, also where it fails or runs out of memory half way.
+    /// Cut after every part, a memory call does what it does uncut, also
+    /// where it fails or runs out of memory half way.
     #[test]
     fn cut_after_every_part_it_does_the_same(
         runs in proptest::collection::vec((0u64..600, 1u64..1100), 1..3),
@@ -145,7 +129,6 @@ proptest! {
         reserved in 0u64..1100,
         brk in 0u64..900,
         room in prop_oneof![Just(usize::MAX), 0usize..1000],
-        saves in 0u32..4,
     ) {
         let world = |wanted: bool| {
             let (mut w, end) = mapped(&runs);
@@ -164,15 +147,14 @@ proptest! {
         };
         let ((mut uncut, end, (nr, args)), (mut cut, ..)) = (world(false), world(true));
         let (expected, _) = whole(&mut uncut, nr, &args);
-        let (result, cuts) = whole_saved(&mut cut, nr, &args, saves);
+        let (result, cuts) = whole(&mut cut, nr, &args);
         prop_assert_eq!(result, expected);
         prop_assert_eq!(state(&cut, end), state(&uncut, end));
         prop_assert_eq!(cut.cell.threads.open, 0);
         if kind < 2 && result == 0 {
             let last = args[0] + args[1] - 1;
             let parts = last / LARGE - args[0] / LARGE;
-            prop_assert!((parts..=parts * 4).contains(&cuts.into()), "{}", cuts);
-            prop_assert!(saves != 0 || u64::from(cuts) == parts);
+            prop_assert_eq!(u64::from(cuts), parts);
         }
     }
 }

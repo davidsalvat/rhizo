@@ -317,6 +317,13 @@ impl GangCell {
             self.put_back(cpu, tid, Some(regs));
             return After::Switch(self.choose(gang, cpu, now_ns(), regs));
         }
+        if self.live.cell.threads.open == tid {
+            // At its cut memory call: as in `run_slice`.
+            let live = &mut *self.live;
+            live.abi.go_on(&mut live.cell);
+            *regs = *live.cell.regs();
+            return self.syscall(gang, cpu, tid, regs);
+        }
         let pc = regs.pc;
         let live = &mut *self.live;
         let pt = PageTable::<Format>::from_root(gang.root);

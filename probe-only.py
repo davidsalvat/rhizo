@@ -8,4 +8,7 @@ n=[x for x,l in enumerate([l for l in s[i:j].split('\n') if 'ktest_case!' in l])
 p=r+'/kernel/src/tests.rs'; s=open(p).read(); i=s.index("    boot::ALL,\n"); j=s.index("    prof::ALL,\n")+len("    prof::ALL,\n")
 open(p,'w').write(s[:i]+"    smp::ALL.split_at(%d).1.split_at(2).0,\n"%n+s[j:])
 if v=='noopen': sub('/crates/rhizo-cell/src/threads.rs',"self.open != 0 && self.open != tid","false && self.open != tid")
-if v=='noundo': sub('/kernel/src/cell/snapshot.rs',"if live.cell.threads.open != 0 {","if false && live.cell.threads.open != 0 {")
+if v=='nofin': sub('/kernel/src/cell/snapshot.rs',"while live.cell.threads.open != 0 {","while false {")
+if v=='nofault':
+    sub('/kernel/src/cell/slice.rs',"Trap::Fault(_) if live.cell.threads.open != 0 =>","Trap::Fault(_) if false =>")
+    sub('/kernel/src/cell/gang.rs',"if self.live.cell.threads.open == tid {","if false {")

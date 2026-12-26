@@ -84,6 +84,18 @@ pub(super) fn syscall(
     (outcome, tlb.shrank || pager_tlb.shrank)
 }
 
+/// Goes on with the memory call of `live` cut half way, in place of its
+/// thread (design D4 of `bound-long-calls`).
+#[cold]
+#[inline(never)]
+pub(super) fn go_on(live: &mut Live) -> Outcome {
+    live.abi.go_on(&mut live.cell);
+    let pt = PageTable::<Format>::from_root(live.cell.root);
+    let (outcome, _) = syscall(live, pt, false, None);
+    live.clean = 0; // the cell's tables may not be loaded here
+    outcome
+}
+
 /// Whether calls of `live`'s threads woke threads of their own cell waiting
 /// on descriptors (two threads talking over loopback, design D5 of
 /// `add-cell-hierarchy`): then they are woken here, to run in this slice,
@@ -290,6 +302,12 @@ pub(super) fn run_slice(
                     cost::sample(live.cell.id, live.cell.regs().pc);
                     continue;
                 }
+                // At its cut memory call: the call took this code away, and
+                // may map it anew before it ends.
+                Trap::Fault(_) if live.cell.threads.open != 0 => match go_on(&mut live) {
+                    Outcome::Yield => break 'thread Back::Requeue,
+                    _ => continue 'thread,
+                },
                 Trap::Fault(fault)
                     if fault.missing_page().is_some_and(|addr| {
                         live.demand.lazy.as_mut().is_some_and(|l| {
