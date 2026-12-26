@@ -21,6 +21,14 @@ write at a descriptor's own offset.
 - **WHEN** a `munmap` gives up its CPU half way and another thread asks to map memory in the part already unmapped
 - **THEN** that thread's call takes effect after the `munmap`, and its memory stays
 
+#### Scenario: Two threads read on one descriptor
+- **WHEN** a `read` of 4 MiB gives up its CPU half way and another thread reads on the same descriptor
+- **THEN** each gets a part of the file without a gap, one after the other
+
+#### Scenario: A long print
+- **WHEN** a cell prints one buffer 1,024 times with one `writev`, next to a cell that computes, on one CPU
+- **THEN** the second gets its slices as next to a cell that computes, and the output is whole
+
 #### Scenario: A cell copied in the middle
 - **WHEN** a cell is copied, live or as a template, between two pieces of a `getrandom` of 16 MiB
 - **THEN** the call fills 16 MiB in the cell and in each copy, and no 16 KiB piece of one is in another
