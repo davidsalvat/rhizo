@@ -693,7 +693,7 @@ fn a_cell_whose_sleep_ended_has_its_time() {
     step_until(&mut host, "a cell that sleeps", |h| !h.wants_cpu());
     let mut pace = Pace::new();
     pace.moved(3_600_000_000_000);
-    host.run_paced(&mut pace, |_, moves| {
+    host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
         assert!(moves, "no cell is ready");
         true
     });
@@ -703,7 +703,7 @@ fn a_cell_whose_sleep_ended_has_its_time() {
     }
     // Later another CPU may run it, and none is ready for this one.
     let mut first = true;
-    host.run_paced(&mut pace, |h, moves| {
+    host.run_paced(&mut pace, &mut Turn::new(), |h, moves, _| {
         assert!(!(first && moves), "its sleep ended");
         first = false;
         h.has_finished()
@@ -738,13 +738,13 @@ fn cells_run_five_times_as_long_as_bytes_arrive() {
     let (mut decoder, mut items, mut pace) = (Decoder::new(), Vec::new(), Pace::new());
     for _ in 0..20 {
         assert!(pace.is_due() && host.wants_cpu());
-        let took = read_frames(&mut decoder, &mut items, &mut link, true);
+        let took = read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
         assert!(items.iter().all(Item::is_bytes) && !items.is_empty());
         items.clear();
         pace.moved(took);
         let from = now_ns();
         host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
-            frame_waits(&mut decoder, &mut items, &mut link, moves)
+            frame_waits(&mut decoder, &mut items, &mut link, moves, true)
         });
         assert!(now_ns() - from >= 5 * took, "the cells had their time");
     }
@@ -775,22 +775,28 @@ fn only_bytes_wait_for_the_cells() {
     };
     host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
         assert!(!moves);
-        frame_waits(&mut decoder, &mut items, &mut link, moves)
+        frame_waits(&mut decoder, &mut items, &mut link, moves, true)
     });
     assert_eq!(ids(&items), [(1, false)]);
     items.clear();
     assert_eq!(
-        read_frames(&mut decoder, &mut items, &mut link, false),
+        read_frames(&mut decoder, &mut items, &mut link, 0, true),
         0,
         "nothing moved"
     );
     let mut looks = 0;
     host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| {
         looks += 1;
-        assert!(!frame_waits(&mut decoder, &mut items, &mut link, moves));
+        assert!(!frame_waits(
+            &mut decoder,
+            &mut items,
+            &mut link,
+            moves,
+            true
+        ));
         looks == 3
     });
     assert!(items.is_empty());
-    read_frames(&mut decoder, &mut items, &mut link, true);
+    read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
     assert_eq!(ids(&items), [(1, true), (2, false)]);
 }

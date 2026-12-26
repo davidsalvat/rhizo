@@ -342,19 +342,42 @@ pub fn serve() {
     loop {
         // Whether cells' bytes may move now, either way.
         let moves = server.pace.is_due() || !server.host.wants_cpu();
-        let mut moved = server.read(moves);
-        let busy = !server.items.is_empty();
-        for item in core::mem::take(&mut server.items) {
-            let from = item.is_bytes().then(now_ns);
-            let over = server.handle(item);
-            moved += from.map_or(0, |t| now_ns() - t);
-            if over {
-                // The reply to the power off goes out before the VM does.
-                link::finish(server.vsock, FINISH_NS);
-                accel::report();
-                crate::stack::report();
-                return;
+        // Reading them has half of a pass, so that the other way has its
+        // half.
+        let mut reads = if moves { PASS_NS / 2 } else { 0 };
+        let (mut moved, mut busy) = (0, false);
+        // A transfer in parts has half of the requests' time too.
+        let most = ASKS_NS >> u32::from(server.moving.is_some());
+        let start = now_ns();
+        // Requests one by one, while they may (design D3 of
+        // `requests-leave-the-cpu`), then what else the loop does.
+        while now_ns() - start < most {
+            let from = now_ns();
+            let mut bytes = server.read(reads);
+            reads = reads.saturating_sub(bytes);
+            if server.items.is_empty() {
+                moved += bytes;
+                break;
             }
+            busy = true;
+            let mut asked = false;
+            for item in core::mem::take(&mut server.items) {
+                asked |= !item.is_bytes();
+                let from = item.is_bytes().then(now_ns);
+                let over = server.handle(item);
+                bytes += from.map_or(0, |t| now_ns() - t);
+                if over {
+                    // The reply to the power off goes out before the VM does.
+                    link::finish(server.vsock, FINISH_NS);
+                    accel::report();
+                    crate::stack::report();
+                    return;
+                }
+            }
+            if asked {
+                server.asks.moved((now_ns() - from).saturating_sub(bytes));
+            }
+            moved += bytes;
         }
         server.reap();
         server.expire();
@@ -405,7 +428,9 @@ pub fn serve() {
         let on = *vsock;
         host.look_every(Some(every));
         host.run_paced(pace, asks, |h, moves, asks| {
-            let waits = cell::frame_waits(decoder, items, &mut |take| link::read(on, take), moves);
+            let may = h.may_ask(asks);
+            let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(on, take);
+            let waits = cell::frame_waits(decoder, items, link, moves, may);
             if !waits && decoder.in_bytes() {
                 // Nothing is read meanwhile, but what waits to go out goes.
                 crate::vsock::finish(0);
@@ -419,17 +444,19 @@ pub fn serve() {
                         || watched.iter().any(|w| w.has_news(h, inbound, ahead))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
-                || (transfer && (asks.is_due() || !h.wants_cpu()))
+                || (transfer && may)
         });
     }
 }
 
 impl Server {
-    /// Reads what the host sent, cells' bytes only if `moves`
-    /// ([`cell::read_frames`]); returns the time those took. A new vsock
+    /// Reads what the host sent up to its next request, cells' bytes for
+    /// `most` ns ([`cell::read_frames`]); returns the time those took. Reads
+    /// nothing while requests may not be answered, but for the rest of
+    /// bytes. A new vsock
     /// connection, even one that replaced another between two looks, is
     /// greeted, and frames go there from then on.
-    fn read(&mut self, moves: bool) -> u64 {
+    fn read(&mut self, most: u64) -> u64 {
         let vsock = link::connection();
         if vsock != self.vsock {
             self.vsock = vsock;
@@ -444,8 +471,9 @@ impl Server {
                 send(0, &Message::Hello { version: VERSION });
             }
         }
+        let asks = self.host.may_ask(&self.asks);
         let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(self.vsock, take);
-        cell::read_frames(&mut self.decoder, &mut self.items, link, moves)
+        cell::read_frames(&mut self.decoder, &mut self.items, link, most, asks)
     }
 
     /// Answers one frame; returns whether the host asked for the power off.
@@ -517,7 +545,7 @@ impl Server {
         let Some(m) = &mut self.moving else {
             return false;
         };
-        let ns = match self.host.wants_cpu() {
+        let ns = match self.host.any_ready() {
             true => self.asks.left_ns(),
             false => ASKS_NS,
         };

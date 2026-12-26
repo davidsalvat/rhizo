@@ -310,6 +310,25 @@ impl Host {
                 || s.gangs.offering(now).any(gang)
         })
     }
+
+    /// Whether any CPU runs a cell or could: each stops while the boot one
+    /// answers the host, so requests hold them all up (design D2 of
+    /// `requests-leave-the-cpu`).
+    pub fn any_ready(&self) -> bool {
+        self.shared.with(|s| {
+            let now = now_ns();
+            wake_woken(s, 0, || now);
+            s.running > 0
+                || s.sched.runnable() > 0
+                || s.sched.next_wake().is_some_and(|at| at <= now)
+        })
+    }
+
+    /// Whether requests may be answered now: cells had their slice since
+    /// those `turn` counts, or none is ready.
+    pub fn may_ask(&self, turn: &rhizo_sched::Turn) -> bool {
+        turn.is_due() || !self.any_ready()
+    }
 }
 
 /// The earliest deadline of the cells that are not running, but for the
