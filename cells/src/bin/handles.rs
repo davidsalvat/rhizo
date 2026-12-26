@@ -16,6 +16,8 @@
 //!   writes `TEXT` and a newline, and prints `sent`;
 //! - `echo`: reads one line from its standard input and prints `echo
 //!   LINE`;
+//! - `busy`: prints `busy`, then does what `echo` does without ever waiting
+//!   for the line;
 //! - `refused LABEL`: tries the three uses of its handle `LABEL` and prints
 //!   `connect E observe E input E`, each the error number (0 for none).
 //!
@@ -331,6 +333,24 @@ fn input(label: &[u8], text: &[u8]) {
 fn echo() {
     let mut buf = [0u8; 256];
     let n = read(0, &mut buf);
+    check(n > 0, "a line");
+    print(b"echo ");
+    print(&buf[..n as usize]);
+}
+
+fn busy() {
+    const F_SETFL: usize = 4;
+    const O_NONBLOCK: usize = 0x800;
+    let set = syscall(nr::FCNTL, [0, F_SETFL, O_NONBLOCK, 0, 0, 0]);
+    check(set == 0, "standard input that never blocks");
+    print(b"busy\n");
+    let mut buf = [0u8; 256];
+    let n = loop {
+        let n = read(0, &mut buf);
+        if n != -11 {
+            break n;
+        }
+    };
     check(n > 0, "a line");
     print(b"echo ");
     print(&buf[..n as usize]);
@@ -988,6 +1008,7 @@ fn run(at: usize) -> i32 {
         Some(b"observe") => observe(label),
         Some(b"input") => input(label, arg(at + 2).unwrap_or(b"")),
         Some(b"echo") => echo(),
+        Some(b"busy") => busy(),
         Some(b"refused") => refused(label),
         Some(b"pair") => pair(label),
         Some(b"accept2") => accept2(),
