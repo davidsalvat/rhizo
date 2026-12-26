@@ -1304,6 +1304,7 @@ pub(super) fn crowd() -> [u64; 6] {
 /// written. Each cell gets the memory an idle fork takes, measured first,
 /// and a page more.
 pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
+    use core::fmt::Write as _;
     use rhizo_cap::{Actor, Limits, OnParentEnd, Spec};
     const MIDS: u32 = 64;
     const LEAVES: u32 = 1_015;
@@ -1354,9 +1355,24 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         ..Quota::DEFAULT
     };
     let all = each * u64::from(TREE_N + 2) + (64 << 20);
+    let log = core::cell::RefCell::new(alloc::string::String::new());
     let fork = |host: &mut Host, under: u32, s: Spec| -> Option<u32> {
-        let id = host.spawn_from_template(template, false, false)?;
-        host.adopt(id, under, s, Actor::Host).ok()?;
+        let Some(id) = host.spawn_from_template(template, false, false) else {
+            let _ = writeln!(
+                &mut *log.borrow_mut(),
+                "rhizo-probe-tree fork refused, free={}",
+                memory::free_bytes()
+            );
+            return None;
+        };
+        if let Err(e) = host.adopt(id, under, s, Actor::Host) {
+            let _ = writeln!(
+                &mut *log.borrow_mut(),
+                "rhizo-probe-tree adopt under {under} refused: {e:?}"
+            );
+            host.kill(id);
+            return None;
+        }
         Some(id)
     };
     // `MIDS` children of `under` with `policy`, `LEAVES` below each.
@@ -1407,6 +1423,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         };
         if !crowd(&mut host, parent, policy) {
             let _ = writeln!(out, "rhizo-probe-tree {name} crowd refused");
+            let _ = write!(out, "{}", log.borrow());
             clear(&mut host);
             continue;
         }
@@ -1452,6 +1469,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
             );
         } else {
             let _ = writeln!(out, "rhizo-probe-tree promote_one refused");
+            let _ = write!(out, "{}", log.borrow());
         }
         clear(&mut host);
     }
