@@ -3863,6 +3863,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         return Ok(());
     }
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
+    if let Ok(names) = std::env::var("P_KERNELS") {
+        for name in names.split(' ') {
+            for _ in 0..3 {
+                let k = std::path::PathBuf::from(format!("k-{name}"));
+                let said = ports::share_the_way(vmm, accel, &k);
+                report::text(&format!("PROBE-STEP {name} {said:?}"));
+            }
+        }
+        return Ok(());
+    }
     if let Ok(old) = std::env::var("P_OLD") {
         let new = build_kernel(Profile::Release, &["control"])?;
         for (case, k) in [("old", Path::new(&old)), ("new", new.as_path())] {

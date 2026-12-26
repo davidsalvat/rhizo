@@ -20,13 +20,15 @@ jobs:
           sources: "true"
       - run: lscpu | grep -E 'Model name|^CPU\(s\)'
       - run: |
-          git fetch -q --depth 1 origin probe-uploads
-          cp -r . ../base
-          cd ../base && git checkout -q FETCH_HEAD -- kernel crates cells
-          P_BUILD=1 cargo xtask --arch x86_64 test --only control --vmm microvm
-          cp target/x86_64-unknown-none/release/rhizo-kernel $GITHUB_WORKSPACE/old-kernel
-      - if: always()
-        run: |
+          b() { P_BUILD=1 cargo xtask --arch x86_64 test --only control --vmm microvm; cp target/x86_64-unknown-none/release/rhizo-kernel $PWD/k-$1; }
+          b whole
+          sed -i 's/self.owed = ns \* CELLS;/self.owed += ns * CELLS;/' crates/rhizo-sched/src/pace.rs
+          git diff --stat; b sum; git checkout crates
+          sed -i 's/let moves = server.pace.is_due() || !server.host.wants_cpu();/let moves = true;/' kernel/src/control.rs
+          sed -i 's/pace.is_due() || !h.wants_cpu()/true/' kernel/src/cell/pace.rs
+          sed -i 's/ < PASS_NS \/ 2)/ < u64::MAX \/ 2)/' kernel/src/cell/pace.rs
+          git diff --stat; b unpaced; git checkout kernel
+      - run: |
           for vmm in firecracker cloud-hypervisor; do
-            P_OLD=$PWD/old-kernel cargo xtask --arch x86_64 test --only control --vmm $vmm
+            P_KERNELS="whole sum unpaced" cargo xtask --arch x86_64 test --only control --vmm $vmm
           done
