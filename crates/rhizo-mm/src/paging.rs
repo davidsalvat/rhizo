@@ -566,6 +566,17 @@ pub struct PageTable<F> {
     format: PhantomData<F>,
 }
 
+/// The flags of the page `entry` maps; with `marks`, as its cell sees them
+/// ([`PageTable::for_each_lower_leaf_marked`]).
+#[inline(always)]
+fn marked<F: EntryFormat>(entry: u64, marks: bool) -> PageFlags {
+    match marks {
+        true if F::is_clean(entry) => F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN,
+        true if F::is_kept(entry) => F::flags(entry) | PageFlags::CLEAN,
+        _ => F::flags(entry),
+    }
+}
+
 impl<F: EntryFormat> PageTable<F> {
     /// Creates an empty hierarchy using a zeroed frame from `alloc_frame`.
     pub fn new(
@@ -793,13 +804,7 @@ impl<F: EntryFormat> PageTable<F> {
                     let virt = base + (i << (12 + 9 * level));
                     if F::is_leaf(entry, level) {
                         let size = PageSize::from_leaf_level(level);
-                        let flags = match MARKS {
-                            true if F::is_clean(entry) => {
-                                F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN
-                            }
-                            true if F::is_kept(entry) => F::flags(entry) | PageFlags::CLEAN,
-                            _ => F::flags(entry),
-                        };
+                        let flags = marked::<F>(entry, MARKS);
                         f(virt, F::address(entry) & !(size.bytes() - 1), size, flags);
                     } else {
                         walk::<F, MARKS>(mem, F::address(entry), level - 1, virt, 0..ENTRIES, f);
@@ -830,6 +835,32 @@ impl<F: EntryFormat> PageTable<F> {
                 .sum()
         }
         walk::<F>(mem, self.root, 3, slots)
+    }
+
+    /// One step of [`for_each_lower_leaf_marked`], for a walk that may stop:
+    /// the size and flags of the page at `virt`, or, as an error, where the
+    /// hole there [ends](Self::hole_end).
+    ///
+    /// [`for_each_lower_leaf_marked`]: Self::for_each_lower_leaf_marked
+    pub fn leaf_or_hole(
+        &self,
+        mem: &impl PhysicalMemory,
+        marks: bool,
+        virt: u64,
+    ) -> Result<(PageSize, PageFlags), u64> {
+        let mut table = self.root;
+        for level in (0..=3).rev() {
+            let entry = mem.read_u64(table + index(virt, level) * 8);
+            if !F::is_valid(entry) {
+                let span = 1u64 << (12 + 9 * level);
+                return Err((virt & !(span - 1)).saturating_add(span));
+            }
+            if F::is_leaf(entry, level) {
+                return Ok((PageSize::from_leaf_level(level), marked::<F>(entry, marks)));
+            }
+            table = F::address(entry);
+        }
+        Err(virt.saturating_add(FRAME_SIZE))
     }
 
     /// End (exclusive, saturating) of the unmapped region around `virt`, as

@@ -22,3 +22,7 @@ place of the closed one it recorded.
 #### Scenario: Loaded and given an endpoint
 - **WHEN** the file of a cell that had a kernel endpoint is loaded and the host gives the cell one
 - **THEN** the cell asks for a module on it
+
+#### Scenario: What the host takes meanwhile stays taken
+- **WHEN** the host revokes a suspended cell's kernel endpoint, or changes its module policy, and the cell is resumed
+- **THEN** the cell has no kernel endpoint until the host gives another, and its next add is answered by the new policy
