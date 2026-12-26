@@ -200,7 +200,7 @@ own CPU time, and a CPU limit counts it.
 
 **The change of address space.** The cell keeps its tag (PCID or ASID), so old
 entries under it must go. The slice does it, in an arm of its own for a new
-`Outcome::Replaced`, in this order:
+`Outcome::Replace`, in this order:
 
 1. `release_user`: the CPU leaves the old tables before they are freed. Without
    KPTI an x86_64 kernel runs on them. On AArch64 this also drops the ASID's

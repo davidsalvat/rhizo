@@ -529,6 +529,29 @@ mod tests {
         assert!(limit > 6, "{limit}");
     }
 
+    /// A saved file may say that the call was cut, after any number of parts:
+    /// it is made from its start all the same.
+    #[test]
+    fn a_forged_count_changes_nothing() {
+        let cut = rhizo_cell::threads::Thread::CUT;
+        for done in [cut, cut | 1, u32::MAX, 1, cut - 1] {
+            for signals in [None, Some(Signals::boxed())] {
+                let mut w = world(&["new"]);
+                w.cell.signals = signals;
+                let held = (w.frames.outstanding(), w.frames.kernel);
+                let at = path(&mut w, "/nope");
+                w.cell.threads.current_mut().done = done;
+                assert_eq!(exec(&mut w, EXECVE, &[at, ARGV, ENVP]), Err(-ENOENT));
+                assert_eq!((w.frames.outstanding(), w.frames.kernel), held);
+                let at = path(&mut w, "/bin/new");
+                w.cell.threads.current_mut().done = done;
+                exec(&mut w, EXECVE, &[at, ARGV, ENVP]).unwrap();
+                assert_eq!(argv(&w), [b"new".to_vec()]);
+                assert_eq!(w.cell.threads.current().done, 0);
+            }
+        }
+    }
+
     /// Two threads: not yet (task 6.3).
     #[test]
     fn a_cell_with_threads_is_refused() {
