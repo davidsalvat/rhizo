@@ -21,7 +21,7 @@ Starts after #497 (`smaller-diffs` D1), which changes the same functions.
 
 ## 2. Kernel
 
-- [ ] 2.0 `CopyFrames::alloc_spare`: a frame only above the low mark, never dropping images nor waiting for a report (D4); verify an in-kernel test that, with memory at the low mark, a second write in a group takes exactly one frame and resolves, on both architectures
+- [x] 2.0 `CopyFrames::alloc_spare`: a frame only above the low mark, never dropping images nor waiting for a report (D4); verify an in-kernel test that, with memory at the low mark, a second write in a group takes exactly one frame and resolves, on both architectures
 
 - [ ] 2.1 `CellTlb::flush_some` and the AArch64 `CpuTlb::flush_some` with one barrier pair (D6); verify clippy on both targets and the in-kernel fork and copy-on-write tests on both architectures
 - [ ] 2.2 In-kernel test: a tracked cell writes one part of a 2 MiB page it alone holds, is forked, the copy writes two other parts of one group and is saved as a diff, and the diff holds exactly the three pages written (D7); verify `cargo xtask test --only ktest` on both architectures
