@@ -37,6 +37,17 @@ host SHALL be refused in the same way.
 - **WHEN** a copy's removal of a name fails with `ENOMEM` and memory is free again later
 - **THEN** the name was still there and the same call removes it
 
+### Requirement: Files the host writes
+A file the host writes into the files of a cell that runs SHALL count
+against that cell's memory as one the cell writes: its data and the names it
+makes, less what it writes over. Without room in the cell's memory limit, or
+in the machine's memory, the write SHALL be refused and SHALL change and
+count nothing.
+
+#### Scenario: Written, written over and refused
+- **WHEN** the host writes ten blocks into a new file of a cell, then five bytes in their place, then more than the cell's limit leaves
+- **THEN** the cell counts the ten blocks and two names, then one block, and the last write is refused with the five bytes still there
+
 ### Requirement: Inherited files count for the copy
 The tables and names a copy inherited SHALL count against its memory when it
 makes them its own. A cell with a memory limit that has room for them SHALL

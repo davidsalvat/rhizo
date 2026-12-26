@@ -24,6 +24,8 @@ proposal gives; the pull request shows both results.
 - [x] 2.6 Copies that inherit no view share the source's files (D3). Verify the host test `copies_that_leave_their_views`, and in-kernel `copies_past_the_grants_share_the_files` and `a_child_without_views_shares_its_files`, with less memory left than the files take, on both architectures
 - [ ] 2.4 The slot of each block in a file's list counts for the cell (D2). Verify a host test that what a cell counts covers its lists' capacity, and `cargo xtask bench --icount-only`
 
+- [ ] 2.8 A file the host writes into a cell counts against the cell's memory (D3). Verify the host test `copies_are_asked_for`, which compares what a write adds with what it said, and in-kernel `what_the_host_writes_into_files_counts` on both architectures
+
 ## 3. Cheaper copies
 
 - [x] 3.1 Names shared by a directory's copies (D4). Verify the figures of D4, and `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold

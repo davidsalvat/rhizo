@@ -159,6 +159,13 @@ its source has removed them.
   `/run/rhizo`, input, a module's mount) asks in the same way and is refused
   as it is refused today when it fails. It counts for the cell what the
   cell's own call would.
+- **A file the host writes** says before what it adds
+  (`Tables::write_file_cost`): the names it makes and its blocks, less those
+  of a file it writes over. That is asked for and counted together with what
+  the write copies, and set right by what the files hold after it. A block
+  others hold gives no memory back, so it is asked for although a cell with a
+  limit counts no more. Through a view, where the volume counts, the ask may
+  be more than the write takes, and only near a limit does that refuse one.
 - Under the host's lock only the allocator is asked. If it says no, the lock
   is let go, what the kernel keeps for speed is dropped and a report of free
   blocks waited for, and the change is made again, four times at most.

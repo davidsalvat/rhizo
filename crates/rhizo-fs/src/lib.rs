@@ -2076,6 +2076,43 @@ impl Tables {
         self.put_file_in(path, data)
     }
 
+    /// The most [`write_file`](Self::write_file) of `len` bytes to `path`
+    /// adds: the memory it takes, and what these tables then hold more
+    /// ([`charged`](Self::charged)). A file it writes over gives its blocks
+    /// back, but memory only for those nothing else holds. Through a view it
+    /// may add less.
+    pub fn write_file_cost(&self, path: &[u8], len: usize) -> (u64, u64) {
+        let mut parts = path.split(|&b| b == b'/').filter(|p| !p.is_empty());
+        let (mut dir, mut names, mut old) = (ROOT, 0, None);
+        while let Some(part) = parts.next() {
+            match self.step(dir, part) {
+                Ok(next) => dir = next,
+                Err(Error::NotDir) => {
+                    if let Node::Dir { entries, .. } = &self.inode(dir).node {
+                        old = entries.get(part).copied();
+                    }
+                    break;
+                }
+                Err(_) => {
+                    let missing = core::iter::once(part).chain(parts);
+                    names = missing.map(|p| NAME_COST + p.len() as u64).sum();
+                    break;
+                }
+            }
+        }
+        let (mut held, mut holes, mut alone) = (0, 0, 0);
+        if let Some(ino) = old
+            && let Node::File(file) = &self.inode(ino).node
+        {
+            (held, holes) = file.held();
+            let own = |b: &&Shared| !self.others_hold(ino, b);
+            alone = file.blocks.iter().flatten().filter(own).count() as u64;
+        }
+        let blocks = len.div_ceil(BLOCK) as u64;
+        let more = |less: u64| names + blocks.saturating_sub(less) * BLOCK as u64;
+        (more(alone), more(held).saturating_sub(holes * HOLE_COST))
+    }
+
     fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
         let mut prefix = Vec::new();
         let parts: Vec<&[u8]> = path
