@@ -2,6 +2,7 @@
 //! the slice, their system calls, and the CPU quota.
 
 use super::*;
+use rhizo_cell::rests::Rests;
 
 /// Runs the system call of `live`'s current thread, whose FP/SIMD state is
 /// in this CPU's registers when `fp_in_cpu`, through the TLB of `gang` when
@@ -131,9 +132,22 @@ impl Live {
     }
 }
 
-/// How often a cell may lock the bus: its threads rest past that (design D3
-/// of `trap-bus-locks`).
-pub(super) const REST_NS: u64 = 1_000_000;
+/// How often the cells of a domain may lock the bus (design D3 of
+/// `trap-bus-locks`).
+const LOCK_NS: u64 = 1_000_000;
+
+static RESTS: Global<Rests> = Global::new(Rests::new());
+
+/// Whether thread `tid` of `cell`, which has just locked the bus, rests.
+#[cold]
+#[inline(never)]
+pub(super) fn rests(cell: &mut Cell, tid: u32, now: u64) -> bool {
+    let until = RESTS.with(|r| r.next(cell.domain, cell.id, now, LOCK_NS));
+    if let Some(until) = until {
+        cell.threads.rest(tid, until);
+    }
+    until.is_some()
+}
 
 /// Runs `live`'s threads on `cpu` until the cell ends, yields, has no
 /// thread that can run, or is preempted, and gives it back. With `share`
@@ -354,7 +368,7 @@ pub(super) fn run_slice(
                 {
                     if fault.rests() {
                         let tid = live.cell.threads.current().tid;
-                        if live.cell.threads.rest(tid, now_ns(), REST_NS) {
+                        if rests(&mut live.cell, tid, now_ns()) {
                             break 'thread Back::File;
                         }
                     }

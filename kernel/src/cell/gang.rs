@@ -624,8 +624,7 @@ fn run_gang(
                     if fault.rests()
                         && let Some(next) = gang.locked(shared, ptr, |cell| {
                             let now = now_ns();
-                            let threads = &mut cell.live.cell.threads;
-                            if !threads.rest(tid, now, slice::REST_NS) {
+                            if !slice::rests(&mut cell.live.cell, tid, now) {
                                 return None;
                             }
                             cell.put_back(cpu, tid, Some(&regs));

@@ -12,8 +12,8 @@ does not ask. With the report, its cost is the cell's.
 - On those CPUs, each bus lock of a cell traps once, right after it. The
   time of the trap is the cell's own: it counts in its slice and against its
   CPU quota. The cell goes on and sees nothing else.
-- A cell makes one bus lock a millisecond at most in the long run: past that,
-  its threads rest.
+- The cells of a domain make one bus lock a millisecond between them in the
+  long run: past that, their threads rest.
 - On every other CPU nothing changes.
 
 ## Impact

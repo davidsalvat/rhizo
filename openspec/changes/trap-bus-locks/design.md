@@ -33,11 +33,12 @@ the kernel writes `DR6` back after each `#DB` of a cell.
 ## D3. One a millisecond
 
 The time of the trap is charged to the cell, like that of any of its faults.
-A cell may lock the bus once a millisecond (`REST_NS`). One less than a
-millisecond after the one before it makes its thread rest until that
-millisecond is over. The threads of a cell rest in turn (`Threads::rest`), so
-in the long run the cell makes no more than one a millisecond, whatever its
-threads and CPUs.
+The cells of a domain may lock the bus once a millisecond between them. Each
+one costs its cell a millisecond, times the cells of its domain that still pay
+for theirs (`rhizo_cell::rests`). A thread that makes one while its cell still
+pays rests until what was owed is paid; the threads of a cell rest in turn. So
+the first is free, and in the long run a domain makes one a millisecond,
+whatever its cells, threads and CPUs.
 
 - The slice ends as it does when a thread sleeps: the cell pays for what it
   used and loses nothing else, and no CPU and no lock is held meanwhile. The
@@ -51,9 +52,16 @@ threads and CPUs.
   and nothing else. One that makes them close together loses up to a
   millisecond at each and, where another cell wants the CPU, the rest of its
   turn. It runs slowly, but right.
-- The rate is per cell, and copies and children are cells of their own. A
-  domain with n cells that can all run reaches n times the rate of one, so
-  what limits it is how many cells its budgets and its owner allow.
+- No cell waits for what another ran up. What the cells of a domain do to one
+  another is that theirs cost more while several pay.
+- Known limits: the first of each cell comes before any rest, so a domain that
+  starts cells makes one more with each. Domains side by side have a
+  millisecond each: how many there are is for the owner of the machine to say.
+- What cells owe is in one table behind a lock, which only a trap takes and
+  goes through: one entry for each cell that still pays.
+
+**Rejected:** a rate per cell. A domain with n cells would make n times as
+many.
 
 **Rejected:** ending the slice and no more. Measured: with a free CPU the
 cell comes straight back, and nothing but the trap limits it.
