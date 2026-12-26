@@ -2669,6 +2669,8 @@ mod chan_tests;
 #[cfg(test)]
 mod copies_tests;
 #[cfg(test)]
+mod cut_tests;
+#[cfg(test)]
 mod hostile;
 #[cfg(test)]
 mod net_tests;
