@@ -72,7 +72,7 @@ const NOT_COUNTED: u64 = u64::MAX;
 
 /// Whether a slice was ever counted on this machine: until then no entry of
 /// [`ENDED`] holds an end, and a slice nothing counts pays one test for it.
-/// A CPU that misses the first of another counts one gap too many, once.
+/// Each CPU stores its own ends only, so it never misses the first.
 static COUNTS: AtomicBool = AtomicBool::new(false);
 
 /// Whether a host operation waits for cell `id`.
@@ -447,8 +447,8 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             } else if filed {
                 file(s, Some(cpu), live);
             } else {
-                if s.sched.shares().is_none() {
-                    unshared(cpu);
+                if COUNTS.load(Ordering::Relaxed) && s.sched.shares().is_none() {
+                    forget_end(cpu);
                 }
                 s.sched.requeue_charged(cpu, live, || slice(cpu));
             }
