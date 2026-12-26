@@ -388,6 +388,20 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-files write_read_ns={write_read} fork_ns={fork_files}"
     );
+    // After the figures the instruction counts gate, which they could move.
+    let [raise, rtt] = signals();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
+    );
+    // By the cell's own clock, so in timed runs only.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-alarm late_ns={}",
+            alarm_late()
+        );
+    }
     match wire_rtts() {
         Ok((rtt, rules, budget)) => {
             let _ = writeln!(
