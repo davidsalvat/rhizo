@@ -8,7 +8,7 @@ env:
 jobs:
   counts:
     name: Counts ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.on }}
     timeout-minutes: 40
     env:
       RHIZO_NODE: "1"
@@ -16,8 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, qemu: qemu-system-x86, env: ci }
-          - { arch: aarch64, qemu: qemu-system-arm, env: ci-arm }
+          - { arch: x86_64, qemu: qemu-system-x86, env: ci, on: ubuntu-24.04 }
+          - { arch: aarch64, qemu: qemu-system-arm, env: ci-arm, on: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
