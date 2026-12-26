@@ -480,11 +480,7 @@ fn thread_words<'t>(
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
     let left = |until: u64| until.saturating_sub(now).max(1);
-    let commit = |result: u64, mount| {
-        let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
-        (4, at.into(), 0, result)
-    };
-    let over = matches!(t.wait, Wait::Closed { .. }).then_some(match t.done {
+    let over = matches!(t.wait, Wait::Closed).then_some(match t.done {
         0 => EBADF,
         moved => moved.into(),
     });
@@ -494,8 +490,7 @@ fn thread_words<'t>(
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
         Wait::Again if !alone => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Ready | Wait::Again => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
-        Wait::Closed { mount: None } => (0, 0, 0, NO_DEADLINE),
-        Wait::Closed { mount: Some(mount) } => commit(over.unwrap_or(0), mount),
+        Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
         Wait::Futex {
@@ -506,7 +501,10 @@ fn thread_words<'t>(
         // Back at its system-call instruction, which asks the disk again.
         Wait::Volume => (if alone { 0 } else { 3 }, 0, 0, NO_DEADLINE),
         // The commit is another by the time the cell runs again.
-        Wait::Commit { result, mount, .. } => commit(result as u64, mount),
+        Wait::Commit { result, mount, .. } => {
+            let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
+            (4, at.into(), 0, result as u64)
+        }
     };
     let r = &t.regs;
     let mut gpr = r.gpr;

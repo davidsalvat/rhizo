@@ -229,8 +229,10 @@ static MAX_TAG: AtomicU16 = AtomicU16::new(0);
 /// the other CPUs, at most `smp` in all (spec `multi-core`), and turns KPTI
 /// on where the CPU needs it, or always in the test build so every test
 /// runs with it (spec `isolation`, design D1 of `add-kpti`); returns how
-/// many CPUs are online. Call once, before any [`Host`].
-pub fn init(smp: Option<u16>) -> usize {
+/// many CPUs are online. `clear_buffers`: clear the CPU's buffers even if
+/// it leaks them and does not show that it can (design D5 of
+/// `contain-speculation`). Call once, before any [`Host`].
+pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
     crate::heap::window::init();
     frames::init_refs();
     let (generator, strong) =
@@ -246,7 +248,17 @@ pub fn init(smp: Option<u16>) -> usize {
     }
     irq::init(SLICE_NS);
     MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
-    let missing = crate::arch::speculation::init_cpu();
+    let mut missing = crate::arch::speculation::init_cpu();
+    if missing.clearing && clear_buffers {
+        user::set_clearing(true);
+        missing.clearing = false;
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut BootConsole),
+            "{}",
+            rhizo_core::speculation::FORCED
+        );
+    }
     if missing.any() {
         use core::fmt::Write;
         let _ = writeln!(
