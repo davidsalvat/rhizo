@@ -515,6 +515,16 @@ fn resumes() {
     wake(&mut host, copy);
     adds(&mut host, copy, own);
     assert!(host.freeze(copy));
+    {
+        use rhizo_hal::Console as _;
+        let kids = host.tree().children(copy).count();
+        let line = alloc::format!(
+            "PROBE children {kids} free {} reserve {}\n",
+            memory::free_for_cells(),
+            memory::RESERVE.frames()
+        );
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+    }
     let second = host.spawn_from_template(copy, true, true).expect("a copy");
     wake(&mut host, second);
     adds(&mut host, second, own);
