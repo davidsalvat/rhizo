@@ -74,7 +74,7 @@ impl Loading {
                 Some(image.map_err(|_| ElfError::BadInterpreter)?)
             }
         };
-        let load = Load::new::<F>(&image, interp_image.as_ref(), mem, frames)?;
+        let load = Load::new::<F>(image, interp_image, mem, frames)?;
         Ok(Self { load, main, interp })
     }
 

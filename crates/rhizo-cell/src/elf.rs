@@ -93,7 +93,8 @@ pub struct Segment {
 /// A validated executable. Addresses are the file's own: a
 /// position-independent one ([`relocatable`](Self::relocatable)) is loaded
 /// at a bias added to each of them.
-#[derive(Debug, Clone)]
+// Not `Clone`: a copy of the list could not say that there is no memory.
+#[derive(Debug)]
 pub struct Image<'a> {
     /// The file, or its first bytes (headers and interpreter path).
     data: &'a [u8],
@@ -387,11 +388,11 @@ impl<'a> Image<'a> {
 
     /// The same image without its file's bytes, for a load in pieces: its
     /// [`interpreter`](Self::interpreter) is no longer known.
-    pub(crate) fn without_file(&self) -> Image<'static> {
+    pub(crate) fn without_file(self) -> Image<'static> {
         Image {
             data: &[],
             interp: None,
-            ..self.clone()
+            ..self
         }
     }
 
