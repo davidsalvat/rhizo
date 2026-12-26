@@ -11,10 +11,29 @@
 //!   copies), then as without argument;
 //! - `connect PORT ADDR`: connects to ADDR:PORT through the network card,
 //!   prints `connected` and sleeps 10 s (where a host freezes it).
+//! - `rounds K [wipe]`: maps 4 MiB and writes every 4 KiB page, prints
+//!   `filled` and yields (where a host saves it with tracking and resumes
+//!   it); then, three times, writes the first `K` pages of the first
+//!   2 MiB again, prints `round` and yields (where a host suspends it,
+//!   saves it with tracking and resumes it). With `wipe`, marking part of
+//!   the clean 2 MiB page is refused (`EINVAL`) first, and the first round
+//!   marks the last 4 KiB page of the first 2 MiB `MADV_WIPEONFORK` after
+//!   its first write, and no round writes it. Then it reads back every
+//!   page but that one and exits (change `smaller-diffs`, design D1).
+//! - `two` (or `twomany`): maps 8 MiB, writes every 4 KiB page, prints
+//!   `filled` and yields (where a host saves it with tracking and resumes
+//!   it); then two threads write 8 (or 40) pages each of the first 2 MiB,
+//!   interleaved and starting together, every page is read back,
+//!   `checked` printed, and it yields and exits (change `smaller-diffs`,
+//!   design D1).
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, loopback, nr, number, print, sleep_ns, syscall, tcp_socket};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use rhizo_cells::{
+    arg, check, join, loopback, nr, number, print, sleep_ns, spawn_thread, syscall, tcp_socket,
+    yield_now,
+};
 
 const MADV_WIPEONFORK: usize = 18;
 
@@ -96,6 +115,113 @@ fn connect(port: u16, ip: [u8; 4]) -> i32 {
     0
 }
 
+/// Mode `rounds`: `k` pages a round, with `wipe` or not.
+fn rounds(k: usize, wipe: bool) -> i32 {
+    const SIZE: usize = 4 << 20;
+    const ROUNDS: u64 = 3;
+    const MARKED: usize = 511;
+    let p = syscall(nr::MMAP, [0, SIZE, 3, 0x22, usize::MAX, 0]);
+    check(p > 0, "mmap");
+    let words = p as *mut u64;
+    let at = |page: usize| words.wrapping_add(page * 512);
+    for page in 0..SIZE / 4096 {
+        // SAFETY: inside the mapping.
+        unsafe { at(page).write_volatile(page as u64 + 1) };
+    }
+    print(b"filled\n");
+    yield_now();
+    let written = |page: usize| page < k && !(wipe && page == MARKED);
+    let advice = [p as usize + MARKED * 4096, 4096, MADV_WIPEONFORK, 0, 0, 0];
+    if wipe {
+        // Still one clean 2 MiB page: no part of it may be marked.
+        check(
+            syscall(nr::MADVISE, advice) == -22,
+            "madvise of a whole page",
+        );
+    }
+    for round in 1..=ROUNDS {
+        for page in (0..512).filter(|&p| written(p)) {
+            // SAFETY: as above.
+            unsafe { at(page).write_volatile(page as u64 + 1 + round) };
+            if wipe && round == 1 && page == 0 {
+                // The first write split the page: part of it may be marked.
+                check(syscall(nr::MADVISE, advice) == 0, "madvise");
+            }
+        }
+        print(b"round\n");
+        yield_now();
+    }
+    for page in (0..SIZE / 4096).filter(|&p| !(wipe && p == MARKED)) {
+        // SAFETY: as above.
+        let v = unsafe { at(page).read_volatile() };
+        check(
+            v == page as u64 + 1 + written(page) as u64 * ROUNDS,
+            "page contents",
+        );
+    }
+    0
+}
+
+/// The second thread's stack of mode `two`.
+const STACK: usize = 16 * 1024;
+
+static TID: AtomicU32 = AtomicU32::new(0);
+static READY: AtomicU32 = AtomicU32::new(0);
+static WORDS: AtomicUsize = AtomicUsize::new(0);
+static PER_THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Thread `i` of mode `two`: once both are ready, adds one to pages
+/// `2k + i` of the mapping.
+extern "C" fn writer(i: usize) -> usize {
+    READY.fetch_add(1, Ordering::AcqRel);
+    while READY.load(Ordering::Acquire) < 2 {
+        yield_now();
+    }
+    let words = WORDS.load(Ordering::Acquire) as *mut u64;
+    for k in 0..PER_THREAD.load(Ordering::Acquire) {
+        // SAFETY: inside the mapping, which outlives both threads.
+        let w = unsafe { words.add((2 * k + i) * 512) };
+        // SAFETY: as above.
+        unsafe { w.write_volatile(w.read_volatile() + 1) };
+    }
+    0
+}
+
+/// Mode `two` (`n` 8) or `twomany` (40).
+fn two(n: usize) -> i32 {
+    const SIZE: usize = 8 << 20;
+    let p = syscall(nr::MMAP, [0, SIZE, 3, 0x22, usize::MAX, 0]);
+    check(p > 0, "mmap");
+    let words = p as *mut u64;
+    for page in 0..SIZE / 4096 {
+        // SAFETY: inside the mapping.
+        unsafe { words.add(page * 512).write_volatile(page as u64 + 1) };
+    }
+    print(b"filled\n");
+    yield_now();
+    WORDS.store(words as usize, Ordering::Release);
+    PER_THREAD.store(n, Ordering::Release);
+    let stack = syscall(nr::MMAP, [0, STACK, 3, 0x22, usize::MAX, 0]);
+    check(stack > 0, "mmap");
+    check(
+        spawn_thread(writer, 1, stack as usize + STACK, 0, &TID) > 0,
+        "clone",
+    );
+    writer(0);
+    join(&TID);
+    for page in 0..SIZE / 4096 {
+        // SAFETY: inside the mapping.
+        let v = unsafe { words.add(page * 512).read_volatile() };
+        check(
+            v == page as u64 + 1 + (page < 2 * n) as u64,
+            "page contents",
+        );
+    }
+    print(b"checked\n");
+    yield_now();
+    0
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"connect") => {
@@ -106,6 +232,9 @@ fn main() -> i32 {
             }
             connect(arg(2).map_or(0, number) as u16, ip)
         }
+        Some(b"two") => two(8),
+        Some(b"twomany") => two(40),
+        Some(b"rounds") => rounds(arg(2).map_or(0, number), arg(3) == Some(b"wipe")),
         Some(b"wait") => {
             print(b"start\n");
             sleep_ns(20_000_000);

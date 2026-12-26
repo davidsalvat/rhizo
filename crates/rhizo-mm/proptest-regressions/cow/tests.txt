@@ -10,3 +10,4 @@ cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to
 cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to ops = [Fork(0), MapLarge(1), Park(2), Fork(1), Write(1, 6, 1)]
 cc 14b9f471a9c0dafb18e4ca56b2d69ffbc96855ff98bf1edfcd70f11427d18667 # shrinks to ops = [MapLarge(0), Fork(0), Fork(0), Write(2, 6, 1), Map(0, 0), UnmapLarge(2), MapLarge(2)]
 cc 14b9f471a9c0dafb18e4ca56b2d69ffbc96855ff98bf1edfcd70f11427d18667 # shrinks to ops = [MapLarge(0), Fork(0), Fork(0), Write(2, 6, 1), Map(0, 0), UnmapLarge(2), MapLarge(2)]
+cc 831691cab2a7f54ccf3b3850c87c8cd2ac90158390d4113c014a01c754af1435 # shrinks to user = false, nx = false, states = [0], near = Some((0, 4, 0)), page = 2097152, misaligned = false
