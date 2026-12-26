@@ -300,6 +300,13 @@ impl Host {
             })
     }
 
+    /// When the timer that another CPU holds for the sleeping cells fires.
+    #[cfg(feature = "ktest")]
+    pub fn others_timer(&self) -> Option<u64> {
+        let armed = self.shared.with(|s| s.timer.armed());
+        armed.filter(|&(cpu, _)| cpu != 0).map(|(_, at)| at)
+    }
+
     /// Ends live cell `id` if it exists; returns whether it did.
     #[cfg_attr(
         not(feature = "ktest"),
