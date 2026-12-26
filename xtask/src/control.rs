@@ -761,6 +761,11 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     samples.extend(serial_probes(&mut vm)?);
     let mut waits = Vec::new();
     for _ in 0..WAIT_ROUNDS {
+        waits.push(busy_host_wait(&mut vm)?);
+    }
+    samples.push(("control.busy_host_wait_us", waits));
+    let mut waits = Vec::new();
+    for _ in 0..WAIT_ROUNDS {
         waits.extend(ports::longest_wait(&mut vm)?);
     }
     if !waits.is_empty() {
@@ -814,8 +819,54 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     Ok(metrics)
 }
 
-/// Seconds a cell computes beside a busy published port.
+/// Seconds a cell computes beside a busy published port, and beside a host
+/// that never stops asking.
 const WAIT_ROUNDS: usize = 5;
+
+/// Requests on their way in [`busy_host_wait`].
+const BUSY_REQUESTS: usize = 64;
+
+/// The longest a cell that computes for a second waited for the CPU, in
+/// microseconds, with [`BUSY_REQUESTS`] `list` always on their way.
+fn busy_host_wait(vm: &mut Vm) -> Result<f64> {
+    let spin = Run {
+        image: b"spin".to_vec(),
+        argv: [&b"spin"[..], b"gap", b"1000"].map(Vec::from).to_vec(),
+        watch: true,
+        ..Run::default()
+    };
+    for _ in 0..BUSY_REQUESTS {
+        vm.submit(&Request::List)?;
+    }
+    vm.submit(&Request::Run(spin))?;
+    let (mut asked, mut said, mut ended) = (BUSY_REQUESTS, Vec::new(), None);
+    while ended.is_none() || asked > 0 {
+        match vm.next(Duration::from_secs(60)) {
+            Some(Event::Frame(f)) => match Message::decode(&f) {
+                Ok(Message::Done {
+                    body: Body::List(_),
+                    ..
+                }) => match ended {
+                    None => _ = vm.submit(&Request::List)?,
+                    Some(_) => asked -= 1,
+                },
+                Ok(Message::Done { .. } | Message::Audit(_)) => {}
+                Ok(Message::Output { data, .. }) => said.extend(data),
+                Ok(Message::Ended { cell, .. }) => ended = Some(cell),
+                other => return Err(format!("beside a cell that computes: {other:?}")),
+            },
+            Some(Event::Text(t)) => vm.console.extend(t),
+            Some(Event::Exited) | None => return Err("a busy host: no answer".into()),
+            Some(_) => {}
+        }
+    }
+    if let Some(cell) = ended {
+        done(vm, &Request::Kill(cell))?; // it ended: forget it
+    }
+    let said = String::from_utf8_lossy(&said);
+    let longest = said.split_whitespace().next().and_then(|n| n.parse().ok());
+    longest.ok_or_else(|| format!("`spin gap` said {said:?}"))
+}
 
 /// Cells started per boot and timed to their first output.
 const FIRST_OUTPUT_ROUNDS: usize = 20;
