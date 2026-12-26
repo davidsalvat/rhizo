@@ -55,5 +55,8 @@ shares use it: the two count the same, with one clock read less than before.
 ## D4. Several threads
 
 A CPU that runs a thread of a cell with several counts from when it took the
-cell, too. Work that grows with the number of threads is counted by
+cell, too, as it leaves the gang. A cell whose first new thread turns its slice
+into a gang (`Back::Share`) is not counted before that, so nothing may skip the
+count: `start_gang` has one way out, `run_gang`, and that has one too, which
+counts the slice whether or not it ran a thread. Work that grows with the number of threads is counted by
 `add-signals` (its requirement on timers no thread runs for).
