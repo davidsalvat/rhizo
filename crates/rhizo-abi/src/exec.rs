@@ -76,7 +76,7 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         },
         &mut |phys| pages.borrow_mut().code(phys),
     )?;
-    Ok(start_at(
+    Ok(start_at::<F, false>(
         id, &layout, machine, pt, kernel, mem, frames, argv, envp, random,
     )?)
 }
