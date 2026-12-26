@@ -29,6 +29,9 @@
 //!   answer's error number, 0 for none) before it waits;
 //! - `long LABEL`: as `resume`, but its context is two turns of 4,096
 //!   tokens (the session the accelerator benchmarks fork and restore);
+//! - `huge LABEL`: as `resume`, but its context is 65 such turns, more
+//!   token ids than one frame to the broker holds;
+//! - `parts LABEL`: as `again`, but its context is nine such turns;
 //! - `await LABEL`: as `resume`, but waits until `/run/rhizo/cell/go` is
 //!   there (looking every millisecond, at most a minute of its own time)
 //!   instead of a line: the host saves it, loads it into another VM and
@@ -465,6 +468,8 @@ fn main() -> i32 {
         Some(b"over") => last(label, 1 << 20),
         Some(b"opened") => opened(label),
         Some(b"long") => context(label, 2, Wait::Line, Before::Nothing),
+        Some(b"huge") => context(label, 65, Wait::Line, Before::Nothing),
+        Some(b"parts") => context(label, 9, Wait::Line, Before::Again),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"flood") => flood(label),

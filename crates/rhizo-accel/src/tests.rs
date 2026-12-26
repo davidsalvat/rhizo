@@ -699,6 +699,31 @@ mod kv {
             })
     }
 
+    /// A snapshot's block is sent back in one `Import`: one that no frame
+    /// carries is not taken for a block.
+    #[test]
+    fn a_kv_block_past_one_frame_is_refused() {
+        let layout = layout(1, 1, 64, Dtype::F32);
+        let bytes = |tokens: usize| {
+            let block = KvBlock {
+                model: [0; 32],
+                layout,
+                first: 0,
+                tokens: vec![0; tokens],
+                data: vec![0; kv::data_bytes(&layout, tokens).unwrap()],
+            };
+            let mut out = Vec::new();
+            block.encode(&mut out);
+            out
+        };
+        let most = crate::frame::block_tokens(&layout).unwrap();
+        let block = bytes(most);
+        assert_eq!(KvBlock::encoded_len(&block), Ok(block.len()));
+        let import = crate::frame::Request::Import { session: 1, block };
+        import.encode(super::H, &mut Vec::new());
+        assert!(KvBlock::encoded_len(&bytes(most + 1)).is_err());
+    }
+
     proptest! {
         /// Blocks laid end to end, then padding, as a snapshot's pages
         /// hold them: each found again by its length.
