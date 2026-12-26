@@ -1,7 +1,7 @@
 # Tasks
 
 Each task is one pull request. The code starts after that of `tree-in-parts`
-(tasks 3.1 to 3.6), `bound-long-calls` (1.2, and 3.2 for files) and
+(tasks 3.1 to 3.6), `bound-long-calls` (1.2) and
 `count-inherited-memory` 2.1. `live.rs` and `sched.rs` are hotspots, and
 `snapshot.rs` has owners: ask before 2.1 and 3.1. This
 change is archived after `tree-in-parts`, one of whose requirements it modifies.
@@ -45,7 +45,7 @@ change is archived after `tree-in-parts`, one of whose requirements it modifies.
   cell that faults with no memory left while a large one ends goes on, and
   fails without this; one that faults while nothing ends, or while cells end
   without end, is ended within 100 ms.
-- [ ] 2.4 Files' blocks, after 3.2 of `bound-long-calls`. Verify: as 2.1, for a
+- [ ] 2.4 Files' blocks, in a step of their own. Verify: as 2.1, for a
   cell with a file of 64 MiB.
 
 ## 3. The first copy
