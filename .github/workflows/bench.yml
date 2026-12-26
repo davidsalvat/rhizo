@@ -28,6 +28,10 @@ jobs:
     name: Benchmarks and timing gate
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -48,14 +52,11 @@ jobs:
       - name: One test
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for v in all; do
-            git checkout -q HEAD -- kernel crates
-            python3 probe-only.py "$PWD" $v
-            for m in firecracker qemu-q35; do for n in ktest ktest-smp; do for k in 1 2; do
-              timeout 900 cargo xtask --arch x86_64 test --only $n --vmm $m > log.txt 2>&1; r=$?
-              echo "RESULT $v $m $n $k: exit $r";               grep -a 'PANIC\|actual\|^error\|test result' log.txt | sed "s/^/RESULT $v $m $n $k: $r /"
-            done; done; done
-          done
+          for ref in ed7686b84d6608422c2eb8a42d21f6d5c330e344 80509ea9ccc6d0f213617adc32a5d3a3d57103a9; do git fetch -q --depth 1 origin $ref; git worktree add -q ../t-$ref FETCH_HEAD; done
+          for k in 1 2 3 4; do for ref in ed7686b84d6608422c2eb8a42d21f6d5c330e344 80509ea9ccc6d0f213617adc32a5d3a3d57103a9; do
+            (cd ../t-$ref && timeout 1500 cargo xtask --arch x86_64 bench --runs 3 > ../log.txt 2>&1); r=$?
+            echo "RESULT $ref $k: exit $r"; grep -a 'cell.switch_ns\|cell.syscall_ns\|switch_domain\|thread_switch\|^error' ../log.txt | sed "s/^/RESULT $ref $k /"
+          done; done
         shell: bash {0}
   report:
     # The only job with write access, and only to issues: it runs no code
