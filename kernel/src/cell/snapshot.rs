@@ -38,6 +38,21 @@ pub fn to_place(snapshot: &mut Snapshot) {
     snapshot.set_tree(&spec);
 }
 
+/// Before the threads of `live`, which no CPU runs, are kept without the
+/// progress of their calls: a memory call cut half way is made again from
+/// its start (design D2 of `bound-long-calls`). `false`: no memory for it.
+fn undo_cut(live: &mut Live) -> bool {
+    if live.cell.threads.open == 0 {
+        return true;
+    }
+    live.clean = 0;
+    let frames = &mut cell_frames(&live.frames);
+    sharing(live.shares, || {
+        live.abi
+            .undo_cut::<Format>(&mut live.cell, &mut DirectMap, &mut CpuTlb, frames)
+    })
+}
+
 impl Host {
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
@@ -47,6 +62,10 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
+        if !undo_cut(&mut live) {
+            self.requeue(live, wake);
+            return None;
+        }
         // Its writable pages are its own: their frames pass to the snapshot
         // (design D2 of `incremental-suspend`), but for its wipe ranges'.
         // Any other page may be copied.
@@ -700,9 +719,9 @@ impl Host {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
-        if let Some(lazy) = live.demand.lazy.as_mut()
-            && !lazy.finish(&pt, &live.frames)
-        {
+        let undone = undo_cut(&mut live);
+        let lazy = live.demand.lazy.as_mut();
+        if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);
             return false;
         }

@@ -122,27 +122,15 @@ impl Abi {
         if was_cut {
             self.own_cuts(cell);
         }
-        let before = core::mem::take(&mut cell.threads.current_mut().done);
-        let mut done = match before & Thread::CUT {
-            0 => 0,
-            _ => given(before),
-        };
+        let mut done = parts_done(cell).unwrap_or(0) * PIECE;
         let result = match fill(cx, cell.id, random, (addr, len), &mut done) {
             Stop::Wanted => {
                 self.own_cuts(cell);
-                let t = cell.threads.current_mut();
-                t.done = Thread::CUT | (done / PIECE) as u32;
-                t.regs.pc -= self.arch.syscall_len();
-                return Outcome::Yield;
+                return cut(cell, self.arch, done / PIECE);
             }
             Stop::Fault if done == 0 => -EFAULT,
             _ => done as i64,
         };
-        cell.regs_mut().gpr[0] = result as u64;
-        // A signal that came between two pieces waited for the end.
-        match cell.signals {
-            Some(_) if was_cut => Outcome::Signal,
-            _ => Outcome::Resume,
-        }
+        end_call(cell, result, was_cut)
     }
 }

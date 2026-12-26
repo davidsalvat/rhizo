@@ -463,6 +463,35 @@ pub fn release_aside() {
     RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
 }
 
+/// What each CPU held in [`ASIDE`] when a queue asked for its own
+/// ([`set_aside_within`]).
+#[cfg(feature = "cells")]
+static OUTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// [`set_aside`] of what `ask` asks for, beside what this CPU may hold
+/// already: a copy holds memory for its tables while the queues of its
+/// channels grow. What it held stays set aside, and is the CPU's again after
+/// [`release_within`], or at once if `ask` is refused.
+#[cfg(feature = "cells")]
+pub fn set_aside_within(ask: impl FnOnce() -> bool) -> bool {
+    let (aside, outer) = (&ASIDE[cpu::index()], &OUTER[cpu::index()]);
+    let held = aside.swap(0, Ordering::Relaxed);
+    let given = ask();
+    match given {
+        true => outer.store(held, Ordering::Relaxed),
+        false => aside.store(held, Ordering::Relaxed),
+    }
+    given
+}
+
+/// [`release_aside`] of what [`set_aside_within`] gave.
+#[cfg(feature = "cells")]
+pub fn release_within() {
+    release_aside();
+    let held = OUTER[cpu::index()].swap(0, Ordering::Relaxed);
+    ASIDE[cpu::index()].store(held, Ordering::Relaxed);
+}
+
 /// The kernel heap took `count` frames: those set aside for the copy this
 /// CPU is making are no longer counted twice, taken and set aside. Called
 /// with the allocator's lock held, or once they are taken: until then

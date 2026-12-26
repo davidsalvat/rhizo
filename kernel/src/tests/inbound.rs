@@ -29,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(bytes_wait_only_while_a_cell_is_ready),
     ktest_case!(a_cell_with_a_cpu_of_its_own_does_not_hold_bytes),
     ktest_case!(a_cell_woken_by_a_pass_has_its_time),
+    ktest_case!(a_cell_whose_sleep_ended_has_its_time),
     ktest_case!(cells_run_five_times_as_long_as_bytes_arrive),
     ktest_case!(only_bytes_wait_for_the_cells),
 ];
@@ -682,6 +683,32 @@ fn a_cell_woken_by_a_pass_has_its_time() {
         true
     });
     finish(host, inbound);
+}
+
+/// The only cell sleeps, and its sleep ends while bytes move and no CPU
+/// takes a cell: they wait until it had its time.
+fn a_cell_whose_sleep_ended_has_its_time() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "sleeper", &[b"500"]);
+    step_until(&mut host, "a cell that sleeps", |h| !h.wants_cpu());
+    let mut pace = Pace::new();
+    pace.moved(3_600_000_000_000);
+    host.run_paced(&mut pace, |_, moves| {
+        assert!(moves, "no cell is ready");
+        true
+    });
+    let end = now_ns() + 500_000_000;
+    while now_ns() < end {
+        core::hint::spin_loop();
+    }
+    // Later another CPU may run it, and none is ready for this one.
+    let mut first = true;
+    host.run_paced(&mut pace, |h, moves| {
+        assert!(!(first && moves), "its sleep ended");
+        first = false;
+        h.has_finished()
+    });
+    assert_eq!(ended(&host, cell).1, "slept ok\n");
 }
 
 /// A frame of the host with `len` bytes for a connection.
