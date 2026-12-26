@@ -24,7 +24,7 @@ pub(super) struct Gang {
     /// (`Host::with_live`, checked in [`leave_gang`]).
     counted: bool,
     /// [`Live::clean`], read as CPUs enter the cell's code.
-    clean: AtomicU32,
+    pub(super) clean: AtomicU32,
     /// The cell ended: the CPUs running its threads leave (design D6).
     ending: AtomicBool,
     /// The cell has signal state: a CPU looks for signals its thread can

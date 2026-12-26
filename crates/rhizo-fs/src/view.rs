@@ -866,7 +866,7 @@ impl Tables {
     ) -> Result<Option<usize>> {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
-            match t.write_cost(fd, at) {
+            match t.write_cost(fd, at).0 {
                 0 => {}
                 _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
                 more => Volume::room(t, limit, more)?,
@@ -934,14 +934,14 @@ impl Tables {
         })
     }
 
-    /// Bytes the volumes this cell owns hold.
-    pub(crate) fn owned_volumes(&self) -> u64 {
+    /// The sum of `of` over the volumes this cell owns.
+    pub(crate) fn owned_volumes(&self, of: impl Fn(&Tables) -> u64) -> u64 {
         self.views().map_or(0, |v| {
             v.mounts
                 .iter()
                 .flatten()
                 .filter_map(|m| m.live.as_ref().filter(|l| l.owner))
-                .map(|l| l.volume.charged())
+                .map(|l| l.volume.with(|t| of(t)))
                 .sum()
         })
     }

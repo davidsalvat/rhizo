@@ -420,6 +420,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
     RunOptions {
         stop_at_ready: false,
         timeout: BOOT_TIMEOUT,
+        limit: None,
         echo: false,
         accel,
         gdb: false,
@@ -4487,10 +4488,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     &["tools", "none", "mem 8M, 2 sockets, 0 cells"],
                 )
                 && row(&out, &search, 2, &["search", "none", "mem 8M"])
-                && row(&out, &other, 0, &["idle"]),
+                && row(
+                    &out,
+                    &other,
+                    0,
+                    &["idle", "mem up to 75% of free (default)"],
+                ),
             "`rhizo ps --tree` shows both helpers indented under the agent with their egress \
-             and limits",
-            "the agent's row, then `tools` and `search` two spaces in",
+             and limits, and what a cell without a memory limit may take",
+            "the agent's row, then `tools` and `search` two spaces in, and `(default)`",
         )?;
         let refused_with = |words: &[&str], why: &str| -> Result {
             let (succeeded, out) = rhizo_run(words)?;
@@ -6348,7 +6354,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     // `contain-speculation`, design D7), with the clearing of buffers
     // forced (design D5): where the CPU hides it, the kernel clears and
     // `rhizo up` no longer warns of it; elsewhere nothing changes.
-    let cleared = up_with(&["--pin", "--clear-buffers"])?;
+    // And no rule for cells without a memory limit (change
+    // `finite-default-limits`): said, recorded and not shown on their rows.
+    let cleared = up_with(&["--pin", "--clear-buffers", "--unlimited"])?;
+    ok(&["run", "idle", "--detach"])?;
+    must(
+        cleared.contains("--unlimited: one cell without `--mem` can take all the memory")
+            && ok(&["audit", "tail"])?.contains("host unlimited")
+            && !ok(&["ps", "--tree"])?.contains("(default)"),
+        "`rhizo up --unlimited` says what it means and records it",
+        "its warning, a `host unlimited` record, no `(default)` in `rhizo ps --tree`",
+    )?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !cleared.contains("--clear-buffers")
@@ -6900,9 +6916,8 @@ fn failing_loads(
     if during == cells {
         return Err("a load killed at its import had no cell".into());
     }
-    // Its limit is set aside, and what is free says so: other cells, and a
-    // second load, have a quarter of what was free.
-    if (left - before / 4.0).abs() > 8.0 {
+    // Nothing is set aside for it: what it has not taken is free for others.
+    if left < before / 2.0 {
         return Err(format!(
             "a load leaves {left} MiB of the {before} that were free"
         ));
@@ -6915,6 +6930,109 @@ fn failing_loads(
         thread::sleep(Duration::from_millis(200));
     }
     let _ = std::fs::remove_file(&*path);
+    big_cells(files, (rhizo, state), ok)
+}
+
+/// Cells without a memory limit that hold much of it (change
+/// `finite-default-limits`): one goes on through the load of module `odd`
+/// although it holds more than three quarters of what was free, and one
+/// loaded from a file with more than the rule allows keeps all it held and
+/// gets no more.
+fn big_cells(
+    files: &Path,
+    (rhizo, state): (&Path, &Path),
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let free = || -> Result<u64> {
+        let out = ok(&["stats"])?;
+        let free = out
+            .split_once("memory: ")
+            .and_then(|(_, r)| r.split('.').next()?.parse().ok());
+        free.ok_or_else(|| format!("`rhizo stats` said:\n{out}"))
+    };
+    let python = |name: &str, source: &str| -> Result<String> {
+        let (path, file) = (
+            format!("/app/{name}.py"),
+            format!("/app/{name}.py={source}"),
+        );
+        let run = ["run", "python", "--detach", "--file", &file, "--", &path];
+        Ok(cell_in(&ok(&run)?)?.to_string())
+    };
+    let most = free()? * 6 / 10;
+    let big = python(
+        "big",
+        &format!(
+            "import time\nheld = b'x' * ({most} << 20)\nn = 0\nwhile True:\n    \
+             new = b'x' * (1 << 20)\n    n += 1\n    print('tick', n, flush=True)\n    \
+             time.sleep(0.05)\n"
+        ),
+    )?;
+    let log = std::cell::RefCell::new(String::new());
+    let mut output = Chat::start(rhizo, state, &["attach", &big], &log)?;
+    output.until("tick")?;
+    let left = free()?;
+    if most <= left / 4 * 3 {
+        return Err(format!(
+            "a cell of {most} MiB leaves {left}: too much to show anything"
+        ));
+    }
+    let odd = files.join("odd-1.0.rzmod");
+    ok(&["module", "load", &odd.to_string_lossy(), "--unsigned"])?;
+    while output.lines.try_recv().is_ok() {}
+    output
+        .until("tick")
+        .map_err(|e| format!("a big cell stopped at a load: {e}"))?;
+    drop(output);
+    left_behind(&big, "running", ok)?;
+    ok(&["module", "unload", "odd@1.0"])?;
+
+    const HELD: u64 = 24;
+    let kept = python(
+        "kept",
+        &format!(
+            "import time\nheld = b'x' * ({HELD} << 20)\nprint('ready', flush=True)\n\
+             while not any(open('/run/rhizo/generation', 'rb').read()): time.sleep(0.05)\n\
+             print('whole', held.count(b'x') == len(held), flush=True)\n\
+             try:\n    new = b'y' * (1 << 20)\n    print('got more', flush=True)\n\
+             except MemoryError: print('refused more', flush=True)\n\
+             while True: time.sleep(1)\n"
+        ),
+    )?;
+    let mut output = Chat::start(rhizo, state, &["attach", &kept], &log)?;
+    output.until("ready")?;
+    drop(output);
+    ok(&["suspend", &kept])?;
+    let file = files.join("kept.rhz");
+    let path = file.to_string_lossy();
+    ok(&["save", &kept, &path])?;
+    ok(&["kill", &kept])?;
+    let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len() >> 20;
+    // Room for the file's pages and the cell's own copy of what it held, little
+    // more: its executable is the one the VM has loaded already.
+    let own = format!("{}M", free()? - (size + HELD + 2));
+    let other = cell_in(&ok(&["run", "idle", "--detach", "--mem", &own])?)?.to_string();
+    let out = ok(&["load", &path])?;
+    let loaded = out
+        .split_once(" as suspended cell ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .ok_or_else(|| format!("`rhizo load` said:\n{out}"))?;
+    ok(&["resume", loaded])?;
+    let mut output = Chat::start(rhizo, state, &["attach", loaded], &log)?;
+    output
+        .until("whole True")
+        .and_then(|_| output.until("refused more"))
+        .map_err(|e| format!("a cell loaded with more than the rule allows: {e}"))?;
+    drop(output);
+    let left = free()?;
+    if left < 1 || 3 * left >= HELD {
+        return Err(format!(
+            "{left} MiB free beside a loaded cell of {HELD}: the rule, and no more, refuses it 1"
+        ));
+    }
+    for cell in [loaded, &other] {
+        ok(&["kill", cell])?;
+    }
+    let _ = std::fs::remove_file(&file);
     Ok(())
 }
 

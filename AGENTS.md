@@ -139,9 +139,11 @@ The feedback loop, fastest first:
   docs only (`docs/`, `openspec/`, `.agents/`, `*.md`, images) runs the
   `docs` job (specs, changed changes, Markdown links, images when they
   change); `cli/` alone adds the quick checks and the control plane;
-  anything else runs everything at once, the AArch64 tests on two
-  runners (`ci --part`); a failing quick job (`cargo xtask check`)
-  cancels the run. Pull requests are gated on instruction
+  anything else runs everything at once, the tests of each
+  architecture on two runners (`ci --part`); a failing quick job (`cargo xtask check`)
+  cancels the run. A draft code pull request runs only the quick checks; a
+  `train-*` branch, which joins reviewed ones, runs everything, as main does
+  every night. Pull requests are gated on instruction
   counts (`-icount`) only; timing benchmarks run on main and nightly
   (`bench.yml`) and open an issue when their gate fails. `ci-ok` is the
   check that sums up a run. A job that fails and then passes on a re-run
@@ -161,8 +163,27 @@ Several agents work at once; these rules keep merges cheap.
   `docs/security.md`. Check open pull requests before starting on one.
   `kernel/src/cell/` and `kernel/src/tests/` hold one concern or test area
   per file: a new in-kernel test touches only its area's file.
-- **Small stacked pull requests**, each a reviewable step, rather than one
-  large one.
+- **One lane, one agent.** Open tasks are grouped by the files they touch
+  (scheduler, memory, processes, control plane...), not by change; an agent
+  does the tasks of its lane in order. Tasks that touch the same files go in
+  one pull request when it stays reviewable (some 600 changed lines without
+  tests); a design with no open question goes with its first code.
+- **Finish before starting.** At most six code pull requests are open. An
+  agent whose work cannot merge yet stops, with its work committed. A
+  finding that is no security hole nor a way to stop the kernel becomes an
+  issue, not work.
+- **Push once.** A pull request stays a draft and is pushed when it is
+  finished and checked locally (`cargo xtask check`, the in-kernel tests it
+  touches, its counts). A draft runs the quick checks only.
+- **Tested joined.** The coordinator joins the reviewed pull requests on
+  main in a branch `train-<name>` with a draft pull request of its own, which
+  runs every job once, and merges each when it is green and main then has
+  exactly the tree that was tested. A train that fails drops the pull
+  request at fault and runs again. A risky kernel change goes in a train of
+  its own.
+- **Measured weekly.** The share of runner minutes in cancelled and failed
+  runs stays under 20% (45% on 26 December 2026); above it, the cause is
+  fixed before new work starts.
 - **Merge main only when GitHub reports a conflict**, not to keep a branch
   fresh: every merge restarts CI.
 - **The coordinator merges in order** and re-runs CI only for pull requests
@@ -180,7 +201,7 @@ Several agents work at once; these rules keep merges cheap.
 | `crates/rhizo-hal` | Hardware interfaces (traits: console, memory, TLB, device registers, network link, entropy, accelerator link), bounds without a branch for numbers a cell chooses (`index`), and host test doubles (an accelerator engine among them) | — |
 | `crates/rhizo-core` | Boot reports, boot options, device-tree reader, ACPI MADT and MCFG reader, CPU selection, the spinlock behind kernel globals, exception reports (both architectures) and the Linux signals faults raise, the cycle counter's calibration against a reference read between two of its own reads (`clock`), ChaCha20 random generator, in-kernel test runner, the reader of the CPython agent's turns | `rhizo-hal` |
 | `crates/rhizo-mm` | PVH memory map, frame allocator (with the 2 MiB blocks touched since they were reported to the host), page tables (`EntryFormat`: `X86_64`, `Aarch64`), copy-on-write that shares page tables (`cow`: `Frames` with reference counts, fork, copies with own tables, write resolution, parking a user half into a list of its entries and back), kernel heap (gives pages of free blocks back), the idle loop's periods of free-block reports (`quiet`) | `rhizo-hal` |
-| `crates/rhizo-cell` | Cells as plain data (their threads: registers, identifiers, futex, sleep and descriptor waits), ELF loader and initial stack (static executables loaded once, started many; executables and interpreters mapped from file pages), which executables stay loaded, user-memory access, cell address spaces (anonymous mappings, mappings of given frames, teardown), quotas per cell (memory, CPU time, descriptors, sockets) and their metering, kernel memory included, with the reserve of memory limits left unused (`quota`), signal state (actions, pending sets, the real-time queue, each thread's mask and alternate stack, the bounded table of notices between cells and the bounded set of signals held for suspended cells, `signals`), fixed-size records read a word at a time on every alignment (`words`), CPU profiles: the feature words a cell may see, the instruction-set tables and baselines of both architectures, the `CPUID` answer (`cpu`) | `rhizo-hal`, `rhizo-mm` |
+| `crates/rhizo-cell` | Cells as plain data (their threads: registers, identifiers, futex, sleep and descriptor waits), ELF loader and initial stack (static executables loaded once, started many; executables and interpreters mapped from file pages), which executables stay loaded, the records of a crew's processes (`procs`: parents, groups, sessions, ends until they are waited for), user-memory access, cell address spaces (anonymous mappings, mappings of given frames, teardown), quotas per cell (memory, CPU time, descriptors, sockets) and their metering, kernel memory included, with the reserve of memory limits left unused (`quota`), signal state (actions, pending sets, the real-time queue, each thread's mask and alternate stack, the bounded table of notices between cells and the bounded set of signals held for suspended cells, `signals`), fixed-size records read a word at a time on every alignment (`words`), CPU profiles: the feature words a cell may see, the instruction-set tables and baselines of both architectures, the `CPUID` answer (`cpu`) | `rhizo-hal`, `rhizo-mm` |
 | `crates/rhizo-fs` | A cell's in-memory file system: tree, file blocks shared copy-on-write between forks, the memory asked for before a fork copies the rest it shares (`copies.rs`), views of another cell's subtree (snapshot copies, and volumes shared behind a lock the kernel gives), descriptors, pipes, event counters, `epoll` instances, cell handles' entries opened with `O_PATH`, socket descriptors and Unix socket names, the read-only `/run/rhizo` directory the kernel keeps (`chan/`, `cell/`, `accel/`, `inbox`, `kernel`, `approvals`, `generation`), snapshot views and live views' volumes (`view.rs`), what the tables hold counted for the memory quota, encoding for snapshots; volumes on a disk (change `add-volumes`): the store's format with its checked decoding (`store/format.rs`), their file blocks in a cache of fixed size (`store/cache.rs`), commits and the requests they need (`store/commit.rs`), the last one written again before the first after an attach (`store/again.rs`), making, removing and attaching them (`store/attach.rs`) | `rhizo-hal` |
 | `crates/rhizo-net` | The kernel's sockets: a loopback network per cell (TCP, UDP and Unix names keyed by network), Unix stream sockets, channel endpoints (`rhizo-cap`'s channels) as sequenced-packet sockets, each cell's inbox and the endpoints the kernel holds for a cell's observers, input, requests (its kernel endpoint) and accelerator sessions, the room of channels that ended, `smoltcp` (0BSD) on the network card for other addresses, readiness, options, change counter for waiting cells, egress policies and the host's deny floor checked on the card, network budgets on the card (token buckets per owner and connections open, `budget.rs`), card ports chosen at random and shown to no cell, fork and snapshot records; a host fuzzer of frames from the network (`hostile.rs`) | `rhizo-hal`, `rhizo-cap` |
 | `crates/rhizo-virtio` | virtio-mmio (version 2) and modern virtio-pci transports (PCI functions, BARs, capabilities), split virtqueues, the network device, the socket device with one vsock stream (`vsock`: credit, resets, the gate that admits a connection by its secret), a balloon that only takes reports of free memory (`balloon`) and a disk whose requests are started and polled without a wait (`blk`), through `rhizo-hal` registers and memory | `rhizo-hal` |

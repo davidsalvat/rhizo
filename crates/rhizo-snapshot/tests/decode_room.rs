@@ -274,7 +274,7 @@ fn a_cell_at_its_bounds_is_read() {
     snapshot.set_tree(&spec);
     let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
     assert_eq!(read.handles(), handles);
-    assert_eq!(read.signal_state(0).map(|s| s.signals), state);
+    assert_eq!(Some(read.signal_state(0).signals), state);
     // The same sockets, none of them parked for a cell made from bytes.
     let mut unparked = sockets;
     unparked.iter_mut().for_each(|r| r.parked = None);
@@ -318,10 +318,42 @@ fn a_signal_is_not_recorded_without_memory() {
     assert!((most - start) as u64 <= held.post_room(1));
 }
 
-/// A cell whose waiting calls cannot be marked is not restored; the room
-/// said holds the marks.
+/// Longer files and handles go into a snapshot, which holds its pages, in
+/// exactly the bytes they add; without memory for them it stays as it was.
+/// Going back to shorter ones asks for none.
 #[test]
-fn signals_are_not_restored_without_memory_for_the_marks() {
+fn files_and_handles_are_not_recorded_without_memory() {
+    let mut files = Fs::new();
+    files.write_file(b"/big", &[7; 64 << 10]).unwrap();
+    let handles = Handles {
+        messages: vec![(0, vec![7; 64 << 10])],
+        ..Handles::default()
+    };
+    type Set<'a> = &'a dyn Fn(&mut Snapshot, bool) -> bool;
+    let (no_files, no_handles) = (Fs::new(), Handles::default());
+    let set_files = |s: &mut Snapshot, long| s.set_files(if long { &files } else { &no_files });
+    let set_handles =
+        |s: &mut Snapshot, long| s.set_handles(if long { &handles } else { &no_handles });
+    for set in [&set_files as Set, &set_handles] {
+        let (mut held, mem) = snapshot(&no_files, &[], &no_handles);
+        let short = held.export(&mem, crc32c);
+        assert!(!refusing(4096..usize::MAX, || set(&mut held, true)));
+        assert_eq!(held.export(&mem, crc32c), short, "as it was");
+        let start = HELD.get().0;
+        assert!(set(&mut held, true));
+        let grown = HELD.get().0 - start;
+        let long = held.export(&mem, crc32c);
+        assert!(long.len() > short.len() + (64 << 10));
+        assert!(grown <= (long.len() - short.len()) as i64, "{grown}");
+        assert!(refusing(1024..usize::MAX, || set(&mut held, false)));
+        assert_eq!(held.export(&mem, crc32c), short, "back");
+    }
+}
+
+/// The threads whose calls are made again add nothing to the state restored,
+/// which fits in the room said.
+#[test]
+fn signals_restored_take_the_room_said() {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(64));
     let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
     let mut cell = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
@@ -348,13 +380,10 @@ fn signals_are_not_restored_without_memory_for_the_marks() {
         |_, _| unreachable!("nothing shared"),
         false,
     );
-    // Of the size of the marks, not of the thread table, which is larger.
-    assert_eq!(refusing(4096..20_000, || taken.signal_state(0)), None);
     let start = HELD.get().0;
     HELD.set((start, start));
-    let back = taken.signal_state(0).expect("memory");
+    let back = taken.signal_state(0);
     let took = (HELD.get().1 - start) as u64;
     assert!(took <= taken.signals_room(), "{took} bytes");
-    assert_eq!(back.signals.threads.len(), 100, "each marked");
-    assert_eq!(back.marks, 99 * Signals::THREAD_BYTES, "all but one new");
+    assert_eq!(Some(back.signals), cell.signals);
 }
