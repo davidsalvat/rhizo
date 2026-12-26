@@ -976,6 +976,32 @@ pub(super) fn signals() -> [u64; 2] {
     [robust(&mut raise), robust(&mut rtt)]
 }
 
+/// Robust figure of an `execve` (design D14 of `add-cell-processes`): a
+/// static glibc program that starts itself again in its own place, from its
+/// file, until it does it again, over 100.
+pub(super) fn execs() -> u64 {
+    let mut host = Host::new();
+    let image = test_image("replace");
+    let mut run = |times: &[u8]| {
+        host.finished.clear();
+        let mut files = Fs::new();
+        files.put_file(b"/replace", image).expect("file");
+        let argv: &[&[u8]] = &[b"/replace", b"again", times];
+        let t0 = bench_clock();
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        let id = id.expect("spawn");
+        host.run(|h| h.finished(id).is_some());
+        let took = bench_ns(bench_clock() - t0).unwrap_or(0);
+        let ended = host.finished(id).map(|f| f.ending);
+        assert_eq!(ended, Some(Ending::Exit(7)));
+        took
+    };
+    let mut samples: Vec<u64> = (0..3 * ROUNDS)
+        .map(|_| run(b"101").saturating_sub(run(b"1")) / 100)
+        .collect();
+    robust(&mut samples)
+}
+
 /// The time from `sig`, sent to the first of `cells` once all wait, to the
 /// end of all.
 fn signalled(host: &mut Host, cells: &[u32], sig: u8) -> u64 {

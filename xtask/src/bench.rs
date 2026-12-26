@@ -881,6 +881,7 @@ fn measure_cells(
         let (mut dyn_run, mut dyn_template) = (Vec::new(), Vec::new());
         let (mut thread_create, mut futex_wake) = (Vec::new(), Vec::new());
         let (mut raise, mut signal_rtt, mut alarm_late) = (Vec::new(), Vec::new(), Vec::new());
+        let mut exec = Vec::new();
         let mut syscall = Vec::new();
         let mut switch_fp = Vec::new();
         let mut same_pointer = Vec::new();
@@ -1074,6 +1075,7 @@ fn measure_cells(
                         (&mut raise, "rhizo-signal", "raise_ns"),
                         (&mut signal_rtt, "rhizo-signal", "rtt_ns"),
                         (&mut alarm_late, "rhizo-alarm", "late_ns"),
+                        (&mut exec, "rhizo-proc", "exec_ns"),
                     ] {
                         figures.extend(field(line, key).map(|ns| ns as f64 / 1000.0));
                     }
@@ -1289,6 +1291,7 @@ fn measure_cells(
             ("signal.raise_us", "us", &mut raise),
             ("signal.rtt_us", "us", &mut signal_rtt),
             ("signal.alarm_late_us", "us", &mut alarm_late),
+            ("proc.exec_us", "us", &mut exec),
             ("cell.parallel_us", "us", &mut parallel),
             ("cell.parallel_sets_us", "us", &mut parallel_sets),
             ("sched.due_together_us", "us", &mut due_together),

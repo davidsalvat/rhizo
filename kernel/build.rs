@@ -120,7 +120,7 @@ fn embed_cells() {
                 if TEST_ONLY.contains(&name.as_str())
                     && !ktest
                     && !(control && name == "peers")
-                    && !(bench && name == "signals") =>
+                    && !(bench && matches!(name.as_str(), "replace" | "signals")) =>
             {
                 Vec::new()
             }
