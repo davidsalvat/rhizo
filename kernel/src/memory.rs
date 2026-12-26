@@ -502,6 +502,25 @@ pub fn alloc_unlimited(count: usize, holds: u64) -> Option<u64> {
     .flatten()
 }
 
+/// A frame for a part of a copy-on-write group (design D4 of
+/// `cow-groups`), for a cell without a memory limit that then holds
+/// `holds` (0 for others): only while it leaves free memory above the
+/// parking watermark, as [`alloc_unlimited`] then allows. Nobody needs the
+/// part, so it never drops images nor waits for a report, and never takes
+/// from the reserve.
+#[cfg(feature = "cells")]
+#[inline(always)]
+pub fn alloc_spare(holds: u64) -> Option<u64> {
+    with_frames(|f| {
+        let above = (f.free_frames() as u64).checked_sub(kept_frames(f) + WATERMARK);
+        if !leaves_plenty(f, 1) && !above.is_some_and(|a| a > 0 && leaves_enough(f, 1, holds)) {
+            return None;
+        }
+        f.alloc()
+    })
+    .flatten()
+}
+
 /// Allocates `count` contiguous frames set aside for a reserved cell
 /// (design D4 of `add-cell-hierarchy`), which leave `aside` under the same
 /// lock, so that no other CPU sees them free (design D5 of

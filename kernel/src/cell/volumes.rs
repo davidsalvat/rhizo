@@ -87,9 +87,10 @@ pub struct Binds<'a> {
     pub volume_refused: Option<(Vec<u8>, VolumeError)>,
     /// The names of the volumes that changed after the commit recorded.
     pub newer: Vec<Vec<u8>>,
-    /// The numbers the members of the bundle being loaded had: signals keep
-    /// these senders (design D11 of `add-signals`).
-    pub members: Vec<u32>,
+    /// The cell is a member of a bundle: the senders of its signals keep the
+    /// numbers they had until all members have theirs (design D11 of
+    /// `add-signals`).
+    pub bundle: bool,
 }
 
 /// Frames set aside for a volume, less those it holds by now, until this is
@@ -1177,11 +1178,16 @@ pub fn hold_volume_sends(hold: bool) {
 /// Whether a commit of attached volume `name` is under way (tests).
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volume_commits(name: &[u8]) -> bool {
-    let volume = STORE.with(|s| {
+    attached_volume(name).is_committing()
+}
+
+/// Attached volume `name` (tests and benchmarks).
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub(super) fn attached_volume(name: &[u8]) -> Volume {
+    STORE.with(|s| {
         let a = s.attached.iter().find(|a| a.name == name);
         a.expect("attached").volume.clone()
-    });
-    volume.is_committing()
+    })
 }
 
 /// The number of attached volume `name` (tests).

@@ -1193,7 +1193,7 @@ impl Tables {
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
         tree.fd_limit = usize::MAX;
-        tree.free = Some(Box::default());
+        tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
         for &ino in &moved {
