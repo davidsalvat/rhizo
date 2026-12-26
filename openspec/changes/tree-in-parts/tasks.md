@@ -6,8 +6,8 @@ main (design D8); `sched.rs` is a hotspot.
 ## 1. The tree (`rhizo-cap`)
 
 - [x] 1.0 Measure on main, at 65,000 cells: the cascade of a cell's end, the promotion of 1,024 single-cell children (`CHILDREN_MAX`), of 64 children of 1,015 cells each and of one child with 65,023 below, and the suspend of the largest cell (1 GiB VM) (Context, D6); the removal of stopped cells from the sleepers' list, measured on the host (D3: 12.0 µs a take in random order, so the walk gets a stopped table); verify the figures are in the design before 1.1
-- [ ] 1.1 The seal, the closing mark and `pending` (one flags byte with `module` and `moduled`, `Node` still 64 bytes), `Tree::closing_top` and `Error::Closing`: children, modules, copies, moves, limits, egress and CPU sets refused under a closing top (D1); verify `cargo test -p rhizo-cap closing`
-- [ ] 1.2 Dead nodes: an end under a closing top keeps the node, keeps its charges, and leaves its children's policies to the walk (D1); verify `cargo test -p rhizo-cap closing_end`
+- [x] 1.1 The seal, the closing mark and `pending` (one flags byte with `module` and `moduled`, `Node` still 64 bytes), `Tree::closing_top` and `Error::Closing`: children, modules, copies, moves, limits, egress and CPU sets refused under a closing top (D1); verify `cargo test -p rhizo-cap closing`
+- [x] 1.2 Dead nodes: an end under a closing top keeps the node, keeps its charges, and leaves its children's policies to the walk (D1); verify `cargo test -p rhizo-cap closing_end`
 - [ ] 1.3 The post-order cursor for kill, suspend and end walks, promotion on the way down, and a dead node's children's policies in a suspend (D2); a property test that a walk visits every node of a random subtree once, children first, whatever nodes die meanwhile; verify `cargo test -p rhizo-cap walk`
 
 ## 2. Stopping cells (kernel)
