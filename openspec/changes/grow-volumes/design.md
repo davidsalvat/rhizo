@@ -1,0 +1,194 @@
+# Design
+
+## Context
+
+From `add-volumes`, as built:
+
+- Each volume has one contiguous region: two header blocks, two logs, the
+  data. The table's entry says where it starts and its `Shape`: blocks its
+  files may span, files, cache.
+- **The shape decides both the limits and the layout.** A log is twice the
+  largest tree of that shape, and the data comes after the logs. So a larger
+  shape would move the second log and all the data.
+- The data area is the size plus the cache, so overwriting never fails for
+  space (D4 there).
+- Memory is set aside at attach by the shape: 9 bytes a block, two bitmaps,
+  512 bytes a file, the cache.
+- The table is replaced whole and atomically: entries, flush, header, flush.
+
+## D1. The layout is made for the largest size, the limits are apart
+
+The entry gets a **room** beside its shape: the most blocks and files the
+volume can ever have, fixed when it is made. The cache stays fixed too, as
+the data area includes it.
+
+| Decided by the room (and the cache) | Decided by the shape, which can grow |
+|---|---|
+| Where the logs and the data are, and the region's size | Blocks the files may span |
+| | How much of the data area is used: size plus cache |
+| | How much of each log is used, and read at an attach |
+| | Files, and the memory set aside |
+
+So a volume that grows **moves nothing**: it may use more of areas that are
+there already.
+
+- **What is not used costs nothing on the host.** The kernel writes no block
+  past what the shape allows, so the store's file never takes more for a
+  volume than its shape says: two logs, its size and its cache.
+- **An attach reads the log of the shape**, not of the room, so room to grow
+  does not make attaches slower.
+- The room for files is the most a volume can have (32,768) unless the store
+  gets a larger limit. It costs about 37 MiB of the store's addresses for the
+  two logs, and saves an option.
+- The room for blocks costs its own addresses, and 1.7% more for the logs.
+
+Whatever compares regions uses the room: the checks of a table (overlaps, the
+end of the disk) and the search for a hole at `create`. If one of them used the
+shape, two volumes could overlap. A shape larger than its room is refused.
+
+**Alternatives:**
+
+- **Several pieces of the store for one volume**, a new one each time it
+  grows. There would be no largest size to choose. Rejected: every place on
+  disk would go through a list of pieces, the logs still could not grow, and
+  freed pieces would fragment the store.
+- **Move to a larger region**, copying. Rejected: it needs room for both,
+  stops the volume while it copies, and can be cut half way. A cell can do the
+  same with two volumes today.
+- **One pool for all volumes, with a limit each.** Rejected in `add-volumes`
+  D1: how full it is would be a channel between domains.
+
+## D2. How much room a volume gets
+
+`--max-size` at `create`. Unless given, **four times the size**, or the largest
+room that fits if the store has no hole for that, but never less than the
+size. The reply and `rhizo volume ls` say what it got. If `--max-size` was given
+and does not fit, the volume is refused.
+
+A volume at its largest cannot grow; the error says so and names that size.
+
+**The store must be able to grow too**, or its first size would be the limit
+of everything in it. `rhizo up --store-size` larger than the existing file
+makes it longer, under the lock that keeps other VMs away and before the VMM
+starts. A smaller size is refused, as today. The kernel reads the disk's size
+at boot and needs no change.
+
+## D3. Growing a volume that cells use
+
+One more of the jobs on the store, of which the kernel does one at a time. So
+a volume that is being attached is never grown meanwhile. In this order:
+
+1. **Checks:** no less than now in both, within the room, not failed.
+2. **Memory:** if attached, sets aside what the new shape needs more, by the
+   check every attach passes (all volumes at most a quarter of the memory
+   cells share). The old bitmaps count beside the new ones until step 3 is
+   over. Refused for memory, it says what it needs and what is left.
+3. **Both bitmaps get longer**, from that memory, under the volume's lock.
+   The search for a free place reads them up to the new shape's end, so they
+   come before the shape.
+4. **The table** with the new shape is written and flushed.
+5. **Only then the shape of the attached volume grows.** Nothing past the old
+   limits can be on disk before the table on disk allows it.
+
+A refusal in steps 1 to 3 gives back what was taken, and the volume goes on
+as it was. Its cells run all the time; they wait for its lock in step 3 only.
+From 1 to 10 GiB that copies two bitmaps of 32 KiB into two of 320 KiB. The
+time is to be measured (D7).
+
+**A power loss** before the header of step 4 is on disk leaves the old limits,
+after it the new ones. Both are right for what the volume holds: all of it is
+within the old limits, which the new ones include.
+
+**If the write of step 4 fails**, nobody knows which of the two tables the disk
+has. It counts as any failed write of the table does today: the growth is
+answered as failed, the attached volume keeps its old limits, and at the next
+start it has one of the two sizes.
+
+**The log in use gets longer in the middle of its generation.** A record may
+then go past the old end. This volume never wrote there, so what is there is
+zeros or a removed volume's blocks, which carry another identity: they do not
+count, as behind the end of any log today. A commit begun before step 5 stays
+within the old end.
+
+A volume that is not attached needs steps 1 and 4 only. One that failed is
+refused until it is attached again: its last commit is in doubt, and nothing
+should be added to that.
+
+**What cells see.** A write that had failed with `ENOSPC` works when it is made
+again; nobody is woken, as no call waits for room. Suspended cells and saved
+ones name a volume by its identity and commit, not by its size, so they load
+as before.
+
+## D4. Who may grow a volume, and the host's disk
+
+**Only the host.** There is no call for it in a cell. A client of a scoped
+socket is refused and the refusal is audited, as for the other volume
+requests. The room was the volume's own from the start, so growing shows
+nothing to other domains. The memory it takes leaves less for other volumes,
+which the host alone is told, as at an attach today.
+
+**The host's disk is not promised.** The store is sparse, so its volumes may
+together hold more than the host has free. When the host is full, a write of
+the store fails, and the volume it belonged to fails with `EIO` until it is
+attached again; what was acknowledged stays. That is so today. New: `rhizo up`,
+`volume create` and `volume grow` **compare** the most all volumes may take by
+their shapes with what the store's file takes already plus what its file
+system has free, and warn if it is more. A warning, not a refusal: people
+often mean to promise more than there is.
+
+Alternative: take the host's blocks at once (`fallocate`). Rejected as the
+default: a store of 16 GiB would take 16 GiB. It can be an option when
+somebody asks for it.
+
+## D5. The table
+
+The entry gets the room's blocks and files, 8 bytes. 32 entries of 108 bytes
+still fit one block (3,456 bytes, seven sectors, as `add-volumes` D2 says).
+
+**This goes into version 1, before #834 lands.** Until then nobody can make a
+store that lasts, so there is no older table to read. The volumes agent, who
+owns the store, prefers this and would write it: at first `create` gives room
+equal to the shape, and `decode` checks that the room is no smaller.
+
+If it comes later, it is version 2, and a table of version 1 reads as room
+equal to shape: those volumes work and cannot grow. The version is shared with
+the header slots of the volumes, so it would have to be split first.
+
+## D6. Not smaller
+
+Places are taken all over the data area, so a smaller volume would need its
+files' blocks moved down, and a commit known to be under the new end before
+the table says so. Nobody has asked for it. What it would give back is the
+host's disk, and a store that returns freed blocks (discard) does that without
+moving anything. That is the better change if the need comes.
+
+## D7. Cost
+
+- No gated count should move: the limits are read from the same fields, and
+  the layout is computed where it is today.
+- New: `volume.grow_ms`, from 1 to 10 GiB while attached, and in the same run
+  the longest hold of the volume's lock (step 3). Past 100 us, the bitmaps are
+  kept in pieces. Reported, not gated.
+
+## Hostile inputs
+
+- **A forged table:** a shape over its room, a room whose region passes the
+  disk's end or overlaps another. Refused whole, as today; the fuzzer covers
+  both.
+- **A forged log** that names a block or a file within the room but past the
+  shape: refused, as the checks use the shape.
+- **A host client that grows without pause:** one job at a time, and one that
+  changes nothing writes nothing.
+
+## Checked with
+
+The agent of `add-volumes` read this idea against the store's code (scan of a
+log, commits, the repeated last commit) and found nothing that breaks. Read,
+not tested.
+
+## Decisions for the coordinator
+
+1. Whether the room goes into version 1 now, as a small change before #834
+   (D5).
+2. The default room, four times the size (D2).
+3. The control protocol version for the new request.
