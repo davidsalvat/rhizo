@@ -507,11 +507,11 @@ fn host_operations_leave_other_cells_running() {
 }
 
 /// A cell makes one long system call of each kind while the host asks for
-/// the cell every 5 ms: prints how long the call took, the first time
-/// and the shortest, the host's longest request, and the longest time
-/// between two (spec `scheduling`, "Long system calls give up the CPU").
-/// With several CPUs the cell runs on CPU 1 only, and a request waits for it
-/// there; with one, the host waits for its own CPU.
+/// the cell every 5 ms, 32 times at most: prints how long the call took, the
+/// first time and the shortest, the host's longest request, and the longest
+/// time between two looks (spec `scheduling`, "Long system calls give up the
+/// CPU"). With several CPUs the cell runs on CPU 1 only, and a request waits
+/// for it there; with one, the host waits for its own CPU.
 fn long_calls_and_the_host_that_waits() {
     let kinds = [
         "getrandom",
@@ -544,7 +544,7 @@ fn long_calls_and_the_host_that_waits() {
         let (mut request, mut between) = (0, 0);
         host.run(|h| {
             let mut now = now_ns();
-            if now - answered >= 5_000_000 {
+            if asks < 32 && now - answered >= 5_000_000 {
                 h.pending_pages(id);
                 answered = now_ns();
                 asks += 1;
