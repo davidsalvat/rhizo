@@ -80,7 +80,7 @@ fn limit(mib: u64) -> Quota {
 }
 
 /// A policy for `python` and `lua` with a budget of two modules in `mib` MiB.
-fn budget(mib: u64) -> Policy {
+pub(super) fn budget(mib: u64) -> Policy {
     let budget = Budget {
         children: 2,
         memory: mib * MIB,

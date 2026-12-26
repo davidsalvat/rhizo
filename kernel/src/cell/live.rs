@@ -61,6 +61,20 @@ pub(super) struct Live {
     /// Its tables while it is parked, and then `cell.root` is 0 (change
     /// `park-idle-cells`, module [`park`]).
     pub(super) parked: Option<rhizo_mm::cow::Parked>,
+    /// It ends for want of memory.
+    pub(super) short: Option<Short>,
+}
+
+/// Why a cell that ended for want of memory got none, for the host (change
+/// `finite-default-limits`, design D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Short {
+    pub by: memory::Refused,
+    /// In MiB, 65,535 for more: the memory counted for it, which leaves out
+    /// what it inherited, what it copied of that, and its limit.
+    pub held: u16,
+    pub copied: u16,
+    pub limit: u16,
 }
 
 impl Live {
@@ -325,12 +339,12 @@ impl Lazy {
 
     /// Drops pending pages inside `addr..addr + len`.
     pub(super) fn discard(&mut self, addr: u64, len: u64) {
-        for i in 0..self.pending.len() {
+        for i in self.snapshot.first_from(addr)..self.pending.len() {
             let page = self.snapshot.page(i);
-            if self.pending[i] != DONE
-                && page.virt >= addr
-                && page.virt + page.size.bytes() <= addr + len
-            {
+            if page.virt + page.size.bytes() > addr + len {
+                break;
+            }
+            if self.pending[i] != DONE {
                 self.pending[i] = DONE;
                 self.left -= 1;
             }

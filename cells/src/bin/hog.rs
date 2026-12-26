@@ -8,8 +8,9 @@
 //! `add-cell-hierarchy`: files count in its memory). With argument `wait`,
 //! it starts only once the host gave it a file `/go` (`wait hold`: and
 //! keeps what it took until it is ended; `wait write`: as `write`, kept
-//! too); with `hold`, it takes the last pages one at a time and keeps what
-//! it took until it is ended (a reserved root's neighbour).
+//! too; `wait quit`: and exits instead); with `hold`, it takes the last
+//! pages one at a time and keeps what it took until it is ended (a
+//! reserved root's neighbour).
 //! Memory the kernel takes for it besides its pages (change
 //! `meter-unmetered-memory`), each followed by `exhausted` and kept until
 //! it is ended:
@@ -411,6 +412,9 @@ fn main() -> i32 {
     }
     if arg(1) == Some(b"wait") {
         wait_for(c"/go");
+        if arg(2) == Some(b"quit") {
+            return 0;
+        }
     }
     if arg(1) == Some(b"shares") {
         let mib = |n| arg(n).map_or(0, number) << 20;

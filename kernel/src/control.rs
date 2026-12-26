@@ -31,6 +31,7 @@
 mod accel;
 mod budgets;
 mod grants;
+mod publish;
 mod signals;
 mod tree;
 
@@ -51,9 +52,10 @@ use rhizo_control::{
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
+use rhizo_sched::{PASS_NS, Pace};
 use rhizo_snapshot::bundle::BundleError;
 use rhizo_snapshot::{FormatError, Snapshot};
-use rhizo_virtio::vsock::TX_MAX;
+use rhizo_virtio::vsock::{Ahead, TX_MAX};
 
 /// How often the boot CPU looks at the control channel while it has
 /// nothing to run: often right after a request, less when the host is quiet
@@ -64,8 +66,6 @@ const LOOK_SLOW_NS: u64 = 2_000_000;
 const FAST_FOR_NS: u64 = 200_000_000;
 /// Output of watched cells goes to the host at least this often.
 const OUTPUT_EVERY_NS: u64 = 10_000_000;
-/// The rest of a frame must come within this long of its last byte.
-const FRAME_GAP_NS: u64 = 1_000_000_000;
 /// Most output kept for a cell nobody watches (as a cell's own capture).
 const KEPT_OUTPUT: usize = 1 << 20;
 /// Most bytes that wait for the host in its queue while more output of cells
@@ -79,8 +79,8 @@ const RECORDS_QUEUED: usize = TX_MAX / 8 * 5;
 /// everyone, cells take turns.
 const PART_MIN: usize = 4 << 10;
 /// Least room in the queue for more output: a part for all watchers of any
-/// cell.
-const ROOM_MIN: usize = WATCHERS * PART_MIN;
+/// cell, and one for the connections to its ports.
+const ROOM_MIN: usize = (WATCHERS + 1) * PART_MIN;
 /// More than the header and fixed fields of an `output` frame and a whole
 /// `ended` frame take.
 const FRAMES: usize = 64;
@@ -193,6 +193,12 @@ struct Server {
     scope: Option<u32>,
     /// The last save was refused because its record did not leave.
     stuck: bool,
+    /// Connections to cells' published ports (module `publish`).
+    inbound: cell::Inbound,
+    /// What waits in the queue to the host of their bytes.
+    ahead: Ahead,
+    /// When cells' bytes may move again.
+    pace: Pace,
 }
 
 /// The control channel: the serial line until the host connects to the
@@ -210,15 +216,15 @@ mod link {
         vsock::poll()
     }
 
-    /// The next byte the host sent on the channel `on` (a vsock
-    /// connection, else the serial line), if one is waiting; none once the
-    /// channel changed, so a new connection's bytes wait for its greeting
-    /// and a fresh decoder (`Server::read`).
-    pub fn read_byte(on: Option<u32>) -> Option<u8> {
+    /// Gives `take` the bytes the host sent on the channel `on` (a vsock
+    /// connection, else the serial line) and that wait, until it returns
+    /// `false`; none once the channel changed, so a new connection's bytes
+    /// wait for its greeting and a fresh decoder (`Server::read`).
+    pub fn read(on: Option<u32>, take: &mut dyn FnMut(u8) -> bool) {
         match (vsock::poll(), on) {
-            (Some(_), Some(on)) => vsock::read_byte(on),
-            (None, None) => serial::read_byte(),
-            _ => None,
+            (Some(_), Some(on)) => vsock::read(on, take),
+            (None, None) => while serial::read_byte().is_some_and(&mut *take) {},
+            _ => {}
         }
     }
 
@@ -269,6 +275,9 @@ pub fn serve() {
         fetched: None,
         scope: None,
         stuck: false,
+        inbound: cell::Inbound::new(),
+        ahead: Ahead::default(),
+        pace: Pace::new(),
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -283,10 +292,15 @@ pub fn serve() {
     send(0, &Message::Hello { version: VERSION });
     let mut fast_until = 0;
     loop {
-        server.read();
+        // Whether cells' bytes may move now, either way.
+        let moves = server.pace.is_due() || !server.host.wants_cpu();
+        let mut moved = server.read(moves);
         let busy = !server.items.is_empty();
         for item in core::mem::take(&mut server.items) {
-            if server.handle(item) {
+            let from = item.is_bytes().then(now_ns);
+            let over = server.handle(item);
+            moved += from.map_or(0, |t| now_ns() - t);
+            if over {
                 // The reply to the power off goes out before the VM does.
                 link::finish(server.vsock, FINISH_NS);
                 accel::report();
@@ -296,7 +310,10 @@ pub fn serve() {
         }
         server.reap();
         server.expire();
-        server.flush();
+        if moves {
+            moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
+            server.pace.moved(moved);
+        }
         // A record that waits still needs its cell's row.
         if server.audit() {
             server.forget();
@@ -313,12 +330,12 @@ pub fn serve() {
         // Watched cells' output goes out as soon as they wait for something
         // (an agent's reply, then its read of the next line), else every
         // `OUTPUT_EVERY_NS` (design D3 of `add-interactive-chat`).
-        let mut watched: Vec<u32> = Vec::new();
+        let mut watched = server.with_ports();
         // Whether output or an end waited for room in the queue.
         let mut left = false;
         for e in server.cells.iter().filter(|e| !e.watchers.is_empty()) {
             match e.place {
-                Place::Live(cell) => watched.push(cell),
+                Place::Live(cell) => watched.push(publish::Watched::Output(cell)),
                 Place::Ended(_) => left = true,
                 _ => {}
             }
@@ -330,23 +347,26 @@ pub fn serve() {
             decoder,
             items,
             vsock,
+            inbound,
+            ahead,
+            pace,
             ..
         } = &mut server;
         let on = *vsock;
         host.look_every(Some(every));
-        host.run(|h| {
-            while let Some(byte) = link::read_byte(on) {
-                if let Some(item) = decoder.push(byte) {
-                    items.push(item);
-                }
+        host.run_paced(pace, |h, moves| {
+            let waits = cell::frame_waits(decoder, items, &mut |take| link::read(on, take), moves);
+            if !waits && decoder.in_bytes() {
+                // Nothing is read meanwhile, but what waits to go out goes.
+                crate::vsock::finish(0);
             }
-            !items.is_empty()
-                || decoder.in_frame()
+            waits
                 || crate::vsock::connection() != on
                 || h.has_finished()
-                || (room(OUTPUT_QUEUED) >= ROOM_MIN
+                || (moves
+                    && room(OUTPUT_QUEUED) >= ROOM_MIN
                     && (((left || !watched.is_empty()) && now_ns() >= flush_at)
-                        || watched.iter().any(|&cell| h.has_output(cell))))
+                        || watched.iter().any(|w| w.has_news(h, inbound, ahead))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
         });
@@ -354,33 +374,22 @@ pub fn serve() {
 }
 
 impl Server {
-    /// Reads what the host sent; a frame begun is read to its end. A new
-    /// vsock connection, even one that replaced another between two looks,
-    /// is greeted, and frames go there from then on.
-    fn read(&mut self) {
+    /// Reads what the host sent, cells' bytes only if `moves`
+    /// ([`cell::read_frames`]); returns the time those took. A new vsock
+    /// connection, even one that replaced another between two looks, is
+    /// greeted, and frames go there from then on.
+    fn read(&mut self, moves: bool) -> u64 {
         let vsock = link::connection();
         if vsock != self.vsock {
             self.vsock = vsock;
             self.decoder = Decoder::new();
+            self.inbound.cut_all(&mut self.host);
             if vsock.is_some() {
                 send(0, &Message::Hello { version: VERSION });
             }
         }
-        let mut last = now_ns();
-        loop {
-            match link::read_byte(self.vsock) {
-                Some(byte) => {
-                    last = now_ns();
-                    if let Some(item) = self.decoder.push(byte) {
-                        self.items.push(item);
-                    }
-                }
-                None if self.decoder.in_frame() && now_ns() - last < FRAME_GAP_NS => {
-                    core::hint::spin_loop();
-                }
-                None => return,
-            }
-        }
+        let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(self.vsock, take);
+        cell::read_frames(&mut self.decoder, &mut self.items, link, moves)
     }
 
     /// Answers one frame; returns whether the host asked for the power off.
@@ -395,6 +404,11 @@ impl Server {
         };
         let t0 = Counter.cycles();
         self.reap();
+        // No reply, whatever becomes of it.
+        if let Ok(Request::Bytes { connection, piece }) = &request {
+            self.bytes(*connection, piece);
+            return false;
+        }
         let shutdown = request == Ok(Request::Shutdown);
         let outcome = match request {
             Ok(request) => self.execute(id, request),
@@ -709,9 +723,10 @@ impl Server {
                     // watch it have its output and its end.
                     Place::Ended(state) => {
                         entry.place = Place::Ended(state);
-                        self.flush();
+                        self.flush(PASS_NS);
                         // No room for the rest of its output.
                         self.tell_end(target);
+                        self.cut_ports(target);
                         self.cells.retain(|e| e.id != target);
                         self.ended.retain(|&id| id != target);
                     }
@@ -745,8 +760,8 @@ impl Server {
                     Err((Error::Failed, String::from("cannot write the file")))
                 }
             }
-            // Task 1.3 of `publish-ports` serves them.
-            Request::Connect { .. } | Request::Bytes { .. } => refuse(Error::UnknownKind),
+            Request::Connect { cell, port } => self.connect(id, cell, port),
+            Request::Bytes { .. } => refuse(Error::Invalid), // taken by `handle`
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => Ok(Body::None),
             Request::Input { cell, data } => self.input(cell, Some(&data)),
@@ -988,6 +1003,7 @@ impl Server {
                 return Err((Error::NoMemory, String::from("the cell does not fit")));
             }
         };
+        self.inbound.resumed(self.kernel_of(target), cell);
         let entry = self.entry(target)?;
         (entry.place, entry.cell) = (Place::Live(cell), cell);
         let Some(pending) = entry.pending.take() else {
@@ -1727,7 +1743,11 @@ impl Server {
                     entry.signal = u8::try_from(sig).ok();
                 }
                 let id = entry.id;
-                ended(record, finished.id, state);
+                match finished.short {
+                    None => ended(record, finished.id, state),
+                    Some(short) => record(Kind::Ended, finished.id, 0, starved(&short).as_bytes()),
+                }
+                self.ports_ended(finished.id, matches!(finished.ending, Ending::Exit(_)));
                 self.end(id, state);
             }
         }
@@ -1756,6 +1776,7 @@ impl Server {
     fn end_suspended(&mut self, id: u32, snapshot: &Snapshot) {
         cell::close_parked(snapshot);
         self.host.drop_snapshot(snapshot);
+        self.cut_ports(id);
         match self.kernel_of(id) {
             // Never resumed: the kernel has no cell to name.
             0 => {
@@ -1822,9 +1843,11 @@ impl Server {
             *row = self.ended[*row] as usize;
         }
         gone.sort_unstable();
-        // A row whose watchers do not know its end yet only loses its output.
+        // A row whose watchers do not know its end yet, or with bytes left for
+        // connections to its ports, only loses its output.
+        let ports = self.inbound.cells();
         gone.retain(|&id| match self.entry(id as u32) {
-            Ok(e) if !e.watchers.is_empty() => {
+            Ok(e) if !e.watchers.is_empty() || ports.binary_search(&e.cell).is_ok() => {
                 e.cut += core::mem::take(&mut e.out).len() as u64;
                 self.news.1 = true;
                 false
@@ -1836,25 +1859,62 @@ impl Server {
         self.ended.retain(kept);
     }
 
-    /// Sends watched cells' new output, an equal part of the room in the
-    /// queue for each watcher, and tells them when their cell ended. With too
-    /// little room for all, cells take turns.
-    fn flush(&mut self) {
+    /// Sends watched cells' new output, and what cells sent on connections
+    /// to their ports: an equal part of the room in the queue for each
+    /// watcher and for all such connections of a cell together (design D6 of
+    /// `publish-ports`), for `most` nanoseconds or a little more; returns how
+    /// long it took. Tells watchers when their cell ended. With too little
+    /// room or time for all, cells take turns.
+    fn flush(&mut self, most: u64) -> u64 {
+        let start = now_ns();
+        self.pass(start + most);
+        now_ns() - start
+    }
+
+    /// [`flush`](Self::flush), until `end`.
+    fn pass(&mut self, end: u64) {
         let mut room = room(OUTPUT_QUEUED);
         let watchers: usize = self.cells.iter().map(|e| e.watchers.len()).sum();
-        if watchers == 0 || room < ROOM_MIN {
+        let mut ports_room = publish::ports_room(&mut self.ahead);
+        let ports = match ports_room {
+            0 => Vec::new(),
+            _ => self.inbound.ready(),
+        };
+        let takers = watchers + ports.len();
+        if takers == 0 || room < ROOM_MIN {
             return;
         }
-        let part = (room / watchers).max(PART_MIN);
+        let part = (room / takers).max(PART_MIN);
+        let ports_part = part.min((ports_room / ports.len().max(1)).max(PART_MIN));
+        // The first cell whose connections found no room: next time's first.
+        let mut left_out = None;
         let first = self.cells.partition_point(|e| e.id < self.turn);
         for i in (first..self.cells.len()).chain(0..first) {
+            let over = now_ns() >= end;
             let entry = &mut self.cells[i];
+            let mut sends = ports.binary_search(&entry.cell).is_ok();
+            if sends && ports_part > ports_room {
+                left_out.get_or_insert(entry.id);
+                sends = false;
+            }
+            if over || part * (entry.watchers.len() + usize::from(sends)) > room {
+                self.turn = left_out.unwrap_or(entry.id);
+                return;
+            }
+            if sends {
+                let n = publish::send_part(
+                    &mut self.inbound,
+                    &mut self.ahead,
+                    &mut self.host,
+                    entry.cell,
+                    ports_part,
+                    end,
+                );
+                room -= n;
+                ports_room -= n;
+            }
             if entry.watchers.is_empty() {
                 continue;
-            }
-            if part * entry.watchers.len() > room {
-                self.turn = entry.id;
-                return;
             }
             // What waits here goes first; the rest waits in the cell's own
             // capture, which is bounded.
@@ -1882,6 +1942,9 @@ impl Server {
                 let id = entry.id;
                 self.tell_end(id);
             }
+        }
+        if let Some(id) = left_out {
+            self.turn = id;
         }
     }
 
@@ -1914,6 +1977,25 @@ impl Server {
 /// there: none while the host's connection is lost.
 fn room(most: usize) -> usize {
     crate::vsock::queued().map_or(0, |n| most.saturating_sub(n))
+}
+
+/// How a cell ended for want of memory, for people on the host (change
+/// `finite-default-limits`, design D6): the cell is told nothing.
+fn starved(short: &cell::Short) -> String {
+    let (held, copied) = (short.held, short.copied);
+    let why = match short.by {
+        memory::Refused::Rule => "a cell without a memory limit leaves a quarter free for others",
+        memory::Refused::Full => "the VM has none left",
+        memory::Refused::Limit => {
+            return format!(
+                "Fault: out of memory: it reached its own limit of {} MiB; it held {held} MiB",
+                short.limit
+            );
+        }
+    };
+    format!(
+        "Fault: out of memory: {why}; it held {held} MiB of its own and copied {copied} MiB it shared"
+    )
 }
 
 /// Audits the end of kernel cell `cell` with `record`.

@@ -15,14 +15,37 @@ pub struct Finished {
         allow(dead_code, reason = "used by the control kernel")
     )]
     pub lost: u64,
+    /// Why, if it ended for want of memory.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub short: Option<Short>,
     /// The CPU time it used, while it had a quota on it.
     pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
+    #[cfg(feature = "ktest")]
     pub cpus: u32,
     /// Most CPUs that ran its threads at the same time.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
+    #[cfg(feature = "ktest")]
     pub peak: u32,
+    /// The frames its limit and module budget still set aside, until its end
+    /// is applied to the tree: never more than the machine has.
+    pub(super) aside: u32,
+}
+
+/// Moved as eight registers' worth: larger, every move is a call.
+#[cfg(not(feature = "ktest"))]
+const _: () = assert!(size_of::<Finished>() <= 64);
+
+/// The end of a cell, to be applied to the tree ([`Host::settle`]).
+#[derive(Debug)]
+pub(super) struct End {
+    pub(super) id: u32,
+    /// The CPU time it used.
+    pub(super) cpu_ns: u64,
+    /// The frames still set aside for it, which its parent gets back.
+    pub(super) aside: u64,
 }
 
 /// A cell waiting suspended in a snapshot.
@@ -110,6 +133,10 @@ pub struct Host {
     /// Whether other CPUs run cells: during a run on several CPUs (see
     /// [`locked`](Self::locked)).
     pub(super) others: bool,
+    /// Whether the boot CPU, in a run's stop condition, still counts among
+    /// the CPUs that look after sleeping and runnable cells
+    /// ([`hand_over`](Self::hand_over)).
+    looks_after: bool,
     /// The members of a bundle are being placed: their signals' senders keep
     /// the numbers they had until each member has its own.
     pub(super) bundling: bool,
@@ -129,7 +156,7 @@ pub struct Host {
     pub(super) suspended: Vec<Suspended>,
     /// Cells that ended, their end not yet applied to the tree, and the CPU
     /// time each used.
-    pub(super) ends: Vec<(u32, u64)>,
+    pub(super) ends: Vec<End>,
     /// Ends are being applied (not again from inside).
     pub(super) settling: bool,
     /// What this host's reserved roots hold of the kernel's sockets and
@@ -201,6 +228,7 @@ impl Host {
             unwatched: false,
             peeked: Vec::new(),
             others: false,
+            looks_after: false,
             bundling: false,
             by_weight: false,
             late: None,
@@ -297,6 +325,39 @@ impl Host {
         }
     }
 
+    /// [`locked`](Self::locked) for an operation on a cell, for which the
+    /// other CPUs first take over what the boot CPU looked after.
+    fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
+        if self.others {
+            if self.looks_after {
+                self.hand_over();
+            }
+            self.shared.with(f)
+        } else {
+            f(self.shared.get_mut())
+        }
+    }
+
+    /// The boot CPU works for the host until its next look for cells, once
+    /// in each stop condition that operates on one: it is no idle CPU to
+    /// wake for others meanwhile, and an idle CPU takes over the earliest
+    /// deadline, whose timer it may hold or which its last slice left (spec
+    /// `multi-core`, "Host operations do not pause other cells"). Cells it
+    /// left runnable stay for its next look, as a condition mostly reads one
+    /// and is done: given away here, they would change CPU at every pass, and
+    /// the next pass would take them back from there.
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self) {
+        self.looks_after = false;
+        let wake = self.shared.with(|s| {
+            s.idle &= !1;
+            s.timer.leave(0);
+            cover_sleepers(s)
+        });
+        wake_cpus(wake);
+    }
+
     /// Takes live cell `id` out of the scheduler for a host operation, with
     /// its wake time if it slept. If CPUs run it, only they are interrupted
     /// and give it back, and the host waits for that (design D2 of
@@ -316,7 +377,7 @@ impl Host {
 
     fn take(&mut self, id: u32, tables: bool) -> Option<(Box<Live>, Option<u64>)> {
         let mut kept = false;
-        let (running, idle) = self.locked(|s| {
+        let (running, idle) = self.working(|s| {
             // A parked cell gets its tables back first; short of memory it
             // stays parked and the operation finds no live cell.
             if tables && let Some(l) = s.sched.find_mut(id).filter(|l| l.parked.is_some()) {
@@ -329,7 +390,7 @@ impl Host {
             let found = s.sched.remove(id);
             // This CPU works for the host now, not on the cells it left
             // runnable: an idle CPU takes them.
-            let idle = idle_for_runnable(s);
+            let idle = left_by_host(s);
             if let Some(found) = found {
                 return (Ok(found), idle);
             }
@@ -384,7 +445,7 @@ impl Host {
     /// [`take_cell`]: Self::take_cell
     pub(super) fn with_live<R>(&mut self, id: u32, f: impl FnOnce(&mut Live) -> R) -> Option<R> {
         let mut f = Some(f);
-        let found = self.locked(|s| s.sched.find_mut(id).map(|l| f.take().map(|f| f(l))));
+        let found = self.working(|s| s.sched.find_mut(id).map(|l| f.take().map(|f| f(l))));
         if let Some(r) = found {
             return r;
         }
@@ -410,7 +471,7 @@ impl Host {
     /// around it, not its own.
     #[inline(never)]
     fn admit_running<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
-        let (r, wake) = self.shared.with(|s| (f(s), idle_for_runnable(s)));
+        let (r, wake) = self.working(|s| (f(s), left_by_host(s)));
         wake_cpus(wake);
         r
     }
@@ -455,7 +516,11 @@ impl Host {
         for f in &ended {
             self.cell_left(f.id, f.ending);
         }
-        self.ends.extend(ended.iter().map(|f| (f.id, f.cpu_ns)));
+        self.ends.extend(ended.iter().map(|f| End {
+            id: f.id,
+            cpu_ns: f.cpu_ns,
+            aside: f.aside.into(),
+        }));
         self.finished.extend(ended);
     }
 
@@ -505,6 +570,7 @@ impl Host {
             peak: 1,
             hold: false,
             parked: None,
+            short: None,
         })
     }
 
@@ -702,7 +768,9 @@ impl Host {
     /// cell ends), then waits for the other CPUs to give back theirs.
     /// `stop` may operate on cells (suspend, resume, fork, kill...): the
     /// other CPUs go on running theirs meanwhile (design D1 of
-    /// `host-ops-per-cell`).
+    /// `host-ops-per-cell`). It must not work long before its first operation
+    /// on a cell: until then this CPU may be the only one that looks after a
+    /// sleeping cell.
     pub fn run(&mut self, mut stop: impl FnMut(&mut Self) -> bool) {
         if stop(self) {
             return;
@@ -733,7 +801,10 @@ impl Host {
                 Take::Stop => break,
             }
             self.collect();
-            if stop(self) {
+            self.looks_after = cpus > 1;
+            let over = stop(self);
+            self.looks_after = false; // it looks next, or the run ends
+            if over {
                 break;
             }
         }
@@ -825,12 +896,15 @@ impl Host {
     /// Ends `live`, taken out of the scheduler, and keeps what remains of
     /// it.
     pub(super) fn end(&mut self, live: Box<Live>, ending: Ending) {
-        self.locked(|s| s.nudged.remove(&live.cell.id));
+        self.locked(|s| {
+            s.nudged.remove(&live.cell.id);
+            s.sched.uncount(live.cell.id);
+        });
         let (finished, tag) = end(live, ending);
         if tag != 0 {
             self.locked(|s| s.tags.free(tag));
         }
-        self.ended(finished.id, ending, finished.cpu_ns);
+        self.ended(&finished);
         self.finished.push(finished);
         self.settle();
     }
@@ -850,6 +924,9 @@ impl Drop for Host {
         *self.tree.get_mut() = rhizo_cap::Tree::new();
         self.refresh_reserved();
         self.held_aside.clear();
+        for end in self.ends.drain(..) {
+            memory::RESERVE.release(end.aside);
+        }
         self.drop_held();
     }
 }

@@ -69,6 +69,21 @@ snapshot and restore under the same names.
 - **WHEN** the control kernel's VM cannot have a network card
 - **THEN** these figures are listed as skipped with the reason, and the other figures are still reported
 
+### Requirement: The agent in CPython
+Where CPython is built, `cargo xtask compare` SHALL also measure the
+comparison's agent written in Python (`cells/python/agent_state.py`) on
+both sides, as a Rhizo cell of the static CPython and as the first
+process of the Linux guest, through the C agent's operations, under the
+names `compare.<MiB>mib.python.<operation>`.
+
+#### Scenario: Same digests as the C agent
+- **WHEN** the agent in CPython answers a request on either side
+- **THEN** its digest equals the C agent's at the same size
+
+#### Scenario: CPython not built
+- **WHEN** `RHIZO_CPYTHON_SRC` is unset
+- **THEN** the CPython agent's figures are listed as skipped with the reason, and the C agent's figures are still reported
+
 ### Requirement: The comparison is not a gate
 The comparison SHALL run in its own workflow, weekly and on demand, on
 `ubuntu-24.04` with KVM, publish `compare-results.json` and its table as

@@ -40,6 +40,7 @@ mod handles;
 mod hierarchy;
 mod hostile;
 mod images;
+mod inbound;
 mod isolation;
 mod jit;
 mod leaks;
@@ -106,6 +107,7 @@ const AREAS: &[&[TestCase]] = &[
     budgets::ALL,
     micropython::ALL,
     net::ALL,
+    inbound::ALL,
     cpython::ALL,
     dynamic::ALL,
     wasm::ALL,
