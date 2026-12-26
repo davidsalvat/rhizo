@@ -1998,9 +1998,14 @@ impl Server {
                 self.end(id, state);
             }
         }
-        for (cell, count) in self.host.left_counts() {
-            if let Some(e) = self.cells.iter_mut().find(|e| e.cell == cell) {
-                e.counted = Some(count.after(e.counted));
+        let mut left = self.host.left_counts();
+        if !left.is_empty() {
+            // Once over the rows, however many cells a subtree has.
+            left.sort_unstable_by_key(|&(cell, _)| cell);
+            for e in &mut self.cells {
+                if let Ok(i) = left.binary_search_by_key(&e.cell, |&(cell, _)| cell) {
+                    e.counted = Some(left[i].1.after(e.counted));
+                }
             }
         }
         if core::mem::take(&mut self.news.0) {

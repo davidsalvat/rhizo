@@ -76,6 +76,33 @@ pub(super) fn cells_use(
         return Err(format!("{busy} had {kept} ns, resumed: {after}"));
     }
 
+    // A subtree suspended as one: every member keeps its time.
+    let root = ok(&["run", "spin", "--detach", "--mem", "128M", "--cells", "2"])?;
+    let mut tree = vec![cell_in(&root)?.to_string()];
+    for _ in 0..2 {
+        let mut child = vec!["run", "spin", "--detach", "--parent", &tree[0]];
+        child.extend(["--mem", "32M", "--sockets", "0", "--cells", "0"]);
+        let child = cell_in(&ok(&child)?)?.to_string();
+        tree.push(child);
+    }
+    thread::sleep(Duration::from_secs(1));
+    let time = |id: &String| {
+        let row = alone(ok, id)?;
+        let ns = row["cpu_ns"].as_u64().filter(|&ns| ns > 10_000_000);
+        ns.ok_or(format!("{id} of {tree:?} has {row}"))
+    };
+    let ran: Result<Vec<u64>> = tree.iter().map(time).collect();
+    ok(&["suspend", &tree[0], "--tree"])?;
+    let kept: Result<Vec<u64>> = tree.iter().map(time).collect();
+    let (ran, kept) = (ran?, kept?);
+    if kept.iter().zip(&ran).any(|(kept, ran)| kept < ran) {
+        return Err(format!("{tree:?} ran {ran:?} ns, suspended {kept:?}"));
+    }
+    ok(&["kill", &tree[0]])?;
+    for id in &tree {
+        ok(&["kill", id])?; // forget it
+    }
+
     // A scope on the cell that waits.
     let scope = Scope::start(rhizo, state, idle.parse().map_err(|_| "no cell")?)?;
     let mut client = scope.connect()?;
