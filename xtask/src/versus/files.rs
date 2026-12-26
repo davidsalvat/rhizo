@@ -275,8 +275,9 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
     done(vm, &Request::Output(agent))?;
     line(vm, agent, &mut Vec::new(), "agent-ready ")?;
     done(vm, &Request::Suspend(agent))?;
-    // Long enough for both transfers at a sixth of the CPU.
-    let ms = (3_000 + 120 * u32::from(mib)).to_string();
+    // Longer than both transfers at a sixth of the CPU: its output and end
+    // would be dropped while a reply is awaited.
+    let ms = (3_000 + 250 * u32::from(mib)).to_string();
     let spinner = run(vm, &[b"spin", b"gap", ms.as_bytes()], false)?;
     done(vm, &Request::Output(spinner))?;
     let t0 = Instant::now();
@@ -304,10 +305,10 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
         .and_then(|w| w.parse::<f64>().ok());
     let longest = longest.ok_or_else(|| format!("the spinner printed {text:?}"))?;
     add(samples, "file_save_load_cell_wait_us", "us", longest);
-    for cell in [agent, copy, spinner] {
-        forget(vm, cell)?;
-    }
-    Ok(())
+    // The spinner ended: one kill forgets it.
+    done(vm, &Request::Kill(spinner))?;
+    forget(vm, agent)?;
+    forget(vm, copy)
 }
 
 /// When the bytes of a save reached the host: the guest's connection

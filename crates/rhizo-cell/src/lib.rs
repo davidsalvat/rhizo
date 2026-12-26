@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod args;
 pub mod cpu;
 pub mod elf;
 pub mod images;
@@ -332,20 +333,23 @@ pub struct Load {
 impl Load {
     /// A load of `main` and `interp` with nothing mapped yet.
     pub fn new<F: EntryFormat>(
-        main: &elf::Image<'_>,
-        interp: Option<&elf::Image<'_>>,
+        main: elf::Image<'_>,
+        interp: Option<elf::Image<'_>>,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
     ) -> Result<Self, elf::ElfError> {
         use rhizo_mm::{FRAME_SIZE, align_up};
-        if interp.is_some_and(|i| !i.relocatable || i.interpreter().is_some()) {
+        if interp
+            .as_ref()
+            .is_some_and(|i| !i.relocatable || i.interpreter().is_some())
+        {
             return Err(elf::ElfError::BadInterpreter);
         }
         let bias = if main.relocatable { PIE_BASE } else { 0 };
         main.fits(bias)?;
         let mut layout = Layout {
             pc: main.entry.wrapping_add(bias),
-            aux: elf::Aux::of(main, bias),
+            aux: elf::Aux::of(&main, bias),
             brk_start: main.end() + bias,
             mmap_next: MMAP_BASE,
         };
@@ -745,10 +749,15 @@ mod tests {
     use rhizo_hal::testing::FakePhysicalMemory;
     use rhizo_mm::paging::{PageFlags, PageSize, X86_64};
 
+    /// The image of a program's file.
+    fn parse(file: &[u8]) -> elf::Image<'_> {
+        elf::Image::parse_file(file, file.len() as u64, elf::Machine::X86_64).unwrap()
+    }
+
     /// A whole [`Load`], giving back every frame if it fails.
     fn map_program<F: EntryFormat, M: PhysicalMemory, A: Frames>(
-        main: &elf::Image<'_>,
-        interp: Option<&elf::Image<'_>>,
+        main: elf::Image<'_>,
+        interp: Option<elf::Image<'_>>,
         mem: &mut M,
         tlb: &mut impl Tlb,
         frames: &mut A,
@@ -958,9 +967,7 @@ mod tests {
             &[(0, 5, b"LDSO", 4), (0x1000, 6, b"L", 0x3000)],
             None,
         );
-        let main_image =
-            elf::Image::parse_file(&main, main.len() as u64, elf::Machine::X86_64).unwrap();
-        let ld_image = elf::Image::parse_file(&ld, ld.len() as u64, elf::Machine::X86_64).unwrap();
+        let [main_image, ld_image] = [&main, &ld].map(|file| parse(file));
         let mut mem = FakePhysicalMemory::new();
         let mut frames = CountingFrames::new(1024);
         let mut tlb = RecordingTlb::default();
@@ -987,8 +994,8 @@ mod tests {
                 Some(phys)
             };
         let (pt, layout) = map_program::<X86_64, _, _>(
-            &main_image,
-            Some(&ld_image),
+            main_image,
+            Some(ld_image),
             &mut mem,
             &mut tlb,
             &mut frames,
@@ -1064,8 +1071,8 @@ mod tests {
             let before = frames.outstanding();
             frames.limit = before + limit;
             let r = map_program::<X86_64, _, _>(
-                &main_image,
-                Some(&ld_image),
+                parse(&main),
+                Some(parse(&ld)),
                 &mut mem,
                 &mut tlb,
                 &mut frames,
@@ -1099,10 +1106,6 @@ mod tests {
             [(0, 5, b"LDSO", 4), (0x1f_e000, 6, small, 0x20_3000)],
         ];
         let files = images.map(|s| elf::tests::elf(62, 3, &s));
-        let parsed = [0, 1].map(|i| {
-            let size = files[i].len() as u64;
-            elf::Image::parse_file(&files[i], size, elf::Machine::X86_64).unwrap()
-        });
         let mut mem = FakePhysicalMemory::new();
         let mut frames = CountingFrames::new(1024);
         let mut tlb = RecordingTlb::default();
@@ -1115,8 +1118,8 @@ mod tests {
                 Some(phys)
             };
 
-        let mut load =
-            Load::new::<X86_64>(&parsed[0], Some(&parsed[1]), &mut mem, &mut frames).unwrap();
+        let [main, interp] = [&files[0], &files[1]].map(|file| parse(file));
+        let mut load = Load::new::<X86_64>(main, Some(interp), &mut mem, &mut frames).unwrap();
         let mut pieces = Vec::new();
         loop {
             let before = frames.outstanding();
@@ -1157,7 +1160,8 @@ mod tests {
 
         // The interpreter's image alone, as a program: small.
         for cut in 0.. {
-            let mut load = Load::new::<X86_64>(&parsed[1], None, &mut mem, &mut frames).unwrap();
+            let mut load =
+                Load::new::<X86_64>(parse(&files[1]), None, &mut mem, &mut frames).unwrap();
             let mut left = true;
             let mut page = |_, i, mem: &mut _, frames: &mut _| page(true, i, mem, frames);
             for _ in 0..cut {

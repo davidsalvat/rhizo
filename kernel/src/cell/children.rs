@@ -121,7 +121,7 @@ impl Host {
         });
         let (mut child, fresh, template) = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
-            self.discard(&child);
+            Self::discard(&child);
             self.take_back(&child, by);
             return Err(cap_errno(e));
         }
@@ -185,7 +185,7 @@ impl Host {
             })
         });
         if views {
-            child.fs = private_files(&child.fs, cells_may_take).ok_or(ENOMEM)?;
+            child.fs.leave_views();
             child.disk_answered(); // a call on a volume it has not
         }
         Ok(())
@@ -267,8 +267,11 @@ impl Host {
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
             // Without memory for its files it gets none, and ends below.
-            let files = hold_for_copies(&parent.fs, false, 1)
-                .map(|_held| fork_files(parent.fs.clone(), id));
+            let files = hold_for_copies(&parent.fs, false, 1).map(|_held| {
+                let mut files = parent.fs.clone();
+                files.set_program(path);
+                fork_files(files, id)
+            });
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
@@ -278,7 +281,7 @@ impl Host {
         let mut live = self.new_live(cell, output, echo, files.unwrap_or_default(), 0);
         live.frames = used;
         if refused {
-            self.discard(&live);
+            Self::discard(&live);
             self.take_back(&live, by);
             return Err(ENOMEM);
         }
@@ -405,7 +408,7 @@ impl Host {
     pub(super) fn abandon(&mut self, child: &Live) {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
-        self.discard(child);
+        Self::discard(child);
         self.leave_child(child);
     }
 }
