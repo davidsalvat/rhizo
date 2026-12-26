@@ -407,10 +407,12 @@ impl Decoder {
         self.state != Phase::Text
     }
 
-    /// Whether the decoder is inside a `bytes` request, past its header: it
-    /// may wait there, where a request that wants a reply may not.
+    /// Whether the decoder is inside a `bytes` request with data, past its
+    /// header: it may wait there, where any other request may not. One
+    /// without data makes room for the other way.
     pub fn in_bytes(&self) -> bool {
-        matches!(self.state, Phase::Payload { kind, .. } if kind == kind::BYTES)
+        matches!(self.state, Phase::Payload { kind, len, .. }
+            if kind == kind::BYTES && len > Request::EMPTY_BYTES)
     }
 
     /// Takes the next byte of the stream.
@@ -1564,6 +1566,10 @@ pub struct Bind {
 }
 
 impl Request {
+    /// The payload of a `bytes` request without data: connection, count,
+    /// end and length.
+    const EMPTY_BYTES: usize = 4 + 4 + 1 + 4;
+
     /// The `n` copies of `cell`, placed as the defaults say.
     pub fn fork(cell: u32, n: u32) -> Self {
         Request::Fork {

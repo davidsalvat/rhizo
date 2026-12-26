@@ -7,13 +7,15 @@ use rhizo_sched::{PASS_NS, Pace};
 
 /// Longest gap between two bytes of a frame the host began.
 const FRAME_GAP_NS: u64 = 1_000_000_000;
+/// The same for cells' bytes: the VMM is at it, or the cells run meanwhile.
+const BYTES_GAP_NS: u64 = 100_000;
 
 /// The way from the host: gives its bytes, as they come, to a function until
 /// that returns `false` or no more are there.
 pub type Link<'a> = dyn FnMut(&mut dyn FnMut(u8) -> bool) + 'a;
 
 /// Reads the frames the host sent into `items`. Those with cells' bytes are
-/// read only if `moves`, as far as they came, and for half a pass at most, so
+/// read only if `moves`, as far as they come, and for half a pass at most, so
 /// that the other way has its half; the first that waits holds all behind
 /// it. Any other is read to its end. Returns the time cells' bytes took.
 pub fn read_frames(
@@ -26,7 +28,7 @@ pub fn read_frames(
     let mut last = from;
     loop {
         let inside = decoder.in_bytes();
-        if inside && !(moves && spent < PASS_NS / 2) {
+        if inside && !(moves && spent + (last - from) < PASS_NS / 2) {
             return spent;
         }
         let (mut came, mut found) = (false, None);
@@ -46,8 +48,10 @@ pub fn read_frames(
         if came {
             last = now;
         } else if inside {
-            // The cells run meanwhile.
-            return spent + (now - from);
+            if now - last >= BYTES_GAP_NS {
+                return spent + (now - from);
+            }
+            core::hint::spin_loop();
         } else if decoder.in_frame() && now - last < FRAME_GAP_NS {
             core::hint::spin_loop();
         } else {

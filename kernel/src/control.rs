@@ -311,9 +311,9 @@ pub fn serve() {
         server.reap();
         server.expire();
         if moves {
-            server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
+            moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
+            server.pace.moved(moved);
         }
-        server.pace.moved(moved);
         // A record that waits still needs its cell's row.
         if server.audit() {
             server.forget();
@@ -1861,15 +1861,10 @@ impl Server {
     /// watcher and for all such connections of a cell together (design D6 of
     /// `publish-ports`), for `most` nanoseconds or a little more. Tells watchers when their cell ended. With too
     /// little room or time for all, cells take turns.
-    fn flush(&mut self, most: u64) {
+    fn flush(&mut self, most: u64) -> u64 {
         let start = now_ns();
         self.pass(start + most);
-        // The VMM takes 64 KiB at a time: the rest of cells' bytes leaves in
-        // the time of this pass, not one part after each slice.
-        if self.ahead.waiting(crate::vsock::left()) > 0 {
-            crate::vsock::finish(start + most);
-        }
-        self.pace.moved(now_ns() - start);
+        now_ns() - start
     }
 
     /// [`flush`](Self::flush), until `end`.
