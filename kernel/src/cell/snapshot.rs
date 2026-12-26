@@ -501,11 +501,8 @@ impl Host {
         let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
         // Copies have their source's egress policy (design D7).
         self.enter_networks(ids.iter().copied());
-        for mut child in children {
-            // Its descriptors are its own, and it is on the wait queue of
-            // none yet: its threads waiting on some make their calls again.
-            child.cell.threads.wake_io();
-            // Asleep as the cell was otherwise.
+        for child in children {
+            // Asleep as the cell was, unless a call of its ended meanwhile.
             let wake = wake.filter(|_| !child.cell.threads.is_runnable());
             self.requeue(child, wake);
         }
@@ -636,14 +633,15 @@ impl Host {
         let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
-        let cell = Cell {
+        let mut cell = Cell {
             id,
             root: child.root(),
             cpu_ns: 0,
             generation: cell.generation + 1,
             ..cell
         };
-        let mut live = self.new_live(cell, capture, echo, fork_files(fs, id), 1); // its root
+        let fs = fork_cell_files(fs, &mut cell);
+        let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
         if live.cell.signals.is_some() && !signals::copied(&mut live) {
             self.discard(&live);
             return None;
