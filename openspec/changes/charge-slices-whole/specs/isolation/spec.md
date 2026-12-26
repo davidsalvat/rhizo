@@ -15,7 +15,7 @@ report in its output.
 
 #### Scenario: Slices as short as they come
 - **WHEN** a cell with a CPU quota ignores `SIGALRM`, asks for it every microsecond and waits in `pause`
-- **THEN** its quota counts at least 80 % of the CPU time charged to its domain
+- **THEN** its quota counts at least 99 % of the CPU time charged to its domain
 
 #### Scenario: Beside slices as short as they come
 - **WHEN** a cell with a CPU quota runs in turns with such a cell, and the host works for a millisecond before each slice

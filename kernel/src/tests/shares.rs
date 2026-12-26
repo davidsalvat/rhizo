@@ -289,8 +289,7 @@ pub(super) fn capped_gang(looks_hold: fn(u64, u64)) {
 
 /// Spec `isolation`, "Slices as short as they come": a cell with one thread
 /// in `pause` and an ignored `SIGALRM` every microsecond, whose slices are
-/// one look at its timer. Its quota counts what the scheduler charges it,
-/// all but the little between their two ends of a slice.
+/// one look at its timer. Its quota counts what the scheduler charges it.
 fn short_slices_are_charged_whole() {
     let mut host = Host::new();
     let root = spawn(&mut host, "idle", &[]);
@@ -313,7 +312,7 @@ fn short_slices_are_charged_whole() {
     let after = counts(&mut host);
     let (used, charged) = (after.0 - before.0, after.1 - before.1);
     assert!(charged > 0, "it ran");
-    let least = charged / 10 * 8;
+    let least = charged / 100 * 99;
     assert!(used >= least, "{used} ns of {charged} ns counted");
     for id in [storm, root] {
         assert!(host.kill(id));

@@ -45,14 +45,12 @@ last slice is forgotten when a CPU finds nothing to run.
 
 The end of a slice is kept when something counts it: a quota, or sharing by
 weight. While cells share by turns, a cell without a quota reads no clock when
-it is put back, as before. So:
+it is put back, as before. After a slice nobody counted, the next one starts when
+its cell is taken: a cell with a quota that runs in turns with cells without
+one is charged its slices, not the gaps.
 
-- After a slice nobody counted, the next one starts when its cell is taken. A
-  cell with a quota that runs in turns with cells without one is not charged
-  the gaps, only its slices.
-- With both a quota and weights, the quota's count ends a little before the
-  scheduler's (30 to 60 ns when no lock is waited for), and that little is
-  missed.
+With both a quota and weights, the end is read once, for the quota, and the
+shares use it: the two count the same, with one clock read less than before.
 
 ## D4. Several threads
 

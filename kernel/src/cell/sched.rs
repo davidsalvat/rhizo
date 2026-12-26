@@ -485,12 +485,16 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
     wake | if over { others & 1 } else { 0 }
 }
 
-/// The length and end of the slice `cpu` ran, ending now.
+/// The length and end of the slice `cpu` ran, ending now, or when this was
+/// first asked: a quota and the shares count the same.
 pub(super) fn slice(cpu: usize) -> (u64, u64) {
+    let mut end = ENDED[cpu].load(Ordering::Relaxed);
+    if end == 0 {
+        end = now_ns();
+        ENDED[cpu].store(end, Ordering::Relaxed);
+    }
     let taken = TAKEN[cpu].load(Ordering::Relaxed);
-    let now = now_ns();
-    ENDED[cpu].store(now, Ordering::Relaxed);
-    (now.saturating_sub(taken), now)
+    (end.saturating_sub(taken), end)
 }
 
 /// [`charge`], only while cells share by weight.
