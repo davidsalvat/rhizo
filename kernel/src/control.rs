@@ -347,7 +347,7 @@ pub fn serve() {
         let mut reads = if moves { PASS_NS / 2 } else { 0 };
         let (mut moved, mut busy) = (0, false);
         // A transfer in parts has half of the requests' time too.
-        let most = ASKS_NS >> u32::from(server.moving.is_some());
+        let most = ASKS_NS >> u32::from(server.moving.is_some() || !server.waiting.is_empty());
         let start = now_ns();
         // Requests one by one, while they may (design D3 of
         // `requests-leave-the-cpu`), then what else the loop does.
@@ -498,15 +498,22 @@ impl Server {
             self.bytes(*connection, piece);
             return false;
         }
-        let shutdown = request == Ok(Request::Shutdown);
+        // Behind those that wait, not past them.
         if let Some(scope) = request.as_ref().ok().and_then(transfer_of)
-            && self.moving.is_some()
+            && (self.moving.is_some() || !self.waiting.is_empty())
         {
             if let Ok(request) = request {
                 self.wait(id, scope, request);
             }
             return false;
         }
+        self.start(id, request, t0)
+    }
+
+    /// [`respond`](Self::respond) past the queue: request `id` asked at
+    /// cycle `t0`, a transfer opened if it is one.
+    fn start(&mut self, id: u32, request: Result<Request, Error>, t0: u64) -> bool {
+        let shutdown = request == Ok(Request::Shutdown);
         let since = now_ns();
         // A load is asked again once its bytes came.
         let again = request.as_ref().ok().filter(|r| is_load(r)).cloned();
@@ -539,12 +546,12 @@ impl Server {
     }
 
     /// Moves the transfer in progress for what is left of the requests'
-    /// time, or [`ASKS_NS`] if no cell wants the CPU; then starts the next
-    /// that waits, if it ended. Returns whether one is in progress.
+    /// time, or [`ASKS_NS`] if no cell wants the CPU; else starts the next
+    /// that waits, one a turn. Returns whether one moves or waits.
     fn part(&mut self) -> bool {
-        let Some(m) = &mut self.moving else {
+        if self.moving.is_none() && self.waiting.is_empty() {
             return false;
-        };
+        }
         let ns = match self.host.any_ready() {
             true => self.asks.left_ns(),
             false => ASKS_NS,
@@ -553,18 +560,22 @@ impl Server {
             return true;
         }
         let from = now_ns();
-        if let Some(end) = self.host.part(&mut m.stream, from + ns) {
-            let m = self.moving.take().expect("in progress");
-            self.ended(m, end);
-            while self.moving.is_none() && !self.waiting.is_empty() {
+        match &mut self.moving {
+            Some(m) => {
+                if let Some(end) = self.host.part(&mut m.stream, from + ns) {
+                    let m = self.moving.take().expect("in progress");
+                    self.ended(m, end);
+                }
+            }
+            None => {
                 // The operator's first; in the order they came.
                 let at = self.waiting.iter().position(|w| w.scope.is_none());
                 let w = self.waiting.remove(at.unwrap_or(0));
-                self.respond(w.id, Ok(w.request));
+                self.start(w.id, Ok(w.request), Counter.cycles());
             }
         }
         self.asks.moved(now_ns() - from);
-        self.moving.is_some()
+        self.moving.is_some() || !self.waiting.is_empty()
     }
 
     /// Replies to transfer `m`, whose bytes all moved or which failed
@@ -595,11 +606,13 @@ impl Server {
     }
 
     /// Puts a save or load asked while another moves in the queue: one of
-    /// a scope at most, [`WAITING_MAX`] in all, refused past that.
+    /// a scope at most, [`WAITING_MAX`] in all, refused past that. Scoped
+    /// ones never take the operator's last place.
     fn wait(&mut self, id: u32, scope: Option<u32>, request: Request) {
+        let most = WAITING_MAX - usize::from(scope.is_some());
         let why = if scope.is_some() && self.waiting.iter().any(|w| w.scope == scope) {
             "a transfer of this scope waits already"
-        } else if self.waiting.len() >= WAITING_MAX {
+        } else if self.waiting.len() >= most {
             "transfers wait already: ask again later"
         } else {
             self.waiting.push(Waiting { id, scope, request });

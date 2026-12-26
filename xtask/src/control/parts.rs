@@ -34,6 +34,7 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
         let on = |e: String| format!("{cpus} CPUs: {e}");
         save_in_parts(vm, vmm).map_err(on)?;
+        queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
     }
     Ok(())
@@ -42,9 +43,14 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
 /// A cell of `ballast` that filled its memory, under `parent` (0: a root
 /// that may have children).
 fn ballast(vm: &mut Vm, parent: u32) -> Result<u32> {
+    ballast_of(vm, parent, BALLAST_MIB)
+}
+
+/// [`ballast`] of `mib` MiB.
+fn ballast_of(vm: &mut Vm, parent: u32, mib: &str) -> Result<u32> {
     let request = Request::Run(Run {
         image: b"ballast".to_vec(),
-        argv: [&b"ballast"[..], b"await", BALLAST_MIB.as_bytes()]
+        argv: [&b"ballast"[..], b"await", mib.as_bytes()]
             .map(<[u8]>::to_vec)
             .to_vec(),
         placement: Placement {
@@ -290,6 +296,94 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
                 "{after} bytes free after the load, {before} before"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Three scopes take the places scoped transfers may wait in; a fourth is
+/// refused at once, and the operator's save still waits, and goes before
+/// theirs.
+fn queue_keeps_the_operators_place(vm: &mut Vm, vmm: Vmm) -> Result {
+    let suspended = |vm: &mut Vm| -> Result<u32> {
+        let cell = ballast_of(vm, 0, "2")?;
+        done(vm, &Request::Suspend(cell))?;
+        Ok(cell)
+    };
+    let save = |cell, host| Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    };
+    let scoped = |cell, host| Request::Scoped {
+        root: cell,
+        save: true,
+        request: Box::new(save(cell, host)),
+    };
+    // The first moves while its host reads nothing.
+    let first = suspended(vm)?;
+    let transfer = Transfer::new(vmm)?;
+    let host = transfer.host;
+    let (go, gate) = mpsc::channel::<()>();
+    let got = thread::spawn(move || -> Result<Vec<u8>> {
+        let stream = transfer.accept()?;
+        let _ = gate.recv();
+        receive(&stream, 1 << 30, WAIT)
+    });
+    let mut ids = vec![vm.submit(&save(first, host))?];
+    let mut cells = vec![first];
+    let mut receivers = Vec::new();
+    for _ in 0..3 {
+        let cell = suspended(vm)?;
+        let transfer = Transfer::new(vmm)?;
+        let host = transfer.host;
+        receivers.push(transfer.receive(1 << 30));
+        ids.push(vm.submit(&scoped(cell, host))?);
+        cells.push(cell);
+    }
+    let last = suspended(vm)?;
+    cells.push(last);
+    let refused = match vm.call(&scoped(last, Transfer::new(vmm)?.host))?.0 {
+        Message::Failed { error, .. } => error,
+        other => return Err(format!("a fourth scope's save was not refused: {other:?}")),
+    };
+    if refused != rhizo_control::Error::Full {
+        return Err(format!(
+            "a fourth scope's save was refused with {refused:?}"
+        ));
+    }
+    let transfer = Transfer::new(vmm)?;
+    let host = transfer.host;
+    receivers.push(transfer.receive(1 << 30));
+    let operator = vm.submit(&save(last, host))?;
+    let _ = go.send(());
+    // The replies, in the order they come.
+    let mut order = Vec::new();
+    while order.len() < 5 {
+        match vm.next(WAIT) {
+            Some(Event::Frame(f)) if f.id == operator || ids.contains(&f.id) => {
+                if !matches!(Message::decode(&f), Ok(Message::Done { .. })) {
+                    return Err(format!("save {} failed: {:?}", f.id, Message::decode(&f)));
+                }
+                order.push(f.id);
+            }
+            Some(Event::Frame(f)) => vm.keep_audit(&f),
+            Some(Event::Text(t)) => vm.console.extend(t),
+            other => return Err(format!("not every save was answered: {other:?}")),
+        }
+    }
+    let expected = [ids[0], operator, ids[1], ids[2], ids[3]];
+    if order != expected {
+        return Err(format!(
+            "saves answered in the order {order:?}, not {expected:?}"
+        ));
+    }
+    got.join().map_err(|_| "the transfer panicked")??;
+    for r in receivers {
+        r.join().map_err(|_| "the transfer panicked")??;
+    }
+    for cell in cells {
+        gone(vm, cell)?;
     }
     Ok(())
 }
