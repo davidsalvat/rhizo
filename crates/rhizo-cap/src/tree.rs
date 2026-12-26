@@ -1249,10 +1249,6 @@ impl Tree {
         }
     }
 
-    /// Adds cell `id` as a child of `parent`, at `by`'s request: its limits
-    /// are carved from the parent's free budget (the parent uses
-    /// `usage(parent)` itself), its egress and ceiling must be within the
-    /// parent's and its CPU cap at most the parent's.
     /// The outermost top of a walk at or above `id`, sealed, closing or
     /// pending, if any (design D1 of `tree-in-parts`): at most
     /// [`DEPTH_MAX`] looks, and none while no walk is open.
@@ -1322,6 +1318,10 @@ impl Tree {
         self.set_top(id, TOP, false)
     }
 
+    /// Adds cell `id` as a child of `parent`, at `by`'s request: its limits
+    /// are carved from the parent's free budget (the parent uses
+    /// `usage(parent)` itself), its egress and ceiling must be within the
+    /// parent's and its CPU cap at most the parent's.
     pub fn add_child(
         &mut self,
         id: u32,
