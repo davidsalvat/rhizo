@@ -7,6 +7,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
+    ktest_case!(pages_given_up_in_the_snapshot_stop_counting),
     ktest_case!(a_copy_starts_with_no_cpu_time_used),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
@@ -314,6 +315,50 @@ fn quota_refuses_the_hog(args: &[&[u8]]) {
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
     drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with a memory limit that unmaps memory still in its snapshot gives
+/// up what the limit counted for it, and no more; the time of a one-page
+/// call is printed (design D5 of `bound-long-calls`).
+fn pages_given_up_in_the_snapshot_stop_counting() {
+    const MIB: u64 = 1 << 20;
+    const PAGES: u64 = MIB / FRAME_SIZE;
+    let before = memory_balance();
+    for size in [4, 32] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000));
+        let arg = alloc::format!("{size}");
+        let id = spawn(&mut host, "longcall", &[b"pending", arg.as_bytes()]);
+        let quota = Quota {
+            memory: 64 * MIB,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(id, quota));
+        host.run(|h| h.output(id) == Some(b"mapped\n"));
+        let all = host.counted_frames(id).expect("live");
+        assert!(all > size * PAGES, "{all}");
+        let snapshot = host.suspend(id).expect("live");
+        let id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .expect("resumed");
+        assert!(host.pending_pages(id).expect("live") as u64 > size * PAGES);
+        let counted = host.counted_frames(id).expect("live");
+        assert!(counted.abs_diff(all) <= 16, "{counted} of {all}");
+        host.run(|h| h.output(id).is_some_and(|o| o.ends_with(b"unmapped\n")));
+        let gone = counted - host.counted_frames(id).expect("live");
+        let small = (size - 2) * PAGES;
+        // Their page tables too; what the cell touched since came back.
+        assert!(
+            gone >= small && gone <= small + size / 2 + 4,
+            "{gone} for {small}"
+        );
+        let text = alloc::string::String::from_utf8_lossy(host.output(id).expect("live"))
+            .replace('\n', " ");
+        arch::console::BootConsole
+            .write_bytes(alloc::format!("{size} MiB pending, one page: {text}\n").as_bytes());
+        assert!(host.kill(id));
+    }
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
