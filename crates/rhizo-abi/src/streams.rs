@@ -15,7 +15,10 @@ const PIECE: u64 = 64 << 10;
 const STACK_COPY: usize = 512;
 
 /// Whether `fd` is a pipe or a stream socket.
-pub(crate) fn is_stream<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: u64) -> bool {
+pub(crate) fn is_stream<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    fd: u64,
+) -> bool {
     match cx.fs.kind(fd as u32) {
         Ok(Kind::Pipe) => true,
         Ok(Kind::Socket) => matches!(socket_of(cx, fd), Ok((_, _, Type::Stream))),
@@ -29,7 +32,7 @@ pub(crate) fn is_stream<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: 
 /// byte is written or the write cannot go on; [`BLOCK`] or, for `SIGPIPE`,
 /// `-EPIPE` with the bytes written so far in `done`.
 #[inline(never)]
-pub(crate) fn go_on<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn go_on<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     done: &mut u32,
     fd: u64,
@@ -74,7 +77,7 @@ pub(crate) fn go_on<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
 }
 
 /// Writes to pipe `fd` what it has room for of `iov` past `at` bytes.
-fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     iov: &[(u64, u64)],
@@ -107,7 +110,7 @@ fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 
 /// Sends on stream socket `fd` what it has room for of `iov` past `at`
 /// bytes; `moved`: the call sent some since it last waited.
-fn socket<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn socket<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     iov: &[(u64, u64)],
@@ -139,7 +142,7 @@ fn socket<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 
 /// Runs `f` with `n` bytes of the buffers `iov` past the first `skip`, or
 /// those before the first that cannot be read (`-EFAULT` if that is none).
-fn gather<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn gather<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     iov: &[(u64, u64)],
     mut skip: u64,

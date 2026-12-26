@@ -628,6 +628,7 @@ impl Host {
             self.discard(&live);
             return None;
         }
+        live.cell.threads.copied();
         live.shares = true;
         // One check for a cell without ranges, as most: `live` has none yet.
         if !wx.is_empty() {

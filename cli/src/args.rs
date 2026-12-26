@@ -30,12 +30,19 @@ Commands:
                              shared hyperthreads, merged pages, swap)
                              instead of warning, and exclusive CPU sets
                              without --pin
-                             The deny floor no egress policy reaches holds
-                             the host's own addresses, private networks
-                             (10/8, 172.16/12, 192.168/16, 100.64/10),
-                             loopback, link-local 169.254/16, 0/8 and
-                             240/4 (behind NAT, a host does not know its
-                             public address: add it with --deny):
+      --clear-buffers        Clear the CPU's internal buffers before every
+                             return to a cell, on a CPU that leaks them and
+                             whose clearing the hypervisor hides. For the
+                             whole VM. Nothing there can confirm that it has
+                             an effect, and it makes a bare system call 4 to
+                             5 times slower on the AMD CPUs measured (about
+                             0.2 us more), a CPython program 7 to 12%.
+                             Without effect on other CPUs
+
+      The deny floor no egress policy reaches holds the host's own addresses,
+      private networks (10/8, 172.16/12, 192.168/16, 100.64/10), loopback,
+      link-local 169.254/16, 0/8 and 240/4 (behind NAT, a host does not know
+      its public address: add it with --deny). These change it:
       --model <host:port>    The model endpoint, carved out of the floor:
                              every cell whose policy allows it gets there,
                              those with egress `full` too (and what
@@ -356,6 +363,9 @@ pub struct Up {
     /// Refuse a host unfit for tenants that do not trust each other
     /// (design D2 of `contain-speculation`).
     pub production: bool,
+    /// Clear the CPU's buffers although it does not show that it can
+    /// (design D5 of `contain-speculation`).
+    pub clear_buffers: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -1515,6 +1525,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         kernel: None,
         pin: false,
         production: false,
+        clear_buffers: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1526,6 +1537,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         }
         if flag == "--production" {
             up.production = true;
+            continue;
+        }
+        if flag == "--clear-buffers" {
+            up.clear_buffers = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1759,7 +1774,11 @@ mod tests {
         let Command::Up(strict) = command("up --production") else {
             panic!("not up");
         };
-        assert!(strict.production);
+        assert!(strict.production && !strict.clear_buffers);
+        let Command::Up(clears) = command("up --clear-buffers --cpus 2") else {
+            panic!("not up");
+        };
+        assert!(clears.clear_buffers && clears.cpus == 2);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };

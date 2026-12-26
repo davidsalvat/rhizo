@@ -349,6 +349,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         pci_card: false,
         cpus,
         pin: false,
+        clear_buffers: false,
         memory_mib,
         bench: None,
         shard: None,
@@ -2277,6 +2278,123 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     ));
     vm.shutdown();
     Ok(())
+}
+
+/// The median time of 200 `list`s to the server of the VM in `state`.
+fn list_time(state: &Path) -> Result<Duration> {
+    let mut client = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let mut times = Vec::new();
+    for id in 1..=200 {
+        let t0 = Instant::now();
+        client
+            .write_all(&Request::List.encode(id))
+            .map_err(|e| e.to_string())?;
+        read_reply(&mut client, id)?;
+        times.push(t0.elapsed());
+    }
+    times.sort_unstable();
+    Ok(times[times.len() / 2])
+}
+
+/// How the background server runs while cells print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Serving {
+    /// As ever.
+    Freely,
+    /// For 5 ms of every 25.
+    Slowly,
+    /// Not at all for 2 s.
+    Stopped,
+}
+
+/// Spec `control-plane`, "Cells cannot fill the way to the host": `cells`
+/// cells print without pause for a second, each watched by a client, while
+/// the background server of the VM in `state` runs as `serving` says. Every
+/// client gets its cell's end, another cell's output comes meanwhile, and
+/// `list` is answered after. It bites on Firecracker: an emulated CPU prints
+/// too slowly to fill the kernel's queue before the host has read it.
+fn answers_past_output(state: &Path, cells: usize, serving: Serving) -> Result<String> {
+    let info = std::fs::read_to_string(state.join("state")).map_err(|e| e.to_string())?;
+    let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
+    let pid: i32 = pid.and_then(|p| p.parse().ok()).ok_or("no server")?;
+    let signal = |signal| {
+        // SAFETY: a signal to one process, the server this step started.
+        unsafe { libc::kill(pid, signal) };
+    };
+    // Watches the cell it starts: its output, once it ended.
+    let watch = |image: &str, args: &[&str]| {
+        let run = Request::Run(Run {
+            image: image.into(),
+            argv: args.iter().map(|a| Vec::from(*a)).collect(),
+            files: vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])],
+            watch: true,
+            ..Run::default()
+        });
+        let client = UnixStream::connect(socket_in(state));
+        thread::spawn(move || -> Result<(usize, Duration)> {
+            let t0 = Instant::now();
+            let mut client = client.map_err(|e| e.to_string())?;
+            client
+                .write_all(&run.encode(1))
+                .map_err(|e| e.to_string())?;
+            let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut client = stdio::BufReader::new(client);
+            let (mut decoder, mut byte, mut got) = (Decoder::any_version(), [0], 0);
+            loop {
+                let read = client.read_exact(&mut byte);
+                read.map_err(|e| format!("{got} bytes, then {e}"))?;
+                if let Some(Item::Frame(f)) = decoder.push(byte[0]) {
+                    match Message::decode(&f) {
+                        Ok(Message::Done { .. }) => {}
+                        Ok(Message::Output { data, .. }) => got += data.len(),
+                        Ok(Message::Ended { .. }) => return Ok((got, t0.elapsed())),
+                        other => return Err(format!("{got} bytes, then {other:?}")),
+                    }
+                }
+            }
+        })
+    };
+    let loud: Vec<_> = (0..cells)
+        .map(|_| watch("spill", &["spill", "1", "second"]))
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let quiet = watch("hello", &["hello"]);
+    match serving {
+        Serving::Freely => {}
+        Serving::Slowly => {
+            for _ in 0..80 {
+                signal(libc::SIGSTOP);
+                thread::sleep(Duration::from_millis(20));
+                signal(libc::SIGCONT);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Serving::Stopped => {
+            signal(libc::SIGSTOP);
+            thread::sleep(Duration::from_secs(2));
+            signal(libc::SIGCONT);
+        }
+    }
+    let end = |client: thread::JoinHandle<Result<(usize, Duration)>>| {
+        client.join().map_err(|_| "a client panicked")?
+    };
+    let quiet = end(quiet);
+    let loud: Vec<_> = loud.into_iter().map(end).collect();
+    let t0 = Instant::now();
+    let mut client = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    client
+        .write_all(&Request::List.encode(1))
+        .map_err(|e| e.to_string())?;
+    let list = read_reply(&mut client, 1).map(|_| t0.elapsed());
+    let said = format!(
+        "{cells} cells print, server {serving:?}: (bytes, end) of each {loud:?}, of a quiet cell \
+         {quiet:?}; `list` answered in {list:?}"
+    );
+    let heard = quiet.as_ref().is_ok_and(|&(bytes, _)| bytes > 0);
+    match heard && list.is_ok() && loud.iter().all(|l| l.is_ok()) {
+        true => Ok(said),
+        false => Err(said),
+    }
 }
 
 /// What the background server of the VM in `state` started beside its own
@@ -5855,8 +5973,30 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
         "no listener, 1 child, nothing built",
     )?;
-    // Its server killed: no VM stays behind, and the next `up` works.
+    // Cells that print, and what is left for the operator (issue #669).
     up_with(&[])?;
+    report::text(&format!(
+        "[xtask] control: `list` with nothing printed: {:?}",
+        list_time(&state)?
+    ));
+    for (cells, serving) in [
+        (1, Serving::Freely),
+        (4, Serving::Freely),
+        (1, Serving::Slowly),
+        (1, Serving::Stopped),
+    ] {
+        let answered = answers_past_output(&state, cells, serving);
+        let (Ok(said) | Err(said)) = &answered;
+        report::text(&format!("[xtask] control: {said}"));
+        must(
+            answered.is_ok(),
+            &format!("cells that print leave room for others and the operator: {said}"),
+            "the end of every cell, and a reply to `list`",
+        )?;
+    }
+    ok(&["down"])?;
+    // Its server killed: no VM stays behind, and the next `up` works.
+    let hidden = up_with(&[])?.contains("--clear-buffers");
     let ended = vmm_ends_with_its_server(&state)?;
     must(
         ended,
@@ -5864,9 +6004,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "its VMM gone within 10 s",
     )?;
     // Each vCPU on a host core of its own, on every VMM (change
-    // `contain-speculation`, design D7).
-    up_with(&["--pin"])?;
+    // `contain-speculation`, design D7), with the clearing of buffers
+    // forced (design D5): where the CPU hides it, the kernel clears and
+    // `rhizo up` no longer warns of it; elsewhere nothing changes.
+    let cleared = up_with(&["--pin", "--clear-buffers"])?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    must(
+        !cleared.contains("--clear-buffers")
+            && console.contains("rhizo: speculation: clearing this CPU's buffers") == hidden,
+        "`rhizo up --clear-buffers` clears where the CPU leaks and hides that it can",
+        "the kernel's line if and only if `rhizo up` named the option, and no more warning of it",
+    )?;
     must(
         console.contains("[rhizo] vCPUs on host CPUs ["),
         "`rhizo up --pin` finds the VMM's vCPU threads and pins them",

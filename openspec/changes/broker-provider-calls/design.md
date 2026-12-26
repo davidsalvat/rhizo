@@ -177,7 +177,28 @@ again. The cell would also have to know whether its text was kept.
     own. A suspend does not wait for a context on its way: it saves the
     token ids.
 
+## D6. How long an answer may be
+
+- An answer is one channel message of at most 64 KiB (`MESSAGE_MAX`) whose
+  first word is 0: **16,383 tokens**. The kernel dropped a longer one, and
+  the cell waited for it for ever.
+- A turn whose `max` is above that fails with `EINVAL`. The kernel answers
+  it when its turn to be sent comes, not when the cell writes it, so the
+  cell reads its answers in the order of its turns.
+- It fails even if the answer would have come out shorter: the cell learns
+  of its mistake at once, not on the day the model says more.
+- **`EINVAL` comes before `EDQUOT`**: a turn that is past both fails with
+  `EINVAL`, since the broker, which checks the budget, never sees it.
+- The broker refuses what no frame carries (262,141 tokens) by itself. It
+  does not know a kernel's messages, and must not trust one to check: such
+  a reply ended the connection, and with it every domain's sessions.
+
 ## Known gaps
+
+**A cell that reads no answers loses some.** Its queue holds 256 KiB, and
+an answer that finds it full is dropped, as before. Four of the longest
+fill it.
+
 
 **A hosted session's transcript has no limit of its own.** The broker
 keeps it whole, and `accel.mem` bounds nothing there, as in D3. That is so

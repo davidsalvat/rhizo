@@ -42,7 +42,7 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
     mem: &mut M,
     tlb: &mut impl Tlb,
     frames: &mut A,
-    pages: &mut dyn FilePages<M, A>,
+    pages: &mut impl FilePages<M, A>,
     argv: &[&[u8]],
     envp: &[&[u8]],
     random: [u8; 16],
