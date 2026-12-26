@@ -158,8 +158,9 @@ fn programs(published: bool) -> Vec<u64> {
     let bytes = crate::cell::test_image("dynamic-files");
     let mut files = rhizo_fs::Fs::decode(bytes).expect("xtask packs the dynamic hello");
     let mut argv: Vec<&[u8]> = alloc::vec![b"asker", b"programs"];
+    let mut pages = Vec::new();
     if published {
-        crate::cell::publish_files(&mut files);
+        pages = crate::cell::publish_files(&mut files);
     } else {
         argv.push(b"small");
     }
@@ -211,6 +212,7 @@ fn programs(published: bool) -> Vec<u64> {
     assert_eq!(out, wanted);
     assert!(host.kill(asker));
     host.run(|h| h.finished(asker).is_some());
+    crate::cell::withdraw_pages(&pages);
     ran.into_iter().map(|(_, frames)| frames).collect()
 }
 

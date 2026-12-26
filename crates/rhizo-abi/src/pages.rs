@@ -3,7 +3,7 @@
 //! same bytes in any cell (design D21 of `add-cell-hierarchy`); any other is
 //! a copy of the mapping cell's own (design D1 of `count-kept-file-pages`).
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use rhizo_cell::memory::write_bytes;
 use rhizo_cell::space::Frames;
 use rhizo_fs::{Page, PageName};
@@ -23,25 +23,26 @@ pub trait FilePages<M, A> {
     }
 }
 
-/// A page kept: its name, held so that its key stays its own (the file's
-/// block is not held), its frame, with one reference of the cache's, and how many
-/// publications pin it.
+/// A page the host published: its name, held so that its key stays its own
+/// (the file's block is not held), its frame, with one reference of the
+/// cache's, unless it gave way, and how many publications pin it.
 #[derive(Debug)]
-struct Kept {
+struct Published {
     _name: PageName,
-    phys: u64,
+    phys: Option<u64>,
     pins: u32,
 }
 
 /// Published file pages kept in frames, by the identity of their contents
 /// ([`Page::key`]; design D21 of `add-cell-hierarchy`). They are filled when
-/// the host publishes them, never by a cell's mapping, so a hit or a miss
-/// tells a cell nothing about another, and [`trim`](Self::trim) drops only
-/// pages no cell maps.
+/// the host publishes them. Short of memory, [`trim`](Self::trim) drops the
+/// frames no cell maps; that of a page still published is filled again by
+/// the next mapping, for every cell (design D1 of `count-kept-file-pages`).
 #[derive(Debug, Default)]
 pub struct PageCache {
-    pages: BTreeMap<(usize, usize), Kept>,
-    frames: BTreeSet<u64>,
+    pages: BTreeMap<(usize, usize), Published>,
+    /// The page of each frame kept.
+    frames: BTreeMap<u64, (usize, usize)>,
 }
 
 /// A frame of the caller's own holding `page`'s bytes, the rest zero.
@@ -61,101 +62,131 @@ impl PageCache {
     pub const fn new() -> Self {
         Self {
             pages: BTreeMap::new(),
-            frames: BTreeSet::new(),
+            frames: BTreeMap::new(),
         }
     }
 
-    /// Pages kept.
+    /// Frames kept.
     pub fn len(&self) -> usize {
-        self.pages.len()
+        self.frames.len()
     }
 
-    /// Whether no page is kept.
+    /// Whether no frame is kept.
     pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.frames.is_empty()
     }
 
-    /// Whether `phys` is the frame of a page kept: one every domain may
-    /// share.
+    /// Whether `phys` is a frame kept: one every domain may share.
     pub fn holds(&self, phys: u64) -> bool {
-        self.frames.contains(&phys)
+        self.frames.contains_key(&phys)
     }
 
-    /// Drops every page no mapping uses, published or not, which frees its
-    /// frame (design D21 of `add-cell-hierarchy`): a cell that maps one
-    /// later copies it. A page a cell maps stays, so memory pressure from
-    /// one cell never drops the pages another uses. Returns whether one was
-    /// dropped.
+    /// Frees every frame kept that no mapping uses, pinned or not (design
+    /// D21 of `add-cell-hierarchy`). One a cell maps stays, so memory
+    /// pressure from one cell never drops the pages another uses. Returns
+    /// whether one was freed.
     pub fn trim(&mut self, frames: &mut impl Frames) -> bool {
         let before = self.len();
-        let owners = &mut self.frames;
-        self.pages.retain(|_, kept| {
-            let mapped = frames.is_shared(kept.phys, PageSize::Small);
+        let pages = &mut self.pages;
+        self.frames.retain(|&phys, key| {
+            let mapped = frames.is_shared(phys, PageSize::Small);
             if !mapped {
-                frames.free(kept.phys, PageSize::Small);
-                owners.remove(&kept.phys);
+                frames.free(phys, PageSize::Small);
+                match pages.get_mut(key) {
+                    Some(page) if page.pins > 0 => page.phys = None,
+                    _ => drop(pages.remove(key)),
+                }
             }
             mapped
         });
+        // Emptied maps give back their last nodes.
+        if self.frames.is_empty() {
+            self.frames = BTreeMap::new();
+        }
         if self.pages.is_empty() {
-            *self = Self::new(); // gives back their last nodes
+            self.pages = BTreeMap::new();
         }
         self.len() < before
     }
 
-    /// The kept frame of `page`, with one reference for the caller; `None`
-    /// if it is not kept or its frame counts no more references (a cell can
+    /// The frame of published `page`, with one reference for the caller, and
+    /// whether it was written now: it is again if it gave way and the page
+    /// is still pinned. `None` for any other page, without memory in
+    /// `frames`, or once the frame counts no more references (a cell can
     /// map one page without end, finding S14): the caller takes a copy of
     /// its own ([`own_copy`]).
-    pub fn share(&self, page: &Page, frames: &mut impl Frames) -> Option<u64> {
-        let key = page.key().filter(|_| page.is_public())?;
-        let phys = self.pages.get(&key)?.phys;
-        frames.try_share(phys, PageSize::Small).then_some(phys)
-    }
-
-    /// Publishes `page` (design D21 of `add-cell-hierarchy`): fills its
-    /// frame if it has none yet, and pins it until as many
-    /// [`withdraw`](Self::withdraw) calls. Returns the frame and whether it
-    /// was written now; `None` for a page that is not public or has no
-    /// file data, or when memory runs out.
-    pub fn publish(
+    pub fn share(
         &mut self,
         page: &Page,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
     ) -> Option<(u64, bool)> {
         let key = page.key().filter(|_| page.is_public())?;
-        let _name = page.name()?;
-        if let Some(kept) = self.pages.get_mut(&key) {
-            kept.pins = kept.pins.checked_add(1)?;
-            return Some((kept.phys, false));
+        let (phys, written) = self.filled(key, page, mem, frames)?;
+        frames
+            .try_share(phys, PageSize::Small)
+            .then_some((phys, written))
+    }
+
+    /// The frame of the entry `key`, which is `page`'s, and whether it was
+    /// written now; `None` without an entry or memory.
+    fn filled(
+        &mut self,
+        key: (usize, usize),
+        page: &Page,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> Option<(u64, bool)> {
+        let entry = self.pages.get_mut(&key)?;
+        if let Some(phys) = entry.phys {
+            return Some((phys, false));
         }
         let phys = own_copy(page, mem, frames)?; // the cache's reference only
-        self.frames.insert(phys);
-        self.pages.insert(
-            key,
-            Kept {
-                _name,
-                phys,
-                pins: 1,
-            },
-        );
+        entry.phys = Some(phys);
+        self.frames.insert(phys, key);
         Some((phys, true))
     }
 
+    /// Publishes `page` (design D21 of `add-cell-hierarchy`): pins it until
+    /// as many [`withdraw`](Self::withdraw) calls, and fills its frame if it
+    /// has none. `None` for a page that is not public or has no file data;
+    /// otherwise the frame and whether it was written now, or `None` within
+    /// when memory runs out: a later mapping fills it.
+    pub fn publish(
+        &mut self,
+        page: &Page,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> Option<Option<(u64, bool)>> {
+        let key = page.key().filter(|_| page.is_public())?;
+        let _name = page.name()?;
+        let entry = self.pages.entry(key).or_insert(Published {
+            _name,
+            phys: None,
+            pins: 0,
+        });
+        entry.pins = entry.pins.checked_add(1)?;
+        Some(self.filled(key, page, mem, frames))
+    }
+
     /// Ends one publication of `page`: once no publication pins it, its
-    /// public frame goes like any page kept, when nothing maps it.
+    /// frame goes for good when nothing maps it.
     pub fn withdraw(&mut self, page: &Page) {
-        let kept = page.key().and_then(|key| self.pages.get_mut(&key));
-        if let Some(kept) = kept {
-            kept.pins = kept.pins.saturating_sub(1);
+        let Some(key) = page.key() else { return };
+        if let Some(entry) = self.pages.get_mut(&key) {
+            entry.pins = entry.pins.saturating_sub(1);
+            if entry.pins == 0 && entry.phys.is_none() {
+                self.pages.remove(&key);
+            }
         }
     }
 }
 
 impl<M: PhysicalMemory, A: Frames> FilePages<M, A> for PageCache {
     fn frame(&mut self, page: &Page, mem: &mut M, frames: &mut A) -> Option<u64> {
-        self.share(page, frames)
+        let shared = self.share(page, mem, frames);
+        shared
+            .map(|(phys, _)| phys)
             .or_else(|| own_copy(page, mem, frames))
     }
 }
@@ -253,7 +284,8 @@ mod tests {
         frames.max_refs = 3;
         let mut cache = PageCache::new();
         let page = fs.page(ino, 0).unwrap();
-        let (kept, _) = cache.publish(&page, &mut mem, &mut frames).unwrap();
+        let published = cache.publish(&page, &mut mem, &mut frames).flatten();
+        let (kept, _) = published.unwrap();
         let got: Vec<u64> = (0..4)
             .map(|_| cache.frame(&page, &mut mem, &mut frames).unwrap())
             .collect();
@@ -270,9 +302,9 @@ mod tests {
     }
 
     /// Design D21 of `add-cell-hierarchy`: a page that was published takes
-    /// one frame for all, kept until, short of memory, no cell maps it; a
-    /// page of a public file never published, and one that gave way, are
-    /// the caller's own copies.
+    /// one frame for all, which gives way once, short of memory, no cell
+    /// maps it, and comes back while the page is published; a page of a
+    /// public file never published is the caller's own copy.
     #[test]
     fn only_published_pages_are_shared() {
         let mut set = rhizo_fs::Fs::new();
@@ -286,30 +318,63 @@ mod tests {
         let mut frames = CountingFrames::new(1024);
         let mut cache = PageCache::new();
 
-        let (lib, fresh) = cache.publish(&libc, &mut mem, &mut frames).unwrap();
+        let published = cache.publish(&libc, &mut mem, &mut frames).flatten();
+        let (lib, fresh) = published.unwrap();
         assert!(fresh && cache.holds(lib));
         assert_eq!(
             cache.publish(&libc, &mut mem, &mut frames),
-            Some((lib, false)),
+            Some(Some((lib, false))),
             "published again: the same frame"
         );
         let private = cache.publish(&data, &mut mem, &mut frames);
         assert_eq!(private, None, "a private file is not published");
         for _ in 0..2 {
-            assert_eq!(cache.share(&libc, &mut frames), Some(lib));
+            let shared = cache.share(&libc, &mut mem, &mut frames);
+            assert_eq!(shared, Some((lib, false)));
         }
         for page in [&late, &data] {
-            assert_eq!(cache.share(page, &mut frames), None);
+            assert_eq!(cache.share(page, &mut mem, &mut frames), None);
         }
 
-        // Trimmed (short of memory), the published page stays while a cell
-        // maps it, and gives way once none does, pinned or not.
+        // Trimmed (short of memory), the published page's frame stays while
+        // a cell maps it, and gives way once none does.
         frames.free(lib, PageSize::Small);
         assert!(!cache.trim(&mut frames) && cache.holds(lib));
         frames.free(lib, PageSize::Small);
         assert!(cache.trim(&mut frames) && cache.is_empty() && !cache.holds(lib));
-        assert_eq!(cache.share(&libc, &mut frames), None, "copied from now on");
-        cache.withdraw(&libc); // gone already: nothing to do
+        assert_eq!(frames.outstanding(), 0);
+
+        // Still published, the next mapping fills it again for all, once
+        // there is memory; withdrawn as often as published, none does.
+        let mut none = CountingFrames::new(1024);
+        none.limit = 0;
+        assert_eq!(cache.share(&libc, &mut mem, &mut none), None);
+        let (again, written) = cache.share(&libc, &mut mem, &mut frames).unwrap();
+        assert!(written && cache.holds(again));
+        assert_eq!(mem.read_u64(again), u64::from_le_bytes([1; 8]));
+        let shared = cache.share(&libc, &mut mem, &mut frames);
+        assert_eq!(shared, Some((again, false)), "one frame for all");
+        for _ in 0..2 {
+            cache.withdraw(&libc);
+            frames.free(again, PageSize::Small);
+        }
+        assert!(cache.trim(&mut frames));
+        assert_eq!(cache.share(&libc, &mut mem, &mut frames), None);
+        assert!(cache.pages.is_empty(), "nothing left of it");
+        assert_eq!(frames.outstanding(), 0);
+
+        // Published without memory for it, a later mapping fills it.
+        let published = cache.publish(&late, &mut mem, &mut none);
+        assert_eq!(published, Some(None));
+        let (phys, written) = cache.share(&late, &mut mem, &mut frames).unwrap();
+        assert!(written && cache.holds(phys));
+
+        // Withdrawn between the shortage and the next mapping: that copies.
+        frames.free(phys, PageSize::Small);
+        assert!(cache.trim(&mut frames));
+        cache.withdraw(&late);
+        assert!(cache.pages.is_empty(), "nothing left of it");
+        assert_eq!(cache.share(&late, &mut mem, &mut frames), None);
         assert_eq!(frames.outstanding(), 0);
     }
 
@@ -341,7 +406,7 @@ mod tests {
     proptest! {
         /// Whatever three cells map, write, and the host publishes, withdraws
         /// or trims, a mapping shares its frame only if the host published
-        /// its page; a frame always holds its page's bytes, and every frame
+        /// its page, and always while it does; a frame always holds its page's bytes, and every frame
         /// comes back.
         #[test]
         fn no_mapping_shares_a_private_page(ops in proptest::collection::vec(op(), 1..60)) {
@@ -365,6 +430,10 @@ mod tests {
                         let phys = cache.frame(&page, &mut mem, &mut frames).unwrap();
                         if frames.is_shared(phys, PageSize::Small) {
                             prop_assert!(cache.holds(phys) && page.is_public(), "{:?}", op);
+                        }
+                        let pinned = pins.iter().any(|p: &Page| p.key() == page.key());
+                        if pinned && page.is_public() {
+                            prop_assert!(cache.holds(phys), "trimmed or not: {:?}", op);
                         }
                         let mut bytes = [0u8; 4096];
                         mem.read_bytes(phys, &mut bytes);
@@ -417,7 +486,7 @@ mod tests {
             }
             drop(cells);
             cache.trim(&mut frames);
-            prop_assert!(cache.is_empty());
+            prop_assert!(cache.is_empty() && cache.pages.is_empty());
             prop_assert_eq!(frames.outstanding(), 0);
         }
     }

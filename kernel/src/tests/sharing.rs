@@ -1,6 +1,6 @@
-//! Content sharing bounded by the domain (design D21 of
-//! `add-cell-hierarchy`): file pages, public objects, what
-//! copies share, and cells leaving their domain.
+//! Content sharing bounded by the domain (design D21 of `add-cell-hierarchy`):
+//! file pages, public objects, what copies share, and cells leaving their
+//! domain.
 
 use super::*;
 use crate::cell::{Refused, kept_pages, test_image};
@@ -12,6 +12,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(same_file_in_two_domains),
     ktest_case!(public_library_always_hits),
+    ktest_case!(published_pages_come_back_after_a_shortage),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(promotion_unshares),
@@ -140,6 +141,45 @@ fn public_library_always_hits() {
     host.run(|_| false);
     assert_eq!(ended(&host, run).0, Ending::Exit(0));
     assert_eq!(kept_pages(), public, "every map a hit");
+}
+
+/// Spec `cell-hierarchy`, "Back after a shortage": another cell takes all
+/// memory, and the published pages of a program no cell runs then give way.
+/// Two cells with a limit its pages would not fit in start it later: they
+/// share its frames, and each counts what one did before.
+fn published_pages_come_back_after_a_shortage() {
+    let files = crate::cell::dynamic_files().expect("xtask packs the dynamic hello");
+    let (path, argv) = ("/usr/bin/hello", ["hello", "wait"]);
+    let mut host = Host::new();
+    let start = |host: &mut Host| {
+        let id = super::dynamic::spawn_dynamic(host, &files, path, &argv);
+        let quota = Quota {
+            memory: MIB,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_quota(id, quota));
+        host.run_to_pause(id, b"ready", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+        id
+    };
+    let first = start(&mut host);
+    let counted = host.charged_frames(first);
+    assert!(host.kill(first));
+    let hog = spawn(&mut host, "hog", &[]);
+    host.run(|h| h.finished(hog).is_some());
+    assert_eq!(ended(&host, hog).1, "exhausted\n");
+    assert_eq!(kept_pages(), 0, "they gave way");
+    let (a, b) = (start(&mut host), start(&mut host));
+    assert_eq!(host.charged_frames(a), counted);
+    assert_eq!(host.charged_frames(b), counted);
+    let mut one_frame = |page: u64| {
+        let at = MMAP_BASE + page * FRAME_SIZE;
+        let frame = host.frame_of(a, at);
+        frame.is_some() && frame == host.frame_of(b, at)
+    };
+    let shared = (0..1024).filter(|&page| one_frame(page)).count();
+    assert!(shared > 256, "{shared} pages shared");
+    assert!(host.kill(a) && host.kill(b));
 }
 
 /// A `scoped write MIB` cell frozen into a template once it wrote its

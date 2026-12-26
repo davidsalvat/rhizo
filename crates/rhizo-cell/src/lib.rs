@@ -388,7 +388,10 @@ pub struct Layout {
     pub mmap_next: u64,
 }
 
-/// [`start`] for any `layout` of images loaded into `pt`.
+/// [`start`] for any `layout` of images loaded into `pt`. Inlined into both
+/// ways to start a cell: called from them, it made an AArch64 spawn some 190
+/// instructions slower (`cell.spawn_insns`).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn start_at<F: EntryFormat>(
     id: u32,

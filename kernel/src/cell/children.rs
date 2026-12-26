@@ -122,6 +122,7 @@ impl Host {
         let (mut child, fresh, template) = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
             self.discard(&child);
+            self.take_back(&child, by);
             return Err(cap_errno(e));
         }
         if let Err(e) = self.bare_child(&mut child, by, template) {
@@ -220,7 +221,8 @@ impl Host {
     /// `argv` on a copy of them, its output kept as `by`'s is. What it takes
     /// to load counts in it, at most `limit` bytes of what `by` has left:
     /// past them it is refused with `ENOMEM` (design D1 of
-    /// `count-kept-file-pages`).
+    /// `count-kept-file-pages`). They stay lent to it until it enters the
+    /// tree, or [`take_back`](Self::take_back).
     fn program_of(
         &mut self,
         by: u32,
@@ -233,7 +235,8 @@ impl Host {
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
         let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
-        // While it loads, that part of what is set aside for `by` is its.
+        // From here to its place in the tree, that part of what is set aside
+        // for `by` is its.
         let used = Meter::new(0, u64::MAX);
         let own = parent.frames.limit();
         let limited = own < Quota::NONE.frames();
@@ -256,7 +259,7 @@ impl Host {
             &[],
             start_random(),
         );
-        if limited {
+        if cell.is_err() && limited {
             memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));
         }
         let made = cell.map(|mut cell| {
@@ -272,9 +275,11 @@ impl Host {
         self.requeue(parent, wake);
         let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
         let refused = files.is_none();
-        let live = self.new_live(cell, output, echo, files.unwrap_or_default(), used.used());
+        let mut live = self.new_live(cell, output, echo, files.unwrap_or_default(), 0);
+        live.frames = used;
         if refused {
             self.discard(&live);
+            self.take_back(&live, by);
             return Err(ENOMEM);
         }
         Ok(live)

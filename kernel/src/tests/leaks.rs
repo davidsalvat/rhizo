@@ -152,15 +152,21 @@ fn socket_numbers_do_not_show_other_cells_sockets() {
 }
 
 /// Cell `name` with `argv` and one file at `path`: a page of a library the
-/// host published.
-fn with_public_page(host: &mut Host, name: &str, argv: &[&[u8]], path: &[u8]) -> u32 {
+/// host published. Returns it and what to withdraw.
+fn with_public_page(
+    host: &mut Host,
+    name: &str,
+    argv: &[&[u8]],
+    path: &[u8],
+) -> (u32, Vec<rhizo_fs::Page>) {
     let mut files = rhizo_fs::Fs::new();
     let mut page = [0u8; 4096];
     page[..4].copy_from_slice(b"\x7fELF");
     files.put_file(path, &page).expect("file");
-    crate::cell::publish_files(&mut files);
-    host.spawn_with_files(crate::cell::test_image(name), argv, files, true, false)
-        .expect("spawn")
+    let pages = crate::cell::publish_files(&mut files);
+    let image = crate::cell::test_image(name);
+    let cell = host.spawn_with_files(image, argv, files, true, false);
+    (cell.expect("spawn"), pages)
 }
 
 /// Hostile (finding S26): a cell that takes memory until refused makes the
@@ -171,7 +177,7 @@ fn memory_pressure_keeps_the_pages_other_cells_map() {
     let before = memory_balance();
     assert_eq!(crate::cell::kept_pages(), 0);
     let mut host = Host::new();
-    let user = with_public_page(&mut host, "observer", &[b"observer", b"page"], b"/page");
+    let (user, pages) = with_public_page(&mut host, "observer", &[b"observer", b"page"], b"/page");
     while host.output(user) != Some(b"mapped\n") {
         host.step();
     }
@@ -193,6 +199,8 @@ fn memory_pressure_keeps_the_pages_other_cells_map() {
         (Ending::Exit(0), "mapped\npage ok\n".into())
     );
     drop(host);
+    crate::cell::withdraw_pages(&pages);
+    drop(pages);
     assert_eq!(memory_balance(), before, "every frame back");
 }
 
@@ -436,13 +444,13 @@ pub(super) fn a_cell_has_no_descriptor_table_without_smap() {
 }
 
 /// Finding S14 (spec `isolation`): a cell maps one page of a published
-/// library 70000 times, more references to the page cache's frame than 16 bits
-/// count. The kernel keeps running (it panicked), every mapping reads the
-/// file, a cell next to it finishes, and every frame comes back.
+/// library 70000 times, more references to the page cache's frame than 16
+/// bits count. The kernel keeps running (it panicked), every mapping reads
+/// the file, a cell next to it finishes, and every frame comes back.
 fn one_page_mapped_without_end_cannot_stop_the_kernel() {
     let before = memory_balance();
     let mut host = Host::new();
-    let sharer = with_public_page(&mut host, "sharer", &[b"sharer"], b"/shared");
+    let (sharer, pages) = with_public_page(&mut host, "sharer", &[b"sharer"], b"/shared");
     let other = spawn(&mut host, "hello", &[]);
     host.run(|_| false);
     assert_eq!(
@@ -451,6 +459,8 @@ fn one_page_mapped_without_end_cannot_stop_the_kernel() {
     );
     assert_eq!(ended(&host, other).0, Ending::Exit(0));
     drop(host);
+    crate::cell::withdraw_pages(&pages);
+    drop(pages);
     assert_eq!(memory_balance(), before, "every frame back");
 }
 

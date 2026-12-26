@@ -16,7 +16,13 @@ pub(super) struct KernelPages;
 impl<A: Frames> FilePages<DirectMap, A> for KernelPages {
     fn frame(&mut self, page: &rhizo_fs::Page, mem: &mut DirectMap, frames: &mut A) -> Option<u64> {
         if page.is_public()
-            && let Some(phys) = PAGES.with(|pages| pages.share(page, &mut ImageFrames))
+            && let Some(phys) = PAGES.with(|pages| {
+                let (phys, written) = pages.share(page, mem, &mut KeptFrames)?;
+                if written {
+                    ready(phys);
+                }
+                Some(phys)
+            })
         {
             return Some(phys);
         }
@@ -42,9 +48,10 @@ fn ready(phys: u64) {
 /// Publishes the files of `fs` (design D21 of `add-cell-hierarchy`): makes
 /// them public, then fills and pins a public frame for every page of their
 /// executables and libraries (ELF files, mapped by the loader and by
-/// `ld.so`), so that a map of one by any domain always hits. Returns the
-/// pages pinned, for [`withdraw_pages`]; a page past what memory holds is
-/// not published (the cells that map it copy it).
+/// `ld.so`), so that a map of one by any domain hits. Returns the pages
+/// pinned, for [`withdraw_pages`]. Without memory for a page, now or after
+/// it gave way, a later map fills it (design D1 of
+/// `count-kept-file-pages`).
 pub fn publish_files(fs: &mut Fs) -> Vec<rhizo_fs::Page> {
     fs.publish();
     let mut pinned = Vec::new();
@@ -58,12 +65,12 @@ pub fn publish_files(fs: &mut Fs) -> Vec<rhizo_fs::Page> {
             };
             let published = PAGES.with(|pages| {
                 let published = pages.publish(&page, &mut DirectMap, &mut KeptFrames);
-                if let Some((phys, true)) = published {
+                if let Some(Some((phys, true))) = published {
                     ready(phys);
                 }
                 published.is_some()
             });
-            // Otherwise a hole, or no memory.
+            // Otherwise a hole.
             if published {
                 pinned.push(page);
             }
@@ -73,7 +80,8 @@ pub fn publish_files(fs: &mut Fs) -> Vec<rhizo_fs::Page> {
 }
 
 /// The frames of published pages: those of [`ImageFrames`], taken from the
-/// top of memory ([`memory::alloc_kept`]).
+/// top of memory ([`memory::alloc_kept`]): never from the kernel's reserve
+/// nor from what is set aside.
 struct KeptFrames;
 
 impl Frames for KeptFrames {
@@ -108,7 +116,7 @@ impl Frames for KeptFrames {
 
 /// Ends the publication of `pages` ([`publish_files`]): each goes once
 /// nothing maps it and no other publication pins it.
-pub(super) fn withdraw_pages(pages: &[rhizo_fs::Page]) {
+pub fn withdraw_pages(pages: &[rhizo_fs::Page]) {
     PAGES.with(|cache| pages.iter().for_each(|page| cache.withdraw(page)));
 }
 

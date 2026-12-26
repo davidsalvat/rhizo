@@ -1,6 +1,7 @@
 //! Hostile through the page cache (spec `isolation`, finding S14): maps
-//! the first page of `/shared`, a library the host published, 70000 times, more references to one frame than the kernel counts in 16 bits.
-//! Every mapping must read its first byte. Prints `shares ok`. (Linux refuses
+//! the first page of `/shared`, a library the host published, 70000 times,
+//! more references to one frame than the kernel counts in 16 bits. Every
+//! mapping must read its first byte. Prints `shares ok`. (Linux refuses
 //! mappings past `vm.max_map_count`; this cell runs only in the kernel.)
 #![no_std]
 #![no_main]
