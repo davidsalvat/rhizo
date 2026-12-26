@@ -2096,7 +2096,9 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, 
 /// `madvise`: advice is taken and ignored, except `MADV_WIPEONFORK` and
 /// `MADV_KEEPONFORK` (design D22 of `add-cell-hierarchy`), which add the
 /// cell's memory in `addr..addr + len` to its wipe ranges, which read as
-/// zero in every copy of the cell, or take it out. As on Linux, the range
+/// zero in every copy of the cell, or take it out. Below a cell's first
+/// address nothing is ever mapped: `ENOMEM`, by which Bun knows (design D2 of
+/// `add-bun-workload`). For those two, as on Linux, the range
 /// must be mapped (`ENOMEM`); here no 2 MiB page may lie partly outside it
 /// (`EINVAL`).
 fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
@@ -2108,7 +2110,11 @@ fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M,
     const MADV_WIPEONFORK: u64 = 18;
     const MADV_KEEPONFORK: u64 = 19;
     if advice != MADV_WIPEONFORK && advice != MADV_KEEPONFORK {
-        return 0;
+        return if addr < USER_START && len != 0 {
+            -ENOMEM
+        } else {
+            0
+        };
     }
     let Some(end) = addr
         .checked_add(len)
