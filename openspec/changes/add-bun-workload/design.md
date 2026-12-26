@@ -1,0 +1,68 @@
+# Design
+
+Found by running the demo, compiled with `bun compile --trim`, in place of
+Node.js in `ktest-node` (x86_64, QEMU), with throwaway changes for each
+piece. With all of them that suite passed, and so it did with the JIT.
+
+## D1. Segments
+
+`Image` keeps 8 segments in place, as before, and the rest in a vector that
+grows by one checked segment at a time, to 120 more (5 KiB). Nothing is
+allocated from a number the file claims, and a program with 8 or fewer
+allocates nothing. A single array of 128 would be simpler, but each static
+spawn parses its image, and would clear and copy 6 KiB.
+
+A compiled program's headers end past its first page (byte 4848 for the
+demo's 73 headers). When the first page does not hold them, the first two are
+copied, at most 8 KiB, and parsed again; no more is read, whatever the file
+says.
+
+## D2. The lowest pages
+
+Before it runs compiled code, Bun asks with `madvise(MADV_NORMAL)` whether
+its lowest pages are unmapped, and refuses to run when they may not be.
+`madvise` ignored advice whatever the address. Nothing is ever mapped below
+a cell's first address, so there it answers `ENOMEM`, as Linux does. Other
+unmapped addresses still answer 0: finding them costs a walk of the range.
+
+## D3. `/proc/self/exe` and `/proc/self/maps`
+
+Bun maps its compiled code from `/proc/self/exe`, and glibc reads the main
+thread's stack from `/proc/self/maps`; without it Bun aborts. The kernel
+answers both, so that nobody has to pack them: these two names only, made at
+open from the cell's own state, with nothing of the host or of another cell.
+`maps` tells the cell its real layout, which it knows already. An open
+descriptor keeps the text it had, in a copy of the cell too.
+
+All else under `/proc` stays absent. Bun also looks for `statm`, `cgroup`,
+`personality`, `attr/current` and names under `/proc/sys` and `/sys`, and
+goes on without them.
+
+## D4. Less memory at start
+
+By default Bun makes about 1 GiB writable inside a 32 GiB reservation, and
+the kernel backs writable anonymous memory at once: in a 1 GiB VM the call
+fails and Bun aborts. Bun's own settings ask for less, so the tests set:
+
+- `MIMALLOC_ARENA_EAGER_COMMIT=0`: the allocator's 1 GiB arena is reserved
+  and made writable in parts;
+- `BUN_JSC_structureHeapSizeInKB=8192`, instead of 4 GiB;
+- `BUN_JSC_markedBlockCageSizeInMB=64`, which bounds the JavaScript heap's
+  blocks.
+
+On Linux the demo then prints the same, and its writable mappings of 4 MiB
+or more add up to some 100 MiB. Backing such memory on first touch, so that
+no setting is needed, is a later change: it is cell state, with a snapshot
+version. Write-or-execute ranges are backed on first touch already but may
+not stand in for it: a cell could run memory it never asked to execute.
+
+## D5. Builds
+
+npm's `@oven/bun-linux-x64` and `@oven/bun-linux-aarch64` 1.5.0, pinned by
+hash. The normal x86_64 build runs although cells have no AVX.
+
+`bun compile` refuses to build for another platform. `xtask` compiles the
+demo only where the host has the cells' architecture, as it packs the
+distribution's programs: CI's AArch64 runners build their own, and elsewhere
+the compiled program's tests say that they did not run. The build with a JIT
+is packed on any host.

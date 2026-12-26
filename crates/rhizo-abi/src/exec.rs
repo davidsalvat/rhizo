@@ -3,6 +3,7 @@
 //! from their files' pages as Linux's `execve` maps them.
 
 use crate::pages::FilePages;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use rhizo_cell::elf::{ElfError, Image, Machine};
 use rhizo_cell::space::Frames;
@@ -48,7 +49,19 @@ impl Loading {
     ) -> Result<Self, ExecError> {
         let main = fs.held_file(path).map_err(ExecError::File)?;
         let head = main.page(0);
-        let image = Image::parse_file(head.bytes(), main.size(), machine)?;
+        let mut two = Vec::new();
+        let image = match Image::parse_file(head.bytes(), main.size(), machine) {
+            // Its headers may go on in the next page, and no further.
+            Err(ElfError::Truncated) if main.size() > head.bytes().len() as u64 => {
+                let next = main.page(1);
+                two.try_reserve_exact(head.bytes().len() + next.bytes().len())
+                    .map_err(|_| ElfError::OutOfMemory)?;
+                two.extend_from_slice(head.bytes());
+                two.extend_from_slice(next.bytes());
+                Image::parse_file(&two, main.size(), machine)?
+            }
+            image => image?,
+        };
         let mut interp = None;
         let interp_head;
         let interp_image = match image.interpreter() {
@@ -246,6 +259,43 @@ mod tests {
         }
         m.cache.trim(&mut m.frames);
         assert_eq!(m.frames.outstanding(), 0);
+    }
+
+    /// A program of 64 segments whose headers end in the second page of its
+    /// file starts, every segment in place; headers past that page do not.
+    #[test]
+    fn program_headers_may_end_in_the_second_page() {
+        let segments: Vec<(u64, u32, &[u8], u64)> = (0..64)
+            .map(|i| (0x40_0000 + i * 0x2000, 4, &b"DATA"[..], 4))
+            .collect();
+        let at = |phoff: usize| {
+            let mut file = elf_with(183, 2, &segments, None);
+            let mut headers = file[64..64 + 64 * 56].to_vec();
+            // The first segment's bytes were in the second page: it takes
+            // the next one's, which are the same.
+            headers[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            file[phoff..phoff + headers.len()].copy_from_slice(&headers);
+            file[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+            file
+        };
+        let mut fs = Fs::new();
+        // As `bun compile` places them: they end at 760 + 64 * 56 = 4344.
+        fs.put_file(b"/prog", &at(760)).unwrap();
+        fs.put_file(b"/past", &at(0x2000 - 64 * 56 + 8)).unwrap();
+        let mut m = Machine {
+            fs,
+            mem: FakePhysicalMemory::new(),
+            frames: CountingFrames::new(1024),
+            cache: PageCache::new(),
+        };
+        let cell = m.exec(b"/prog").unwrap();
+        for &(vaddr, ..) in &segments {
+            assert_eq!(&m.read(&cell, vaddr), b"DATA", "{vaddr:#x}");
+        }
+        assert_eq!(
+            m.exec(b"/past").unwrap_err(),
+            ExecError::Elf(ElfError::Truncated)
+        );
     }
 
     /// A program written over or removed between two pieces of its load, with
