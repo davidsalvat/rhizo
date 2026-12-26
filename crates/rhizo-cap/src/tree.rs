@@ -941,6 +941,13 @@ impl Tree {
     /// What cell `id` reserved from its limits: its module budget whole,
     /// and the sum of its other children's charges.
     fn reserved_by(&self, id: u32) -> Limits {
+        self.reserved_with_modules(id).0
+    }
+
+    /// [`reserved_by`](Self::reserved_by), and the memory of the module
+    /// budget its module children took, both in one walk of its children.
+    #[inline]
+    fn reserved_with_modules(&self, id: u32) -> (Limits, u64) {
         // One look for the cell and one for each child: the tree holds
         // thousands of cells, and every move and quota sync sums this.
         let n = self.node(id);
@@ -948,15 +955,17 @@ impl Tree {
             true => n.modules().budget().as_limits(),
             false => Limits::ZERO,
         };
+        let mut modules = 0u64;
         let mut at = n.first_child;
         while at != HOST {
             let c = self.node(at);
-            if !c.module {
-                sum = sum.add(c.limits.charge());
+            match c.module {
+                true => modules = modules.saturating_add(c.limits.charge().memory),
+                false => sum = sum.add(c.limits.charge()),
             }
             at = c.next_sibling;
         }
-        sum
+        (sum, modules)
     }
 
     /// What cell `id`'s module children took: the sum of their charges.
@@ -1017,6 +1026,20 @@ impl Tree {
     /// reservations.
     pub fn own(&self, id: u32) -> Option<Limits> {
         self.get(id).map(|n| n.limits.left(self.reserved_by(id)))
+    }
+
+    /// [`own`](Self::own), and the memory left of its module budget, which
+    /// the kernel sets aside for the modules to come (spec
+    /// `cell-hierarchy`, reserved roots).
+    pub fn own_with_modules(&self, id: u32) -> Option<(Limits, u64)> {
+        self.get(id).map(|n| {
+            let (reserved, modules) = self.reserved_with_modules(id);
+            let budget = match n.moduled {
+                true => n.modules().budget().memory,
+                false => 0,
+            };
+            (n.limits.left(reserved), budget.saturating_sub(modules))
+        })
     }
 
     /// The free budget of cell `id`, which uses `used` itself (design D4):
@@ -2224,7 +2247,9 @@ impl Tree {
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
-        if n.children > 0 && !limits.bounded() {
+        // As `set_modules`: no budget without limits to carve it from.
+        let budgeted = n.moduled && n.modules().budget() != modules::Budget::ZERO;
+        if (n.children > 0 || budgeted) && !limits.bounded() {
             return Err(Error::Unlimited);
         }
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
@@ -2477,7 +2502,8 @@ impl Tree {
             if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
                 return Err("a cell that may leave a module budget");
             }
-            if count > 0 && !n.limits.bounded() {
+            let budgeted = n.modules().budget() != modules::Budget::ZERO;
+            if (count > 0 || budgeted) && !n.limits.bounded() {
                 return Err("children under unbounded limits");
             }
             if n.depth == 0 || n.depth > DEPTH_MAX || (n.is_root() != (n.depth == 1)) {

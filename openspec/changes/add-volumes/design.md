@@ -462,13 +462,22 @@ As built (task 3.2b):
 - The steps that take milliseconds (the tree's check at the end of an
   attach, the free at a detach) follow a grant by the host, once each: no
   cell can ask for another.
-- An `fsync` beside a cell that never stops, on the same CPU, waits for
-  slices of about 20 ms: the boot CPU takes an answer only between slices,
-  and a commit is three requests, one after another. The next one leaves as
-  soon as an answer is taken; the cell then waits its turn too. Measured
-  (x86_64, one CPU, emulated): a write, an `fsync`, a read and a short sleep
-  take 72 ms, 3.5 slices of the other cell, against 4 ms alone. At worst
-  they are 5 slices: three requests and two wake-ups. Task 3.4c takes it up.
+- An `fsync` beside a cell that never stops, on the same CPU, waits for its
+  slices of about 20 ms: the boot CPU takes an answer only between slices, a
+  commit is three requests, one after another, and the cell then waits its
+  turn too.
+- So the boot CPU, the only one that looks at the disk, runs half slices
+  while the disk has requests (task 3.4c): a timer tick ends a slice that ran
+  for half its length. A write, an `fsync`, a read and a short sleep then
+  take 67 ms instead of 107 beside one busy cell, and 119 instead of 132
+  beside two (x86_64, one CPU, emulated, medians of six). Looking at the disk
+  at the tick instead, inside the slice, gave 85 and 128 ms and took more
+  code: a slice has one tick before the one that ends it.
+- A cell can keep the disk busy for ever, and the slices of that CPU short.
+  Two busy cells beside it then pay 0.013 % of their time (150 million rounds
+  each, 77 turns instead of 40, about 2,700 instructions a turn; what caches
+  lose is not in this figure). It moves no CPU time between domains: weights
+  and caps count time, not slices.
 - When a volume fails, the console says so once. It detaches with its last
   grant, without its last commit. The host keeps what attaching it again
   needs.
@@ -622,6 +631,7 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.attach_ms` | Attach of a volume with 8,192 files and 1 GiB |
 | `volume.load_ms` | A cell loaded from bytes with its volume bound, attached already |
 | `volume.poll_insns` | A poll of the disk beside a commit, 32 volumes attached |
+| `volume.fsync_busy_us` | A write, an `fsync`, a read and a short sleep beside a cell that never stops, on one CPU |
 | `volume.revoke_copies_insns` | A revoke that ends the mounts of 500 suspended copies |
 | `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
 

@@ -85,8 +85,8 @@ They are the tests of tasks 1.2 and 1.3.
 
 ## D3. How many calls at once
 
-- Sessions do not bound them. A hosted session holds no device memory, so
-  `accel.mem` bounds nothing. The constants allow 128 channel ends for a
+- Sessions do not bound them. `accel.mem` counts what a hosted session
+  says (D7), not how many calls it makes. The constants allow 128 channel ends for a
   cell and 65,536 cells: **8,388,608 sessions**. A handle's
   `accel.sessions` is 4 by default, but the operator may set any number.
 - **At most 64 hosted calls in flight, and at most 16 for one domain.** A
@@ -193,16 +193,66 @@ again. The cell would also have to know whether its text was kept.
   does not know a kernel's messages, and must not trust one to check: such
   a reply ended the connection, and with it every domain's sessions.
 
+## D7. How much hosted transcripts may hold
+
+The broker keeps each hosted session's transcript in the host's memory.
+Nothing bounded it: `accel.mem` counted 0 there.
+
+- **`accel.mem` counts a byte for each byte of text**, the answer asked
+  for with it, and a turn past it fails with `EDQUOT`, as on a local
+  model. A hosted model's token is a byte, so the kernel needs no change.
+- **That does not bound the host.** The default of 256 MiB is for each
+  handle: N handles may hold N times that. So the broker has bounds of its
+  own: **128 MiB for one domain and 512 MiB in all**, refused at once with
+  `EIO`, which means that the same turn may work later. `EDQUOT` always
+  means the cell's own handle.
+  - 128 MiB is about thirty contexts of a million of a model's own tokens.
+  - A domain cannot take it all; four together can, as with what waits
+    (D2).
+  - A handle of more than 128 MiB on a hosted model meets this bound
+    first.
+- **These two count more than the text**, because forks make it cheap to
+  hold more: a session of many one-byte messages holds far more than its
+  bytes, and each fork copies it.
+  - 64 bytes for each message.
+  - A call's copy of the transcript, from its start to its end, even if
+    its session closed meanwhile. So a turn needs room for the transcript
+    twice, and the longest that still takes turns is about 64 MiB.
+  - A fork's copy. With room for the copy but not for the call that warms
+    the provider's cache, the fork is made without that call, as when it
+    fails (D1).
+- **What they leave out.** Text that grows by small turns may take twice
+  its length. A call sends its copy as JSON, which holds the text once
+  more, or six times if it is all control characters. If the 512 MiB
+  are full:
+
+  | What fills it | The host's memory |
+  |---|---|
+  | transcripts, no calls | up to 1 GiB |
+  | half transcripts, half calls, ordinary text | up to 1 GiB |
+  | the same, all control characters | up to 2.3 GiB |
+
+  Besides, building a call copies its transcript once more, one call at a
+  time. A provider's answer is read up to 16 MiB, so 64 providers' answers
+  far longer than was asked for take 1 GiB, and twice that while read.
+- **A context put back** (D5) counts the same: the same text, in parts of
+  16,384 tokens, no more messages than its turns were. It fitted its
+  handle before, so it fits again. It may meet the host's bounds halfway,
+  if others took the room meanwhile: the turn behind it fails with `EIO`,
+  and the next one goes on from the parts already there.
+- **For an operator who upgrades:** a small `--accel-mem` on a hosted
+  model takes effect for the first time. The help says what it counts, and
+  the broker prints one line at the first request it refuses for it.
+- `accel.mem` is checked for each session, against what the handle's
+  others held when it was opened, as on a local model. Sessions opened
+  together may pass it together; the host's bounds hold all the same.
+
 ## Known gaps
 
 **A cell that reads no answers loses some.** Its queue holds 256 KiB, and
 an answer that finds it full is dropped, as before. Four of the longest
 fill it.
 
-
-**A hosted session's transcript has no limit of its own.** The broker
-keeps it whole, and `accel.mem` bounds nothing there, as in D3. That is so
-today, and this change bounds only what waits.
 
 **A failed turn is charged to nobody.** A provider may work, and bill, for
 a turn whose answer never came, as when the time ran out. The operator
