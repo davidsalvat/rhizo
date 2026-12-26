@@ -32,7 +32,11 @@ impl PageSource for FramePages {
         .flatten();
         #[cfg(feature = "cells")]
         let Some(phys) = phys else {
-            return window::alloc(count);
+            let pages = window::alloc(count);
+            if pages.is_some() {
+                crate::memory::heap_took(count);
+            }
+            return pages;
         };
         #[cfg(not(feature = "cells"))]
         let phys = phys?;
