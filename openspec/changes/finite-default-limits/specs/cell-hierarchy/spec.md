@@ -33,7 +33,8 @@ memory aside.
 The kernel SHALL count the memory a cell without a memory limit takes to copy
 pages it shares, and SHALL refuse a copy that would take that count past three
 times what is then left free. What the cell holds besides SHALL NOT count
-there. Only the host SHALL be able to set the count back to zero.
+there. Only the host SHALL be able to set the count back to zero. A page such
+a cell gives back SHALL count as given back only when no other cell holds it.
 
 #### Scenario: Copies write what they share
 - **WHEN** a cell without a memory limit and its copy, or two cells of a template, write pages they share, one after another
@@ -42,6 +43,10 @@ there. Only the host SHALL be able to set the count back to zero.
 #### Scenario: A big cell is forked
 - **WHEN** a cell at the most the rule lets it hold is forked three times, and each of the four writes a little of what it shares
 - **THEN** all four go on
+
+#### Scenario: Giving back what others hold
+- **WHEN** a copy of a cell without a memory limit takes memory until refused, unmaps as much of what it shares, and starts again
+- **THEN** a sixteenth of what was free for cells is left
 
 #### Scenario: Asking for copies clears nothing
 - **WHEN** a cell without a memory limit asks for a copy of itself, which is refused, between its writes to pages it shares

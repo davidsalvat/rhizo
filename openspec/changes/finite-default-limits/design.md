@@ -114,9 +114,26 @@ zero. Two things follow.
   against. A copy may take three quarters of what is left, as any new cell.
 - **Pages it shares.** Writing one takes a frame, for the source as for the
   copy, that no meter of a cell without a limit counts. So each such cell
-  counts the frames it *copied*: taken to copy what it shares, and not given
-  back. The next one is refused when that count would pass three times what
-  is left. Copying is treated as new memory is.
+  counts the frames it *copied*, page tables included. The next one is
+  refused when that count would pass three times what is left. Copying is
+  treated as new memory is.
+- **Giving back.** Unmapping a page that others still hold frees nothing, so
+  it takes nothing off what the cell holds. A cell was credited for each
+  such page: a copy that took all it could, unmapped as much of what it
+  shared and started again left 1.9 % of the memory (task 1.2). Now only a
+  frame's last holder is credited. A source that unmaps what its copies
+  still hold keeps it in its count until it is suspended and resumed: it can
+  be told `ENOMEM` earlier. Memory both writable and executable, which gets
+  its pages at the first touch, is the one place where that ends it (D6). A
+  cell with a limit is credited as before.
+
+**A copy unmapped still counts.** Nothing tells a copied frame from another
+once it is mapped, so only what is freed within the write itself (a page
+another holder let go meanwhile, small pages joined in a 2 MiB one) is taken
+off. The cost: a copy that lives long, wrote 100 MiB of what it shared and
+unmapped them all, is ended at a write to a shared page, or to a private
+page of a file, once less than 33 MiB is free. The host's next fork of it, or
+a suspend and resume, clears that.
 
 **Why not all it shares.** The first design counted what a copy shares as
 held. A write cannot return `ENOMEM`: a page refused there ends the cell. A
@@ -149,6 +166,13 @@ host's alone:
 | The cell asks for a copy of itself | kept: the kernel makes the copy before the tree refuses it, so the reset is not in what both share |
 | The host sets a memory limit | zero, as it is under the limit instead |
 
+**Files are not covered yet.** A copy also shares its source's file data,
+which the kernel keeps in blocks. Measured the same way, a copy that
+truncates a shared file of half the memory, to write another, leaves 1.5 %,
+and one that writes the shared file again leaves nothing. Both end in
+`ENOSPC`, not in the cell's end. The fix is in the file system and is task
+1.4, before `rhizo up` turns the rule on.
+
 A cell has no request to suspend, resume, load or fork another; what it may
 ask for (children, modules, moves in the tree) makes no cell without a limit.
 
@@ -156,7 +180,8 @@ The count is not saved: the snapshot format does not change.
 
 **Shown (task 1.2).** Two holders of half the memory that each write 22.5 %
 of it: without this, 5 % stays free and none is refused; with it the second
-is, and a new cell of 10 % runs. The same with cells of a template. A cell
+is, and a new cell of 10 % runs. The same with cells of a template. A copy
+that trades shared pages for new ones leaves 13 %. A cell
 that holds 85 % is forked, and it and its copy go on; so do one of 72 % and
 its three copies.
 

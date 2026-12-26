@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_big_cell_and_its_copies_go_on),
     ktest_case!(refused_forks_do_not_clear_what_a_cell_copied),
     ktest_case!(a_cell_forked_often_goes_on),
+    ktest_case!(giving_back_what_others_hold_gives_nothing),
     ktest_case!(copies_given_back_do_not_count),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
@@ -502,6 +503,37 @@ fn copies_that_write_what_they_share_leave_memory_free() {
         let new = spawn(&mut host, "ballast", &[b"all", new.as_bytes()]);
         host.run(|h| h.finished(new).is_some());
         assert_eq!(ended(&host, new).0, Ending::Exit(0));
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Hostile (spec `cell-hierarchy`, "Giving back what others hold"): a copy
+/// of a cell of half the memory, or a cell of a template of as much, takes
+/// memory until refused, unmaps as much of what it shares, which frees
+/// nothing, and starts again. A sixteenth is left, as with any other cell.
+fn giving_back_what_others_hold_gives_nothing() {
+    let before = memory_balance();
+    let _rule = LeaveFree::on();
+    for template in [false, true] {
+        let mut host = Host::new();
+        let free = free_for_cells();
+        let all = even_mib(free >> 20, 500);
+        let source = spawn(&mut host, "hog", &[b"trades", all.as_bytes()]);
+        host.run(|h| h.output(source) == Some(b"filled\n"));
+        let copy = if template {
+            assert!(host.freeze(source));
+            host.spawn_from_template(source, true, true).expect("made")
+        } else {
+            host.fork(source, 1).expect("forked")[0]
+        };
+        assert!(host.write_file(copy, b"/go", b""));
+        host.run(|h| {
+            h.finished(copy).is_some()
+                || h.output(copy).is_some_and(|o| o.ends_with(b"exhausted\n"))
+        });
+        assert!(host.finished(copy).is_none(), "{:?}", host.finished(copy));
+        let left = free_for_cells();
+        assert!(left >= free / 16, "{left} of {free} left");
     }
     assert_eq!(memory_balance(), before, "every frame came back");
 }
