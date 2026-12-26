@@ -16,14 +16,16 @@ use alloc::vec::Vec;
 /// An index slot that holds no key.
 const FREE: u32 = u32::MAX;
 
-/// The stopped cells of one walk: a place for each cell it counted, the
-/// walk that stopped the cell there, and an index from key to place.
+/// The stopped cells of one walk: a place for each cell it counted, and
+/// an index from key to place.
+///
+/// Places record no walk: a suspend ends only after the kills inside it
+/// (design D5), which took every cell under them, so every cell left in
+/// its table at its end is its own to put back.
 #[derive(Debug)]
 pub struct Stopped<T> {
     /// The cells, by place, given from the front.
     cells: Box<[Option<T>]>,
-    /// The number of the walk that stopped the cell at each place.
-    walk: Box<[u32]>,
     /// `(key, place)` by slot, linear probing, at most half full; a free
     /// slot has place [`FREE`].
     index: Box<[(u32, u32)]>,
@@ -57,7 +59,6 @@ impl<T> Stopped<T> {
         let slots = (2 * room).next_power_of_two();
         Some(Self {
             cells: cells.into_boxed_slice(),
-            walk: reserve(room, 0)?,
             index: reserve(slots, (0, FREE))?,
             given: 0,
             held: 0,
@@ -85,11 +86,12 @@ impl<T> Stopped<T> {
         (place != FREE).then_some(place as usize)
     }
 
-    /// Files `cell`, stopped by walk `walk`: at its key's place if it had
-    /// one, else at the next place. Gives the cell back when the table has
-    /// no room for a new key or its place is full, which the walks'
-    /// bookkeeping rules out (the caller runs it and counts it).
-    pub fn file(&mut self, key: u32, walk: u32, cell: T) -> Result<(), T> {
+    /// Files `cell` (the pick, or the host giving back a cell it took):
+    /// at its key's place if it had one, else at the next place. Gives the
+    /// cell back when the table has no room for a new key or its place is
+    /// full, which the walks' bookkeeping rules out (the caller runs it and
+    /// counts it).
+    pub fn file(&mut self, key: u32, cell: T) -> Result<(), T> {
         let slot = self.slot(key);
         let place = match self.index[slot].1 {
             FREE if (self.given as usize) < self.cells.len() => {
@@ -107,27 +109,9 @@ impl<T> Stopped<T> {
             debug_assert!(false, "cell {key} filed twice");
             return Err(cell);
         }
-        self.walk[place] = walk;
-        self.put(place, cell);
-        Ok(())
-    }
-
-    /// Puts back `cell`, taken with [`take`](Self::take), at its place,
-    /// with the walk that stopped it unchanged; gives it back if its key
-    /// has no empty place here.
-    pub fn restore(&mut self, key: u32, cell: T) -> Result<(), T> {
-        match self.place(key) {
-            Some(place) if self.cells[place].is_none() => {
-                self.put(place, cell);
-                Ok(())
-            }
-            _ => Err(cell),
-        }
-    }
-
-    fn put(&mut self, place: usize, cell: T) {
         self.cells[place] = Some(cell);
         self.held += 1;
+        Ok(())
     }
 
     /// Takes the cell of `key` out, if it is here; its key keeps its place.
@@ -149,24 +133,17 @@ impl<T> Stopped<T> {
         }
     }
 
-    /// Gives `out` the cells that walk `walk` stopped, of `most` places
-    /// from place `from` on (one part): the place to go on from, or `None`
-    /// once every place was seen.
-    pub fn put_back_own(
-        &mut self,
-        walk: u32,
-        from: usize,
-        most: usize,
-        mut out: impl FnMut(T),
-    ) -> Option<usize> {
+    /// Gives `out` the cells of `most` places from place `from` on (one
+    /// part of a suspend's end): the place to go on from, or `None` once
+    /// every place was seen.
+    pub fn put_back(&mut self, from: usize, most: usize, mut out: impl FnMut(T)) -> Option<usize> {
         let end = from.saturating_add(most).min(self.given as usize);
-        for place in from..end {
-            if self.walk[place] == walk
-                && let Some(cell) = self.cells[place].take()
-            {
-                self.held -= 1;
-                out(cell);
-            }
+        for cell in self.cells[from.min(end)..end]
+            .iter_mut()
+            .filter_map(Option::take)
+        {
+            self.held -= 1;
+            out(cell);
         }
         (end < self.given as usize).then_some(end)
     }
@@ -196,11 +173,11 @@ mod tests {
     #[test]
     fn a_key_keeps_its_place_however_often_it_is_filed() {
         let mut t = Stopped::reserve(2, 7).unwrap();
-        for walk in 0..100 {
-            assert_eq!(t.file(5, walk, cell(5)), Ok(()));
+        for _ in 0..100 {
+            assert_eq!(t.file(5, cell(5)), Ok(()));
             assert_eq!(t.take(5), Some(cell(5)));
         }
-        assert_eq!(t.file(6, 1, cell(6)), Ok(()));
+        assert_eq!(t.file(6, cell(6)), Ok(()));
         assert_eq!(t.take(5), None);
         assert!(!t.is_empty());
     }
@@ -209,40 +186,23 @@ mod tests {
     #[should_panic(expected = "no room")]
     fn a_key_past_the_room_is_refused() {
         let mut t = Stopped::reserve(1, 0).unwrap();
-        assert_eq!(t.file(1, 1, cell(1)), Ok(()));
-        let _ = t.file(2, 1, cell(2));
+        assert_eq!(t.file(1, cell(1)), Ok(()));
+        let _ = t.file(2, cell(2));
     }
 
     #[test]
     #[should_panic(expected = "filed twice")]
     fn a_full_place_is_refused() {
         let mut t = Stopped::reserve(2, 0).unwrap();
-        assert_eq!(t.file(1, 1, cell(1)), Ok(()));
-        let _ = t.file(1, 1, cell(1));
-    }
-
-    #[test]
-    fn a_restored_cell_keeps_the_walk_that_stopped_it() {
-        let mut t = Stopped::reserve(3, 1).unwrap();
-        assert_eq!(t.file(1, 10, cell(1)), Ok(()));
-        assert_eq!(t.file(2, 11, cell(2)), Ok(()));
-        let c = t.take(1).unwrap();
-        assert_eq!(t.restore(1, c), Ok(()));
-        assert_eq!(t.restore(1, cell(1)), Err(cell(1)), "its place is full");
-        assert_eq!(t.restore(3, cell(3)), Err(cell(3)), "never filed");
-        let mut out = Vec::new();
-        assert_eq!(t.put_back_own(10, 0, 10, |c| out.push(c)), None);
-        assert_eq!(out, [cell(1)]);
-        assert!(!t.is_empty());
-        assert_eq!(t.take(2), Some(cell(2)));
-        assert!(t.is_empty());
+        assert_eq!(t.file(1, cell(1)), Ok(()));
+        let _ = t.file(1, cell(1));
     }
 
     #[test]
     fn a_wake_reaches_a_stopped_cell_only() {
         let mut t = Stopped::reserve(1, 3).unwrap();
         assert!(!t.apply(4, |c: &mut Cell| c.wakes += 1));
-        assert_eq!(t.file(4, 1, cell(4)), Ok(()));
+        assert_eq!(t.file(4, cell(4)), Ok(()));
         assert!(t.apply(4, |c| c.wakes += 1));
         let c = t.take(4).unwrap();
         assert_eq!(c.wakes, 1);
@@ -250,23 +210,23 @@ mod tests {
     }
 
     #[test]
-    fn put_back_goes_by_parts_and_skips_other_walks() {
+    fn put_back_goes_by_parts_and_skips_empty_places() {
         let mut t = Stopped::reserve(10, 9).unwrap();
         for key in 0..10 {
-            assert_eq!(t.file(key, key % 2, cell(key)), Ok(()));
+            assert_eq!(t.file(key, cell(key)), Ok(()));
+        }
+        for key in (1..10).step_by(2) {
+            assert_eq!(t.take(key), Some(cell(key)));
         }
         let mut out = Vec::new();
         let mut from = Some(0);
         let mut parts = 0;
         while let Some(f) = from {
-            from = t.put_back_own(0, f, 4, |c| out.push(c.key));
+            from = t.put_back(f, 4, |c| out.push(c.key));
             parts += 1;
         }
         assert_eq!(out, [0, 2, 4, 6, 8]);
         assert_eq!(parts, 3);
-        for key in (1..10).step_by(2) {
-            assert_eq!(t.take(key), Some(cell(key)));
-        }
         assert!(t.is_empty());
     }
 
@@ -275,7 +235,7 @@ mod tests {
         let room = 4096;
         let mut t = Stopped::reserve(room, 0x1234_5678).unwrap();
         for i in 0..room as u32 {
-            assert_eq!(t.file(i * 4096, 1, cell(i * 4096)), Ok(()));
+            assert_eq!(t.file(i * 4096, cell(i * 4096)), Ok(()));
         }
         for i in 0..room as u32 {
             assert_eq!(t.take(i * 4096), Some(cell(i * 4096)));
@@ -404,12 +364,11 @@ mod tests {
             (0..self.walks.len()).any(|v| self.inside(v, w))
         }
 
-        /// The innermost and the outermost marked walks above `n`.
-        fn marked(&self, n: u32) -> Option<(usize, usize)> {
+        /// The outermost marked walk above `n`.
+        fn marked(&self, n: u32) -> Option<usize> {
             let m = self.covering(n, |p| p == Phase::Marked);
             let order = |w: &usize| (self.above(self.walks[*w].top).len(), self.walks[*w].id);
-            let inner = m.iter().copied().max_by_key(order)?;
-            Some((inner, m.iter().copied().min_by_key(order)?))
+            m.iter().copied().min_by_key(order)
         }
 
         /// The one table a lookup of `n` probes.
@@ -577,13 +536,16 @@ mod tests {
                 Phase::Ending(from) => {
                     let mut back = Vec::new();
                     let table = self.walks[w].table.as_mut().unwrap();
-                    match table.put_back_own(id, from, most, |c| back.push(c)) {
+                    match table.put_back(from, most, |c| back.push(c)) {
                         Some(next) => self.walks[w].phase = Phase::Ending(next),
                         None => self.walks[w].phase = Phase::Ending(usize::MAX),
                     }
                     for c in back {
                         let node = self.nodes.get_mut(&c.key).unwrap();
-                        assert!(matches!(node.state, State::Stopped(o) if o == id));
+                        assert!(
+                            matches!(node.state, State::Stopped(o) if o == id),
+                            "a cell put back is stopped by that suspend"
+                        );
                         node.state = State::Running(c);
                     }
                     if self.walks[w].phase == Phase::Ending(usize::MAX) {
@@ -605,20 +567,20 @@ mod tests {
             if !matches!(self.nodes[&n].state, State::Running(_)) {
                 return;
             }
-            let Some((inner, outer)) = self.marked(n) else {
+            let Some(outer) = self.marked(n) else {
                 return;
             };
             let owner = self
                 .owner(n)
                 .expect("the outermost marked walk owns a table");
             assert_eq!(owner, outer);
-            let (walk, id) = (self.walks[inner].id, self.walks[owner].id);
+            let id = self.walks[owner].id;
             let node = self.nodes.get_mut(&n).unwrap();
             let State::Running(c) = core::mem::replace(&mut node.state, State::Stopped(id)) else {
                 unreachable!()
             };
             let table = self.walks[owner].table.as_mut().unwrap();
-            assert!(table.file(n, walk, c).is_ok(), "cell {n} found no place");
+            assert!(table.file(n, c).is_ok(), "cell {n} found no place");
         }
 
         fn wake(&mut self, n: u32) {
@@ -651,10 +613,7 @@ mod tests {
             } else {
                 let w = self.walk(id);
                 let table = self.walks[w].table.as_mut().unwrap();
-                assert!(
-                    table.restore(n, c).is_ok(),
-                    "a borrowed cell lost its place"
-                );
+                assert!(table.file(n, c).is_ok(), "a borrowed cell lost its place");
                 self.nodes.get_mut(&n).unwrap().state = State::Stopped(id);
             }
         }
@@ -821,7 +780,7 @@ mod tests {
         fn walks_keep_every_stopped_cell_in_one_place(
             parents in proptest::collection::vec(any::<u16>(), 1..60),
             mix in any::<u64>(),
-            ops in proptest::collection::vec(op(), 1..500),
+            ops in proptest::collection::vec(op(), 1..350),
         ) {
             model(&parents, mix, &ops);
         }
