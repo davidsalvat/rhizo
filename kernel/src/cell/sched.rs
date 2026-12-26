@@ -650,11 +650,17 @@ pub(super) fn run_cpu(shared: u64) -> u64 {
     0
 }
 
+/// The tags of every host's cells, in the kinds of boot that try it.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+pub(super) static POOL: Global<Option<TagPool>> = Global::new(None);
+
 /// Gives tag `tag` back, for another cell to take.
 pub(super) fn given_back(s: &mut Shared, tag: u16) {
     #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
-    if user::turn() == 9 {
-        return;
+    match user::turn() {
+        9 => return,
+        3 | 7 => return POOL.with(|p| p.as_mut().expect("a pool").free(tag)),
+        _ => {}
     }
     s.tags.free(tag);
 }

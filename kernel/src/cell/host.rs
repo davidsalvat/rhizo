@@ -488,6 +488,10 @@ impl Host {
                 assert!(next < 4096, "a tag for each cell");
                 Some(next)
             }
+            3 | 7 if tag.is_some() => sched::POOL.with(|p| {
+                p.get_or_insert_with(|| TagPool::new(MAX_TAG.load(Ordering::Relaxed)))
+                    .alloc()
+            }),
             _ => tag,
         };
         if tag.is_none() {

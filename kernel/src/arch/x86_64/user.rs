@@ -306,10 +306,9 @@ pub fn init_tags(asked: bool) -> u16 {
 }
 
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
-/// 1 without tags nor KPTI, 2 without tags, 3 with everything flushed (CR4) at
-/// a flushing entry, 4 the same without KPTI, 5 without KPTI, 6 with the
-/// change and without KPTI, 7 with everything dropped by
-/// `INVPCID` there, 8 with the change, 9 with no tag given twice.
+/// 1 without tags nor KPTI, 2 without tags, 3 with one pool of tags for every
+/// host and without KPTI, 4 everything flushed (CR4) at a flushing entry, 5 without KPTI, 6 with the
+/// change and without KPTI, 7 with one pool of tags for every host, 8 with the change, 9 with no tag given twice.
 #[cfg(feature = "ktest")]
 pub fn turn() -> u64 {
     static TURN: AtomicU64 = AtomicU64::new(0);
@@ -474,14 +473,7 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
         if flush || last != cr3 {
             switched(cpu, cr3, tag, flush);
         }
-        let drops = match turn() {
-            7 => Some(2u64),
-            _ => None,
-        };
-        if let Some(drops) = drops.filter(|_| flush && tag != 0) {
-            drop_by_invpcid(drops, tag);
-        }
-        if flush && matches!(turn(), 3 | 4) {
+        if flush && turn() == 4 {
             super::cpu::flush_all();
         }
     }

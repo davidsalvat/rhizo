@@ -607,7 +607,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// them, then what it wrote, and never another cell's.
 fn pages_mapped_again_are_new() {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 4 | 5 | 6));
+    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 3 | 5 | 6));
     let mut host = Host::new();
     let cells: Vec<_> = [b"1", b"2", b"3"]
         .iter()
@@ -629,7 +629,7 @@ fn pages_mapped_again_are_new() {
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 4 | 5 | 6));
+    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 3 | 5 | 6));
     crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
     #[cfg(target_arch = "x86_64")]
     {
