@@ -391,6 +391,22 @@ pub fn cell_may_hold(bytes: u64, holds: u64) -> bool {
     with_frames(|f| leaves_plenty(f, count) || leaves_enough(f, count, holds)).unwrap_or(false)
 }
 
+/// Sets `bytes` aside in [`RESERVE`] for a root or a volume, under one hold of
+/// the allocator's lock, if cells may take them: no other CPU takes them
+/// between the check and what counts them.
+#[cfg(feature = "cells")]
+pub fn admit(bytes: u64) -> bool {
+    let count = bytes.div_ceil(FRAME_SIZE);
+    with_frames(|f| {
+        let fits = leaves_plenty(f, count) || leaves_enough(f, count, 0);
+        if fits {
+            RESERVE.hold(count);
+        }
+        fits
+    })
+    .unwrap_or(false)
+}
+
 /// Frames each CPU holds in [`RESERVE`] for a copy it is making
 /// ([`set_aside`]), less those the kernel heap took for it since.
 #[cfg(feature = "cells")]
