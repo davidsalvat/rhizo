@@ -521,13 +521,14 @@ fn a_cell_that_ends_as_the_host_waits_for_it() {
         ..Quota::DEFAULT
     };
     let mut host = Host::new();
-    let mut started = false;
+    let spinner = spawn(&mut host, "spin", &[]); // keeps the run going
+    let (mut started, mut rounds) = (false, 0);
     host.run(|h| {
         // Asked once before the other CPUs start.
         if !core::mem::replace(&mut started, true) {
             return false;
         }
-        for round in 0..20 {
+        while rounds < 20 {
             let id = spawn(h, "hog", &[]);
             assert!(h.set_quota(id, limit));
             while h.charged_frames(id).is_some() {
@@ -537,11 +538,14 @@ fn a_cell_that_ends_as_the_host_waits_for_it() {
                     core::hint::spin_loop();
                 }
             }
-            let end = (Ending::Exit(0), expected_output("hog").into());
-            assert_eq!(ended(h, id), end, "round {round}");
+            let end = (Ending::Exit(0), "exhausted\n".into());
+            assert_eq!(ended(h, id), end, "round {rounds}");
+            rounds += 1;
         }
         true
     });
+    assert_eq!(rounds, 20);
+    assert!(host.kill(spinner));
     assert_eq!(host.live(), 0);
 }
 
