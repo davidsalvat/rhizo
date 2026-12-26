@@ -429,3 +429,66 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>) -> Result<(u32, (Instant, Instant
 fn write(path: &Path, bytes: &[u8]) -> Result {
     std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
+
+/// A/B of #805 (measurement only, never merged): boots of `before` and
+/// `after` in turns, each with its rounds and a save and a load beside a
+/// spinner, then one boot of each with 2 CPUs and the spinner. Prints the
+/// medians of each.
+pub fn ab(
+    vmm: Vmm,
+    accel: Accel,
+    kernels: [(&str, &Path); 2],
+    runs: usize,
+    mib: u16,
+    dir: &Path,
+) -> Result {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut all: Vec<(String, Samples)> = Vec::new();
+    for (label, _) in kernels {
+        all.push((label.to_string(), Samples::new()));
+        all.push((format!("{label} 2 CPUs"), Samples::new()));
+    }
+    let mut expected = None;
+    for boot in 0..2 * runs {
+        let (label, kernel) = kernels[boot % 2];
+        report::text(&format!("ab: {label}, {mib} MiB, boot {}", boot / 2 + 1));
+        let mut vm = Vm::start(
+            vmm,
+            kernel,
+            run_options(accel, CPUS, MEMORY_MIB),
+            Stdio::null(),
+        )?;
+        let samples = &mut all[2 * (boot % 2)].1;
+        for _ in 0..SAMPLES {
+            round(&mut vm, vmm, mib, &mut expected, dir, samples)?;
+        }
+        beside_a_spinner(&mut vm, vmm, mib, samples)?;
+        vm.shutdown();
+    }
+    for (i, (_, kernel)) in kernels.into_iter().enumerate() {
+        let mut vm = Vm::start(
+            vmm,
+            kernel,
+            run_options(accel, 2, MEMORY_MIB),
+            Stdio::null(),
+        )?;
+        beside_a_spinner(&mut vm, vmm, mib, &mut all[2 * i + 1].1)?;
+        vm.shutdown();
+    }
+    for (label, samples) in &all {
+        for ((name, _), values) in samples {
+            if name.starts_with("file_save_") || name.starts_with("file_load_") {
+                let mut v = values.clone();
+                v.sort_by(f64::total_cmp);
+                report::text(&format!(
+                    "ab: {label}, {mib} MiB, {name}: median {:.0} µs, min {:.0}, max {:.0} (n={})",
+                    v[v.len() / 2],
+                    v[0],
+                    v[v.len() - 1],
+                    v.len()
+                ));
+            }
+        }
+    }
+    Ok(())
+}

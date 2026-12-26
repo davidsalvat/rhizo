@@ -34,8 +34,12 @@ jobs:
           qemu: qemu-system-x86
       - name: Check KVM
         run: ls -l /dev/kvm
+      - name: The checkout before (#805's base)
+        run: |
+          git fetch --depth 1 origin 6aceec31230e6efb95a88adba966da833e99a667
+          git worktree add ../before FETCH_HEAD
       - name: Compare
-        run: cargo xtask --arch x86_64 compare --output compare-results.json
+        run: RHIZO_BEFORE=$PWD/../before cargo xtask --arch x86_64 compare --output compare-results.json
       - name: Publish the table
         if: always()
         run: |
