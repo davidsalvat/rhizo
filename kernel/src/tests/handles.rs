@@ -724,9 +724,11 @@ fn a_copy_without_memory_for_a_message() {
         assert_eq!(output(host, id), expected);
     };
     let open = crate::cell::open_sockets();
+    let aside = memory::RESERVE.frames();
     let mut without = 0;
     refused(&mut || without = host.fork(cell, 1).expect("forked")[0]);
     let with = host.fork(cell, 1).expect("forked")[0];
+    assert_eq!(memory::RESERVE.frames(), aside, "all of it given back");
     ends(&mut host, without, "inner eof\n");
     ends(&mut host, with, ALL);
     assert_eq!(crate::cell::open_sockets(), open, "nothing left of them");

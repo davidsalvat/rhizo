@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(every_cpu_has_its_number_and_own_stack),
     ktest_case!(kernel_globals_are_safe_across_cpus),
     ktest_case!(memory_set_aside_is_given_once),
+    ktest_case!(memory_set_aside_within_a_copy),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
@@ -139,6 +140,44 @@ fn memory_set_aside_is_given_once() {
             crate::smp::join(cpu);
         });
         assert_eq!(memory::RESERVE.frames(), before);
+    }
+}
+
+/// Holds memory as a copy does and, within it, as a queue does twice, the
+/// second refused; the heap takes one of the frames of the queue. 0 if what
+/// is set aside is right after each step.
+fn hold_within(_: u64) -> u64 {
+    const COPY: u64 = 8;
+    const QUEUE: u64 = 4;
+    let before = memory::RESERVE.frames();
+    let is = |more: u64| memory::RESERVE.frames() == before + more;
+    let ask = |frames: u64| memory::set_aside(frames * FRAME_SIZE, 0, 0);
+    let free = memory::free_for_cells();
+    let mut right = ask(COPY) && is(COPY);
+    // What the copy holds is not there for the queue to take.
+    right &= !memory::set_aside_within(|| ask(free - COPY + 1)) && is(COPY);
+    right &= memory::set_aside_within(|| ask(free - COPY)) && is(free);
+    memory::release_within();
+    right &= memory::set_aside_within(|| ask(QUEUE));
+    right &= is(COPY + QUEUE);
+    memory::heap_took(1);
+    right &= is(COPY + QUEUE - 1);
+    memory::release_within();
+    right &= is(COPY);
+    memory::heap_took(1);
+    right &= is(COPY - 1);
+    memory::release_aside();
+    (!(right && is(0))).into()
+}
+
+/// A queue that grows while its CPU makes a copy takes nothing from what the
+/// copy holds, and leaves it held: neither is set aside for ever (spec
+/// `cell-hierarchy`, "Queues ask before they grow"). On each CPU in turn.
+fn memory_set_aside_within_a_copy() {
+    assert_eq!(hold_within(0), 0);
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, hold_within, 0);
+        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
     }
 }
 

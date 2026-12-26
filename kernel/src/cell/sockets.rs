@@ -23,7 +23,7 @@ pub(super) fn queue_may_take(bytes: u64, holds: u64) -> bool {
     if REFUSED_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
         return false;
     }
-    image::set_aside(bytes, 0, holds.div_ceil(FRAME_SIZE))
+    memory::set_aside_within(|| image::set_aside(bytes, 0, holds.div_ceil(FRAME_SIZE)))
 }
 
 /// The how many-th ask of [`queue_may_take`] from now is refused.
