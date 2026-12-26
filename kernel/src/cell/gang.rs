@@ -191,6 +191,17 @@ impl GangCell {
         self.count_busy();
         self.live.cpus |= 1 << cpu;
         self.live.cell.ran = true;
+        if self.live.cell.threads.open == tid {
+            // As in `run_slice`: the kernel goes on with its cut memory call.
+            let live = &mut *self.live;
+            live.abi.go_on(&mut live.cell);
+            *regs = *live.cell.regs();
+            return match self.syscall(gang, cpu, tid, regs) {
+                After::Resume => Some(tid),
+                After::Switch(next) => next,
+                After::Leave => None,
+            };
+        }
         Some(tid)
     }
 
@@ -316,13 +327,6 @@ impl GangCell {
             // `bound-long-calls`).
             self.put_back(cpu, tid, Some(regs));
             return After::Switch(self.choose(gang, cpu, now_ns(), regs));
-        }
-        if self.live.cell.threads.open == tid {
-            // At its cut memory call: as in `run_slice`.
-            let live = &mut *self.live;
-            live.abi.go_on(&mut live.cell);
-            *regs = *live.cell.regs();
-            return self.syscall(gang, cpu, tid, regs);
         }
         let pc = regs.pc;
         let live = &mut *self.live;

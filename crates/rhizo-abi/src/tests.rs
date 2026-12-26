@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    fn pt(&self) -> PageTable<Aarch64> {
+    pub(crate) fn pt(&self) -> PageTable<Aarch64> {
         PageTable::from_root(self.cell.root)
     }
 

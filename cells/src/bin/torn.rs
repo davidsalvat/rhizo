@@ -6,7 +6,8 @@
 //! `over`: one maps the 8 MiB anew over itself, maps and unmaps others, grows
 //! its heap and changes permissions, while the other reads: it never meets a
 //! hole, and new memory is all zero. Then the code that makes the call maps
-//! the file it comes from over itself.
+//! the file it comes from over itself. With `code` only that, and the file
+//! has no call: the thread runs only what comes after it.
 #![no_std]
 #![no_main]
 
@@ -88,7 +89,27 @@ const CODE: [u8; 8] = [0x01, 0, 0, 0xd4, 0xc0, 0x03, 0x5f, 0xd6];
 #[cfg(target_arch = "x86_64")]
 const CODE: [u8; 3] = [0x0f, 0x05, 0xc3];
 
-/// Maps descriptor `fd`, whose file starts with [`CODE`], at `at`, as code.
+/// [`CODE`] with an instruction no program can run for the call.
+#[cfg(target_arch = "aarch64")]
+const AFTER: [u8; 8] = [0, 0, 0, 0, 0xc0, 0x03, 0x5f, 0xd6];
+#[cfg(target_arch = "x86_64")]
+const AFTER: [u8; 3] = [0x0f, 0x0b, 0xc3];
+
+/// A new file that holds `bytes`.
+fn file(path: &core::ffi::CStr, bytes: &[u8]) -> usize {
+    let path = path.as_ptr() as usize;
+    let fd = syscall(nr::OPENAT, [-100isize as usize, path, 0o102, 0o700, 0, 0]);
+    check(fd >= 0, "open");
+    let fd = fd as usize;
+    let written = syscall(
+        nr::WRITE,
+        [fd, bytes.as_ptr() as usize, bytes.len(), 0, 0, 0],
+    );
+    check(written == bytes.len() as isize, "write");
+    fd
+}
+
+/// Maps descriptor `fd`, whose file starts with [`CODE`] or [`AFTER`], at `at`, as code.
 /// With `by`, the code mapped there makes the call.
 fn map_code(at: usize, fd: usize, by: bool) {
     let args = [at, LEN, 5, 0x12, fd, 0];
@@ -96,8 +117,8 @@ fn map_code(at: usize, fd: usize, by: bool) {
     if !by {
         r = syscall(nr::MMAP, args);
     } else {
-        // SAFETY: `CODE` is mapped at `at`: it makes the call, which maps the
-        // same code again, and returns; it takes registers as any call.
+        // SAFETY: `CODE` is mapped at `at`: it makes the call, which leaves
+        // the same code after the call, and returns; it takes registers as any call.
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("blr {}", in(reg) at, in("x8") nr::MMAP,
@@ -119,14 +140,16 @@ fn map_code(at: usize, fd: usize, by: bool) {
 fn over(at: usize) -> i32 {
     let brk = |to: usize| syscall(nr::BRK, [to, 0, 0, 0, 0, 0]) as usize;
     let heap = brk(0).next_multiple_of(4096);
-    let path = c"/code".as_ptr() as usize;
-    let fd = syscall(nr::OPENAT, [-100isize as usize, path, 0o102, 0o700, 0, 0]);
-    check(fd >= 0, "open");
-    let fd = fd as usize;
-    let written = syscall(nr::WRITE, [fd, CODE.as_ptr() as usize, CODE.len(), 0, 0, 0]);
-    check(written == CODE.len() as isize, "write");
+    let fd = file(c"/code", &CODE);
     let code = map(0, LEN + PART, 0, 0).next_multiple_of(PART);
     map_code(code, fd, false);
+    if arg(2).is_some() {
+        let after = file(c"/after", &AFTER);
+        loop {
+            map_code(code, after, true);
+            map_code(code, fd, false);
+        }
+    }
     loop {
         map_code(code, fd, true);
         map(at, LEN, 3, 0x10);

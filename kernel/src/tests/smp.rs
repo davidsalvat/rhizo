@@ -31,6 +31,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
     ktest_case!(a_cut_unmapping_is_whole_for_other_threads),
     ktest_case!(cut_mappings_are_whole_for_other_threads),
+    ktest_case!(a_cut_call_goes_on_without_its_code),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -651,19 +652,27 @@ fn long_calls_and_the_host_that_waits() {
 /// behind a cut unmapping" and "A cell saved in the middle"). With one CPU
 /// the unmapping goes on before the other thread and the host come to run.
 fn a_cut_unmapping_is_whole_for_other_threads() {
-    cut_calls_are_whole(&[]);
+    cut_calls_are_whole(&[], true);
 }
 
 /// The same with `mmap`, `brk` and `mprotect`: a thread reads memory another
 /// maps anew over itself and changes the permissions of, and never meets a
 /// hole; new memory is whole and zero, also when the cell is saved half way.
 fn cut_mappings_are_whole_for_other_threads() {
-    cut_calls_are_whole(&[b"over"]);
+    cut_calls_are_whole(&[b"over"], true);
+}
+
+/// Code that makes a call maps other code over itself, which has none: the
+/// thread runs what comes after it, however often its call was cut. Not
+/// saved: loaded back, a thread makes such a call again itself (design D2 of
+/// `bound-long-calls`).
+fn a_cut_call_goes_on_without_its_code() {
+    cut_calls_are_whole(&[b"over", b"code"], false);
 }
 
 /// Runs `torn` with `args` while the host asks for it, until its calls were
-/// often enough found cut.
-fn cut_calls_are_whole(args: &[&[u8]]) {
+/// often enough found cut, and with `saves` saves it every eighth time.
+fn cut_calls_are_whole(args: &[&[u8]], saves: bool) {
     let alone = crate::smp::count() == 1;
     let until = now_ns() + 10_000_000_000;
     let mut host = Host::new();
@@ -673,7 +682,8 @@ fn cut_calls_are_whole(args: &[&[u8]]) {
     host.run(|h| {
         asks += 1;
         cut += u32::from(h.in_a_cut_call(id));
-        if asks.is_multiple_of(8)
+        if saves
+            && asks.is_multiple_of(8)
             && let Some(snapshot) = h.suspend(id)
         {
             let resumed = h.resume(snapshot, Resume::Lazy, true, true);

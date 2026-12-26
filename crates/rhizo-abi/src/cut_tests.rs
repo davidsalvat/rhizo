@@ -5,6 +5,7 @@ use super::tests::World;
 use super::*;
 use proptest::prelude::*;
 use rhizo_cell::threads::Wait;
+use rhizo_mm::paging::Aarch64;
 
 const MUNMAP: u64 = 215;
 const MPROTECT: u64 = 226;
@@ -42,6 +43,19 @@ fn call(w: &mut World, nr: u64, a: &[u64]) -> (i64, Outcome) {
 
 /// The call from start to end, and how often it gave up the CPU.
 fn whole(w: &mut World, nr: u64, a: &[u64]) -> (i64, u32) {
+    whole_saved(w, nr, a, 0)
+}
+
+/// As before a suspend: whether the cut call is to be made again.
+fn undo(w: &mut World) -> bool {
+    let mut tlb = rhizo_hal::testing::RecordingTlb::default();
+    let abi = &w.abi;
+    abi.undo_cut::<Aarch64>(&mut w.cell, &mut w.mem, &mut tlb, &mut w.frames)
+}
+
+/// [`whole`], with the cell saved and loaded back at the first `saves` cuts:
+/// no snapshot holds the progress of a memory call (design D2).
+fn whole_saved(w: &mut World, nr: u64, a: &[u64], saves: u32) -> (i64, u32) {
     let pc = w.cell.regs().pc;
     let mut cuts = 0;
     loop {
@@ -49,6 +63,12 @@ fn whole(w: &mut World, nr: u64, a: &[u64]) -> (i64, u32) {
             (_, Outcome::Yield) => {
                 assert_eq!(w.cell.regs().pc, pc, "back at its call");
                 cuts += 1;
+                if cuts <= saves {
+                    assert!(undo(w));
+                    assert_eq!((w.cell.threads.open, w.cell.threads.current().done), (0, 0));
+                    let next = w.cell.mmap_next;
+                    assert!(w.translate(next).is_none(), "nothing past the last mapping");
+                }
             }
             (result, out) => {
                 assert_eq!((out, w.cell.regs().pc), (Outcome::Resume, pc + 4));
@@ -118,8 +138,8 @@ fn request(kind: u8, from: u64, len: u64, fd: u64, heap: u64) -> (u64, [u64; 6])
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Cut after every part, a memory call does what it does uncut, also
-    /// where it fails or runs out of memory half way.
+    /// Cut after every part, saved or not, a memory call does what it does
+    /// uncut, also where it fails or runs out of memory half way.
     #[test]
     fn cut_after_every_part_it_does_the_same(
         runs in proptest::collection::vec((0u64..600, 1u64..1100), 1..3),
@@ -129,6 +149,7 @@ proptest! {
         reserved in 0u64..1100,
         brk in 0u64..900,
         room in prop_oneof![Just(usize::MAX), 0usize..1000],
+        saves in 0u32..4,
     ) {
         let world = |wanted: bool| {
             let (mut w, end) = mapped(&runs);
@@ -147,14 +168,15 @@ proptest! {
         };
         let ((mut uncut, end, (nr, args)), (mut cut, ..)) = (world(false), world(true));
         let (expected, _) = whole(&mut uncut, nr, &args);
-        let (result, cuts) = whole(&mut cut, nr, &args);
+        let (result, cuts) = whole_saved(&mut cut, nr, &args, saves);
         prop_assert_eq!(result, expected);
         prop_assert_eq!(state(&cut, end), state(&uncut, end));
         prop_assert_eq!(cut.cell.threads.open, 0);
         if kind < 2 && result == 0 {
             let last = args[0] + args[1] - 1;
             let parts = last / LARGE - args[0] / LARGE;
-            prop_assert_eq!(u64::from(cuts), parts);
+            prop_assert!((parts..=parts * 4).contains(&cuts.into()), "{}", cuts);
+            prop_assert!(saves != 0 || u64::from(cuts) == parts);
         }
     }
 }
@@ -223,14 +245,77 @@ fn a_loaded_count_skips_no_check() {
     }
 }
 
+/// `MAP_FIXED` over memory in use: no other thread meets a hole in it, also
+/// in a cell saved between two turns. Where memory runs out all of it goes,
+/// that too in parts.
+#[test]
+fn a_replaced_range_has_no_hole() {
+    let map = [BASE, 4 * LARGE, 3, ANON | MAP_FIXED, 0, 0];
+    let (mut w, end) = mapped(&[(0, 4 * 512)]);
+    w.services.wanted = true;
+    for turn in 0..5 {
+        assert_eq!(call(&mut w, MMAP, &map).1, Outcome::Yield);
+        assert_eq!(pages(&w, end).len(), 4 * 512, "turn {turn}");
+        assert!(turn != 1 || undo(&mut w));
+    }
+    assert_eq!(whole(&mut w, MMAP, &map), (BASE as i64, 0));
+    assert!(state(&w, end).0.iter().all(|p| p.1 == 0));
+
+    // Small pages for a large one: no memory for them all.
+    let fd =
+        w.fs.open(
+            None,
+            b"/f",
+            rhizo_fs::OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap();
+    for _ in 0..4 * 512 {
+        w.fs.write(fd, &[1; FRAME_SIZE as usize], None).unwrap();
+    }
+    w.frames.limit = w.frames.outstanding() + 700;
+    let map = [BASE, 4 * LARGE, 3, MAP_PRIVATE | MAP_FIXED, fd.into(), 0];
+    let (result, cuts) = whole(&mut w, MMAP, &map);
+    assert_eq!(result, -ENOMEM);
+    assert!(cuts > 3, "{cuts}");
+    assert!(pages(&w, end).is_empty());
+}
+
+/// A copy made between two turns shares the tables. With no memory for one
+/// of its own, a suspend cannot take back what the call mapped: it is
+/// refused, and the call goes on, to fail.
+#[test]
+fn no_memory_to_take_back_what_a_call_mapped() {
+    let (mut w, end) = mapped(&[(0, 512)]);
+    w.services.wanted = true;
+    let map = [0, 3 * LARGE, 3, ANON, 0, 0];
+    assert_eq!(call(&mut w, MMAP, &map).1, Outcome::Yield);
+    let copy = w.pt().fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    w.frames.limit = w.frames.outstanding();
+    assert!(!undo(&mut w));
+    let me = w.cell.threads.current().tid;
+    assert_eq!(w.cell.threads.open, me, "the others wait on");
+    assert_eq!(whole(&mut w, MMAP, &map).0, -ENOMEM);
+    assert_eq!((w.cell.threads.open, w.cell.mmap_next), (0, end));
+
+    w.frames.limit = usize::MAX;
+    copy.destroy_lower_half(&mut w.mem, &mut w.frames);
+    let _ = whole(&mut w, MMAP, &map);
+    assert_eq!(whole(&mut w, MMAP, &map).0 as u64 % LARGE, 0);
+}
+
 /// A `mmap` that finds no memory half way also gives back what it mapped in
 /// parts.
 #[test]
 fn the_way_back_is_cut_too() {
     let (mut w, end) = mapped(&[(0, 1)]);
-    w.frames.limit = w.frames.outstanding() + 1600;
     w.services.wanted = true;
-    // From a page after a 2 MiB boundary: small pages first, then large.
+    // From a page after a 2 MiB boundary: small pages, then large.
     let map = [end, 8 * LARGE, 3, ANON | MAP_FIXED, 0, 0];
     w.map(end + 5 * LARGE, FRAME_SIZE, user_rw());
     w.frames.limit = w.frames.outstanding() + 512 + 6;

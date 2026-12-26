@@ -88,7 +88,7 @@ pub(super) fn syscall(
 /// thread (design D4 of `bound-long-calls`).
 #[cold]
 #[inline(never)]
-pub(super) fn go_on(live: &mut Live) -> Outcome {
+fn go_on(live: &mut Live) -> Outcome {
     live.abi.go_on(&mut live.cell);
     let pt = PageTable::<Format>::from_root(live.cell.root);
     let (outcome, _) = syscall(live, pt, false, None);
@@ -199,6 +199,17 @@ pub(super) fn run_slice(
     user::cpu_view(|| live.cell.cpu.hides());
     // Each thread that runs in the slice (design D2 of `add-threads`).
     let back = 'thread: loop {
+        // Its thread is the current one, and runs none of its code before
+        // the end of its call (design D4 of `bound-long-calls`).
+        if live.cell.threads.open != 0 {
+            match go_on(&mut live) {
+                Outcome::Yield => {
+                    key = fp_key(live.cell.id, live.cell.threads.current().tid);
+                    break 'thread Back::Requeue;
+                }
+                _ => continue 'thread,
+            }
+        }
         key = fp_key(live.cell.id, live.cell.threads.current().tid);
         // Signals the thread can take, before its code runs (design D4 of
         // `add-signals`): at its turn, after a call that made one
@@ -302,12 +313,6 @@ pub(super) fn run_slice(
                     cost::sample(live.cell.id, live.cell.regs().pc);
                     continue;
                 }
-                // At its cut memory call: the call took this code away, and
-                // may map it anew before it ends.
-                Trap::Fault(_) if live.cell.threads.open != 0 => match go_on(&mut live) {
-                    Outcome::Yield => break 'thread Back::Requeue,
-                    _ => continue 'thread,
-                },
                 Trap::Fault(fault)
                     if fault.missing_page().is_some_and(|addr| {
                         live.demand.lazy.as_mut().is_some_and(|l| {
