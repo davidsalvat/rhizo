@@ -27,7 +27,7 @@ jobs:
   bench:
     name: Benchmarks and timing gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -45,22 +45,24 @@ jobs:
       - name: Check KVM
         run: ls -l /dev/kvm
 
-      - name: Long calls
+      - name: Host wait
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          git fetch -q --depth 1 origin 8e4759cc377e4c7410ef4d1bc8ae6473043112a3
-          for v in looks fixed looks fixed; do
-            git checkout -q HEAD -- kernel crates cells; f=probe-mk.py
-            f=probe-looks.py; [ $v = looks ] && git checkout -q FETCH_HEAD -- kernel crates cells
-            python3 $f "$PWD" $v
-            for s in ktest-smp ktest; do
-              [ $s = ktest ] && [ $v != green ] && continue
-              for n in 1 2 3 4 5; do
-                cargo xtask --arch x86_64 test --only $s --vmm firecracker > log.txt 2>&1; r=$?
-                echo "RESULT $v $s $n: $r $(grep -a 'looks 5\|between two parts\|torn\|test result\|actual\|^error' log.txt | tr '\n' ';' | cut -c1-1500)"
-                tail -c 1500 log.txt | tail -12
-              done
-            done
+          for n in 1 2 3; do for v in base fixed; do
+            git checkout -q HEAD -- kernel
+            [ $v = base ] && cp probe-base-host.rs kernel/src/cell/host.rs && cp probe-base-sched.rs kernel/src/cell/sched.rs
+            timeout 900 cargo xtask --arch x86_64 bench --vmm firecracker --runs 3 --output out.json > log.txt 2>&1; r=$?
+            echo "RESULT $v $n: $r $(grep -a '^error\|FAILED\|actual' log.txt | tr '\n' ';' | cut -c1-600)"
+            python3 -c "
+          import json
+          for m in json.load(open('out.json'))['metrics']:
+              if m['name'] in ('cell.host_wait_us','cell.host_op_stall_us','cell.host_op_stall_stopped_us','cell.switch_ns','cell.switch_untagged_ns','cell.pipe_rtt_ns','cell.pipe_rtt_us','cell.spin_scaling_pct','cell.syscall_scaling_pct','cell.scaling_pct','cell.ipi_wake_us') or 'crowd' in m['name']: print('RESULT $v $n', m['name'], m['median'])
+          "
+          done; done
+          git checkout -q HEAD -- kernel
+          for n in 1 2 3 4 5; do
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1; r=$?
+            echo "RESULT ktest-smp $n: $r $(grep -a 'test result\|actual\|^error' log.txt | tr '\n' ';' | cut -c1-600)"
           done
         shell: bash {0}
   report:
