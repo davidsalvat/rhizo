@@ -1345,7 +1345,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     };
     let quota = |memory| Quota {
         memory,
-        cpu_ns: u64::MAX - 1,
+        cpu_ns: u64::MAX,
         ..Quota::DEFAULT
     };
     let all = each * u64::from(TREE_N) + (64 << 20);
@@ -1355,11 +1355,8 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 let _ = writeln!(out, "rhizo-probe-tree fork refused at {i}");
                 return false;
             };
-            if host
-                .adopt(id, under, spec(policy, each, 0), Actor::Host)
-                .is_err()
-            {
-                let _ = writeln!(out, "rhizo-probe-tree adopt refused at {i}");
+            if let Err(e) = host.adopt(id, under, spec(policy, each, 0), Actor::Host) {
+                let _ = writeln!(out, "rhizo-probe-tree adopt refused at {i}: {e:?}");
                 return false;
             }
         }
