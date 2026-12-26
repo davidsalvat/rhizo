@@ -571,6 +571,88 @@ fn a_domain_s_numbers_stay_positive() {
     }
 }
 
+/// A domain asks for less than a sixteenth of what is left when it asks:
+/// the last request that fits is counted, the next is refused and is not.
+#[test]
+fn a_domain_asks_for_a_part_of_what_is_left() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(limits(64 * MIB, 8)), 0).unwrap();
+    t.add_root(9, Spec::default(), 0).unwrap();
+    assert_eq!(
+        (t.asked_most(), t.ask(7, 160)),
+        (None, Err(Error::NotFound))
+    );
+    for _ in 0..10 {
+        t.ask(1, 160).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(t.ask(1, 160 + 15), Err(Error::Budget));
+    }
+    let ten = Asked {
+        root: 1,
+        most: 10,
+        all: 10,
+    };
+    assert_eq!(t.asked_most(), Some(ten));
+    // Another root still gets some, down to the last ones left; and with
+    // more left the first one would too.
+    t.ask(9, 16).unwrap();
+    t.ask(1, 160 + 16).unwrap();
+    let mut new = Tree::new();
+    new.add_root(1, Spec::default(), 0).unwrap();
+    for left in [0, 1, 15] {
+        assert_eq!(new.ask(1, left), Err(Error::Budget), "{left} left");
+    }
+    FAIL_IN.with(|f| f.set(Some(0)));
+    assert_eq!(new.ask(1, 16), Err(Error::NoMemory));
+    FAILED.with(|f| f.set(false));
+    assert_eq!(new.asked_most(), None);
+    // The count goes with its domain.
+    t.end(1, 0, &mut fresh()).unwrap();
+    assert_eq!(t.asked_most().map(|a| (a.root, a.all)), Some((9, 1)));
+    t.check().unwrap();
+}
+
+/// What becomes a domain of its own keeps the count it had, both ways: by
+/// promotion, as its parent ends and by the host; what the host moves into
+/// another domain asks on that one's.
+#[test]
+fn domains_that_part_share_their_count() {
+    let mut t = Tree::new();
+    let mut f = fresh();
+    let mut keep = spec(limits(8 * MIB, 1));
+    keep.on_parent_end = OnParentEnd::Promote;
+    t.add_root(1, spec(limits(64 * MIB, 8)), 0).unwrap();
+    t.add_root(9, spec(limits(64 * MIB, 8)), 0).unwrap();
+    for id in [2, 3, 4] {
+        t.add_child(id, 1, keep.clone(), Actor::Host, &none)
+            .unwrap();
+    }
+    let all = |t: &Tree| t.asked_most().map_or(0, |a| a.all);
+    t.ask(1, 160).unwrap();
+    t.reparent(2, HOST, Actor::Cell(1), &none, 0, &mut f)
+        .unwrap();
+    t.reparent(3, HOST, Actor::Host, &none, 0, &mut f).unwrap();
+    // Four asked: of the first, a promoted cell, one the host moved out.
+    t.ask(2, 160).unwrap();
+    t.ask(3, 160).unwrap();
+    t.end(1, 0, &mut f).unwrap();
+    assert_eq!(all(&t), 4, "the domain born as its parent ended counts");
+    for id in [2, 3, 4] {
+        assert_eq!(t.ask(id, 4 * 16), Err(Error::Budget), "cell {id}");
+    }
+    t.ask(9, 4 * 16).unwrap();
+    // Moved into the other's domain, on whose count it asks from then on.
+    t.reparent(4, 9, Actor::Host, &none, 0, &mut f).unwrap();
+    t.ask(4, 4 * 16).unwrap();
+    assert_eq!(all(&t), 6);
+    t.end(2, 0, &mut f).unwrap();
+    assert_eq!(all(&t), 6, "one domain is still on it");
+    t.reparent(3, 9, Actor::Host, &none, 0, &mut f).unwrap();
+    assert_eq!(all(&t), 2, "it went with the last");
+    t.check().unwrap();
+}
+
 #[test]
 fn moves_across_domains_are_the_hosts() {
     let mut t = Tree::new();
@@ -1176,6 +1258,73 @@ proptest! {
                 prop_assert_eq!(t.check(), Ok(()));
                 break;
             }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
+
+    /// Whatever order cells ask, part, end, move and are resumed in, the
+    /// domains that came out of one another ask for no more than one could,
+    /// and their count is there as long as one of them is.
+    #[test]
+    fn a_family_asks_as_one_domain(
+        ops in prop::collection::vec(prop_oneof![
+            2 => (0usize..64).prop_map(Err),
+            3 => arb_op().prop_map(Ok),
+        ], 1..80),
+    ) {
+        use std::collections::BTreeMap;
+        let mut t = Tree::new();
+        for id in 1..=3 {
+            t.add_root(id, spec(timed(64 * MIB, 100_000, 32)), 0).unwrap();
+        }
+        let mut next = 3;
+        // Each domain's family, and what each family asked for.
+        let mut family: BTreeMap<u32, u32> = (1..=3).map(|d| (d, d)).collect();
+        let mut asked: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut left = 16 * 8;
+        for op in &ops {
+            let before = t.clone();
+            match op {
+                Err(i) => {
+                    let ids: Vec<u32> = t.iter().map(Node::id).collect();
+                    let Some(&by) = ids.get(i % ids.len().max(1)) else { continue };
+                    let n = asked.entry(family[&t.domain(by).unwrap()]).or_default();
+                    let fits = *n < left / 16;
+                    prop_assert_eq!(t.ask(by, left).is_ok(), fits, "{} of {}", n, left);
+                    *n += u32::from(fits);
+                    left -= u32::from(fits);
+                }
+                Ok(op) => {
+                    let _ = apply(&mut t, op, &mut next);
+                    for (d, _) in t.domains() {
+                        if family.contains_key(&d) {
+                            continue;
+                        }
+                        // Where the cells of a new domain were before.
+                        let mut cells = t.iter().filter(|n| n.domain() == d);
+                        let from = cells.find_map(|n| before.domain(n.id()));
+                        let f = from.map_or(d, |from| family[&from]);
+                        family.insert(d, f);
+                        if matches!(op, Op::End(_)) {
+                            *asked.entry(f).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let live: Vec<u32> = t.domains().map(|(d, _)| family[&d]).collect();
+            asked.retain(|f, n| live.contains(f) && *n > 0);
+            let most = t.asked_most().filter(|a| a.most > 0);
+            prop_assert_eq!(most.map(|a| a.most), asked.values().max().copied());
+            let all: u32 = asked.values().sum();
+            prop_assert_eq!(most.map_or(0, |a| a.all), u64::from(all));
+            if let Some(a) = most {
+                let of = family[&t.domain(a.root).unwrap()];
+                prop_assert_eq!(asked[&of], a.most, "the root it names");
+            }
+            prop_assert_eq!(t.check(), Ok(()), "after {:?}", op);
         }
     }
 }

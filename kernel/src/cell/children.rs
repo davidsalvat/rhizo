@@ -60,7 +60,8 @@ impl Host {
     /// the requester's domain, and the requester's end of the channel to
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
-    /// limits it cannot run in ([`can_run`]), a label or handle the request
+    /// limits it cannot run in ([`can_run`]), an identifier past its domain's
+    /// part ([`takes_id`](Self::takes_id)), a label or handle the request
     /// names badly, a control handle under that label already (`EEXIST`), a
     /// template it holds no control handle
     /// on or a source that cannot start, and as the tree and the
@@ -73,9 +74,6 @@ impl Host {
         let by = asked.cell;
         if s.kernel & !asked.rights != 0 {
             return Err(EACCES);
-        }
-        if !ids_below(ASKED_IDS) {
-            return Err(ENOMEM);
         }
         let spec = spec_of(s)?;
         can_run(spec.limits, s.channel.is_some())?;
@@ -105,6 +103,7 @@ impl Host {
             None => return Err(ENOENT),
         }
         let name = spec.label.clone();
+        self.takes_id(by).map_err(cap_errno)?;
         let (mut child, fresh, template) = match &s.source {
             Source::Fork => match self.copies(by, 1, false) {
                 Some(mut c) => (c.lives.pop().expect("one copy"), false, None),

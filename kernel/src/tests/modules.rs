@@ -9,6 +9,7 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
+    ktest_case!(a_module_takes_an_identifier),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(an_add_waits_for_no_former_parent),
@@ -62,6 +63,35 @@ fn entry(module: &[u8], version: &[u8], mib: Option<u64>) -> Entry {
         egress_granted: false,
         unsigned: false,
     }
+}
+
+/// Hostile, spec `cells`, "A cell leaves the host identifiers": past the
+/// half, an `add` is refused with `EDQUOT` (122).
+fn a_module_takes_an_identifier() {
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"once"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    let entries = [entry(b"python", b"3", None)];
+    let policy = Policy::new(ONE, Approver::Host, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("a module policy");
+    host.grant_kernel(agent, rhizo_control::cell::kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
+        .expect("a module");
+    let next = crate::cell::set_next_id(1 << 31);
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    crate::cell::set_next_id(next);
+    assert_eq!(
+        host.output(agent),
+        Some(&b"kernel 0\nfirst 122\ndone\n"[..])
+    );
+    assert!(host.kill(agent));
 }
 
 /// One round of [`modules_are_child_cells`].

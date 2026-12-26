@@ -62,6 +62,42 @@ fn told(e: TreeError, at: u32) {
 }
 
 impl Host {
+    /// Counts what cell `by` asks for that takes an identifier: refused, and
+    /// recorded, once its domain and those it shares its count with asked for
+    /// their part of what is left ([`Tree::ask`]).
+    pub(super) fn takes_id(&mut self, by: u32) -> Result<(), TreeError> {
+        let given = NEXT_ID.load(Ordering::Relaxed);
+        let left = ASKED_IDS.saturating_sub(given);
+        let got = self.tree_room(|t| t.ask(by, left));
+        if got == Err(TreeError::Budget) {
+            let detail = b"refused: its domain asked for its part of the identifiers left";
+            crate::audit::caused(Kind::Tree, by, 0, detail);
+        }
+        if given >= ASKED_IDS / 4 * 3 && !ASKED_TOLD.load(Ordering::Relaxed) {
+            self.tell_asked(given);
+        }
+        got
+    }
+
+    /// Records, once, that three quarters of the identifiers cells can ask
+    /// for are used, `given` in all, and by whom most.
+    #[cold]
+    #[inline(never)]
+    fn tell_asked(&self, given: u32) {
+        let Some(asked) = self.tree.get().asked_most() else {
+            return;
+        };
+        let rest = u64::from(given).saturating_sub(asked.all);
+        let detail = alloc::format!(
+            "three quarters of the identifiers for what cells ask are used: most by this root and the domains on its count, {}; {rest} by the host and ended domains",
+            asked.most
+        );
+        // Not among what cells cause, which may have filled their part of the
+        // ring: there is one of it. Told again if it was dropped.
+        let told = crate::audit::recorded(Kind::Tree, asked.root, 0, detail.as_bytes());
+        ASKED_TOLD.store(told, Ordering::Relaxed);
+    }
+
     /// Whether the kernel can take reserved roots holding `more` than they
     /// do (design D4, roots and admission): memory that cells can take now,
     /// less what is set aside for other reserved domains (the kernel's
@@ -1143,10 +1179,9 @@ impl Host {
     /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
     /// gives (control protocol version 5).
     pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
-        // A move can take an identifier for a new domain, again and again:
-        // refused where making a cell is.
-        let host = by == Actor::Host;
-        if !ids_below(if host { CELL_IDS } else { ASKED_IDS }) {
+        // The host's move can take an identifier for a new domain, again and
+        // again: refused where making a cell is.
+        if by == Actor::Host && !ids_below(CELL_IDS) {
             return Err(TreeError::NoMemory);
         }
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
@@ -1164,6 +1199,12 @@ impl Host {
         let by = self.acting(asked, id)?;
         if by != asked && to != HOST && !self.controls(asked, to) {
             return Err(TreeError::Denied);
+        }
+        // So can a cell's, which is refused as its children are.
+        if let Actor::Cell(cell) = asked
+            && to == HOST
+        {
+            self.takes_id(cell)?;
         }
         // The move is checked whole first, the exposure check of the
         // handles included (design D8: a promoted cell's former ancestors
