@@ -209,11 +209,11 @@ fn takes(f: impl FnOnce()) -> (i64, i64) {
 /// What a change to an inherited directory asks for covers what the change
 /// takes, from an empty directory up, whatever its names. And a cell with a
 /// memory limit asks the machine for none of it: its names count for it, and
-/// so does what a few names do not pay for, less than 1.1 KB, while others
-/// hold the old directory.
+/// so does what a few names do not pay for, less than 1.2 KB with its place in
+/// the list of what is lent, while others hold the old directory.
 #[test]
 fn a_small_directorys_copy_is_paid_by_the_cell() {
-    const MARGIN: u64 = 1100;
+    const MARGIN: u64 = 1100 + 64;
     type Change<'a> = (&'a str, &'a dyn Fn(&mut Fs) -> Result<()>);
     for len in [1, 20, 200] {
         let name = |i: usize| format!("/d/{i:x<len$}").into_bytes();
@@ -383,6 +383,49 @@ fn what_a_lender_points_to_is_asked_for_too() {
         });
         assert!(took <= LISTS, "{took}");
     }
+}
+
+/// A cell counts for so many things others hold and for no more: past them a
+/// change asks the kernel for all it copies. A look at all of them is short.
+#[test]
+fn what_a_cell_lends_is_bounded() {
+    let mut fs = Fs::new();
+    let files = INODES_MAX - 1;
+    for i in 0..files {
+        fs.put_file(format!("/{i}").as_bytes(), b"x").unwrap();
+    }
+    let mut copies = Vec::new();
+    let mut most = 0;
+    for round in 0..6 {
+        copies.push(fs.clone());
+        let asked = fs.own_copies();
+        fs.own_lent(asked.lent);
+        for i in 0..files {
+            let path = format!("/{i}");
+            let write = OpenFlags {
+                write: true,
+                ..OpenFlags::default()
+            };
+            let fd = fs.open(None, path.as_bytes(), write, 1).unwrap();
+            assert_eq!(fs.write(fd, b"y", Some(0)), Err(Error::NoMemory));
+            let asked = fs.copies();
+            assert!(asked.lent > 0 || round > 3, "{round}: {i}");
+            fs.grant();
+            fs.lend(asked.lent);
+            fs.write(fd, b"y", Some(0)).unwrap();
+            fs.end_grant();
+            assert_eq!(fs.end_lend(), 0);
+            fs.close(fd).unwrap();
+        }
+        most = most.max(fs.lent());
+    }
+    assert_eq!(fs.lent(), most, "full");
+    let start = std::time::Instant::now();
+    assert_eq!(fs.lent_back(), 0);
+    println!("a look at all: {:?}", start.elapsed());
+    copies.clear();
+    assert_eq!(fs.lent_back(), most);
+    assert_eq!(fs.lent(), 0);
 }
 
 /// A volume's lock is let go between what a change asks for and its next

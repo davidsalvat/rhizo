@@ -47,6 +47,21 @@ struct Lent {
     most: usize,
 }
 
+impl Lent {
+    /// How many things a cell counts for at most: a look at all of them, on
+    /// a cell at its limit at each call that wants memory, stays under a
+    /// millisecond. What it copies past them is asked of the kernel.
+    const MAX: usize = 4 * INODES_MAX;
+    /// Kernel memory each takes in the lists, with room for them to grow.
+    const COST: u64 = 64;
+
+    /// What counts of a copy that takes `rest` besides what its names count:
+    /// no less than the old record, which stays until the cell looks.
+    fn counts(rest: u64) -> u64 {
+        rest.max(RECORD) + Self::COST
+    }
+}
+
 /// Its tables are its own.
 const OWN: u64 = 0;
 /// Copies were made of it since.
@@ -242,15 +257,34 @@ impl Fs {
     pub fn own_copies(&self) -> Copies {
         let (bytes, names) = self.own_cost();
         let rest = bytes.saturating_sub(names);
-        let lent = match Arc::strong_count(&self.tables) {
-            1 => 0, // what it moves counts for its lender
-            _ => rest,
-        };
-        Copies {
-            bytes,
-            names,
-            list: rest - lent,
-            lent,
+        self.limited(match Arc::strong_count(&self.tables) {
+            // What it moves counts for its lender.
+            1 => Copies {
+                bytes,
+                names,
+                list: rest,
+                lent: 0,
+            },
+            _ => Copies {
+                bytes: bytes + Lent::COST,
+                names,
+                list: 0,
+                lent: Lent::counts(rest),
+            },
+        })
+    }
+
+    /// [`Tables::copies`], as this cell may count it.
+    pub fn copies(&self) -> Copies {
+        self.limited(self.tables.copies())
+    }
+
+    /// `c`, lending nothing if the cell counts for [`Lent::MAX`] already.
+    fn limited(&self, c: Copies) -> Copies {
+        let full = |l: &Lent| l.held.len() >= Lent::MAX;
+        match self.lent.as_deref().is_some_and(full) {
+            true => Copies { lent: 0, ..c },
+            false => c,
         }
     }
 
@@ -278,6 +312,9 @@ impl Fs {
                 continue;
             };
             let bytes = bytes.min(paid);
+            if bytes == 0 {
+                break; // no room was left
+            }
             paid -= bytes;
             lent.asked.push((at, old, bytes));
         }
@@ -315,7 +352,8 @@ impl Fs {
             back += if held { 0 } else { *bytes };
             held
         });
-        lent.most = 2 * lent.held.len();
+        let held = lent.held.len();
+        lent.most = held + held.min(Lent::MAX.saturating_sub(held) / 2);
         if lent.held.is_empty() && lent.asked.is_empty() {
             self.lent = None;
         }
@@ -495,7 +533,10 @@ impl Tables {
         } else {
             0
         };
-        let lent = if own { 0 } else { RECORD + list(copied) };
+        let lent = match own {
+            true => 0,
+            false => Lent::counts(RECORD + list(copied)),
+        };
         let sharing = [(Held::Inode(ino), lent)];
         self.ask(
             Copies {
@@ -577,8 +618,9 @@ impl Tables {
             };
             match holders(o) {
                 Holders::Others => {
-                    sharing.push((Held::Object(i), o.size()));
-                    (c.bytes, c.lent) = (c.bytes + o.size(), c.lent + o.size());
+                    let lent = Lent::counts(o.size());
+                    sharing.push((Held::Object(i), lent));
+                    (c.bytes, c.lent) = (c.bytes + lent, c.lent + lent);
                 }
                 _ => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
             }
@@ -625,9 +667,9 @@ impl Tables {
                 Holders::Lender => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
                 Holders::Others if bytes == 0 => {}
                 Holders::Others => {
-                    let lent = bytes.saturating_sub(names);
+                    let lent = Lent::counts(bytes.saturating_sub(names));
                     sharing.push((Held::Inode(ino), lent));
-                    (c.bytes, c.lent) = (c.bytes + bytes, c.lent + lent);
+                    (c.bytes, c.lent) = (c.bytes + bytes + Lent::COST, c.lent + lent);
                 }
             }
         }
