@@ -696,13 +696,16 @@ moves.
 2. A cell with the volume read-only opens the file, reads its first block,
    closes it and sleeps: the template. A second template is the same program
    without a volume.
-3. 100 copies of each, all alive, one of each kind in turn. Copy `i` reads
+3. 100 copies of each kind: those without the volume first, so that what
+   they take is known, then those with it, all alive. Copy `i` reads
    the `i`th hundredth of the file, checks every word and sleeps, so that
-   together they read all of it once. Those without a volume only sleep.
+   together they read all of it once. Those without a volume read as many
+   bytes from `/dev/zero`, with the same loop and buffer: what is left
+   between the two is the descriptor, its view and what the kernel keeps.
 
 | Metric | What |
 |---|---|
-| `volume.dataset_copy_bytes` | Memory a copy takes more than one without the volume: frames taken with its 100 asleep after reading, less those of the other 100, by 100 |
+| `volume.dataset_copy_bytes` | Memory a copy takes more than one without the volume: what is taken with its 100 asleep after reading, less that of the other 100, by 100. The frames taken outside the kernel heap and the heap's live bytes, together |
 | `volume.dataset_copy_us` | The time of a copy with the volume, median of 100 |
 | `volume.dataset_plain_copy_us` | The same without it, in the same boot |
 | `volume.dataset_read_mib_s` | The 100 copies' reading, all together |
@@ -710,17 +713,20 @@ moves.
 
 - **What must hold** is checked in the run, not only reported: what is set
   aside for volumes is the same before the first copy and after the last
-  read, and `volume.dataset_copy_bytes` stays under 4 KiB, one block of the
-  10 MiB that a copy read. A copy that kept its own data would show.
+  read, and `volume.dataset_copy_bytes` stays under 64 KiB. That is there
+  to catch a copy that keeps the 10 MiB it read; a small rise is for the
+  metric's key in the baseline to show.
 - **One hundredth each, not all**: 100 readings of 1 GiB measure the disk
   100 times over and say nothing more of memory, as the cache holds 8 MiB
   of 1 GiB either way.
 - **The host** needs 2 GiB free for the disk, whose blocks are written this
   time: without them the workload is skipped, with the reason.
-- **Where**: with the timed benchmarks, on both architectures. The memory
-  figure does not depend on the machine and can have a key in the baseline;
-  the times get theirs with the others (task 5.2). How long the workload
-  takes with KVM is not known; if it is over 60 s a boot, it runs weekly.
+- **Where**: with the timed benchmarks, on both architectures, in one VMM
+  each: the memory does not depend on the VMM, and a run writes 1 GiB. The
+  memory figure does not depend on the machine either and can have a key in
+  the baseline; the times get theirs with the others (task 5.2). How long
+  the workload takes with KVM is not known; if it is over 60 s a boot, it
+  runs weekly.
 
 ## D11. Hostile inputs
 
