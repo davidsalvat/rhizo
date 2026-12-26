@@ -249,9 +249,7 @@ impl Host {
     pub fn load_template(&mut self, snapshot: Snapshot) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
         let live = self.restore(snapshot, Resume::Eager, (false, false), None)?;
-        if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
-        }
+        free_tag(live.tag);
         let Live {
             cell, fs, demand, ..
         } = *live;
@@ -486,7 +484,7 @@ impl Host {
                 memory::RESERVE.add(-self.copy_holds(id, own) * n as i64);
             }
             for child in &children {
-                self.discard(child);
+                Self::discard(child);
             }
             return None;
         }
@@ -581,6 +579,8 @@ impl Host {
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
         parent.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+        #[cfg(feature = "ktest")]
+        held_by(crate::arch::cpu::index(), parent.tag, parent.cell.id);
         parent.shares = true;
         self.requeue(parent, wake);
         if children.len() < n {
@@ -588,7 +588,7 @@ impl Host {
                 memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
             }
             for child in &children {
-                self.discard(child);
+                Self::discard(child);
             }
             return None;
         }
@@ -616,10 +616,8 @@ impl Host {
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
     /// no trace (no [`Finished`]). What its limit set aside stays so.
-    pub(super) fn discard(&mut self, live: &Live) {
-        if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
-        }
+    pub(super) fn discard(live: &Live) {
+        free_tag(live.tag);
         release_sockets(&live.fs, live.cell.id, true);
         sharing(true, || {
             space::destroy(
@@ -667,7 +665,7 @@ impl Host {
         if !wx.is_empty() {
             live.demand.wx = wx;
             if wipe && !wipe_copy(&live) {
-                self.discard(&live);
+                Self::discard(&live);
                 return None;
             }
         }
@@ -708,9 +706,7 @@ impl Host {
         }
         sync_fp(&mut live, true);
         user::release_user(live.cell.root, live.tag);
-        if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
-        }
+        free_tag(live.tag);
         let Live {
             cell, fs, demand, ..
         } = *live;
@@ -908,7 +904,7 @@ impl Host {
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
-            self.discard(&copies[0]);
+            Self::discard(&copies[0]);
             return None;
         }
         if let Some(held) = held {

@@ -211,6 +211,8 @@ pub(super) fn run_slice(
         fp_mine = fp_enter(key, live.cell.regs());
         loop {
             let flush = live.clean & (1 << cpu) == 0;
+            #[cfg(feature = "ktest")]
+            check_holder(cpu, live.tag, live.cell.id, flush);
             let trap = {
                 let _p = cost::scope(Part::Cell);
                 user::enter_user(live.cell.root, live.tag, flush, live.cell.regs_mut())

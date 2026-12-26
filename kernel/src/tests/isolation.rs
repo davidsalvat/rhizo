@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(growths_at_once_share_what_is_spare),
     ktest_case!(copies_of_names_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
+    ktest_case!(cells_of_two_hosts_keep_their_memory_apart),
 ];
 
 fn hostile_pointers_get_efault() {
@@ -400,4 +401,17 @@ fn copies_of_names_cannot_fill_kernel_memory() {
     drop(host); // ends them all, with no memory left
     assert_eq!(memory_balance(), before, "every frame came back");
     run_expected("hello");
+}
+
+/// Two hosts alive at once, a cell of the same executable in each, on one
+/// CPU by turns: each still reads what it wrote (spec `cells`, "Cells of two
+/// hosts").
+fn cells_of_two_hosts_keep_their_memory_apart() {
+    let (mut one, mut other) = (Host::new(), Host::new());
+    let mine = spawn(&mut one, "same_addr", &[b"1"]);
+    let theirs = spawn(&mut other, "same_addr", &[b"2"]);
+    while one.step() | other.step() {}
+    let fine = (Ending::Exit(0), "own value ok\n".into());
+    assert_eq!(ended(&one, mine), fine);
+    assert_eq!(ended(&other, theirs), fine);
 }

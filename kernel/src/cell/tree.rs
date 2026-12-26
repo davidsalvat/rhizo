@@ -356,7 +356,7 @@ impl Host {
         if !whole {
             for copy in copies {
                 self.leave_child(copy);
-                self.discard(copy);
+                Self::discard(copy);
             }
         }
         whole
