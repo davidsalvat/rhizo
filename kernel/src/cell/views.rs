@@ -185,6 +185,9 @@ fn tables_held(fs: &Fs, held: bool) -> Result<(), u64> {
 /// Runs `op`, which takes locks of `live` in volumes away with their views,
 /// on its files: its memory no longer counts them.
 pub(super) fn without_locks<R>(live: &mut Live, op: impl FnOnce(&mut Fs) -> R) -> R {
+    if !live.fs.locks_volumes() {
+        return op(&mut live.fs);
+    }
     let before = live.fs.volume_locks_charged();
     let done = op(&mut live.fs);
     let after = live.fs.volume_locks_charged();
@@ -461,7 +464,9 @@ impl Host {
         volume: &Volume,
         last: &mut Option<(Fs, Fs)>,
     ) -> Option<rhizo_fs::Parked> {
+        let mut locked = false;
         let open = self.take_view(holder, |fs, held| {
+            locked |= fs.locks_volumes();
             if fs.keep_shared(last) {
                 return Ok(None);
             }
@@ -469,7 +474,7 @@ impl Host {
             Ok(fs.keep_own(volume, last).ok())
         })?;
         // What waits for a file lock there looks for it in its own.
-        if self.with_live(holder, |l| l.cell.threads.wake_io()) == Some(true) {
+        if locked && self.with_live(holder, |l| l.cell.threads.wake_io()) == Some(true) {
             self.rouse(holder);
         }
         open
