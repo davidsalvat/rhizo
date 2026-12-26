@@ -14,6 +14,12 @@ const KEY: &str = "test-key-not-a-real-secret";
 const MODEL: &str = "fake-hosted-model";
 const SLOW: &str = "think long";
 
+/// Room for every transcript these tests make.
+const ROOM: Budget = Budget {
+    mem: 64 << 20,
+    ..Budget::ZERO
+};
+
 /// The kernel's side of a connection to a broker.
 struct Client {
     stream: TcpStream,
@@ -90,7 +96,7 @@ impl Client {
         let open = Request::Open {
             model: self.model,
             rights: Rights::INFER,
-            budget: Budget::ZERO,
+            budget: ROOM,
         };
         let id = self.send(domain, &open);
         match self.reply(id) {
@@ -263,10 +269,7 @@ fn opened<E: Engine>(broker: &mut Broker<E>, domain: u32) -> (u32, Option<u64>) 
     let open = Request::Open {
         model: broker.engines[0].model(),
         rights: Rights::INFER,
-        budget: Budget {
-            mem: 1 << 20,
-            ..Budget::ZERO
-        },
+        budget: ROOM,
     };
     let [Reply::Opened { session }] = broker.handle(PEER, asked(domain).header, open)[..] else {
         panic!("not opened");
@@ -274,6 +277,134 @@ fn opened<E: Engine>(broker: &mut Broker<E>, domain: u32) -> (u32, Option<u64>) 
     let step = broker.request(asked(domain), turn(session, "x"), 0);
     assert!(step.replies.is_empty());
     (session, step.jobs.first().map(|j| j.number))
+}
+
+/// A broker on a hosted model whose provider is not there.
+fn hosted() -> Broker<Api> {
+    let url = "http://127.0.0.1:1";
+    Broker::new(Api::new(url, MODEL, KEY.into(), [5; 32], Lifetime::Short).unwrap())
+}
+
+/// Opens a session of `domain` that may hold `mem` bytes.
+fn open_with(broker: &mut Broker<Api>, domain: u32, mem: u64) -> u32 {
+    let open = Request::Open {
+        model: broker.engines[0].model(),
+        rights: Rights::INFER,
+        budget: Budget {
+            mem,
+            ..Budget::ZERO
+        },
+    };
+    match broker.handle(PEER, asked(domain).header, open)[..] {
+        [Reply::Opened { session }] => session,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+/// The reply to `request` of `domain`, which needs no call.
+fn ask(broker: &mut Broker<Api>, domain: u32, request: Request) -> Reply {
+    let mut replies = broker.handle(PEER, asked(domain).header, request);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    replies.remove(0)
+}
+
+/// `n` bytes more for `session`'s transcript.
+fn append(session: u32, n: usize) -> Request {
+    let tokens = vec![b'x'.into(); n];
+    Request::Append { session, tokens }
+}
+
+/// The memory a session holds after `n` bytes, with nothing charged.
+fn holds(session: u32, mem: u64) -> Reply {
+    Reply::Charge {
+        session,
+        mem,
+        time_us: 0,
+    }
+}
+
+/// Spec `accelerators`, "A transcript past its handle's memory": a byte
+/// counts for a byte, the answer asked for with them, and what is refused
+/// leaves the session as it was.
+#[test]
+fn api_gateway_a_transcript_counts_in_accel_mem() {
+    let b = &mut hosted();
+    let s = open_with(b, 1, 100);
+    assert_eq!(ask(b, 1, append(s, 60)), holds(s, 60));
+    let over = || failed(s, Failure::OverBudget);
+    assert_eq!(ask(b, 1, append(s, 41)), over());
+    let mut long = turn(s, "x");
+    let Request::Generate { params, .. } = &mut long else {
+        unreachable!()
+    };
+    params.max = 40;
+    assert_eq!(ask(b, 1, long), over());
+    assert_eq!(ask(b, 1, append(s, 40)), holds(s, 100));
+}
+
+/// Spec `accelerators`, "One domain's transcripts" and "All of them":
+/// text, copies and the calls made with them count until they end.
+#[test]
+fn api_gateway_transcripts_are_bounded() {
+    let b = &mut hosted();
+    (b.kept.domain_max, b.kept.max) = (10_000, 15_000);
+    let full = |s| failed(s, Failure::Unavailable);
+    let [first, second] = [0; 2].map(|_| open_with(b, 1, 1 << 20));
+    assert_eq!(ask(b, 1, append(first, 6_000)), holds(first, 6_000));
+    assert_eq!(ask(b, 1, append(second, 6_000)), full(second));
+    assert_eq!(ask(b, 1, Request::Fork { session: first }), full(first));
+    assert_eq!(ask(b, 1, append(second, 1_000)), holds(second, 1_000));
+    // The turn's call needs a copy of the transcript.
+    assert_eq!(ask(b, 1, turn(first, "x")), full(first));
+
+    let other = open_with(b, 2, 1 << 20);
+    assert_eq!(ask(b, 2, append(other, 7_000)), holds(other, 7_000));
+    let third = open_with(b, 3, 1 << 20);
+    assert_eq!(ask(b, 3, append(third, 1_000)), full(third));
+
+    // What ends gives its room back.
+    ask(b, 1, Request::Close { session: first });
+    assert_eq!(ask(b, 3, append(third, 1_000)), holds(third, 1_000));
+    assert_eq!(ask(b, 1, append(second, 1_000)), holds(second, 2_000));
+}
+
+/// A call holds its copy of the transcript until it ends, even if its
+/// session closed before.
+#[test]
+fn api_gateway_a_call_counts_until_it_ends() {
+    let b = &mut hosted();
+    b.kept.domain_max = 10_000;
+    let [asks, other] = [0; 2].map(|_| open_with(b, 1, 1 << 20));
+    ask(b, 1, append(asks, 4_000));
+    let step = b.request(asked(1), turn(asks, "x"), 0);
+    let [Job { number, .. }] = step.jobs[..] else {
+        panic!("no call");
+    };
+    b.handle(PEER, asked(1).header, Request::Close { session: asks });
+    let full = failed(other, Failure::Unavailable);
+    assert_eq!(ask(b, 1, append(other, 6_000)), full);
+    b.finished(number, None, 0);
+    assert_eq!(ask(b, 1, append(other, 6_000)), holds(other, 6_000));
+}
+
+/// A fork with room for the copy, but not for the call that warms the
+/// provider's cache, is made without it.
+#[test]
+fn api_gateway_a_fork_without_room_to_warm_up_is_made() {
+    let b = &mut hosted();
+    b.kept.domain_max = 10_000;
+    let s = open_with(b, 1, 1 << 20);
+    ask(b, 1, append(s, 4_000));
+    let copy = Reply::Forked {
+        session: s + 1,
+        prefilled: 0,
+    };
+    let step = b.request(asked(1), Request::Fork { session: s }, 0);
+    assert!(step.jobs.is_empty(), "it warms up");
+    assert_eq!(step.replies[0].1, copy);
+    // Both are there, and no more fits.
+    let full = failed(s, Failure::Unavailable);
+    assert_eq!(ask(b, 1, append(s, 4_000)), full);
 }
 
 /// The sessions and the numbers of the calls that start as `call` ends.
@@ -430,7 +561,7 @@ fn accel_a_call_that_panics_fails_its_turn_only() {
     let open = Request::Open {
         model: broker.engines[0].model(),
         rights: Rights::INFER,
-        budget: Budget::ZERO,
+        budget: ROOM,
     };
     let [Reply::Opened { session: s }] = broker.handle(PEER, asked(1).header, open)[..] else {
         panic!("not opened");

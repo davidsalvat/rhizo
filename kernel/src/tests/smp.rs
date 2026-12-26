@@ -781,6 +781,11 @@ fn beside_a_hog(split_blocks: bool) {
     STEP.store(1, Ordering::SeqCst);
     while !all_done() {
         take(&mut last);
+        // The frames' lock goes to nobody in turn: without a pause this CPU
+        // kept it from the others for up to 23 s (#710).
+        for _ in 0..1000 {
+            core::hint::spin_loop();
+        }
     }
     let (free, kept) = memory::with_frames(|f| (f.free_frames() as u64, memory::kept_frames(f)))
         .expect("memory is set up");

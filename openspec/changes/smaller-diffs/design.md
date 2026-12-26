@@ -120,10 +120,11 @@ Every reader of bits 52 to 58 of an entry, checked:
   resume, dropped by an export to a file and a load, which clear the
   marks), and a tracked save exists only to be diffed against. Every
   other cell keeps main's path and pays nothing. A tracked cell that
-  writes densely and is never diffed pays the split for nothing: about
-  28,000 more instructions per 2 MiB page it writes whole at `N` = 32
-  on x86_64 (the split, 31 more faults and the join), where main takes
-  about 7,500 for the same writes (measure below).
+  writes densely and is never diffed pays the split for nothing: a
+  fault per 4 KiB page of a clean 2 MiB page it writes (the split and
+  511 clean faults), where main takes about 7,500 instructions for the
+  same writes (measure below). Only a tracked save joins the page again
+  ("Dense writers: joined at the save").
 - **Counting the frames.** The page is counted through its frames from
   then on, with `Frames::split(page)` (the per-frame counts of #433):
   this hierarchy holds one reference per entry, as for a page
@@ -147,7 +148,177 @@ Every reader of bits 52 to 58 of an entry, checked:
   page meanwhile faults, waits for the cell's lock, and finds the table.
   - **Test:** two threads of one cell write the same clean 2 MiB page
     at once, both writes are kept, and the diff holds both 4 KiB pages.
-- **Dense writers: a bound.** Without one, a cell that writes the whole
+- **Dense writers: joined at the save** (the coordinator's decision,
+  in place of a count on the fault path, below). A count of clean faults
+  cost every clean fault a load and a test, about 8 instructions on
+  x86_64 (`cell.track_fault_insns` 342 against main's 334) and 5 on
+  AArch64 (281 against 276, whose threshold is 276.42): the path a
+  tracked cell runs most. Nothing is counted on a fault: a clean 4 KiB
+  page's fault is main's path, and a clean 2 MiB page's adds the `size`
+  test. Whether a split page is mapped whole again is decided by the
+  next tracked save instead, from what it reads anyway.
+  - **Where.** `Snapshot::export_tracked` with an id, in the loop that
+    already marks every record clean. Before that loop overwrites a
+    record's clean bit, the bit says whether the page was written since
+    the cell's last tracked save. No other walk: one pass over the
+    records, in address order.
+  - **Written since the last tracked save, exactly.** A record of a
+    4 KiB page without the clean bit: a page the marked walk of the
+    capture reported without `CLEAN` and without `KEPT`. That is a page
+    written since the cell's last tracked save, or mapped since (new
+    memory, `mmap`, a stack grown), or one whose permissions changed
+    since (`mprotect`). A kept page is unwritten. A write-or-execute
+    page is never marked clean, so it reads as written, but it never
+    joins (below).
+  - **The rule.** 512 consecutive records join when they are 4 KiB pages
+    covering one 2 MiB-aligned range of addresses, each refers to its
+    frame (`REFERS` 1) at `base + i * 4 KiB` for one 2 MiB-aligned
+    `base`, all with the same flags, writable and not write-or-execute,
+    none in a wipe range (D22 of `add-cell-hierarchy`), and at least `N`
+    of them written. The loop keeps the first record of the current run
+    and its count of written records; each record costs a few
+    comparisons with the previous one. A record at a 2 MiB-aligned
+    address on a 2 MiB-aligned frame always starts a new run, even when
+    it also continues the last one (the next 2 MiB of addresses on the
+    next 2 MiB of frames, as an allocator hands out neighbours); a record
+    inside a run is never aligned. Without that, only the first of a
+    stretch of neighbouring dense pages joined (host test
+    `neighbours_join_each`: three neighbours, each dense, all join; only
+    the second dense, only it joins).
+  - **What a join is.** The run's first record gets bit 1 of its
+    `CLEAN_AT` byte (`JOINED`, in memory only, as the clean bit: a file
+    has 0 there), and none of its records is marked clean. `restore_page`
+    of a record in a joined run maps the 2 MiB page whole, writable and
+    unmarked, on the same frames, if none of them is shared
+    (`Frames::is_shared_run`) and the frames adopt it as one page;
+    otherwise each record is restored as now (writable, unmarked). A
+    lazy resume does the same at the first touch of any address of the
+    run.
+  - **Memory.** A join takes no frame and no 2 MiB block: the frames are
+    the page's already, in order, and held by the snapshot. It never
+    copies, so there is nothing to do after the cell runs again. The
+    table of the 4 KiB pages is not made at all: one frame less than
+    restoring them one by one. Nothing reserved is taken (`COPIES_FULL`
+    tables do not exist in a snapshot; the wipe ranges are checked
+    directly).
+  - **The next save** sees a 2 MiB page writable and unmarked: written.
+    Its diff holds the whole page, as a dense writer's diff does anyway.
+    That save marks it clean, and the first write after it splits it as
+    above. A page written densely therefore alternates between a period
+    with no faults (joined) and one with a fault per 4 KiB page it
+    writes; a page written sparsely stays in 4 KiB pages.
+  - **No churn.** A page written in one place per save never has `N`
+    written records, so it never joins, and it never splits again after
+    the first time: its diffs stay 4 KiB. **Test (kernel):** a cell
+    writing one word of a 2 MiB page between tracked saves, for several
+    saves: the page stays in 4 KiB pages and every diff holds one page.
+  - **The pause.** A join costs the save a few comparisons per record
+    and one byte; the restore maps one entry for 512. So no bound on the
+    joins of one save is needed: the save's pause does not grow with
+    them. Measured: `cell.suspend_insns`, `cell.save_diff_us` and
+    `cell.save_diff_bytes` before and after.
+  - **What a cell running densely pays.** Between two saves, a cell that
+    writes a whole clean 2 MiB page takes 512 faults (one split, 511
+    clean faults), where the count on the fault path joined at the 32nd.
+    In the study below, a cell writing all 512 pages before each save
+    runs in 0.54 times never's time when the page joins every second
+    save.
+  - **What a resume that joins nothing pays: no test.** The lazy
+    resume's table of pending pages holds a byte per page: done,
+    pending, or pending in a joined run. The runs are marked once, when
+    the snapshot starts to give its frames back, and only a tracked
+    snapshot has any. A fault tells a joined page apart where it already
+    tells a pending page from a done one. A test of "tracked and gives"
+    on each restore cost `cell.resume_insns` 38 instructions on x86_64
+    (2,659 against 2,621) and 14 on AArch64: a lazy resume restores some
+    pages before its cell runs.
+  - **A joined run that cannot come back whole** goes back to plain
+    pending: each of its pages is restored one by one from then on, as
+    if the save had not joined it, and pays the check once. That happens
+    when a frame of the run is shared by the time of the resume (a fork
+    or a volume took one), a table frame is short, or the frames are
+    refused as one page. A 2 MiB block is never needed: the frames are
+    the page's already. **Tests:** in the kernel,
+    `a_joined_run_refused_comes_back_page_by_page` shares a frame of the
+    run before the resume. Lazily, the first fault in a page of the run
+    (a JOINS page, before its run is back) finds the run refused, and
+    the page is restored alone; eagerly, the resume does the same. The
+    page is still in 4 KiB pages at the next save, and the cell reads
+    back every page. The lazy fault in a JOINS page that brings the run
+    back whole is in `dense_pages_join_at_the_next_tracked_save`. On the
+    host, `a_run_refused_comes_back_page_by_page` covers the frames
+    refused as one page and no frame for a table: nothing is mapped and
+    every record stays to restore.
+  - **Choosing `N`: 256, measured.** `copies rounds K` (temporary
+    benchmark code, not kept) maps 4 MiB, fills it, and then writes the
+    first `K` 4 KiB pages of its first 2 MiB page before each of 6
+    tracked saves; "once" writes all 512 before the second save and
+    nothing after it. Each save is resumed eagerly. Release kernels
+    under QEMU with `-icount` give the times in emulated time, which
+    follows instruction counts, not wall time. Each entry is the sum over
+    saves 2 to 7: diff KiB / the cell's run between saves, µs / eager
+    resume, µs. `never` is `N` above 512. These figures were taken
+    before the fix of neighbouring runs (an aligned record starts a
+    run): where the second 2 MiB page lay on the frames after the first,
+    it stayed in 4 KiB pages from the first save on, in every column but
+    `never`. It is written only before the first save, so the diff KiB
+    and the cell's run do not change; each column but `never` would
+    resume one 2 MiB page more whole, the same for every `N`, so the
+    choice between `N` stands and `never` is if anything flattered. The `N` at 32, 128, 256 and
+    never runs come from one tree (main at d086ddf, #593); the `K`
+    127 and 255 runs and the "once" runs at 128, 256 and never come from
+    main at b8f59db: the resume column moved
+    by 80 µs on x86_64 and 52 µs on AArch64 between the two.
+
+    | K written | N 32 | N 128 | N 256 | N never |
+    |---|---|---|---|---|
+    | 32 (x86_64) | 6576 / 72 / 416 | 852 / 98 / 3311 | 852 / 99 / 3311 | 852 / 98 / 3311 |
+    | 32 (AArch64) | 6572 / 53 / 520 | 848 / 74 / 4178 | 848 / 74 / 4178 | 848 / 74 / 4178 |
+    | 64 (x86_64) | 6960 / 107 / 416 | 1620 / 165 / 3311 | 1620 / 165 / 3311 | 1620 / 165 / 3311 |
+    | 64 (AArch64) | 6956 / 82 / 520 | 1616 / 130 / 4178 | 1616 / 129 / 4178 | 1616 / 129 / 4178 |
+    | 127 (x86_64) |  | 3132 / 296 / 3391 | 3132 / 296 / 3391 | 3132 / 296 / 3391 |
+    | 127 (AArch64) |  | 3128 / 239 / 4230 | 3128 / 239 / 4230 | 3128 / 239 / 4230 |
+    | 128 (x86_64) | 7728 / 176 / 416 | 7728 / 176 / 412 | 3156 / 298 / 3391 | 3156 / 297 / 3391 |
+    | 128 (AArch64) | 7724 / 141 / 520 | 7724 / 141 / 520 | 3152 / 241 / 4230 | 3152 / 241 / 4230 |
+    | 255 (x86_64) |  | 9252 / 313 / 412 | 6204 / 561 / 3391 | 6204 / 561 / 3391 |
+    | 255 (AArch64) |  | 9248 / 259 / 520 | 6200 / 462 / 4230 | 6200 / 462 / 4230 |
+    | 256 (x86_64) | 9264 / 316 / 416 | 9264 / 314 / 412 | 9264 / 314 / 412 | 6228 / 563 / 3391 |
+    | 256 (AArch64) | 9260 / 260 / 520 | 9260 / 260 / 520 | 9260 / 260 / 520 | 6224 / 464 / 4230 |
+    | 384 (x86_64) | 10800 / 455 / 416 | 10800 / 455 / 416 | 10800 / 455 / 416 | 9300 / 834 / 3311 |
+    | 384 (AArch64) | 10796 / 378 / 520 | 10796 / 378 / 520 | 10796 / 378 / 520 | 9296 / 687 / 4178 |
+    | 512 (x86_64) | 12336 / 595 / 416 | 12336 / 595 / 416 | 12336 / 595 / 416 | 12372 / 1101 / 3311 |
+    | 512 (AArch64) | 12332 / 497 / 520 | 12332 / 497 / 520 | 12332 / 497 / 520 | 12368 / 910 / 4178 |
+    | once, then idle (x86_64) | 4120 / 197 / 195 | 4120 / 196 / 195 | 4120 / 196 / 195 | 2132 / 196 / 3391 |
+    | once, then idle (AArch64) | 4116 / 163 / 222 | 4116 / 163 / 223 | 4116 / 163 / 223 | 2128 / 163 / 4230 |
+
+    - **Below `N`**, nothing joins, and every `N` gives the same row as
+      never.
+    - **At `N` and above**, the page joins at every second save. Its
+      diffs alternate between the `K` pages and the whole 2 MiB. The
+      cell runs in about 0.55 times the time, because it faults
+      only every other period. The eager resume is about 8 times
+      faster: one entry, not 512.
+    - **`N` = 128 against 256** is not within noise. At `K` = 128 to
+      255, 128 joins and 256 does not, and 128 writes 2.4 times
+      (`K` = 128) and 1.5 times (`K` = 255) the bytes of 256. 256 is
+      the value that writes fewer bytes in the sparse case. That is the
+      rule given for a tie, and it holds here outright.
+    - **`N` = 32** doubles to octuples the bytes of every writer of 32
+      to 255 pages: rejected.
+    - **The worst case is `K` = `N`.** At 256, a writer of half the
+      page writes 1.49 times the bytes of never (9,264 KiB against
+      6,228 on x86_64), for 0.56 times the cell's time and 0.12 times
+      the resume. **Accepted, by the coordinator's decision:** the cell's
+      own time (0.56) and its resume weigh more than the bytes of the
+      diff, and the excess is bounded. It applies only in this band,
+      and it shrinks to nothing as `K` approaches 512.
+    - **Written densely once, then idle.** The joined page is written
+      once more whole: one 2 MiB diff more than never, at the next save
+      (the page comes back unmarked). After that, its diffs hold 1 KiB
+      where never's hold 13 KiB, the records of 512 clean pages.
+
+  The fault-path count it replaces, kept for the record:
+- **Dense writers: a bound (replaced).** Without one, a cell that writes the whole
   2 MiB takes 512 faults instead of one, and stays on small pages. So:
   - the clean faults in a split page are counted in the table entry
     above it, as `cow-small-pages` counts copies;

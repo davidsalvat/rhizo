@@ -99,7 +99,7 @@ fn charged_until(host: &mut Host, x: u32, y: u32, ns: u64) -> (u64, u64, u64) {
 /// seventeenth), over at least 2 s and 20 of the longest slice charged
 /// (change `fix-fair-bound`): each domain is within one slice of its
 /// half (design D23), however long a busy host stretched the slices.
-fn domains_share_by_weight() {
+pub(super) fn domains_share_by_weight() {
     let mut host = Host::new();
     let root = spawn(&mut host, "spin", &[]);
     parent(&mut host, root, 15);
@@ -134,7 +134,7 @@ fn domains_share_by_weight() {
 /// longest slice charged (change `fix-share-test`). The scheduler keeps
 /// each domain within one slice of its weight's part (design D23), so 20
 /// slices bound the share to 5 %, however long a busy host stretched them.
-fn root_weights_share_a_cpu() {
+pub(super) fn root_weights_share_a_cpu() {
     let mut host = Host::new();
     let mut root = |weight| {
         let id = spawn(&mut host, "spin", &[]);
@@ -241,6 +241,15 @@ fn cpu_cap_holds() {
 /// stretches slices past about 75 ms, four CPUs without a cap stay under it
 /// too, and only the other checks say anything.
 fn cpu_cap_holds_a_gang() {
+    capped_gang(|looks, most| {
+        assert!(looks <= most, "{looks} looks for work (at most {most})");
+    });
+}
+
+/// The checks of [`cpu_cap_holds_a_gang`], with `looks_hold` for how often
+/// idle CPUs looked for work and the most they should: with requests on the
+/// disk, the boot CPU looks at it over and over by design.
+pub(super) fn capped_gang(looks_hold: fn(u64, u64)) {
     use crate::prof::{self, Count};
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let cpus = crate::smp::count() as u64;
@@ -269,8 +278,7 @@ fn cpu_cap_holds_a_gang() {
             used >= elapsed / 5,
             "it still ran: {used} ns in {elapsed} ns"
         );
-        let most = periods * cpus * 20;
-        assert!(looks <= most, "{looks} looks for work (at most {most})");
+        looks_hold(looks, periods * cpus * 20);
         for id in [gang, root] {
             assert!(host.kill(id));
         }

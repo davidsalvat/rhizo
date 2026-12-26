@@ -27,7 +27,7 @@ impl Host {
         let found = self.with_live(id, |live| {
             live.output.as_ref().map(|o| {
                 copy.clear();
-                copy.extend_from_slice(o);
+                copy.extend_from_slice(&o.bytes);
             })
         });
         self.peeked = copy;
@@ -41,7 +41,7 @@ impl Host {
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
     )]
-    pub fn take_output(&mut self, id: u32) -> Option<Vec<u8>> {
+    pub fn take_output(&mut self, id: u32) -> Option<Captured> {
         self.with_live(id, |live| live.output.as_mut().map(core::mem::take))
             .flatten()
     }
@@ -154,7 +154,8 @@ impl Host {
     pub fn has_output(&self, id: u32) -> bool {
         self.shared.with(|s| {
             s.sched.find(id).is_some_and(|l| {
-                !l.cell.threads.is_runnable() && l.output.as_ref().is_some_and(|o| !o.is_empty())
+                !l.cell.threads.is_runnable()
+                    && l.output.as_ref().is_some_and(|o| !o.bytes.is_empty())
             })
         })
     }
