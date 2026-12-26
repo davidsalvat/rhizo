@@ -2,6 +2,7 @@
 //! `snapshots` and `fork`).
 
 use super::*;
+use rhizo_hal::Console as _;
 use rhizo_snapshot::UNKNOWN_GENERATION;
 
 /// How [`Host::resume`] restores memory.
@@ -893,7 +894,23 @@ impl Host {
     fn copy_held(&mut self, id: u32, index: usize, out: (bool, bool)) -> Option<u32> {
         let memory = self.templates[index].0.quota.memory;
         let limited = memory != u64::MAX;
+        crate::arch::console::BootConsole.write_bytes(
+            alloc::format!(
+                "PROBE copy_held free {} reserve {}\n",
+                memory::free_for_cells(),
+                memory::RESERVE.frames()
+            )
+            .as_bytes(),
+        );
         if limited && !self.admits_copies(id, 1) {
+            crate::arch::console::BootConsole.write_bytes(
+                alloc::format!(
+                    "PROBE NOT ADMITTED free {} reserve {}\n",
+                    memory::free_for_cells(),
+                    memory::RESERVE.frames()
+                )
+                .as_bytes(),
+            );
             return None;
         }
         let held = Held::new(match limited {
@@ -901,7 +918,23 @@ impl Host {
             false => 0,
         });
         let handles = any_handles() && self.holds_handles(id);
+        crate::arch::console::BootConsole.write_bytes(
+            alloc::format!(
+                "PROBE admitted free {} reserve {}\n",
+                memory::free_for_cells(),
+                memory::RESERVE.frames()
+            )
+            .as_bytes(),
+        );
         let _aside = hold_for_copies(&self.templates[index].1, handles, 1)?;
+        crate::arch::console::BootConsole.write_bytes(
+            alloc::format!(
+                "PROBE files held free {} reserve {}\n",
+                memory::free_for_cells(),
+                memory::RESERVE.frames()
+            )
+            .as_bytes(),
+        );
         self.copy_template(id, index, Some(held), out)
     }
 
@@ -933,6 +966,14 @@ impl Host {
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
+            crate::arch::console::BootConsole.write_bytes(
+                alloc::format!(
+                    "PROBE NOT ENTERED free {} reserve {}\n",
+                    memory::free_for_cells(),
+                    memory::RESERVE.frames()
+                )
+                .as_bytes(),
+            );
             Self::discard(&copies[0]);
             return None;
         }
@@ -940,6 +981,14 @@ impl Host {
             held.entered();
         }
         if limited && !self.copies_entered(id, &mut copies) {
+            crate::arch::console::BootConsole.write_bytes(
+                alloc::format!(
+                    "PROBE NOT copies_entered free {} reserve {}\n",
+                    memory::free_for_cells(),
+                    memory::RESERVE.frames()
+                )
+                .as_bytes(),
+            );
             return None;
         }
         if handles {
