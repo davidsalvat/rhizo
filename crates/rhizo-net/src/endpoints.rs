@@ -31,6 +31,12 @@ use rhizo_cap::limits::{
 };
 use rhizo_cap::{Error as CapError, Recv};
 
+/// What the kernel has to do after a call ([`Net::take_after`]): something
+/// whatever cell called ...
+pub(crate) const NOW: u8 = 1;
+/// ... and room of channels that ended to give back, each to its creator.
+pub(crate) const ROOM: u8 = 2;
+
 /// No socket.
 pub(crate) const NO_SOCKET: Handle = Handle::MAX;
 
@@ -185,7 +191,7 @@ impl Net {
                 let cell = x.cell;
                 self.asked.push(cell);
             }
-            self.after = true;
+            self.after |= NOW;
             return Ok(());
         }
         // Input for a cell, to an endpoint the kernel holds: never waits
@@ -260,7 +266,7 @@ impl Net {
                     && !self.turns.contains(&(end ^ 1))
                 {
                     self.turns.push(end ^ 1);
-                    self.after = true;
+                    self.after |= NOW;
                 }
                 Ok(r)
             }
@@ -381,11 +387,8 @@ impl Net {
     /// [`take_refunds`]: Self::take_refunds
     fn close_end(&mut self, end: u32) {
         let orphans = &mut self.orphans;
-        if let Some(owner) = self.channels.close(end, &mut |x| orphans.push(x))
-            && owner != rhizo_cap::HOST
-        {
-            self.refunds.push(owner);
-            self.after = true;
+        if self.channels.close(end, &mut |x| orphans.push(x)).is_some() {
+            self.after |= ROOM;
         }
         self.touch_end(end ^ 1);
         self.drain_orphans();
@@ -596,7 +599,7 @@ impl Net {
         if self.channels.peek(end).is_some() {
             // Room reserved by `hold_session`.
             self.turns.push(end);
-            self.after = true;
+            self.after |= NOW;
         }
         Ok(held)
     }
@@ -614,7 +617,7 @@ impl Net {
         if self.channels.peek(to).is_some() {
             // Room reserved by `hold_session`.
             self.turns.push(to);
-            self.after = true;
+            self.after |= NOW;
         }
         Ok(held)
     }
@@ -933,7 +936,6 @@ impl Net {
             let (_, h) = self.inboxes.swap_remove(i);
             self.release(h);
         }
-        self.refunds.retain(|&c| c != cell);
     }
 
     /// Cell `cell` was suspended (design D13 of `add-cell-hierarchy`): the
@@ -958,8 +960,8 @@ impl Net {
     }
 
     /// Suspended cell `old` was resumed as `new`: its inbox, its
-    /// accelerator sessions and the room of channels it made that ended
-    /// meanwhile follow it.
+    /// accelerator sessions and the channels it made follow it, with the
+    /// room of those that ended meanwhile.
     pub fn rekey_cell(&mut self, old: u32, new: u32) {
         for x in self.held.iter_mut().filter(|x| x.session && x.cell == old) {
             x.cell = new;
@@ -971,46 +973,49 @@ impl Net {
                 s.net = new;
             }
         }
-        for c in self.refunds.iter_mut().filter(|c| **c == old) {
-            *c = new;
-        }
-        self.after |= self.refunds.contains(&new);
+        self.channels.rekey(old, new);
     }
 
     /// How many channels cell `cell` made have ended since the last call:
     /// the room each reserved comes back to it ([`rhizo_cap::ROOM`]).
     pub fn take_refunds(&mut self, cell: u32) -> u32 {
-        let before = self.refunds.len();
-        self.refunds.retain(|&c| c != cell);
-        (before - self.refunds.len()) as u32
+        self.channels.take_ended(cell)
     }
 
     /// Whether channels of some cell ended since it last took its refunds.
     pub fn has_refunds(&self) -> bool {
-        !self.refunds.is_empty()
+        !self.channels.none_ended()
     }
 
     /// The calling cell received a message or a channel from another cell.
     pub(crate) fn received(&mut self) {
         self.received = true;
-        self.after = true;
+        self.after |= NOW;
     }
 
-    /// Whether the kernel has something to do after the call that holds
-    /// the sockets: grants handed back ([`take_dropped`]), channel room to
+    /// Whether the kernel has something to do after the call of cell `cell`
+    /// that holds the sockets: grants handed back ([`take_dropped`]), channel room to
     /// give back ([`take_refunds`]), a message or channel received
     /// ([`take_received`]). One test after each call that reached the
-    /// sockets; it stays set while room waits for another cell.
+    /// sockets. While room waits for another cell, a look for this one's.
     ///
     /// [`take_dropped`]: Self::take_dropped
     /// [`take_refunds`]: Self::take_refunds
     /// [`take_received`]: Self::take_received
-    pub fn take_after(&mut self) -> bool {
-        if !self.after {
+    pub fn take_after(&mut self, cell: u32) -> bool {
+        if self.after == 0 {
             return false;
         }
-        self.after = !self.refunds.is_empty();
-        true
+        self.room_after(cell)
+    }
+
+    /// [`take_after`](Self::take_after) once something was left to do.
+    #[cold]
+    #[inline(never)]
+    fn room_after(&mut self, cell: u32) -> bool {
+        let now = self.after & NOW != 0;
+        self.after = if self.has_refunds() { ROOM } else { 0 };
+        now || self.channels.has_ended(cell)
     }
 
     /// Whether the calling cell received a message or a channel from

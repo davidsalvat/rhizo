@@ -44,6 +44,7 @@ mod budget;
 use budget::Budgets;
 pub use budget::{Budget, Dir};
 mod endpoints;
+use endpoints::NOW;
 pub use endpoints::{Input, Request};
 mod record;
 mod wire;
@@ -570,11 +571,9 @@ pub struct Net {
     turns: Vec<u32>,
     /// Sessions held since boot: the last one's serial.
     serials: u64,
-    /// The creators of cells' channels that ended, one entry per channel:
-    /// their reserved room comes back to them.
-    refunds: Vec<u32>,
-    /// The kernel has something to do after the call ([`Net::take_after`]).
-    after: bool,
+    /// What the kernel has to do after the call ([`Net::take_after`]):
+    /// [`NOW`] and [`ROOM`].
+    after: u8,
     /// The calling cell received from another cell ([`Net::take_received`]).
     received: bool,
 }
@@ -704,8 +703,7 @@ impl Net {
             asked: Vec::new(),
             turns: Vec::new(),
             serials: 0,
-            refunds: Vec::new(),
-            after: false,
+            after: 0,
             received: false,
         }
     }
@@ -1195,7 +1193,7 @@ impl Net {
             } => {
                 rhizo_cap::take(&mut self.by_grant, (grant, h));
                 self.dropped.push(grant);
-                self.after = true;
+                self.after |= NOW;
                 self.leave_end(h, end, next);
                 #[cfg(test)]
                 self.check().expect("the sockets by grant");

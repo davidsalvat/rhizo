@@ -358,17 +358,17 @@ fn inbox_queues_channels_until_accepted() {
     assert_eq!(woken, [5], "the inbox's waiter");
     assert_eq!(net.poll(inbox), events::IN);
     net.send_message(opener, b"hi", &[]).unwrap();
-    assert!(!net.take_after(), "nothing for the kernel yet");
+    assert!(!net.take_after(5), "nothing for the kernel yet");
     let got = net.accept(inbox).unwrap();
     assert_eq!(got, theirs);
     assert!(
-        net.take_after() && net.take_received(),
+        net.take_after(5) && net.take_received(),
         "a channel received"
     );
-    assert!(!net.take_after() && !net.take_received(), "once");
+    assert!(!net.take_after(5) && !net.take_received(), "once");
     assert_eq!(take(&mut net, got), Ok((b"hi".to_vec(), vec![])));
     assert!(
-        net.take_after() && net.take_received(),
+        net.take_after(5) && net.take_received(),
         "a message received"
     );
     assert_eq!(net.accept(inbox), Err(Error::Again));
@@ -563,8 +563,37 @@ fn a_channel_of_an_ended_cell_leaves_no_refund() {
     net.cell_ended(5, b"");
     net.release(theirs);
     assert!(!net.has_refunds(), "a refund nobody takes");
-    net.take_after();
-    assert!(!net.take_after(), "nothing left to do after a call");
+    net.take_after(5);
+    assert!(!net.take_after(5), "nothing left to do after a call");
+}
+
+/// The room of channels that ended waits for the cell that made them, which
+/// may sleep for ever: the calls of other cells find nothing to do for it
+/// (issue #741), and each creator takes its own at once.
+#[test]
+fn room_waiting_for_a_cell_is_no_work_for_others() {
+    let mut net = Net::new();
+    for creator in (6..=106).cycle().take(4096) {
+        let [a, b] = cell_channel(&mut net, creator);
+        let mine = net.endpoint(a, 1, Rights::SEND).unwrap();
+        let theirs = net.endpoint(b, 2, Rights::RECEIVE).unwrap();
+        net.release(mine);
+        net.release(theirs);
+    }
+    while net.has_dropped() {
+        net.take_dropped();
+    }
+    net.take_after(5);
+    assert!(!net.take_after(5), "nothing for this cell");
+    assert!(net.take_after(6), "its room");
+    assert_eq!((net.take_refunds(6), net.take_refunds(6)), (41, 0));
+    assert!(!net.take_after(6), "all taken");
+    assert_eq!(net.take_refunds(106), 40);
+    // What the kernel has to do whoever called is still said to all.
+    let [a, _] = cell_channel(&mut net, 5);
+    let end = net.endpoint(a, 3, Rights::SEND).unwrap();
+    net.release(end);
+    assert!(net.take_after(5) && net.has_dropped());
 }
 
 /// Design D13 (task 2.6): a suspended cell keeps its inbox, where channels
@@ -722,7 +751,7 @@ fn kernel_endpoints_take_requests_and_answer() {
     net.retain(sent);
     net.send_message(cell, b"ask", &[sent]).unwrap();
     net.send_message(cell, b"again", &[]).unwrap();
-    assert!(net.has_requests() && net.take_after());
+    assert!(net.has_requests() && net.take_after(5));
     let mut woken = Vec::new();
     net.drain_woken(|k| woken.push(k));
     assert!(woken.is_empty(), "nobody to wake");
@@ -781,7 +810,7 @@ fn accelerator_sessions_take_turns_and_answer() {
     let sent = net.endpoint(c, 2, ALL).unwrap();
     net.send_message(cell, b"turn", &[sent]).unwrap();
     net.send_message(cell, b"again", &[]).unwrap();
-    assert!(net.has_requests() && net.has_turns() && net.take_after());
+    assert!(net.has_requests() && net.has_turns() && net.take_after(5));
     assert!(net.take_request().is_none(), "no request");
     let mut woken = Vec::new();
     net.drain_woken(|k| woken.push(k));
@@ -932,7 +961,7 @@ fn forked_sessions_keep_their_handle_and_turns() {
     let d = net.fork_session(b, d, 6).unwrap();
     assert_eq!(net.session(d), Some((6, 40)));
     assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b, d]);
-    assert!(net.has_turns() && net.take_after());
+    assert!(net.has_turns() && net.take_after(5));
     assert_eq!(next_turn(&mut net), Some((d, b"queued".to_vec())));
     // A fork of a session whose first turn is not taken yet.
     let [e, f] = channel(&mut net);
@@ -966,7 +995,7 @@ fn restored_sessions_take_their_kept_turns() {
     net.channels_mut().send(a, b"kept", &[]).unwrap();
     let b = net.restore_session(b, 5, 40).unwrap();
     assert_eq!(net.session(b), Some((5, 40)));
-    assert!(net.has_turns() && net.take_after());
+    assert!(net.has_turns() && net.take_after(5));
     assert_eq!(next_turn(&mut net), Some((b, b"kept".to_vec())));
     let [c, d] = channel(&mut net);
     let other = net.endpoint(c, 2, ALL).unwrap();

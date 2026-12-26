@@ -328,6 +328,59 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Each creator is told once of each channel of its own that ended,
+    /// under the number it has by then, and the host of none; a channel
+    /// ends without asking for memory (issue #741).
+    #[test]
+    fn ended_channels_are_told_to_their_creators(
+        ops in prop::collection::vec((0u8..8, 1u32..=8, any::<prop::sample::Index>()), 1..200),
+    ) {
+        FAIL_IN.with(|f| f.set(None));
+        let mut t = Tree::new();
+        for cell in 1..=8 {
+            t.add_root(cell, spec(limits(64 << 20, 1)), 0).unwrap();
+        }
+        let mut ch = Channels::new();
+        let mut live: Vec<(u32, u32)> = Vec::new();
+        let mut told = [0u32; 9];
+        for (op, cell, pick) in ops {
+            match op {
+                0..=3 => live.push((ch.create(&t, Actor::Cell(cell), &none).unwrap(), cell)),
+                4 | 5 if !live.is_empty() => {
+                    let (c, owner) = live.swap_remove(pick.index(live.len()));
+                    let [a, b] = Channels::endpoints(c);
+                    FAIL_IN.with(|f| f.set(Some(0)));
+                    prop_assert_eq!(ch.close(a, &mut |_| {}), None);
+                    prop_assert_eq!(ch.close(b, &mut |_| {}), Some(owner));
+                    FAIL_IN.with(|f| f.set(None));
+                    told[owner as usize] += 1;
+                }
+                6 => {
+                    let n = core::mem::take(&mut told[cell as usize]);
+                    prop_assert_eq!(ch.take_ended(cell), n);
+                }
+                _ => {
+                    let new = pick.index(9) as u32; // 0: the host, as at its end
+                    ch.rekey(cell, new);
+                    for c in live.iter_mut().filter(|c| c.1 == cell) {
+                        c.1 = new;
+                    }
+                    let n = core::mem::take(&mut told[cell as usize]);
+                    told[new as usize] += n;
+                }
+            }
+            told[HOST as usize] = 0;
+            for cell in 0..=8 {
+                prop_assert_eq!(ch.has_ended(cell), told[cell as usize] > 0);
+            }
+            prop_assert_eq!(ch.none_ended(), told == [0; 9]);
+        }
+    }
+}
+
 /// `recv_with` hands the message in pieces up to its bound and takes it
 /// whole, even when the caller stops early; `is_open` and `has_room` say
 /// what `poll` reports.
