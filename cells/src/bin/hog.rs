@@ -42,10 +42,12 @@
 //! the file `/go`, writes the first SOME of them again, prints `wrote SOME`
 //! and `exhausted`, and keeps them (copies of it write what they share).
 //!
-//! With `trades ALL`, it takes ALL MiB and prints `filled`; once it has the
-//! file `/go`, takes memory until refused, unmaps as much of the ALL and
-//! starts again, until it is given none or has none to unmap; prints
-//! `took N`, in MiB, and `exhausted`, and keeps it.
+//! With `trades WHAT ALL`, it takes ALL MiB and prints `filled`; once it has
+//! the file `/go`, takes memory until refused, gives back as much of the ALL
+//! and starts again, until it is given none or has none to give back; prints
+//! `took N`, in MiB, and `exhausted`, and keeps it. WHAT is `pages` or
+//! `blocks` (of files), or `writes`: it writes the ALL MiB of a file again
+//! instead, until refused.
 //!
 //! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
 //! as long as which the server keeps its side of others open, prints `keeps`
@@ -244,37 +246,61 @@ fn take(times: usize) -> usize {
     times
 }
 
-/// Takes `all` MiB and, once told, trades them for new memory (see `trades`
-/// above); returns the MiB it took.
-fn trades(all: usize) -> usize {
+/// Takes `all` MiB of `what`, and once told, trades it for new memory (see
+/// `trades` above); returns the MiB it took.
+fn trades(what: &[u8], all: usize) -> usize {
     const MIB: usize = 1 << 20;
-    let unmap = |at, n| {
-        let r = syscall(nr::MUNMAP, [at, n * MIB, 0, 0, 0, 0]);
-        check(r == 0, "munmap");
+    let pages = what == b"pages";
+    let (mut start, fd) = (0, one_byte_file());
+    let chunk = |fd, at| {
+        let n = [fd, CHUNK.as_ptr() as usize, CHUNK.len(), at, 0, 0];
+        syscall(nr::PWRITE64, n) == CHUNK.len() as isize
     };
-    let start = syscall(nr::MMAP, [0, all * MIB, 3, 0x22, usize::MAX, 0]);
-    check(start > 0, "mmap");
-    touch(start as usize, all * MIB);
+    if pages {
+        let p = syscall(nr::MMAP, [0, all * MIB, 3, 0x22, usize::MAX, 0]);
+        check(p > 0, "mmap");
+        start = p as usize;
+        touch(start, all * MIB);
+    } else {
+        let written = (0..all * MIB).step_by(CHUNK.len()).all(|at| chunk(fd, at));
+        check(written, "write");
+    }
     print(b"filled\n");
     wait_for(c"/go");
+    if what == b"writes" {
+        let refused = (0..all * MIB)
+            .step_by(CHUNK.len())
+            .find(|&at| !chunk(fd, at));
+        return refused.unwrap_or(all * MIB) / MIB;
+    }
+    let path = c"/new".as_ptr() as usize;
+    let new = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR_CREAT, 0o600, 0, 0]);
     let (mut took, mut left) = (0, all);
     while left > 0 {
-        // Unmapping shared memory takes page tables: room for them.
+        // For what giving back shared memory takes (page tables).
         let spare = syscall(nr::MMAP, [0, MIB, 3, 0x22, usize::MAX, 0]);
         if spare < 0 {
             break;
         }
         touch(spare as usize, MIB);
-        let n = take(usize::MAX);
-        unmap(spare as usize, 1);
+        let n = match pages {
+            true => take(usize::MAX),
+            false => fill(new as usize) as usize / MIB,
+        };
+        took += n;
+        let r = syscall(nr::MUNMAP, [spare as usize, MIB, 0, 0, 0, 0]);
+        check(r == 0, "munmap");
         if n == 0 {
             break;
         }
-        took += n;
         // Whole 2 MiB pages: a part of one is not unmapped.
         let back = n.next_multiple_of(2).min(left);
         left -= back;
-        unmap(start as usize + left * MIB, back);
+        let r = match pages {
+            true => syscall(nr::MUNMAP, [start + left * MIB, back * MIB, 0, 0, 0, 0]),
+            false => syscall(nr::FTRUNCATE, [fd, left * MIB, 0, 0, 0, 0]),
+        };
+        check(r == 0, "gives back");
     }
     took
 }
@@ -397,7 +423,8 @@ fn main() -> i32 {
         return hold(b"wrote", mib(3) >> 20);
     }
     if arg(1) == Some(b"trades") {
-        return hold(b"took", trades(arg(2).map_or(0, number)));
+        let took = trades(arg(2).unwrap_or(b""), arg(3).map_or(0, number));
+        return hold(b"took", took);
     }
     if arg(1) == Some(b"pipes") {
         return hold(b"pipes", pipes());
