@@ -85,6 +85,8 @@ pub(crate) struct Disk {
     /// First block of the volume's region.
     start: u64,
     shape: Shape,
+    /// Where the parts of the region are ([`Entry::room`]).
+    room: Shape,
     cache: Cache,
     /// Blocks the files span (see [`Shape::blocks`]).
     span: u32,
@@ -253,6 +255,7 @@ impl Disk {
             id: entry.id,
             start: entry.start,
             shape,
+            room: entry.room,
             cache: Cache::new(shape.cache as usize),
             span,
             used: Places(used),
@@ -454,7 +457,7 @@ impl Disk {
 
     /// The next request of the commit under way.
     fn commit_request(&mut self, tables: &Tables) -> Option<Request> {
-        let data_at = self.start + self.shape.data_at();
+        let data_at = self.start + self.room.data_at();
         let c = self.commit.as_mut()?;
         if c.sent < c.data.len() {
             let first = c.sent;
@@ -479,7 +482,7 @@ impl Disk {
             let n = c.ready.len().min(REQUEST_MAX);
             let data: Vec<Data> = c.ready.drain(..n).map(Data).collect();
             let generation = self.generation + u64::from(c.is_whole());
-            let at = self.start + self.shape.log_at(generation % 2) + c.log_at;
+            let at = self.start + self.room.log_at(generation % 2) + c.log_at;
             c.log_at += n as u64;
             c.writes += 1;
             return self.send(Flying::Log, Op::Write { at, data });
@@ -1065,7 +1068,7 @@ impl Tables {
             {
                 d.flying.insert(tag, Flying::Read(read));
                 let op = Op::Read {
-                    at: d.start + d.shape.data_at() + u64::from(read.place),
+                    at: d.start + d.room.data_at() + u64::from(read.place),
                     blocks: read.count as usize,
                 };
                 return Some(Request { tag, op });

@@ -19,6 +19,12 @@ const SHAPE: Shape = Shape {
     files: 16,
     cache: CACHE_MIN,
 };
+/// Room for a volume of [`SHAPE`] to grow.
+const ROOM: Shape = Shape {
+    blocks: 4 * SHAPE.blocks,
+    files: 2 * SHAPE.files,
+    ..SHAPE
+};
 const ZERO: Block = [0; BLOCK];
 const DISK: u64 = 1 << 20;
 
@@ -28,6 +34,7 @@ fn entry(name: &[u8], id: u8, start: u64) -> Entry {
         id: [id; 16],
         start,
         shape: SHAPE,
+        room: SHAPE,
     }
 }
 
@@ -37,7 +44,10 @@ fn table() -> Table {
         generation: 4,
         store: [9; 16],
         volumes: vec![
-            entry(b"data", 1, TABLE as u64 + SHAPE.region()),
+            Entry {
+                room: ROOM,
+                ..entry(b"data", 1, TABLE as u64 + SHAPE.region())
+            },
             entry(&[b'x'; VOLUME_NAME_MAX], 2, TABLE as u64),
         ],
     }
@@ -267,13 +277,23 @@ fn forged_tables_are_refused() {
     assert_eq!(forge(&|t| t.volumes[0].shape.files = FILES_MAX + 1), size);
     assert_eq!(forge(&|t| t.volumes[0].shape.cache = CACHE_MIN - 1), size);
     assert_eq!(forge(&|t| t.volumes[0].shape.cache = CACHE_MAX + 1), size);
+    let room = "a volume's room";
+    assert_eq!(
+        forge(&|t| t.volumes[0].room.blocks = SHAPE.blocks - 1),
+        room
+    );
+    assert_eq!(forge(&|t| t.volumes[0].room.files = SHAPE.files - 1), room);
+    assert_eq!(forge(&|t| t.volumes[0].room.blocks = u32::MAX), room);
+    assert_eq!(forge(&|t| t.volumes[0].room.files = FILES_MAX + 1), room);
     let region = "a volume's region";
     assert_eq!(forge(&|t| t.volumes[0].start = 3), region);
     assert_eq!(forge(&|t| t.volumes[0].start = u64::MAX), region);
-    let last = DISK - SHAPE.region();
+    // Its size would fit there, or beside the other one: its room does not.
+    let last = DISK - ROOM.region();
     assert_eq!(forge(&|t| t.volumes[0].start = last + 1), region);
     let place = "two volumes in one place";
     assert_eq!(forge(&|t| t.volumes[0].start -= 1), place);
+    assert_eq!(forge(&|t| t.volumes[1].room = ROOM), place);
     let alike = "two volumes alike";
     assert_eq!(forge(&|t| t.volumes[0].id = [2; 16]), alike);
     let same = [b'x'; VOLUME_NAME_MAX];
@@ -806,7 +826,8 @@ proptest! {
         if let Ok(Some(t)) = read(&store) {
             prop_assert!(t.volumes.len() <= VOLUMES);
             for v in &t.volumes {
-                prop_assert!(v.start >= TABLE as u64 && v.start + v.shape.region() <= DISK);
+                prop_assert!(v.start >= TABLE as u64 && v.start + v.room.region() <= DISK);
+                prop_assert!(v.room.blocks >= v.shape.blocks && v.room.files >= v.shape.files);
             }
         }
         let _ = generation([&slot, &header(5, &[1; 16], crc)], &[1; 16], crc);
