@@ -15,23 +15,17 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
-      - name: With and without the flush, KPTI off and on
+      - name: Firecracker, with the flush
         run: |
-          grep -m1 'model name' /proc/cpuinfo
-          grep -c -w pcid /proc/cpuinfo || true
-          ls -l /dev/kvm
           one() { # LABEL
-            for vmm in qemu-microvm firecracker; do
-              out=pass
-              cargo xtask --arch x86_64 test --only ktest-smp --vmm $vmm > log 2>&1 || out=fail
-              echo "::notice title=$1 $vmm::$out; $(grep -aE 'PROBE|error\[|PANIC|  left:|exec_maps_anew_on|test result' log | tail -6 | cut -c1-300 | tr '\n' '|')"
-            done
+            out=pass
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log 2>&1 || out=fail
+            echo "===== $1: $out"
+            grep -avE '^warning|^ *Compiling|^ *\||^ *[0-9]+ \||^ *-->|^ *= note|^$' log | tail -45 | cut -c1-400
           }
-          for kpti in false true; do
-            git checkout -q kernel
-            sed -i "s|/\*KPTI\*/ false /\*END\*/|$kpti|" kernel/src/tests/exec.rs
-            one "flush, kpti $kpti"
-            sed -i 's|^    user::release_user(old, live.tag);|&\n    live.clean = u32::MAX;|' kernel/src/cell/slice.rs
-            git diff --stat
-            one "no flush, kpti $kpti"
-          done
+          sed -i "s|/\*KPTI\*/ false /\*END\*/|true|" kernel/src/tests/exec.rs
+          for n in 1 2 3; do one "on every CPU $n"; done
+          sed -i 's|ktest_case!(exec_maps_anew_on_every_cpu),|ktest_case!(exec_in_place),|' kernel/src/tests/exec.rs
+          for n in 1 2; do one "in place $n"; done
+          sed -i 's|    ktest_case!(exec_in_place),|    ktest_case!(ranges_of_descriptors_close),|' kernel/src/tests/exec.rs
+          for n in 1 2; do one "no execve $n"; done
