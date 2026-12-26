@@ -471,7 +471,7 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
         deliver_waiting(s, net);
         net.drain_woken(|id| wake(s, id))
     });
-    for id in take_freed() {
+    for id in take_freed().into_iter().flatten() {
         wake(s, id);
     }
 }
