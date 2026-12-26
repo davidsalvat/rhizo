@@ -88,8 +88,8 @@ fn a_row_says_what_a_cell_holds() {
     assert!(host.write_file(id, b"/tmp/ten", &data));
     let after = row(&mut host, id);
     let grown = after.open.expect("it runs").files - open.files;
-    // Its name too.
-    assert!((bytes..bytes + 256).contains(&grown), "{grown} bytes more");
+    // The names `tmp`, which was not there, and `ten` too.
+    assert_eq!(grown, bytes + 2 * rhizo_fs::NAME_COST + 6);
     assert!(
         after.memory >= before.memory + bytes,
         "{before:?} {after:?}"
