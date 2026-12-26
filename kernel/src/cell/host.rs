@@ -110,6 +110,9 @@ pub struct Host {
     /// Whether other CPUs run cells: during a run on several CPUs (see
     /// [`locked`](Self::locked)).
     pub(super) others: bool,
+    /// The members of a bundle are being placed: their signals' senders keep
+    /// the numbers they had until each member has its own.
+    pub(super) bundling: bool,
     /// The time limit of the current run ([`run_until`](Self::run_until)):
     /// the boot CPU never waits past it (design D1 of
     /// `fix-lost-wakeup-smp`).
@@ -199,6 +202,7 @@ impl Host {
             unwatched: false,
             peeked: Vec::new(),
             others: false,
+            bundling: false,
             by_weight: false,
             late: None,
             room_left: 0,

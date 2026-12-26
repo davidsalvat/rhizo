@@ -606,14 +606,12 @@ impl Host {
         let ids: Vec<u32> = lives.iter().map(|l| l.2.cell.id).collect();
         let placed: Vec<(Option<u32>, rhizo_cap::Spec)> =
             lives.iter().map(|l| (l.0, l.1.spec.clone())).collect();
-        // None runs before all are placed. Their signals name each other by
-        // the numbers they had until each has its own here; they wait aside,
-        // as a cell moved alone forgets the others (`Host::sync`).
-        let mut signals = Vec::new();
-        for (_, _, mut live) in lives {
-            signals.push(live.cell.signals.take());
-            self.admit(|s| s.sched.sleep(live, u64::MAX));
+        for (_, _, live) in lives {
+            self.admit(|s| file(s, None, live));
         }
+        // Their signals name each other by the numbers they had until each
+        // has its own here (none runs before: the assertion above).
+        self.bundling = true;
         for (k, (parent, spec)) in placed.into_iter().enumerate() {
             let Some(p) = parent else { continue };
             let under = ids[p as usize];
@@ -638,6 +636,7 @@ impl Host {
                 ..spec
             };
             if self.place_used(ids[k], under, at, 0).is_err() {
+                self.bundling = false;
                 // Members not yet placed are roots of their own: each ends.
                 for &id in ids.iter().rev() {
                     self.kill_tree(id, Actor::Host).ok();
@@ -645,17 +644,16 @@ impl Host {
                 return Err(refused);
             }
         }
+        self.bundling = false;
         let number = |id: &u32| self.tree.get().get(*id).map_or(0, |n| n.pid());
         let numbers: Vec<(u32, u32)> = had.into_iter().zip(ids.iter().map(number)).collect();
-        for (&id, mut signals) in ids.iter().zip(signals) {
-            let Some((mut live, _)) = self.take_cell(id) else {
-                continue;
-            };
-            if let Some(s) = &mut signals {
-                signals::moved(s, &numbers);
-            }
-            live.cell.signals = signals;
-            self.admit(|s| file(s, None, live));
+        for &id in &ids {
+            let found = self.with_live(id, |live| {
+                if let Some(s) = live.cell.signals.as_deref_mut() {
+                    signals::moved(s, &numbers);
+                }
+            });
+            assert!(found.is_some(), "a member just placed is live");
         }
         Ok(ids)
     }
