@@ -1036,6 +1036,39 @@ impl Link {
     }
 }
 
+/// Nanoseconds of one look at [`LOOKED`] open sessions with nothing to do
+/// (`accel.look_insns` under QEMU's instruction counting): what each poll
+/// of the card pays for them, less the connection to the broker.
+#[cfg(feature = "bench-cell")]
+pub(super) fn look_ns() -> Option<u64> {
+    use rhizo_cap::Channels;
+    const LOOKS: u64 = 100;
+    let mut net = alloc::boxed::Box::new(Net::new());
+    LINK.with(|l| {
+        for _ in 0..LOOKED {
+            let tree = rhizo_cap::Tree::new();
+            let limits = |_| rhizo_cap::Limits::ZERO;
+            let channels = net.channels_mut();
+            let made = channels.create(&tree, rhizo_cap::Actor::Host, &limits);
+            let end = net.hold_session(Channels::endpoints(made.ok()?)[1], 1, 1);
+            l.sessions.push(Session::new(end.ok()?, 1, 1, [0; 32], 1));
+        }
+        l.sweep(&net);
+        let t0 = super::bench::bench_clock();
+        for _ in 0..LOOKS {
+            l.sweep(core::hint::black_box(&net));
+            l.pump(&mut net);
+        }
+        let ns = super::bench::bench_ns(super::bench::bench_clock() - t0)? / LOOKS;
+        l.sessions.clear();
+        Some(ns)
+    })
+}
+
+/// The sessions [`look_ns`] looks at: half of what one handle may have.
+#[cfg(feature = "bench-cell")]
+const LOOKED: usize = 512;
+
 /// What sessions of suspended cell `was`, ended meanwhile, are still to give
 /// back goes to `id`, the cell it came back as.
 #[cold]
