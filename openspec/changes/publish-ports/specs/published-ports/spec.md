@@ -119,12 +119,17 @@ SHALL wait in that queue.
 Moving cells' output and the bytes of their connections to the host SHALL
 take at most a sixth of the boot CPU's time while a cell is ready there,
 however short the cells' slices, and at most 2 ms and one piece at a time.
-While none is ready, bytes SHALL move without that limit. Requests from the
+A cell whose wait ended SHALL count as ready at once, also when moving bytes
+ended it. While none is ready, bytes SHALL move without that limit. Requests from the
 host SHALL be answered between slices meanwhile.
 
 #### Scenario: A cell that sends without end
 - **WHEN** a cell sends on a connection without pause to a client that takes everything at once, and another cell computes
 - **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
+
+#### Scenario: A cell that waited for room
+- **WHEN** a pass takes bytes of a cell that slept because its connection was full, and other cells have more to send
+- **THEN** that cell runs before more bytes move, unless cells had their time already
 
 #### Scenario: No cell is ready
 - **WHEN** bytes moved, and every cell waits for something or has another CPU

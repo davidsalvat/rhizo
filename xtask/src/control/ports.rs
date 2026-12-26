@@ -284,6 +284,11 @@ impl<'a> Link<'a> {
         }
 
         let before = [self.got(loud), self.got(single)];
+        let each = |l: &Self| -> Vec<u32> {
+            let got = |n| l.open.get(n).map_or(0, |c| c.got);
+            numbers.iter().map(got).collect()
+        };
+        let had = each(self);
         let t0 = Instant::now();
         let quiet = self.start(&["hello"])?.1;
         self.until("a quiet cell's line and end", |l| l.ended.contains(&quiet))?;
@@ -311,10 +316,12 @@ impl<'a> Link<'a> {
             self.step(over)?;
         }
         let [many, one] = [self.got(loud) - before[0], self.got(single) - before[1]];
-        let least = numbers
+        let least = each(self)
             .iter()
-            .map(|n| self.open.get(n).map_or(0, |c| c.got));
-        let least = least.min().unwrap_or(0);
+            .zip(&had)
+            .map(|(now, had)| now.saturating_sub(*had))
+            .min();
+        let least = least.unwrap_or(0);
         let said = format!(
             "{PER_CELL} connections of a cell got {many} bytes, at least {least} each, and \
              another cell's one {one}; a quiet cell ended in {line:?}, `list` answered in {list:?}"

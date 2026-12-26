@@ -278,9 +278,11 @@ fn may_join(sched: &Scheduler<Box<Live>, Option<Fair>>, cpu: usize, g: GangPtr) 
 #[cfg(any(feature = "ktest", feature = "control"))]
 impl Host {
     /// Whether a cell is ready for this CPU, the boot one: queued, or run by
-    /// other CPUs with threads left for more.
+    /// other CPUs with threads left for more. One that a change of its
+    /// sockets woke counts, whoever made it: it joins the queue here.
     pub fn wants_cpu(&self) -> bool {
         self.shared.with(|s| {
+            wake_woken(s, 0, now_ns);
             let gang = |g| may_join(&s.sched, 0, g);
             s.sched.is_wanted(0) || s.gangs.offering(now_ns()).any(gang)
         })

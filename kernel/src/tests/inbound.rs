@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_run_five_times_as_long_as_their_bytes_move),
     ktest_case!(bytes_wait_only_while_a_cell_is_ready),
     ktest_case!(a_cell_with_a_cpu_of_its_own_does_not_hold_bytes),
+    ktest_case!(a_cell_woken_by_a_pass_has_its_time),
 ];
 
 /// Bytes the host takes unread, and the cell's queue.
@@ -578,6 +579,8 @@ fn cells_run_five_times_as_long_as_their_bytes_move() {
 /// anew at each look, so one that becomes ready has its time.
 fn bytes_wait_only_while_a_cell_is_ready() {
     let mut host = Host::new();
+    // As the control kernel does: with nothing to run it looks again soon.
+    host.look_every(Some(1_000_000));
     spawn(&mut host, "idle", &[]);
     step_until(&mut host, "a cell that sleeps", |h| !h.wants_cpu());
     let mut pace = Pace::new();
@@ -621,4 +624,27 @@ fn a_cell_with_a_cpu_of_its_own_does_not_hold_bytes() {
         h.take_output(spin).is_some_and(|o| !o.bytes.is_empty())
     });
     assert!(host.kill(spin));
+}
+
+/// A cell waits until its connection takes more. The pass that takes its
+/// bytes makes it ready: no more bytes of anyone move until it had its time,
+/// or a cell with more to send than a pass takes keeps it from running.
+fn a_cell_woken_by_a_pass_has_its_time() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let mut client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
+    step_until(&mut host, "a cell with all its bytes waiting", |h| {
+        deliver(h, &mut inbound, cell, &mut [&mut client]);
+        client.got.len() == WINDOW && !h.wants_cpu()
+    });
+    let mut pace = Pace::new();
+    pace.moved(3_600_000_000_000);
+    assert!(!client.send(&mut host, &mut inbound, b"", End::Open));
+    deliver(&mut host, &mut inbound, cell, &mut [&mut client]);
+    assert_eq!(client.got.len(), 2 * WINDOW);
+    host.run_paced(&mut pace, |_, moves| {
+        assert!(!moves, "the cell can send again");
+        true
+    });
+    finish(host, inbound);
 }

@@ -224,6 +224,14 @@ So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
   pass took, whatever the length of their slices, or when none is ready
   there, which is asked anew after each slice. While cells want the CPU,
   moving takes at most a sixth of it.
+- A cell is ready as soon as something it waits for happened. A pass makes
+  room in the connections it empties, and so wakes cells: they count before
+  the scheduler looked at them. Without that, a pass followed a pass for as
+  long as one cell had bytes, and the cells just woken did not run. In the
+  CI's debug kernel, on KVM and under TCG on AArch64, 37 of 40 runs gave the
+  cell with one connection less than its third, down to a fiftieth, and its
+  cell as little as one slice in 2 s. With it, 40 of 40 runs gave at least
+  1 to 1.7.
 - Requests are answered between slices, and the host's frames read, as
   before: they free the queue. Only cells' bytes wait. (A host that keeps
   requests on their way still keeps cells waiting, as before this change.)
