@@ -634,6 +634,7 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.fsync_busy_us` | A write, an `fsync`, a read and a short sleep beside a cell that never stops, on one CPU |
 | `volume.revoke_copies_insns` | A revoke that ends the mounts of 500 suspended copies |
 | `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
+| `volume.remove_open_insns` | A removal on a volume with 1,000 files open |
 
 ## D11. Hostile inputs
 
