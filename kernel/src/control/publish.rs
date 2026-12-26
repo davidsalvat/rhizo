@@ -13,7 +13,7 @@ use crate::cell::{Host, Inbound, Refusal, now_ns};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rhizo_control::{End, Message, Piece};
+use rhizo_control::{End, Item, Message, Piece};
 use rhizo_virtio::vsock::Ahead;
 
 /// A cell the control loop looks for something to send of, while cells run.
@@ -86,6 +86,14 @@ impl Server {
         }
     }
 
+    /// The kernel cell `item`, a frame with bytes of a connection, is for.
+    pub(super) fn receiver(&self, item: &Item) -> Option<u32> {
+        match item {
+            Item::Frame(f) => self.inbound.cell(f.id),
+            _ => None,
+        }
+    }
+
     /// Takes `piece`, sent on connection `number`.
     pub(super) fn bytes(&mut self, number: u32, piece: &Piece) {
         if self.inbound.receive(&mut self.host, number, piece) {
@@ -111,6 +119,14 @@ impl Server {
     pub(super) fn cut_ports(&mut self, id: u32) {
         let cell = self.kernel_of(id);
         self.ports_ended(cell, false);
+    }
+}
+
+/// The size of a frame with bytes of a connection; 0 for what is none.
+pub(super) fn moved_in(item: &Item) -> u64 {
+    match item {
+        Item::Frame(f) if item.is_bytes() => (FRAMES + f.payload.len()) as u64,
+        _ => 0,
     }
 }
 

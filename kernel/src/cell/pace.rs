@@ -94,6 +94,23 @@ pub fn frame_waits(
 }
 
 impl Host {
+    /// Moving bytes for live cell `id` took this CPU `ns`: its CPU time, as
+    /// a slice's is, against its limit from its next slice on. Between runs.
+    pub fn charge_moved(&mut self, id: u32, ns: u64) {
+        let live = self.with_live(id, |live| {
+            if live.cell.quota.cpu_ns != u64::MAX {
+                // Past its limit, its next slice ends it.
+                let _ = live.cell.charge_cpu(ns);
+            }
+        });
+        let cpu = crate::arch::cpu::index();
+        self.locked(|s| {
+            if live.is_some() && s.sched.takes_slices() {
+                s.sched.charge_apart(cpu, id, ns, now_ns());
+            }
+        });
+    }
+
     /// [`run`](Self::run), telling `pace` and `turn` what the cells had of
     /// this CPU. `stop` is also told, after each slice, whether bytes may
     /// move again: the cells had their time since the last pass, or none is

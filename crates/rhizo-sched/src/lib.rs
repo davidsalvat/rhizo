@@ -356,12 +356,40 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.charge_share(cpu, key, ns, now);
     }
 
+    /// [`charge`](Self::charge) for work the kernel did on `cpu` for the
+    /// entry known by `key`, wherever it is: one in a queue takes the place
+    /// its time gives it now.
+    pub fn charge_apart(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
+        let mut queues = self.queues.iter().enumerate();
+        let queued = queues.find_map(|(q, entries)| {
+            let entry = entries.iter().find(|e| e.1 == key)?;
+            Some((q, entry.0))
+        });
+        let Some((q, arrival)) = queued.filter(|_| self.share.by_weight()) else {
+            return self.charge(cpu, key, ns, now);
+        };
+        if self.takers & COUNT != 0 {
+            self.count_slice(key, ns, now);
+        }
+        self.refresh();
+        self.share.dequeued(q, key);
+        let spent = self.share.charge(cpu, key, ns, now);
+        self.share.queued(q, key, arrival);
+        if spent {
+            self.hold_spent();
+        }
+    }
+
     fn charge_share(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         self.refresh();
         if self.share.charge(cpu, key, ns, now) {
-            while let Some(node) = self.share.spent() {
-                self.hold(node);
-            }
+            self.hold_spent();
+        }
+    }
+
+    fn hold_spent(&mut self) {
+        while let Some(node) = self.share.spent() {
+            self.hold(node);
         }
     }
 

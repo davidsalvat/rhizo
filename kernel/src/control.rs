@@ -346,6 +346,9 @@ pub fn serve() {
     crate::vsock::init();
     send(0, &Message::Hello { version: VERSION });
     let mut fast_until = 0;
+    // What reading cells' bytes took and no cell was charged yet: those of a
+    // frame that did not come whole.
+    let mut unpaid = 0;
     loop {
         // Whether cells' bytes may move now, either way.
         let moves = server.pace.is_due() || !server.host.wants_cpu();
@@ -361,6 +364,7 @@ pub fn serve() {
         while now_ns() - start < most {
             let from = now_ns();
             let mut bytes = server.read(reads);
+            unpaid += bytes;
             reads = reads.saturating_sub(bytes);
             if server.items.is_empty() {
                 moved += bytes;
@@ -368,11 +372,24 @@ pub fn serve() {
             }
             busy = true;
             let mut asked = false;
-            for item in core::mem::take(&mut server.items) {
-                asked |= !item.is_bytes();
-                let from = item.is_bytes().then(now_ns);
+            let items = core::mem::take(&mut server.items);
+            let mut all: u64 = items.iter().map(publish::moved_in).sum();
+            for item in items {
+                let size = publish::moved_in(&item);
+                asked |= size == 0;
+                let from = (size > 0).then(now_ns);
+                let to = from.and_then(|_| server.receiver(&item));
                 let over = server.handle(item);
-                bytes += from.map_or(0, |t| now_ns() - t);
+                if let Some(from) = from {
+                    let took = now_ns() - from;
+                    bytes += took;
+                    // Reading the frames, by their sizes.
+                    let read = unpaid * size / all;
+                    (unpaid, all) = (unpaid - read, all - size);
+                    if let Some(cell) = to {
+                        server.host.charge_moved(cell, read + took);
+                    }
+                }
                 if over {
                     // The reply to the power off goes out before the VM does.
                     link::finish(server.vsock, FINISH_NS);
@@ -2147,8 +2164,10 @@ impl Server {
         let mut left_out = None;
         let first = self.cells.partition_point(|e| e.id < self.turn);
         for i in (first..self.cells.len()).chain(0..first) {
-            let over = now_ns() >= end;
+            let from = now_ns();
+            let over = from >= end;
             let entry = &mut self.cells[i];
+            let (cell, had) = (entry.cell, room);
             let mut sends = ports.binary_search(&entry.cell).is_ok();
             if sends && ports_part > ports_room {
                 left_out.get_or_insert(entry.id);
@@ -2171,6 +2190,7 @@ impl Server {
                 ports_room -= n;
             }
             if entry.watchers.is_empty() {
+                self.charge_sent(cell, had - room, from);
                 continue;
             }
             // What waits here goes first; the rest waits in the cell's own
@@ -2199,9 +2219,18 @@ impl Server {
                 let id = entry.id;
                 self.tell_end(id);
             }
+            self.charge_sent(cell, had - room, from);
         }
         if let Some(id) = left_out {
             self.turn = id;
+        }
+    }
+
+    /// Charges kernel cell `cell` the time since `from`, if `n` bytes of its
+    /// went to the host in it.
+    fn charge_sent(&mut self, cell: u32, n: usize, from: u64) {
+        if n > 0 {
+            self.host.charge_moved(cell, now_ns() - from);
         }
     }
 

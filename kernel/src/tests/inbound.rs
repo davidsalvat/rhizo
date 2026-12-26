@@ -32,6 +32,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_whose_sleep_ended_has_its_time),
     ktest_case!(cells_run_five_times_as_long_as_bytes_arrive),
     ktest_case!(only_bytes_wait_for_the_cells),
+    ktest_case!(moving_its_bytes_is_a_cells_cpu_time),
+    ktest_case!(a_cell_that_sends_pays_from_its_cap, 30),
 ];
 
 /// Bytes the host takes unread, and the cell's queue.
@@ -289,6 +291,7 @@ fn connections_survive_suspend_and_resume() {
         .resume(snapshot, Resume::Lazy, true, true)
         .expect("resume");
     inbound.resumed(old, cell);
+    assert_eq!((inbound.cell(1), inbound.cell(2)), (Some(cell), None));
     run_client(&mut host, &mut inbound, cell, &mut client, |c| {
         c.got.len() == data.len()
     });
@@ -799,4 +802,92 @@ fn only_bytes_wait_for_the_cells() {
     assert!(items.is_empty());
     read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
     assert_eq!(ids(&items), [(1, true), (2, false)]);
+}
+
+/// What moving its bytes took counts in the time of a cell asked about, and
+/// against its limit: past it, its next slice ends it. That of another is
+/// as it was.
+fn moving_its_bytes_is_a_cells_cpu_time() {
+    const WORK: u64 = 3_600_000_000_000;
+    let mut host = Host::new();
+    let limited = spawn(&mut host, "spin", &[]);
+    let quota = Quota {
+        cpu_ns: WORK,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(limited, quota));
+    let other = spawn(&mut host, "spin", &[]);
+    assert_eq!(host.count_cpu(limited), None, "the first question");
+    assert_eq!(host.count_cpu(other), None, "the first question");
+    host.charge_moved(limited, WORK / 2);
+    step_until(&mut host, "a slice of each", |h| {
+        [limited, other].map(|id| h.count_cpu(id).is_some_and(|c| c.ns % (WORK / 2) > 0))
+            == [true; 2]
+    });
+    assert!(host.finished(limited).is_none(), "half of its limit");
+    assert!(host.count_cpu(limited).expect("counted").ns > WORK / 2);
+    host.charge_moved(limited, WORK / 2);
+    step_until(&mut host, "the end of its time", |h| {
+        h.finished(limited).is_some()
+    });
+    assert_eq!(
+        host.finished(limited).expect("ended").ending,
+        Ending::OutOfCpu
+    );
+    assert!(host.count_cpu(other).expect("counted").ns < WORK / 2);
+    assert!(host.kill(other));
+}
+
+/// A cell with a CPU cap sends without end, and another computes: with the
+/// passes charged, the first sends less, as they are part of its cap, and
+/// the other has no less time.
+fn a_cell_that_sends_pays_from_its_cap() {
+    let run = |charged: bool| {
+        let (mut host, mut inbound) = (Host::new(), Inbound::new());
+        let spin = spawn(&mut host, "spin", &[]);
+        let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
+        let capped = Spec {
+            cpu_max: 100, // a tenth of a CPU
+            ..Spec::default()
+        };
+        host.place(cell, HOST, capped, 0).expect("a cap");
+        let client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
+        let mut sent = 0;
+        let (mut pace, before) = (Pace::new(), host.charged_ns(spin).expect("by weight"));
+        let end = now_ns() + 2_000_000_000;
+        while now_ns() < end {
+            let from = now_ns();
+            while now_ns() - from < PASS_NS
+                && let Some((_, piece)) = inbound.next(&mut host, cell, MAX_PIECE)
+            {
+                sent += piece.data.len();
+            }
+            let took = now_ns() - from;
+            if charged {
+                host.charge_moved(cell, took);
+            }
+            pace.moved(took);
+            let taken = Piece {
+                taken: sent as u32,
+                end: End::Open,
+                data: Vec::new(),
+            };
+            assert!(!inbound.receive(&mut host, client.number, &taken));
+            host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| moves);
+        }
+        let had = host.charged_ns(spin).expect("by weight") - before;
+        assert!(host.kill(spin));
+        assert!(host.kill(cell));
+        finish(host, inbound);
+        (sent, had)
+    };
+    let ((free, beside), (paid, now)) = (run(false), run(true));
+    assert!(
+        paid > 0 && paid < free / 4 * 3,
+        "{paid} bytes sent, {free} not charged"
+    );
+    assert!(
+        now >= beside / 10 * 9,
+        "{now} ns beside it, {beside} not charged"
+    );
 }

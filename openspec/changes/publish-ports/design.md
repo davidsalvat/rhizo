@@ -294,8 +294,24 @@ A slice is not cut short for this, so bytes may wait for one slice more than
 they have to: in practice moving takes about a ninth. A cell with CPUs of its own (`--cpus`) is not concerned: the
 boot CPU is never in a set, and the others never move bytes.
 
-The time of a pass is charged to nobody yet: a cell makes the kernel work
-for it for free, up to that sixth (task 3.4).
+**Who pays.** The time of a pass is CPU time of the cells whose bytes it
+moves, as their slices are: it counts for their weight, their cap, their
+limit and what `rhizo stats` shows. Else a cell makes the kernel work for it
+for free, up to that sixth.
+
+- To the host, a cell pays for its turn of the pass: its connections' bytes
+  and its watched output. From the host, for handling its frame and for its
+  part, by the frames' sizes, of the time reading them took. What the kernel
+  does to find who has something is in no account.
+- A cell in a run queue takes the place its time gives it now. One past its
+  cap runs again in the next period. One past its limit ends with its next
+  slice, as for a timer the kernel ran for it.
+- A cap holds the cell, not the bytes it sent before: a pass still moves
+  those, 256 KiB a connection at most. What a suspended cell is sent is not
+  charged.
+- A client that sends to a port uses up the cell's time, as it does today
+  when the cell reads it. A cell with a limit and a port for anybody is ended
+  by them sooner.
 
 ## D7. When the kernel looks
 
