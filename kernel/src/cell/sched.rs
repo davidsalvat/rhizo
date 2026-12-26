@@ -166,6 +166,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         }
         let now = now_ns();
         wake_woken(s, cpu, || now);
+        let before = s.sched.arrivals();
         if prof::on() {
             // When each due cell joins a queue, for its latency.
             let q = if oldest { 0 } else { cpu };
@@ -189,7 +190,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             TAKEN[cpu].store(now, Ordering::Relaxed);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
-                cover(s, cpu, now);
+                cover(s, cpu, now, before);
             }
             return Take::Run(live, now);
         }
@@ -198,7 +199,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             TAKEN[cpu].store(now, Ordering::Relaxed); // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
-                cover(s, cpu, now);
+                cover(s, cpu, now, before);
             }
             let nudged = !s.nudged.is_empty() && s.nudged.remove(&gang.1);
             return Take::Join(gang, nudged);
@@ -291,12 +292,15 @@ fn next_wake(s: &Shared, cpu: usize, now: u64) -> Option<u64> {
 }
 
 /// `cpu` took work: wakes an idle CPU so that its timer covers the
-/// earliest deadline, if none does (design D1 of `add-tickless-idle`).
-/// Under the host's lock: rare, only when a deadline loses its timer. Out
-/// of line, so that taking a cell with no CPU idle costs a test.
+/// earliest deadline, if none does (design D1 of `add-tickless-idle`), and,
+/// if its look at the sleepers (`before` it, that many had joined a queue)
+/// made several cells runnable, one for each beyond the first (change
+/// `wake-idle-cpus`): nobody else was told of them. Under the host's lock:
+/// rare, only with a CPU idle. Out of line, so that taking a cell with none
+/// costs a test.
 #[cold]
 #[inline(never)]
-fn cover(s: &mut Shared, cpu: usize, now: u64) {
+fn cover(s: &mut Shared, cpu: usize, now: u64, before: u64) {
     if s.idle == 0 {
         // No CPU idles: busy CPUs look at every slice's end. Only an idle
         // CPU holds the timer, so it was this one, if any.
@@ -305,9 +309,17 @@ fn cover(s: &mut Shared, cpu: usize, now: u64) {
     }
     s.timer.leave(cpu);
     let next = next_wake(s, cpu, now);
-    if let Some(other) = s.timer.cover(next, s.idle) {
-        crate::smp::wake(other);
+    let mut wake = s.timer.cover(next, s.idle).map_or(0, |other| 1 << other);
+    let due = s.sched.arrivals() - before;
+    // With exclusive sets, `wake_classes` did so.
+    if due > 1 && s.sched.sets().is_none() {
+        let mut idle = s.idle;
+        for _ in 1..due.min(MAX_CPUS as u64) {
+            wake |= idle & idle.wrapping_neg();
+            idle &= idle.wrapping_sub(1);
+        }
     }
+    wake_cpus(wake);
 }
 
 /// Wakes the cells whose sockets changed since the last call (design D2 of
