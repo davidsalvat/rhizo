@@ -423,11 +423,19 @@ pub fn serve() {
             ahead,
             pace,
             asks,
+            moving,
             ..
         } = &mut server;
+        let mut end = None;
         let on = *vsock;
         host.look_every(Some(every));
         host.run_paced(pace, asks, |h, moves, asks| {
+            // One that moves does so here while cells run on the other CPUs,
+            // ahead of what may end the run: cells' output does at the end
+            // of a slice, and the next run would begin with another slice.
+            if let Some(m) = moving {
+                end = h.part_meanwhile(&mut m.stream, asks);
+            }
             let may = h.may_ask(asks);
             let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(on, take);
             let waits = cell::frame_waits(decoder, items, link, moves, may);
@@ -444,8 +452,14 @@ pub fn serve() {
                         || watched.iter().any(|w| w.has_news(h, inbound, ahead))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
-                || (transfer && may)
+                || (transfer && h.moves_alone(asks))
+                || end.is_some()
+                || (transfer && moving.is_none() && may)
         });
+        if let Some(end) = end {
+            server.ended(end);
+            fast_until = now_ns() + FAST_FOR_NS;
+        }
     }
 }
 
@@ -547,7 +561,8 @@ impl Server {
 
     /// Moves the transfer in progress for what is left of the requests'
     /// time, or [`ASKS_NS`] if no cell wants the CPU; else starts the next
-    /// that waits, one a turn. Returns whether one moves or waits.
+    /// that waits, one a turn. One in progress moves here only if it
+    /// [`moves_alone`](Host::moves_alone). Returns whether one moves or waits.
     fn part(&mut self) -> bool {
         if self.moving.is_none() && self.waiting.is_empty() {
             return false;
@@ -556,15 +571,14 @@ impl Server {
             true => self.asks.left_ns(),
             false => ASKS_NS,
         };
-        if ns == 0 {
+        if ns == 0 || self.moving.is_some() && !self.host.moves_alone(&self.asks) {
             return true;
         }
         let from = now_ns();
         match &mut self.moving {
             Some(m) => {
                 if let Some(end) = self.host.part(&mut m.stream, from + ns) {
-                    let m = self.moving.take().expect("in progress");
-                    self.ended(m, end);
+                    self.ended(end);
                 }
             }
             None => {
@@ -578,16 +592,16 @@ impl Server {
         self.moving.is_some() || !self.waiting.is_empty()
     }
 
-    /// Replies to transfer `m`, whose bytes all moved or which failed
-    /// (`end`): a load is asked again with its bytes, its authority and
-    /// its placement checked anew; nothing is kept if it is refused.
-    fn ended(&mut self, m: Moving, end: Result<(), cell::Transfer>) {
+    /// Replies to the transfer in progress, whose bytes all moved or which
+    /// failed (`end`): a load is asked again with its bytes, its authority
+    /// and its placement checked anew; nothing is kept if it is refused.
+    fn ended(&mut self, end: Result<(), cell::Transfer>) {
         let Moving {
             id,
             since,
             stream,
             then,
-        } = m;
+        } = self.moving.take().expect("in progress");
         let outcome = match (then, end) {
             (Ok((body, _)), Ok(())) => Ok(body),
             (Ok((_, cut)), Err(e)) => {
