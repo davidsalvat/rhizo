@@ -14,7 +14,7 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 1. `execve` in place (waits for nothing)
 
-- [ ] 1.1 `close_range` with `CLOSE_RANGE_CLOEXEC` (`CLOSE_RANGE_UNSHARE` changes nothing in a cell of one thread, and is `EINVAL` with more, as threads have one table); verify `cargo test -p rhizo-abi close_range` and `cells/c/exec.c` natively and in the kernel on both architectures
+- [x] 1.1 `close_range` with `CLOSE_RANGE_CLOEXEC` (`CLOSE_RANGE_UNSHARE` changes nothing in a cell of one thread, and is `EINVAL` with more, as threads have one table); verify `cargo test -p rhizo-abi close_range` and `cells/c/exec.c` natively and in the kernel on both architectures
 - [ ] 1.2 A program loaded in pieces of at most 512 pages, its place kept between two (`rhizo-cell`, `rhizo-abi`'s `exec`), with no change for the host's loads (design D4); verify `cargo test -p rhizo-cell` and `-p rhizo-abi exec`: cut at every piece, the space is the same as in one go, and given up at any piece every frame comes back
 - [ ] 1.3 `execve` and `execveat` for a cell of one thread, `#!` scripts, the change that cannot fail, the old space given back (design D4), with an assertion that the cell has one thread from leaving the old tables to the end of freeing them, so that no other CPU enters it (6.3 brings several to the same arm); verify the in-kernel `exec_in_place`, `exec_script`, `exec_failure_goes_on` (each errno, a file rewritten during the load, a limit reached at each piece), `exec_gives_the_cpu_back`, `exec_across_suspend`, `exec_maps_anew` (the new program reads other bytes at an address the old one had just read; with KPTI on and off on x86_64), `exec_starts_clean` (the old one fills the general, vector and x87 registers, the flags and the TLS base; one CPU and 4), `exec_closes` (each row of D4's table, in a copy too, at the memory limit) and `exec_stays_exposed`, on both architectures and 4 CPUs
 - [ ] 1.4 `proc.exec_us` (design D14); verify `cargo xtask bench` reports it on QEMU on both architectures
@@ -25,7 +25,7 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 3. The account (after the open changes of `Meter`)
 
-- [ ] 3.1 The account in `crates/rhizo-cell/src/quota.rs`, and how a `Meter` leads to it (design D5); verify `cargo test -p rhizo-cell account` (property, with several threads: never above the limit, never below what is held, `RESERVE` never above the free frames, zero at the end)
+- [ ] 3.1 The account in `crates/rhizo-cell/src/quota.rs`, and how a `Meter` leads to it (design D5); verify `cargo test -p rhizo-cell account` (property, with several threads: never above the limit, never below what is held, `RESERVE` never above the free frames nor short of what is promised, a carve and an end beside charges, zero at the end)
 - [ ] 3.2 Copies of shared pages charged to it in `kernel/src/cell/{fault,frames}.rs`; verify the in-kernel `a_crew_pays_for_its_copies` on both architectures and `cell.cow_fault_insns`, `cell.fork_insns`, `cell.resume_insns` and `cell.switch_insns` level
 
 ## 4. The tree (after the kernel part of `tree-in-parts`)
