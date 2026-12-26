@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    fn pt(&self) -> PageTable<Aarch64> {
+    pub(crate) fn pt(&self) -> PageTable<Aarch64> {
         PageTable::from_root(self.cell.root)
     }
 
@@ -2954,7 +2954,7 @@ fn places_in_directories_are_metered() {
     assert_eq!(w.frames.kernel, held);
     assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
     assert_eq!(w.frames.kernel, start);
-    assert_eq!(part(&mut w, 512), 120);
+    assert_eq!(part(&mut w, 512), 144, "and dev");
     assert_eq!(w.call(CLOSE, &[dir]).0, 0);
     assert_eq!(w.frames.kernel, start, "given back");
 }

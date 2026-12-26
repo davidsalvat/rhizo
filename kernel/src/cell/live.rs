@@ -32,10 +32,6 @@ pub(super) struct Live {
     pub(super) demand: OnDemand,
     /// Frames counted against its memory quota.
     pub(super) frames: Meter,
-    /// The counter at the start of the running slice, negated, then the
-    /// slice's ticks until they are counted into `cell.cpu_ns` at its end
-    /// (only for a cell with a CPU quota; design D2 of `add-cell-quotas`).
-    pub(super) cpu_ticks: u64,
     /// Its files and open descriptors (spec `files`).
     pub(super) fs: Fs,
     /// Deadlines of its threads' calls waiting on descriptors, kept for
@@ -61,17 +57,23 @@ pub(super) struct Live {
     /// Its tables while it is parked, and then `cell.root` is 0 (change
     /// `park-idle-cells`, module [`park`]).
     pub(super) parked: Option<rhizo_mm::cow::Parked>,
+    /// It ends for want of memory.
+    pub(super) short: Option<Short>,
+}
+
+/// Why a cell that ended for want of memory got none, for the host (change
+/// `finite-default-limits`, design D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Short {
+    pub by: memory::Refused,
+    /// In MiB, 65,535 for more: the memory counted for it, which leaves out
+    /// what it inherited, what it copied of that, and its limit.
+    pub held: u16,
+    pub copied: u16,
+    pub limit: u16,
 }
 
 impl Live {
-    /// Counts the CPU ticks not yet counted into the cell's CPU time;
-    /// returns whether it is still within its quota.
-    pub(super) fn count_cpu(&mut self) -> bool {
-        let ticks = core::mem::take(&mut self.cpu_ticks);
-        self.cell
-            .charge_cpu(timer::cycles_to_ns(ticks).unwrap_or(0))
-    }
-
     /// The deadline thread `tid`'s call keeps, if it waited with one.
     pub(super) fn take_deadline(&mut self, tid: u32) -> Option<u64> {
         let i = self.deadlines.iter().position(|&(t, _)| t == tid)?;
@@ -325,12 +327,12 @@ impl Lazy {
 
     /// Drops pending pages inside `addr..addr + len`.
     pub(super) fn discard(&mut self, addr: u64, len: u64) {
-        for i in 0..self.pending.len() {
+        for i in self.snapshot.first_from(addr)..self.pending.len() {
             let page = self.snapshot.page(i);
-            if self.pending[i] != DONE
-                && page.virt >= addr
-                && page.virt + page.size.bytes() <= addr + len
-            {
+            if page.virt + page.size.bytes() > addr + len {
+                break;
+            }
+            if self.pending[i] != DONE {
                 self.pending[i] = DONE;
                 self.left -= 1;
             }

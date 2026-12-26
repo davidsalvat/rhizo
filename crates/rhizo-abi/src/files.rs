@@ -4,7 +4,7 @@
 
 use super::*;
 use alloc::vec::Vec;
-use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence};
+use rhizo_fs::{Device, DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence};
 
 /// `AT_FDCWD`, as the low 32 bits of the argument.
 const AT_FDCWD: i32 = -100;
@@ -124,6 +124,11 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
     let fd = fd as u32;
     match cx.fs.kind(fd) {
         Ok(Kind::File | Kind::Dir) => read_file(cx, thread, fd, addr, len, offset),
+        Ok(Kind::Device(d)) => match cx.fs.status_flags(fd) {
+            Ok(f) if u64::from(f) & O_ACCMODE == 1 => -EBADF,
+            _ if d == Device::Null => 0,
+            _ => DEVICE,
+        },
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
@@ -221,6 +226,12 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle) => -EBADF,
+        // What it is given is not looked at.
+        Ok(Kind::Device(d)) => match cx.fs.status_flags(fd) {
+            Ok(f) if u64::from(f) & O_ACCMODE == 0 => -EBADF,
+            _ if d == Device::Full && len != 0 => -ENOSPC,
+            _ => len.min(MAX_COUNT) as i64,
+        },
         Ok(_) if offset.is_some() => -ESPIPE,
         Ok(Kind::Console) => console(cx, cell, addr, len),
         Ok(Kind::Pipe | Kind::Socket) => -ESPIPE, // answered above
@@ -598,6 +609,8 @@ pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
             }
         }
         Ok(Kind::Handle) => -EBADF,
+        // No place to go to, as on Linux.
+        Ok(Kind::Device(_)) => 0,
         Ok(_) => -ESPIPE,
     }
 }
@@ -770,14 +783,24 @@ fn stat_fields(stat: Option<Stat>) -> (u64, u64, u32, u64) {
             Kind::Dir => (s.ino, S_IFDIR | 0o755, s.links, s.size),
             Kind::Pipe => (s.ino, S_IFIFO | 0o600, s.links, s.size),
             Kind::Socket => (s.ino, S_IFSOCK | 0o777, s.links, s.size),
+            Kind::Device(_) => (s.ino, S_IFCHR | 0o666, s.links, s.size),
             Kind::Event | Kind::Epoll => (s.ino, 0o600, s.links, s.size),
             _ => (s.ino, S_IFREG | 0o644, s.links, s.size),
         },
     }
 }
 
+/// The minor number of a device file; the major is 1.
+fn minor(kind: Kind) -> Option<u32> {
+    match kind {
+        Kind::Device(d) => Some(d.minor()),
+        _ => None,
+    }
+}
+
 fn stat_bytes(arch: Arch, stat: Option<Stat>) -> ([u8; 144], usize) {
     let (ino, mode, links, size) = stat_fields(stat);
+    let device = stat.map_or(0, |s| minor(s.kind).map_or(0, |n| 1 << 8 | u64::from(n)));
     let blocks = size.div_ceil(512);
     let mut st = [0u8; 144];
     let mut set =
@@ -786,17 +809,21 @@ fn stat_bytes(arch: Arch, stat: Option<Stat>) -> ([u8; 144], usize) {
     set(48, size, 8);
     set(64, blocks, 8);
     let len = match arch {
-        // st_dev, st_ino, st_nlink (8), st_mode (4), ..., st_blksize at 56
+        // st_dev, st_ino, st_nlink (8), st_mode (4), ..., st_rdev at 40,
+        // st_blksize at 56
         Arch::X86_64 => {
             set(16, u64::from(links), 8);
             set(24, mode, 4);
+            set(40, device, 8);
             set(56, 4096, 8);
             144
         }
-        // st_dev, st_ino, st_mode (4) at 16, st_nlink (4), ..., st_blksize (4) at 56
+        // st_dev, st_ino, st_mode (4) at 16, st_nlink (4), ..., st_rdev at
+        // 32, st_blksize (4) at 56
         Arch::Aarch64 => {
             set(16, mode, 4);
             set(20, u64::from(links), 4);
+            set(32, device, 8);
             set(56, 4096, 4);
             128
         }
@@ -864,7 +891,8 @@ pub(crate) fn statx<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
 ) -> i64 {
     const STATX_BASIC_STATS: u32 = 0x7ff;
     let mut run = || -> Result<i64, i64> {
-        let (ino, mode, links, size) = stat_fields(stat_at(cx, a[0], a[1], a[2])?);
+        let stat = stat_at(cx, a[0], a[1], a[2])?;
+        let (ino, mode, links, size) = stat_fields(stat);
         let mut stx = [0u8; 256];
         stx[..4].copy_from_slice(&STATX_BASIC_STATS.to_le_bytes());
         stx[4..8].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
@@ -873,6 +901,10 @@ pub(crate) fn statx<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
         stx[32..40].copy_from_slice(&ino.to_le_bytes());
         stx[40..48].copy_from_slice(&size.to_le_bytes());
         stx[48..56].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+        if let Some(n) = stat.and_then(|s| minor(s.kind)) {
+            stx[128..132].copy_from_slice(&1u32.to_le_bytes()); // stx_rdev_major
+            stx[132..136].copy_from_slice(&n.to_le_bytes());
+        }
         Ok(put(cx, a[4], &stx))
     };
     run().unwrap_or_else(|e| e)
@@ -894,11 +926,13 @@ pub(crate) fn faccessat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M,
             return Err(-EINVAL);
         }
         let stat = cx.fs.stat(dir, &name).map_err(err)?;
-        Ok(if mode & X_OK != 0 && stat.kind == Kind::File {
-            -EACCES
-        } else {
-            0
-        })
+        Ok(
+            if mode & X_OK != 0 && matches!(stat.kind, Kind::File | Kind::Device(_)) {
+                -EACCES
+            } else {
+                0
+            },
+        )
     };
     run().unwrap_or_else(|e| e)
 }
@@ -914,6 +948,41 @@ pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, 
         let dir = dirfd(dir)?;
         let name = path(cx, addr)?;
         cx.fs.stat(dir, &name).map_err(err)?;
+        Ok(0)
+    };
+    run().unwrap_or_else(|e| e)
+}
+
+/// `utimensat(dirfd, path, times, flags)`: files keep no times, so setting
+/// those of a file that exists succeeds and changes nothing. Without a path,
+/// of `dirfd` itself.
+pub(crate) fn utimensat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    [dir, addr, times, flags, ..]: [u64; 6],
+) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const UTIME_NOW: u64 = (1 << 30) - 1;
+    const UTIME_OMIT: u64 = (1 << 30) - 2;
+    let mut run = || -> Result<i64, i64> {
+        if times != 0 {
+            let mut both = [0u8; 32];
+            cx.read(times, &mut both).map_err(|_| -EFAULT)?;
+            for ns in [&both[8..16], &both[24..]] {
+                let ns = u64::from_le_bytes(ns.try_into().unwrap_or_default());
+                if ns >= 1_000_000_000 && ns != UTIME_NOW && ns != UTIME_OMIT {
+                    return Err(-EINVAL);
+                }
+            }
+        }
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(-EINVAL);
+        }
+        if addr == 0 {
+            let fd = dirfd(dir)?.ok_or(-EFAULT)?;
+            cx.fs.fstat(fd).map_err(err)?;
+        } else {
+            stat_at(cx, dir, addr, flags)?;
+        }
         Ok(0)
     };
     run().unwrap_or_else(|e| e)
@@ -946,7 +1015,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         out.push(match e.kind {
             Kind::Dir => DT_DIR,
             Kind::File => DT_REG,
-            Kind::Console => DT_CHR,
+            Kind::Console | Kind::Device(_) => DT_CHR,
             Kind::Socket => DT_SOCK,
             Kind::Pipe => DT_FIFO,
             Kind::Event | Kind::Epoll | Kind::Handle => 0,
