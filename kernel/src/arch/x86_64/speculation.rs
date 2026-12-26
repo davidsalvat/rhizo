@@ -95,6 +95,9 @@ fn plan() -> Plan {
 pub fn init_cpu() -> Missing {
     let plan = plan();
     BARRIER.store(!plan.missing.barrier, Ordering::Relaxed);
+    if plan.clearing {
+        super::user::set_clearing(true);
+    }
     // SAFETY: CPUID offers each bit set, so its register exists and takes
     // it; they only restrict what the CPU predicts.
     unsafe {
@@ -106,6 +109,12 @@ pub fn init_cpu() -> Missing {
         }
     }
     plan.missing
+}
+
+/// Whether this CPU needs its buffers cleared and shows that it can.
+#[cfg(feature = "ktest")]
+pub fn clears() -> bool {
+    plan().clearing
 }
 
 /// The bit of `EFER` [`init_cpu`] sets on this CPU, or 0.
