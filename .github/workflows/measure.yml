@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,20 +24,21 @@ jobs:
         run: |
           grep -m1 "model name" /proc/cpuinfo
           nproc
-          git worktree add -q ../base 374b260
-          python3 measure/apply.py ../base "$PWD/measure/wake_costs.rs"
-          git worktree add -q ../head 374b260
-          git -C ../head apply "$PWD/measure/due.patch"
-          python3 measure/apply.py ../head "$PWD/measure/wake_costs.rs"
+          git worktree add -q ../base ee4a01d169646bbcbcd6eb932f6fe2a4e3767968
+          git worktree add -q ../head ee4a01d169646bbcbcd6eb932f6fe2a4e3767968
+          python3 - <<'P'
+          p='../base/kernel/src/cell/sched.rs'; s=open(p).read(); a='if due > 1 && '
+          assert s.count(a)==1; open(p,'w').write(s.replace(a,'if due > u64::MAX - 1 && '))
+          P
           mkdir -p ../base/target ../head/target
           cp -r target/cpython ../base/target/ 2>/dev/null || true
           cp -r target/cpython ../head/target/ 2>/dev/null || true
-          for r in 1 2 3 4 5; do
+          for r in 1 2; do
             for v in base head head base; do
               d=../$v
               (cd $d && cargo xtask --arch x86_64 bench --vmm fc --runs 1 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 $d/log.txt
               grep -a "^ZZW" $d/log.txt | sed "s/^/$v /"
-              jq -r --arg v $v '.metrics[] | select(.name|test("chat|parallel|wake|cell.switch_ns|pipe_rtt|loopback_rtt|channel_rtt|thread_scaling")) | "ZZ \($v) \(.name) \(.median)"' $d/out.json || true
+              jq -r --arg v $v '.metrics[] | select(.name|test("due_together|chat|parallel|wake|cell.switch_ns|pipe_rtt|loopback_rtt|channel_rtt|thread_scaling")) | "ZZ \($v) \(.name) \(.median)"' $d/out.json || true
               rm -f $d/out.json
             done
           done
