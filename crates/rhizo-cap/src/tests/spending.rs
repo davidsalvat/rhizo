@@ -323,3 +323,33 @@ fn a_move_pays_for_the_time_used() {
         assert_eq!(t.check(), Ok(()));
     }
 }
+
+/// A move is checked with the limits as they will be: a cell of 2,000 ns
+/// used 50, its module of 100 used 150 and its child of 100 used 130, so a
+/// parent with 1,670 can take it and one with less cannot.
+#[test]
+fn a_move_fits_by_what_is_left() {
+    let mut t = agent();
+    let used = |c| Limits {
+        cpu_ns: [0, 50, 150, 130].get(c as usize).copied().unwrap_or(0),
+        ..Limits::ZERO
+    };
+    t.add_module(2, 1, spec(timed(MIB, 100, 0)), Actor::Cell(1))
+        .unwrap();
+    t.add_child(3, 1, spec(timed(MIB, 100, 0)), Actor::Host, &none)
+        .unwrap();
+    let modules = t.get(1).unwrap().modules().clone();
+    for (id, ns) in [(8, 1669), (9, 1670)] {
+        t.add_root(id, spec(timed(256 * MIB, 9000, 64)), 0).unwrap();
+        t.set_modules(id, modules.clone(), Actor::Host, &none)
+            .unwrap();
+        // Its module budget is set aside first.
+        let l = timed(256 * MIB, 1000 + ns, 64);
+        t.set_limits(id, l, Actor::Host, &none).unwrap();
+    }
+    let moved = |t: &mut Tree, to| t.reparent(1, to, Actor::Host, &used, 0, &mut fresh());
+    assert_eq!(moved(&mut t, 8), Err(Error::Budget));
+    moved(&mut t, 9).unwrap();
+    assert_eq!((limit(&t, 1), t.own(9).unwrap().cpu_ns), (1670, 0));
+    assert_eq!(t.check(), Ok(()));
+}
