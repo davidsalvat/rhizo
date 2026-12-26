@@ -881,7 +881,10 @@ fn files_count_after_a_resume() {
             let count = host.counted_frames(hog).expect("live");
             assert!(count.abs_diff(last) <= 2, "{count}, not {last}");
         }
+        // The host's file counts too: room for it, and none for the cell.
+        assert!(host.set_quota(hog, quota(9)));
         assert!(host.write_file(hog, b"/go", b""));
+        assert!(host.set_quota(hog, quota(8)));
         while host.finished(hog).is_none()
             && !host
                 .output(hog)
