@@ -78,6 +78,7 @@ impl UserFault {
 
     /// Whether the thread may have to rest after this fault, which the
     /// kernel answered: after none.
+    #[expect(clippy::unused_self, reason = "as on x86_64")]
     pub fn rests(&self) -> bool {
         false
     }
