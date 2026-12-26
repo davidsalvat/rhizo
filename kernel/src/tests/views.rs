@@ -546,6 +546,10 @@ fn a_lost_view_is_copied_within_memory() {
     let ids = host.fork(owner, COPIES).expect("forked");
     let own = host.held(owner)[0].0;
     host.revoke(Actor::Host, own).expect("revoked");
+    // Its own tables first: what is left to copy is the view's.
+    for &c in &ids {
+        assert!(host.write_file(c, b"/own", b""));
+    }
     let mut refused = Vec::new();
     super::collusion::with_spare(2 << 20, || {
         for &c in &ids {
