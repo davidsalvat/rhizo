@@ -107,11 +107,12 @@ fn module_budgets_are_set_aside() {
     let mut host = Host::new();
     let host = &mut host;
     // `cells` live under roots of `mib` MiB together, `more` frames in use
-    // by a suspended one.
+    // by a suspended one. What their queues count stays set aside besides
+    // (change `keep-room-for-queues`), so it is left out here.
     let whole = |host: &mut Host, mib: u64, cells: &[u32], more: u64, when: &str| {
         let used = |&c: &u32| host.charged_frames(c).expect("live");
         let used: u64 = cells.iter().map(used).sum::<u64>() + more;
-        let set = memory::RESERVE.frames();
+        let set = memory::RESERVE.promised();
         assert_eq!(set + used, mib * MIB / FRAME_SIZE, "{when}");
     };
     let (agent, echo) = agent_with_a_budget(host);

@@ -596,7 +596,7 @@ impl Host {
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 (parent.output.is_some(), parent.echo),
-                siblings && !limited,
+                (siblings && !limited, limited),
             ) else {
                 break;
             };
@@ -687,11 +687,20 @@ impl Host {
         fs: Fs,
         wx: WxRanges,
         (capture, echo): (bool, bool),
-        wipe: bool,
+        (wipe, limited): (bool, bool),
     ) -> Option<Box<Live>> {
         let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
-        let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
+        // A copy for a cell with a memory limit takes its root out of what is
+        // set aside: a queue that filled is no reason to refuse it.
+        let child = match limited {
+            false => pt.fork_lower_half(&mut DirectMap, &mut KernelFrames),
+            true => {
+                let root = Meter::new(0, 1);
+                pt.fork_lower_half(&mut DirectMap, &mut cell_frames(&root))
+            }
+        };
+        let child = child.ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
         // Changed in place: a new one would copy the cell's record once more.
@@ -940,7 +949,7 @@ impl Host {
         if limited {
             cell.quota.memory = u64::MAX; // until it is in the tree
         }
-        let mut child = self.child_of(cell, fs, wx, out, !limited)?;
+        let mut child = self.child_of(cell, fs, wx, out, (!limited, limited))?;
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
