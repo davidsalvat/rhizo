@@ -29,10 +29,37 @@ unmapped addresses still answer 0: finding them costs a walk of the range.
 
 Bun maps its compiled code from `/proc/self/exe`, and glibc reads the main
 thread's stack from `/proc/self/maps`; without it Bun aborts. The kernel
-answers both, so that nobody has to pack them: these two names only, made at
-open from the cell's own state, with nothing of the host or of another cell.
-`maps` tells the cell its real layout, which it knows already. An open
-descriptor keeps the text it had, in a copy of the cell too.
+answers both, so that nobody has to pack them: these two absolute names, and
+only when opened. They come from the cell's own state, with nothing of the
+host or of another cell, and hide whatever the cell's tree has there.
+
+**`exe`** is the file the cell was started from, by its inode, not its path.
+The cell's tables hold it as an open file, so it stays when its name goes and
+its blocks are counted once.
+
+- Its bytes cannot change: opening it to write or to empty it is `ETXTBSY`,
+  as on Linux, by any name. There are no links and no `truncate` by path, so
+  opening is the only way. The host's own write to it (`rhizo` writing a
+  file into the cell) fails the same way; files are put before the start.
+- A program that a descriptor may write to when the cell starts has no
+  `exe`. Files of a live view cannot be started, so no other cell can
+  write a program.
+- A fork and a template's copy have tables of their own. Each keeps its
+  `exe` and its refusal, and none affects another's writes.
+- A cell started from files that many share copies none of their tables: the
+  number waits beside them until the cell's first change.
+- A snapshot's format cannot name the file. The kernel keeps its number
+  beside a snapshot it holds, never in the bytes. So a cell loaded from bytes,
+  or resumed after the program's name went, has none: `ENOENT`, never the
+  file now at the old path. Snapshot version 24 records it per process.
+
+**`maps`** is the layout the cell has: its mapped pages, joined where the
+permissions are the same, its write-or-execute ranges whole, and its stack.
+It walks the cell's page tables once. The text is at most 64 KiB (some 1,300
+lines; the stack's is always there) and counts against the cell's memory. An
+open descriptor keeps the text it had. Offsets, devices and file names read
+as an anonymous area's. Left out are addresses reserved with `PROT_NONE` and,
+in a cell just resumed, pages it has not touched yet.
 
 All else under `/proc` stays absent. Bun also looks for `statm`, `cgroup`,
 `personality`, `attr/current` and names under `/proc/sys` and `/sys`, and

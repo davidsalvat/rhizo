@@ -8,7 +8,7 @@
 ## 2. What a compiled program needs
 
 - [x] 2.1 `madvise` below a cell's first address (D2); verify `cargo test -p rhizo-abi madvise`
-- [ ] 2.2 `/proc/self/exe` and `/proc/self/maps` (D3); verify `cargo test -p rhizo-abi proc_self`
+- [x] 2.2 `/proc/self/exe` and `/proc/self/maps` (D3); verify `cargo test -p rhizo-abi proc_self`
 
 ## 3. Bun
 
