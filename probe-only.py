@@ -28,3 +28,35 @@ sub('/kernel/src/cell/gang.rs',"match gang.locked(shared, ptr, |cell| cell.sysca
 sub('/kernel/src/cell/gang.rs',"{ MISSED.fetch_add(1, Ordering::Relaxed); }","{ MISSED.fetch_add(1, Ordering::Relaxed); if matches!(after, After::Resume) { SAME.fetch_add(if LAST.load(Ordering::Relaxed) == cpu as u32 { 1000 } else { 1 }, Ordering::Relaxed); } }")
 s=open(r+'/kernel/src/cell.rs').read().replace("pub fn missed() -> u32 { gang::MISSED.load(core::sync::atomic::Ordering::Relaxed) }","pub fn missed() -> (u32, u32) { (gang::MISSED.load(core::sync::atomic::Ordering::Relaxed), gang::SAME.load(core::sync::atomic::Ordering::Relaxed)) }"); open(r+'/kernel/src/cell.rs','w').write(s)
 s=open(r+'/kernel/src/tests/smp.rs').read().replace("missed {}\", crate","missed {:?}\", crate"); open(r+'/kernel/src/tests/smp.rs','w').write(s)
+
+g=r+'/kernel/src/cell/gang.rs'; t=open(g).read()
+a="if matches!(after, After::Resume) {"; assert t.count(a)==1
+t=t.replace(a,"if matches!(after, After::Resume) { crate::arch::user::peek(self.live.cell.root, self.live.tag, regs.gpr[0] + (2 << 20), LAST.load(Ordering::Relaxed) == cpu as u32);")
+open(g,'w').write(t)
+p=r+'/kernel/src/arch/x86_64/user.rs'
+open(p,'a').write('''
+pub static PEEKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// What the cell's tag still translates `virt` to, against its tables.
+pub fn peek(root: u64, tag: u16, virt: u64, same: bool) {
+    use rhizo_hal::PhysicalMemory;
+    let pt = rhizo_mm::paging::PageTable::<super::platform::Format>::from_root(root);
+    let Some(t) = pt.translate(&crate::memory::DirectMap, virt) else {
+        PEEKS[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let real = crate::memory::DirectMap.read_u64(t.phys & !7) as u8;
+    let (old, seen): (u64, u8);
+    // SAFETY: probe only.
+    unsafe {
+        asm!("mov {o}, cr3", "mov cr3, {c}", "stac", "mov {b}, byte ptr [{v}]", "clac", "mov cr3, {k}",
+            o = out(reg) old, c = in(reg) root | tag as u64 | NO_FLUSH, b = out(reg_byte) seen, v = in(reg) virt,
+            k = in(reg) crate::memory::kernel_tables().root() | NO_FLUSH);
+    }
+    let _ = old;
+    PEEKS[usize::from(same) * 2 + usize::from(seen != real)].fetch_add(1, Ordering::Relaxed);
+    if tag == 0 { PEEKS[5].fetch_add(1, Ordering::Relaxed); }
+}
+''')
+q=r+'/kernel/src/tests/smp.rs'; t=open(q).read()
+t=t.replace("missed {:?}\", crate::cell::missed()","missed {:?} other ok/stale, same ok/stale, unmapped, untagged {:?}\", crate::cell::missed(), crate::arch::user::PEEKS.each_ref().map(|n| n.load(core::sync::atomic::Ordering::Relaxed))"); assert "PEEKS" in t
+open(q,'w').write(t)
