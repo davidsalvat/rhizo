@@ -2117,15 +2117,18 @@ fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
     }
 }
 
-/// Unmaps `at..end`, within one part.
+/// Takes `start..end` away, within one part: also what is still in the
+/// snapshot, which counts against the cell's memory.
 fn take_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
-    mut at: u64,
+    start: u64,
     end: u64,
 ) -> Result<(), space::UnmapError> {
+    let mut at = start;
     while at < end {
         at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
     }
+    cx.pager.discard(start, end - start);
     Ok(())
 }
 
@@ -2177,23 +2180,18 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     let mut back = before & BACK != 0;
     while !back {
         let to = part_end(at, end);
-        if (replace && take_part(cx, at, to).is_err())
+        if replace && take_part(cx, at, to).is_err()
             || map_part(cx, start, at..to, flags, file).is_err()
         {
             back = true;
             continue;
         }
         at = to;
-        let cut = at < end && cx.services.wanted(cell.id);
-        if replace && (cut || at == end) {
-            // Now: a copy of the cell brings in every page left there.
-            cx.pager.discard(start, at - start);
-        }
-        if cut {
-            return Ok(Some(parts_from(start, at)));
-        }
         if at == end {
             return Ok(None);
+        }
+        if cx.services.wanted(cell.id) {
+            return Ok(Some(parts_from(start, at)));
         }
     }
     // The way back, over all of it.
