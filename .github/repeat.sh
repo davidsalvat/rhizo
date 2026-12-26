@@ -23,8 +23,9 @@ while [ $SECONDS -lt $end ]; do
     ok=$((ok + 1)); how=passed
   else
     bad=$((bad + 1)); how=failed
-    grep -a -A6 '^PANIC\|^hist\|^look live\|^look entered\|^silent' "$log" > "$log.seen" || tail -n 90 "$log" > "$log.seen"
-    cut -c1-12000 "$log.seen"
+    echo "tests: $(grep -a -o '^test [a-z0-9_]*' "$log" | tail -n 5 | tr '\n' ' ')"
+    tail -n 3000 "$log" > "$log.seen"
+    tr -d '\000' < "$log.seen" | cut -c1-2000
   fi
   echo "boot $n $how in $((SECONDS - from)) s; $(grep -a -o 'turn=[0-9]' "$log" | head -n 1) $(grep -a -o 'checked [0-9]* entries' "$log" | head -n 1)${pin:+ pinned}; passed $ok, failed $bad"
 done

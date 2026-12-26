@@ -75,33 +75,26 @@ use density::*;
 use fork::*;
 use threads::*;
 
-/// The areas of the suite, in the order they run.
-const AREAS: &[&[TestCase]] = &[
+/// The proof's areas alone: those where several hosts and cells take tags.
+#[allow(dead_code, reason = "the areas left out")]
+const LEFT_OUT: &[&[TestCase]] = &[
     boot::ALL,
     mm::ALL,
-    cells::ALL,
     images::ALL,
-    snapshots::ALL,
-    fork::ALL,
     stack::ALL,
     libc::ALL,
     cpu::ALL,
     exec::ALL,
     files::ALL,
-    disk::ALL,
-    volumes::ALL,
     density::ALL,
-    isolation::ALL,
     quotas::ALL,
     leaks::ALL,
     speculation::ALL,
     hierarchy::ALL,
     modules::ALL,
     collusion::ALL,
-    handles::ALL,
     accel::ALL,
     hostile::ALL,
-    views::ALL,
     sharing::ALL,
     shares::ALL,
     budgets::ALL,
@@ -111,11 +104,23 @@ const AREAS: &[&[TestCase]] = &[
     cpython::ALL,
     dynamic::ALL,
     wasm::ALL,
-    threads::ALL,
     signals::ALL,
     jit::ALL,
-    smp::ALL,
     prof::ALL,
+];
+
+/// The areas of the suite, in the order they run.
+const AREAS: &[&[TestCase]] = &[
+    cells::ALL,
+    snapshots::ALL,
+    fork::ALL,
+    disk::ALL,
+    volumes::ALL,
+    isolation::ALL,
+    handles::ALL,
+    views::ALL,
+    threads::ALL,
+    smp::ALL,
 ];
 
 /// The regular suite: the tests of every area, area after area. In the
