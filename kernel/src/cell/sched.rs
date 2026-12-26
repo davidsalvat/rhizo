@@ -513,7 +513,10 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             (Some(end(live, ending)), None)
         }
         Back::Requeue => {
-            live.ready = ready_now();
+            // Else as `take` left it: the default.
+            if prof::on() {
+                live.ready = ready_now();
+            }
             (None, Some((live, false)))
         }
         Back::File | Back::Share => (None, Some((live, true))),
@@ -548,7 +551,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             within_classes(s, cpu, others, was_end)
         } else if s.sched.runnable() > 1 && others != 0 {
             others & others.wrapping_neg() // the lowest idle CPU
-        } else if was_end || (s.running == 0 && s.sched.runnable() == 0) {
+        } else if was_end || (s.running == 0 && !s.sched.has_runnable()) {
             // The boot CPU checks whether the run is over: woken if it
             // idles, else at its next take (it gave this cell back itself:
             // it looks next anyway).
