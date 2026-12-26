@@ -35,7 +35,7 @@ pub fn read_frames(
             return spent;
         }
         if inside && spent + (last - from) >= most {
-            return spent;
+            return spent + (last - from);
         }
         let (mut came, mut found) = (false, None);
         link(&mut |byte| {
