@@ -1,0 +1,37 @@
+name: Repeat
+on:
+  push:
+    branches: [w10-repeat-main]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - id: cpu
+        run: |
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
+          echo "cpu is$cpu"
+          case "$cpu" in *9V45*) echo go=1 >> "$GITHUB_OUTPUT" ;; esac
+      - if: steps.cpu.outputs.go
+        uses: actions/checkout@v4
+      - if: steps.cpu.outputs.go
+        uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - if: steps.cpu.outputs.go
+        run: |
+          ok=0
+          end=$((SECONDS + 720))
+          while [ $SECONDS -lt $end ]; do
+            cargo xtask --arch x86_64 test --vmm qemu-q35 --only ktest > log 2>&1 || { tail -c 30000 log; echo "after $ok boots"; exit 1; }
+            ok=$((ok + 1))
+          done
+          grep "test result" log | tail -2
+          echo "all $ok boots"
