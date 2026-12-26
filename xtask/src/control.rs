@@ -12,6 +12,7 @@
 //! process reads the VMM's standard output. The secret is kept in memory
 //! only, and its line never reaches the console text.
 
+mod parts;
 mod ports;
 
 use crate::bench::{Metric, summarize};
@@ -760,6 +761,11 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     samples.extend(serial_probes(&mut vm)?);
     let mut waits = Vec::new();
     for _ in 0..WAIT_ROUNDS {
+        waits.push(busy_host_wait(&mut vm)?);
+    }
+    samples.push(("control.busy_host_wait_us", waits));
+    let mut waits = Vec::new();
+    for _ in 0..WAIT_ROUNDS {
         waits.extend(ports::longest_wait(&mut vm)?);
     }
     if !waits.is_empty() {
@@ -813,8 +819,54 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     Ok(metrics)
 }
 
-/// Seconds a cell computes beside a busy published port.
+/// Seconds a cell computes beside a busy published port, and beside a host
+/// that never stops asking.
 const WAIT_ROUNDS: usize = 5;
+
+/// Requests on their way in [`busy_host_wait`].
+const BUSY_REQUESTS: usize = 64;
+
+/// The longest a cell that computes for a second waited for the CPU, in
+/// microseconds, with [`BUSY_REQUESTS`] `list` always on their way.
+fn busy_host_wait(vm: &mut Vm) -> Result<f64> {
+    let spin = Run {
+        image: b"spin".to_vec(),
+        argv: [&b"spin"[..], b"gap", b"1000"].map(Vec::from).to_vec(),
+        watch: true,
+        ..Run::default()
+    };
+    for _ in 0..BUSY_REQUESTS {
+        vm.submit(&Request::List)?;
+    }
+    vm.submit(&Request::Run(spin))?;
+    let (mut asked, mut said, mut ended) = (BUSY_REQUESTS, Vec::new(), None);
+    while ended.is_none() || asked > 0 {
+        match vm.next(Duration::from_secs(60)) {
+            Some(Event::Frame(f)) => match Message::decode(&f) {
+                Ok(Message::Done {
+                    body: Body::List(_),
+                    ..
+                }) => match ended {
+                    None => _ = vm.submit(&Request::List)?,
+                    Some(_) => asked -= 1,
+                },
+                Ok(Message::Done { .. } | Message::Audit(_)) => {}
+                Ok(Message::Output { data, .. }) => said.extend(data),
+                Ok(Message::Ended { cell, .. }) => ended = Some(cell),
+                other => return Err(format!("beside a cell that computes: {other:?}")),
+            },
+            Some(Event::Text(t)) => vm.console.extend(t),
+            Some(Event::Exited) | None => return Err("a busy host: no answer".into()),
+            Some(_) => {}
+        }
+    }
+    if let Some(cell) = ended {
+        done(vm, &Request::Kill(cell))?; // it ended: forget it
+    }
+    let said = String::from_utf8_lossy(&said);
+    let longest = said.split_whitespace().next().and_then(|n| n.parse().ok());
+    longest.ok_or_else(|| format!("`spin gap` said {said:?}"))
+}
 
 /// Cells started per boot and timed to their first output.
 const FIRST_OUTPUT_ROUNDS: usize = 20;
@@ -3872,6 +3924,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
     no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    parts::transfers_go_in_parts(vmm, accel, kernel).map_err(|why| {
+        Failure::new(
+            "control",
+            "saves and loads go in parts, with cells running between them",
+        )
+        .expected("the operator answered during each, loads refused once their parent ends")
+        .actual(why)
+        .hint("`Server::part` in `kernel/src/control.rs`")
+        .reproduce(reproduce)
+        .into_error()
+    })?;
     ports::share_the_way(vmm, accel, kernel).map_err(|why| {
         Failure::new("control", "connections to cells' ports share the channel")
             .expected("every byte in its place, a third of a loud cell's for another, and replies")
@@ -4722,7 +4785,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             let mut stream = scope.connect()?;
             scoped_transfers(
                 rhizo,
-                &state,
+                (&state, vmm),
                 &mut stream,
                 [id(&agent), id(&search), id(&other)],
                 &free_mib,
@@ -4766,6 +4829,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &format!("scoped to {agent}: kill {tools}, kill {other}, a rule /33: {replies:?}"),
             "the first done, the second refused as outside, the third with `prefix 33`",
         )?;
+        let big = ok(&[
+            "run", "scoped", "--detach", "--mem", "64M", "--cells", "1", "--", "hold", "16",
+        ])
+        .map(started)?;
+        attach_until(&big, "ready")?;
+        slow_clients(rhizo, &state, &ok, id(&big))
+            .map_err(|e| fail(&e, "a scoped client's pace holds up nobody"))?;
         // Both refusals are in the audit log, which `rhizo audit tail`
         // shows, and its chain holds (design D18 of `add-cell-hierarchy`).
         // The kernel sends records unasked, right after the reply.
@@ -7243,30 +7313,35 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
         "full",
     ])?)?;
     let mut next = 300;
+    let request = |parent, size, port| Request::Load {
+        size,
+        template: false,
+        host: rhizo_control::Host {
+            ip: [10, 0, 2, 2],
+            port,
+            token: 1,
+        },
+        placement: Placement {
+            parent,
+            limits: rhizo_control::Limits {
+                memory: 1 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: 0,
+            },
+            ..Placement::root()
+        },
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
     let mut load = |stream: &mut UnixStream, parent: u32, size: u64, from: &std::fs::File| {
         next += 1;
-        let request = Request::Load {
-            size,
-            template: false,
-            host: rhizo_control::Host {
-                ip: [10, 0, 2, 2],
-                port: 9,
-                token: 1,
-            },
-            placement: Placement {
-                parent,
-                limits: rhizo_control::Limits {
-                    memory: 1 << 20,
-                    cpu_ns: u64::MAX,
-                    sockets: 0,
-                    cells: 0,
-                },
-                ..Placement::root()
-            },
-            bind: Vec::new(),
-            bind_accel: Vec::new(),
-        };
-        ask(stream, next, &request, Some(from.as_raw_fd()))
+        ask(
+            stream,
+            next,
+            &request(parent, size, 9),
+            Some(from.as_raw_fd()),
+        )
     };
     let open = |p: &Path| std::fs::File::open(p).map_err(|e| e.to_string());
     let loaded = |got: Result<Body>| match got {
@@ -7288,18 +7363,24 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
     if let Err(why) = ask(stream, 1, &Request::Kill(first), None)? {
         return Err(format!("kill of a waiting cell: {why}"));
     }
-    // Too large for what the parent has free: not a byte is read.
-    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
-    into.write_all(b"whole").map_err(|e| e.to_string())?;
-    drop(into);
-    let from = std::fs::File::from(std::os::fd::OwnedFd::from(from));
-    let got = load(stream, parent, 3 << 20, &from)?;
+    // Too large for what the parent has free; the kernel, asked by the
+    // operator, does not connect for it.
     let why = "wait for it, and this file is 3.0 MiB";
+    let wide = path("wide");
+    let file = std::fs::File::create_new(&wide).map_err(|e| e.to_string())?;
+    file.set_len(3 << 20).map_err(|e| e.to_string())?;
+    let got = load(stream, parent, 3 << 20, &open(&wide)?)?;
+    let _ = std::fs::remove_file(&wide);
     expect(got, "a load over the free memory", why)?;
-    let mut left = Vec::new();
-    (&from).read_to_end(&mut left).map_err(|e| e.to_string())?;
-    if left != b"whole" {
-        return Err(format!("a refused load took bytes: {left:?} left"));
+    let own = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .map_err(|e| e.to_string())?;
+    let port = own.local_addr().map_err(|e| e.to_string())?.port();
+    let mut operator = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let got = ask(&mut operator, 1, &request(parent, 3 << 20, port), None)?;
+    expect(got, "the operator's load over the free memory", why)?;
+    if own.accept().is_ok() {
+        return Err("the kernel connected for a load it refused".into());
     }
     let third = loaded(load(stream, parent, small_size, &open(&small)?)?)?;
     // The parent narrowed: they stay, and no more come.
@@ -7372,7 +7453,7 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
     // One without limits may have no child: refused before the load.
     let free = run(&[])?;
     let scope = Scope::start(rhizo, state, free)?;
-    let got = load(&mut scope.connect()?, free, 1 << 20, &open(&small)?)?;
+    let got = load(&mut scope.connect()?, free, small_size, &open(&small)?)?;
     expect(got, "a load under a cell without limits", "unlimited")?;
     drop(scope);
     ok(&["kill", &free.to_string()])?;
@@ -7548,7 +7629,9 @@ fn scoped_promotions(
         watch: false,
         placement: placement.clone(),
     };
-    let (from, _into) = std::io::pipe().map_err(|e| e.to_string())?;
+    // The kernel is asked once the relay has the bytes.
+    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
+    into.write_all(&[0; 4096]).map_err(|e| e.to_string())?;
     let load = Request::Load {
         size: 4096,
         template: false,
@@ -7601,11 +7684,11 @@ fn scoped_promotions(
 /// `child` is saved to a file the client passes, while the address it names
 /// gets no connection; loaded back under `root`, where it can be listed and
 /// killed before it resumes, but not by a client scoped to `other`; and a
-/// load given one byte a second ends as stalled, and leaves the kernel's
-/// memory as it was.
+/// load of the operator's given one byte a second ends as stalled, and
+/// leaves the kernel's memory as it was.
 fn scoped_transfers(
     rhizo: &Path,
-    state: &Path,
+    (state, vmm): (&Path, Vmm),
     stream: &mut UnixStream,
     [root, child, other]: [u32; 3],
     free_mib: &dyn Fn() -> Result<f64>,
@@ -7748,17 +7831,28 @@ fn scoped_transfers(
         }
     }
 
-    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
-    let fed = thread::spawn(move || {
-        while into.write_all(&[0]).is_ok() {
-            thread::sleep(Duration::from_secs(1));
+    // Over the operator's own socket: a scope has the bytes before the
+    // kernel is asked for them.
+    let slow = Transfer::new(vmm)?;
+    let mut request = load(1 << 20, 8 << 20);
+    if let Request::Load { host, .. } = &mut request {
+        *host = slow.host;
+    }
+    let (fed, ended) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || -> Result {
+        let mut into = slow.accept()?;
+        // Until the reply came: QEMU's network may keep it open for longer.
+        let second = Duration::from_secs(1);
+        while ended.recv_timeout(second) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            into.write_all(&[0]).map_err(|e| e.to_string())?;
         }
+        Ok(())
     });
     let (before, t0) = (free_mib()?, Instant::now());
-    let slow = call(stream, &load(1 << 20, 8 << 20), Some(from.as_raw_fd()))?;
-    drop(from);
-    let _ = fed.join();
+    let mut operator = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let slow = ask(&mut operator, 1, &request, None)?;
     let took = t0.elapsed();
+    drop(fed);
     if !matches!(&slow, Err(why) if why.contains("stalled")) || took > Duration::from_secs(20) {
         return fail(
             "a load of a byte a second ends as stalled within 20 s",
@@ -7770,6 +7864,84 @@ fn scoped_transfers(
         return fail("a stalled load keeps memory", format!("{kept:.1} MiB"));
     }
     Ok(())
+}
+
+/// Spec `control-plane`, "The relay takes a transfer's bytes first" (change
+/// `take-transfers-first`): a client scoped to `cell`, which holds more than
+/// the sockets and the pipe on the way do, saves it into a pipe it does not
+/// read, then loads from one that gives a byte; the operator is answered
+/// meanwhile, and the save is whole once it is read.
+fn slow_clients(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    cell: u32,
+) -> Result {
+    use std::os::fd::AsRawFd;
+    let io = |e: std::io::Error| e.to_string();
+    let answered = |during: &str| {
+        let t0 = Instant::now();
+        ok(&["stats"])?;
+        match t0.elapsed() {
+            took if took < Duration::from_secs(5) => Ok(()),
+            took => Err(format!("`rhizo stats` took {took:?} during {during}")),
+        }
+    };
+    let scope = Scope::start(rhizo, state, cell)?;
+    let mut client = scope.connect()?;
+    ask(&mut client, 1, &Request::Suspend(cell), None)??;
+    let host = rhizo_control::Host {
+        ip: [0; 4],
+        port: 0,
+        token: 0,
+    };
+    let save = Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    };
+    let (mut from, into) = std::io::pipe().map_err(io)?;
+    send_with(&client, &save.encode(2), into.as_raw_fd())?;
+    drop(into);
+    let mut got = vec![0];
+    from.read_exact(&mut got).map_err(io)?;
+    answered("a save nobody reads")?;
+    from.read_to_end(&mut got).map_err(io)?;
+    match read_reply(&mut client, 2)? {
+        Message::Done {
+            body: Body::Bytes(n),
+            ..
+        } if n == got.len() as u64 && n >= 16 << 20 => {}
+        reply => return Err(format!("a save of {} bytes: {reply:?}", got.len())),
+    }
+
+    let load = Request::Load {
+        size: 1 << 20,
+        template: false,
+        host,
+        placement: Placement {
+            parent: cell,
+            limits: rhizo_control::Limits {
+                memory: 8 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: 0,
+            },
+            ..Placement::root()
+        },
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
+    let (from, mut into) = std::io::pipe().map_err(io)?;
+    into.write_all(&got[..1]).map_err(io)?;
+    send_with(&client, &load.encode(3), from.as_raw_fd())?;
+    drop(from);
+    // Time to reach the kernel, if it were asked.
+    thread::sleep(Duration::from_secs(1));
+    answered("a load that gives nothing")?;
+    drop(client);
+    ok(&["kill", &cell.to_string()]).map(drop)
 }
 
 #[cfg(test)]
