@@ -8060,108 +8060,116 @@ fn probe_requests(rhizo: &Path, state: &Path, vmm: Vmm) -> Result {
     else {
         return Err("no cell".into());
     };
+    let small = |cells| rhizo_control::Limits {
+        memory: if cells > 0 { 128 << 20 } else { 1 << 20 },
+        cpu_ns: u64::MAX,
+        sockets: 0,
+        cells,
+    };
+    call(&Request::Kill(root))?;
+    let mut request = run(&["idle"], false);
+    if let Request::Run(r) = &mut request {
+        r.placement = Placement {
+            limits: small(100),
+            ..Placement::root()
+        };
+    }
+    let root = match call(&request)? {
+        Message::Done {
+            body: Body::Cell(c),
+            ..
+        } => c,
+        o => return Err(format!("root {o:?}")),
+    };
+    let mut request = run(&["idle"], false);
+    if let Request::Run(r) = &mut request {
+        r.placement = Placement {
+            parent: root,
+            limits: small(0),
+            ..Placement::root()
+        };
+    }
+    let child = match call(&request)? {
+        Message::Done {
+            body: Body::Cell(c),
+            ..
+        } => c,
+        o => return Err(format!("child {o:?}")),
+    };
     let scope = Scope::start(rhizo, state, root)?;
-    for round in 0..6 {
-        for (who, depth, clients) in [
-            ("nobody", 0, 0),
-            ("scope", 1, 1),
-            ("scope", 8, 1),
-            ("scope", 64, 1),
-            ("scope", 8, 8),
-            ("operator", 8, 1),
-        ] {
-            let stop = std::sync::atomic::AtomicBool::new(false);
-            let answered = std::sync::atomic::AtomicU64::new(0);
-            let order = std::sync::atomic::Ordering::Relaxed;
-            let (gap, lists) = thread::scope(|t| -> Result<(String, Vec<f64>)> {
-                let mut asking = Vec::new();
-                for _ in 0..clients {
-                    let mut c = if who == "scope" {
-                        scope.connect()?
-                    } else {
-                        main()?
+    let mut c = scope.connect()?;
+    let _ = c.set_read_timeout(Some(Duration::from_secs(20)));
+    for beside in [false, true] {
+        let spin = match beside {
+            true => match call(&run(&["spin", "ms", "3600000"], false))? {
+                Message::Done {
+                    body: Body::Cell(c),
+                    ..
+                } => Some(c),
+                o => return Err(format!("spin {o:?}")),
+            },
+            false => None,
+        };
+        for round in 0..8 {
+            for what in ["list", "fork"] {
+                for k in [1u32, 2, 4, 8, 16, 32, 64] {
+                    let request = match what {
+                        "list" => Request::List,
+                        _ => Request::Fork {
+                            cell: child,
+                            n: 1,
+                            watch: false,
+                            placement: Placement::root(),
+                        },
                     };
-                    let (stop, answered) = (&stop, &answered);
-                    asking.push(t.spawn(move || -> Result {
-                        let text = |e: stdio::Error| e.to_string();
-                        let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
-                        for id in 1..=depth {
-                            c.write_all(&Request::List.encode(id)).map_err(text)?;
-                        }
-                        let (mut decoder, mut buf) = (Decoder::any_version(), [0; 4096]);
-                        while !stop.load(order) {
-                            let n = c.read(&mut buf).map_err(text)?;
-                            if n == 0 {
-                                return Err("closed".into());
-                            }
-                            for &b in &buf[..n] {
-                                if let Some(Item::Frame(f)) = decoder.push(b) {
-                                    match Message::decode(&f) {
-                                        Ok(Message::Done { .. }) => {}
-                                        other => return Err(format!("{other:?}")),
-                                    }
-                                    answered.fetch_add(1, order);
-                                    c.write_all(&Request::List.encode(f.id)).map_err(text)?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    }));
-                }
-                thread::sleep(Duration::from_millis(100));
-                answered.store(0, order);
-                let spin = main()?;
-                let request = run(&["spin", "gap", "1000"], true);
-                let spin = t.spawn(move || -> Result<String> {
-                    let mut c = spin;
-                    c.write_all(&request.encode(1)).map_err(|e| e.to_string())?;
-                    let _ = c.set_read_timeout(Some(Duration::from_secs(60)));
+                    let text = |e: stdio::Error| e.to_string();
                     let (mut decoder, mut buf) = (Decoder::any_version(), [0; 4096]);
-                    let mut said = Vec::new();
-                    loop {
-                        let n = c.read(&mut buf).map_err(|e| e.to_string())?;
+                    let mut new = Vec::new();
+                    let mut in_kernel = 0;
+                    let t0 = Instant::now();
+                    for id in 1..=k {
+                        c.write_all(&request.encode(id)).map_err(text)?;
+                    }
+                    let (mut sent, mut got) = (k, 0);
+                    while got < 64 {
+                        let n = c.read(&mut buf).map_err(text)?;
                         if n == 0 {
                             return Err("closed".into());
                         }
                         for &b in &buf[..n] {
-                            if let Some(Item::Frame(f)) = decoder.push(b) {
-                                match Message::decode(&f) {
-                                    Ok(Message::Output { data, .. }) => said.extend(data),
-                                    Ok(Message::Ended { .. }) => {
-                                        return Ok(String::from_utf8_lossy(&said).into_owned());
+                            let Some(Item::Frame(f)) = decoder.push(b) else {
+                                continue;
+                            };
+                            match Message::decode(&f) {
+                                Ok(Message::Done { ns, body }) => {
+                                    in_kernel += ns;
+                                    if let Body::Cells(ids) = body {
+                                        new.extend(ids);
                                     }
-                                    _ => {}
                                 }
+                                other => return Err(format!("{what}: {other:?}")),
+                            }
+                            got += 1;
+                            if sent < 64 {
+                                sent += 1;
+                                c.write_all(&request.encode(sent)).map_err(text)?;
                             }
                         }
                     }
-                });
-                let mut lists = Vec::new();
-                for _ in 0..12 {
-                    let t0 = Instant::now();
-                    call(&Request::List)?;
-                    lists.push(t0.elapsed().as_secs_f64() * 1e3);
-                    thread::sleep(Duration::from_millis(50));
-                }
-                let gap = spin.join().map_err(|_| "panicked")?;
-                stop.store(true, order);
-                for a in asking {
-                    if let Err(why) = a.join().map_err(|_| "panicked")? {
-                        println!("PROBE client: {why}");
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    println!(
+                        "PROBE-BURST {} {what} beside {beside} k {k} round {round}: {ms:.2} ms, {:.1} us each in the kernel",
+                        vmm.id(),
+                        in_kernel as f64 / 64e3
+                    );
+                    for id in new {
+                        call(&Request::Kill(id))?;
                     }
                 }
-                Ok((gap?, lists))
-            })?;
-            let mut lists = lists;
-            lists.sort_by(f64::total_cmp);
-            println!(
-                "PROBE-REQ {} {who} {clients}x{depth} round {round}: longest wait {} us; answered {}; list median {:.1} worst {:.1} ms",
-                vmm.id(),
-                gap.trim(),
-                answered.load(order),
-                lists[lists.len() / 2],
-                lists[lists.len() - 1],
-            );
+            }
+        }
+        if let Some(spin) = spin {
+            call(&Request::Kill(spin))?;
         }
     }
     Ok(())
