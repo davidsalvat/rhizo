@@ -9,6 +9,12 @@ pub struct Finished {
     pub id: u32,
     pub ending: Ending,
     pub output: Vec<u8>,
+    /// How many bytes it printed after the last take that were not kept.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub lost: u64,
     /// The CPU time it used, while it had a quota on it.
     pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
@@ -479,7 +485,7 @@ impl Host {
             cpus: 0,
             shares: false,
             abi: Abi::new(user::ABI),
-            output: output.then(Vec::new),
+            output: output.then(Captured::default),
             echo,
             random: None,
             demand: OnDemand::default(),

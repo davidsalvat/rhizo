@@ -942,6 +942,9 @@ mod tests {
         fn is_shared(&self, _: u64, _: PageSize) -> bool {
             false
         }
+        fn is_shared_run(&self, _: u64, _: u64) -> bool {
+            false
+        }
     }
 
     /// Hands out frames from 16 MiB upwards.

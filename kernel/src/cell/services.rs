@@ -10,6 +10,15 @@ const CAPTURE_MAX: usize = 1 << 20;
 /// rest: a cell that prints little is heard beside cells that print much.
 const CAPTURE_SMALL: usize = 4 << 10;
 
+/// What a cell printed that nobody took yet.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Captured {
+    pub bytes: Vec<u8>,
+    /// How many more it printed that were not kept (change
+    /// `say-lost-output`).
+    pub lost: u64,
+}
+
 /// Makes room for `n` more bytes in `capture`, if the kernel has memory to
 /// spare for it. Blocks under a balloon report are waited for, as for a
 /// cell's frames: that shortage passes.
@@ -30,7 +39,7 @@ fn grow(capture: &mut Vec<u8>, n: usize) -> bool {
 /// tests.
 #[cfg(feature = "ktest")]
 pub fn captured(bytes: &[u8]) -> Vec<u8> {
-    let mut capture = Vec::new();
+    let mut capture = Captured::default();
     KernelServices {
         capture: Some(&mut capture),
         echo: false,
@@ -38,13 +47,13 @@ pub fn captured(bytes: &[u8]) -> Vec<u8> {
         fp_in_cpu: false,
     }
     .write_bytes(bytes);
-    capture
+    capture.bytes
 }
 
 /// Console output of a cell: echoed to the console and/or copied into
 /// `capture`.
 pub(super) struct KernelServices<'a> {
-    pub(super) capture: Option<&'a mut Vec<u8>>,
+    pub(super) capture: Option<&'a mut Captured>,
     pub(super) echo: bool,
     /// The cell's generator, split off the kernel's on first use.
     pub(super) random: &'a mut Option<Generator>,
@@ -59,12 +68,19 @@ impl Console for KernelServices<'_> {
         }
         // Captured output is kernel heap no meter counts: bounded per cell,
         // grown only while the kernel has memory to spare, and never by an
-        // allocation that could fail (and panic); the rest is dropped.
-        if let Some(capture) = self.capture.as_deref_mut() {
-            let n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
+        // allocation that could fail (and panic); the rest is counted.
+        if let Some(Captured {
+            bytes: capture,
+            lost,
+        }) = self.capture.as_deref_mut()
+        {
+            let mut n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
             if n <= capture.capacity() - capture.len() || grow(capture, n) {
                 capture.extend_from_slice(&bytes[..n]);
+            } else {
+                n = 0;
             }
+            *lost += (bytes.len() - n) as u64;
         }
     }
 }

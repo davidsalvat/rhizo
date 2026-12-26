@@ -650,6 +650,35 @@ mod tests {
     }
 
     #[test]
+    fn only_threads_waiting_on_descriptors_make_their_calls_again() {
+        let commit = Wait::Commit {
+            result: 0,
+            mount: 1,
+            number: 2,
+        };
+        for wait in [
+            Wait::Sleep(1000),
+            Wait::Sleep(u64::MAX),
+            futex(0x2000, u32::MAX, None),
+            futex(0x2000, u32::MAX, Some(1000)),
+            Wait::Volume,
+            commit,
+        ] {
+            let mut t = three();
+            t.block(Wait::Io { until: None }); // 7
+            assert!(t.next(0));
+            t.block(wait); // 8
+            assert!(t.next(0));
+            assert!(t.wake_io());
+            let waits: Vec<Wait> = [7, 8, 9]
+                .iter()
+                .map(|&tid| t.get_mut(tid).unwrap().wait)
+                .collect();
+            assert_eq!(waits, [Wait::Again, wait, Wait::Ready]);
+        }
+    }
+
+    #[test]
     fn blocked_threads_are_skipped_and_woken_by_a_matching_wake() {
         let mut t = three();
         t.block(futex(0x2000, u32::MAX, None)); // 7 waits

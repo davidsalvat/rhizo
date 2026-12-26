@@ -12,8 +12,11 @@ the count of its domain holds (D2). This takes the place of the check against T:
 T used up L is 0, and every request is refused. A move within a domain takes no
 identifier and is not refused any more.
 
-The count goes up by one where the identifier is taken, whether the request then
-succeeds or not. Domains born as a parent ends cannot be refused; each of them is
+The count goes up by the identifiers the request took, once it took them, whether it
+then succeeds or not. One refused before it took any (no right to it, no memory yet)
+is not counted: else a cell at its memory limit could use up its family's part by
+asking alone, faster than by making children. One refused after (a copy takes its
+identifier before its page tables) is, as it used one up. Domains born as a parent ends cannot be refused; each of them is
 counted too. What the host makes is not counted, but lowers L as today.
 
 The rule compares with what is left now, so an honest domain can be refused
@@ -33,6 +36,10 @@ Asking all at the same time they would leave more, T / (1 + n/16).
 Rejected: a fixed share for each root needs a default nobody can justify, and
 admission so that the sum fits. A rate that keeps the half for a year is 68 children
 a second for the whole VM, which honest forks meet.
+
+Decided by the coordinator: what a domain asked for is compared with what is left
+now, not with what was left when it began. The bound gives no fixed share; it says
+who is refused first. The host's paths do not look at it.
 
 Cells make no roots with a count of their own (D2), so a hostile tenant needs the
 host to start those 81 for it. How many it starts is the host's admission; this
@@ -61,6 +68,8 @@ Rejected: dividing what is left between the two domains. Each promotion halves t
 parent's, so 27 promotions, one after another, leave a parent of 126 million with
 none. A supervisor that promotes its workers does that honestly. Giving the unused
 part back as the child ends needs a lender, as the CPU weight has.
+
+Decided by the coordinator: one count for each family, not divided.
 
 The price: a promoted cell can use up its former parent's count, as it could before
 it was promoted.
@@ -106,3 +115,7 @@ Hostile roots that the host starts again and again leave about 5 million after 1
 (D1). Only 64-bit identifiers end this. They are the key of every table (claims, FP
 owner, grants, sockets, tree, page cache) and touch gated paths. They stay open as
 the later choice.
+
+A refusal tells a cell something of what other domains asked for, as the one at T did.
+It does so once for each family: its count only grows and L only shrinks, so a
+refused family stays refused.
