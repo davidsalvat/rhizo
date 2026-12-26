@@ -77,6 +77,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-view", "end_ns", "cell.view_end"),
     ("rhizo-view", "own_read_ns", "cell.own_read"),
     ("rhizo-child", "spawn_ns", "cell.child_spawn"),
+    ("rhizo-dynamic", "run_ns", "workload.dynamic_run"),
     ("rhizo-volume", "poll_ns", "volume.poll"),
     ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
     ("rhizo-volume", "suspend_copies_ns", "volume.suspend_copies"),
@@ -198,6 +199,7 @@ pub fn measure(
     let one = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -292,6 +294,7 @@ fn icount(
     let opts = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: Accel::Icount,
         gdb: false,
@@ -577,6 +580,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
     let opts = RunOptions {
         stop_at_ready: false,
         timeout: std::time::Duration::from_secs(300),
+        limit: None,
         echo: false,
         accel: args.accel,
         gdb: false,
@@ -799,6 +803,12 @@ mod tests {
     fn child_spawn_is_counted() {
         let c = counted("rhizo-child spawn_ns=7\n", "insns");
         assert_eq!(find(&c, "cell.child_spawn_insns"), Some(7.0));
+    }
+
+    #[test]
+    fn the_start_of_a_dynamic_program_is_counted() {
+        let c = counted("rhizo-dynamic run_ns=7 template_ns=3\n", "insns");
+        assert_eq!(find(&c, "workload.dynamic_run_insns"), Some(7.0));
     }
 
     #[test]

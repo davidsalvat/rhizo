@@ -34,6 +34,7 @@ mod grants;
 pub mod limits;
 pub mod modules;
 mod tree;
+pub mod walk;
 
 pub use channels::{Channels, ROOM, Recv};
 pub use egress::{Egress, Proto, Rule};

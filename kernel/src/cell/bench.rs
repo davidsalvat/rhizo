@@ -336,6 +336,14 @@ fn benchmarks(console: &mut impl Console) {
         ),
         None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
     };
+    // The dynamic program, whose file pages the page cache finds (change
+    // `count-dynamic-start`): before the runtimes, for the AArch64 runner.
+    if let Some((run, template)) = dynamic() {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-dynamic run_ns={run} template_ns={template}"
+        );
+    }
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).
@@ -508,13 +516,6 @@ fn benchmarks(console: &mut impl Console) {
             rhizo_hal::ConsoleWriter(console),
             "rhizo-share domain_share_pct={}",
             domain_share_pct()
-        );
-    }
-    // Last: its files stay decoded in the kernel heap.
-    if let Some((run, template)) = dynamic() {
-        let _ = writeln!(
-            rhizo_hal::ConsoleWriter(console),
-            "rhizo-dynamic run_ns={run} template_ns={template}"
         );
     }
     // The longest stretch a CPU spent reporting free blocks, from the idle

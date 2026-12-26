@@ -419,6 +419,9 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     dir.clean();
     dir.create()?;
     check_host(dir, up, std::path::Path::new("/"))?;
+    if up.unlimited {
+        say_unlimited(dir)?;
+    }
     xtask::arch::select(up.arch);
     let vmm = serve::vmm_of(up)?;
     if let Some(reason) = vmm.unavailable_reason(up.accel) {
@@ -449,6 +452,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(up.pin.then_some("--pin"))
         .args(up.production.then_some("--production"))
         .args(up.clear_buffers.then_some("--clear-buffers"))
+        .args(up.unlimited.then_some("--unlimited"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -514,6 +518,17 @@ fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), St
     if hostcheck::refuses(&found, up.production) {
         return Err("this host is not fit for --production (see above); no VM was started".into());
     }
+    Ok(())
+}
+
+/// Records in the audit log that a VM starts with `up --unlimited`, and says
+/// what that means (change `finite-default-limits`, design D6).
+fn say_unlimited(dir: &Dir) -> Result<(), String> {
+    let record = serde_json::json!({ "kind": "unlimited" });
+    audit::append_host(&audit::dir(&dir.0), &record)?;
+    eprintln!(
+        "rhizo: warning: --unlimited: one cell without `--mem` can take all the memory of the VM"
+    );
     Ok(())
 }
 
@@ -1381,7 +1396,7 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
         eprintln!("rhizo: {missing}");
     }
     if as_tree {
-        for row in tree::tree_rows(cells, |c| describe(c.state)) {
+        for row in tree::tree_rows(cells, client.info.leave_free, |c| describe(c.state)) {
             println!("{row}");
         }
         println!("({} cells, listed in {})", cells.len(), reply.timing());
@@ -1600,6 +1615,7 @@ mod tests {
                 unseen: None,
                 pinned: false,
                 production: false,
+                leave_free: true,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()
@@ -1641,6 +1657,24 @@ mod tests {
         let filter = audit::Filter::default();
         let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
         assert_eq!(lines.iter().filter(|l| l.contains("host-check")).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// `up --unlimited` leaves a record of it in the audit log (change
+    /// `finite-default-limits`).
+    #[test]
+    fn unlimited_is_recorded() {
+        use super::*;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-all-{}", std::process::id())));
+        dir.create().unwrap();
+        say_unlimited(&dir).unwrap();
+        let log = audit::dir(&dir.0);
+        let filter = audit::Filter::default();
+        let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("host unlimited")),
+            "{lines:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir.0);
     }
 

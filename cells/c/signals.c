@@ -13,7 +13,7 @@
 // With an argument, one part alone: `raise`, `altstack`, `default`
 // (SIGUSR1 raised without a handler: the program ends by it), or `timer`
 // (which also prints how long `pause` and the busy loop waited, in ms),
-// or `timer-threads`, `timer-storm` and `sleep-storm` (below), or the
+// or `timer-threads`, `timer-storm`, `sleep-storm` and `first-read` (below), or the
 // benchmarks `bench-raise` (SIGUSR2 starts 1000 raises of SIGUSR1, each
 // with its handler; the host times them), `rally` and `bench-alarm`.
 #define _GNU_SOURCE
@@ -153,6 +153,63 @@ static void first(int sig) {
     order = order * 10 + 1;
     raise(SIGUSR2);
     order = order * 10 + 3;
+}
+
+// A handler whose first instruction reads `si_signo` into `first_seen`,
+// before anything is written to its stack.
+static volatile int first_seen;
+void first_read(int, siginfo_t *, void *);
+#if defined(__x86_64__)
+__asm__(".text\nfirst_read:\n"
+        "  movl (%rsi), %eax\n"
+        "  movl %eax, first_seen(%rip)\n"
+        "  lock addq $0, (%rsp)\n"
+        "  ret\n");
+#else
+__asm__(".text\nfirst_read:\n"
+        "  ldr w2, [x1]\n"
+        "  adrp x3, first_seen\n"
+        "  str w2, [x3, :lo12:first_seen]\n"
+        "  ret\n");
+#endif
+
+static void *spins(void *arg) {
+    (void)arg;
+    for (;;)
+        ;
+    return NULL;
+}
+
+// Reads every page of its alternate stack, prints a dot, sleeps 1 ms, and
+// again, until a SIGUSR1 comes; its handler must read what the kernel wrote
+// there. Then clears the stack and prints `!`. `threads`: beside a thread
+// that spins.
+static void part_first_read(int threads) {
+    static volatile char stack[65536] __attribute__((aligned(4096)));
+    stack_t alt = {.ss_sp = (void *)stack, .ss_size = sizeof stack};
+    struct sigaction sa = {.sa_sigaction = first_read,
+                           .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    struct timespec ms = {.tv_nsec = 1000000};
+    pthread_t other;
+    if (sigaltstack(&alt, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0)
+        fail("sigaltstack");
+    if (threads && pthread_create(&other, NULL, spins, NULL) != 0)
+        fail("pthread_create");
+    for (;;) {
+        first_seen = -1;
+        while (first_seen == -1) {
+            for (size_t i = 0; i < sizeof stack; i += 4096)
+                (void)stack[i];
+            printf(".");
+            nanosleep(&ms, NULL);
+        }
+        if (first_seen != SIGUSR1) {
+            printf("read %d", first_seen);
+            exit(1);
+        }
+        memset((void *)stack, 0, sizeof stack);
+        printf("!");
+    }
 }
 
 static void part_nested(void) {
@@ -528,6 +585,8 @@ int main(int argc, char **argv) {
         part_storm(1, argc > 2 ? atoi(argv[2]) : 1);
     if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
         part_storm(0, 1);
+    if (argc > 1 && strcmp(argv[1], "first-read") == 0)
+        part_first_read(argc > 2);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);

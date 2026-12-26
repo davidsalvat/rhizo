@@ -813,6 +813,7 @@ fn measure_cells(
     let run_opts = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -1519,6 +1520,7 @@ fn measure_runtime(
     let run_opts = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -2143,6 +2145,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
     let opts = RunOptions {
         stop_at_ready: true,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel,
         gdb: false,

@@ -20,7 +20,7 @@ mod streams;
 mod threads;
 
 pub use exec::{ExecError, exec};
-pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
+pub use pages::{FilePages, PageCache, own_copy};
 pub use signals::frame;
 
 use core::fmt;
@@ -2029,7 +2029,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
                 pf,
                 &mut |i, mem, frames| {
                     let page = fs.page(ino, first + i).ok()?;
-                    pages.frame(&page, cell.domain, mem, frames)
+                    pages.frame(&page, mem, frames)
                 },
             )
         }
