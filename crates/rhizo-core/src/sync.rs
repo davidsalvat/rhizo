@@ -23,6 +23,8 @@ pub struct SpinLock<T> {
     contended: AtomicU64,
     /// Loads of `holder` made while waiting.
     spins: AtomicU64,
+    /// CPUs waiting for it.
+    waiting: AtomicU32,
 }
 
 /// How much a lock was fought over ([`SpinLock::contention`]).
@@ -48,6 +50,7 @@ impl<T> SpinLock<T> {
             holder: AtomicU32::new(0),
             contended: AtomicU64::new(0),
             spins: AtomicU64::new(0),
+            waiting: AtomicU32::new(0),
         }
     }
 
@@ -156,10 +159,12 @@ impl<T> SpinLock<T> {
         // Wait with plain loads until it looks free (no cache line
         // ping-pong from repeated writes).
         let mut spins = 0u64;
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         while self.holder.load(Ordering::Relaxed) != 0 {
             spins += 1;
             core::hint::spin_loop();
         }
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
         self.contended.fetch_add(1, Ordering::Relaxed);
         self.spins.fetch_add(spins, Ordering::Relaxed);
     }
@@ -168,8 +173,29 @@ impl<T> SpinLock<T> {
     fn run<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: `holder` is ours, so no other reference to the value exists.
         let result = f(unsafe { &mut *self.value.get() });
-        self.holder.store(0, Ordering::Release);
+        self.release();
         result
+    }
+
+    #[inline(always)]
+    fn release(&self) {
+        self.holder.store(0, Ordering::Release);
+        if GIVE.load(Ordering::Relaxed) && self.waiting.load(Ordering::Relaxed) != 0 {
+            self.give_way();
+        }
+    }
+
+    /// Lets a waiting CPU take the lock first, for a short time at most: it
+    /// may be stopped by the host.
+    #[cold]
+    #[inline(never)]
+    fn give_way(&self) {
+        for _ in 0..200 {
+            if self.holder.load(Ordering::Relaxed) != 0 || self.waiting.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// How often CPUs waited for this lock, and spun meanwhile.
@@ -215,7 +241,7 @@ impl<T> core::ops::DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.0.holder.store(0, Ordering::Release);
+        self.0.release();
     }
 }
 
@@ -328,3 +354,6 @@ mod tests {
         lock.with(1, |_| ());
     }
 }
+
+/// Temporary.
+pub static GIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

@@ -1282,6 +1282,8 @@ fn stuck_probe() {
         ("map4", &[b"lock-storm", b"map"], 1, 0, false),
         ("map4-give", &[b"lock-storm", b"map"], 1, 0, true),
         ("net4", &[b"lock-storm", b"net"], 4, 0, false),
+        ("net4-give", &[b"lock-storm", b"net"], 4, 0, true),
+        ("net6-give", &[b"lock-storm", b"net"], 6, 0, true),
         ("net6", &[b"lock-storm", b"net"], 6, 0, false),
         ("storm201", &[b"timer-storm", b"200"], 1, 1, false),
         ("storm201-give", &[b"timer-storm", b"200"], 1, 1, true),
