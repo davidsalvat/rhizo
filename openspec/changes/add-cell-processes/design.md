@@ -755,3 +755,12 @@ packed tree (the differential check):
     processes; Ctrl-C goes to the attached cell's group.
 13. **Format 24 names each cell's executable** (D12), for `/proc/self/exe` after a
     load.
+
+## Open questions
+
+- **Should an append hold off other appends to the same file until it ends?** A
+  `write` of more than 64 KiB can give up its CPU between two pieces, and only the
+  threads of its own cell wait for its end (`bound-long-calls` D4). Two
+  processes are two cells, so long records that they append to one log could mix,
+  where Linux keeps each `write` whole. To be answered before the processes of a
+  crew share files (D5).

@@ -13,6 +13,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(module_budgets_are_set_aside),
     ktest_case!(a_module_runs_beside_a_greedy_neighbour),
     ktest_case!(limits_change_in_a_full_machine),
+    ktest_case!(a_resumed_agent_goes_on_adding),
+    ktest_case!(no_request_is_lost_to_a_suspension),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(an_add_waits_for_no_former_parent),
@@ -441,6 +443,146 @@ fn adds() {
         "no template to load"
     );
     assert!(host.tree().is_empty());
+}
+
+/// Spec `snapshots`, "Handles in snapshots" (change
+/// `keep-kernel-endpoint`): an agent suspended while an add waits for the
+/// operator reads that it was refused once resumed, and goes on adding
+/// modules and children on the endpoint it had open. Copies of it, a fork
+/// and one of a template, do so each on an endpoint of its own, and loaded
+/// from its file it does on the one the host gives it.
+fn a_resumed_agent_goes_on_adding() {
+    resumes();
+    let before = memory_balance();
+    resumes();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`a_resumed_agent_goes_on_adding`].
+fn resumes() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"resumed"]);
+    let hello = crate::cell::test_image("hello");
+    assert!(host.write_file(agent, b"/hello", hello));
+    assert!(host.set_limits(agent, limit(48), 4), "limits");
+    let mut lua = entry(b"lua", b"", None);
+    lua.ask = true;
+    let four = budget(16).budget();
+    let entries = [entry(b"python", b"3", None), lua];
+    let policy = Policy::new(four, Approver::Host, &entries).expect("a policy");
+    host.set_modules(agent, policy.clone()).expect("a policy");
+    host.grant_kernel(agent, kernel::ALL).expect("an endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    for name in [b"python", &b"lua"[..]] {
+        host.load_module(echo, name, b"3.13", &[0; 64], false, Egress::None, MIN)
+            .expect("a module");
+    }
+    // The modules among the children of `id`.
+    let modules = |host: &Host, id| {
+        let tree = host.tree();
+        let module = |&c: &u32| tree.get(c).is_some_and(|n| n.is_module());
+        tree.children(id).filter(module).count()
+    };
+    // Runs `id` until it asked for a module and a child.
+    let adds = |host: &mut Host, id, said: &[u8]| {
+        host.run(|h| {
+            h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"ready\n"))
+        });
+        assert_eq!(host.output(id), Some(said), "of cell {id}");
+        assert_eq!(modules(host, id), 1, "a module of its own");
+        // While its child runs, which it does not wait for, the child's
+        // 16 MiB stay set aside: a third agent of 48 MiB would not fit.
+        host.run(|h| h.tree().children(id).count() == 1);
+        assert_eq!(host.tree().children(id).count(), 1, "its child ended");
+    };
+    // Wakes `id` once it sleeps: before, its next sleep would end too.
+    let wake = |host: &mut Host, id| {
+        host.run(|h| h.asleep(id));
+        assert!(host.wake(id));
+    };
+    let resume = |host: &mut Host, snapshot| {
+        host.resume(snapshot, Resume::Eager, true, true)
+            .unwrap_or_else(|_| panic!("not resumed"))
+    };
+
+    host.run(|h| !h.host_approvals().is_empty());
+    let snapshot = host.suspend(agent).expect("suspended");
+    let agent = resume(&mut host, snapshot);
+    adds(&mut host, agent, b"lua 125\nadd 0\nspawn 0\nready\n");
+    let twice = host.grant_kernel(agent, kernel::ALL);
+    assert_eq!(twice, Err(TreeError::Exists), "one endpoint per cell");
+
+    let own = b"closed\nadd 0\nspawn 0\nready\n";
+    let copy = host.fork(agent, 1).expect("a fork")[0];
+    wake(&mut host, copy);
+    adds(&mut host, copy, own);
+    assert!(host.freeze(copy));
+    // Not woken: a template's copy starts with its sleep over.
+    let second = host.spawn_from_template(copy, true, true).expect("a copy");
+    adds(&mut host, second, own);
+    assert!(host.kill(second) && host.drop_template(copy));
+    assert_eq!(modules(&host, agent), 1, "none went to their source");
+
+    let snapshot = host.suspend(agent).expect("suspended");
+    let crc = arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    crate::cell::close_parked(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let file = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("valid");
+    let loaded = resume(&mut host, file);
+    let spec = Spec {
+        limits: Limits {
+            memory: 48 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 64,
+            cells: 4,
+        },
+        modules: policy,
+        ..Spec::default()
+    };
+    host.place(loaded, rhizo_cap::HOST, spec, 0)
+        .expect("placed");
+    host.grant_kernel(loaded, kernel::ALL)
+        .expect("in place of the closed one");
+    wake(&mut host, loaded);
+    adds(&mut host, loaded, own);
+    assert!(host.kill(loaded) && host.drop_template(echo));
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
+}
+
+/// Change `keep-kernel-endpoint`: an agent suspended and resumed at any
+/// moment of 2000 requests, on its way to send one, waiting for the answer
+/// or with it unread, reads one answer to each.
+fn no_request_is_lost_to_a_suspension() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let mut agent = spawn(&mut host, "asker", &[b"resumed", b"busy"]);
+    assert!(host.set_limits(agent, limit(48), 4), "limits");
+    host.set_modules(agent, budget(16)).expect("a policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("an endpoint");
+    let mut suspended = 0;
+    loop {
+        let mut turns = 1 + suspended % 7;
+        host.run(|h| {
+            turns -= 1;
+            turns == 0 || h.finished(agent).is_some()
+        });
+        if host.finished(agent).is_some() {
+            break;
+        }
+        let snapshot = host.suspend(agent).expect("suspended");
+        agent = host
+            .resume(snapshot, Resume::Eager, true, true)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        suspended += 1;
+    }
+    assert_eq!(ended(&host, agent), (Ending::Exit(0), "".into()));
+    assert!(suspended > 5, "{suspended} suspensions");
 }
 
 /// The least limits of the test modules: 4 MiB and two sockets.
