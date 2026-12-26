@@ -495,6 +495,14 @@ impl Host {
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
     }
 
+    /// A question about the CPU time of cell `id`
+    /// ([`count`](rhizo_sched::Scheduler::count); in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub fn count_cpu(&mut self, id: u32) -> Option<rhizo_sched::Count> {
+        let now = now_ns();
+        self.locked(|s| s.sched.count(id, now))
+    }
+
     /// Whether an end left the shares for later (in-kernel tests).
     #[cfg(feature = "ktest")]
     pub fn shares_late(&self) -> bool {

@@ -445,6 +445,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                 // Its last slice, without its teardown (design D3 of
                 // `charge-gangs`).
                 charge_if_shared(s, cpu, live.cell.id);
+                s.sched.uncount(live.cell.id);
             });
             (Some(end(live, ending)), None)
         }

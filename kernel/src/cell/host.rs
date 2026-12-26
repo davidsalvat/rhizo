@@ -888,7 +888,10 @@ impl Host {
     /// Ends `live`, taken out of the scheduler, and keeps what remains of
     /// it.
     pub(super) fn end(&mut self, live: Box<Live>, ending: Ending) {
-        self.locked(|s| s.nudged.remove(&live.cell.id));
+        self.locked(|s| {
+            s.nudged.remove(&live.cell.id);
+            s.sched.uncount(live.cell.id);
+        });
         let (finished, tag) = end(live, ending);
         if tag != 0 {
             self.locked(|s| s.tags.free(tag));
