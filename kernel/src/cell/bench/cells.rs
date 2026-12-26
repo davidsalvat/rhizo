@@ -1299,7 +1299,7 @@ pub(super) fn crowd() -> [u64; 6] {
 /// with every child cascading, with every child promoted, and with one
 /// child promoted that has all of them below; a `kill_tree` of that child;
 /// and the suspend of a cell holding [`TREE_BIG_MIB`] written. Each child
-/// gets twice the memory an idle fork takes, measured first.
+/// gets the memory an idle fork takes, measured first, and a page more.
 pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     use rhizo_cap::{Actor, Limits, OnParentEnd, Spec};
     const TREE_N: u32 = 65_000;
@@ -1327,7 +1327,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     for id in some {
         host.kill(id);
     }
-    let each = (2 * per).next_multiple_of(4096);
+    let each = (per + 4096).next_multiple_of(4096);
     let _ = writeln!(
         out,
         "rhizo-probe-tree n={TREE_N} per_cell={per} limit={each} free={}",
@@ -1375,7 +1375,9 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         let parent = host
             .spawn_from_template(template, false, false)
             .expect("parent");
-        if !host.set_limits(parent, quota(all), TREE_N + 1) {
+        if !host.set_limits(parent, quota(u64::MAX), TREE_N + 1)
+            && !host.set_limits(parent, quota(all), TREE_N + 1)
+        {
             let _ = writeln!(out, "rhizo-probe-tree {name} limits refused");
             continue;
         }
@@ -1406,7 +1408,8 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     let child = host
         .spawn_from_template(template, false, false)
         .expect("child");
-    if host.set_limits(parent, quota(all + (64 << 20)), TREE_N + 2)
+    if (host.set_limits(parent, quota(u64::MAX), TREE_N + 2)
+        || host.set_limits(parent, quota(all + (64 << 20)), TREE_N + 2))
         && host
             .adopt(
                 child,
@@ -1453,6 +1456,13 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         }
         host.step();
     }
+    let held = memory::free_bytes();
+    let said = host.output(big).map(|o| o.len()).unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "rhizo-probe-tree big free_before={held} output_bytes={said} filled={}",
+        host.output(big).is_some_and(|o| o.ends_with(b"filled\n"))
+    );
     let t0 = bench_clock();
     let snapshot = host.suspend(big);
     let t1 = bench_clock();
