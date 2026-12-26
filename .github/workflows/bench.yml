@@ -53,6 +53,8 @@ jobs:
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
           sudo python3 probe-cpu.py; sudo sysctl kernel | grep -i mitigate | sed 's/^/RESULT /'
+          sed -i '/^\[profile.dev.package.rhizo-kernel\]/,/^opt-level/s/^opt-level = 1/opt-level = 3/' Cargo.toml
+          printf '\n[profile.dev]\nopt-level = 3\nlto = "fat"\ncodegen-units = 1\npanic = "abort"\ndebug = false\ndebug-assertions = false\noverflow-checks = false\n' >> Cargo.toml
           run() { RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $1 --vmm qemu-q35 > log.txt 2>&1; r=$?
             echo "RESULT $2 $1: exit $r"; grep -a 'PANIC\|COUNTS\|MiB pend\|PROBE\|^error\|test result' log.txt | sed "s/^/RESULT $2 $1: /"; }
           for v in plain trap slow plain; do

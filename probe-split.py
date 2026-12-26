@@ -139,7 +139,7 @@ s=s.replace("fn main() -> i32 {\n",'''fn free(mib: usize, scattered: bool, cut: 
 
 fn main() -> i32 {
     if arg(1) == Some(b"free") {
-        for mib in [8, 64, 240] { for (s, c) in [(false, false), (true, false), (true, true)] { free(mib, s, c); } }
+        for mib in [8, 64, 240, 8, 64, 240] { for (s, c) in [(false, false), (true, false), (true, true)] { free(mib, s, c); } }
         return 0;
     }
 ''',1)
