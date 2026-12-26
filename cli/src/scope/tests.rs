@@ -819,3 +819,51 @@ fn a_scoped_client_publishes_no_port() {
     let scoped = Request::decode(&first);
     assert!(matches!(scoped, Ok(Request::Scoped { root: 3, .. })));
 }
+
+/// A scope serves 64 clients at once, tells one more so, and serves new
+/// ones once another left (spec `control-plane`, "Connections of a scope
+/// are bounded").
+#[test]
+fn a_scope_bounds_its_clients() {
+    let dir = temp("clients");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (vm, socket) = (dir.join("vm"), dir.join("scope"));
+    let server = UnixListener::bind(&vm).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    thread::spawn(move || clients(&listener, &vm, &Arc::new(scope())));
+    let connect = || {
+        let client = UnixStream::connect(&socket).unwrap();
+        client.set_read_timeout(Some(SOON)).unwrap();
+        client
+    };
+    // One that is served gets a connection to the server, over which its
+    // requests go.
+    let goes_on = |client: &mut UnixStream, vm: &mut UnixStream| {
+        client.write_all(&Request::List.encode(9)).unwrap();
+        assert_eq!(read_frame(vm).id, 9);
+    };
+    let mut served: Vec<_> = (0..CLIENTS)
+        .map(|_| (connect(), server.accept().unwrap().0))
+        .collect();
+    let mut refused = connect();
+    let reply = Message::decode(&read_frame(&mut refused)).unwrap();
+    assert!(failed(&reply).contains("64 clients"), "{reply:?}");
+    assert_eq!(refused.read(&mut [0]).unwrap(), 0, "it was not closed");
+    for (client, vm) in &mut served {
+        goes_on(client, vm);
+    }
+    drop(served.pop());
+    let deadline = Instant::now() + SOON;
+    server.set_nonblocking(true).unwrap();
+    let (mut client, mut vm) = loop {
+        assert!(Instant::now() < deadline, "no new client is served");
+        let client = connect();
+        thread::sleep(Duration::from_millis(20));
+        if let Ok((vm, _)) = server.accept() {
+            vm.set_nonblocking(false).unwrap();
+            break (client, vm);
+        }
+    };
+    goes_on(&mut client, &mut vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
