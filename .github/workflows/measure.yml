@@ -1,0 +1,38 @@
+name: measure
+on:
+  push:
+    branches: [measure-senders]
+permissions:
+  contents: read
+jobs:
+  senders:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+        what: [area, shard]
+    env:
+      RHIZO_NODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-arm
+          sources: "true"
+      - name: Run
+        run: |
+          me=$PWD
+          git worktree add -q ../base 6074414
+          git worktree add -q ../head ee4a01d
+          for t in base head; do (cd ../$t && python3 $me/measure/apply.py $me/measure/instr.py ${{ matrix.what }}); done
+          if [ ${{ matrix.what }} = area ]; then order="base head head base"; only="--only ktest"; else order="base head"; only=""; export RHIZO_SHARDS=2; fi
+          [ ${{ matrix.n }} = 2 ] && order=$(echo $order | tr ' ' '\n' | tac | tr '\n' ' ')
+          for t in $order; do
+            (cd ../$t && cargo xtask --arch aarch64 test $only > log.txt 2>&1 || true
+             grep -a "SEEN" log.txt | sed "s/^/ZZ $t /"
+             grep -a "in-kernel tests\|^FAILED\|PANIC\|^error" log.txt | sed "s/^/ZR $t /")
+          done
