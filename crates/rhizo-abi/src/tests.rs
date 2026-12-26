@@ -9,7 +9,7 @@ use rhizo_mm::paging::{Aarch64, PageSize};
 
 #[derive(Default)]
 pub(crate) struct FakeServices {
-    console: RecordingConsole,
+    pub(crate) console: RecordingConsole,
     log: String,
     pub(crate) clock: u64,
     /// Bytes the cell may still store (`None`: unlimited).
@@ -2691,6 +2691,140 @@ fn copy_generation_reads_in_run_rhizo() {
     assert_eq!(w.peek(DATA, 8), 3u64.to_le_bytes());
     assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 1]).0, -EROFS);
     assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0x42]).0, -EROFS);
+}
+
+/// The lines of a `maps` text: each area's addresses, permissions and name.
+fn areas(text: &[u8]) -> Vec<(u64, u64, String, String)> {
+    let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+    let text = core::str::from_utf8(text).unwrap();
+    (text.lines())
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(words[2..5], ["00000000", "00:00", "0"]);
+            let (start, end) = words[0].split_once('-').unwrap();
+            let name = words.get(5).copied().unwrap_or_default();
+            (hex(start), hex(end), words[1].into(), name.into())
+        })
+        .collect()
+}
+
+/// A cell opens the file it was started from as `/proc/self/exe`, to read
+/// (change `add-bun-workload`), whatever its own tree has at that path.
+#[test]
+fn proc_self_exe_is_the_program() {
+    const ETXTBSY: i64 = 26;
+    let mut w = World::new(Arch::Aarch64);
+    w.fs.put_file(b"/proc/self/exe", b"PLANTED").unwrap();
+    w.fs.put_file(b"/bin/prog", b"PROGRAM").unwrap();
+    let p = name(&mut w, "/proc/self/exe");
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, -ENOENT, "none known");
+    w.fs.set_program(b"/bin/prog");
+    let fd = w.call(OPENAT, &[AT_FDCWD, p, 0x8_0000 /* O_CLOEXEC */]).0;
+    assert_eq!(fd, 3);
+    assert_eq!(w.fs.cloexec(3, None), Ok(true));
+    assert_eq!(w.call(READ, &[3, DATA, 100]).0, 7);
+    assert_eq!(w.peek(DATA, 7), b"PROGRAM");
+    assert_eq!(w.call(WRITE, &[3, DATA, 7]).0, -EBADF);
+    for flags in [1, 2, 0x200 /* O_TRUNC */] {
+        assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, flags]).0, -ETXTBSY);
+    }
+    let own = name(&mut w, "/bin/prog");
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, own, 0x201]).0, -ETXTBSY);
+}
+
+/// `/proc/self/maps` holds the cell's areas as they are when it is opened,
+/// in address order, and is read only (change `add-bun-workload`).
+#[test]
+fn proc_self_maps_tells_the_cells_areas() {
+    const EACCES: i64 = 13;
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    let p = name(&mut w, "/proc/self/maps");
+    let code = w.call(MMAP, &[0, 3 * FRAME_SIZE, 7, anon, u64::MAX, 0]).0 as u64;
+    let data = w.call(MMAP, &[0, 2 * FRAME_SIZE, 3, anon, u64::MAX, 0]).0 as u64;
+    assert_eq!(w.call(226, &[data, FRAME_SIZE, 1]).0, 0, "mprotect");
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, 3);
+    let read = |w: &mut World, fd| {
+        let mut text = vec![0; 1 << 20];
+        let n = w.fs.read(fd, &mut text, None).unwrap();
+        areas(&text[..n])
+    };
+    assert_eq!(w.call(MUNMAP, &[data, 2 * FRAME_SIZE]).0, 0);
+    let area = |start: u64, pages: u64, perms: &str, name: &str| {
+        (start, start + pages * FRAME_SIZE, perms.into(), name.into())
+    };
+    let mut want = vec![
+        area(DATA, 1, "rw-p", ""),
+        area(RO, 1, "r--p", ""),
+        area(code, 3, "rwxp", ""),
+        area(data, 1, "r--p", ""),
+        area(data + FRAME_SIZE, 1, "rw-p", ""),
+        // Its pages are not in memory; the thread is on the last one.
+        area(STACK_TOP - FRAME_SIZE, 1, "rw-p", "[stack]"),
+    ];
+    want.sort();
+    assert_eq!(read(&mut w, 3), want, "as when opened");
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, 4);
+    want.retain(|a| a.0 / FRAME_SIZE != data / FRAME_SIZE && a.0 != data + FRAME_SIZE);
+    assert_eq!(read(&mut w, 4), want);
+    for flags in [1, 2, 0x40, 0x200] {
+        assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, flags]).0, -EACCES);
+    }
+    // Without memory for it, nothing is opened.
+    w.services.room = Some(FRAME_SIZE);
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, -ENOMEM);
+}
+
+/// However many areas a cell makes, `maps` is bounded and ends with its
+/// stack; what it takes counts against the cell's memory.
+#[test]
+fn proc_self_maps_is_bounded() {
+    let mut w = World::new(Arch::Aarch64);
+    w.frames.limit = 8192;
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    for i in 0..3000 {
+        let prot = 1 + 2 * (i % 2); // read only, then writable
+        assert!(w.call(MMAP, &[0, FRAME_SIZE, prot, anon, u64::MAX, 0]).0 > 0);
+    }
+    let p = name(&mut w, "/proc/self/maps");
+    let before = w.fs.charged();
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, 3);
+    let held = w.fs.charged() - before;
+    assert!((60 << 10..=64 << 10).contains(&held), "{held}");
+    let mut text = vec![0; 1 << 20];
+    let n = w.fs.read(3, &mut text, None).unwrap();
+    let areas = areas(&text[..n]);
+    assert!(areas.len() > 1000);
+    assert_eq!(areas.last().unwrap().3, "[stack]");
+    assert!(areas.windows(2).all(|a| a[0].1 <= a[1].0));
+}
+
+/// Nor is its walk longer in a cell of many pages: past 32 Ki of them the
+/// areas are left out, and the stack is still there.
+#[test]
+fn proc_self_maps_looks_at_a_bounded_number_of_pages() {
+    const LOOKED_AT: u64 = 32 << 10;
+    let mut w = World::new(Arch::Aarch64);
+    w.frames.limit = 1 << 20;
+    // The same frame in every page: only the page tables count here.
+    let (pt, first) = (w.pt(), MMAP_BASE);
+    let frame = w.frames.alloc().unwrap();
+    let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    for i in 0..LOOKED_AT + 5000 {
+        let (at, tables) = (first + i * FRAME_SIZE, &mut || w.frames.alloc());
+        pt.map(&mut w.mem, tables, at, frame, PageSize::Small, rw)
+            .unwrap();
+    }
+    let p = name(&mut w, "/proc/self/maps");
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, 3);
+    let mut text = vec![0; 1 << 20];
+    let n = w.fs.read(3, &mut text, None).unwrap();
+    let areas = areas(&text[..n]);
+    let one = areas.iter().find(|a| a.0 == first).expect("the pages");
+    let pages = (one.1 - one.0) / FRAME_SIZE;
+    // The rest were holes on the way to them.
+    assert!((LOOKED_AT - 2048..=LOOKED_AT).contains(&pages), "{pages}");
+    assert_eq!(areas.last().unwrap().3, "[stack]");
 }
 
 /// Spec `linux-abi`, "Fixed file modes": `umask` answers 022, the mask of

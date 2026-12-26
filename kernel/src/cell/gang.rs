@@ -144,6 +144,8 @@ impl Gang {
             None
         } else {
             let flush = self.clean.load(Ordering::SeqCst) & (1 << cpu) == 0;
+            #[cfg(feature = "ktest")]
+            check_holder(cpu, self.tag, self.id, flush);
             if flush {
                 self.clean.fetch_or(flushed_on(cpu), Ordering::SeqCst);
             }
@@ -192,7 +194,7 @@ impl GangCell {
         self.live.cpus |= 1 << cpu;
         self.live.cell.ran = true;
         if self.live.cell.threads.open == tid {
-            // As in `run_slice`: the kernel goes on with its cut memory call.
+            // As in `run_slice`: the kernel goes on with its cut call.
             let live = &mut *self.live;
             live.abi.go_on(&mut live.cell);
             *regs = *live.cell.regs();
