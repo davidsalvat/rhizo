@@ -159,7 +159,7 @@ impl Tables {
             return Err(Error::Exists);
         }
         if self.fds.first().copied().flatten().is_some() {
-            self.unasked(|t| t.close(0))?;
+            self.close(0)?;
         }
         let pipe = self.alloc_object(Object::Pipe {
             data: VecDeque::new(),
@@ -202,6 +202,7 @@ impl Tables {
         if PIPE_CAP - data.len() < bytes.len() {
             return Err(Error::Again);
         }
+        self.may_change_object(i)?;
         if let Object::Pipe { data, .. } = self.object_mut(i) {
             data.extend(bytes);
         }
@@ -213,7 +214,9 @@ impl Tables {
     /// bytes are read, reads return 0 (end of file). `BadFd` without host
     /// input.
     pub fn close_input(&mut self) -> Result<()> {
-        let i = self.input.take().ok_or(Error::BadFd)?;
+        let i = self.input.ok_or(Error::BadFd)?;
+        self.may_change_object(i)?;
+        self.input = None;
         self.drop_end(Target::Pipe(i, true));
         Ok(())
     }

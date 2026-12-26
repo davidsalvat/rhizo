@@ -28,6 +28,8 @@ pub(crate) struct FakeServices {
     pub(crate) return_page: Option<u64>,
     /// Bytes `set_aside` and not released.
     pub(crate) aside: Option<u64>,
+    /// Whether `set_aside` refuses every copy, whatever room there is.
+    pub(crate) no_copies: bool,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
     /// Random bytes given.
@@ -74,7 +76,7 @@ impl Services for FakeServices {
     }
     fn set_aside(&mut self, bytes: u64, _: u64, holds: u64) -> bool {
         assert_eq!(self.aside, None, "released before");
-        let ok = self.can_store(bytes, holds);
+        let ok = !(self.no_copies && bytes > 0) && self.can_store(bytes, holds);
         self.aside = ok.then_some(bytes);
         ok
     }
