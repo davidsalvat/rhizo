@@ -119,6 +119,12 @@ impl Host {
             self.discard(&child);
             return Err(cap_errno(e));
         }
+        // What a program takes to load is its own (design D1 of
+        // `count-kept-file-pages`).
+        if fresh && child.frames.used() > child.cell.quota.frames() {
+            self.abandon(&child);
+            return Err(ENOMEM);
+        }
         if let Err(e) = self.bare_child(&mut child, by, template) {
             self.abandon(&child);
             return Err(e);

@@ -18,9 +18,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use rhizo_abi::{
-    Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, Share, own_copy,
-};
+use rhizo_abi::{Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, own_copy};
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
 use rhizo_cell::memory::{Paged, Pager};

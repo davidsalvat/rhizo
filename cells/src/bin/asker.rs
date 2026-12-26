@@ -85,6 +85,10 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `programs` (change `count-kept-file-pages`): starts `/usr/bin/hello
+//!   wait` of its files in four children with 4 MiB each, printing
+//!   `program E` for each, prints `small E` for one more with 64 KiB, and
+//!   sleeps until it is ended.
 //! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
 //!   E`), sleeps until the host wakes it, adds the same once more (`again
 //!   0 P`), prints `done` and sleeps until it is ended.
@@ -634,6 +638,28 @@ fn fill() {
         unsafe { (page as *mut u8).write_volatile(1) };
     }
     print(b"full\n");
+}
+
+/// Children that each run one program of its private files.
+fn programs() -> i32 {
+    let k = kernel_now();
+    let program = |label: &[u8]| {
+        let path = b"/usr/bin/hello";
+        let mut p = Payload::new();
+        p.u8(2).bytes(path).u32(2).bytes(path).bytes(b"wait");
+        let limit = p.len + 4 + label.len();
+        child(&mut p, label, 4, 0, false, false, false);
+        (p, limit)
+    };
+    for label in [b"p1", b"p2", b"p3", b"p4"] {
+        line(b"program", ask(k, SPAWN, program(label).0.get(), &[]).0);
+    }
+    let (mut p, limit) = program(b"small");
+    p.bytes[limit..limit + 8].copy_from_slice(&(64u64 << 10).to_le_bytes());
+    line(b"small", ask(k, SPAWN, p.get(), &[]).0);
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
 }
 
 /// Full of memory, asks for a child each time it is woken.
@@ -1705,6 +1731,7 @@ fn main() -> i32 {
         Some(b"asks") => asks(),
         Some(b"once") => once(),
         Some(b"root") => root(),
+        Some(b"programs") => programs(),
         Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
         Some(b"files") => files(),

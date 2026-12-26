@@ -198,7 +198,9 @@ impl Page {
     /// What keeps the page's [`key`](Page::key) its own without its bytes;
     /// `None` like the key.
     pub fn name(&self) -> Option<PageName> {
-        self.block.as_ref().map(|b| PageName(Arc::downgrade(b)))
+        self.block.as_ref().map(|b| PageName {
+            _block: Arc::downgrade(b),
+        })
     }
 
     /// The file's bytes in this page (at most [`BLOCK`]); the rest of the
@@ -221,14 +223,8 @@ impl Page {
 /// weak reference keeps taken; a write to the block moves its data under a
 /// new count (`Arc::make_mut`), so to a new key.
 #[derive(Debug)]
-pub struct PageName(Weak<Box<Block>>);
-
-impl PageName {
-    /// Whether a file or a [`Page`] still holds the block. When none does,
-    /// no page can ever have the key again.
-    pub fn is_held(&self) -> bool {
-        self.0.strong_count() > 0
-    }
+pub struct PageName {
+    _block: Weak<Box<Block>>,
 }
 
 /// Contents of a regular file: blocks never written are holes (zeros).

@@ -11,7 +11,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
     ktest_case!(pipes_count),
-    ktest_case!(kept_file_pages_count),
+    ktest_case!(mapped_file_pages_count),
+    ktest_case!(a_program_of_private_files_counts_in_each_child),
     ktest_case!(file_holes_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
@@ -97,29 +98,88 @@ fn pipes_count() {
 }
 
 /// A cell with an 8 MiB memory quota maps new contents of a file of its
-/// own 1024 times, keeping every mapping, with room for 64 or 1024 pages
-/// kept for its domain: the pages it maps beyond them count in its quota,
-/// and a page kept takes its frame only, not the file's old block too
-/// (issue #731).
-fn kept_file_pages_count() {
+/// own 1024 times, keeping every mapping, next to a cell without quota: the
+/// pages it maps count in its quota (issue #731), and the other gets all
+/// it asks for.
+fn mapped_file_pages_count() {
     const QUOTA: u64 = 8 << 20;
     let before = memory_balance();
-    for kept in [64, 1024] {
-        crate::cell::limit_kept_pages(Some(kept));
-        let mut host = Host::new();
-        let free = memory::free_bytes();
-        let hog = spawn(&mut host, "hog", &[b"cache"]);
-        let quota = Quota {
-            memory: QUOTA,
-            ..Quota::NONE
-        };
-        assert!(host.set_quota(hog, quota));
-        let most = QUOTA + kept as u64 * FRAME_SIZE + SLACK;
-        exhausted_within(&mut host, hog, free, most);
-        crate::cell::limit_kept_pages(None);
-        drop(host);
-        assert_eq!(memory_balance(), before, "every frame came back");
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"cache"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    while !host
+        .output(hog)
+        .is_some_and(|o| o.ends_with(b"exhausted\n"))
+    {
+        assert!(host.finished(hog).is_none(), "{:?}", host.finished(hog));
+        host.step();
     }
+    let other = spawn(&mut host, "hog", &[b"shares", b"16", b"1"]);
+    while host.output(other) != Some(b"filled\n") {
+        assert!(host.finished(other).is_none(), "{:?}", ended(&host, other));
+        host.step();
+    }
+    assert!(host.kill(other));
+    host.run(|h| h.finished(other).is_some());
+    exhausted_within(&mut host, hog, free, QUOTA + SLACK);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Four children started from one program in their parent's own files each
+/// count the pages they map of it: the memory taken is what they count.
+/// One with less than the program takes to load is refused, and its parent
+/// has its budget back.
+fn a_program_of_private_files_counts_in_each_child() {
+    let bytes = crate::cell::test_image("dynamic-files");
+    let files = rhizo_fs::Fs::decode(bytes).expect("xtask packs the dynamic hello");
+    let before = memory_balance();
+    let mut host = Host::new();
+    let argv: [&[u8]; 2] = [b"asker", b"programs"];
+    let image = crate::cell::test_image("asker");
+    let asker = host
+        .spawn_with_files(image, &argv, files, true, false)
+        .expect("spawn asker");
+    let quota = Quota {
+        memory: 24 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, quota, 8));
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    let free = memory::free_bytes();
+    let base = host.charged_frames(asker).expect("live");
+    // Whenever it is looked at, until the last child ended.
+    let small = |h: &Host| h.output(asker).is_some_and(|o| o.ends_with(b"small 12\n"));
+    let mut most = 0;
+    loop {
+        let live: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+        if live == [asker] && small(&host) {
+            break;
+        }
+        let counted: u64 = live.iter().filter_map(|&id| host.charged_frames(id)).sum();
+        let counted = counted.saturating_sub(base) * FRAME_SIZE;
+        let took = free.saturating_sub(memory::free_bytes());
+        assert!(
+            took <= counted + SLACK,
+            "the kernel lost {took} bytes, the cells count {counted}"
+        );
+        most = most.max(counted);
+        assert!(host.finished(asker).is_none(), "{:?}", ended(&host, asker));
+        host.step();
+    }
+    assert!(most > 2 * SLACK, "the children ran: {most} bytes");
+    let out = alloc::string::String::from_utf8_lossy(host.output(asker).expect("live"));
+    assert_eq!(out.matches("program 0\n").count(), 4, "{out}");
+    assert!(host.kill(asker));
+    host.run(|h| h.finished(asker).is_some());
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and

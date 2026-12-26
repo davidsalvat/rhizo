@@ -52,32 +52,27 @@ fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// A page's name knows whether anything still holds its block, and holds
-/// none itself: once the files dropped it, nothing has those bytes. The key
-/// stays taken: the file's new block has another.
+/// A page's name keeps its key taken without holding its bytes: whatever
+/// the files write next, no block of theirs has that key.
 #[test]
-fn a_page_knows_whether_its_block_is_held_elsewhere() {
+fn a_page_name_keeps_the_key_taken() {
     let mut fs = Fs::new();
     fs.put_file(b"/f", &[1u8; 100]).unwrap();
     let (ino, _) = fs.file_at(b"/f").unwrap();
     let page = fs.page(ino, 0).unwrap();
-    let (key, name) = (page.key(), page.name().unwrap());
+    let (key, _name) = (page.key(), page.name().unwrap());
     drop(page);
-    assert!(name.is_held(), "the file holds it");
     let fork = fs.clone();
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     fs.write(fd, b"!", Some(0)).unwrap();
-    assert!(name.is_held(), "the fork still holds it");
     drop(fork);
-    assert!(!name.is_held(), "written over in the only file");
     assert_ne!(fs.page(ino, 0).unwrap().key(), key);
     // Changed by the only file that holds it, with only the name left.
-    let (key, name) = {
+    let (key, _name) = {
         let page = fs.page(ino, 0).unwrap();
         (page.key(), page.name().unwrap())
     };
     fs.write(fd, b"?", Some(0)).unwrap();
-    assert!(!name.is_held(), "nothing kept the old bytes");
     let page = fs.page(ino, 0).unwrap();
     assert_ne!(page.key(), key, "other bytes, another key");
     assert_eq!(page.bytes()[..2], [b'?', 1]);

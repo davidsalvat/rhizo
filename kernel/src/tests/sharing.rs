@@ -1,10 +1,9 @@
 //! Content sharing bounded by the domain (design D21 of
-//! `add-cell-hierarchy`): file pages kept per domain, public objects, what
+//! `add-cell-hierarchy`): file pages, public objects, what
 //! copies share, and cells leaving their domain.
 
 use super::*;
-use crate::cell::{Refused, kept_pages_of, test_image};
-use rhizo_abi::PUBLIC;
+use crate::cell::{Refused, kept_pages, test_image};
 use rhizo_cap::{Actor, HOST, Limits, Spec};
 use rhizo_cell::MMAP_BASE;
 use rhizo_cell::quota::Quota;
@@ -13,7 +12,6 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(same_file_in_two_domains),
     ktest_case!(public_library_always_hits),
-    ktest_case!(file_pages_kept_per_domain),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(promotion_unshares),
@@ -75,9 +73,11 @@ fn until_asleep_with(host: &mut Host, id: u32, out: &[u8]) {
     }
 }
 
-/// Spec `cell-hierarchy`, "Same file in two domains": cells of two domains
-/// map the same page of a private file both were given; each domain gets
-/// its own frame, and the first domain's second map shares its first.
+/// Spec `cell-hierarchy`, "Same file in two domains", and `isolation`,
+/// "Limited after it mapped": cells of two domains map the same page of a
+/// private file both were given, one of them twice; each mapping has a
+/// frame of its own, counted for the cell that made it, also once a limit
+/// comes later.
 fn same_file_in_two_domains() {
     let mut files = rhizo_fs::Fs::new();
     files.put_file(b"/data", &[7u8; 4096]).expect("file");
@@ -86,19 +86,23 @@ fn same_file_in_two_domains() {
         mapper(&mut host, &files, "/data", "1"),
         mapper(&mut host, &files, "/data", "1"),
     );
-    let (da, db) = (host.domain(a).expect("a"), host.domain(b).expect("b"));
-    assert_ne!(da, db, "two roots, two domains");
+    assert_ne!(host.domain(a), host.domain(b), "two roots, two domains");
+    let kept = kept_pages();
     let (at_a, at_b) = (mapped_at(&mut host, a, 1), mapped_at(&mut host, b, 1));
-    let first = host.frame_of(a, at_a).expect("mapped");
-    assert_ne!(host.frame_of(b, at_b), Some(first), "one frame per domain");
-    assert_eq!((kept_pages_of(da), kept_pages_of(db)), (1, 1));
+    let one = host.charged_frames(a).expect("live");
     let again = map_again(&mut host, a, 2);
-    assert_eq!(
-        host.frame_of(a, again),
-        Some(first),
-        "the domain's own frame"
-    );
-    assert_eq!(kept_pages_of(da), 1, "nothing filled again");
+    assert_eq!(host.charged_frames(a), Some(one + 1), "counted");
+    let mut frames = [(a, at_a), (a, again), (b, at_b)].map(|(id, at)| host.frame_of(id, at));
+    assert!(frames.iter().all(Option::is_some));
+    frames.sort_unstable();
+    assert!(frames.windows(2).all(|f| f[0] != f[1]), "{frames:?}");
+    assert_eq!(kept_pages(), kept, "nothing kept for a domain");
+    let limits = Quota {
+        memory: 8 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(a, limits, 0));
+    assert_eq!(host.charged_frames(a), Some(one + 1), "under the limit too");
     assert!(host.kill(a) && host.kill(b));
 }
 
@@ -107,23 +111,18 @@ fn same_file_in_two_domains() {
 /// cells of two domains map one of them on one frame, and a map after the
 /// other cell ended is a hit too: nothing is ever filled for a domain. A
 /// whole run of a dynamically linked program (its executable, `ld.so` and
-/// the libraries `ld.so` maps) fills no page for its domain either, but
-/// for its files that are not executables (`ld.so`'s cache). Only the sets
-/// the host ships are published.
+/// the libraries `ld.so` maps) fills none either. Only the sets the host
+/// ships are published.
 fn public_library_always_hits() {
     let files = crate::cell::dynamic_files().expect("xtask packs the dynamic hello");
     let &(path, ..) = expected::DYNAMIC.first().expect("a dynamic program");
-    let public = kept_pages_of(PUBLIC);
+    let public = kept_pages();
     assert!(public > 0, "loaded when published");
     // A test fixture the host does not ship pins nothing: the distribution's
     // programs pinned 16 MiB, which made cells in parallel run out of memory
     // in a VM of 128 MiB.
     let _ = crate::cell::distro_files();
-    assert_eq!(
-        kept_pages_of(PUBLIC),
-        public,
-        "the fixture is not published"
-    );
+    assert_eq!(kept_pages(), public, "the fixture is not published");
     let mut host = Host::new();
     let (a, b) = (
         mapper(&mut host, &files, path, "1"),
@@ -135,48 +134,12 @@ fn public_library_always_hits() {
     assert!(host.kill(a));
     let again = map_again(&mut host, b, 2);
     assert_eq!(host.frame_of(b, again), Some(frame));
-    let domains = [a, b].map(|c| host.domain(c).unwrap_or(c));
-    assert_eq!(domains.map(kept_pages_of), [0, 0], "no page of a domain");
-    assert_eq!(kept_pages_of(PUBLIC), public, "every map a hit");
+    assert_eq!(kept_pages(), public, "every map a hit");
     assert!(host.kill(b));
     let run = super::dynamic::spawn_dynamic(&mut host, &files, path, &["hello"]);
     host.run(|_| false);
     assert_eq!(ended(&host, run).0, Ending::Exit(0));
-    let filled = kept_pages_of(run);
-    assert!(
-        filled <= 2,
-        "{filled} pages filled for the program's domain"
-    );
-    assert_eq!(kept_pages_of(PUBLIC), public, "every map a hit");
-}
-
-/// Spec `isolation`, "Flushing another domain" (item 9 of design D12):
-/// once a cell has filled its domain's part of the page cache, a cell of
-/// another domain still gets its page kept, and its maps of it stay hits
-/// on one frame while the first keeps mapping more than it may keep.
-fn file_pages_kept_per_domain() {
-    crate::cell::limit_kept_pages(Some(4));
-    let mut files = rhizo_fs::Fs::new();
-    files.put_file(b"/big", &[1u8; 16 * 4096]).expect("file");
-    files.put_file(b"/lib", &[2u8; 4096]).expect("file");
-    let mut host = Host::new();
-    let flood = mapper(&mut host, &files, "/big", "16");
-    mapped_at(&mut host, flood, 1);
-    let full = host.domain(flood).expect("flood");
-    assert_eq!(kept_pages_of(full), 4, "its domain's limit");
-    let user = mapper(&mut host, &files, "/lib", "1");
-    let at = mapped_at(&mut host, user, 1);
-    let frame = host.frame_of(user, at).expect("mapped");
-    let own = host.domain(user).expect("user");
-    assert_eq!(kept_pages_of(own), 1, "kept, the other domain full");
-    for round in 2..6 {
-        map_again(&mut host, flood, round);
-        let at = map_again(&mut host, user, round);
-        assert_eq!(host.frame_of(user, at), Some(frame), "round {round}: a hit");
-    }
-    assert_eq!((kept_pages_of(full), kept_pages_of(own)), (4, 1));
-    assert!(host.kill(flood) && host.kill(user));
-    crate::cell::limit_kept_pages(None);
+    assert_eq!(kept_pages(), public, "every map a hit");
 }
 
 /// A `scoped write MIB` cell frozen into a template once it wrote its
