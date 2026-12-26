@@ -87,6 +87,7 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         }
     }
 
+    #[inline(always)]
     fn discard(&mut self, addr: u64, len: u64) {
         if let Some(lazy) = self.0.lazy.as_mut() {
             lazy.unmapped(self.2, addr, len);

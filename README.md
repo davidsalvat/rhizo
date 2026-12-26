@@ -301,6 +301,27 @@ Inside the chat, `/fork 2` clones the conversation, `/switch N` moves between
 branches and `/suspend` saves the branch for later (`rhizo chat N` picks it up
 again). Everything else (the scripted agent, `rhizo run`, `fork`, `freeze`,
 `save`, `load`, other VMMs, llama.cpp) is in [`docs/demo.md`](docs/demo.md).
+
+A cell can serve a page to your browser, though it cannot connect anywhere
+itself:
+
+```bash
+rhizo run python --detach --publish 8080:8000 -- -c '
+import socket
+server = socket.create_server(("", 8000))
+while True:
+    client, _ = server.accept()
+    client.recv(65536)
+    client.sendall(b"HTTP/1.0 200 OK\r\n\r\nHello from a cell\n")
+    client.close()'
+# then open http://127.0.0.2:8080
+```
+
+The port is open to every program and web page on your machine, and what the
+cell answers leaves it whatever its egress policy. It needs KVM and
+`/dev/vhost-vsock` (or Firecracker or Cloud Hypervisor); `rhizo run --help`
+says more, also for a browser on Windows.
+
 Without a model, `cargo xtask test` boots the kernel and runs every test cell
 ([building and testing](docs/overview.md#building-and-testing)).
 

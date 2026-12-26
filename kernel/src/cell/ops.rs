@@ -16,6 +16,14 @@ impl Host {
         })
     }
 
+    /// Whether live cell `id` stopped in the middle of a call (design D2 of
+    /// `bound-long-calls`), for the test that wants it to.
+    #[cfg(feature = "ktest")]
+    pub fn in_a_cut_call(&mut self, id: u32) -> bool {
+        let cut = |t: &rhizo_cell::threads::Thread| t.done & rhizo_cell::threads::Thread::CUT != 0;
+        self.with_live(id, |live| live.cell.threads.iter().any(cut)) == Some(true)
+    }
+
     /// What live cell `id` has printed so far (when captured).
     #[cfg_attr(
         not(feature = "ktest"),
@@ -276,6 +284,28 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn counted_frames(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| live.frames.counted())
+    }
+
+    /// Whether a cell ended on another CPU and the host has not looked yet.
+    #[cfg(feature = "ktest")]
+    pub fn end_waits(&self) -> bool {
+        self.shared.with(|s| !s.ended.is_empty())
+    }
+
+    /// Whether, in a run's stop condition, a cell sleeps, another CPU idles
+    /// and only the boot CPU's timer (`own_timer`), or none, covers its
+    /// deadline.
+    #[cfg(feature = "ktest")]
+    pub fn boot_leaves_sleeper(&self, own_timer: bool) -> bool {
+        self.others
+            && self.shared.with(|s| {
+                s.sched.next_wake().is_some()
+                    && s.idle & !1 != 0
+                    && match s.timer.armed() {
+                        Some((cpu, _)) => own_timer && cpu == 0,
+                        None => !own_timer,
+                    }
+            })
     }
 
     /// Ends live cell `id` if it exists; returns whether it did.

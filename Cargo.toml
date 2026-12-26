@@ -50,6 +50,12 @@ opt-level = 3
 [profile.dev.package.rhizo-snapshot]
 opt-level = 3
 
+# The host decodes every byte that comes from a control kernel. Unoptimized,
+# `xtask` took 16 MiB in 0.8 s, less than a published port carries: the
+# benchmarks of ports would have measured `xtask` (`publish-ports` 3.1).
+[profile.dev.package.rhizo-control]
+opt-level = 3
+
 # Debug kernels run on a 64 KiB stack per CPU, like release ones; without
 # optimization their frames are several times larger (a control kernel
 # used all but 8 bytes of its stack on AArch64). The `control` test step

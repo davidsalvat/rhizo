@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    fn pt(&self) -> PageTable<Aarch64> {
+    pub(crate) fn pt(&self) -> PageTable<Aarch64> {
         PageTable::from_root(self.cell.root)
     }
 
@@ -1152,6 +1152,44 @@ fn name(w: &mut World, path: &str) -> u64 {
     bytes.push(0);
     w.poke(DATA + 0x800, &bytes);
     DATA + 0x800
+}
+
+/// `close_range` closes a range, or marks it close-on-exec, however far it
+/// reaches past what is open, and changes nothing with arguments Linux
+/// refuses.
+#[test]
+fn close_range_closes_or_marks_a_range() {
+    const CLOSE_RANGE: u64 = 436;
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let mut w = World::new(arch);
+        for _ in 3..20 {
+            w.fs.dup(1, 0, false, false).unwrap();
+        }
+        let open =
+            |w: &World| -> Vec<u32> { (0..2000).filter(|&f| w.fs.kind(f).is_ok()).collect() };
+        let all: Vec<u32> = (0..20).collect();
+        for refused in [[9, 8, 0], [3, 5, 1], [3, 5, 8]] {
+            assert_eq!(w.call(CLOSE_RANGE, &refused).0, -EINVAL);
+        }
+        // Past what is open, and past what can be.
+        assert_eq!(w.call(CLOSE_RANGE, &[20, u32::MAX.into(), 0]).0, 0);
+        assert_eq!(
+            w.call(CLOSE_RANGE, &[u32::MAX.into(), u32::MAX.into(), 0])
+                .0,
+            0
+        );
+        assert_eq!(open(&w), all);
+        // The kernel takes the low halves only.
+        assert_eq!(w.call(CLOSE_RANGE, &[1 << 32 | 5, 1 << 32 | 6, 4]).0, 0);
+        let marked: Vec<u32> = (0..20)
+            .filter(|&f| w.fs.cloexec(f, None).unwrap())
+            .collect();
+        assert_eq!((marked, open(&w)), (vec![5, 6], all));
+        assert_eq!(w.call(CLOSE_RANGE, &[4, 9, 2]).0, 0);
+        assert_eq!(w.call(CLOSE_RANGE, &[12, u32::MAX.into(), 0]).0, 0);
+        assert_eq!(open(&w), [0, 1, 2, 3, 10, 11]);
+        assert_eq!(w.fs.dup(1, 0, false, false), Ok(4), "the lowest free");
+    }
 }
 
 #[test]

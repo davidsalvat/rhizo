@@ -197,6 +197,7 @@ impl Net {
             CapError::Pipe => Error::Pipe,
             CapError::TooBig => Error::MsgSize,
             CapError::TooManyRefs => Error::TooManyRefs,
+            CapError::NoMemory => Error::NoMemory,
             _ => Error::Invalid,
         })?;
         self.touch_end(end ^ 1);
