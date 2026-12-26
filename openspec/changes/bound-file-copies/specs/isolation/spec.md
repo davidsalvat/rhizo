@@ -81,3 +81,17 @@ however often the cells fork.
 #### Scenario: The source changes first
 - **WHEN** a cell forks, changes a directory, and its copy then changes the same directory
 - **THEN** the names of the directory are counted for both
+
+### Requirement: Views end without memory
+Taking a view from a cell SHALL succeed whether or not there is memory for
+it. A cell or template that shares its files' tables with a copy, and for
+which there is no memory for tables of its own, SHALL end, and the audit log
+SHALL say why. The kernel's reserve SHALL NOT be spent on it.
+
+#### Scenario: A view revoked with little memory left
+- **WHEN** the grant of a cell with thousands of names on a view is revoked, and so those of its 200 copies, with memory left for the tables of some
+- **THEN** the revocation succeeds, the others end with a record that memory lacked, and those that go on read the mount point as empty and have their own files
+
+#### Scenario: A template loses a view with no memory left
+- **WHEN** the same happens to a template that shares its files with a copy
+- **THEN** the template is dropped with a record, and a cell asked of it is refused

@@ -70,11 +70,18 @@ struct View {
 struct Views {
     last: u32,
     live: Vec<View>,
+    /// Cells and templates to end: each lost a view without the memory for
+    /// tables of its own (design D3 of `bound-file-copies`).
+    to_end: Vec<u32>,
+    /// Whether [`Host::end_without_tables`] ends them already.
+    ending: bool,
 }
 
 static VIEWS: Global<Views> = Global::new(Views {
     last: 0,
     live: Vec::new(),
+    to_end: Vec::new(),
+    ending: false,
 });
 
 /// The volume of live view `v`, while grants hold it.
@@ -358,6 +365,68 @@ impl Host {
         for (v, owner) in ended {
             self.end_view(v, owner);
         }
+        self.end_without_tables();
+    }
+
+    /// Runs `op`, which takes a view from its files, on live cell or template
+    /// `holder`, with the memory for the tables it copies if others share
+    /// them (`cost`): kept images are dropped if that is what it takes, and
+    /// without it `holder` is to end, its files as they were. `None` then,
+    /// and if it is neither.
+    fn take_view<R>(
+        &mut self,
+        holder: u32,
+        cost: impl Fn(&Fs) -> u64,
+        mut op: impl FnMut(&mut Fs) -> R,
+    ) -> Option<R> {
+        let mut take = |held: bool, fs: &mut Fs| match cost(fs) {
+            bytes if bytes > 0 && !held => Err(bytes),
+            _ => Ok(op(fs)),
+        };
+        let mut on_files = |host: &mut Self, held| {
+            if let Some(done) = host.with_live(holder, |l| take(held, &mut l.fs)) {
+                return Some(done);
+            }
+            let template = host.templates.iter_mut().find(|t| t.0.id == holder)?;
+            Some(take(held, &mut template.1))
+        };
+        let bytes = match on_files(self, false)? {
+            Ok(done) => return Some(done),
+            Err(bytes) => bytes,
+        };
+        if !image::set_aside(bytes, 0, 0) {
+            VIEWS.with(|t| t.to_end.push(holder));
+            return None;
+        }
+        let done = on_files(self, true);
+        memory::release_aside();
+        done?.ok()
+    }
+
+    /// Ends the cells and templates that lost a view without the memory for
+    /// tables of their own. An end may take views from others: those end
+    /// here too, one after the other.
+    fn end_without_tables(&mut self) {
+        let first = VIEWS.with(|t| {
+            let first = !t.ending && !t.to_end.is_empty();
+            t.ending |= first;
+            first
+        });
+        if !first {
+            return;
+        }
+        let next = || {
+            VIEWS.with(|t| {
+                let id = t.to_end.pop();
+                t.ending = id.is_some();
+                id
+            })
+        };
+        while let Some(id) = next() {
+            let detail = b"no memory for files of its own as it lost a view";
+            crate::audit::caused(crate::audit::Kind::Ended, id, 0, detail);
+            self.end_node(id);
+        }
     }
 
     /// Live cell or template `holder`, an owner of `volume` with no grant on
@@ -370,27 +439,26 @@ impl Host {
         volume: &Volume,
         last: &mut Option<(Fs, Fs)>,
     ) -> Option<rhizo_fs::Parked> {
-        let mut own = |fs: &mut Fs| fs.keep_own(volume, last).ok();
-        if let Some(open) = self.with_live(holder, |l| own(&mut l.fs)) {
-            return open;
-        }
-        let mut templates = self.templates.iter_mut();
-        own(&mut templates.find(|t| t.0.id == holder)?.1)
+        let last = core::cell::RefCell::new(last);
+        let cost = |fs: &Fs| match &**last.borrow() {
+            Some((before, _)) if fs.shares_with(before) => 0,
+            _ => fs.own_cost().0,
+        };
+        self.take_view(holder, cost, |fs| {
+            fs.keep_own(volume, &mut last.borrow_mut()).ok()
+        })?
     }
 
     /// Live cell or template `holder` loses its mount of `volume`; calls of its threads
     /// that wait for the volume's disk end, or are made again.
     fn unmount(&mut self, holder: u32, volume: &Volume) {
-        let woken = self.with_live(holder, |l| {
-            l.fs.unmount_live(volume).is_ok() && l.disk_answered()
-        });
+        let cost = |fs: &Fs| fs.own_cost().0;
+        let gone = self.take_view(holder, cost, |fs| fs.unmount_live(volume).is_ok());
+        let woken = self.with_live(holder, |l| gone == Some(true) && l.disk_answered());
         if woken.is_none() {
-            volumes::take_answered(holder); // it ended, or is suspended
+            // It ended, is suspended, or is a template.
+            volumes::take_answered(holder);
             volumes::close_parked(holder, volume);
-            // Or is a template, whose copies start from its files.
-            if let Some((_, fs, _)) = self.templates.iter_mut().find(|t| t.0.id == holder) {
-                let _ = fs.unmount_live(volume);
-            }
         }
         if woken == Some(true) {
             self.rouse(holder);

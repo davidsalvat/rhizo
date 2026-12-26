@@ -19,6 +19,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_without_a_view_keep_their_limits),
     ktest_case!(a_child_without_views_shares_its_files),
     ktest_case!(copies_past_the_grants_share_the_files),
+    ktest_case!(a_view_is_taken_from_cells_without_memory),
+    ktest_case!(a_view_is_taken_from_a_template_without_memory),
     ktest_case!(copies_of_an_owner_keep_their_own),
     ktest_case!(a_lost_view_is_copied_within_memory),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
@@ -512,6 +514,79 @@ fn copies_past_the_grants_share_the_files() {
     drop(ids);
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Hostile (spec `isolation`, "Views end without memory"): a cell with
+/// thousands of names that receives a view, and 200 copies of it, lose the
+/// view with memory left for the tables of some. The others end, and nobody
+/// has anything of the view.
+fn a_view_is_taken_from_cells_without_memory() {
+    const COPIES: usize = 200;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let (owner, _, g, ids) = many_names_and_a_view(&mut host, COPIES);
+    crate::audit::forget();
+    let revoked = super::collusion::with_spare(2 << 20, || host.revoke(Actor::Host, g));
+    assert_eq!(revoked, Ok(()));
+    let (ended, live): (Vec<u32>, Vec<u32>) =
+        ids.iter().partition(|&&c| host.finished(c).is_some());
+    let n = ended.len();
+    assert!((1..COPIES).contains(&n), "{n} of {COPIES} ended");
+    assert_eq!(without_memory(), n);
+    for &c in &live {
+        assert!(host.held(c).is_empty(), "no grant");
+        assert_eq!(read(&mut host, c, "/w/a"), Err(rhizo_fs::Error::NotFound));
+        assert!(read(&mut host, c, "/names/7").is_ok(), "its own files");
+    }
+    assert_eq!(read(&mut host, owner, "/work/a"), Ok(b"A".to_vec()));
+    drop((ids, ended, live));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Hostile (spec `isolation`, "Views end without memory"): the same of a
+/// template and its copy, with no memory left. Both go, and no cell starts
+/// from the template any more.
+fn a_view_is_taken_from_a_template_without_memory() {
+    let mut host = Host::new();
+    let (owner, holder, g, ids) = many_names_and_a_view(&mut host, 1);
+    assert!(host.freeze(holder));
+    crate::cell::drop_images();
+    crate::audit::forget();
+    let revoked = super::collusion::with_spare(0, || host.revoke(Actor::Host, g));
+    assert_eq!(revoked, Ok(()));
+    assert_eq!(without_memory(), 2);
+    assert!(host.finished(ids[0]).is_some());
+    assert!(host.tree().get(holder).is_none(), "the template");
+    assert!(host.spawn_from_template(holder, true, false).is_none());
+    assert_eq!(read(&mut host, owner, "/work/a"), Ok(b"A".to_vec()));
+}
+
+/// A cell with a live view, and another with 4,000 names of its own that
+/// receives it at `/w`, forked `copies` times; returns the owner, the
+/// receiver, its grant, and the copies.
+fn many_names_and_a_view(host: &mut Host, copies: usize) -> (u32, u32, u32, Vec<u32>) {
+    let [owner, holder] = [(); 2].map(|()| spawn(host, "idle", &[]));
+    for id in [owner, holder] {
+        until_printed(host, id, "idle\n");
+    }
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    for i in 0..4000 {
+        assert!(host.write_file(holder, alloc::format!("/names/{i}").as_bytes(), b""));
+    }
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    let g = host
+        .grant_view(v, holder, b"/w", true, b"work")
+        .expect("granted");
+    let ids = host.fork(holder, copies).expect("forked");
+    (owner, holder, g, ids)
+}
+
+/// How many cells the audit records say ended for lack of memory.
+fn without_memory() -> usize {
+    core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.detail.starts_with(b"no memory"))
+        .count()
 }
 
 /// Design D11 of `add-cell-hierarchy`, "as built": copies of a view's owner

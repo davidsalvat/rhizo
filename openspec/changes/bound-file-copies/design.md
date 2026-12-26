@@ -204,8 +204,20 @@ its source has removed them.
 - **Not asked for:** cells whose own files no copy ever shared change a view
   in memory without asking. If its tree is shared because an owner lost it,
   the first change copies it: once for each view so lost.
-- **A view taken from a cell** (its grant revoked) changes the cell's own
-  tables, which a copy may share. Task 2.7.
+- **A view taken from a cell** (its grant revoked, or the view's owner ended)
+  changes the cell's own tables, which a copy may share. The memory for them,
+  and no estimate above it, is asked for as for a cell's own: executables and
+  file pages kept for later go first. Without it the revocation still
+  succeeds and nothing of the view is left: the cell ends. A template is
+  dropped, and a cell asked of it later is refused as of one that is not
+  there. The audit log says of each that it ended for lack of memory; to
+  others it reads as killed, as `State` in the control protocol has no word
+  for it. An end can take views from more cells: they end one after the
+  other, not nested.
+- **What that lets a cell do.** A cell that fills memory can end others as
+  they lose a view: only cells and templates that share their tables with a
+  copy, at that moment, with less than 66 KB left once what is kept is
+  dropped. Memory limits, which are set aside, bound what it can fill.
 
 ## D4. Cheaper copies
 

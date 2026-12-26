@@ -1486,7 +1486,7 @@ impl Host {
 
     /// Ends cell `id` alone, wherever it is (its children are ended first
     /// by [`kill_tree`](Self::kill_tree)).
-    fn end_node(&mut self, id: u32) {
+    pub(super) fn end_node(&mut self, id: u32) {
         if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
             self.end_suspended(at);
             self.finished.push(Finished {
