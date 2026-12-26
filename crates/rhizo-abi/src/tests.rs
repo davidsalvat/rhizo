@@ -739,7 +739,9 @@ fn mmap_goes_on_after_a_fixed_mapping_across_its_first_address() {
 /// mappings): map it whole read-only, map its data over part of it with
 /// `MAP_FIXED`, its `.bss` anonymously, and make the gap inaccessible.
 /// The pages of a published file are shared by every mapping of the same
-/// bytes; writes stay private.
+/// bytes; writes stay private. A page is told to be of a file while the
+/// file's page or the cell's copy of it is there, and no longer once
+/// anonymous memory takes its place.
 #[test]
 fn files_map_privately_and_share_published_pages() {
     let mut w = World::new(Arch::Aarch64);
@@ -767,7 +769,9 @@ fn files_map_privately_and_share_published_pages() {
     assert_eq!(w.peek(base + 4096, 2), b"BB");
     assert_eq!(w.peek(base + 8192 + 98, 4), b"CC\0\0", "zero past the end");
     let phys = |w: &World, at| w.pt().translate(&w.mem, at).unwrap();
+    let of_file = |w: &World, at| phys(w, at).flags.contains(PageFlags::FILE);
     assert!(!phys(&w, base).flags.is_writable());
+    assert!(of_file(&w, base) && of_file(&w, base + 8192));
 
     // A second mapping of the same file (another cell loading it) shares.
     let again = w.call(MMAP, &[0, 4096, 5, private, fd, 4096]).0 as u64;
@@ -781,11 +785,13 @@ fn files_map_privately_and_share_published_pages() {
     let t = phys(&w, base + 4096);
     assert_eq!(t.phys, phys(&w, again).phys);
     assert!(t.flags.contains(PageFlags::COPY_ON_WRITE));
+    assert!(of_file(&w, base + 4096));
     assert_eq!(
         w.pt()
             .resolve_write(&mut w.mem, &mut w.frames, &mut w.tlb, base + 4096),
         Ok(true)
     );
+    assert!(of_file(&w, base + 4096), "the cell's own copy");
     w.poke(base + 4096, b"mine");
     assert_eq!(w.peek(again, 4), b"BBBB", "the file's page is unchanged");
     // `.bss` over the last page, and an inaccessible gap.
@@ -802,6 +808,9 @@ fn files_map_privately_and_share_published_pages() {
     );
     assert_eq!(bss.0 as u64, base + 8192);
     assert_eq!(w.peek(base + 8192, 2), b"\0\0");
+    assert!(!of_file(&w, base + 8192));
+    assert_eq!(w.call(MPROTECT, &[base + 4096, 4096, 1]).0, 0);
+    assert!(of_file(&w, base + 4096), "other permissions");
     assert_eq!(w.call(MPROTECT, &[base, 4096, 0]).0, 0);
     assert!(w.pt().translate(&w.mem, base).is_none(), "nothing kept");
     assert_eq!(w.call(MPROTECT, &[base, 4096, 3]).0, 0, "reserved");
@@ -2560,6 +2569,11 @@ fn wx_memory_comes_on_first_touch() {
     };
     let fd = u64::from(w.fs.open(None, b"/f", read, 0).unwrap());
     assert_eq!(w.call(MMAP, &[0, 4096, 7, MAP_PRIVATE, fd, 0]).0, -EACCES);
+    // Made so afterwards, its pages are still told to be of a file.
+    let at = w.call(MMAP, &[0, 4096, 3, MAP_PRIVATE, fd, 0]).0 as u64;
+    assert_eq!(w.call(MPROTECT, &[at, 4096, 7]).0, 0);
+    let flags = w.pt().translate(&w.mem, at).unwrap().flags;
+    assert!(flags.contains(PageFlags::WRITE_OR_EXEC | PageFlags::FILE));
 }
 
 /// At most 64 write-or-execute ranges (spec `linux-abi`): the call that

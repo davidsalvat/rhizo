@@ -388,7 +388,9 @@ impl<'a> Image<'a> {
                 // Bytes of the file that fall in this page.
                 let lo = page.max(s.vaddr);
                 let hi = (page + size.bytes()).min(s.vaddr + s.file_size);
+                let mut flags = s.flags;
                 if hi > lo {
+                    flags = flags | PageFlags::FILE;
                     let from = (s.file_offset + (lo - s.vaddr)) as usize;
                     write_bytes(
                         mem,
@@ -396,7 +398,7 @@ impl<'a> Image<'a> {
                         &self.data[from..from + (hi - lo) as usize],
                     );
                 }
-                if let Err(e) = pt.map(mem, &mut || frames.alloc(), page, frame, size, s.flags) {
+                if let Err(e) = pt.map(mem, &mut || frames.alloc(), page, frame, size, flags) {
                     frames.free(frame, size);
                     return Err(match e {
                         MapError::OutOfFrames => ElfError::OutOfMemory,
@@ -500,7 +502,7 @@ impl<'a> Image<'a> {
                 frames,
                 at,
                 to - at,
-                s.flags,
+                s.flags | PageFlags::FILE,
                 &mut |i, mem, frames| page(index + i, mem, frames),
             )
             .map_err(error)?;
@@ -528,7 +530,7 @@ impl<'a> Image<'a> {
                 frames,
                 at,
                 FRAME_SIZE,
-                s.flags,
+                s.flags | PageFlags::FILE,
                 &mut |_, _, _| left.take(),
             ) {
                 if let Some(copy) = left {
@@ -986,7 +988,8 @@ pub(crate) mod tests {
 
     /// Whole 2 MiB-aligned pieces of a segment get 2 MiB pages, the rest
     /// 4 KiB pages, with the file's bytes where they belong in both; with no
-    /// 2 MiB frame free, 4 KiB pages only.
+    /// 2 MiB frame free, 4 KiB pages only. A page with bytes of the file is
+    /// told to be of a file; one of `.bss` alone is not.
     #[test]
     fn whole_2mib_pieces_of_a_segment_get_2mib_pages() {
         let text: Vec<u8> = (0..0x1100u32).map(|i| (i % 251) as u8).collect();
@@ -1010,6 +1013,10 @@ pub(crate) mod tests {
                     PageSize::Small
                 };
                 assert_eq!(t.size, expected, "{at:#x}");
+                // The file's bytes end at 0x40_0100.
+                let last = if large { 0x5f_ffff } else { 0x40_0fff };
+                let file = t.flags.contains(PageFlags::FILE);
+                assert_eq!(file, at <= last, "{at:#x}");
                 let mut byte = [0u8];
                 mem.read_bytes(t.phys, &mut byte);
                 let i = (at - 0x3f_f000) as usize;

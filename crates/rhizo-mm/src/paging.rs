@@ -17,7 +17,7 @@ use rhizo_hal::{PhysicalMemory, Tlb};
 /// Architecture-neutral permissions and memory type of a mapping.
 /// Every mapping is readable; flags add or remove rights from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageFlags(u8);
+pub struct PageFlags(u16);
 
 impl PageFlags {
     /// Writes allowed.
@@ -48,6 +48,11 @@ impl PageFlags {
     /// [`EntryFormat::leaf`] sets, read back with [`EntryFormat::is_kept`].
     /// Unlike `CLEAN`, a write to such a page is still refused.
     pub const KEPT: Self = Self(1 << 7);
+    /// Of a private mapping of a file, written since or not (change
+    /// `add-bun-workload`, design D7): anonymous memory has none. A software
+    /// bit of the entry, which every copy, split and change of permissions
+    /// of the page keeps.
+    pub const FILE: Self = Self(1 << 8);
 
     /// Read-only, executable, kernel-only, normal memory.
     pub const fn empty() -> Self {
@@ -187,6 +192,13 @@ fn marks(flags: PageFlags, wx: u64, clean: u64, kept: u64) -> u64 {
     e
 }
 
+/// `bit` of an entry if `flags` have [`PageFlags::FILE`]: without a branch,
+/// since every page mapped comes through here.
+#[inline(always)]
+fn file_bit(flags: PageFlags, bit: u64) -> u64 {
+    u64::from(flags.contains(PageFlags::FILE)) * bit
+}
+
 /// The bits of an x86_64 leaf for its device flag and marks.
 #[cold]
 #[inline(never)]
@@ -220,7 +232,25 @@ mod x86 {
     /// `smaller-diffs`). Bits 52 to 58 of a table entry above a last-level
     /// table count copies (`cow-small-pages`), never of a leaf.
     pub const KEPT: u64 = 1 << 52;
+    /// Ignored by the hardware in a leaf (Intel SDM volume 3A, 4.5: bits 58
+    /// to 52): the page is of a file.
+    pub const FILE: u64 = 1 << 53;
     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    const _: () = assert!(
+        FILE & (PRESENT
+            | WRITABLE
+            | USER
+            | WRITE_THROUGH
+            | CACHE_DISABLE
+            | HUGE
+            | NO_EXECUTE
+            | COW
+            | WX
+            | CLEAN
+            | KEPT
+            | ADDR)
+            == 0
+    );
 }
 
 impl EntryFormat for X86_64 {
@@ -237,7 +267,8 @@ impl EntryFormat for X86_64 {
         const _: () = assert!(x86::WRITABLE == 1 << 1 && x86::USER == 1 << 2);
         const _: () = assert!(x86::NO_EXECUTE == 1 << 63 && PageFlags::NO_EXECUTE.0 == 1 << 2);
         let f = u64::from(flags.0);
-        let mut e = phys | x86::PRESENT | (f & 3) << 1 | (f >> 2 & 1) << 63;
+        let mut e =
+            phys | x86::PRESENT | (f & 3) << 1 | (f >> 2 & 1) << 63 | file_bit(flags, x86::FILE);
         if size != PageSize::Small {
             e |= x86::HUGE;
         }
@@ -278,6 +309,9 @@ impl EntryFormat for X86_64 {
         }
         if entry & x86::WX != 0 {
             f = f | PageFlags::WRITE_OR_EXEC;
+        }
+        if entry & x86::FILE != 0 {
+            f = f | PageFlags::FILE;
         }
         f
     }
@@ -370,9 +404,32 @@ mod a64 {
     /// Reserved for software in leaf descriptors: the kept mark (change
     /// `smaller-diffs`).
     pub const KEPT: u64 = 1 << 58;
+    /// The page is of a file. Reserved for software in a stage 1 block or
+    /// page descriptor of the Non-secure state and of the Realm EL1&0
+    /// regime, ignored in the Secure state (Arm ARM, DDI 0487 M.a.a,
+    /// D8.3.1.2, bit 63).
+    pub const FILE: u64 = 1 << 63;
     /// Table descriptors: `APTable[1]`, no writes at the levels below.
     pub const AP_TABLE_READ_ONLY: u64 = 1 << 62;
     pub const ADDR: u64 = 0x0000_ffff_ffff_f000;
+    const _: () = assert!(
+        FILE & (VALID
+            | TABLE_OR_PAGE
+            | ATTR_MASK
+            | AP_EL0
+            | AP_READ_ONLY
+            | INNER_SHAREABLE
+            | ACCESS_FLAG
+            | NOT_GLOBAL
+            | PXN
+            | UXN
+            | COW
+            | WX
+            | CLEAN
+            | KEPT
+            | ADDR)
+            == 0
+    );
 }
 
 impl EntryFormat for Aarch64 {
@@ -381,7 +438,7 @@ impl EntryFormat for Aarch64 {
     }
 
     fn leaf(phys: u64, size: PageSize, flags: PageFlags) -> u64 {
-        let mut e = phys | a64::VALID | a64::ACCESS_FLAG;
+        let mut e = phys | a64::VALID | a64::ACCESS_FLAG | file_bit(flags, a64::FILE);
         if size == PageSize::Small {
             e |= a64::TABLE_OR_PAGE; // page descriptor; blocks leave bit 1 clear
         }
@@ -450,6 +507,9 @@ impl EntryFormat for Aarch64 {
         }
         if entry & a64::WX != 0 {
             f = f | PageFlags::WRITE_OR_EXEC;
+        }
+        if entry & a64::FILE != 0 {
+            f = f | PageFlags::FILE;
         }
         f
     }
@@ -728,7 +788,8 @@ impl<F: EntryFormat> PageTable<F> {
             .ok_or(UnmapError::NotMapped(virt))?;
         let size = PageSize::from_leaf_level(level);
         let phys = F::address(entry) & !(size.bytes() - 1);
-        let plain = PageFlags(flags.0 & !PageFlags::COPY_ON_WRITE.0);
+        let file = F::flags(entry).0 & PageFlags::FILE.0;
+        let plain = PageFlags(flags.0 & !PageFlags::COPY_ON_WRITE.0 | file);
         let mut new = F::leaf(phys, size, plain);
         let cow = F::flags(entry).contains(PageFlags::COPY_ON_WRITE)
             || flags.contains(PageFlags::COPY_ON_WRITE);
@@ -1592,7 +1653,7 @@ mod tests {
     }
 
     /// Every combination of writable, user, no-execute, device and the
-    /// three marks, at each size, against the bits written out by hand:
+    /// four marks, at each size, against the bits written out by hand:
     /// `leaf` sets some of them by shifts, which would fail silently.
     #[test]
     fn every_leaf_bit_in_both_encodings() {
@@ -1605,6 +1666,7 @@ mod tests {
             F::WRITE_OR_EXEC,
             F::CLEAN,
             F::KEPT,
+            F::FILE,
         ];
         for set in 0..1u32 << named.len() {
             let has = |i: usize| set & 1 << i != 0;
@@ -1615,7 +1677,7 @@ mod tests {
                 let phys = 0x4000_0000;
                 let large = size != PageSize::Small;
                 let mut x = phys | 1;
-                for (i, bit) in [(0, 1), (1, 2), (2, 63), (4, 10), (5, 11), (6, 52)] {
+                for (i, bit) in [(0, 1), (1, 2), (2, 63), (4, 10), (5, 11), (6, 52), (7, 53)] {
                     if has(i) {
                         x |= 1 << bit;
                     }
@@ -1648,7 +1710,7 @@ mod tests {
                     (true, nx) => 1 << 6 | 1 << 11 | 1 << 53 | (nx as u64) << 54,
                     (false, nx) => 1 << 54 | (nx as u64) << 53,
                 };
-                for (i, bit) in [(4, 56), (5, 57), (6, 58)] {
+                for (i, bit) in [(4, 56), (5, 57), (6, 58), (7, 63)] {
                     if has(i) {
                         a |= 1 << bit;
                     }
@@ -1675,6 +1737,8 @@ mod tests {
             F::DEVICE | F::WRITABLE | F::NO_EXECUTE,
             F::USER | F::WRITABLE | F::NO_EXECUTE | F::WRITE_OR_EXEC,
             F::USER | F::WRITE_OR_EXEC,
+            F::USER | F::NO_EXECUTE | F::FILE,
+            F::USER | F::WRITABLE | F::NO_EXECUTE | F::FILE,
         ];
         for flags in all {
             for size in [PageSize::Small, PageSize::Large, PageSize::Huge] {

@@ -142,7 +142,7 @@ now split such a page into 512 pages of 4 KiB first, then work as before.
 
 The wipe marks still refuse part of a whole 2 MiB page.
 
-### Known limit: `MADV_DONTNEED` keeps the bytes
+## D7. A mark on the pages of a file
 
 `madvise(MADV_DONTNEED)` is ignored and answers 0, so private anonymous
 memory keeps its bytes where Linux gives zeros. They are the cell's own bytes,
@@ -150,5 +150,38 @@ never another's. Bun relies on the zeros: its allocator takes such memory for
 zeroed when the call succeeds. On Linux with every `madvise` made to do
 nothing, Bun 1.5.0 gave out new `Uint8Array`s and `Buffer.alloc`s with old
 bytes in them, then crashed, in a test that allocates and frees much. The demo
-never gives this advice and ran as usual. Until this is answered as on Linux,
-Bun in a cell is only right for programs as small as the demo.
+never gives this advice and ran as usual. The call is to be answered as on
+Linux (task 2.5); until then Bun in a cell is only right for programs as small
+as the demo.
+
+On Linux the same advice on a private *file* mapping brings back the file's
+bytes, which the kernel no longer has at hand once the cell wrote to the page.
+Zeros there would be wrong in silence, so the call must know such a page. It
+could not: a page copied on write looks like any other page of the cell.
+
+- **One bit of the entry.** The mark means "came from a file, private". It is
+  bit 53 on x86_64, ignored in a leaf (Intel SDM 3A, 4.5), and bit 63 on
+  AArch64, "reserved for software use" in a stage 1 block or page descriptor
+  in the Non-secure state and the Realm EL1&0 regime, and ignored in the
+  Secure state (Arm ARM, DDI 0487 M.a.a, D8.3.1.2). The four software bits 55
+  to 58 were taken, and 59 to 62 can have a meaning. The build fails if the
+  bit meets another in use.
+- **Set where pages are mapped**: `mmap` of a file, and the pages of an
+  executable that hold bytes of its file. Those of `.bss` alone are
+  anonymous. In a statically linked program a 2 MiB page with some of the
+  file's bytes is marked whole.
+- **Kept without work.** Forks, templates, parking and copies on write copy
+  the entry as a word. Where an entry is built again from its flags, on a
+  split or a join, the mark is one of the flags; `protect` takes it from the
+  old entry, since its callers know nothing of it. `promote` compares the
+  flags of the 512 parts, so parts that differ in the mark are not joined.
+- **Cleared by replacement.** Anonymous memory is mapped without it.
+
+A list of file ranges beside the write-or-execute ranges was the other way: it
+needs a bound, a cell past it needs an answer, and each `mmap` and `munmap`
+of a library would change it.
+
+### Known limit: resumed cells
+
+A snapshot has no place for the mark until version 24, so the pages of a cell
+resumed from one count as anonymous. Task 2.6 takes the limit away.

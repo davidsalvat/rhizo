@@ -1071,6 +1071,10 @@ mod tests {
             u64::from_le_bytes(*b"DATA\0\0\0\0")
         );
         assert_eq!(mem.read_u64(at(PIE_BASE + 0x3000).phys), 0, ".bss");
+        // The page with the data's last bytes is of the file, as on Linux.
+        let of_file = |virt| at(virt).flags.contains(PageFlags::FILE);
+        let pages = [0x1000, 0x2000, 0x3000, 0x5000].map(|page| of_file(PIE_BASE + page));
+        assert_eq!(pages, [true, true, false, true]);
         let relro = at(PIE_BASE + 0x5000);
         assert_eq!(relro.phys, cached(false, 3), "shared until written");
         assert!(relro.flags.contains(PageFlags::COPY_ON_WRITE) && !relro.flags.is_writable());

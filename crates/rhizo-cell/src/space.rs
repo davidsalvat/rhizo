@@ -102,7 +102,8 @@ pub fn map_anonymous<F: EntryFormat>(
 /// Maps `len` bytes at `addr` (both 4 KiB aligned) with `flags`, page `i` to
 /// the frame `frame(i)` gives with a reference the mapping takes over
 /// (`None`: no memory). A frame another mapping still uses is mapped
-/// copy-on-write when `flags` is writable (spec `isolation`). On failure
+/// copy-on-write when `flags` is writable (spec `isolation`). A caller
+/// mapping a file's pages passes [`PageFlags::FILE`]. On failure
 /// nothing stays mapped and every reference is returned.
 #[allow(clippy::too_many_arguments)]
 pub fn map_frames<F: EntryFormat, M: PhysicalMemory, A: Frames>(
@@ -121,7 +122,7 @@ pub fn map_frames<F: EntryFormat, M: PhysicalMemory, A: Frames>(
     if !is_user(addr, len) {
         return Err(MapError::NonCanonical(addr));
     }
-    let read_only = [PageFlags::USER, PageFlags::NO_EXECUTE]
+    let read_only = [PageFlags::USER, PageFlags::NO_EXECUTE, PageFlags::FILE]
         .into_iter()
         .filter(|&f| flags.contains(f))
         .fold(PageFlags::empty(), PageFlags::union);

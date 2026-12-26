@@ -1276,6 +1276,57 @@ fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
     assert_eq!(mem.read_u64(page.phys), 77, "its write was kept");
 }
 
+/// A split page of a file, one part of it replaced by anonymous memory,
+/// is never made whole again, however many parts are written: a whole page
+/// has one mark. The part stays unmarked, and the others marked. So do the
+/// parts of a page split by the first write after a tracked save.
+fn parts_with_and_without_a_file_never_join<F: EntryFormat>() {
+    let file = |w: &World<F>, pt: &PageTable<F>, at| {
+        let t = pt.translate(&w.mem, at).unwrap();
+        (t.size, t.flags.contains(PageFlags::FILE))
+    };
+    for replaced in [false, true] {
+        let mut w = World::<F>::new();
+        let parent = w.table();
+        w.map(&parent, LARGE, PageSize::Large, RW | PageFlags::FILE);
+        let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        assert!(w.write(&child, LARGE, 1));
+        let part = LARGE + 0x1f_f000;
+        if replaced {
+            w.unmap(&child, part);
+            w.map(&child, part, PageSize::Small, RW);
+        }
+        for i in 1..PROMOTE + 2 {
+            assert!(w.write(&child, LARGE + i * GROUP * 0x1000, i));
+        }
+        let (size, marked) = match replaced {
+            true => (PageSize::Small, false),
+            false => (PageSize::Large, true),
+        };
+        assert_eq!(file(&w, &child, part), (size, marked));
+        assert_eq!(file(&w, &child, LARGE), (size, true));
+        for pt in [parent, child] {
+            pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+        }
+        assert_eq!(w.frames.live(), 0);
+    }
+    let mut w = World::<F>::new();
+    let pt = w.table();
+    w.map(&pt, LARGE, PageSize::Large, CLEAN | PageFlags::FILE);
+    assert!(w.write(&pt, LARGE, 1));
+    for at in [LARGE, LARGE + 0x1000] {
+        assert_eq!(file(&w, &pt, at), (PageSize::Small, true));
+    }
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
+}
+
+#[test]
+fn parts_with_and_without_a_file_never_join_in_both_formats() {
+    parts_with_and_without_a_file_never_join::<Aarch64>();
+    parts_with_and_without_a_file_never_join::<X86_64>();
+}
+
 /// A split page is forked, parked and unparked, held as a snapshot holds
 /// its pages, and its 4 KiB pages unmapped one by one: every write stays
 /// private, and the page goes back with its last reference.
@@ -2014,6 +2065,12 @@ const ADDRS: [u64; 9] = [
     LARGE + 0x1000,
     LARGE + 0x1f_f008,
 ];
+/// Whether the model maps `at` as a page of a file ([`PageFlags::FILE`]):
+/// the 2 MiB page and one 4 KiB page of each two, so that marked and
+/// unmarked ones are neighbours.
+fn of_file(at: u64) -> bool {
+    ADDRS.iter().position(|&a| a == at).unwrap() % 2 == 1 || at >= LARGE
+}
 /// Where [`Op::MapLarge`] maps a 2 MiB page.
 const LARGE: u64 = 0x4000_0000_0000;
 /// The addresses of [`ADDRS`] that 4 KiB pages are mapped at.
@@ -2032,6 +2089,11 @@ enum Op {
     MapLarge(usize),
     /// Unmaps whatever is mapped of the 2 MiB at [`LARGE`].
     UnmapLarge(usize),
+    /// Splits the 2 MiB page at [`LARGE`] without a write
+    /// ([`PageTable::split_page`]).
+    Split(usize),
+    /// Sets the permissions of a page, told nothing of its mark.
+    Protect(usize, usize),
     Fork(usize),
     Clone(usize),
     /// A full copy that shares no page (design D21 of
@@ -2063,6 +2125,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Fetch(c, a)),
         (0..4usize, 0..ADDRS.len(), 1..1000u64).prop_map(|(c, a, v)| Op::Write(c, a, v)),
         (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Unmap(c, a)),
+        (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Protect(c, a)),
         (0..4usize).prop_map(Op::Fork),
         (0..4usize).prop_map(Op::Clone),
         (0..4usize).prop_map(Op::Destroy),
@@ -2079,6 +2142,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
             8 => small,
             2 => (0..4usize).prop_map(Op::MapLarge),
             1 => (0..4usize).prop_map(Op::UnmapLarge),
+            1 => (0..4usize).prop_map(Op::Split),
             2 => (0..4usize).prop_map(Op::Fork),
             4 => (0..4usize, SMALL..ADDRS.len(), 1..1000u64)
                 .prop_map(|(c, a, v)| Op::Write(c, a, v)),
@@ -2091,9 +2155,14 @@ fn op(large: bool) -> BoxedStrategy<Op> {
 /// Random sequences on up to four cells against a model of each cell's
 /// memory: every read matches the model, a page held never changes, no
 /// page is ever writable and executable, a write-or-execute page always
-/// runs and an ordinary one never does (spec `virtual-memory`), and all
+/// runs and an ordinary one never does, a page is told to be of a file
+/// exactly where it was mapped as one (spec `virtual-memory`), and all
 /// frames return at the end.
 fn model_check<F: EntryFormat>(ops: &[Op]) {
+    let marked = |flags: PageFlags, at| match of_file(at) {
+        true => flags | PageFlags::FILE,
+        false => flags,
+    };
     let mut w = World::<F>::new();
     let mut held: Vec<(u64, PageSize, u64)> = Vec::new();
     let kernel = w.table();
@@ -2108,12 +2177,12 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         match *op {
             Op::Map(c, a) if c < n && !cells[c].1.contains_key(&ADDRS[a]) && !wx.contains(&a) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, ADDRS[a], PageSize::Small, RW);
+                w.map(&pt, ADDRS[a], PageSize::Small, marked(RW, ADDRS[a]));
                 cells[c].1.insert(ADDRS[a], 0);
             }
             Op::MapWx(c, a) if c < n && !used(a) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, ADDRS[a], PageSize::Small, WX);
+                w.map(&pt, ADDRS[a], PageSize::Small, marked(WX, ADDRS[a]));
                 cells[c].1.insert(ADDRS[a], 0);
                 wx.insert(a);
             }
@@ -2133,7 +2202,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
             }
             Op::MapLarge(c) if c < n && !cells[c].1.contains_key(&ADDRS[SMALL]) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, LARGE, PageSize::Large, RW);
+                w.map(&pt, LARGE, PageSize::Large, RW | PageFlags::FILE);
                 for &a in &ADDRS[SMALL..] {
                     cells[c].1.insert(a, 0);
                 }
@@ -2156,6 +2225,21 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 for a in &ADDRS[SMALL..] {
                     cells[c].1.remove(a);
                 }
+            }
+            Op::Split(c) if c < n && cells[c].1.contains_key(&ADDRS[SMALL]) => {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                let tlb = &mut RecordingTlb::default();
+                pt.split_page(&mut w.mem, &mut w.frames, tlb, LARGE)
+                    .unwrap();
+            }
+            Op::Protect(c, a)
+                if c < n && cells[c].1.contains_key(&ADDRS[a]) && !wx.contains(&a) =>
+            {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                let tlb = &mut RecordingTlb::default();
+                pt.unshare_path(&mut w.mem, &mut w.frames, tlb, ADDRS[a])
+                    .unwrap();
+                pt.protect(&mut w.mem, tlb, ADDRS[a], RW).unwrap();
             }
             Op::Fork(c) if c < n && n < 4 => {
                 let child = cells[c]
@@ -2230,7 +2314,12 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
             assert_never_wx(&w, pt);
             for &a in &ADDRS {
                 match model.get(&a) {
-                    Some(&v) => assert_eq!(w.read(pt, a), v, "{a:#x} after {op:?}"),
+                    Some(&v) => {
+                        assert_eq!(w.read(pt, a), v, "{a:#x} after {op:?}");
+                        let flags = pt.translate(&w.mem, a).unwrap().flags;
+                        let file = flags.contains(PageFlags::FILE);
+                        assert_eq!(file, of_file(a), "{a:#x} after {op:?}");
+                    }
                     None => assert!(pt.translate(&w.mem, a).is_none(), "{a:#x} after {op:?}"),
                 }
             }
@@ -2240,6 +2329,8 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         let pt = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
         for (&a, &v) in &model {
             assert_eq!(w.read(&pt, a), v, "{a:#x} after its unpark");
+            let flags = pt.translate(&w.mem, a).unwrap().flags;
+            assert_eq!(flags.contains(PageFlags::FILE), of_file(a), "{a:#x}");
         }
         cells.push((pt, model));
     }
