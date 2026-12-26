@@ -4,7 +4,7 @@
 //! `SIGALRM` to the cell as a thread's turn starts (design D4).
 
 use super::{Outcome, deliverable, post, read_u64, record, waits};
-use crate::{Arch, Context, EINVAL, Services, put};
+use crate::{Arch, Context, EINVAL, Kernel, Services, put};
 use rhizo_cell::Cell;
 use rhizo_cell::signals::{Info, SIGALRM};
 use rhizo_cell::space::Frames;
@@ -43,7 +43,7 @@ fn itimerval((left, interval): (u64, u64)) -> [u8; 32] {
 
 /// A `struct timeval` at `addr` in nanoseconds; `EINVAL` for a negative
 /// one or microseconds past a second, as on Linux.
-fn timeval<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn timeval<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<u64, i64> {
@@ -57,7 +57,7 @@ fn timeval<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 }
 
 /// `getitimer(which, curr)`: `ITIMER_REAL` only (`EINVAL` otherwise).
-pub(crate) fn getitimer<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn getitimer<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     which: u64,
@@ -75,7 +75,7 @@ pub(crate) fn getitimer<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 /// `new` (as Linux takes it); the old setting goes to `old`. Arming makes
 /// the cell's signal record (design D2), and returns [`Outcome::Signal`]
 /// so a cell whose threads run on several CPUs looks for its timer.
-pub(crate) fn setitimer<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn setitimer<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     which: u64,
@@ -98,7 +98,7 @@ pub(crate) fn setitimer<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Serv
 /// `alarm(seconds)` (x86_64): the timer `seconds` from now, once (0 stops
 /// it); returns the seconds the old one had left, rounded to the nearest,
 /// and at least 1 if it ran, as Linux's.
-pub(crate) fn alarm<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn alarm<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     seconds: u64,
@@ -118,7 +118,7 @@ pub(crate) fn alarm<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
 
 /// Sets the timer to `(value, interval)` nanoseconds, writing the old
 /// setting to `old` if not null.
-fn set<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn set<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     (value, interval): (u64, u64),
@@ -163,7 +163,7 @@ fn done(cell: &mut Cell, result: i64) -> Outcome {
 /// Posts `SIGALRM` if the timer is due, and arms it again with its
 /// interval, past now (missed periods are skipped, as Linux's timer
 /// forwarding does): the waits it ends end (design D6).
-pub(crate) fn fire<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn fire<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,

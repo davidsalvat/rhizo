@@ -59,7 +59,7 @@ pub fn init_cpu() -> Missing {
 }
 
 /// What this CPU says of itself.
-fn this_cpu() -> Aarch64 {
+pub fn this_cpu() -> Aarch64 {
     let (midr, pfr0, mmfr1, isar1, isar2): (u64, u64, u64, u64, u64);
     // SAFETY: reading ID registers has no side effects; the last is
     // `ID_AA64ISAR2_EL1`, 0 on CPUs from before it.

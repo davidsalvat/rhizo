@@ -127,16 +127,20 @@ fn lent() -> Option<(&'static TreeCell, &'static GrantsCell)> {
 /// the tree and the grant table too.
 pub(super) type CallState = (rhizo_core::sync::Guard<'static, Net>, u64);
 
+/// The sockets for a call that uses them for the first time. Out of line:
+/// at each use of [`CallNet`] it would make the calls' own code too large to
+/// be inlined.
+#[inline(never)]
+fn first_use() -> CallState {
+    let net = lock_net();
+    let changes = net.changes();
+    (net, changes)
+}
+
 impl rhizo_abi::Sockets for CallNet {
+    #[inline(always)]
     fn net(&mut self) -> &mut Net {
-        &mut self
-            .0
-            .get_or_insert_with(|| {
-                let net = lock_net();
-                let changes = net.changes();
-                (net, changes)
-            })
-            .0
+        &mut self.0.get_or_insert_with(first_use).0
     }
 
     fn handles(&mut self) -> Option<rhizo_abi::Handles<'_>> {

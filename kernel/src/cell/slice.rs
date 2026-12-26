@@ -29,7 +29,7 @@ pub(super) fn syscall(
     let outcome = sharing(live.shares, || {
         let _call = cost::syscall(&live.cell);
         let mut sockets = CallNet::default();
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt,
             mem: &mut DirectMap,
             tlb: &mut tlb,
