@@ -17,6 +17,9 @@
 //! - `missing`: fills two buffers, prints `ready` and waits for a file `/go`
 //!   too; then writes one buffer into `/v/missing`, calls `fsync`, reads it
 //!   into the other and prints `moved`;
+//! - `burst`: writes 100 KiB into `/v/burst`, calls `fsync`, prints `ready`
+//!   and waits for a file `/go`; then writes 1 MiB there, more than a
+//!   volume's requests carry at once, calls `fsync` and prints `burst`;
 //! - `across`: reads half of `/v/across`, removes `/v/gone` while it is open,
 //!   works in `/v`, prints `ready` and waits for `/go`; then reads the rest,
 //!   the removed file and its directory, and prints `across`, or `loaded`
@@ -336,6 +339,14 @@ fn main() -> i32 {
             }
         }
         Some(b"rounds") => rounds(arg(2).map(number)),
+        Some(b"burst") => {
+            let fd = made(c"/v/burst");
+            write_pieces(fd, 1, true);
+            print(b"ready\n");
+            wait_for(c"/go");
+            write_pieces(fd, 10, true);
+            print(b"burst\n");
+        }
         Some(b"across") => across(),
         Some(b"share") => share(),
         _ => check(false, "a mode"),

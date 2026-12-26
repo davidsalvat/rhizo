@@ -4,7 +4,7 @@
 use super::*;
 use crate::cell::{
     VolumeBind, VolumeError, abandon_volume_request, detach_volume, hold_volume_sends,
-    volume_asked, volume_commits, volume_result, volumes_change,
+    volume_asked, volume_commits, volume_result, volume_waited, volumes_change,
 };
 use crate::disk;
 use alloc::string::String;
@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
+    ktest_case!(volumes_wait_for_the_disk_in_order),
     ktest_case!(volume_commit_halves_the_slices_beside_it),
     ktest_case!(volume_commit_moves_no_cpu_share, 90),
     ktest_case!(volume_larger_than_the_quota),
@@ -354,6 +355,43 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     assert!(host.write_file(idle, b"/go", b""));
     run_until(&mut host, |h| h.finished(idle).is_some());
     assert_eq!(ended(&host, idle).1, "ready\nacross\n");
+    detached(&mut host, before);
+}
+
+/// Hostile (design D11): volumes of other cells fill the disk's queue, and
+/// three more find no room, one after another; the cell of the second ends
+/// as it waits. The next requests the disk takes are one of each, in the
+/// order they came, though each has more to send.
+fn volumes_wait_for_the_disk_in_order() {
+    let names: [&[u8]; 5] = [b"full0", b"full1", b"first", b"ends", b"last"];
+    names.iter().for_each(|n| have(n, SMALL));
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cells = names.map(|name| {
+        let cell = spawn(&mut host, "volume", &[b"burst"]);
+        grant(&mut host, name, cell, true).expect("granted");
+        run_until(&mut host, |h| h.output(cell) == Some(b"ready\n"));
+        cell
+    });
+    run_until(&mut host, |_| !disk::busy() && !volumes_change());
+    disk::hold_answers(true);
+    for cell in cells {
+        assert!(host.write_file(cell, b"/go", b""));
+        run_until(&mut host, |h| h.waits(cell) && !h.asleep(cell));
+    }
+    let waits = names.map(|n| volume_waited(n).0);
+    assert_eq!(waits, [false, false, true, true, true], "a full queue");
+    assert!(host.kill(cells[3]));
+    disk::hold_answers(false);
+    let ahead = || [2, 3, 4].map(|i| volume_waited(names[i]).1.first().copied());
+    while ahead().contains(&None) {
+        host.poll_disk(crate::cell::now_ns());
+    }
+    assert_eq!(ahead(), [Some(0), Some(1), Some(2)], "ahead of each");
+    for cell in cells.into_iter().filter(|&c| c != cells[3]) {
+        run_until(&mut host, |h| h.finished(cell).is_some());
+        assert_eq!(ended(&host, cell).1, "ready\nburst\n");
+    }
     detached(&mut host, before);
 }
 
