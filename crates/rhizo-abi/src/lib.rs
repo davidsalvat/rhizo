@@ -2098,7 +2098,10 @@ fn part_end(at: u64, end: u64) -> u64 {
 
 /// Makes the memory call `call` with arguments `a`, or goes on with it. While
 /// it is cut, the other threads of the cell wait for its end (design D4 of
-/// `bound-long-calls`).
+/// `bound-long-calls`). Only then has it progress: what a thread cut in a
+/// `getrandom` has, whose code another changed, is none of this call's. A
+/// `getrandom` never meets that of a memory call, which the kernel itself
+/// goes on with ([`Abi::go_on`]).
 fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'c, F, M, T, A, S>,
@@ -2106,10 +2109,11 @@ fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
     a: [u64; 6],
     call: impl FnOnce(&mut Cell, &mut Context<'c, F, M, T, A, S>, [u64; 6], Option<u64>) -> Turn,
 ) -> Outcome {
-    let before = parts_done(cell);
-    cell.threads.open = 0;
+    let open = core::mem::take(&mut cell.threads.open);
+    let left = parts_done(cell);
+    let before = left.filter(|_| open == cell.threads.current().tid);
     match call(cell, cx, a, before) {
-        Turn::Done(result) => end_call(cell, result, before.is_some()),
+        Turn::Done(result) => end_call(cell, result, left.is_some()),
         Turn::Cut(parts) => {
             cell.threads.open = cell.threads.current().tid;
             cut(cell, arch, parts)
@@ -2132,7 +2136,9 @@ fn take_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     Ok(())
 }
 
-/// One part of [`map_parts`], of a range from `start` on.
+/// One part of [`map_parts`], of a range from `start` on. Inlined, as
+/// the others a `mmap` or `munmap` of one page goes through: most are short.
+#[inline(always)]
 fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     start: u64,
@@ -2166,6 +2172,7 @@ fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
 /// part as its new pages come, so that no thread meets a hole between two
 /// turns; else nothing is. `Ok(None)`: done; `Ok(Some(progress))`: cut, to be
 /// called again with it; `Err`: memory ran out, and nothing stays mapped.
+#[inline(always)]
 fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -2205,6 +2212,7 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 /// [`space::can_unmap`]: a page still in the snapshot that `addr..addr +
 /// len` would split is brought in first, to be refused as any other, or for
 /// lack of memory.
+#[inline(always)]
 fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -2228,6 +2236,7 @@ fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 /// Takes `addr..end` away, also what is still in a lazily resumed cell's
 /// snapshot. `Ok(None)`: done; `Ok(Some(progress))`: cut, to be called again
 /// with it.
+#[inline(always)]
 fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: u32,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -2238,16 +2247,17 @@ fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F
     if before.is_none() {
         can_unmap(cx, addr, end - addr)?;
     }
-    let mut at = part_start(addr, before.unwrap_or(0));
+    let from = part_start(addr, before.unwrap_or(0));
+    let mut at = from;
     while at < end {
         at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
         if at < end && cx.services.wanted(cell) {
             // Now: a copy of the cell brings in every page left there.
-            cx.pager.discard(addr, at - addr);
+            cx.pager.discard(from, at - from);
             return Ok(Some(parts_from(addr, at)));
         }
     }
-    cx.pager.discard(addr, end - addr);
+    cx.pager.discard(from, end.saturating_sub(from));
     Ok(None)
 }
 
@@ -2267,6 +2277,7 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, 
 /// The call that takes away `addr..end`, checked to be the cell's own
 /// addresses: `munmap`, whose range also leaves the wipe ranges, or, without
 /// `gone`, `mprotect` with no permission. Done with 0 once all of it went.
+#[inline(always)]
 fn take_away<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,

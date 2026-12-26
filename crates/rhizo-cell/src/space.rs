@@ -460,6 +460,7 @@ pub fn unmap<F: EntryFormat>(
 
 /// Whether [`unmap`] takes `addr..addr + len`: user addresses, and no 2 MiB
 /// page partly outside, which only those at its two ends can be.
+#[inline]
 pub fn can_unmap<F: EntryFormat>(
     pt: &PageTable<F>,
     mem: &impl PhysicalMemory,
@@ -470,15 +471,18 @@ pub fn can_unmap<F: EntryFormat>(
         return Err(UnmapError::NotUser);
     }
     let end = addr + len;
-    for at in [addr, end.saturating_sub(1)] {
-        if let Some(t) = pt.translate(mem, at)
-            && len != 0
-        {
+    let mut at = addr;
+    while at < end {
+        let mut next = at + FRAME_SIZE;
+        if let Some(t) = pt.translate(mem, at) {
             let base = at & !(t.size.bytes() - 1);
-            if base < addr || base + t.size.bytes() > end {
+            next = base + t.size.bytes();
+            if base < addr || next > end {
                 return Err(UnmapError::PartialLargePage(base));
             }
         }
+        // Then the last page, unless this was it.
+        at = next.max(end - 1);
     }
     Ok(())
 }

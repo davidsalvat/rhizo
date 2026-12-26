@@ -8,6 +8,8 @@
 //! hole, and new memory is all zero. Then the code that makes the call maps
 //! the file it comes from over itself. With `code` only that, and the file
 //! has no call: the thread runs only what comes after it.
+//! `stale`: one maps a file over the same range again and again, and reads
+//! the last page each time, as the other thread always does.
 #![no_std]
 #![no_main]
 
@@ -167,6 +169,53 @@ fn over(at: usize) -> i32 {
     }
 }
 
+/// Reads the last page of `stale`, which holds a 2 whenever it is mapped.
+fn last(at: usize) {
+    // SAFETY: mapped and readable.
+    let byte = unsafe { ((at + LAST) as *const u8).read_volatile() };
+    check(byte == 2, "stale");
+}
+
+extern "C" fn last_reader(at: usize) -> usize {
+    loop {
+        last(at);
+    }
+}
+
+/// The last page of `stale`, in a last part of eight.
+const LAST: usize = PART + 7 * 4096;
+
+/// `stale`. The call has a long part, in which it is cut, and a last one of
+/// eight pages. Only the last of them is there before, and whichever CPU
+/// goes on with the call holds its translation: both threads do nothing but
+/// read it. Mapped again alone, it has the lowest free frame, which the call
+/// frees and gives to a page before it: those hold a 3.
+fn stale(at: usize, stack: usize) -> i32 {
+    let fd = file(c"/pages", &[]);
+    for i in (PART..=LAST).step_by(4096) {
+        let byte = [if i == LAST { 2u8 } else { 3 }];
+        let n = syscall(nr::PWRITE64, [fd, byte.as_ptr() as usize, 1, i, 0, 0]);
+        check(n == 1, "pwrite");
+    }
+    let map_file = |from: usize| {
+        let args = [at + from, LAST + 1 - from, 1, 0x12, fd, from];
+        let r = syscall(nr::MMAP, args);
+        check(r == (at + from) as isize, "mmap of the file");
+        last(at);
+    };
+    for round in 0.. {
+        map_file(0);
+        if round == 0 {
+            let other = spawn_thread(last_reader, at, stack, 0, &TID);
+            check(other > 0, "clone");
+        }
+        let r = syscall(nr::MUNMAP, [at + PART, LAST - PART, 0, 0, 0, 0]);
+        check(r == 0, "munmap");
+        map_file(LAST);
+    }
+    0
+}
+
 /// Whether the kernel can write at `at`.
 fn mapped(at: usize) -> bool {
     syscall(nr::CLOCK_GETTIME, [1, at, 0, 0, 0, 0]) == 0
@@ -177,6 +226,9 @@ fn main() -> i32 {
     let at = map(0, LEN + PART, 0, 0).next_multiple_of(PART);
     RANGE.store(at, Ordering::Relaxed);
     let stack = core::ptr::addr_of_mut!(OTHER) as usize + STACK;
+    if arg(1) == Some(b"stale") {
+        return stale(at, stack);
+    }
     if arg(1).is_some() {
         map(at, LEN, 3, 0x10);
         check(spawn_thread(reader, 0, stack, 0, &TID) > 0, "clone");

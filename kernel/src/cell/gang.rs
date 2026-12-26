@@ -196,7 +196,12 @@ impl GangCell {
             let live = &mut *self.live;
             live.abi.go_on(&mut live.cell);
             *regs = *live.cell.regs();
-            return match self.syscall(gang, cpu, tid, regs) {
+            let after = self.syscall(gang, cpu, tid, regs);
+            // This CPU too: the cell's tables may not be loaded here, and a
+            // flush per CPU then missed its tag. Before the end of the
+            // section, as in `signals::with_cell`.
+            gang.clean.store(0, Ordering::SeqCst);
+            return match after {
                 After::Resume => Some(tid),
                 After::Switch(next) => next,
                 After::Leave => None,
