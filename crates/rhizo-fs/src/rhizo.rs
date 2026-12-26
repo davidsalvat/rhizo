@@ -402,7 +402,7 @@ impl Tables {
     pub fn rhizo_cost(&self) -> u64 {
         let dirs = self.rhizo.map(|r| self.rhizo_dirs(r)).unwrap_or_default();
         let names = |(at, i): (usize, &Ino)| match &self.inode(*i).node {
-            Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::names_of(entries),
+            Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::copy_of(entries),
             _ => 0,
         };
         self.size() + dirs.iter().enumerate().map(names).sum::<u64>()

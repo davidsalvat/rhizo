@@ -143,6 +143,39 @@ fn a_copied_directory_shares_its_names() {
     assert!(took < 256 << 10, "{took} bytes");
 }
 
+/// What a change to a shared directory asks for covers what its copy takes,
+/// and is near it, however full the nodes of its tree are: near the end of
+/// memory nothing that fits is refused.
+#[test]
+fn a_directorys_copy_asks_for_what_it_takes() {
+    const NAMES: usize = 4000;
+    let name = |i: usize| format!("/{i:0>255}").into_bytes();
+    let up: Vec<usize> = (0..NAMES).collect();
+    let down: Vec<usize> = (0..NAMES).rev().collect();
+    let mixed: Vec<usize> = (0..NAMES).map(|i| i * 1601 % NAMES).collect();
+    for (order, names) in [("up", up), ("down", down), ("mixed", mixed)] {
+        for kept in [1, 2, 3, 8, 64, NAMES] {
+            let mut fs = Fs::new();
+            for &i in &names {
+                fs.put_file(&name(i), b"").unwrap();
+            }
+            for i in (0..NAMES).filter(|i| i % kept != 0) {
+                fs.unlink(None, &name(i), false).unwrap();
+            }
+            let mut copy = fs.clone();
+            copy.own();
+            let refused = copy.unlink(None, &name(0), false);
+            assert_eq!(refused, Err(Error::NoMemory));
+            let asked = copy.copies().bytes as i64;
+            copy.grant();
+            let (took, _) = takes(|| copy.unlink(None, &name(0), false).unwrap());
+            let what = format!("{order}, 1 of {kept}: {took} of {asked}");
+            assert!(took <= asked, "{what}");
+            assert!(2 * asked <= 5 * took + 2048, "{what}");
+        }
+    }
+}
+
 /// A volume's lock, under which nothing asks for memory.
 struct Locked(std::sync::Mutex<Tree>);
 

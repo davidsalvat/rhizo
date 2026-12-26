@@ -618,6 +618,17 @@ fn view_ino(m: u32, ino: u64) -> u64 {
     ((u64::from(m) + 2) << 32) | ino
 }
 
+/// Bytes a copy of a directory's entries takes in the kernel's heap, its
+/// names shared: nodes of 11 entries, at least 5 of them in use, in blocks
+/// of 256 bytes, and one of 340 over at least 6 of those. And room for one
+/// name more.
+pub(crate) fn copy_of(entries: &Entries) -> u64 {
+    match entries.len() as u64 {
+        0 => 0,
+        n => 1024 + 64 * n,
+    }
+}
+
 /// Bytes the names of a directory's entries take.
 pub(crate) fn names_of(entries: &Entries) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()

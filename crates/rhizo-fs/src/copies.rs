@@ -354,10 +354,7 @@ impl Tables {
             }
             let held = self.record(ino);
             let (bytes, names) = match &held.node {
-                Node::Dir { entries, .. } => {
-                    let names = view::names_of(entries);
-                    (names, names)
-                }
+                Node::Dir { entries, .. } => (view::copy_of(entries), view::names_of(entries)),
                 Node::File(f) => (list(f.blocks.len()), 0),
                 _ => (0, 0),
             };

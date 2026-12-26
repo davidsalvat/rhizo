@@ -255,7 +255,9 @@ memory, as a cell's call does):
 
 The longest names now take 17 % more memory to hold: 16 bytes more put them
 in the heap's next size. What a name counts (`NAME_COST`) covers it. The
-kernel is still asked for the names' bytes too, more than a copy takes.
+kernel is asked for the entries alone, 64 bytes each: what they take in tree
+nodes as empty as they get, so up to 2.5 times what a copy takes, and 263 KB
+for the largest directory. What a cell counts for the names does not change.
 
 ## D5. Other memory a cell sizes in `rhizo-fs`
 
