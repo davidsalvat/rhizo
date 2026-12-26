@@ -10,7 +10,7 @@ the-server` (#686) is merged: both change `serve.rs`.
 - [x] 1.2 `rhizo-net`: reset a connection from the kernel's end. Verify with a host test: the cell's end reads `ECONNRESET`, with and without unread bytes. (CI run 51878679131 of #706)
 - [x] 1.3 `kernel/src/cell/inbound.rs` and `kernel/src/control/publish.rs` (D1, D5, D7, D8): `connect`, `bytes` both ways, windows, the cell's meter and mark, resets when the host's connection changes. Verify with in-kernel tests on both architectures: echo; suspend and resume with bytes on the way; fork; kill; a cell with no room; the 65th connection; a client that reads nothing; a parked cell woken; a late frame of a closed connection; a second `connect` under a number in use
 - [ ] 1.4 Room by cell (D6). Verify in the `control` step: one cell with 64 connections that send without pause beside a watched cell that prints one line: `list` is answered and the line arrives, within the bounds the step has for #670
-- [ ] 1.5 `cell.loopback_rtt_insns` and `cell.syscall_insns` unchanged on both architectures. Verify with CI's counts before and after, in the pull request
+- [x] 1.5 `cell.loopback_rtt_insns` and `cell.syscall_insns` unchanged on both architectures. Verify with CI's counts before and after, in the pull request. (#729 at 4730926: 7259 and 320 on x86_64, 6740 and 269 on AArch64, as before it)
 
 ## 2. The host
 
