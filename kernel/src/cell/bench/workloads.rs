@@ -61,11 +61,16 @@ pub(super) fn numpy() -> Option<(u64, u64)> {
 /// mapping `libc` and relocating, after a first run that keeps the file
 /// pages; and forked from a template frozen once it printed `ready`, the
 /// relocations done. Robust figures over 25 runs; `None` when the files
-/// were not packed.
+/// were not packed. Nothing of it stays, neither the decoded files nor their
+/// published pages: the figures after it must not depend on them.
 pub(super) fn dynamic() -> Option<(u64, u64)> {
     const RUNS: usize = 25;
     const PATH: &[u8] = b"/usr/bin/hello";
-    let files = dynamic_files()?;
+    let bytes = test_image("dynamic-files");
+    if bytes.is_empty() {
+        return None;
+    }
+    let files = published(bytes);
     let ns = |t0: u64, t1: u64| timer::cycles_to_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
     let mut run = Vec::with_capacity(RUNS);
@@ -99,6 +104,8 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
         warm.push(ns(t0, Counter.cycles()));
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
+    drop(host);
+    PAGES.with(|pages| pages.trim(&mut ImageFrames));
     Some((robust(&mut run), robust(&mut warm)))
 }
 

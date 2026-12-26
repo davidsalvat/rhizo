@@ -11,8 +11,7 @@ of them and be seen at once.
 **The place.** On the ARM runner the counting run ends inside the language
 runtimes, at its time limit, so what AArch64 gates is printed before them. The
 line of the dynamic program was the last one, because its decoded files and
-its published pages stay in the kernel. They now stay while the figures after
-it are taken. Those figures must be level with main.
-
-Rejected: *files decoded for this figure alone and withdrawn after it*. It
-needs a second path to publish and withdraw files, for benchmarks only.
+its published pages stayed in the kernel. The benchmark now decodes and
+publishes a set of its own and gives both back before the next figure, so the
+memory and time figures after it, which pull requests do not run, take the
+memory they took before.

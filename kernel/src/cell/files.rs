@@ -75,7 +75,7 @@ pub fn cpython_files() -> Option<Fs> {
     not(any(feature = "ktest", feature = "bench-cell")),
     allow(dead_code, reason = "used by in-kernel tests and benchmarks")
 )]
-fn published(bytes: &[u8]) -> Fs {
+pub(super) fn published(bytes: &[u8]) -> Fs {
     let mut fs = Fs::decode(bytes).expect("xtask packs a valid file system");
     rhizo_files(&mut fs);
     publish_files(&mut fs);
@@ -88,8 +88,8 @@ fn published(bytes: &[u8]) -> Fs {
 /// copy-on-write by every cell given them; `None` when they were not
 /// packed.
 #[cfg_attr(
-    not(any(feature = "ktest", feature = "bench-cell")),
-    allow(dead_code, reason = "used by in-kernel tests and benchmarks")
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by in-kernel tests and the control kernel")
 )]
 pub fn dynamic_files() -> Option<Fs> {
     static FILES: Global<Option<Fs>> = Global::new(None);
