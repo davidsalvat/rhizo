@@ -2220,7 +2220,7 @@ fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
         cx.frames,
         at,
         len,
-        flags | PageFlags::FILE,
+        flags,
         &mut |i, mem, frames| {
             let page = fs.page(ino, first + i).ok()?;
             pages.frame(&page, mem, frames)

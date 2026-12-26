@@ -172,9 +172,12 @@ could not: a page copied on write looks like any other page of the cell.
   file's bytes is marked whole.
 - **Kept without work.** Forks, templates, parking and copies on write copy
   the entry as a word. Where an entry is built again from its flags, on a
-  split or a join, the mark is one of the flags; `protect` takes it from the
-  old entry, since its callers know nothing of it. `promote` compares the
-  flags of the 512 parts, so parts that differ in the mark are not joined.
+  split, a join or a change of permissions, the bit is taken from the old
+  entry. `promote` compares it over the 512 parts, so parts that differ in it
+  are not joined.
+- **Not one of the page flags.** As one of them, every page mapped and every
+  walk paid for it: resuming a cell took 3 % more instructions. It is a bit
+  of the entry that only mapping a file sets and only who asks reads.
 - **Cleared by replacement.** Anonymous memory is mapped without it.
 
 A list of file ranges beside the write-or-execute ranges was the other way: it

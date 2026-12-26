@@ -17,7 +17,7 @@ use rhizo_hal::{PhysicalMemory, Tlb};
 /// Architecture-neutral permissions and memory type of a mapping.
 /// Every mapping is readable; flags add or remove rights from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageFlags(u16);
+pub struct PageFlags(u8);
 
 impl PageFlags {
     /// Writes allowed.
@@ -48,11 +48,6 @@ impl PageFlags {
     /// [`EntryFormat::leaf`] sets, read back with [`EntryFormat::is_kept`].
     /// Unlike `CLEAN`, a write to such a page is still refused.
     pub const KEPT: Self = Self(1 << 7);
-    /// Of a private mapping of a file, written since or not (change
-    /// `add-bun-workload`, design D7): anonymous memory has none. A software
-    /// bit of the entry, which every copy, split and change of permissions
-    /// of the page keeps.
-    pub const FILE: Self = Self(1 << 8);
 
     /// Read-only, executable, kernel-only, normal memory.
     pub const fn empty() -> Self {
@@ -168,6 +163,13 @@ pub trait EntryFormat {
     /// Whether a leaf entry carries the kept mark ([`PageFlags::KEPT`]).
     /// Not in [`flags`](Self::flags): only capture looks for it.
     fn is_kept(entry: u64) -> bool;
+    /// The bit of a leaf entry that says its page is of a private mapping of
+    /// a file, written since or not (change `add-bun-workload`, design D7):
+    /// anonymous memory has none. The hardware ignores it. Neither
+    /// [`leaf`](Self::leaf) nor [`flags`](Self::flags) knows it, so that no
+    /// other page pays for it: whoever builds an entry again from its flags
+    /// takes it from the old one.
+    const FILE: u64;
 }
 
 /// The software marks of a leaf: write-or-execute, clean and kept.
@@ -191,22 +193,6 @@ fn marks(flags: PageFlags, wx: u64, clean: u64, kept: u64) -> u64 {
     }
     e
 }
-
-/// The [`PageFlags::FILE`] of `flags` as the software bit `bit` of an entry:
-/// moved, not tested, since every page mapped comes through here.
-#[inline(always)]
-const fn file_bit(flags: PageFlags, bit: u64) -> u64 {
-    ((flags.0 & PageFlags::FILE.0) as u64) << (bit.trailing_zeros() - FILE_AT)
-}
-
-/// The way back of [`file_bit`].
-#[inline(always)]
-const fn file_flag(entry: u64, bit: u64) -> PageFlags {
-    PageFlags(((entry & bit) >> (bit.trailing_zeros() - FILE_AT)) as u16)
-}
-
-/// Where [`PageFlags::FILE`] is in the flags.
-const FILE_AT: u32 = PageFlags::FILE.0.trailing_zeros();
 
 /// The bits of an x86_64 leaf for its device flag and marks.
 #[cold]
@@ -263,6 +249,8 @@ mod x86 {
 }
 
 impl EntryFormat for X86_64 {
+    const FILE: u64 = x86::FILE;
+
     fn table(frame: u64) -> u64 {
         // Permissions are decided at the leaf.
         frame | x86::PRESENT | x86::WRITABLE | x86::USER
@@ -276,8 +264,7 @@ impl EntryFormat for X86_64 {
         const _: () = assert!(x86::WRITABLE == 1 << 1 && x86::USER == 1 << 2);
         const _: () = assert!(x86::NO_EXECUTE == 1 << 63 && PageFlags::NO_EXECUTE.0 == 1 << 2);
         let f = u64::from(flags.0);
-        let mut e =
-            phys | x86::PRESENT | (f & 3) << 1 | (f >> 2 & 1) << 63 | file_bit(flags, x86::FILE);
+        let mut e = phys | x86::PRESENT | (f & 3) << 1 | (f >> 2 & 1) << 63;
         if size != PageSize::Small {
             e |= x86::HUGE;
         }
@@ -319,7 +306,7 @@ impl EntryFormat for X86_64 {
         if entry & x86::WX != 0 {
             f = f | PageFlags::WRITE_OR_EXEC;
         }
-        f | file_flag(entry, x86::FILE)
+        f
     }
 
     fn with_address(entry: u64, address: u64) -> u64 {
@@ -439,12 +426,14 @@ mod a64 {
 }
 
 impl EntryFormat for Aarch64 {
+    const FILE: u64 = a64::FILE;
+
     fn table(frame: u64) -> u64 {
         frame | a64::VALID | a64::TABLE_OR_PAGE
     }
 
     fn leaf(phys: u64, size: PageSize, flags: PageFlags) -> u64 {
-        let mut e = phys | a64::VALID | a64::ACCESS_FLAG | file_bit(flags, a64::FILE);
+        let mut e = phys | a64::VALID | a64::ACCESS_FLAG;
         if size == PageSize::Small {
             e |= a64::TABLE_OR_PAGE; // page descriptor; blocks leave bit 1 clear
         }
@@ -514,7 +503,7 @@ impl EntryFormat for Aarch64 {
         if entry & a64::WX != 0 {
             f = f | PageFlags::WRITE_OR_EXEC;
         }
-        f | file_flag(entry, a64::FILE)
+        f
     }
 
     fn with_address(entry: u64, address: u64) -> u64 {
@@ -680,6 +669,37 @@ impl<F: EntryFormat> PageTable<F> {
         size: PageSize,
         flags: PageFlags,
     ) -> Result<(), MapError> {
+        self.map_marked(mem, alloc_frame, virt, phys, size, flags, 0)
+    }
+
+    /// [`map`](Self::map) for a page of a private mapping of a file
+    /// ([`EntryFormat::FILE`]).
+    pub fn map_file(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        alloc_frame: &mut impl FnMut() -> Option<u64>,
+        virt: u64,
+        phys: u64,
+        size: PageSize,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        self.map_marked(mem, alloc_frame, virt, phys, size, flags, F::FILE)
+    }
+
+    /// [`map`](Self::map) with the bits `mark` in the entry. Inlined, so
+    /// that a page without any pays nothing for them.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn map_marked(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        alloc_frame: &mut impl FnMut() -> Option<u64>,
+        virt: u64,
+        phys: u64,
+        size: PageSize,
+        flags: PageFlags,
+        mark: u64,
+    ) -> Result<(), MapError> {
         if !is_canonical(virt) {
             return Err(MapError::NonCanonical(virt));
         }
@@ -715,8 +735,15 @@ impl<F: EntryFormat> PageTable<F> {
         if flags.contains(PageFlags::COPY_ON_WRITE) && flags.is_writable() {
             leaf = F::with_cow(F::with_leaf_writable(leaf, false), true);
         }
-        mem.write_u64(slot, leaf);
+        mem.write_u64(slot, leaf | mark);
         Ok(())
+    }
+
+    /// Whether the page `virt` lies in is of a private mapping of a file
+    /// ([`EntryFormat::FILE`]).
+    pub fn is_file(&self, mem: &impl PhysicalMemory, virt: u64) -> bool {
+        self.leaf_slot(mem, virt)
+            .is_some_and(|(_, entry, _)| entry & F::FILE != 0)
     }
 
     /// Returns the physical address and flags `virt` maps to, if any.
@@ -791,15 +818,14 @@ impl<F: EntryFormat> PageTable<F> {
             .ok_or(UnmapError::NotMapped(virt))?;
         let size = PageSize::from_leaf_level(level);
         let phys = F::address(entry) & !(size.bytes() - 1);
-        let file = F::flags(entry).0 & PageFlags::FILE.0;
-        let plain = PageFlags(flags.0 & !PageFlags::COPY_ON_WRITE.0 | file);
+        let plain = PageFlags(flags.0 & !PageFlags::COPY_ON_WRITE.0);
         let mut new = F::leaf(phys, size, plain);
         let cow = F::flags(entry).contains(PageFlags::COPY_ON_WRITE)
             || flags.contains(PageFlags::COPY_ON_WRITE);
         if cow && plain.is_writable() {
             new = F::with_cow(F::with_leaf_writable(new, false), true);
         }
-        mem.write_u64(slot, new);
+        mem.write_u64(slot, new | entry & F::FILE);
         tlb.flush_page(virt & !(size.bytes() - 1));
         Ok(size)
     }
@@ -1656,7 +1682,7 @@ mod tests {
     }
 
     /// Every combination of writable, user, no-execute, device and the
-    /// four marks, at each size, against the bits written out by hand:
+    /// three marks, at each size, against the bits written out by hand:
     /// `leaf` sets some of them by shifts, which would fail silently.
     #[test]
     fn every_leaf_bit_in_both_encodings() {
@@ -1669,7 +1695,6 @@ mod tests {
             F::WRITE_OR_EXEC,
             F::CLEAN,
             F::KEPT,
-            F::FILE,
         ];
         for set in 0..1u32 << named.len() {
             let has = |i: usize| set & 1 << i != 0;
@@ -1680,7 +1705,7 @@ mod tests {
                 let phys = 0x4000_0000;
                 let large = size != PageSize::Small;
                 let mut x = phys | 1;
-                for (i, bit) in [(0, 1), (1, 2), (2, 63), (4, 10), (5, 11), (6, 52), (7, 53)] {
+                for (i, bit) in [(0, 1), (1, 2), (2, 63), (4, 10), (5, 11), (6, 52)] {
                     if has(i) {
                         x |= 1 << bit;
                     }
@@ -1713,7 +1738,7 @@ mod tests {
                     (true, nx) => 1 << 6 | 1 << 11 | 1 << 53 | (nx as u64) << 54,
                     (false, nx) => 1 << 54 | (nx as u64) << 53,
                 };
-                for (i, bit) in [(4, 56), (5, 57), (6, 58), (7, 63)] {
+                for (i, bit) in [(4, 56), (5, 57), (6, 58)] {
                     if has(i) {
                         a |= 1 << bit;
                     }
@@ -1740,8 +1765,6 @@ mod tests {
             F::DEVICE | F::WRITABLE | F::NO_EXECUTE,
             F::USER | F::WRITABLE | F::NO_EXECUTE | F::WRITE_OR_EXEC,
             F::USER | F::WRITE_OR_EXEC,
-            F::USER | F::NO_EXECUTE | F::FILE,
-            F::USER | F::WRITABLE | F::NO_EXECUTE | F::FILE,
         ];
         for flags in all {
             for size in [PageSize::Small, PageSize::Large, PageSize::Huge] {

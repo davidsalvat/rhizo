@@ -388,9 +388,7 @@ impl<'a> Image<'a> {
                 // Bytes of the file that fall in this page.
                 let lo = page.max(s.vaddr);
                 let hi = (page + size.bytes()).min(s.vaddr + s.file_size);
-                let mut flags = s.flags;
                 if hi > lo {
-                    flags = flags | PageFlags::FILE;
                     let from = (s.file_offset + (lo - s.vaddr)) as usize;
                     write_bytes(
                         mem,
@@ -398,7 +396,13 @@ impl<'a> Image<'a> {
                         &self.data[from..from + (hi - lo) as usize],
                     );
                 }
-                if let Err(e) = pt.map(mem, &mut || frames.alloc(), page, frame, size, flags) {
+                // `.bss` alone is anonymous memory.
+                let alloc = &mut || frames.alloc();
+                let mapped = match hi > lo {
+                    true => pt.map_file(mem, alloc, page, frame, size, s.flags),
+                    false => pt.map(mem, alloc, page, frame, size, s.flags),
+                };
+                if let Err(e) = mapped {
                     frames.free(frame, size);
                     return Err(match e {
                         MapError::OutOfFrames => ElfError::OutOfMemory,
@@ -502,7 +506,7 @@ impl<'a> Image<'a> {
                 frames,
                 at,
                 to - at,
-                s.flags | PageFlags::FILE,
+                s.flags,
                 &mut |i, mem, frames| page(index + i, mem, frames),
             )
             .map_err(error)?;
@@ -530,7 +534,7 @@ impl<'a> Image<'a> {
                 frames,
                 at,
                 FRAME_SIZE,
-                s.flags | PageFlags::FILE,
+                s.flags,
                 &mut |_, _, _| left.take(),
             ) {
                 if let Some(copy) = left {
@@ -1015,8 +1019,7 @@ pub(crate) mod tests {
                 assert_eq!(t.size, expected, "{at:#x}");
                 // The file's bytes end at 0x40_0100.
                 let last = if large { 0x5f_ffff } else { 0x40_0fff };
-                let file = t.flags.contains(PageFlags::FILE);
-                assert_eq!(file, at <= last, "{at:#x}");
+                assert_eq!(pt.is_file(&mem, at), at <= last, "{at:#x}");
                 let mut byte = [0u8];
                 mem.read_bytes(t.phys, &mut byte);
                 let i = (at - 0x3f_f000) as usize;

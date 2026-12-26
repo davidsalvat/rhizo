@@ -769,7 +769,7 @@ fn files_map_privately_and_share_published_pages() {
     assert_eq!(w.peek(base + 4096, 2), b"BB");
     assert_eq!(w.peek(base + 8192 + 98, 4), b"CC\0\0", "zero past the end");
     let phys = |w: &World, at| w.pt().translate(&w.mem, at).unwrap();
-    let of_file = |w: &World, at| phys(w, at).flags.contains(PageFlags::FILE);
+    let of_file = |w: &World, at| w.pt().is_file(&w.mem, at);
     assert!(!phys(&w, base).flags.is_writable());
     assert!(of_file(&w, base) && of_file(&w, base + 8192));
 
@@ -2573,7 +2573,7 @@ fn wx_memory_comes_on_first_touch() {
     let at = w.call(MMAP, &[0, 4096, 3, MAP_PRIVATE, fd, 0]).0 as u64;
     assert_eq!(w.call(MPROTECT, &[at, 4096, 7]).0, 0);
     let flags = w.pt().translate(&w.mem, at).unwrap().flags;
-    assert!(flags.contains(PageFlags::WRITE_OR_EXEC | PageFlags::FILE));
+    assert!(flags.contains(PageFlags::WRITE_OR_EXEC) && w.pt().is_file(&w.mem, at));
 }
 
 /// At most 64 write-or-execute ranges (spec `linux-abi`): the call that

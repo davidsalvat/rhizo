@@ -190,6 +190,21 @@ impl<F: EntryFormat> World<F> {
     }
 
     fn map(&mut self, pt: &PageTable<F>, virt: u64, size: PageSize, flags: PageFlags) {
+        self.map_of(false, pt, virt, size, flags);
+    }
+
+    fn map_file(&mut self, pt: &PageTable<F>, virt: u64, size: PageSize, flags: PageFlags) {
+        self.map_of(true, pt, virt, size, flags);
+    }
+
+    fn map_of(
+        &mut self,
+        file: bool,
+        pt: &PageTable<F>,
+        virt: u64,
+        size: PageSize,
+        flags: PageFlags,
+    ) {
         pt.unshare_path(
             &mut self.mem,
             &mut self.frames,
@@ -204,14 +219,11 @@ impl<F: EntryFormat> World<F> {
         .unwrap();
         self.mem.write_u64(page, 0);
         let frames = &mut self.frames;
-        pt.map(
-            &mut self.mem,
-            &mut || frames.alloc(),
-            virt,
-            page,
-            size,
-            flags,
-        )
+        let (mem, alloc) = (&mut self.mem, &mut || frames.alloc());
+        match file {
+            true => pt.map_file(mem, alloc, virt, page, size, flags),
+            false => pt.map(mem, alloc, virt, page, size, flags),
+        }
         .unwrap();
     }
 
@@ -1283,12 +1295,12 @@ fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
 fn parts_with_and_without_a_file_never_join<F: EntryFormat>() {
     let file = |w: &World<F>, pt: &PageTable<F>, at| {
         let t = pt.translate(&w.mem, at).unwrap();
-        (t.size, t.flags.contains(PageFlags::FILE))
+        (t.size, pt.is_file(&w.mem, at))
     };
     for replaced in [false, true] {
         let mut w = World::<F>::new();
         let parent = w.table();
-        w.map(&parent, LARGE, PageSize::Large, RW | PageFlags::FILE);
+        w.map_file(&parent, LARGE, PageSize::Large, RW);
         let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
         assert!(w.write(&child, LARGE, 1));
         let part = LARGE + 0x1f_f000;
@@ -1312,7 +1324,7 @@ fn parts_with_and_without_a_file_never_join<F: EntryFormat>() {
     }
     let mut w = World::<F>::new();
     let pt = w.table();
-    w.map(&pt, LARGE, PageSize::Large, CLEAN | PageFlags::FILE);
+    w.map_file(&pt, LARGE, PageSize::Large, CLEAN);
     assert!(w.write(&pt, LARGE, 1));
     for at in [LARGE, LARGE + 0x1000] {
         assert_eq!(file(&w, &pt, at), (PageSize::Small, true));
@@ -2065,7 +2077,7 @@ const ADDRS: [u64; 9] = [
     LARGE + 0x1000,
     LARGE + 0x1f_f008,
 ];
-/// Whether the model maps `at` as a page of a file ([`PageFlags::FILE`]):
+/// Whether the model maps `at` as a page of a file ([`EntryFormat::FILE`]):
 /// the 2 MiB page and one 4 KiB page of each two, so that marked and
 /// unmarked ones are neighbours.
 fn of_file(at: u64) -> bool {
@@ -2159,10 +2171,6 @@ fn op(large: bool) -> BoxedStrategy<Op> {
 /// exactly where it was mapped as one (spec `virtual-memory`), and all
 /// frames return at the end.
 fn model_check<F: EntryFormat>(ops: &[Op]) {
-    let marked = |flags: PageFlags, at| match of_file(at) {
-        true => flags | PageFlags::FILE,
-        false => flags,
-    };
     let mut w = World::<F>::new();
     let mut held: Vec<(u64, PageSize, u64)> = Vec::new();
     let kernel = w.table();
@@ -2177,12 +2185,12 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         match *op {
             Op::Map(c, a) if c < n && !cells[c].1.contains_key(&ADDRS[a]) && !wx.contains(&a) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, ADDRS[a], PageSize::Small, marked(RW, ADDRS[a]));
+                w.map_of(of_file(ADDRS[a]), &pt, ADDRS[a], PageSize::Small, RW);
                 cells[c].1.insert(ADDRS[a], 0);
             }
             Op::MapWx(c, a) if c < n && !used(a) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, ADDRS[a], PageSize::Small, marked(WX, ADDRS[a]));
+                w.map_of(of_file(ADDRS[a]), &pt, ADDRS[a], PageSize::Small, WX);
                 cells[c].1.insert(ADDRS[a], 0);
                 wx.insert(a);
             }
@@ -2202,7 +2210,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
             }
             Op::MapLarge(c) if c < n && !cells[c].1.contains_key(&ADDRS[SMALL]) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, LARGE, PageSize::Large, RW | PageFlags::FILE);
+                w.map_file(&pt, LARGE, PageSize::Large, RW);
                 for &a in &ADDRS[SMALL..] {
                     cells[c].1.insert(a, 0);
                 }
@@ -2316,9 +2324,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 match model.get(&a) {
                     Some(&v) => {
                         assert_eq!(w.read(pt, a), v, "{a:#x} after {op:?}");
-                        let flags = pt.translate(&w.mem, a).unwrap().flags;
-                        let file = flags.contains(PageFlags::FILE);
-                        assert_eq!(file, of_file(a), "{a:#x} after {op:?}");
+                        assert_eq!(pt.is_file(&w.mem, a), of_file(a), "{a:#x} after {op:?}");
                     }
                     None => assert!(pt.translate(&w.mem, a).is_none(), "{a:#x} after {op:?}"),
                 }
@@ -2329,8 +2335,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         let pt = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
         for (&a, &v) in &model {
             assert_eq!(w.read(&pt, a), v, "{a:#x} after its unpark");
-            let flags = pt.translate(&w.mem, a).unwrap().flags;
-            assert_eq!(flags.contains(PageFlags::FILE), of_file(a), "{a:#x}");
+            assert_eq!(pt.is_file(&w.mem, a), of_file(a), "{a:#x}");
         }
         cells.push((pt, model));
     }
