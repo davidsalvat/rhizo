@@ -154,8 +154,9 @@ result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
 - a thread that faults between two pieces (its code page is gone) enters its
-  handler with the call not made: it is made from its start after it, and
-  what a `mmap` or `brk` mapped goes, as at a suspend;
+  handler with the call not made: it is made from its start after it. A
+  memory call can take that page away itself, and map it anew before it ends:
+  there the kernel goes on with the call in place of the thread;
 - any other leaves a thread that is *runnable* with progress to go on. When
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
@@ -167,17 +168,14 @@ When a cell is suspended between two pieces:
 |---|---|---|
 | `read`, `write` and the like | the count | A runnable thread with a count goes on from it, as after a volume's wait |
 | `getrandom` | nothing: made again from its start | the bytes are random either way |
-| `munmap`, `mprotect` | the same | What is done is a hole, or has its new permission. Doing it again changes nothing, and other threads map in between only after a load, which is the order "their call, then this one" |
-| `mmap` with `MAP_FIXED` | the same | it unmaps its range first, as it does today |
-| `mmap` elsewhere, `brk` that grows | the same, after the suspend unmapped its part | see below |
+| memory calls | nothing: the suspend ends them first | see below |
 
-A template is saved too, and has no memory call half way either: a cell that
-becomes one makes it again from its start. The last row is the hard one: made again, the call would find its own pages
-where it wants to map. The suspend unmaps the part first. Nobody was told
-its address, and its pages are zero, so nothing is lost. That costs almost
-nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
-pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
-known (#628).
+Made again from its start after a load, a `mmap` with `MAP_FIXED` would leave
+its hole for the other threads to fall into, and one elsewhere would meet its
+own pages. So the suspend goes on with the call to its end, as does a cell
+that becomes a template. The host waits for the rest of one call, as it did
+before this change, and only here: a suspend already looks at every page of
+the cell, and copies those it shares.
 
 **Copies of a live cell.** A memory call keeps its progress in a copy, which has the same tables: none of the above is needed.
 `getrandom` does not: each copy makes it again from its first byte, and the
