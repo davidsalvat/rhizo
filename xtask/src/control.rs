@@ -7762,18 +7762,21 @@ fn scoped_transfers(
     if let Request::Load { host, .. } = &mut request {
         *host = slow.host;
     }
-    let fed = thread::spawn(move || -> Result {
+    let (fed, ended) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || -> Result {
         let mut into = slow.accept()?;
-        while into.write_all(&[0]).is_ok() {
-            thread::sleep(Duration::from_secs(1));
+        // Until the reply came: QEMU's network may keep it open for longer.
+        let second = Duration::from_secs(1);
+        while ended.recv_timeout(second) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            into.write_all(&[0]).map_err(|e| e.to_string())?;
         }
         Ok(())
     });
     let (before, t0) = (free_mib()?, Instant::now());
     let mut operator = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
     let slow = ask(&mut operator, 1, &request, None)?;
-    let _ = fed.join();
     let took = t0.elapsed();
+    drop(fed);
     if !matches!(&slow, Err(why) if why.contains("stalled")) || took > Duration::from_secs(20) {
         return fail(
             "a load of a byte a second ends as stalled within 20 s",
