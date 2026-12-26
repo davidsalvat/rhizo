@@ -5,7 +5,9 @@ use crate::arch::cpu::{self, CpuTlb};
 use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(feature = "cells")]
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "cells")]
 use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
