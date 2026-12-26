@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cell::{now_ns, read_frames};
+use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{Decoder, Item, Request};
 use rhizo_sched::{ASKS_NS, Pace, SLICE_NS, Turn};
@@ -11,6 +12,7 @@ use rhizo_sched::{ASKS_NS, Pace, SLICE_NS, Turn};
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_slice_runs_after_each_turn_of_requests),
     ktest_case!(short_requests_add_up),
+    ktest_case!(a_cell_with_a_cpu_of_its_own_has_its_slice),
     ktest_case!(a_cell_whose_sleep_ends_among_requests_runs),
     ktest_case!(requests_go_on_while_nothing_is_ready),
     ktest_case!(requests_are_read_one_by_one),
@@ -108,6 +110,33 @@ fn short_requests_add_up() {
         assert!(ran >= SLICE_NS, "cells ran {ran} ns");
     }
     assert!(cells.iter().all(|&id| host.kill(id)));
+}
+
+/// Spec `control-plane`, "Cells on other CPUs only": the boot CPU has no
+/// cell to run, and still leaves the only one there is, which has CPUs of
+/// its own, a slice after each turn of requests.
+fn a_cell_with_a_cpu_of_its_own_has_its_slice() {
+    if crate::smp::count() < 4 {
+        return;
+    }
+    let mut host = Host::new();
+    let spin = spawn(&mut host, "spin", &[]);
+    let spec = Spec {
+        cpus: 0b1100,
+        ..Spec::default()
+    };
+    host.place(spin, HOST, spec, 0).expect("its set");
+    let mut turn = Turn::new();
+    for _ in 0..10 {
+        let n = answer(&host, &mut turn, 1000);
+        assert!(n as u64 <= ASKS_NS / REQUEST_NS, "{n} requests in a turn");
+        assert!(!host.wants_cpu(), "not for the boot CPU");
+        let from = now_ns();
+        run(&mut host, &mut turn, |_| false);
+        let ran = now_ns() - from;
+        assert!(ran >= SLICE_NS, "it ran for {ran} ns");
+    }
+    assert!(host.kill(spin));
 }
 
 /// Spec `control-plane`, "A sleep that ends meanwhile": the only cell sleeps
