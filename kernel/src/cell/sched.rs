@@ -155,7 +155,9 @@ pub(super) fn running_on(s: &Shared, id: u32) -> u32 {
 pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
     let _p = cost::scope(Part::Sched);
     let _timed = prof::Timed::new(Count::SchedCycles);
+    let t0 = now_ns();
     shared.with(|s| {
+        super::gang::lp::shared(cpu, t0);
         if s.stopping {
             s.idle &= !(1 << cpu);
             return Take::Stop;

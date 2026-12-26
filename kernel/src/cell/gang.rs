@@ -77,9 +77,22 @@ impl Gang {
         ptr: GangPtr,
         f: impl FnOnce(&mut GangCell) -> R,
     ) -> R {
+        let (me, t0, n0) = (crate::arch::cpu::index(), now_ns(), lp::TAKEN.load(Ordering::Relaxed));
         self.cell.with(|cell| {
+            let t1 = now_ns();
+            let n = lp::TAKEN.fetch_add(1, Ordering::Relaxed);
+            if me == 0 && lp::GANG.fetch_max(t1 - t0, Ordering::Relaxed) < t1 - t0 {
+                lp::OTHERS.store(n - n0, Ordering::Relaxed);
+            }
+            if lp::LAST.swap(me as u64, Ordering::Relaxed) == me as u64 {
+                let row = lp::ROW.fetch_add(1, Ordering::Relaxed) + 1;
+                lp::ROWS.fetch_max(row, Ordering::Relaxed);
+            } else {
+                lp::ROW.store(1, Ordering::Relaxed);
+            }
             let result = f(cell);
             cell.offer(shared, ptr);
+            lp::HOLD.fetch_max(now_ns() - t1, Ordering::Relaxed);
             if self.hold.load(Ordering::Relaxed) {
                 self.hold.store(false, Ordering::Release);
             }
@@ -610,7 +623,9 @@ fn leave_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
     }
     user::leave_user();
     // The last CPU to leave still runs the cell until it gives it back.
+    let t0 = now_ns();
     let last = shared.with(|s| {
+        lp::shared(cpu, t0);
         let last = s.gangs.leave(cpu, ptr);
         if !last {
             // The last one charges its own as it gives the cell back
@@ -633,4 +648,19 @@ fn leave_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
     } = cell.into_inner();
     live.clean = clean.into_inner();
     give_back(shared, cpu, live, ending.map_or(Back::File, Back::End));
+}
+
+/// Temporary measurements.
+pub mod lp {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    macro_rules! all { ($($n:ident),*) => {
+        $(pub static $n: AtomicU64 = AtomicU64::new(0);)*
+        pub const ALL: &[(&str, &AtomicU64)] = &[$((stringify!($n), &$n)),*];
+    } }
+    all!(GANG, OTHERS, HOLD, ROWS, SHARED, LOOP, LOOPS, END, TAKEN, ROW, LAST);
+    pub fn shared(cpu: usize, t0: u64) {
+        if cpu == 0 {
+            SHARED.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
+        }
+    }
 }

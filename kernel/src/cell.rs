@@ -105,6 +105,7 @@ use frames::*;
 #[cfg(feature = "ktest")]
 pub use frames::{cell_frames, split_a_page_alone};
 use gang::*;
+pub use gang::lp;
 use handles::*;
 pub use host::*;
 pub use image::*;

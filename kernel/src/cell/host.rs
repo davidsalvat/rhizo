@@ -700,10 +700,13 @@ impl Host {
         }
         loop {
             self.poll_wire(now_ns());
+            let t0 = now_ns();
+            let mut ran = true;
             match take(&self.shared, 0, false) {
                 Take::Run(live, now) => run_slice(&self.shared, 0, live, now, cpus > 1),
                 Take::Join(gang, nudged) => join_gang(&self.shared, 0, gang, nudged),
                 Take::Wait(wake) => {
+                    ran = false;
                     self.wait_or_poll(wake, false);
                 }
                 Take::Look => {}
@@ -714,11 +717,16 @@ impl Host {
                 }
                 Take::Stop => break,
             }
+            if ran {
+                super::gang::lp::LOOP.fetch_max(now_ns() - t0, Ordering::Relaxed);
+                super::gang::lp::LOOPS.fetch_add(1, Ordering::Relaxed);
+            }
             self.collect();
             if stop(self) {
                 break;
             }
         }
+        let t0 = now_ns();
         if cpus > 1 {
             self.shared.with(|s| s.stopping = true);
             for cpu in 1..cpus {
@@ -728,6 +736,7 @@ impl Host {
                 crate::smp::join(cpu);
             }
             self.others = false;
+            super::gang::lp::END.store(now_ns() - t0, Ordering::Relaxed);
             crate::heap::reclaim_tables(); // the other CPUs can flush now
             let state = self.state();
             state.stopping = false;

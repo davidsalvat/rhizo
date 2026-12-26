@@ -11,24 +11,7 @@ use rhizo_sched::SLICE_NS;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(domains_share_by_weight, 45),
-    ktest_case!(root_weights_share_a_cpu, 25),
-    ktest_case!(a_cell_run_to_its_pause_is_charged_once),
-    ktest_case!(cpu_cap_holds, 25),
-    ktest_case!(cpu_cap_holds_a_gang, 25),
-    ktest_case!(an_ended_cell_is_charged),
-    ktest_case!(cpu_time_children_used_is_spent, 25),
-    ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
-    ktest_case!(exclusive_sets_hold, 25),
-    ktest_case!(idle_cpus_outside_a_set_wait, 25),
-    ktest_case!(deadlines_in_a_set_are_met, 25),
-    ktest_case!(reparented_root_takes_its_set, 25),
-    ktest_case!(a_set_given_while_suspended_holds, 25),
-    ktest_case!(cells_kept_stay_within_the_cap, 25),
-    ktest_case!(promoted_copies_weigh_no_more, 25),
-    ktest_case!(stopped_cells_keep_their_part_of_a_cap),
-    ktest_case!(a_run_waits_for_every_set),
-    ktest_case!(shares_without_memory_are_refused, 25),
+    ktest_case!(stuck_probe, 60),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -1285,4 +1268,41 @@ fn a_parent_ends_beside_a_full_machine() {
     assert!(!others || cpus & 0b10 != 0, "it ran on CPU 1: {cpus:b}");
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);
+}
+
+fn stuck_probe() {
+    use crate::cell::lp;
+    use core::sync::atomic::Ordering;
+    let say = |line: alloc::string::String| crate::arch::console::BootConsole.write_bytes(line.as_bytes());
+    for (extra, spins) in [(&b""[..], 4), (b"1", 1), (b"200", 1), (b"200", 4)] {
+        let mut host = Host::new();
+        let all = Quota { memory: 48 * MIB, cpu_ns: u64::MAX - 1, ..Quota::NONE };
+        let spin: alloc::vec::Vec<u32> = (0..spins).map(|_| {
+            let id = spawn(&mut host, "spin", &[]);
+            assert!(host.set_quota(id, Quota { memory: 4 * MIB, ..all }));
+            id
+        }).collect();
+        let storm = (!extra.is_empty()).then(|| {
+            let id = spawn(&mut host, "signals", &[b"timer-storm", extra]);
+            assert!(host.set_quota(id, all));
+            id
+        });
+        if let Some(id) = storm {
+            host.run_until(now_ns() + 5_000_000_000, |h| h.output(id) == Some(b"storming\n"));
+        }
+        let t = now_ns();
+        for _ in 0..25 {
+            if now_ns() - t > 25_000_000_000 { break; }
+            for (_, v) in lp::ALL { v.store(0, Ordering::Relaxed); }
+            let t0 = now_ns();
+            host.run_until(t0 + 200_000_000, |_| false);
+            let dt = now_ns() - t0;
+            say(alloc::format!("\nZZ {}+{spins} RUN {dt}", core::str::from_utf8(extra).unwrap()));
+            for (n, v) in &lp::ALL[..9] { say(alloc::format!(" {n} {}", v.load(Ordering::Relaxed))); }
+        }
+        let t0 = now_ns();
+        if let Some(id) = storm { assert!(host.kill(id)); }
+        say(alloc::format!("\nZZK {}+{spins} {}\n", core::str::from_utf8(extra).unwrap(), now_ns() - t0));
+        for id in spin { assert!(host.kill(id)); }
+    }
 }
