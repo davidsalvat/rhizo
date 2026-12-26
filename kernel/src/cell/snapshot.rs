@@ -420,7 +420,8 @@ impl Host {
         let mut live = self.new_live(cell, capture, echo, fs, used);
         if let Some(meter) = aside {
             live.cell.quota.memory = memory;
-            let more = live.frames.move_limit(live.cell.quota.frames());
+            let more = live.frames.move_limit(live.cell.quota.frames())
+                + live.frames.move_budget(self.module_frames(id));
             memory::RESERVE.add(more - meter.end() as i64);
         }
         if live.frames.limit() < Quota::NONE.frames() {

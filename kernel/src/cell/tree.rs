@@ -61,6 +61,10 @@ fn told(e: TreeError, at: u32) {
     }
 }
 
+/// See [`Host::most_free_between_ends`].
+#[cfg(feature = "ktest")]
+static MOST_FREE: AtomicU64 = AtomicU64::new(0);
+
 impl Host {
     /// Runs `f`, which takes the identifiers of what cell `by` asked for, and
     /// counts those it took, whether it then failed or not: what fails
@@ -717,8 +721,8 @@ impl Host {
         self.tree.get().may_wait(parent, used, bytes, waiting)
     }
 
-    /// A cell ended (`Ending::Suspended` excepted): applies its end to the tree once the
-    /// host is between operations ([`settle`]).
+    /// A cell ended (`Ending::Suspended` excepted): applies its end to the
+    /// tree once the host is between operations ([`settle`]).
     ///
     /// [`settle`]: Self::settle
     pub(super) fn ended(&mut self, f: &Finished) {
@@ -777,7 +781,18 @@ impl Host {
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
             let now = super::budgets::clock();
-            let Ok(ended) = self.tree_mut(|t| t.end(id, now, &mut fresh_domain)) else {
+            let ended = self.tree_mut(|t| t.end(id, now, &mut fresh_domain));
+            // Under a walk (design D1 of `tree-in-parts`) its node stays, and
+            // its charges on its parent: what is set aside for it has to stay
+            // too, for whoever opens walks. Nobody does yet.
+            debug_assert!(
+                match &ended {
+                    Ok(_) => aside == 0 || self.tree.get().get(id).is_none(),
+                    Err(e) => *e != TreeError::Closing,
+                },
+                "a walk's cell gives nothing back yet"
+            );
+            let Ok(ended) = ended else {
                 memory::RESERVE.release(aside);
                 continue;
             };
@@ -860,7 +875,16 @@ impl Host {
             // Its parent got its reservation back, less promoted ones: what
             // was still set aside for those that ended goes in the same step.
             let more = self.sync_up(parent);
+            // A parent that ended too got nothing: its own end, whose record
+            // `sync_up` found, gives all of it to the next one up.
+            if aside != 0
+                && let Some(end) = self.ends.iter_mut().find(|e| e.id == parent)
+            {
+                end.aside += core::mem::take(&mut aside);
+            }
             memory::RESERVE.add(more - aside as i64);
+            #[cfg(feature = "ktest")]
+            MOST_FREE.fetch_max(memory::free_for_cells(), Ordering::Relaxed);
         }
         self.settling = false;
         self.release_held();
@@ -868,6 +892,13 @@ impl Host {
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
+    }
+
+    /// The most frames free for cells after any of the ends applied since
+    /// the last call: what another CPU may have seen between two of them.
+    #[cfg(feature = "ktest")]
+    pub fn most_free_between_ends() -> u64 {
+        MOST_FREE.swap(0, Ordering::Relaxed)
     }
 
     /// Gives cell `id` (live or a template) what its node says: its number,

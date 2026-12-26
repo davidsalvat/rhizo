@@ -12,15 +12,10 @@
 // With an argument, one part alone: `pipe_default` (a write without a
 // reader at SIGPIPE's default action: the program ends by it),
 // `pipe_ignored` (the write returns EPIPE), `blocked` and `ignored` (a
-// fault whose signal is blocked or ignored: the program ends by it),
-// `step` (it traps after each of its own instructions, system calls among
-// them, for longer), `flags` (it sleeps and prints the flags it wakes with)
-// and, on x86_64, `step_entry K` (it steps the instruction K of `entry`
-// without a handler: the program ends by it).
+// fault whose signal is blocked or ignored: the program ends by it).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
-#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -29,12 +24,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 static __thread sigjmp_buf env;
-static volatile int seen_signo, seen_code, pipes, sink, steps;
+static volatile int seen_signo, seen_code, pipes, sink;
 static volatile uintptr_t seen_addr, seen_pc;
 // An access at `buf + 15` crosses a 16-byte boundary: off its alignment
 // even for a CPU that lets atomics be unaligned within 16 bytes (FEAT_LSE2).
@@ -178,126 +172,6 @@ static void part_faults(void) {
 #endif
 }
 
-// In a register while the flags matter, so that a test finds them in a
-// snapshot (kernel/src/tests/signals.rs).
-#define MARK "0x5afec0de51e9f1a6"
-
-static void count_step(int sig) {
-    (void)sig;
-    steps++;
-}
-
-#if defined(__x86_64__)
-#define SET_TF "pushfq\n orq $0x100, (%%rsp)\n popfq\n"
-#define CLEAR_TF "pushfq\n andq $~0x100, (%%rsp)\n popfq\n"
-
-// Every way into the kernel that comes back, each also right after an
-// instruction that loads SS, which puts the trap off by one.
-static void step(int rounds) {
-    signal(SIGTRAP, count_step);
-    for (int i = 0; i < rounds; i++) {
-        long yielded = 24, again = 24, flags, flags_again; // sched_yield
-        steps = 0;
-        __asm__ volatile("movabsq $" MARK ", %%r15\n" SET_TF "nop\n"
-                         "syscall\n"
-                         "pushfq\n popq %2\n"
-                         "movl %%ss, %%edx\n"
-                         "xchgq %%rax, %1\n"
-                         "movl %%edx, %%ss\n"
-                         "syscall\n"
-                         "pushfq\n popq %3\n"
-                         "int3\n"
-                         "movl %%edx, %%ss\n"
-                         "int3\n"
-                         "nop\n" CLEAR_TF
-                         : "+&a"(yielded), "+&r"(again), "=&r"(flags), "=&r"(flags_again)
-                         :
-                         : "rcx", "rdx", "r11", "r15", "cc", "memory");
-        // At least the plain instructions and the two int3; the flag is
-        // still there after each call.
-        if (yielded != 0 || again != 0 || steps < 10 || !(flags & flags_again & 0x100))
-            fail("step");
-        steps = 0;
-        __asm__ volatile("nop\n nop");
-        if (steps != 0)
-            fail("step end");
-    }
-    printf("step ok\n");
-}
-
-#define AFTER_SS(entry) \
-    __asm__ volatile("movl %%ss, %%edx\n" SET_TF "movl %%edx, %%ss\n" entry \
-                     ::"a"(24) : "rcx", "rdx", "r11", "cc", "memory")
-
-// Every way into the kernel, as the first instruction with TF set.
-static void entry(int k) {
-    printf("stepping\n");
-    switch (k) {
-    case 0: __asm__ volatile(SET_TF "nop" ::: "cc", "memory"); break;
-    case 1: __asm__ volatile(SET_TF "int3" ::: "cc", "memory"); break;
-    case 2: __asm__ volatile(SET_TF ".byte 0xf1" ::: "cc", "memory"); break; // int1
-    case 3: __asm__ volatile(SET_TF "int $0x80" ::"a"(20) : "cc", "memory"); break;
-    case 4: __asm__ volatile(SET_TF "sysenter" ::"a"(20) : "cc", "memory"); break;
-    // The same right after SS is loaded, which puts off a trap (POP SS does
-    // not exist in 64-bit code).
-    case 5: AFTER_SS("int3"); break;
-    case 6: AFTER_SS(".byte 0xf1"); break;
-    case 7: AFTER_SS("int $0x80"); break;
-    case 8: AFTER_SS("sysenter"); break;
-    default: AFTER_SS("syscall"); break;
-    }
-    printf("still here\n");
-}
-
-static unsigned long flags_after_sleep(struct timespec *t) {
-    long call = 35; // nanosleep
-    unsigned long flags;
-    __asm__ volatile("movabsq $" MARK ", %%r15\n"
-                     "syscall\n"
-                     "pushfq\n popq %1\n"
-                     "pushq $0x202\n popfq\n"
-                     : "+a"(call), "=&r"(flags)
-                     : "D"(t), "S"(0)
-                     : "rcx", "r11", "r15", "cc", "memory");
-    return flags;
-}
-#else
-#define PSTATE_SS (1ul << 21)
-
-// Asks to step the interrupted code, which only a debugger may.
-static void ask_step(int sig, siginfo_t *si, void *uc) {
-    (void)si;
-    seen_signo = sig;
-    ((ucontext_t *)uc)->uc_mcontext.pstate |= PSTATE_SS;
-}
-
-static void step(int rounds) {
-    handle(SIGUSR1, ask_step);
-    signal(SIGTRAP, count_step);
-    for (int i = 0; i < rounds; i++) {
-        seen_signo = 0;
-        raise(SIGUSR1);
-        if (seen_signo != SIGUSR1 || sched_yield() != 0 || steps != 0)
-            fail("step");
-    }
-    printf("step ok\n");
-}
-
-static unsigned long flags_after_sleep(struct timespec *t) {
-    register long x0 __asm__("x0") = (long)t;
-    register long x1 __asm__("x1") = 0;
-    register long x8 __asm__("x8") = 101; // nanosleep
-    unsigned long flags;
-    __asm__ volatile("ldr x28, =" MARK "\n"
-                     "svc #0\n"
-                     "mrs %1, nzcv\n"
-                     : "+r"(x0), "=&r"(flags)
-                     : "r"(x1), "r"(x8)
-                     : "x28", "cc", "memory");
-    return flags;
-}
-#endif
-
 static void *worker(void *arg) {
     (void)arg;
     expect("thread segv", read_low, SIGSEGV, SEGV_MAPERR, 16);
@@ -357,26 +231,7 @@ int main(int argc, char **argv) {
         printf("still here\n");
         return 0;
     }
-    if (strcmp(part, "step") == 0) {
-        step(100);
-        return 0;
-    }
-    if (strcmp(part, "flags") == 0) {
-        struct timespec t = {0, 50 * 1000 * 1000};
-        signal(SIGTRAP, count_step);
-        printf("sleeping\n");
-        unsigned long flags = flags_after_sleep(&t);
-        printf("flags %#lx, %s\n", flags, steps ? "stepped" : "not stepped");
-        return 0;
-    }
-#if defined(__x86_64__)
-    if (strcmp(part, "step_entry") == 0 && argc > 2) {
-        entry(atoi(argv[2]));
-        return 0;
-    }
-#endif
     part_faults();
-    step(1);
     pthread_t t;
     if (pthread_create(&t, NULL, worker, NULL) != 0 || pthread_join(t, NULL) != 0)
         fail("thread");

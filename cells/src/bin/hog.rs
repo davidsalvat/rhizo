@@ -8,8 +8,9 @@
 //! `add-cell-hierarchy`: files count in its memory). With argument `wait`,
 //! it starts only once the host gave it a file `/go` (`wait hold`: and
 //! keeps what it took until it is ended; `wait write`: as `write`, kept
-//! too; `wait quit`: and exits instead); with `hold`, it takes the last pages one at a time and keeps what
-//! it took until it is ended (a reserved root's neighbour).
+//! too; `wait quit`: and exits instead); with `hold`, it takes the last
+//! pages one at a time and keeps what it took until it is ended (a
+//! reserved root's neighbour).
 //! Memory the kernel takes for it besides its pages (change
 //! `meter-unmetered-memory`), each followed by `exhausted` and kept until
 //! it is ended:

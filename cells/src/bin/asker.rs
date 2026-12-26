@@ -622,6 +622,7 @@ fn spawn() -> i32 {
     }
 }
 
+/// Asks with nothing left of its memory limit, each time the host says so.
 /// Takes all the memory the cell may.
 fn fill() {
     loop {
@@ -648,7 +649,6 @@ fn retry() -> i32 {
     }
 }
 
-/// Asks with nothing left of its memory limit, each time the host says so.
 fn full() -> i32 {
     let k = open_kernel();
     done(k, b"template", SPAWN, template(b"copy", 8, 1).get());

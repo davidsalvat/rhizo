@@ -1332,8 +1332,7 @@ impl Abi {
                 Err(e) => -e.errno(),
             },
             // Robust futex lists are never walked (no thread dies holding a
-            // lock without its cell ending too: a signal that ends a
-            // thread ends the cell).
+            // lock without its cell ending too: there are no signals).
             Some(Sys::SetRobustList) => 0,
             // Declined on purpose (as on Linux built without it): libc falls
             // back, so it is not reported as missing.

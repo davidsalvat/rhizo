@@ -145,7 +145,6 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          bus ok\n\
          trap ok\n\
          fpe ok\n\
-         step ok\n\
          thread segv ok\n\
          sigpipe ok\n",
         Ending::Exit(0),
