@@ -584,10 +584,8 @@ impl Host {
                 ..Spec::default()
             },
         );
-        if !ids_below(ASKED_IDS) {
-            return Err(ENOMEM.into());
-        }
-        let mut child = self.template_copy(by, template)?;
+        let made = self.taking_id(by, |h| h.template_copy(by, template));
+        let mut child = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, false, true) {
             self.discard(&child);
             return Err(cap_errno(e).into());

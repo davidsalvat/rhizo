@@ -969,6 +969,8 @@ fn shares_without_memory_are_refused() {
     a_cell_moves_its_children_beside_a_full_machine();
     part("full");
     a_cell_with_nothing_left_is_refused();
+    part("retry");
+    requests_refused_for_memory_count_what_they_took();
     part("loud");
     loud_cells_leave_room_for_a_move();
     part("limit");
@@ -1051,12 +1053,15 @@ fn a_cell_with_nothing_left_is_refused() {
         !crate::cell::cells_may_take(FRAME_SIZE),
         "only the reserve is left"
     );
+    let (ids, counted) = (crate::cell::next_id(), asked(&host));
     assert!(host.wake(asker));
     let refused = "\nfull\nreparent 12\npromote 12\nasked\n";
     host.run(|h| said(h, asker, "\nasked\n") && h.asleep(asker));
     let after = host.tree().clone();
     full.free();
     assert!(said(&mut host, asker, refused), "a move and a promotion");
+    let took = u64::from(crate::cell::next_id() - ids);
+    assert_eq!(asked(&host) - counted, took, "what the refused ones took");
     assert_eq!(after, before, "a refused move changes nothing");
     assert!(host.wake(asker));
     let done = "\nasked\nreparent 0\npromote 0\nasked\n";
@@ -1068,6 +1073,45 @@ fn a_cell_with_nothing_left_is_refused() {
     let left: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
     assert_eq!(left.len(), 1, "the promoted child");
     assert!(left.into_iter().all(|id| host.kill(id)));
+}
+
+/// How many identifiers cells asked for.
+fn asked(host: &Host) -> u64 {
+    host.tree().asked_most().map_or(0, |a| a.all)
+}
+
+/// Hostile, spec `cells`, "A domain leaves identifiers to the others": a cell
+/// refused for memory again and again is counted the identifiers those
+/// requests took and no more: it does not use up what its domain may ask for
+/// without using up identifiers.
+fn requests_refused_for_memory_count_what_they_took() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000));
+    let (asker, template) = asker(&mut host, b"retry", 16);
+    let stranger = spawn(&mut host, "idle", &[]);
+    host.run(|h| said(h, asker, "full\n") && h.asleep(asker));
+    let (ids, before) = (crate::cell::next_id(), asked(&host));
+    let mut out = Vec::from(host.output(asker).expect("live"));
+    for _ in 0..8 {
+        out.extend_from_slice(b"spawn 122\n");
+        assert!(host.wake(asker));
+        host.run(|h| h.output(asker).is_none_or(|o| o.len() >= out.len()) && h.asleep(asker));
+    }
+    assert_eq!(
+        host.output(asker),
+        Some(&out[..]),
+        "no memory left for a child"
+    );
+    let took = u64::from(crate::cell::next_id() - ids);
+    assert_eq!(asked(&host) - before, took);
+    // One refused for its rights takes none.
+    for _ in 0..8 {
+        let denied = host.reparent(stranger, HOST, Actor::Cell(asker));
+        assert_eq!(denied, Err(TreeError::Denied));
+    }
+    assert_eq!(asked(&host) - before, took);
+    host.kill_tree(asker, Actor::Host).expect("ended");
+    assert!(host.drop_template(template) && host.kill(stranger));
 }
 
 /// An `asker` in `role` with `mib` MiB, room for children and a template to
