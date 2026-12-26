@@ -3883,8 +3883,8 @@ fn modules_part(p: &ModulesPart) -> Result {
 /// CPython agent against the host's fake model, its transcript checked.
 /// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
-    if std::env::var_os("RHIZO_PROBE_ALL").is_some() {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
+    if std::env::var_os("RHIZO_PROBE_ALL").is_some() {
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
     let fail = |why: String| {
         Failure::new("control", "the kernel records each save before it sends it")
