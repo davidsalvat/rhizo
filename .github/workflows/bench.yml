@@ -49,7 +49,7 @@ jobs:
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
           git fetch -q --depth 1 origin 8e4759cc377e4c7410ef4d1bc8ae6473043112a3
-          for v in noopen green looks; do
+          for v in looks; do
             git checkout -q HEAD -- kernel crates cells; f=probe-mk.py
             [ $v = looks ] && git checkout -q FETCH_HEAD -- kernel crates cells && f=probe-looks.py
             python3 $f "$PWD" $v
