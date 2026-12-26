@@ -1000,8 +1000,8 @@ fn copies_of_a_secret() {
     assert_eq!(all.len(), 1, "one copy");
     // "kept" is the parent's bytes seen, "FAIL" a mix; nothing, with
     // another ending, a copy that had not looked yet.
-    let said = String::from_utf8_lossy(&all[0].output);
-    assert_eq!((all[0].ending, &*said), (Ending::Exit(0), "wiped\n"));
+    let said = core::str::from_utf8(&all[0].output);
+    assert_eq!((all[0].ending, said), (Ending::Exit(0), Ok("wiped\n")));
 }
 
 /// One round of [`a_reserved_root_copies_file_pages`].
