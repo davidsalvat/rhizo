@@ -242,7 +242,7 @@ pub struct PageName {
 /// A regular file held as it was when taken ([`Fs::held_file`]): a write to
 /// the file, or its end, changes nothing here.
 #[derive(Debug, Clone)]
-pub struct HeldFile(Arc<Inode>);
+pub struct HeldFile(Arc<Inode>, Ino);
 
 impl HeldFile {
     fn file(&self) -> &File {
@@ -1177,23 +1177,7 @@ impl Tables {
         Ok(())
     }
 
-    /// Closes the descriptors marked close-on-exec (`execve`): all of them
-    /// or, without memory for what that copies, none.
-    pub fn close_on_exec(&mut self) -> Result<()> {
-        let marked: Vec<Fd> = (0..self.fds.len() as Fd)
-            .filter(|&fd| matches!(self.fds[fd as usize], Some((_, true))))
-            .collect();
-        let gone = |fd: Fd| marked.binary_search(&fd).is_ok();
-        self.may_close_all(gone)?;
-        self.forget_interests(gone);
-        for &fd in &marked {
-            let d = self.description(fd)?;
-            self.drop_fd(fd, d);
-        }
-        Ok(())
-    }
-
-    /// Whether [`close_on_exec`](Self::close_on_exec) would close any.
+    /// Whether a descriptor is marked close-on-exec.
     pub fn has_cloexec(&self) -> bool {
         self.fds.iter().flatten().any(|&(_, cloexec)| cloexec)
     }
@@ -1692,7 +1676,7 @@ impl Tables {
 
     fn hold(&self, ino: Ino) -> Result<HeldFile> {
         match &self.inode(ino).node {
-            Node::File(_) => Ok(HeldFile(self.record(ino).clone())),
+            Node::File(_) => Ok(HeldFile(self.record(ino).clone(), ino)),
             Node::Dir { .. } => Err(Error::IsDir),
             Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
                 Err(Error::NoDevice)

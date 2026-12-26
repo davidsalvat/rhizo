@@ -193,7 +193,10 @@ own CPU time, and a CPU limit counts it.
    new page table and registers, close-on-exec descriptors close, handlers go
    back to default, the alternate stack goes, and so does what described the old
    space (write-or-execute and wipe-on-fork ranges, what a lazy resume had still
-   to bring in, the deadlines of waits).
+   to bring in, the deadlines of waits). `/proc/self/exe` is the new
+   program's file from then on, told by the file the load held and not by its
+   path: the call may have named a descriptor, and the host may have written the
+   file meanwhile. The old one is let go.
 5. **The kernel lets go of the old space** and frees it as it does an ending
    cell's: today in one go, and in steps of 512 references once
    `free-in-pieces` 2.1 is in. The new program has not run yet.

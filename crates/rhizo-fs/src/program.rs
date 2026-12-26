@@ -15,11 +15,25 @@ impl Fs {
     /// was just started; none if a descriptor may write to that file.
     /// Copies no table others share.
     pub fn set_program(&mut self, path: &[u8]) {
-        let program = self.file_at(path).ok().map(|(ino, _)| ino).filter(|&ino| {
-            let writes = |d: &Desc| d.target == Target::Inode(ino) && d.flags & 3 != 0;
-            !self.descs.iter().flatten().any(writes)
-        });
-        self.hold_program(program);
+        let ino = self.file_at(path).ok().map(|(ino, _)| ino);
+        self.hold_program(ino.filter(|&ino| !self.is_written(ino)));
+    }
+
+    /// The program of `file` takes the place of the cell's (`execve`): the
+    /// descriptors marked close-on-exec are closed, and the program is that
+    /// file, as [`set_program`](Self::set_program) says; none if the file is
+    /// no longer as it was held. Without memory for what closing copies,
+    /// nothing changes. Copies no table others share if none is marked.
+    pub fn exec(&mut self, file: &HeldFile) -> Result<()> {
+        let now = self.inodes.get(file.1 as usize).and_then(Option::as_ref);
+        let ino = now
+            .is_some_and(|i| Arc::ptr_eq(i, &file.0))
+            .then_some(file.1);
+        if self.is_shared() && !self.has_cloexec() {
+            self.hold_program(ino.filter(|&ino| !self.is_written(ino)));
+            return Ok(());
+        }
+        Arc::make_mut(&mut self.tables).exec(ino)
     }
 
     /// The number of the program's file while it has a name: what an
@@ -51,6 +65,37 @@ impl Fs {
 }
 
 impl Tables {
+    /// Whether a descriptor may write to `ino`.
+    fn is_written(&self, ino: Ino) -> bool {
+        let writes = |d: &Desc| d.target == Target::Inode(ino) && d.flags & 3 != 0;
+        self.descs.iter().flatten().any(writes)
+    }
+
+    /// See [`Fs::exec`].
+    fn exec(&mut self, ino: Option<Ino>) -> Result<()> {
+        let marked: Vec<Fd> = (0..self.fds.len() as Fd)
+            .filter(|&fd| matches!(self.fds[fd as usize], Some((_, true))))
+            .collect();
+        let gone = |fd: Fd| marked.binary_search(&fd).is_ok();
+        self.may_close_all(gone)?;
+        // Held before a marked descriptor, all that may be left of a file
+        // with no name, is closed.
+        if let Some(old) = core::mem::replace(&mut self.program, ino) {
+            self.maybe_free(old);
+        }
+        self.forget_interests(gone);
+        for &fd in &marked {
+            let d = self.description(fd)?;
+            self.drop_fd(fd, d);
+        }
+        if let Some(ino) = ino
+            && self.is_written(ino)
+        {
+            self.program = None;
+        }
+        Ok(())
+    }
+
     /// Opens the program's file, to read. `flags` is [`O_PATH_FLAG`] or 0.
     pub fn open_program(&mut self, flags: u32) -> Result<Fd> {
         let ino = self.program.ok_or(Error::NotFound)?;
@@ -174,6 +219,69 @@ mod tests {
         let mut loaded = reloaded(&cell);
         assert_eq!(loaded.read(fd, &mut out, None), Ok(7));
         assert_eq!(exe(&mut loaded), Err(Error::NotFound));
+    }
+
+    /// Another program takes the place of the first: its file is told and
+    /// cannot be written, the first one's can, and goes if it had no name.
+    #[test]
+    fn a_program_takes_the_place_of_another() {
+        for named in [true, false] {
+            let (_, mut cell) = started();
+            cell.own();
+            cell.room = u64::MAX;
+            cell.put_file(b"/bin/new", b"NEW").unwrap();
+            if !named {
+                cell.unlink(None, PATH, false).unwrap();
+            }
+            let new = cell.held_file(None, b"/bin/new").unwrap();
+            cell.exec(&new).unwrap();
+            assert_eq!(exe(&mut cell).unwrap(), b"NEW");
+            assert_eq!(cell.open(None, b"/bin/new", WRITE, 1), Err(Error::TextBusy));
+            match named {
+                true => assert!(cell.open(None, PATH, WRITE, 1).is_ok()),
+                false => assert_eq!(cell.data_bytes(), BLOCK as u64, "the first is gone"),
+            }
+        }
+        // Files shared with others are not copied for it.
+        let (_, mut cell) = started();
+        let same = cell.held_file(None, PATH).unwrap();
+        let other = cell.clone();
+        cell.exec(&same).unwrap();
+        assert!(cell.shares_with(&other));
+        assert_eq!(exe(&mut cell).unwrap(), b"PROGRAM");
+    }
+
+    /// A file with no name, run through a descriptor closed on the way, is
+    /// the program and is held until the next. One changed since it was
+    /// loaded is not told, nor one a descriptor that stays may write to.
+    #[test]
+    fn a_program_is_the_file_that_was_loaded() {
+        let (_, mut cell) = started();
+        cell.own();
+        cell.room = u64::MAX;
+        cell.put_file(b"/tmp", b"NAMELESS").unwrap();
+        let fd = cell.open(None, b"/tmp", READ, 0).unwrap();
+        cell.cloexec(fd, Some(true)).unwrap();
+        cell.unlink(None, b"/tmp", false).unwrap();
+        let file = cell.held_fd(fd).unwrap();
+        cell.exec(&file).unwrap();
+        assert!(cell.kind(fd).is_err());
+        assert_eq!(exe(&mut cell).unwrap(), b"NAMELESS");
+
+        let file = cell.held_file(None, PATH).unwrap();
+        cell.put_file(PATH, b"CHANGED").unwrap();
+        cell.exec(&file).unwrap();
+        assert_eq!(exe(&mut cell), Err(Error::NotFound));
+        assert_eq!(cell.data_bytes(), BLOCK as u64, "the nameless one is gone");
+
+        for marked in [false, true] {
+            let fd = cell.open(None, PATH, WRITE, 1).unwrap();
+            cell.cloexec(fd, Some(marked)).unwrap();
+            let file = cell.held_file(None, PATH).unwrap();
+            cell.exec(&file).unwrap();
+            assert_eq!(exe(&mut cell).is_ok(), marked);
+            let _ = cell.close(fd); // still open if not marked
+        }
     }
 
     /// A program a descriptor may write to is not told: its bytes could
