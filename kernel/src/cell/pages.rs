@@ -16,6 +16,9 @@ const KEPT_PAGES: usize = 65536;
 /// frames are taken and given back like those of [`IMAGES`].
 pub(super) static PAGES: Global<PageCache> = Global::new(PageCache::new(KEPT_PAGES));
 
+/// Throwaway: the domain every private page is asked for.
+pub static FORCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The frames of mapped file pages, from [`PAGES`]; a page written now is
 /// made visible to instruction fetch.
 pub(super) struct KernelPages;
@@ -28,6 +31,11 @@ impl<A: Frames> FilePages<DirectMap, A> for KernelPages {
         mem: &mut DirectMap,
         frames: &mut A,
     ) -> Option<u64> {
+        let scope = match FORCE.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => scope,
+            forced if scope != rhizo_abi::PUBLIC => forced,
+            _ => scope,
+        };
         if page.key().is_none() {
             // A hole or a page past the end is the cell's alone, never kept:
             // it comes from the cell's frames, counted in its memory quota

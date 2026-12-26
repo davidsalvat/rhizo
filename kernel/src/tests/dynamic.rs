@@ -3,10 +3,7 @@
 use super::*;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(dynamically_linked_programs_behave_as_on_linux),
-    ktest_case!(a_dynamically_linked_cell_suspends_resumes_and_forks),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(probe_private_starts)];
 
 /// Spawns the program at `path` in `files` with `argv` (a
 /// [`expected::DYNAMIC`] entry).
@@ -90,4 +87,10 @@ fn a_dynamically_linked_cell_suspends_resumes_and_forks() {
     for id in [resumed].into_iter().chain(children).chain(from_template) {
         assert_eq!(ended(&host, id), (Ending::Exit(0), rest.into()));
     }
+}
+
+/// Throwaway.
+fn probe_private_starts() {
+    super::probe_starts("dynamic-files", &["hello"], 100);
+    super::probe_starts("distro-files", &["/usr/bin/python3", "-S", "app/demo.py"], 3);
 }

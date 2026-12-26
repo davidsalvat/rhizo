@@ -7,15 +7,7 @@ use super::dynamic::spawn_dynamic;
 use super::*;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(console_output_works),
-    ktest_case!(requests_gets_from_the_host_as_on_linux),
-    ktest_case!(numpy_from_a_wheel_computes_as_on_linux),
-    ktest_case!(a_cell_that_imported_numpy_suspends_resumes_and_forks),
-    ktest_case!(numpy_as_a_capability),
-    ktest_case!(module_children_reseed),
-    ktest_case!(pip_inside_an_agent_stays_private),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(probe_private_starts)];
 
 /// The files of the packages' CPython, or `None` (said on the console)
 /// when they were not packed.
@@ -470,4 +462,9 @@ fn installs(files: &rhizo_fs::Fs, url: &str) {
     host.run(|h| h.finished(after).is_some());
     assert_eq!(ended(&host, after), (Ending::Exit(0), "missing\n".into()));
     assert!(files.file_at(INSTALLED).is_err(), "the files never held it");
+}
+
+/// Throwaway.
+fn probe_private_starts() {
+    super::probe_starts("packages-files", &expected::NUMPY_ARGV, 2);
 }

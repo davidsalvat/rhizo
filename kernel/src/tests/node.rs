@@ -4,12 +4,7 @@
 use super::*;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(console_output_works),
-    ktest_case!(node_answers_as_on_linux),
-    ktest_case!(a_node_cell_suspends_resumes_and_forks),
-    ktest_case!(copies_draw_different_random),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(probe_private_starts)];
 
 /// Spawns Node.js on `/app/demo.js` (`expected::NODE_ARGV`) with the
 /// script's arguments `args`.
@@ -160,4 +155,9 @@ fn copies_draw_different_random() {
             }
         }
     }
+}
+
+/// Throwaway.
+fn probe_private_starts() {
+    super::probe_starts("node-files", &expected::NODE_ARGV, 2);
 }

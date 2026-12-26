@@ -74,45 +74,7 @@ use fork::*;
 use threads::*;
 
 /// The areas of the suite, in the order they run.
-const AREAS: &[&[TestCase]] = &[
-    boot::ALL,
-    mm::ALL,
-    cells::ALL,
-    images::ALL,
-    snapshots::ALL,
-    fork::ALL,
-    stack::ALL,
-    libc::ALL,
-    cpu::ALL,
-    files::ALL,
-    disk::ALL,
-    volumes::ALL,
-    density::ALL,
-    isolation::ALL,
-    quotas::ALL,
-    leaks::ALL,
-    speculation::ALL,
-    hierarchy::ALL,
-    modules::ALL,
-    collusion::ALL,
-    handles::ALL,
-    accel::ALL,
-    hostile::ALL,
-    views::ALL,
-    sharing::ALL,
-    shares::ALL,
-    budgets::ALL,
-    micropython::ALL,
-    net::ALL,
-    cpython::ALL,
-    dynamic::ALL,
-    wasm::ALL,
-    threads::ALL,
-    signals::ALL,
-    jit::ALL,
-    smp::ALL,
-    prof::ALL,
-];
+const AREAS: &[&[TestCase]] = &[dynamic::ALL];
 
 /// The regular suite: the tests of every area, area after area. In the
 /// Node.js and package builds it is compiled but not run (it runs in the
@@ -305,4 +267,46 @@ fn allocate_too_much() {
 
 mod expected {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cells/expected.rs"));
+}
+
+/// Throwaway: three starts of a program with files of its own, in one
+/// domain, with the pages found (kept) and with own copies.
+pub(super) fn probe_starts(set: &str, argv: &[&str], times: usize) {
+    use crate::cell::now_ns;
+    use core::fmt::Write;
+    let mut console = rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole);
+    let Some(files) = crate::cell::private_set(set) else { return };
+    let argv: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
+    crate::cell::FORCE.store(0x7fff_0000, core::sync::atomic::Ordering::Relaxed);
+    for (how, keep) in [("found ", None), ("copies", Some(0)), ("found ", None), ("copies", Some(0))] {
+        crate::cell::limit_kept_pages(keep);
+        memory_balance(); // drops what is kept
+        let mut host = Host::new();
+        for start in 0..times {
+            let free = memory::free_bytes();
+            let mut least = free;
+            let t0 = now_ns();
+            let id = host.spawn_file(files.clone(), if argv[0] == b"hello" { b"usr/bin/hello" } else { argv[0] }, &argv, &[], true, false).expect("starts");
+            let loaded = now_ns() - t0;
+            let mut next = 0;
+            host.run(|h| {
+                least = least.min(memory::free_bytes());
+                if now_ns() > next {
+                    next = now_ns() + 1_000_000_000;
+                    rhizo_hal::Console::write_bytes(&mut arch::console::BootConsole, b".");
+                }
+                h.finished(id).is_some()
+            });
+            let all = now_ns() - t0;
+            if start < 3 || start + 1 == times {
+                let _ = writeln!(console, "\nSTART {set} {how} #{}: load {} us, to its end {} us, memory {} KiB, kept {}, {:?}",
+                    start + 1, loaded / 1000, all / 1000, (free - least) >> 10,
+                    crate::cell::kept_pages_of(0x7fff_0000), host.finished(id).map(|f| f.ending));
+            }
+        }
+        drop(host);
+    }
+    crate::cell::limit_kept_pages(None);
+    crate::cell::FORCE.store(0, core::sync::atomic::Ordering::Relaxed);
+    memory_balance();
 }

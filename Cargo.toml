@@ -41,6 +41,9 @@ debug = false
 
 # The ChaCha20 generator runs on every getrandom: optimized in test builds
 # too, which run under emulation (design D1 of add-crypto-random).
+[profile.dev]
+opt-level = 2
+
 [profile.dev.package.rhizo-core]
 opt-level = 3
 
@@ -55,7 +58,7 @@ opt-level = 3
 # used all but 8 bytes of its stack on AArch64). The `control` test step
 # checks the margin left (`kernel/src/stack.rs`).
 [profile.dev.package.rhizo-kernel]
-opt-level = 1
+opt-level = 2
 
 # Its iterator chains are kernel frames of 3 to 6 KiB unoptimized, on the
 # paths that load snapshots and bundles.

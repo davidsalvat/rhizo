@@ -82,6 +82,17 @@ fn published(bytes: &[u8]) -> Fs {
     fs
 }
 
+/// Throwaway: the file set `name`, not published.
+#[allow(dead_code)]
+pub fn private_set(name: &str) -> Option<Fs> {
+    let bytes = test_image(name);
+    (!bytes.is_empty()).then(|| {
+        let mut fs = Fs::decode(bytes).expect("a file system");
+        rhizo_files(&mut fs);
+        fs
+    })
+}
+
 /// The files of the dynamically linked `hello` (`dynamic-files`, packed by
 /// `xtask` with its interpreter and libraries; change
 /// `add-dynamic-linking`), decoded once and published, then shared

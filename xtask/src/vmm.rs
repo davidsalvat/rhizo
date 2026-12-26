@@ -629,7 +629,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
         // Each vCPU's thread is named `CPU <n>/…`, as `--pin` looks for it.
         cmd.args(["-name", "debug-threads=on"]);
     }
-    if opts.accel == Accel::Icount {
+    if !kvm {
         // Time jumps over idle periods instead of following the host's
         // clock, so nothing depends on the host.
         cmd.args(["-icount", "shift=0,sleep=off"]);
