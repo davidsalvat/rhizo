@@ -596,7 +596,7 @@ impl Host {
     /// The memory, CPU time and sockets cell `id` may use itself.
     #[cold]
     #[inline(never)]
-    fn own_quota(&self, id: u32) -> (u64, u64, u32) {
+    pub(super) fn own_quota(&self, id: u32) -> (u64, u64, u32) {
         let own = self.tree.get().own(id).unwrap_or(Limits::ZERO);
         (own.memory, own.cpu_ns, own.sockets)
     }

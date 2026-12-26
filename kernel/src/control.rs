@@ -199,6 +199,9 @@ struct Server {
     stuck: bool,
     /// Connections to cells' published ports (module `publish`).
     inbound: cell::Inbound,
+    /// What reading cells' bytes took and no cell was charged yet: those of
+    /// a frame that did not come whole.
+    unpaid: u64,
     /// What waits in the queue to the host of their bytes.
     ahead: Ahead,
     /// When cells' bytes may move again.
@@ -325,6 +328,7 @@ pub fn serve() {
         scope: None,
         stuck: false,
         inbound: cell::Inbound::new(),
+        unpaid: 0,
         ahead: Ahead::default(),
         pace: Pace::new(),
         asks: Turn::new(),
@@ -361,6 +365,7 @@ pub fn serve() {
         while now_ns() - start < most {
             let from = now_ns();
             let mut bytes = server.read(reads);
+            server.unpaid += bytes;
             reads = reads.saturating_sub(bytes);
             if server.items.is_empty() {
                 moved += bytes;
@@ -368,11 +373,14 @@ pub fn serve() {
             }
             busy = true;
             let mut asked = false;
-            for item in core::mem::take(&mut server.items) {
-                asked |= !item.is_bytes();
+            let mut took = server.shares_of_read();
+            for (at, item) in core::mem::take(&mut server.items).into_iter().enumerate() {
                 let from = item.is_bytes().then(now_ns);
+                asked |= from.is_none();
                 let over = server.handle(item);
-                bytes += from.map_or(0, |t| now_ns() - t);
+                if let Some(from) = from {
+                    took[at].1 += now_ns() - from;
+                }
                 if over {
                     // The reply to the power off goes out before the VM does.
                     link::finish(server.vsock, FINISH_NS);
@@ -381,6 +389,7 @@ pub fn serve() {
                     return;
                 }
             }
+            bytes += server.charge_read(took);
             if asked {
                 server.asks.moved((now_ns() - from).saturating_sub(bytes));
             }
@@ -472,6 +481,7 @@ impl Server {
             self.vsock = vsock;
             self.decoder = Decoder::new();
             self.inbound.cut_all(&mut self.host);
+            self.unpaid = 0;
             // Their replies would be lost with the connection that asked.
             self.waiting.clear();
             if let Some(m) = self.moving.take() {
@@ -2147,8 +2157,10 @@ impl Server {
         let mut left_out = None;
         let first = self.cells.partition_point(|e| e.id < self.turn);
         for i in (first..self.cells.len()).chain(0..first) {
-            let over = now_ns() >= end;
+            let from = now_ns();
+            let over = from >= end;
             let entry = &mut self.cells[i];
+            let (cell, had) = (entry.cell, room);
             let mut sends = ports.binary_search(&entry.cell).is_ok();
             if sends && ports_part > ports_room {
                 left_out.get_or_insert(entry.id);
@@ -2171,6 +2183,7 @@ impl Server {
                 ports_room -= n;
             }
             if entry.watchers.is_empty() {
+                self.charge_sent(cell, had - room, from);
                 continue;
             }
             // What waits here goes first; the rest waits in the cell's own
@@ -2199,9 +2212,18 @@ impl Server {
                 let id = entry.id;
                 self.tell_end(id);
             }
+            self.charge_sent(cell, had - room, from);
         }
         if let Some(id) = left_out {
             self.turn = id;
+        }
+    }
+
+    /// Charges kernel cell `cell` the time since `from`, if `n` bytes of its
+    /// went to the host in it.
+    fn charge_sent(&mut self, cell: u32, n: usize, from: u64) {
+        if n > 0 {
+            self.host.charge_moved(cell, now_ns() - from);
         }
     }
 
