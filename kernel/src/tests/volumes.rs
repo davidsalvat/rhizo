@@ -549,7 +549,7 @@ fn volume_forged() {
             writer.push(c, &mut push);
         }
         writer.finish(&mut push);
-        overwrite(forged.start + forged.shape.log_at(1), &out);
+        overwrite(forged.start + forged.room.log_at(1), &out);
     };
     let make = |ino, dir| Change::Make { ino, dir, made: 1 };
     let name = |dir, ino, name| Change::Name { dir, ino, name };

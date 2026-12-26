@@ -55,9 +55,11 @@ Blocks of 4 KiB; integers little endian; every record carries a CRC-32C.
 header (blocks 0 and 1) and its entries (blocks 2 and 3). A header holds
 magic, version, generation, store identity (16 random bytes), how many
 entries there are and their CRC. An entry, of at most 32, holds name,
-volume identity (16 random bytes), start, size, files and cache. The slot
+volume identity (16 random bytes), start, size, files and cache, and its
+room: the size and files it may grow to (`grow-volumes` D1). The slot
 of the highest generation counts. A change writes the other slot: the
-entries, a flush, the header, a flush.
+entries, a flush, the header, a flush. The table is written once more, the
+same way, each time it is read (`grow-volumes` D3).
 
 **Volume region.**
 
