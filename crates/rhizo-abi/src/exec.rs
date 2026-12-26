@@ -68,7 +68,6 @@ impl Loading {
     /// Maps the next piece ([`Load::step`]) with pages from `pages`.
     fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         &mut self,
-        id: u32,
         mem: &mut M,
         tlb: &mut impl Tlb,
         frames: &mut A,
@@ -83,8 +82,7 @@ impl Loading {
             frames,
             &mut |of_interp, i, mem, frames| {
                 let file = if of_interp { interp.as_ref()? } else { main };
-                // A new cell is the root of a domain of its own: its identifier.
-                pages.borrow_mut().frame(&file.page(i), id, mem, frames)
+                pages.borrow_mut().frame(&file.page(i), mem, frames)
             },
             &mut |phys| pages.borrow_mut().code(phys),
         )
@@ -113,7 +111,7 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
 ) -> Result<Cell, ExecError> {
     let mut loading = Loading::new::<F>(fs, path, machine, mem, frames)?;
     loop {
-        match loading.step::<F, _, _>(id, mem, tlb, frames, pages) {
+        match loading.step::<F, _, _>(mem, tlb, frames, pages) {
             Ok(true) => {}
             Ok(false) => break,
             Err(e) => {
@@ -123,7 +121,7 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         }
     }
     let (pt, layout) = loading.load.finish::<F>();
-    Ok(start_at(
+    Ok(start_at::<F, false>(
         id, &layout, machine, pt, kernel, mem, frames, argv, envp, random,
     )?)
 }
@@ -171,7 +169,7 @@ mod tests {
     }
 
     /// A program and its interpreter start from the cell's files; two
-    /// cells of it share its pages; what cannot start says why and leaves
+    /// cells of it map pages of their own; what cannot start says why and leaves
     /// nothing behind.
     #[test]
     fn programs_start_from_the_cells_files() {
@@ -201,7 +199,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
 
         let a = m.exec(b"/usr/bin/prog").unwrap();
@@ -219,7 +217,7 @@ mod tests {
                 .unwrap()
                 .phys
         };
-        assert_eq!(code(&a), code(&b), "one frame for both cells");
+        assert_ne!(code(&a), code(&b), "each cell counts its own");
         let s = m.exec(b"/usr/bin/static").unwrap();
         assert_eq!((s.regs().pc, s.mmap_next), (0x40_0000, MMAP_BASE));
         assert_eq!(&m.read(&s, 0x40_0000), b"STAT");
@@ -268,7 +266,7 @@ mod tests {
             fs.put_file(b"/ld", &elf_with(183, 3, &old, None)).unwrap();
             let mut mem = FakePhysicalMemory::new();
             let mut frames = CountingFrames::new(1024);
-            let mut cache = PageCache::new(64);
+            let mut cache = PageCache::new();
             let machine = rhizo_cell::elf::Machine::Aarch64;
             let mut load =
                 Loading::new::<Aarch64>(&fs, b"/prog", machine, &mut mem, &mut frames).unwrap();
@@ -276,7 +274,7 @@ mod tests {
             let mut left = true;
             for _ in 0..cut {
                 left = load
-                    .step::<Aarch64, _, _>(7, &mut mem, &mut tlb, &mut frames, &mut cache)
+                    .step::<Aarch64, _, _>(&mut mem, &mut tlb, &mut frames, &mut cache)
                     .unwrap();
             }
             if change {
@@ -284,7 +282,7 @@ mod tests {
                     .unwrap();
                 fs.unlink(None, b"/ld", false).unwrap();
                 while load
-                    .step::<Aarch64, _, _>(7, &mut mem, &mut tlb, &mut frames, &mut cache)
+                    .step::<Aarch64, _, _>(&mut mem, &mut tlb, &mut frames, &mut cache)
                     .unwrap()
                 {}
                 let (pt, _) = load.load.finish::<Aarch64>();
@@ -323,7 +321,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
         let mut limit = 0;
         let cell = loop {
@@ -364,7 +362,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
         assert_eq!(
             m.exec(b"/prog").unwrap_err(),
@@ -409,7 +407,7 @@ mod tests {
                 fs,
                 mem: FakePhysicalMemory::new(),
                 frames: CountingFrames::new(1 << 16),
-                cache: PageCache::new(64),
+                cache: PageCache::new(),
             };
             m.frames.limit = 256;
             if let Ok(cell) = m.exec(b"/prog") {

@@ -20,7 +20,7 @@ mod streams;
 mod threads;
 
 pub use exec::{ExecError, exec};
-pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
+pub use pages::{FilePages, PageCache, own_copy};
 pub use signals::frame;
 
 use core::fmt;
@@ -1335,7 +1335,8 @@ impl Abi {
                 Err(e) => -e.errno(),
             },
             // Robust futex lists are never walked (no thread dies holding a
-            // lock without its cell ending too: there are no signals).
+            // lock without its cell ending too: a signal that ends a
+            // thread ends the cell).
             Some(Sys::SetRobustList) => 0,
             // Declined on purpose (as on Linux built without it): libc falls
             // back, so it is not reported as missing.
@@ -2028,7 +2029,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
                 pf,
                 &mut |i, mem, frames| {
                     let page = fs.page(ino, first + i).ok()?;
-                    pages.frame(&page, cell.domain, mem, frames)
+                    pages.frame(&page, mem, frames)
                 },
             )
         }

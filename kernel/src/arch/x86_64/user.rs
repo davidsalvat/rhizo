@@ -380,6 +380,9 @@ fn enable_pcid() {
     }
 }
 
+/// RFLAGS trap flag: the CPU traps after each instruction.
+const TF: u64 = 1 << 8;
+
 /// RFLAGS direction flag (string instructions run backwards) and
 /// alignment-check flag (also lifts SMAP in ring 0).
 const DF: u64 = 1 << 10;
@@ -534,10 +537,13 @@ fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
     // system call. Threads of a cell share CR3, so this is a property of
     // the registers entered, not of the last exit (design D9 of
     // `add-threads`). It also needs a canonical lower-half RIP (else it
-    // faults in ring 0).
-    let user_flags = (regs.flags & 0xdd5) | 0x202;
-    let sysret =
-        regs.pc < 0x0000_8000_0000_0000 && regs.gpr[2] == regs.pc && regs.gpr[10] == user_flags;
+    // faults in ring 0). And TF clear: SYSRETQ traps before the cell's next
+    // instruction, IRETQ after it, so a cell back from its handler of that
+    // trap would never run the instruction.
+    let sysret = regs.pc < 0x0000_8000_0000_0000
+        && regs.gpr[2] == regs.pc
+        && regs.gpr[10] == regs.flags
+        && regs.flags & !(0xdd5 & !TF) == 0x202;
     if other && segments_loaded() {
         clear_segments();
     }

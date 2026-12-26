@@ -318,6 +318,38 @@ fn a_signal_is_not_recorded_without_memory() {
     assert!((most - start) as u64 <= held.post_room(1));
 }
 
+/// Longer files and handles go into a snapshot, which holds its pages, in
+/// exactly the bytes they add; without memory for them it stays as it was.
+/// Going back to shorter ones asks for none.
+#[test]
+fn files_and_handles_are_not_recorded_without_memory() {
+    let mut files = Fs::new();
+    files.write_file(b"/big", &[7; 64 << 10]).unwrap();
+    let handles = Handles {
+        messages: vec![(0, vec![7; 64 << 10])],
+        ..Handles::default()
+    };
+    type Set<'a> = &'a dyn Fn(&mut Snapshot, bool) -> bool;
+    let (no_files, no_handles) = (Fs::new(), Handles::default());
+    let set_files = |s: &mut Snapshot, long| s.set_files(if long { &files } else { &no_files });
+    let set_handles =
+        |s: &mut Snapshot, long| s.set_handles(if long { &handles } else { &no_handles });
+    for set in [&set_files as Set, &set_handles] {
+        let (mut held, mem) = snapshot(&no_files, &[], &no_handles);
+        let short = held.export(&mem, crc32c);
+        assert!(!refusing(4096..usize::MAX, || set(&mut held, true)));
+        assert_eq!(held.export(&mem, crc32c), short, "as it was");
+        let start = HELD.get().0;
+        assert!(set(&mut held, true));
+        let grown = HELD.get().0 - start;
+        let long = held.export(&mem, crc32c);
+        assert!(long.len() > short.len() + (64 << 10));
+        assert!(grown <= (long.len() - short.len()) as i64, "{grown}");
+        assert!(refusing(1024..usize::MAX, || set(&mut held, false)));
+        assert_eq!(held.export(&mem, crc32c), short, "back");
+    }
+}
+
 /// The threads whose calls are made again add nothing to the state restored,
 /// which fits in the room said.
 #[test]

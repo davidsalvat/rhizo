@@ -222,13 +222,15 @@ is no shared namespace except the views someone granted on purpose.
 
 Memory is shared by content (one frame for the same bytes) **only inside
 a domain**: the domain is part of every content key, as vLLM's
-`cache_salt` is part of its cache key. That covers the page cache, file
-pages, frames of snapshots, and any later KV or prompt cache.
+`cache_salt` is part of its cache key. That covers frames of
+snapshots, and any later KV or prompt cache. A page of a cell's own file is
+a copy for each cell that maps it.
 
 - **Across domains, only public objects** are shared: executables and
   libraries the host publishes, read-only template and index files, and
   published templates (signed modules among them). They are loaded when
-  published and never evicted, so a map of one always hits.
+  published. Short of memory, pages no cell maps give way; the next map of
+  one fills it again for every cell.
 - **Nothing is ever merged by scanning memory.**
 - **Why:** page merging plus Rowhammer gave Flip Feng Shui; deduplication
   timing breaks ASLR between VMs; prompt-cache timing leaked prompts
@@ -266,7 +268,7 @@ is done about it. In short:
 
 | Closed (no longer shared, or partitioned) | Accepted and measured (timing) |
 |---|---|
-| Loopback network and ports, card ports, socket pool, free memory (`sysinfo`), kernel heap and file data, page cache (partitioned per domain, public objects always resident), template frames (only published templates, held while shared), cell identifiers, the cell table, error codes, accelerators (one domain per device or partition) | CPU contention and scheduling (with weights and caps), hardware caches and TLB, 2 MiB block availability, the card's queues and neighbour cache, kernel locks |
+| Loopback network and ports, card ports, socket pool, free memory (`sysinfo`), kernel heap and file data, page cache (published pages only), template frames (only published templates, held while shared), cell identifiers, the cell table, error codes, accelerators (one domain per device or partition) | CPU contention and scheduling (with weights and caps), hardware caches and TLB, 2 MiB block availability, the card's queues and neighbour cache, kernel locks |
 
 The phase 1 benchmarks measure a CPU-contention channel between two
 domains, with and without exclusive CPU sets (`covert.cpu_bps`,

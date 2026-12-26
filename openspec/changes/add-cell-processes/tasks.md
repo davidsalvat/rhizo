@@ -21,7 +21,7 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 2. The records (beside 1)
 
-- [ ] 2.1 `crates/rhizo-cell/src/procs.rs`: members, parents, groups, sessions, ends, orphans, reaping (design D7, D9), and the status `wait4` gives; verify `cargo test -p rhizo-cell procs`, with the property test of D7: members within the limit, every parent live or the lead, every end reported once
+- [x] 2.1 `crates/rhizo-cell/src/procs.rs`: members, parents, groups, sessions, ends, orphans, reaping (design D7, D9), and the status `wait4` gives; verify `cargo test -p rhizo-cell procs`, with the property test of D7: members within the limit, every parent live or the lead, every end reported once
 
 ## 3. The account (after the open changes of `Meter`)
 

@@ -939,6 +939,75 @@ fn round_trips(
     robust(&mut samples)
 }
 
+/// Robust figures of signals (design D12 of `add-signals`): a cell raising
+/// one, to its handler's return, over 1000; and a round trip between two
+/// cells, each of whose handlers signals the other through a cell handle,
+/// over 200. Each from the host's signal that starts it to the end of the
+/// cells.
+pub(super) fn signals() -> [u64; 2] {
+    let mut host = Host::new();
+    let image = test_image("signals");
+    let mut raise = Vec::with_capacity(3 * ROUNDS);
+    let mut rtt = Vec::with_capacity(3 * ROUNDS);
+    for _ in 0..3 * ROUNDS {
+        host.finished.clear();
+        let id = host.spawn(image, &[b"signals", b"bench-raise"], true, false);
+        let id = id.expect("spawn");
+        raise.push(signalled(&mut host, &[id], 12) / 1000);
+        let args: &[&[u8]] = &[b"signals", b"rally", b"/run/rhizo/cell/peer"];
+        let [a, b] = [(); 2].map(|()| {
+            let id = host.spawn(image, args, true, false);
+            id.expect("spawn")
+        });
+        for (from, to) in [(a, b), (b, a)] {
+            host.grant(
+                rhizo_cap::Actor::Host,
+                from,
+                to,
+                rhizo_cap::Rights::SIGNAL,
+                b"peer",
+            )
+            .expect("the signal right");
+        }
+        rtt.push(signalled(&mut host, &[a, b], 10) / 200);
+    }
+    drop(host);
+    no_handles_left();
+    [robust(&mut raise), robust(&mut rtt)]
+}
+
+/// The time from `sig`, sent to the first of `cells` once all wait, to the
+/// end of all.
+fn signalled(host: &mut Host, cells: &[u32], sig: u8) -> u64 {
+    while !cells.iter().all(|&id| host.waits(id)) {
+        host.step();
+    }
+    let t0 = bench_clock();
+    assert_eq!(host.signal(cells[0], sig), signals::Posted::Live);
+    host.run(|h| cells.iter().all(|&id| h.finished(id).is_some()));
+    let took = bench_ns(bench_clock() - t0).unwrap_or(0);
+    for &id in cells {
+        let ended = host.finished(id).map(|f| f.ending);
+        assert_eq!(ended, Some(Ending::Exit(0)));
+    }
+    took
+}
+
+/// How long after a timer of 1 ms is due a cell's `SIGALRM` handler runs, in
+/// ns by the cell's clock, the median of 100.
+pub(super) fn alarm_late() -> u64 {
+    let mut host = Host::new();
+    let args: &[&[u8]] = &[b"signals", b"bench-alarm"];
+    let id = host.spawn(test_image("signals"), args, true, false);
+    let id = id.expect("spawn");
+    host.run(|h| h.finished(id).is_some());
+    let output = &host.finished(id).expect("ended").output;
+    core::str::from_utf8(output)
+        .ok()
+        .and_then(|o| o.trim().strip_prefix("late_ns=")?.parse().ok())
+        .expect("its figure")
+}
+
 /// Round trips of [`round_trips`].
 const TRIPS: u64 = 200;
 

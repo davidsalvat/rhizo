@@ -322,6 +322,15 @@ impl Node {
     pub fn is_root(&self) -> bool {
         self.parent == HOST
     }
+    /// Its newest child, [`HOST`] if none (the order of
+    /// [`Tree::children`]).
+    pub(crate) fn first_child(&self) -> u32 {
+        self.first_child
+    }
+    /// The next child of its parent, [`HOST`] after the last.
+    pub(crate) fn next_sibling(&self) -> u32 {
+        self.next_sibling
+    }
     /// Its depth below the host: 1 for a root.
     pub fn depth(&self) -> u8 {
         self.depth
@@ -2244,9 +2253,10 @@ impl Tree {
     /// Under a walk's top (design D1 of `tree-in-parts`) a cell's end only
     /// makes its node dead: it keeps its children and its charges on its
     /// parent, and nothing ends or is promoted. The end of a dead node,
-    /// which its walk makes, then does all the above. [`Error::Closing`]
-    /// while a walk's top or a dead node is below it: the walk removes
-    /// those first.
+    /// which its walk makes, then does all the above; each child it
+    /// promotes is then sealed and marked, the top of the walk that goes on
+    /// over it, with the dead nodes it holds (D2). [`Error::Closing`]
+    /// while a walk's top is below it: that walk ends first (D5).
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
         match self.tops {
             0 => self.remove::<false>(id, now, fresh),
@@ -2331,13 +2341,15 @@ impl Tree {
             subs.push(self.subtree(p)?);
         }
         // A walk open below waits for its own end (design D5 of
-        // `tree-in-parts`): only it removes or moves its top. A walk
-        // removes its dead nodes from the leaves up (D2): none is below.
+        // `tree-in-parts`): only it removes or moves its top. Dead nodes
+        // below are this walk's own (D2): an end walk's, which removes
+        // them with its top, and those of cells that died in a subtree it
+        // promotes, which go with it, still dead.
         let below = ended.gone[1..].iter().chain(subs.iter().flatten());
-        let walked = |c: &u32| self.node(*c).flags & (TOP | DEAD) != 0;
-        if WALK && below.into_iter().any(walked) {
+        if WALK && below.into_iter().any(|&c| self.node(c).flags & TOP != 0) {
             return Err(Error::Closing);
         }
+        let walked = WALK && self.node(id).is_dead();
         // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
         let to = self.cpu_holder(parent).unwrap_or(HOST);
@@ -2483,6 +2495,12 @@ impl Tree {
                 _ => self.link(p, to),
             }
             self.unreserved += u32::from(unreserved(self.node(p)));
+            if walked {
+                // A walk goes on over it (D2), its cells stopped: it is
+                // that walk's top, sealed and marked.
+                self.node_mut(p).set(SEALED | CLOSING, true);
+                self.tops += 1;
+            }
         }
         if root == id {
             self.give_back(id, left - weights.iter().sum::<u16>());

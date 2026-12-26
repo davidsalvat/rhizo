@@ -1695,37 +1695,59 @@ impl Snapshot {
     /// Records `h` in place of the handles [`capture`](Self::capture)
     /// wrote: a bundle adds the links of the channels between its members
     /// and their messages. The sections after it move; no page does.
-    pub fn set_handles(&mut self, h: &Handles) {
-        let after = self.tree - self.signals;
-        let rest = self.bytes.split_off(self.signals);
-        self.bytes.truncate(self.handles_at());
-        handles::encode(h, &mut self.bytes);
-        self.signals = self.bytes.len();
-        self.tree = self.signals + after;
-        self.bytes.extend_from_slice(&rest);
+    /// `false`, changing nothing, without memory for the bytes added, asked
+    /// for exactly: the snapshot may hold every page of the cell. A section
+    /// no longer than the old one asks for none.
+    #[must_use]
+    pub fn set_handles(&mut self, h: &Handles) -> bool {
+        let old = self.handles_at()..self.signals;
+        self.replace(old, handles::encoded_len(h), |b| handles::encode(h, b))
     }
 
     /// Records `fs` in place of the files [`capture`](Self::capture)
     /// wrote: a viewer's live mounts exported as snapshot views (`rhizo
     /// save --with-views`, design D11 of `add-cell-hierarchy`). The
-    /// sections after it move; no page does.
-    pub fn set_files(&mut self, fs: &Fs) {
-        let (at, sockets) = (self.files_at(), self.sockets_at());
-        let (signals, tree) = (self.signals - sockets, self.tree - sockets);
-        let rest = self.bytes.split_off(sockets);
-        self.bytes.truncate(at);
-        // Encoded in place, with the room it takes: growing by doubling
-        // would hold the files several times. The section's length is what
-        // was written, as in `capture`.
-        self.bytes.reserve_exact(8 + fs.encoded_len() + rest.len());
-        self.bytes.extend_from_slice(&[0; 8]);
-        fs.encode(&mut self.bytes);
-        let written = (self.bytes.len() - at - 8) as u64;
-        self.bytes[at..at + 8].copy_from_slice(&written.to_le_bytes());
-        self.signals = self.bytes.len() + signals;
-        self.tree = self.bytes.len() + tree;
-        self.bytes.extend_from_slice(&rest);
-        self.plain_files = false;
+    /// sections after it move; no page does. `false`, changing nothing,
+    /// without memory for the bytes added, as
+    /// [`set_handles`](Self::set_handles).
+    #[must_use]
+    pub fn set_files(&mut self, fs: &Fs) -> bool {
+        let old = self.files_at()..self.sockets_at();
+        let done = self.replace(old, 8 + fs.encoded_len(), |b| {
+            let at = b.len();
+            b.extend_from_slice(&[0; 8]);
+            fs.encode(b);
+            // What was written, as in `capture`.
+            let written = (b.len() - at - 8) as u64;
+            b[at..at + 8].copy_from_slice(&written.to_le_bytes());
+        });
+        self.plain_files &= !done;
+        done
+    }
+
+    /// Puts the `len` bytes `write` appends in place of `old`, a section
+    /// before the signals section. `false`, changing nothing, without memory
+    /// for the bytes added.
+    fn replace(
+        &mut self,
+        old: core::ops::Range<usize>,
+        len: usize,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> bool {
+        let more = len.saturating_sub(old.len());
+        if self.bytes.try_reserve_exact(more).is_err() {
+            return false;
+        }
+        let (at, end) = (old.start, self.bytes.len() - old.len());
+        let (signals, tree) = (self.signals - old.end, self.tree - old.end);
+        self.bytes.drain(old);
+        // Written last, where there is room, then moved to its place.
+        write(&mut self.bytes);
+        let written = self.bytes.len() - end;
+        self.bytes[at..].rotate_right(written);
+        self.signals = at + written + signals;
+        self.tree = at + written + tree;
+        true
     }
 
     /// Where the tree section starts (its length).

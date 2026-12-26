@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod elf;
 pub mod images;
 pub mod memory;
+pub mod procs;
 pub mod quota;
 pub mod signals;
 pub mod space;
@@ -299,7 +300,7 @@ pub fn start<F: EntryFormat>(
         brk_start: image.end(),
         mmap_next: MMAP_BASE,
     };
-    start_at(
+    start_at::<F, true>(
         id, &layout, machine, pt, kernel, mem, frames, argv, envp, random,
     )
 }
@@ -427,9 +428,13 @@ pub struct Layout {
     pub mmap_next: u64,
 }
 
-/// [`start`] for any `layout` of images loaded into `pt`.
+/// [`start`] for any `layout` of images loaded into `pt`. `STATIC` changes
+/// nothing in it: it gives each of the two ways to start a cell its own copy
+/// of this function and what it calls, compiled into its only caller. Shared
+/// between them, it made a static start some 90 instructions slower
+/// (`cell.spawn_insns`).
 #[allow(clippy::too_many_arguments)]
-pub fn start_at<F: EntryFormat>(
+pub fn start_at<F: EntryFormat, const STATIC: bool>(
     id: u32,
     layout: &Layout,
     machine: elf::Machine,
@@ -1017,7 +1022,7 @@ mod tests {
         assert!(pt.translate(&mem, MMAP_BASE + 0x4000).is_none());
 
         let kernel = PageTable::<X86_64>::new(&mut mem, &mut || frames.alloc()).unwrap();
-        let cell = start_at(
+        let cell = start_at::<X86_64, false>(
             9,
             &layout,
             elf::Machine::X86_64,
