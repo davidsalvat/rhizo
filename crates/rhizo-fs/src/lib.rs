@@ -174,6 +174,12 @@ type Block = [u8; BLOCK];
 /// the kernel heap instead of spilling 16 bytes into a second one.
 type Shared = Arc<Box<Block>>;
 
+/// Whether a file of another cell, or a view of this one, holds `block` of a
+/// file too: a write to it copies it, and dropping it frees nothing.
+fn held_elsewhere(block: &Shared) -> bool {
+    Arc::strong_count(block) > 1
+}
+
 /// One page of a regular file as it is now, for mapping it into a cell
 /// (`mmap`, the loader): the file's block, held. While it is held, or its
 /// [`name`](Page::name), the block cannot change in place (a write to the
@@ -284,13 +290,16 @@ impl File {
 
     /// Cuts the block list to at most `len` slots, ending at a block, and
     /// gives back the memory of the rest; returns how many blocks and holes
-    /// went.
-    fn cut(&mut self, len: usize) -> (u64, u64) {
-        let (mut blocks, mut holes) = (0, 0);
+    /// went, and how many of those blocks other files hold.
+    fn cut(&mut self, len: usize) -> (u64, u64, u64) {
+        let (mut blocks, mut holes, mut kept) = (0, 0, 0);
         while let Some(last) = self.blocks.last() {
             match last {
                 Some(_) if self.blocks.len() <= len => break,
-                Some(_) => blocks += 1,
+                Some(b) => {
+                    blocks += 1;
+                    kept += u64::from(held_elsewhere(b));
+                }
                 None => holes += 1,
             }
             self.blocks.pop();
@@ -298,7 +307,7 @@ impl File {
         if self.blocks.capacity() > 2 * self.blocks.len() + 8 {
             self.blocks.shrink_to_fit();
         }
-        (blocks, holes)
+        (blocks, holes, kept)
     }
 }
 
@@ -461,6 +470,8 @@ pub struct Tables {
     used: u64,
     /// Holes in the files' block lists, [`HOLE_COST`] each.
     holes: u64,
+    /// File blocks dropped so far that other files held ([`Tables::kept`]).
+    kept: u64,
     /// Bytes the directory entries take: [`NAME_COST`] and the name each.
     names: u64,
     /// Open socket descriptions.
@@ -543,6 +554,7 @@ impl Tables {
             cwd: ROOT,
             used: 0,
             holes: 0,
+            kept: 0,
             places: Vec::new(),
             place_bytes: 0,
             names: 0,
@@ -636,15 +648,28 @@ impl Tables {
 
     /// Frees inode `ino`, which nothing names or has open.
     fn free_inode(&mut self, ino: Ino) {
-        if let Node::File(f) = &self.inode(ino).node {
-            let (held, holes) = f.held();
-            self.used -= held;
-            self.holes -= holes;
-        }
+        self.drop_blocks(ino);
         if self.disk().is_some() {
             self.free_stored(ino);
         }
         self.inodes[ino as usize] = None;
+    }
+
+    /// Counts the blocks of `ino`, whose record goes, as no longer held.
+    fn drop_blocks(&mut self, ino: Ino) {
+        let record = self.record(ino);
+        if let Node::File(f) = &record.node {
+            let (held, holes) = f.held();
+            let kept = match Arc::strong_count(record) {
+                1 => (f.blocks.iter().flatten())
+                    .filter(|b| held_elsewhere(b))
+                    .count() as u64,
+                _ => held,
+            };
+            self.used -= held;
+            self.holes -= holes;
+            self.kept += kept;
+        }
     }
 
     /// Whether the record of inode `ino` stays once its name is gone: it is
@@ -747,7 +772,18 @@ impl Tables {
             + self.place_bytes;
         match self.views {
             None => own,
-            Some(_) => own + self.owned_volumes(),
+            Some(_) => own + self.owned_volumes(Tables::charged),
+        }
+    }
+
+    /// Bytes of file data these tables dropped so far whose memory nobody
+    /// got back: other files, a fork's or a view's, held it (change
+    /// `finite-default-limits`), and its own volumes'. Only grows.
+    pub fn kept(&self) -> u64 {
+        let own = self.kept * BLOCK as u64;
+        match self.views {
+            None => own,
+            Some(_) => own + self.owned_volumes(Tables::kept),
         }
     }
 
@@ -1014,15 +1050,14 @@ impl Tables {
         if flags.truncate && flags.write {
             let Inode { links, node } = self.inode(ino);
             match node {
-                Node::File(f) => {
-                    let (held, holes) = f.held();
+                Node::File(_) => {
                     // A new record: one other cells share is not copied.
-                    self.inodes[ino as usize] = Some(Arc::new(Inode {
+                    let empty = Arc::new(Inode {
                         links: *links,
                         node: Node::File(File::default()),
-                    }));
-                    self.used -= held;
-                    self.holes -= holes;
+                    });
+                    self.drop_blocks(ino);
+                    self.inodes[ino as usize] = Some(empty);
                 }
                 Node::Stored(_) => self.empty_stored(ino),
                 _ => {}
@@ -1232,26 +1267,54 @@ impl Tables {
 
     /// The most a write at byte `at` of file `fd`, within one block, adds
     /// to what the files hold ([`charged`](Self::charged)): nothing in a
-    /// block it has, else a block and the holes before it.
-    pub fn write_cost(&self, fd: Fd, at: u64) -> u64 {
+    /// block it has, else a block and the holes before it. And whether
+    /// others hold the block, which the write then copies.
+    pub fn write_cost(&self, fd: Fd, at: u64) -> (u64, bool) {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
             // Data of a volume on disk takes no memory of the cell.
             return file.with(|t, fd| match t.disk() {
-                Some(_) => 0,
+                Some(_) => (0, false),
                 None => t.write_cost(fd, at),
             });
         }
         // Past the largest file the write fails.
         let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
-        match self.file_of(fd) {
-            Ok((_, file, _)) => match index::get(&file.blocks, b) {
-                Some(Some(_)) => 0,
+        let more = match self.file_of(fd) {
+            Ok((ino, file, _)) => match index::get(&file.blocks, b) {
+                Some(Some(block)) => return (0, self.others_hold(ino, block)),
                 Some(None) => BLOCK as u64,
                 None => BLOCK as u64 + (b - file.blocks.len()) as u64 * HOLE_COST,
             },
             Err(_) => BLOCK as u64,
+        };
+        (more, false)
+    }
+
+    /// Whether anything besides file `ino` holds its `block`.
+    #[inline]
+    fn others_hold(&self, ino: Ino, block: &Shared) -> bool {
+        Arc::strong_count(self.record(ino)) > 1 || held_elsewhere(block)
+    }
+
+    /// Whether [`truncate`](Self::truncate) of `fd` to `size` copies a block
+    /// other files hold, to clear its end.
+    pub fn truncate_copies(&self, fd: Fd, size: u64) -> bool {
+        if self.views.is_some()
+            && let Ok(Some(file)) = self.through(fd)
+        {
+            return file.with(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+        }
+        let Ok((ino, file, _)) = self.file_of(fd) else {
+            return false;
+        };
+        let (b, keep) = ((size / BLOCK as u64) as usize, size as usize % BLOCK);
+        match index::get(&file.blocks, b) {
+            Some(Some(block)) if keep != 0 => {
+                block[keep..].iter().any(|&b| b != 0) && self.others_hold(ino, block)
+            }
+            _ => false,
         }
     }
 
@@ -1419,7 +1482,7 @@ impl Tables {
             return Err(Error::IsDir);
         };
         let blocks = (size as usize).div_ceil(BLOCK);
-        let (dropped, holes) = file.cut(blocks);
+        let (dropped, holes, kept) = file.cut(blocks);
         // Bytes past the new end of its last block must read as zero later.
         let keep = size as usize % BLOCK;
         if keep != 0
@@ -1433,6 +1496,7 @@ impl Tables {
         file.public = false;
         self.used -= dropped;
         self.holes -= holes;
+        self.kept += kept;
         Ok(())
     }
 

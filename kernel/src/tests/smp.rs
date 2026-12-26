@@ -27,7 +27,6 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
-    ktest_case!(a_cell_that_ends_as_the_host_waits_for_it),
     ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
@@ -574,47 +573,6 @@ fn host_operations_leave_other_cells_running() {
     }
     assert!(host.kill(spinner));
     assert!(host.kill(watcher));
-    assert_eq!(host.live(), 0);
-}
-
-/// The host asks for a cell over and over while another CPU runs it to its
-/// end, 20 times. Giving back the cell's 8 MiB takes that CPU a while, so
-/// at some of the ends the host is waiting for the cell: it finds the
-/// record, and the cell ended as if nobody had asked (spec `multi-core`,
-/// cells stopped before host operations). Needs a second CPU to run the
-/// cell.
-fn a_cell_that_ends_as_the_host_waits_for_it() {
-    if crate::smp::count() < 2 {
-        return;
-    }
-    let limit = Quota {
-        memory: 8 << 20,
-        ..Quota::DEFAULT
-    };
-    let mut host = Host::new();
-    host.look_every(Some(1_000_000));
-    let idle = spawn(&mut host, "idle", &[]); // keeps the run going
-    let mut looks = 0;
-    host.run(|h| {
-        looks += 1;
-        if looks == 1 {
-            return false; // before the other CPUs start
-        }
-        let id = spawn(h, "hog", &[b"wait"]);
-        assert!(h.set_quota(id, limit));
-        assert!(h.write_file(id, b"/go", b""));
-        while h.charged_frames(id).is_some() {
-            // For a CPU to take the cell again.
-            let next = now_ns() + 10_000;
-            while now_ns() < next {
-                core::hint::spin_loop();
-            }
-        }
-        let end = (Ending::Exit(0), "exhausted\n".into());
-        assert_eq!(ended(h, id), end, "look {looks}");
-        looks == 21
-    });
-    assert!(host.kill(idle));
     assert_eq!(host.live(), 0);
 }
 

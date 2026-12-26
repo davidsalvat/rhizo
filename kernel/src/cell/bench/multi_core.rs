@@ -137,53 +137,6 @@ pub(super) fn host_op_stall() -> (u64, u64) {
     (median(&mut running), median(&mut stopped))
 }
 
-/// How long the host waits for a cell that another CPU runs (design D4 of
-/// `bound-request-looks`): the 99th percentile of 1000 takes of a spinning
-/// cell from the run's stop condition, each long enough after the last for
-/// a CPU to run the cell again. Cells that ask for channels without end run
-/// on the other CPUs but one.
-pub(super) fn host_wait() -> u64 {
-    const TAKES: usize = 1000;
-    let mut host = Host::new();
-    let mut start = |name, argv: &[&[u8]]| {
-        let id = host.spawn(test_image(name), argv, false, false);
-        id.expect("spawn")
-    };
-    let spinner = start("spin", &[b"spin"]);
-    let askers: Vec<u32> = (2..crate::smp::count())
-        .map(|_| start("asker", &[b"asker", b"flood"]))
-        .collect();
-    for &id in &askers {
-        host.grant_kernel(id, rhizo_control::cell::kernel::ALL)
-            .expect("kernel endpoint");
-    }
-    let mut waits = Vec::new();
-    let mut started = false;
-    host.run(|h| {
-        // Asked once before the other CPUs start.
-        if !core::mem::replace(&mut started, true) {
-            return false;
-        }
-        while waits.len() < TAKES {
-            let next = now_ns() + 50_000;
-            while now_ns() < next {
-                core::hint::spin_loop();
-            }
-            if h.locked(|s| running_on(s, spinner)) != 0 {
-                let t0 = bench_clock();
-                h.with_live(spinner, |_| ()).expect("spins");
-                waits.push(bench_ns(bench_clock() - t0).unwrap_or(0));
-            }
-        }
-        true
-    });
-    for id in askers.into_iter().chain([spinner]) {
-        assert!(host.kill(id));
-    }
-    waits.sort_unstable();
-    waits[TAKES * 99 / 100]
-}
-
 /// With several CPUs (design D9 of `add-parallel-threads`): `parsum` with 1
 /// and with 4 threads, alone on every CPU (the time it reports, medians
 /// over 3 rounds), and the median `munmap` of `shootdown bench` while its

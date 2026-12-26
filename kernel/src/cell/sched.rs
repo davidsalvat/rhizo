@@ -51,9 +51,7 @@ pub(super) struct Shared {
 /// The cell a host operation waits for while a CPU runs it (0: none): the
 /// CPUs running it give it back at their next interrupt, into
 /// [`Shared::claimed`] instead of the scheduler (design D2 of
-/// `host-ops-per-cell`), and the last of them clears this: the host watches
-/// it without the lock, which that CPU needs (design D4 of
-/// `bound-request-looks`). Cell identifiers are never reused, so one word
+/// `host-ops-per-cell`). Cell identifiers are never reused, so one word
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
@@ -433,7 +431,6 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             if claimed(live.cell.id) {
                 charge_if_shared(s, cpu, live.cell.id);
                 s.claimed = Some(live);
-                CLAIM.store(0, Ordering::Relaxed);
             } else if filed {
                 file(s, Some(cpu), live);
             } else {
@@ -443,9 +440,6 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         s.running -= 1;
         s.on_cpu[cpu] = 0;
         if let Some((finished, tag)) = ended {
-            if claimed(finished.id) {
-                CLAIM.store(0, Ordering::Relaxed);
-            }
             if tag != 0 {
                 s.tags.free(tag);
             }

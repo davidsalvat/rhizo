@@ -877,6 +877,7 @@ fn measure_cells(
         let mut agent_skipped = None;
         let (mut dyn_run, mut dyn_template) = (Vec::new(), Vec::new());
         let (mut thread_create, mut futex_wake) = (Vec::new(), Vec::new());
+        let (mut raise, mut signal_rtt, mut alarm_late) = (Vec::new(), Vec::new(), Vec::new());
         let mut syscall = Vec::new();
         let mut switch_fp = Vec::new();
         let mut same_pointer = Vec::new();
@@ -1066,6 +1067,13 @@ fn measure_cells(
                         switch_fp.push(ns as f64);
                     }
                     let field = |line, key| crate::profile::field(&out.output, line, key);
+                    for (figures, line, key) in [
+                        (&mut raise, "rhizo-signal", "raise_ns"),
+                        (&mut signal_rtt, "rhizo-signal", "rtt_ns"),
+                        (&mut alarm_late, "rhizo-alarm", "late_ns"),
+                    ] {
+                        figures.extend(field(line, key).map(|ns| ns as f64 / 1000.0));
+                    }
                     if let Some(ns) = field("rhizo-shares", "switch_ns") {
                         switch_domains.push(ns as f64);
                     }
@@ -1138,8 +1146,7 @@ fn measure_cells(
             (Vec::new(), Vec::new(), Vec::new());
         let mut syscall_scaling = Vec::new();
         let (mut host_op_stall, mut host_op_stall_stopped) = (Vec::new(), Vec::new());
-        let (mut parallel_sets, mut host_wait, mut due_together) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let (mut parallel_sets, mut due_together) = (Vec::new(), Vec::new());
         let (mut covert, mut covert_sets) = (Vec::new(), Vec::new());
         for _ in 0..opts.runs.clamp(1, 3) {
             let smp = RunOptions {
@@ -1162,7 +1169,6 @@ fn measure_cells(
                     host_op_stall.push(s.host_op_stall_ns as f64 / 1000.0);
                     host_op_stall_stopped.push(s.host_op_stall_stopped_ns as f64 / 1000.0);
                     parallel_sets.push(s.parallel_sets_ns as f64 / cells / 1000.0);
-                    host_wait.push(s.host_wait_ns as f64 / 1000.0);
                     due_together.push(s.due_together_ns as f64 / 1000.0);
                     if let Some(c) = parse_covert_line(&out.output) {
                         covert.push(c.bps(c.errors));
@@ -1277,6 +1283,9 @@ fn measure_cells(
             ("workload.dynamic_template_us", "us", &mut dyn_template),
             ("cell.thread_create_us", "us", &mut thread_create),
             ("cell.futex_wake_ns", "ns", &mut futex_wake),
+            ("signal.raise_us", "us", &mut raise),
+            ("signal.rtt_us", "us", &mut signal_rtt),
+            ("signal.alarm_late_us", "us", &mut alarm_late),
             ("cell.parallel_us", "us", &mut parallel),
             ("cell.parallel_sets_us", "us", &mut parallel_sets),
             ("sched.due_together_us", "us", &mut due_together),
@@ -1298,7 +1307,6 @@ fn measure_cells(
                 "us",
                 &mut host_op_stall_stopped,
             ),
-            ("cell.host_wait_us", "us", &mut host_wait),
         ] {
             if values.is_empty() && name == "net.tcp_rtt_us" {
                 let why = match crate::hostnet::for_vmm(vmm, crate::hostnet::Servers::Tests) {
@@ -1880,9 +1888,6 @@ struct SmpLine {
     /// The `spin` batch with exclusive CPU sets (design D17 of
     /// `add-cell-hierarchy`).
     parallel_sets_ns: u64,
-    /// The 99th percentile of the host's waits for a cell that another CPU
-    /// runs (design D4 of `bound-request-looks`).
-    host_wait_ns: u64,
     /// Four cells due at one moment, 2 ms of work each, until the last is
     /// done (change `wake-idle-cpus`).
     due_together_ns: u64,
@@ -1942,7 +1947,6 @@ fn parse_smp_line(output: &str) -> Option<SmpLine> {
         host_op_stall_ns: field("host_op_stall_ns")?,
         host_op_stall_stopped_ns: field("host_op_stall_stopped_ns")?,
         parallel_sets_ns: field("parallel_sets_ns")?,
-        host_wait_ns: field("host_wait_ns")?,
         due_together_ns: field("due_together_ns")?,
     })
 }
@@ -4924,8 +4928,7 @@ mod tests {
                 "cpus: 4 online\nrhizo-smp cpus=4 serial_ns=800 parallel_ns=220 ipi_wake_ns=9000 \
                  threads1_ns=400 threads4_ns=110 shootdown_ns=3000 timer_error_ns=40000 \
                  syscalls_serial_ns=900 syscalls_parallel_ns=250 host_op_stall_ns=20000 \
-                 host_op_stall_stopped_ns=900000 parallel_sets_ns=240 host_wait_ns=5000 \
-                 due_together_ns=2100000\n"
+                 host_op_stall_stopped_ns=900000 parallel_sets_ns=240 due_together_ns=2100000\n"
             ),
             Some(SmpLine {
                 cpus: 4,
@@ -4941,7 +4944,6 @@ mod tests {
                 host_op_stall_ns: 20000,
                 host_op_stall_stopped_ns: 900000,
                 parallel_sets_ns: 240,
-                host_wait_ns: 5000,
                 due_together_ns: 2_100_000,
             })
         );

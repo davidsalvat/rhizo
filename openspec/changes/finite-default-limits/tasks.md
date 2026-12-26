@@ -19,7 +19,7 @@
   as before; a cell resumed with more than the rule allows reads all its pages
   and is refused more. (Loading it from a file is checked in 2.1: the kernel's
   own tests have no files of the host.)
-- [ ] 1.4 File data a cell without a memory limit shares with others (D3):
+- [x] 1.4 File data a cell without a memory limit shares with others (D3):
   what it deletes counts as given back only when no other holds it, and what
   it copies by writing counts. Verify with a hostile copy that trades a
   shared file for a new one, and one that writes the shared file again: a

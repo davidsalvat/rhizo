@@ -14,12 +14,9 @@ request of the operator.
 
 - A look stops taking requests after 5 ms, and always answers at least one.
   The rest wait for the next look, which goes on with the next asker.
-- The host waits for a cell that a CPU runs without taking the scheduler's
-  lock over and over, which kept that CPU from giving the cell back.
 
 ## Impact
 
-- Specs: `cell-hierarchy`, "Kernel endpoint"; `benchmarks`, a new metric.
-- Code: `Host::serve_requests` in `kernel/src/cell/asks.rs`; `Host::take` and
-  `give_back` in `kernel/src/cell/{host,sched}.rs`.
+- Spec: `cell-hierarchy`, "Kernel endpoint".
+- Code: `Host::serve_requests` in `kernel/src/cell/asks.rs`.
 - Cost: two clock reads each time requests are served; none without requests.

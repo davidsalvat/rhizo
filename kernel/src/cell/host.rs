@@ -354,16 +354,24 @@ impl Host {
             }
             Err(cpus) => wake_cpus(cpus),
         }
-        // Without the lock: the CPU that gives the cell back needs it, and
-        // would hardly get it from one that takes it all the time.
-        while claimed(id) {
+        loop {
             core::hint::spin_loop();
-        }
-        match self.locked(|s| s.claimed.take()) {
-            Some(live) => Some((live, None)),
-            None => {
-                self.gather(); // ended there: its record, for `finished`
-                None
+            let given = self.locked(|s| {
+                let live = s.claimed.take();
+                // Back, or ended on its CPU.
+                let done = live.is_some() || running_on(s, id) == 0;
+                if done {
+                    CLAIM.store(0, Ordering::Relaxed);
+                }
+                done.then_some(live)
+            });
+            match given {
+                Some(Some(live)) => return Some((live, None)),
+                Some(None) => {
+                    self.gather(); // its record, for `finished`
+                    return None;
+                }
+                None => {}
             }
         }
     }
