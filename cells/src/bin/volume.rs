@@ -248,6 +248,61 @@ fn wait_for(path: &core::ffi::CStr) {
     }
 }
 
+/// Unmaps 1, 2, 4... of its pages and maps new ones there, for 1.5 s.
+fn remap(n: usize) {
+    const PAGES: usize = 64;
+    let map = |at: usize, len: usize, fixed: usize| {
+        let at = syscall(nr::MMAP, [at, len, 3, 0x22 | fixed, usize::MAX, 0]);
+        check(at > 0, "mmap");
+        at as usize
+    };
+    let base = map(0, PAGES * BLOCK, 0);
+    let mine = 0xce11_0000_0000_0000u64 | (n as u64) << 32;
+    let word = |page: usize| (base + page * BLOCK + 8 * n) as *mut u64;
+    let end = rhizo_cells::now_ns() + 1_500_000_000;
+    let mut rounds = 0;
+    let mut wrote = [0u64; PAGES];
+    while rhizo_cells::now_ns() < end {
+        rounds += 1;
+        let count = 1 << (rounds % 7);
+        let first = (rounds * 13) % (PAGES + 1 - count);
+        check(
+            syscall(
+                nr::MUNMAP,
+                [base + first * BLOCK, count * BLOCK, 0, 0, 0, 0],
+            ) == 0,
+            "munmap",
+        );
+        sleep_ns(20_000); // the others take the frames
+        map(base + first * BLOCK, count * BLOCK, 0x10);
+        for page in 0..PAGES {
+            let new = (first..first + count).contains(&page);
+            let want = if new { 0 } else { wrote[page] };
+            // SAFETY: the page is mapped, and only these pointers reach it.
+            let got = unsafe { word(page).read_volatile() };
+            if got != want {
+                field(b"round", rounds);
+                field(b"page", page);
+                field(b"want", want as usize);
+                field(b"got", got as usize);
+                check(false, "a page mapped again");
+            }
+            if new {
+                wrote[page] = mine | rounds as u64;
+                for i in 0..BLOCK / 8 {
+                    // SAFETY: as above.
+                    unsafe {
+                        ((base + page * BLOCK) as *mut u64)
+                            .add(i)
+                            .write_volatile(wrote[page])
+                    };
+                }
+            }
+        }
+    }
+    field(b"rounds", rounds);
+}
+
 fn missing() {
     let (mut data, mut back) = ([0; PIECE], [0; PIECE]);
     fill(&mut data, 0);
@@ -561,6 +616,10 @@ fn main() -> i32 {
     let n = arg(2).map_or(0, number);
     if arg(1) == Some(b"missing") {
         missing();
+        return 0;
+    }
+    if arg(1) == Some(b"remap") {
+        remap(n);
         return 0;
     }
     if n == 7 {

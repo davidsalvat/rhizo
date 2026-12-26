@@ -26,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
     ktest_case!(volumes_wait_for_the_disk_in_order),
+    ktest_case!(pages_mapped_again_are_new),
     ktest_case!(volume_colluders),
 ];
 #[allow(dead_code)]
@@ -463,6 +464,9 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
                 host.look_path(flood, 0x7fff_ffff_e000);
                 crate::cell::tables_noted(probe);
                 crate::cell::tables_noted(flood);
+                let tag = host.tag_of(probe);
+                crate::cell::holders_noted(flood, tag);
+                crate::cell::holders_noted(probe, tag);
             }
             panic!("the other cell: {e:?}");
         }
@@ -598,6 +602,26 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     says
 }
 
+/// A cell unmaps pages and maps new ones at the same addresses, again and
+/// again, beside cells that take the frames it gave back: it reads zeros in
+/// them, then what it wrote, and never another cell's.
+fn pages_mapped_again_are_new() {
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 4 | 5 | 6));
+    let mut host = Host::new();
+    let cells: Vec<_> = [b"1", b"2", b"3"]
+        .iter()
+        .map(|n| spawn(&mut host, "volume", &[b"remap", *n]))
+        .collect();
+    host.run(|h| cells.iter().all(|&c| h.finished(c).is_some()));
+    for c in cells {
+        let (how, said) = ended(&host, c);
+        assert_eq!(how, Ending::Exit(0), "mapped again: {said}");
+    }
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::user::set_kpti(true);
+}
+
 /// Hostile (spec `isolation`, "Colluders on two volumes"; spec `volumes`,
 /// "Full volume"): what a cell sees of its volume as it fills it, in blocks
 /// and in files, lists it and reads it is the same, apart from times, with a
@@ -605,7 +629,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 4 | 5));
+    crate::arch::user::set_kpti(!matches!(crate::arch::user::turn(), 1 | 4 | 5 | 6));
     crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
     #[cfg(target_arch = "x86_64")]
     {

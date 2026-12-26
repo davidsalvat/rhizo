@@ -669,3 +669,39 @@ pub fn tables_noted(id: u32) {
         shout(format_args!("{said}"));
     });
 }
+
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+impl Host {
+    /// The tag of live cell `id`, or 0.
+    pub fn tag_of(&mut self, id: u32) -> u16 {
+        self.with_live(id, |l| l.tag).unwrap_or(0)
+    }
+}
+
+/// For each table cell `id` had when last noted: the last cells with tag
+/// `tag` that had the same frame as a table before it.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+pub fn holders_noted(id: u32, tag: u16) {
+    NOTED.with(|(n, notes)| {
+        let from = n.saturating_sub(NOTES);
+        let mine: Vec<_> = (from..*n)
+            .map(|i| notes[i % NOTES])
+            .filter(|k| k.cell == id)
+            .collect();
+        let root = mine.iter().rposition(|k| k.level == 3).unwrap_or(0);
+        for k in &mine[root..] {
+            let mut said =
+                alloc::format!("hist held {id}: {}:{:x}@{:x}:", k.level, k.frame, k.base);
+            let mut told = 0;
+            for i in (from..*n).rev() {
+                let o = notes[i % NOTES];
+                if o.cell != id && o.frame == k.frame && o.tag == tag && told < 6 {
+                    told += 1;
+                    said +=
+                        &alloc::format!(" [{}{} {}@{:x}]", o.cell, o.when as char, o.level, o.base);
+                }
+            }
+            shout(format_args!("{said}"));
+        }
+    });
+}

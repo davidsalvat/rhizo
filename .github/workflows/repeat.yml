@@ -16,7 +16,6 @@ jobs:
     env:
       RHIZO_JOBS: "1"
       RHIZO_SHARDS: "1"
-      PIN: "1"
     steps:
       - id: cpu
         run: |
@@ -25,10 +24,10 @@ jobs:
           uname -r; lscpu | grep -i 'hyperv\|virtual\|stepping\|model:'; grep -m1 microcode /proc/cpuinfo
           grep . /sys/module/kvm_amd/parameters/* /sys/module/kvm/parameters/* 2>/dev/null || true
           case "$cpu/${{ matrix.on }}" in
-            *9V45*/ktest) kinds=0014 ;;
+            *9V45*/ktest) kinds=056688 ;;
             */ktest) kinds= ;;
-            *9V45*) kinds=0022 ;;
-            *) kinds=05522 ;;
+            *9V45*) kinds=056688 ;;
+            *) kinds=056688 ;;
           esac
           echo "kinds=$kinds" >> "$GITHUB_OUTPUT"
       - if: steps.cpu.outputs.kinds

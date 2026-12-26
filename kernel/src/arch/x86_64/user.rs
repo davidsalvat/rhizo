@@ -152,6 +152,7 @@ static USER_CR3: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS]
 /// enters a cell after [`set_kpti`]; off the path of every other entry).
 static KPTI_ENTRY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 static PCID: AtomicBool = AtomicBool::new(false);
+static INVPCID: AtomicBool = AtomicBool::new(false);
 /// FS base last written on each CPU (skipping the write when it does not
 /// change). What the register holds may differ while one cell keeps the
 /// CPU: ring 3 changes the base by loading FS.
@@ -311,6 +312,7 @@ pub fn init_tags() -> u16 {
         return 0;
     }
     enable_pcid();
+    INVPCID.store(has_invpcid(), Ordering::Relaxed);
     PCID.store(true, Ordering::Relaxed);
     4095
 }
@@ -318,9 +320,9 @@ pub fn init_tags() -> u16 {
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
 /// 1 without KPTI and with a cell's tag dropped by `INVPCID` right after its
 /// flushing load of CR3, 2 without tags, 3 with everything flushed (CR4) at
-/// a flushing entry, 4 the same without KPTI, 5 without KPTI, 6 with CR4
-/// written as it is at a flushing entry, 7 with everything dropped by
-/// `INVPCID` there, 8 with the tag dropped by it, 9 with no tag given twice.
+/// a flushing entry, 4 the same without KPTI, 5 without KPTI, 6 with the
+/// change and without KPTI, 7 with everything dropped by
+/// `INVPCID` there, 8 with the change, 9 with no tag given twice.
 #[cfg(feature = "ktest")]
 pub fn turn() -> u64 {
     static TURN: AtomicU64 = AtomicU64::new(0);
@@ -332,6 +334,14 @@ pub fn turn() -> u64 {
     let kind = kinds.as_bytes()[now as usize % kinds.len()] - b'0';
     let _ = TURN.compare_exchange(0, kind as u64 | 16, Ordering::Relaxed, Ordering::Relaxed);
     TURN.load(Ordering::Relaxed) & 15
+}
+
+/// Whether this boot has the change.
+pub fn protected() -> bool {
+    #[cfg(feature = "ktest")]
+    return matches!(turn(), 6 | 8);
+    #[cfg(not(feature = "ktest"))]
+    false
 }
 
 /// Whether this boot tags translations.
@@ -410,6 +420,12 @@ pub fn user_guards_on() -> u64 {
     cr4 & (UMIP | SMEP | SMAP)
 }
 
+/// Whether `CPUID` lists `INVPCID`.
+fn has_invpcid() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 10) != 0
+}
+
 fn enable_pcid() {
     // SAFETY: CR4.PCIDE may be set while CR3 holds PCID 0, as it does (the
     // kernel's tables are loaded with no PCID bits).
@@ -467,16 +483,11 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
             switched(cpu, cr3, tag, flush);
         }
         let drops = match turn() {
-            8 => Some(1u64),
-            7 => Some(2),
+            7 => Some(2u64),
             _ => None,
         };
         if let Some(drops) = drops.filter(|_| flush && tag != 0) {
             drop_by_invpcid(drops, tag);
-        }
-        if flush && turn() == 6 {
-            // SAFETY: CR4 keeps its value.
-            unsafe { asm!("mov {t}, cr4", "mov cr4, {t}", t = out(reg) _, options(nostack)) };
         }
         if flush && matches!(turn(), 3 | 4) {
             super::cpu::flush_all();
@@ -662,6 +673,9 @@ fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> b
             super::cpu::set_syscall_entry(false);
         }
         let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
+        if !keep {
+            drop_all();
+        }
         load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
         #[cfg(feature = "ktest")]
         if flush && turn() == 1 && tag != 0 {
@@ -669,6 +683,31 @@ fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> b
         }
     }
     prepare_entry(cpu, other, regs)
+}
+
+/// Drops every translation of this CPU, whatever its tag, before a cell's
+/// tables are loaded with a tag that another cell may have had or with
+/// rights that shrank: dropping that tag alone is not relied on (change
+/// `drop-all-on-reuse`). Without PCIDs, the load itself drops them all.
+#[inline(never)]
+fn drop_all() {
+    if !PCID.load(Ordering::Relaxed) || (cfg!(feature = "ktest") && !protected()) {
+        return;
+    }
+    if !INVPCID.load(Ordering::Relaxed) {
+        return super::cpu::flush_all();
+    }
+    let unused = [0u64; 2];
+    // SAFETY: the CPU has `INVPCID`; type 2 reads its descriptor, which must
+    // be zero, and only drops cached translations.
+    unsafe {
+        asm!(
+            "invpcid {}, [{}]",
+            in(reg) 2u64,
+            in(reg) unused.as_ptr(),
+            options(nostack, readonly, preserves_flags)
+        );
+    }
 }
 
 /// [`enter_user`] on a CPU that needs KPTI, its buffers cleared on the way
@@ -695,6 +734,9 @@ fn enter_with_needs(
         let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
         let cr3 = if keep { cr3 | NO_FLUSH } else { cr3 };
         let other = super::cpu::PERCPU.0[cpu].replace_user_cr3(cr3) || flush;
+        if other && !keep {
+            drop_all();
+        }
         prepare_entry(cpu, other, regs)
     } else {
         load_cell(cpu, cr3, tag, flush, regs)
@@ -823,10 +865,13 @@ pub fn flush_user(root: u64, tag: u16) {
     // With KPTI the cell's tables cannot be loaded in the kernel (they map
     // no kernel code): the caller marks it stale everywhere
     // ([`stale_everywhere`]) and its next entry flushes its PCID.
-    if pcid && tag != 0 && !kpti() {
+    if pcid && tag != 0 && !kpti() && !protected() {
         load_cr3(root | tag as u64); // without bit 63: flushes this PCID
     }
     release_user(root, tag);
+    if tag != 0 && !kpti() {
+        drop_all();
+    }
 }
 
 /// Whether a TLB flush done in the kernel leaves every CPU, this one
