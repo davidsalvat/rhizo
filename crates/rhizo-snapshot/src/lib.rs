@@ -1549,11 +1549,8 @@ impl Snapshot {
         };
         let next_tid = u64_at(&self.bytes, HEADER + 24) as u32;
         // Validated by `from_bytes` or written by `capture`: never empty.
-        let mut threads =
-            Threads::from_parts((0..self.thread_count()).map(thread).collect(), next_tid)
-                .unwrap_or_else(|| Threads::new(Thread::new(1, Registers::default())));
-        threads.reopen();
-        threads
+        Threads::from_parts((0..self.thread_count()).map(thread).collect(), next_tid)
+            .unwrap_or_else(|| Threads::new(Thread::new(1, Registers::default())))
     }
 
     /// The deadlines of the calls on descriptors the threads make again

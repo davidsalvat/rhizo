@@ -168,6 +168,9 @@ impl Host {
             grants.rekey(origin, id);
             net.channels_mut().rekey(origin, id);
             net.rekey_cell(origin, id);
+            if net.has_requests() {
+                super::asks::asked(); // those it sent before the suspension
+            }
             let held: Vec<(u32, Rights, Label)> = grants
                 .held_by(id)
                 .filter(|(_, x)| matches!(x.object(), Object::Cell(_)))
