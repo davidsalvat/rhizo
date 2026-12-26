@@ -171,6 +171,12 @@ pub struct Handles {
 }
 
 impl Handles {
+    /// The bytes `messages` messages of `bytes` bytes in all take at most
+    /// once here, as [`decode_room`] counts them.
+    pub fn messages_room(messages: usize, bytes: usize) -> u64 {
+        (2 * bytes + messages * MESSAGE_ROOM) as u64
+    }
+
     /// Whether there is nothing: no handle, no message, no session.
     pub fn is_empty(&self) -> bool {
         self.handles.is_empty() && self.messages.is_empty() && self.sessions.is_empty()
