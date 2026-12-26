@@ -592,30 +592,34 @@ fn volume_o_sync_count_at_a_signal_is_durable() {
 }
 
 #[test]
-fn lock_requests_fail_on_every_kind_of_file() {
-    const ENOSYS: i64 = -38;
+fn lock_requests_fail_but_on_a_cells_own_files() {
     let mut r = Rig::new();
     let mut fds = vec![
         1,
-        r.open("/a", O_CREAT),
+        r.open("/dev/null", 0),
         r.open("/v/a", O_CREAT),
-        r.open_dir("/"),
         r.open_dir("/v"),
     ];
+    // The files of a volume, which other cells may have open.
+    let shared = fds[2..].to_vec();
+    let own = r.open("/a", O_CREAT);
+    assert_eq!(r.call(FLOCK, &[own, 2]), 0);
     assert_eq!(r.call(PIPE2, &[DATA + 8, 0]), 0);
     let ends = r.w.peek(DATA + 8, 8);
     fds.extend(ends.chunks(4).map(|b| u64::from(b[0])));
     fds.push(r.call(SOCKET, &[2, 1, 0]) as u64);
     // `struct flock` of a write lock on the whole file.
-    let lock = [1u8, 0, 0, 0].repeat(8);
+    let mut lock = [0u8; 32];
+    lock[0] = 1;
     for fd in fds {
+        let error = if shared.contains(&fd) { -37 } else { -EINVAL }; // `ENOLCK`
         for op in [1, 2, 4 | 2, 8] {
-            assert_eq!(r.call(FLOCK, &[fd, op]), ENOSYS);
+            assert_eq!(r.call(FLOCK, &[fd, op]), error);
         }
         // F_GETLK, F_SETLK, F_SETLKW, and the same of `F_OFD_`.
         for command in [5, 6, 7, 36, 37, 38] {
             r.w.poke(DATA, &lock);
-            assert_eq!(r.call(FCNTL, &[fd, command, DATA]), -EINVAL);
+            assert_eq!(r.call(FCNTL, &[fd, command, DATA]), error);
             assert_eq!(r.w.peek(DATA, 32), lock, "no lock reported as free");
         }
     }

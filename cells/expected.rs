@@ -188,6 +188,20 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "locks",
+        "flock: ok ok EAGAIN ok EAGAIN ok ok EINVAL\n\
+         ranges: ok ok ok ok EAGAIN\n\
+         held: 0: write 0+20 own 20: read 20+10 own 40: write 50+100 own 150: free\n\
+         errors: EBADF EINVAL EINVAL EINVAL EOVERFLOW EBADF\n\
+         after a close: 0: free\n\
+         from the offset and the end: ok ok 0: read 6+0 description ok ok\n\
+         waited: ok, freed 1\n\
+         waited: ok, freed 1\n\
+         interrupted: EINTR EINTR\n\
+         after the last close: ok ok\n",
+        Ending::Exit(0),
+    ),
+    (
         "writes",
         "pipe write: wrote 1048576, read 1048576 in order\n\
          pipe writev: wrote 1048576, read 1048576 in order\n\
