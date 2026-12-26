@@ -812,7 +812,7 @@ fn measure_cells(
     let guest = Guest::Rhizo(kernel);
     let run_opts = RunOptions {
         stop_at_ready: false,
-        timeout: RUN_TIMEOUT,
+        timeout: Duration::from_secs(3000),
         echo: false,
         accel: opts.accel,
         gdb: false,

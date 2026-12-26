@@ -1421,7 +1421,14 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         let Some(parent) = root(&mut host, out) else {
             continue;
         };
-        if !crowd(&mut host, parent, policy) {
+        let b0 = bench_clock();
+        let built = crowd(&mut host, parent, policy);
+        let _ = writeln!(
+            out,
+            "rhizo-probe-tree {name} build_ns={}",
+            ns(b0, bench_clock())
+        );
+        if !built {
             let _ = writeln!(out, "rhizo-probe-tree {name} crowd refused");
             let _ = write!(out, "{}", log.borrow());
             clear(&mut host);
