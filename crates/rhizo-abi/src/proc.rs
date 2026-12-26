@@ -11,9 +11,12 @@ use rhizo_fs::Error;
 pub(crate) const EXE: &[u8] = b"/proc/self/exe";
 pub(crate) const MAPS: &[u8] = b"/proc/self/maps";
 
-/// Most bytes of `maps`: some 1,300 lines. Areas past them are left out,
+/// Most bytes of `maps`: some 1,300 lines. The areas past them are left out,
 /// the stack's never.
 const MAPS_MAX: usize = 16 * FILE_BLOCK as usize;
+/// Most pages and holes looked at for `maps`, so that a call holds the CPU
+/// a bounded time: 128 MiB of 4 KiB pages. Areas past them are left out too.
+const STEPS: u32 = 32 << 10;
 /// Room for three lines, of 56 bytes at most: the one about to be added, the
 /// last area's and the stack's.
 const LAST_LINES: usize = 3 * 56;
@@ -106,41 +109,54 @@ fn text<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     out.try_reserve_exact(MAPS_MAX).ok()?;
     let mut out = Text(out);
     let mut last: Option<Area> = None;
-    let mut add = |area: Area| match &mut last {
-        Some(l) if l.1 == area.0 && (l.2, l.3) == (area.2, area.3) => l.1 = area.1,
-        _ => {
-            let full = out.0.len() + LAST_LINES > MAPS_MAX;
-            if let Some(done) = last.replace(area).filter(|_| !full) {
-                out.line(done, "");
+    // Returns whether there is room for more.
+    let mut add = |area: Area| {
+        match &mut last {
+            Some(l) if l.1 == area.0 && (l.2, l.3) == (area.2, area.3) => l.1 = area.1,
+            _ if out.0.len() + LAST_LINES > MAPS_MAX => return false,
+            _ => {
+                if let Some(done) = last.replace(area) {
+                    out.line(done, "");
+                }
             }
         }
+        true
     };
     let ranges: &[(u64, u64)] = cx.pager.wx().map_or(&[], |wx| wx.ranges());
     let mut ranges = ranges.iter().copied().peekable();
-    // The stack: from the lowest page it has, or a thread is on. Its pages
-    // may not all be in memory yet (a cell just resumed).
     let limit = STACK_TOP - STACK_LIMIT;
+    let (mut at, mut steps, mut room) = (0, 0, true);
+    while at < limit && steps < STEPS && room {
+        steps += 1;
+        if let Some((start, end)) = ranges.next_if(|r| r.0 <= at) {
+            room = add((start, end, true, true));
+            at = end;
+            continue;
+        }
+        let next = ranges.peek().map_or(limit, |r| r.0);
+        let end = match cx.pt.leaf_or_hole(cx.mem, cell.tracked, at) {
+            Ok((size, flags)) => {
+                let write = flags.is_writable() || flags.contains(PageFlags::COPY_ON_WRITE);
+                let end = (at | (size.bytes() - 1)) + 1;
+                room = add((at, end, write, flags.is_executable()));
+                end
+            }
+            Err(end) => end,
+        };
+        at = end.min(next);
+    }
+    // The stack, whatever was left out: from the lowest page it has, or a
+    // thread is on. Its pages may not all be in memory yet (a cell just
+    // resumed).
     let on_stack = |t: &Thread| Some(t.regs.sp).filter(|sp| (limit..STACK_TOP).contains(sp));
     let mut stack = (cell.threads.iter().filter_map(on_stack).min())
         .map_or(STACK_TOP - FRAME_SIZE, |sp| sp & !(FRAME_SIZE - 1));
-    let mut within = 0; // the end of the last range added
-    cx.pt
-        .for_each_lower_leaf_marked(cx.mem, cell.tracked, &mut |virt, _, size, flags| {
-            while let Some((start, end)) = ranges.next_if(|r| r.0 <= virt) {
-                add((start, end, true, true));
-                within = end;
-            }
-            if virt >= limit {
-                if virt < STACK_TOP {
-                    stack = stack.min(virt);
-                }
-            } else if virt >= within {
-                let write = flags.is_writable() || flags.contains(PageFlags::COPY_ON_WRITE);
-                add((virt, virt + size.bytes(), write, flags.is_executable()));
-            }
-        });
-    for (start, end) in ranges {
-        add((start, end, true, true));
+    let mut at = limit;
+    while at < stack {
+        match cx.pt.leaf_or_hole(cx.mem, false, at) {
+            Ok(_) => stack = at,
+            Err(end) => at = end,
+        }
     }
     if let Some(done) = last {
         out.line(done, "");

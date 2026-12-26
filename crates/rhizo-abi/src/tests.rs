@@ -2799,6 +2799,34 @@ fn proc_self_maps_is_bounded() {
     assert!(areas.windows(2).all(|a| a[0].1 <= a[1].0));
 }
 
+/// Nor is its walk longer in a cell of many pages: past 32 Ki of them the
+/// areas are left out, and the stack is still there.
+#[test]
+fn proc_self_maps_looks_at_a_bounded_number_of_pages() {
+    const LOOKED_AT: u64 = 32 << 10;
+    let mut w = World::new(Arch::Aarch64);
+    w.frames.limit = 1 << 20;
+    // The same frame in every page: only the page tables count here.
+    let (pt, first) = (w.pt(), MMAP_BASE);
+    let frame = w.frames.alloc().unwrap();
+    let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    for i in 0..LOOKED_AT + 5000 {
+        let (at, tables) = (first + i * FRAME_SIZE, &mut || w.frames.alloc());
+        pt.map(&mut w.mem, tables, at, frame, PageSize::Small, rw)
+            .unwrap();
+    }
+    let p = name(&mut w, "/proc/self/maps");
+    assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0]).0, 3);
+    let mut text = vec![0; 1 << 20];
+    let n = w.fs.read(3, &mut text, None).unwrap();
+    let areas = areas(&text[..n]);
+    let one = areas.iter().find(|a| a.0 == first).expect("the pages");
+    let pages = (one.1 - one.0) / FRAME_SIZE;
+    // The rest were holes on the way to them.
+    assert!((LOOKED_AT - 2048..=LOOKED_AT).contains(&pages), "{pages}");
+    assert_eq!(areas.last().unwrap().3, "[stack]");
+}
+
 /// Spec `linux-abi`, "Fixed file modes": `umask` answers 022, the mask of
 /// the modes files show, whatever mask it is given; changing a file's mode
 /// succeeds on a file that exists and changes nothing (a file created
