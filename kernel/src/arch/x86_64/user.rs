@@ -280,14 +280,27 @@ pub fn fp_load(state: &FpState) {
     }
 }
 
-/// Enables UMIP, SMEP and SMAP, and PCIDs when the CPU has them; returns
-/// the highest tag cells may use (4095), or 0 without PCIDs (every switch
-/// flushes). Call once, on the boot CPU, before the others start.
+/// Whether this CPU has PCIDs and cells take them as tags
+/// ([`X86::takes_tags`](rhizo_core::speculation::X86::takes_tags)).
+pub(super) fn takes_tags() -> bool {
+    let leaf = core::arch::x86_64::__cpuid(1);
+    let cpu = rhizo_core::speculation::X86 {
+        amd: amd_like(),
+        signature: leaf.eax,
+        ..Default::default()
+    };
+    leaf.ecx & (1 << 17) != 0 && cpu.takes_tags(leaf.ecx & (1 << 31) != 0)
+}
+
+/// Enables UMIP, SMEP and SMAP, and PCIDs where cells take tags
+/// ([`takes_tags`]); returns the highest tag cells may use (4095), or 0
+/// without PCIDs (every switch flushes). Call once, on the boot CPU, before
+/// the others start.
 pub fn init_tags() -> u16 {
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);
     init_cpu_features();
-    if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
+    if !takes_tags() {
         return 0;
     }
     enable_pcid();
