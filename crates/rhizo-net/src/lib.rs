@@ -1076,6 +1076,19 @@ impl Net {
         }
     }
 
+    /// [`release`](Self::release) of a loopback connection that was cut
+    /// short: its peer is reset, so that it takes what it got for a part and
+    /// not for the whole, which the end of the stream would say.
+    pub fn abort(&mut self, h: Handle) {
+        if let Ok(s) = self.get_mut(h)
+            && let State::Connected { peer } = &mut s.state
+            && let Some(p) = peer.take()
+        {
+            self.reset(p);
+        }
+        self.release(h);
+    }
+
     /// Closes `h`: a connection's peer sees the end of the stream (or a
     /// reset if bytes were left unread), connections never accepted are
     /// reset.

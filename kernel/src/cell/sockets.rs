@@ -187,6 +187,25 @@ pub(super) fn fork_files(child: Fs, id: u32) -> Fs {
     }
 }
 
+/// [`fork_files`] for `cell`, a copy with its source's threads. Those that
+/// wait on descriptors make their calls again: the source waits on its own
+/// sockets, and the copy is on the wait queue of none of its new ones. Every
+/// other wait stays as it was, and only a copy with sockets is looked at.
+#[inline]
+pub(super) fn fork_cell_files(child: Fs, cell: &mut Cell) -> Fs {
+    match child.has_sockets() {
+        true => fork_waiting(child, cell),
+        false => child,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fork_waiting(child: Fs, cell: &mut Cell) -> Fs {
+    cell.threads.wake_io();
+    fork_sockets(child, cell.id)
+}
+
 /// Not inlined: most copies have no sockets, and none pays for its frame.
 #[inline(never)]
 fn fork_sockets(mut child: Fs, id: u32) -> Fs {

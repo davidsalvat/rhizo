@@ -68,11 +68,12 @@ use alloc::vec::Vec;
 /// `show-whole-approvals`; 13: a rule that opens the deny floor for the cells
 /// that hold it, design D6 of `floor-openings-per-cell`; 14: the save right
 /// of a scope, design D5 of `record-saves-in-the-kernel`, and the rights of a
-/// binding, design D3 of `bind-states-the-rights`).
-pub const VERSION: u8 = 14;
+/// binding, design D3 of `bind-states-the-rights`; 15: connections to
+/// published ports, design D4 of `publish-ports`).
+pub const VERSION: u8 = 15;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 13;
+pub const PREVIOUS: u8 = 14;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -86,6 +87,8 @@ pub const MAX_OUTPUT: usize = MAX_PAYLOAD - 8;
 /// holds (a pipe of 64 KiB), so an accepted request always fits an empty
 /// one.
 pub const MAX_INPUT: usize = 64 << 10;
+/// Most data one [`Piece`] of a published connection carries.
+pub const MAX_PIECE: usize = 16 << 10;
 /// The virtio-vsock port a control kernel listens on (change
 /// `control-over-vsock`): the host connects there, and the stream carries
 /// the same frames as the serial line, without console text.
@@ -97,6 +100,52 @@ pub const VSOCK_PORT: u32 = 1024;
 pub const SECRET_LINE: &str = "vsock: secret ";
 /// Bytes of that secret.
 pub const SECRET_LEN: usize = 32;
+
+/// Bytes of a connection to a published port, one way, and how far the
+/// other way got (change `publish-ports`, design D4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// Bytes its sender has handed on of what came the other way, since the
+    /// connection opened, wrapping.
+    pub taken: u32,
+    pub end: End,
+    /// At most [`MAX_PIECE`] bytes.
+    pub data: Vec<u8>,
+}
+
+/// What follows the data of a [`Piece`] in its direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// More may.
+    Open,
+    /// Nothing: all was sent.
+    Shut,
+    /// Nothing either way: the connection was cut short.
+    Reset,
+}
+
+impl Piece {
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.taken).u8(self.end as u8).bytes(&self.data);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        let piece = Self {
+            taken: r.u32()?,
+            end: match r.u8()? {
+                0 => End::Open,
+                1 => End::Shut,
+                2 => End::Reset,
+                _ => return Err(Error::Malformed),
+            },
+            data: r.bytes()?,
+        };
+        if piece.data.len() > MAX_PIECE {
+            return Err(Error::Malformed);
+        }
+        Ok(piece)
+    }
+}
 
 /// Frame kinds of requests, host to kernel.
 mod kind {
@@ -135,6 +184,8 @@ mod kind {
     pub const MODULE_REQUESTS: u8 = 0x21;
     pub const FROM: u8 = 0x22;
     pub const UNWATCH: u8 = 0x23;
+    pub const CONNECT: u8 = 0x24;
+    pub const BYTES: u8 = 0x25;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -142,6 +193,7 @@ mod kind {
     pub const OUTPUT_DATA: u8 = 0x83;
     pub const ENDED: u8 = 0x84;
     pub const AUDIT: u8 = 0x85;
+    pub const BYTES_BACK: u8 = 0x86;
 }
 
 /// Why a frame or a request was refused.
@@ -1258,8 +1310,7 @@ pub enum Request {
     /// `request` from a client limited to `root`'s subtree (version 4,
     /// `rhizo scope`): the kernel refuses any target outside it, a move
     /// out of it, and widening. Without `save` it refuses all that sends a
-    /// cell's memory or files to the host (version 14): [`PREVIOUS`]
-    /// cannot say it. Never nested.
+    /// cell's memory or files to the host (version 14). Never nested.
     Scoped {
         root: u32,
         save: bool,
@@ -1430,6 +1481,14 @@ pub enum Request {
     /// Cells that are gone, or outside a scoped request's subtree, are
     /// skipped. Replies `Done` with no body, listed or not.
     Unwatch { id: u32, cells: Vec<u32> },
+    /// Connect to `port` of the cell's own network for a client of a
+    /// published port (design D4 of `publish-ports`). This request's
+    /// identifier is the connection's number from then on. Only the host's
+    /// server sends it.
+    Connect { cell: u32, port: u16 },
+    /// A piece of `connection`, to its cell. No reply, and nothing happens
+    /// if there is no such connection. Only the host's server sends it.
+    Bytes { connection: u32, piece: Piece },
 }
 
 /// A lockfile a cell asked for a module with, in a
@@ -1482,7 +1541,6 @@ pub struct Bind {
     pub cell: u32,
     /// The rights the operator states, of which the handle gets those the
     /// file also records (version 14, change `bind-states-the-rights`).
-    /// [`PREVIOUS`] cannot say them: read there, `observe`.
     pub rights: u16,
 }
 
@@ -1504,9 +1562,8 @@ impl Request {
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] for another, and for a scope
-    /// without the save right or a binding in the one before, which cannot
-    /// say them.
+    /// [`PREVIOUS`]); [`Error::Version`] for another, and for what is of a
+    /// published connection in the one before, which has none.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         let current = match version {
             VERSION => true,
@@ -1631,9 +1688,6 @@ impl Request {
             } => {
                 w.u64(*size).u8(*template as u8).host(host);
                 w.placement(placement);
-                if !bind.is_empty() && !current {
-                    return Err(Error::Version);
-                }
                 if !bind.is_empty() || !bind_accel.is_empty() {
                     w.list(bind, |w, b| {
                         w.bytes(&b.label).u32(b.cell).u16(b.rights);
@@ -1717,11 +1771,7 @@ impl Request {
                 // A nested one is written, and refused when read.
                 let inner = request.encode_as(version, 0)?;
                 w.u32(*root);
-                match (current, save) {
-                    (true, _) => w.u8(if *save { scope::SAVE } else { 0 }),
-                    (false, true) => &mut w,
-                    (false, false) => return Err(Error::Version),
-                };
+                w.u8(if *save { scope::SAVE } else { 0 });
                 w.u8(inner[3]).bytes(&inner[HEADER_LEN..]);
                 kind::SCOPED
             }
@@ -1782,6 +1832,17 @@ impl Request {
                     w.u32(*c);
                 });
                 kind::UNWATCH
+            }
+            Request::Connect { .. } | Request::Bytes { .. } if !current => {
+                return Err(Error::Version);
+            }
+            Request::Connect { cell, port } => {
+                w.u32(*cell).u16(*port);
+                kind::CONNECT
+            }
+            Request::Bytes { connection, piece } => {
+                piece.write(w.u32(*connection));
+                kind::BYTES
             }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
@@ -1938,10 +1999,7 @@ impl Request {
                         Ok(Bind {
                             label: r.bytes()?,
                             cell: r.u32()?,
-                            rights: match r.1 {
-                                true => r.u16()?,
-                                false => rights::OBSERVE,
-                            },
+                            rights: r.u16()?,
                         })
                     })?),
                 };
@@ -2017,13 +2075,10 @@ impl Request {
             kind::GRANTS => Request::Grants(r.u32()?),
             kind::SCOPED if outer => {
                 let root = r.u32()?;
-                let save = match r.1 {
-                    true => match r.u8()? {
-                        0 => false,
-                        scope::SAVE => true,
-                        _ => return Err(Error::Malformed), // unknown rights
-                    },
-                    false => true,
+                let save = match r.u8()? {
+                    0 => false,
+                    scope::SAVE => true,
+                    _ => return Err(Error::Malformed), // unknown rights
                 };
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
@@ -2110,6 +2165,14 @@ impl Request {
             kind::UNWATCH => Request::Unwatch {
                 id: r.u32()?,
                 cells: r.list(Reader::u32)?,
+            },
+            kind::CONNECT if r.1 => Request::Connect {
+                cell: r.u32()?,
+                port: r.u16()?,
+            },
+            kind::BYTES if r.1 => Request::Bytes {
+                connection: r.u32()?,
+                piece: Piece::read(r)?,
             },
             _ => return Err(Error::UnknownKind),
         };
@@ -2553,6 +2616,9 @@ pub enum Message {
     },
     /// An audit record (version 4, identifier 0), sent unasked.
     Audit(audit::Record),
+    /// A piece of a published connection, from its cell; the connection's
+    /// number is the message's identifier (design D4 of `publish-ports`).
+    Bytes(Piece),
 }
 
 impl Message {
@@ -2601,6 +2667,10 @@ impl Message {
             Message::Audit(record) => {
                 record.write(&mut w);
                 kind::AUDIT
+            }
+            Message::Bytes(piece) => {
+                piece.write(&mut w);
+                kind::BYTES_BACK
             }
         };
         if w.0.len() > MAX_PAYLOAD {
@@ -2655,6 +2725,7 @@ impl Message {
                 },
             },
             kind::AUDIT => Message::Audit(audit::Record::read(&mut r)?),
+            kind::BYTES_BACK if r.1 => Message::Bytes(Piece::read(&mut r)?),
             _ => return Err(Error::UnknownKind),
         };
         r.end()?;

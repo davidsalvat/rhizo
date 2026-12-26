@@ -60,7 +60,8 @@ impl Host {
     /// the requester's domain, and the requester's end of the channel to
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
-    /// limits it cannot run in ([`can_run`]), a label or handle the request
+    /// limits it cannot run in ([`can_run`]), an identifier past its domain's
+    /// part ([`taking_id`](Self::taking_id)), a label or handle the request
     /// names badly, a control handle under that label already (`EEXIST`), a
     /// template it holds no control handle
     /// on or a source that cannot start, and as the tree and the
@@ -73,9 +74,6 @@ impl Host {
         let by = asked.cell;
         if s.kernel & !asked.rights != 0 {
             return Err(EACCES);
-        }
-        if !ids_below(ASKED_IDS) {
-            return Err(ENOMEM);
         }
         let spec = spec_of(s)?;
         can_run(spec.limits, s.channel.is_some())?;
@@ -105,17 +103,18 @@ impl Host {
             None => return Err(ENOENT),
         }
         let name = spec.label.clone();
-        let (mut child, fresh, template) = match &s.source {
-            Source::Fork => match self.copies(by, 1, false) {
-                Some(mut c) => (c.lives.pop().expect("one copy"), false, None),
-                None => return Err(ENOMEM),
+        let made = self.taking_id(by, |h| match &s.source {
+            Source::Fork => match h.copies(by, 1, false) {
+                Some(mut c) => Ok((c.lives.pop().expect("one copy"), false, None)),
+                None => Err(ENOMEM),
             },
-            Source::Program { path, argv } => (self.program_of(by, path, argv)?, true, None),
+            Source::Program { path, argv } => Ok((h.program_of(by, path, argv)?, true, None)),
             Source::Template(l) => {
-                let t = self.controlled(asked, l)?;
-                (self.template_copy(by, t)?, false, Some(t))
+                let t = h.controlled(asked, l)?;
+                Ok((h.template_copy(by, t)?, false, Some(t)))
             }
-        };
+        });
+        let (mut child, fresh, template) = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
             self.discard(&child);
             return Err(cap_errno(e));
@@ -146,7 +145,8 @@ impl Host {
     /// was not given: a copy of template `template` in another domain
     /// shares none of its private pages (design D21), copied within the
     /// child's own limit (`ENOMEM`); it holds no handle (design D13, fork
-    /// from inside), nothing in its wipe ranges (design D22), and no live mount of a view it was not given (D11).
+    /// from inside), nothing in its wipe ranges (design D22), and no live
+    /// mount of a view it was not given (D11).
     pub(super) fn bare_child(
         &mut self,
         child: &mut Live,
