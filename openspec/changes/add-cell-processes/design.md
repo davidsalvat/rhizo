@@ -654,6 +654,9 @@ Format version 24 adds:
   files (D5), once;
 - to each process, its descriptor numbers naming those descriptions, and a
   `vfork` parent's wait with the child's number;
+- with the shared files, the ranges members hold with `F_SETLK` (`add-file-locks`,
+  which leaves them out of version 22: a cell alone excludes nobody with them):
+  file, first and last byte, shared or exclusive, and the member;
 - to each cell, a process or not, the inode of its executable, which
   `/proc/self/exe` names, or none. The program may have been removed, or written
   over since it started: the file is then saved as one without a name, with the
@@ -662,13 +665,14 @@ Format version 24 adds:
 
 A pending fork is served before a snapshot, and an `execve` in the middle is made
 again (D3, D4), so neither is recorded. The upgrade from version 23 writes no
-flag, mode `reserved`, no records and no executable: `/proc/self/exe` is then
+flag, mode `reserved`, no records, no ranges and no executable: `/proc/self/exe` is then
 `ENOENT`, as in a cell loaded from bytes before.
 
 Decoding refuses: a process without its lead in the same bundle, a parent or
 group that is no member, more members than the lead's limit, a descriptor of a
 description that is not there, a description nobody refers to, two members with
-one number, a `vfork` wait for a number that is no live child, an executable that is no
+one number, a locked range of no member, of no regular file, past the bounds on
+ranges, or over another member's where one of the two is exclusive, a `vfork` wait for a number that is no live child, an executable that is no
 regular file of the snapshot.
 
 Control protocol version 18 carries `procs` in `run`, the mark and the parent in

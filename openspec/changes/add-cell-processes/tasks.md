@@ -51,8 +51,8 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 8. Snapshots (after 7 and the marks of `tree-in-parts`)
 
-- [ ] 8.1 Snapshot format 24: records, the shared half once, the checks of decoding, the step from 23 and a recorded file of that version, and each cell's executable (design D12); verify `cargo test -p rhizo-snapshot procs`, with hostile bytes, and `an_executable_written_over_is_saved` (a cell whose program was written over, and one whose was removed, saved and loaded: `/proc/self/exe` reads the old bytes, equal blocks stored once)
-- [ ] 8.2 A whole crew suspended, resumed, saved, loaded and forked (design D11); verify the in-kernel `a_crew_across_suspend` (a pipeline waiting on a full pipe, a parent in `vfork`; eager and lazy resume) and `a_forked_crew_keeps_its_numbers`, and the `control` step, on both architectures
+- [ ] 8.1 Snapshot format 24: records, the shared half once, with the members' `F_SETLK` ranges (after `add-file-locks`), the checks of decoding, the step from 23 and a recorded file of that version, and each cell's executable (design D12); verify `cargo test -p rhizo-snapshot procs`, with hostile bytes, and `an_executable_written_over_is_saved` (a cell whose program was written over, and one whose was removed, saved and loaded: `/proc/self/exe` reads the old bytes, equal blocks stored once)
+- [ ] 8.2 A whole crew suspended, resumed, saved, loaded and forked (design D11); verify the in-kernel `a_crew_across_suspend` (a pipeline waiting on a full pipe, a parent in `vfork`, a member kept out of a range another holds; eager and lazy resume) and `a_forked_crew_keeps_its_numbers`, and the `control` step, on both architectures
 
 ## 9. Benchmarks, documents, workloads (after 6 and 7)
 

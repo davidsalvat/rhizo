@@ -18,6 +18,10 @@ be recorded. A process SHALL NOT be saved without its crew.
 - **WHEN** a snapshot file saved by a version-23 kernel is upgraded and loaded
 - **THEN** the cell resumes without `procs`, in mode `reserved`, with no process state
 
+#### Scenario: Locked ranges
+- **WHEN** a crew is saved and loaded while one process holds an exclusive `F_SETLK` range that another asks for
+- **THEN** the other is still refused it, and gets it once the first lets it go
+
 #### Scenario: Records that do not fit together
 - **WHEN** a bundle is loaded whose records name a parent that is no member, two members with one number, or more members than the lead's limit
 - **THEN** it is refused before any cell is made
