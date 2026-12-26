@@ -2128,6 +2128,31 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         vm,
         [("save", 4), ("save --with-views", 1), ("save --tree", 1)],
     )?;
+    // Nor does a scope open or feed a published connection, its own cells'
+    // neither (design D3 of `publish-ports`).
+    for request in [
+        Request::Connect { cell, port: 80 },
+        Request::Bytes {
+            connection: 1,
+            piece: rhizo_control::Piece {
+                taken: 0,
+                end: rhizo_control::End::Open,
+                data: b"x".to_vec(),
+            },
+        },
+    ] {
+        match vm.call(&scoped(true, request))? {
+            (
+                Message::Failed {
+                    error: rhizo_control::Error::Denied,
+                    ..
+                },
+                _,
+            ) => {}
+            (got, _) => return Err(format!("a scoped published connection: {got:?}")),
+        }
+    }
+    vm.audit.clear();
     done(vm, &scoped(false, Request::Resume(cell)))?;
     done(vm, &scoped(false, Request::Output(cell)))?;
     done(vm, &scoped(false, Request::Freeze(cell)))?;

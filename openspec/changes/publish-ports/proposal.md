@@ -38,7 +38,7 @@ connection into it. With an ordinary Linux in a container people write
 
 ### Modified Capabilities
 
-- `control-plane`: `--publish`, and protocol version 16 (reserved).
+- `control-plane`: `--publish`, and protocol version 15 (reserved).
 - `isolation`: a published port as a way out of the cell.
 - `benchmarks`: its metrics.
 

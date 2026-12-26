@@ -1,5 +1,5 @@
 use super::*;
-use rhizo_control::State;
+use rhizo_control::{End, Piece, State};
 
 fn frame(bytes: &[u8]) -> Frame {
     let mut d = Decoder::any_version();
@@ -422,21 +422,36 @@ fn a_forgotten_cell_drops_its_held_output() {
 }
 
 #[test]
-fn a_client_cannot_unwatch() {
+fn a_client_cannot_send_what_is_the_servers() {
     let mut w = relay();
+    let scoped = |request| Request::Scoped {
+        root: 1,
+        save: true,
+        request: Box::new(request),
+    };
+    let unwatch = Request::Unwatch {
+        id: 1,
+        cells: vec![CELL],
+    };
+    let connect = Request::Connect {
+        cell: CELL,
+        port: 80,
+    };
+    let bytes = Request::Bytes {
+        connection: 1,
+        piece: Piece {
+            taken: 0,
+            end: End::Open,
+            data: b"x".to_vec(),
+        },
+    };
     for request in [
-        Request::Unwatch {
-            id: 1,
-            cells: vec![CELL],
-        },
-        Request::Scoped {
-            root: 1,
-            save: true,
-            request: Box::new(Request::Unwatch {
-                id: 1,
-                cells: vec![CELL],
-            }),
-        },
+        unwatch.clone(),
+        scoped(unwatch),
+        connect.clone(),
+        scoped(connect),
+        bytes.clone(),
+        scoped(bytes),
     ] {
         let refusal = w.request(1, &frame(&request.encode(7))).unwrap_err();
         let f = frame(&refusal);
