@@ -140,6 +140,15 @@ now split such a page into 512 pages of 4 KiB first, then work as before.
   included, takes 61,289 and 53,904. All are far below the 1.5 M between two
   looks of `bound-long-calls`.
 
-`madvise(MADV_DONTNEED)` does not meet this: it is ignored, as all advice but
-the wipe marks, so the memory keeps its bytes where Linux gives zeros. The
-wipe marks still refuse part of a whole 2 MiB page.
+The wipe marks still refuse part of a whole 2 MiB page.
+
+### Known limit: `MADV_DONTNEED` keeps the bytes
+
+`madvise(MADV_DONTNEED)` is ignored and answers 0, so private anonymous
+memory keeps its bytes where Linux gives zeros. They are the cell's own bytes,
+never another's. Bun relies on the zeros: its allocator takes such memory for
+zeroed when the call succeeds. On Linux with every `madvise` made to do
+nothing, Bun 1.5.0 gave out new `Uint8Array`s and `Buffer.alloc`s with old
+bytes in them, then crashed, in a test that allocates and frees much. The demo
+never gives this advice and ran as usual. Until this is answered as on Linux,
+Bun in a cell is only right for programs as small as the demo.
