@@ -111,11 +111,29 @@ pub(super) enum Back {
     Share,
 }
 
+/// The idle CPUs to wake (bit `n` for CPU `n`; 0 for none, as between runs)
+/// for what the boot CPU, working for the host, leaves to them: the lowest
+/// if a cell is runnable, and one to cover the earliest deadline
+/// ([`cover_sleepers`]).
+pub(super) fn left_by_host(s: &mut Shared) -> u32 {
+    idle_for_runnable(s) | cover_sleepers(s)
+}
+
+/// The idle secondary CPU to wake (bit `n` for CPU `n`; 0 for none) so that
+/// it holds a timer for the earliest deadline, if no CPU does.
+pub(super) fn cover_sleepers(s: &mut Shared) -> u32 {
+    let others = s.idle & !1;
+    if others == 0 {
+        return 0;
+    }
+    let next = next_wake(s, 0, now_ns());
+    s.timer.cover(next, others).map_or(0, |cpu| 1 << cpu)
+}
+
 /// The lowest idle secondary CPU if a cell is runnable (bit `n` for CPU
-/// `n`; 0 for none, as between runs): the boot CPU, working for the host,
-/// leaves runnable cells to it. With exclusive sets, one for each class of
-/// CPUs that has runnable cells.
-pub(super) fn idle_for_runnable(s: &Shared) -> u32 {
+/// `n`). With exclusive sets, one for each class of CPUs that has runnable
+/// cells.
+fn idle_for_runnable(s: &Shared) -> u32 {
     let others = s.idle & !1;
     if s.sched.sets().is_some() {
         return s.sched.wanting(others.into(), None) as u32;
@@ -610,12 +628,10 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         }
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
-            sharing(live.shares, || {
-                space::destroy(
-                    PageTable::<Format>::from_root(live.cell.root),
-                    &mut DirectMap,
-                    &mut KernelFrames,
-                )
+            let (pt, meter) = (PageTable::from_root(live.cell.root), &live.frames);
+            sharing(live.shares, || match meter.limit() < Quota::NONE.frames() {
+                true => destroy_limited(pt, meter),
+                false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
             });
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
@@ -633,12 +649,21 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,
+            aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
         (finished, live.tag)
     };
     crate::heap::trim_if_due();
     crate::balloon::report_if_due();
     ended
+}
+
+/// Frees the memory of a cell with a limit, which ends: what it gives back
+/// is set aside at once, as it is its parent's (`Meter::end`). Out of line:
+/// other cells' ends stay as short as they were.
+#[inline(never)]
+fn destroy_limited(pt: PageTable<Format>, meter: &Meter) {
+    space::destroy(pt, &mut DirectMap, &mut cell_frames(meter));
 }
 
 /// What a secondary CPU runs during [`Host::run`]: cells from the shared
