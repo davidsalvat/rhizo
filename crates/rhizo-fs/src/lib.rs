@@ -237,6 +237,29 @@ impl PageName {
     }
 }
 
+/// A regular file held as it was when taken ([`Fs::held_file`]): a write to
+/// the file, or its end, changes nothing here.
+#[derive(Debug, Clone)]
+pub struct HeldFile(Arc<Inode>);
+
+impl HeldFile {
+    fn file(&self) -> &File {
+        match &self.0.node {
+            Node::File(file) => file,
+            _ => unreachable!("only regular files are held"),
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.file().size
+    }
+
+    /// Page `index` (of [`BLOCK`] bytes).
+    pub fn page(&self, index: u64) -> Page {
+        self.file().page(index)
+    }
+}
+
 /// Contents of a regular file: blocks never written are holes (zeros).
 #[derive(Debug, Clone, Default)]
 struct File {
@@ -250,6 +273,22 @@ struct File {
 }
 
 impl File {
+    /// Page `index` ([`Fs::page`]).
+    fn page(&self, index: u64) -> Page {
+        let at = index.saturating_mul(BLOCK as u64);
+        let len = self.size.saturating_sub(at).min(BLOCK as u64) as usize;
+        let block = usize::try_from(index)
+            .ok()
+            .and_then(|i| index::get(&self.blocks, i))
+            .and_then(Clone::clone)
+            .filter(|_| len > 0);
+        Page {
+            block,
+            len,
+            public: self.public,
+        }
+    }
+
     /// [`Tables::read_with`] of this file.
     #[inline]
     fn read_with(&self, at: u64, len: usize, drain: impl FnOnce(&[u8]) -> bool) -> Option<usize> {
@@ -1597,8 +1636,7 @@ impl Tables {
         }
     }
 
-    /// The regular file `path` names, and its size (to start a program
-    /// from it).
+    /// The regular file `path` names, and its size.
     pub fn file_at(&self, path: &[u8]) -> Result<(Ino, u64)> {
         if let Route::View { .. } = self.route(None, path)? {
             return Err(Error::NoDevice); // nor started
@@ -1611,29 +1649,23 @@ impl Tables {
         }
     }
 
+    /// The regular file `path` names, held as it is now (to start a program
+    /// from it).
+    pub fn held_file(&self, path: &[u8]) -> Result<HeldFile> {
+        let (ino, _) = self.file_at(path)?;
+        Ok(HeldFile(self.record(ino).clone()))
+    }
+
     /// Page `index` (of [`BLOCK`] bytes) of regular file `ino`, as it is
     /// now; [`Error::BadFd`] if `ino` is no regular file.
     pub fn page(&self, ino: Ino, index: u64) -> Result<Page> {
-        let Some(Node::File(file)) = self
-            .inodes
-            .get(ino as usize)
-            .and_then(Option::as_deref)
-            .map(|i| &i.node)
-        else {
-            return Err(Error::BadFd);
-        };
-        let at = index.saturating_mul(BLOCK as u64);
-        let len = file.size.saturating_sub(at).min(BLOCK as u64) as usize;
-        let block = usize::try_from(index)
-            .ok()
-            .and_then(|i| index::get(&file.blocks, i))
-            .and_then(Clone::clone)
-            .filter(|_| len > 0);
-        Ok(Page {
-            block,
-            len,
-            public: file.public,
-        })
+        match self.inodes.get(ino as usize).and_then(Option::as_deref) {
+            Some(Inode {
+                node: Node::File(file),
+                ..
+            }) => Ok(file.page(index)),
+            _ => Err(Error::BadFd),
+        }
     }
 
     /// Makes every regular file public (design D21 of `add-cell-hierarchy`):
