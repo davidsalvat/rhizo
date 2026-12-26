@@ -32,24 +32,31 @@ fn rig() -> Rig {
 
 /// A rig whose scope looks for the records of saves in `log`.
 fn logged(log: Option<&Path>) -> Rig {
-    let of = Scope {
+    with(Scope {
+        log: log.map(PathBuf::from),
+        ..scope()
+    })
+}
+
+/// Cell 3's scope in a VM of 4 MiB, whose clients may save.
+fn scope() -> Scope {
+    Scope {
         root: 3,
         save: true,
         vmm: Vmm::QemuMicrovm,
-        log: log.map(PathBuf::from),
+        log: None,
+        dir: std::env::temp_dir(),
+        free: |_| Ok(1 << 40),
+        memory: 4 << 20,
         slots: Arc::default(),
-    };
-    with(of)
+    }
 }
 
 /// Another client of the scope that counts its transfers in `slots`.
 fn beside(slots: &Arc<AtomicUsize>) -> Rig {
     with(Scope {
-        root: 3,
-        save: true,
-        vmm: Vmm::QemuMicrovm,
-        log: None,
         slots: Arc::clone(slots),
+        ..scope()
     })
 }
 
@@ -59,7 +66,7 @@ fn with(of: Scope) -> Rig {
     client.set_read_timeout(Some(SOON)).unwrap();
     server.set_read_timeout(Some(SOON)).unwrap();
     let slots = Arc::clone(&of.slots);
-    thread::spawn(move || relay(&theirs, &vm, &of));
+    thread::spawn(move || relay(&theirs, &vm, &Arc::new(of)));
     Rig {
         client,
         server,
@@ -186,6 +193,24 @@ fn load(size: u64) -> Request {
         bind: Vec::new(),
         bind_accel: Vec::new(),
     }
+}
+
+/// Whether this process runs the test `name` alone; if not, runs it in one
+/// that does.
+fn alone(name: &str) -> bool {
+    const ALONE: &str = "RHIZO_SCOPE_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--test-threads=1"])
+        .arg(format!("scope::tests::{name}"))
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    false
 }
 
 fn temp(tag: &str) -> std::path::PathBuf {
@@ -361,13 +386,7 @@ fn an_older_record_of_the_same_port_does_not_count() {
 #[test]
 fn a_scope_holds_its_clients_to_the_save_right() {
     for save in [false, true] {
-        let mut rig = with(Scope {
-            root: 3,
-            save,
-            vmm: Vmm::QemuMicrovm,
-            log: None,
-            slots: Arc::default(),
-        });
+        let mut rig = with(Scope { save, ..scope() });
         rig.client.write_all(&Request::List.encode(1)).unwrap();
         let on = Request::decode(&read_frame(&mut rig.server));
         assert!(matches!(on, Ok(Request::Scoped { save: s, .. }) if s == save));
@@ -405,9 +424,9 @@ fn a_load_comes_from_the_descriptor() {
     let mut rig = rig();
     let (from, mut into) = std::io::pipe().unwrap();
     rig.pass(&load(5).encode(1), &from);
+    into.write_all(b"cells and more").unwrap();
     let (id, at) = rig.asked();
     let mut kernel = connect(at);
-    into.write_all(b"cells and more").unwrap();
     let mut got = Vec::new();
     kernel.read_to_end(&mut got).unwrap();
     assert_eq!(got, b"cells");
@@ -426,70 +445,251 @@ fn a_transfer_without_a_descriptor_is_refused() {
     assert_eq!(read_frame(&mut rig.server).id, 2, "the list came first");
 }
 
-/// A pipe that never gives a byte holds nothing once the client left, the
-/// kernel closed or the kernel refused the request.
+/// A pipe that never gives a byte holds nothing once the client left, and
+/// neither does a transfer whose client left, or that the kernel closed or
+/// refused, once it was asked.
 #[test]
 fn a_silent_pipe_holds_no_transfer() {
     let (from, _into) = std::io::pipe().unwrap();
-
-    let mut left = rig();
+    let left = rig();
     left.pass(&load(5).encode(1), &from);
-    let _kernel = connect(left.asked().1);
     left.client.shutdown(std::net::Shutdown::Both).unwrap();
     left.ends();
 
-    let mut closed = rig();
-    closed.pass(&load(5).encode(1), &from);
-    drop(connect(closed.asked().1));
+    let asked = || {
+        let mut rig = rig();
+        let (from, mut into) = std::io::pipe().unwrap();
+        rig.pass(&load(5).encode(1), &from);
+        into.write_all(b"cells").unwrap();
+        let (id, at) = rig.asked();
+        (rig, id, at)
+    };
+    let (left, _, at) = asked();
+    let _kernel = connect(at);
+    left.client.shutdown(std::net::Shutdown::Both).unwrap();
+    left.ends();
+
+    let no = refusal(Error::NoMemory, "no room");
+    let (mut closed, id, at) = asked();
+    drop(connect(at));
+    closed.reply(id, &no);
+    assert_eq!(closed.answer(), no);
     closed.ends();
 
-    let mut refused = rig();
-    refused.pass(&load(5).encode(1), &from);
-    let (id, _) = refused.asked();
-    let no = refusal(Error::NoMemory, "no room");
+    let (mut refused, id, _) = asked();
     refused.reply(id, &no);
     assert_eq!(refused.answer(), no);
     refused.ends();
 }
 
-/// A pipe nobody reads holds no transfer once the kernel gave up on it.
+/// The kernel is asked for a load once the relay has its bytes: a pipe that
+/// gives them slowly keeps no other request waiting, and then the kernel
+/// gets all without a pause.
 #[test]
-fn a_full_pipe_holds_no_transfer() {
+fn a_slow_descriptor_holds_no_kernel_in_a_load() {
     let mut rig = rig();
-    let (_from, into) = std::io::pipe().unwrap();
-    rig.pass(&save(nowhere()).encode(1), &into);
+    let (from, mut into) = std::io::pipe().unwrap();
+    rig.pass(&load(1 << 20).encode(1), &from);
+    into.write_all(&[7; 1000]).unwrap();
+    rig.client.write_all(&Request::List.encode(2)).unwrap();
+    assert_eq!(read_frame(&mut rig.server).id, 2, "the load is not asked");
+    into.write_all(&vec![7; (1 << 20) - 1000]).unwrap();
     let (id, at) = rig.asked();
-    let mut kernel = connect(at);
-    // More than the pipe and both sockets hold.
-    kernel.set_nonblocking(true).unwrap();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(300) {
-        let _ = kernel.write(&[0; 65536]);
-    }
-    drop(kernel);
-    rig.reply(id, &refusal(Error::Failed, "the transfer stalled"));
-    assert_eq!(failed(&rig.answer()), "the transfer stalled");
+    let mut got = Vec::new();
+    connect(at).read_to_end(&mut got).unwrap();
+    assert!(got == [7; 1 << 20], "{} bytes", got.len());
+    rig.reply(id, &done(1));
+    assert_eq!(rig.answer(), done(1));
     rig.ends();
 }
 
-/// A load whose descriptor ends early says so, whatever the kernel says.
+/// The relay takes a save whole though its client reads nothing, so the
+/// kernel is done with it. The client's reply comes after the last byte.
+#[test]
+fn a_slow_descriptor_holds_no_kernel_in_a_save() {
+    let mut rig = rig();
+    let (mut from, into) = std::io::pipe().unwrap();
+    rig.pass(&save(nowhere()).encode(1), &into);
+    drop(into);
+    let (id, at) = rig.asked();
+    let mut kernel = connect(at);
+    let bytes: Vec<u8> = (0..4 << 20u32).map(|i| (i % 251) as u8).collect();
+    kernel.set_write_timeout(Some(SOON)).unwrap();
+    kernel.write_all(&bytes).expect("the relay reads on");
+    kernel.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(kernel.read(&mut [0]).unwrap(), 0, "the relay took it all");
+    rig.reply(id, &done(4 << 20));
+    // Its next requests are answered, and only the save's reply waits.
+    rig.client.write_all(&Request::List.encode(2)).unwrap();
+    assert_eq!(read_frame(&mut rig.server).id, 2);
+    rig.reply(2, &done(0));
+    assert_eq!(read_frame(&mut rig.client).id, 2);
+    let mut got = Vec::new();
+    from.read_to_end(&mut got).unwrap();
+    assert!(got == bytes, "{} bytes", got.len());
+    assert_eq!(rig.answer(), done(4 << 20));
+    rig.ends();
+}
+
+/// A save the kernel gives up gives its client nothing.
+#[test]
+fn a_failed_save_gives_no_bytes() {
+    let mut rig = rig();
+    let (mut from, into) = std::io::pipe().unwrap();
+    rig.pass(&save(nowhere()).encode(1), &into);
+    drop(into);
+    let (id, at) = rig.asked();
+    let mut kernel = connect(at);
+    kernel.write_all(b"half").unwrap();
+    drop(kernel);
+    rig.reply(id, &refusal(Error::Failed, "the network"));
+    assert_eq!(failed(&rig.answer()), "the network");
+    let mut got = Vec::new();
+    from.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"");
+    rig.ends();
+}
+
+/// No transfer is larger than the VM's memory: a load that announces more
+/// is refused before a byte of it is read, and a save that brings more ends.
+#[test]
+fn a_transfer_larger_than_the_vm_is_refused() {
+    let mut rig = rig();
+    let (mut from, mut into) = std::io::pipe().unwrap();
+    into.write_all(b"kept").unwrap();
+    rig.pass(&load((4 << 20) + 1).encode(1), &from);
+    assert!(failed(&rig.answer()).contains("the VM has 4194304"));
+    from.read_exact(&mut [0; 4]).expect("nothing was read");
+    rig.pass(&save(nowhere()).encode(2), &into);
+    drop(into);
+    let (id, at) = rig.asked();
+    let mut kernel = connect(at);
+    let _ = kernel.write_all(&vec![0; (4 << 20) + 1]);
+    assert!(!matches!(kernel.read(&mut [0]), Ok(1..)), "it is closed");
+    rig.reply(id, &refusal(Error::Failed, "the network"));
+    assert!(failed(&rig.answer()).contains("larger than the VM's memory"));
+    assert_eq!(from.read(&mut [0]).unwrap(), 0, "the client got bytes");
+    rig.ends();
+}
+
+/// Transfers leave room for the audit log beside their files: one that
+/// finds too little is refused before a byte, and one that comes to it ends
+/// there.
+#[test]
+fn transfers_leave_room_for_the_audit_log() {
+    let mut full = with(Scope {
+        free: |_| Ok(transfer::MARGIN),
+        ..scope()
+    });
+    let (mut from, mut into) = std::io::pipe().unwrap();
+    into.write_all(b"kept").unwrap();
+    full.pass(&load(4).encode(1), &from);
+    let why = failed(&full.answer());
+    assert!(why.contains("256 MiB would be left free"), "{why}");
+    from.read_exact(&mut [0; 4]).expect("nothing was read");
+    full.pass(&save(nowhere()).encode(2), &into);
+    let why = failed(&full.answer());
+    assert!(why.contains("no room on the host"), "{why}");
+
+    // Room for 2 MiB, which its own file uses.
+    let mut fills = with(Scope {
+        free: |own| Ok(transfer::MARGIN + (2 << 20) - own.metadata()?.len()),
+        ..scope()
+    });
+    fills.pass(&load(3 << 20).encode(1), &from);
+    drop(from);
+    let sent = into.write_all(&vec![0; 3 << 20]);
+    assert!(sent.is_err(), "the relay took it all");
+    let why = failed(&fills.answer());
+    assert!(why.contains("256 MiB would be left free"), "{why}");
+    fills.ends();
+
+    let here = std::fs::File::open(std::env::temp_dir()).unwrap();
+    assert!(transfer::free(&here).unwrap() > 0);
+}
+
+/// A host's disk that takes no more fails the transfer that needed it, and
+/// no other. In a process of its own, whose files are 1 MiB at most.
+#[test]
+fn a_full_disk_fails_its_transfer_only() {
+    if !alone("a_full_disk_fails_its_transfer_only") {
+        return;
+    }
+    let most = libc::rlimit {
+        rlim_cur: 1 << 20,
+        rlim_max: 1 << 20,
+    };
+    // SAFETY: the limit is a valid one, read by the call only, and an
+    // ignored signal runs no code.
+    unsafe {
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &most), 0);
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+    let mut rig = rig();
+    let (from, mut into) = std::io::pipe().unwrap();
+    rig.pass(&load(2 << 20).encode(1), &from);
+    drop(from);
+    let _ = into.write_all(&vec![0; 2 << 20]);
+    let why = failed(&rig.answer());
+    assert!(why.contains("no room on the host"), "{why}");
+    let (mut from, into) = std::io::pipe().unwrap();
+    rig.pass(&save(nowhere()).encode(2), &into);
+    drop(into);
+    let (id, at) = rig.asked();
+    let mut kernel = connect(at);
+    let _ = kernel.write_all(&vec![0; 2 << 20]);
+    assert!(!matches!(kernel.read(&mut [0]), Ok(1..)), "it is closed");
+    rig.reply(id, &refusal(Error::Failed, "the network"));
+    let why = failed(&rig.answer());
+    assert!(why.contains("no room on the host"), "{why}");
+    assert_eq!(from.read(&mut [0]).unwrap(), 0, "the client got bytes");
+    let (from, mut into) = std::io::pipe().unwrap();
+    into.write_all(b"cells").unwrap();
+    rig.pass(&load(5).encode(3), &from);
+    assert_eq!(rig.asked().0, 3);
+}
+
+/// A pipe nobody reads holds no transfer once the kernel gave up on it, or
+/// once its client left, the kernel being done.
+#[test]
+fn a_full_pipe_holds_no_transfer() {
+    // More than the pipe holds.
+    let bytes = [0; 1 << 20];
+    let (_from, into) = std::io::pipe().unwrap();
+    let mut gave_up = rig();
+    gave_up.pass(&save(nowhere()).encode(1), &into);
+    let (id, at) = gave_up.asked();
+    connect(at).write_all(&bytes).unwrap();
+    gave_up.reply(id, &refusal(Error::Failed, "the transfer stalled"));
+    assert_eq!(failed(&gave_up.answer()), "the transfer stalled");
+    gave_up.ends();
+
+    let mut left = rig();
+    left.pass(&save(nowhere()).encode(1), &into);
+    let (id, at) = left.asked();
+    let mut kernel = connect(at);
+    kernel.write_all(&bytes).unwrap();
+    kernel.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(kernel.read(&mut [0]).unwrap(), 0, "the relay took it all");
+    left.reply(id, &done(1 << 20));
+    left.client.shutdown(std::net::Shutdown::Both).unwrap();
+    left.ends();
+}
+
+/// A load whose descriptor ends early says so, and asks the kernel nothing.
 #[test]
 fn a_descriptor_that_ends_early_is_an_error_of_its_own() {
     let mut rig = rig();
     let (from, mut into) = std::io::pipe().unwrap();
     rig.pass(&load(1 << 20).encode(1), &from);
-    let (id, at) = rig.asked();
-    let mut kernel = connect(at);
     into.write_all(&[1; 1000]).unwrap();
     drop(into);
-    let mut got = Vec::new();
-    kernel.read_to_end(&mut got).unwrap();
-    assert_eq!(got.len(), 1000);
-    rig.reply(id, &refusal(Error::Failed, "fewer bytes than announced"));
     assert_eq!(
         failed(&rig.answer()),
         "the descriptor ended after 1000 of 1048576 bytes"
     );
+    rig.client.write_all(&Request::List.encode(2)).unwrap();
+    assert_eq!(read_frame(&mut rig.server).id, 2, "the load was asked");
     rig.ends();
 }
 
@@ -515,15 +715,18 @@ fn a_descriptor_of_the_wrong_kind_is_refused() {
 fn a_fifth_transfer_at_once_is_refused() {
     let mut first = rig();
     let mut second = beside(&first.slots);
-    let (from, _into) = std::io::pipe().unwrap();
+    let (from, mut into) = std::io::pipe().unwrap();
     for id in 0..transfer::MOST as u32 {
         first.pass(&load(5).encode(id), &from);
-        first.asked();
     }
+    // Answered once the four before it were taken.
+    first.pass(&load(5).encode(8), &from);
+    assert!(failed(&first.answer()).contains("too many"));
     second.pass(&load(5).encode(9), &from);
     assert!(failed(&second.answer()).contains("too many"));
     first.client.shutdown(std::net::Shutdown::Both).unwrap();
     first.ends();
+    into.write_all(b"cells").unwrap();
     second.pass(&load(5).encode(10), &from);
     assert_eq!(second.asked().0, 10);
 }
@@ -533,16 +736,7 @@ fn a_fifth_transfer_at_once_is_refused() {
 /// other test runs.
 #[test]
 fn a_transfer_leaves_no_thread_or_descriptor() {
-    const ALONE: &str = "RHIZO_SCOPE_TEST_ALONE";
-    if std::env::var_os(ALONE).is_none() {
-        let name = "scope::tests::a_transfer_leaves_no_thread_or_descriptor";
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&run.stdout).into_owned();
-        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    if !alone("a_transfer_leaves_no_thread_or_descriptor") {
         return;
     }
     let held =
@@ -556,6 +750,9 @@ fn a_transfer_leaves_no_thread_or_descriptor() {
         ("load", a_load_comes_from_the_descriptor),
         ("silent pipe", a_silent_pipe_holds_no_transfer),
         ("full pipe", a_full_pipe_holds_no_transfer),
+        ("slow save", a_slow_descriptor_holds_no_kernel_in_a_save),
+        ("too large", a_transfer_larger_than_the_vm_is_refused),
+        ("no room", transfers_leave_room_for_the_audit_log),
         ("short", a_descriptor_that_ends_early_is_an_error_of_its_own),
         ("wrong kind", a_descriptor_of_the_wrong_kind_is_refused),
         ("too many", a_fifth_transfer_at_once_is_refused),
@@ -594,4 +791,31 @@ fn listening_deletes_nothing_but_a_socket() {
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Requirement "The host alone opens connections" of `published-ports`: a
+/// scoped client opens no port of the host. The two requests that do are
+/// refused here, and the VM's server, which would take them, sees neither.
+#[test]
+fn a_scoped_client_publishes_no_port() {
+    use crate::publish::{Port, listen_request, name_request};
+    let mut rig = rig();
+    let port = Port {
+        host: "127.0.0.2:8080".parse().unwrap(),
+        cell: 80,
+    };
+    for bytes in [listen_request(1, &[port], true), name_request(2, 3)] {
+        rig.client.write_all(&bytes).unwrap();
+        let refused = Message::Failed {
+            ns: 0,
+            error: Error::UnknownKind,
+            message: Vec::new(),
+        };
+        assert_eq!(rig.answer(), refused);
+    }
+    rig.client.write_all(&Request::List.encode(9)).unwrap();
+    let first = read_frame(&mut rig.server);
+    assert_eq!(first.id, 9, "something went on before it");
+    let scoped = Request::decode(&first);
+    assert!(matches!(scoped, Ok(Request::Scoped { root: 3, .. })));
 }

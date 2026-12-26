@@ -50,9 +50,13 @@ pub enum Wait {
     Ready,
     /// Nothing: woken, it can run, and is back at its system-call
     /// instruction to make its call again (design D6 of
-    /// `bound-long-calls`). Left when the thread enters the kernel, if the
-    /// cell has other threads: only they ask.
+    /// `bound-long-calls`). A signal it takes first ends that call. Left
+    /// when the thread enters the kernel, if the cell has other threads or
+    /// signal state: only they ask.
     Again,
+    /// As [`Again`](Self::Again), the disk having answered: no signal ends
+    /// such a call.
+    Answered,
     /// Nothing: it can run, and the call it makes again is over, as another
     /// thread closed or replaced its descriptor.
     Closed,
@@ -62,12 +66,20 @@ impl Wait {
     /// Whether the thread can run.
     #[inline(always)]
     pub fn is_ready(self) -> bool {
-        matches!(self, Wait::Ready | Wait::Again | Wait::Closed)
+        matches!(
+            self,
+            Wait::Ready | Wait::Again | Wait::Answered | Wait::Closed
+        )
     }
 
     fn deadline(self) -> Option<u64> {
         match self {
-            Wait::Ready | Wait::Again | Wait::Closed | Wait::Volume | Wait::Commit { .. } => None,
+            Wait::Ready
+            | Wait::Again
+            | Wait::Answered
+            | Wait::Closed
+            | Wait::Volume
+            | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
@@ -181,6 +193,10 @@ pub struct Threads {
     /// Whether a system call looks at its thread's [`Wait`] first: the cell
     /// has several threads, or the only one left is [`Wait::Closed`].
     look: bool,
+    /// The thread whose memory call gave up the CPU between two pieces, 0
+    /// for none: it runs first, and no other thread's call or fault takes
+    /// effect until it ends (design D4 of `bound-long-calls`).
+    pub open: u32,
 }
 
 impl Threads {
@@ -193,6 +209,7 @@ impl Threads {
             next_tid,
             alarm: u64::MAX,
             look: false,
+            open: 0,
         }
     }
 
@@ -216,6 +233,7 @@ impl Threads {
             next_tid,
             alarm: u64::MAX,
             look,
+            open: 0,
         })
     }
 
@@ -272,7 +290,13 @@ impl Threads {
         self.look
     }
 
-    /// The current thread takes its [`Wait::Closed`] into account.
+    /// The current thread enters its code: a call it makes again is made
+    /// when it next enters the kernel, which has to see that.
+    pub fn look_again(&mut self) {
+        self.look |= matches!(self.current.wait, Wait::Again);
+    }
+
+    /// The current thread entered the kernel to make its call.
     pub fn looked(&mut self) {
         self.look = !self.others.is_empty();
         self.current.wait = Wait::Ready;
@@ -394,6 +418,9 @@ impl Threads {
     /// the lowest of all: turns by identifier among several CPUs (design D5
     /// of `add-parallel-threads`). Leaves the current thread as it is.
     pub fn pick(&mut self, now: u64, after: u32, busy: impl Fn(u32) -> bool) -> Option<u32> {
+        if self.open != 0 && !busy(self.open) {
+            return Some(self.open);
+        }
         let (mut next, mut first) = (None::<u32>, None::<u32>);
         for t in core::iter::once(&mut self.current).chain(&mut self.others) {
             if busy(t.tid) {
@@ -420,6 +447,9 @@ impl Threads {
     pub fn next(&mut self, now: u64) -> bool {
         if self.others.is_empty() && self.current.wait.is_ready() {
             return true;
+        }
+        if self.open != 0 {
+            return self.make_current(self.open);
         }
         self.current.expire(now);
         let mut found = None;
@@ -455,6 +485,11 @@ impl Threads {
             }
         }
         woken
+    }
+
+    /// Whether thread `tid` waits for the end of another's memory call.
+    pub fn waits_for_open(&self, tid: u32) -> bool {
+        self.open != 0 && self.open != tid
     }
 
     /// Whether a thread waits on descriptors.

@@ -23,20 +23,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use transfer::{Running, What};
+use transfer::Running;
 use xtask::vmm::Vmm;
 
-/// The client's frame `request` as one scoped to host cell `root`'s
-/// subtree, or its refusal. Its identifier stays: the client's connection
-/// to the server is its own.
-fn wrap(frame: &Frame, request: Request, of: &Scope) -> Result<Vec<u8>, Error> {
+/// The client's `request` as one scoped to host cell `root`'s subtree, or
+/// its refusal. Its identifier stays: the client's connection to the server
+/// is its own.
+fn wrap(version: u8, id: u32, request: Request, of: &Scope) -> Result<Vec<u8>, Error> {
     // A scoped request inside is the kernel's to refuse (never nested).
     Request::Scoped {
         root: of.root,
         save: of.save,
         request: Box::new(request),
     }
-    .encode_as(frame.version, frame.id)
+    .encode_as(version, id)
 }
 
 fn refusal(error: Error, why: &str) -> Message {
@@ -90,6 +90,13 @@ struct Scope {
     /// before its client gets a byte (design D7); not looked for if
     /// `None`.
     log: Option<PathBuf>,
+    /// Where the bytes of a transfer are kept on their way: a directory
+    /// its user alone reaches.
+    dir: PathBuf,
+    /// The bytes free where a file is ([`transfer::free`]).
+    free: fn(&std::fs::File) -> std::io::Result<u64>,
+    /// The VM's memory in bytes: no transfer is larger.
+    memory: u64,
     /// The transfers under way.
     slots: Arc<AtomicUsize>,
 }
@@ -107,6 +114,9 @@ pub fn serve(dir: &Dir, root: u32, save: bool, socket: &Path) -> Result<(), Stri
         save,
         vmm: Vmm::parse(&info.vmm)?,
         log: Some(crate::audit::dir(&dir.0)),
+        dir: dir.0.clone(),
+        free: transfer::free,
+        memory: u64::from(info.memory_mib) << 20,
         slots: Arc::default(),
     });
     let listener = listen(socket)?;
@@ -126,9 +136,12 @@ pub fn serve(dir: &Dir, root: u32, save: bool, socket: &Path) -> Result<(), Stri
     Ok(())
 }
 
-/// What the two threads of a client share.
+/// What the threads of a client share: the two of its relay, and one for
+/// each transfer.
 struct Client {
-    /// Written one whole frame at a time.
+    /// To the VM's server, and back to the client: each written one whole
+    /// frame at a time.
+    vm: Mutex<UnixStream>,
     back: Mutex<UnixStream>,
     /// Its transfers under way, by their requests' identifiers.
     running: Mutex<HashMap<u32, Running>>,
@@ -140,11 +153,13 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Relays one client: its requests scoped, the replies as they are, until
 /// it or the VM is gone.
-fn relay(client: &UnixStream, vm: &UnixStream, of: &Scope) {
-    let (Ok(back), Ok(replies)) = (client.try_clone(), vm.try_clone()) else {
+fn relay(client: &UnixStream, vm: &UnixStream, of: &Arc<Scope>) {
+    let (Ok(back), Ok(to_vm), Ok(replies)) = (client.try_clone(), vm.try_clone(), vm.try_clone())
+    else {
         return;
     };
     let shared = Arc::new(Client {
+        vm: Mutex::new(to_vm),
         back: Mutex::new(back),
         running: Mutex::default(),
     });
@@ -156,18 +171,13 @@ fn relay(client: &UnixStream, vm: &UnixStream, of: &Scope) {
         let _ = lock(&to_client.back).shutdown(std::net::Shutdown::Both);
         lock(&to_client.running).clear();
     });
-    let _ = shared.requests(client, vm, of);
+    let _ = shared.requests(client, of);
     let _ = vm.shutdown(std::net::Shutdown::Both);
 }
 
 impl Client {
     /// Sends the client's requests on, until it sends no more.
-    fn requests(
-        &self,
-        client: &UnixStream,
-        mut vm: &UnixStream,
-        of: &Scope,
-    ) -> std::io::Result<()> {
+    fn requests(self: &Arc<Self>, client: &UnixStream, of: &Arc<Scope>) -> std::io::Result<()> {
         let mut decoder = Decoder::any_version();
         let mut buf = [0u8; 4096];
         // The descriptor of the next request that transfers: at most one
@@ -184,45 +194,68 @@ impl Client {
                 }
             }
             for &byte in &buf[..n] {
-                let (id, scoped) = match decoder.push(byte) {
-                    Some(Item::Frame(frame)) => (
-                        frame.id,
-                        self.scoped(&frame, of, |what| {
-                            let none = "a save or a load over a scoped socket takes a \
-                                        descriptor passed with it (SCM_RIGHTS)";
-                            let fd = passed.take().ok_or((Error::Invalid, none.into()))?;
-                            transfer::start(of, client, fd, what)
-                        }),
-                    ),
-                    Some(Item::Bad { id, error }) => (id, Err(refusal(error, ""))),
+                let (id, sent) = match decoder.push(byte) {
+                    Some(Item::Frame(frame)) => {
+                        (frame.id, self.request(client, of, &frame, &mut passed))
+                    }
+                    Some(Item::Bad { id, error }) => (id, Err((error, String::new()))),
                     Some(Item::Text(_)) | None => continue,
                 };
-                match scoped {
-                    Ok(bytes) => vm.write_all(&bytes)?,
-                    Err(refusal) => self.answer(id, &refusal)?,
+                if let Err((error, why)) = sent {
+                    self.answer(id, &refusal(error, &why))?;
                 }
             }
         }
     }
 
-    /// The request of `frame`, scoped to `root`, to send on; one that
-    /// transfers names the listener `start` opened for it.
-    fn scoped(
-        &self,
+    /// Sends the request of `frame` on, or starts its transfer with the
+    /// descriptor `passed`.
+    fn request(
+        self: &Arc<Self>,
+        client: &UnixStream,
+        of: &Arc<Scope>,
         frame: &Frame,
+        passed: &mut Option<OwnedFd>,
+    ) -> Result<(), (Error, String)> {
+        let bare = |e| (e, String::new());
+        let mut request = Request::decode(frame).map_err(bare)?;
+        let (version, id) = (frame.version, frame.id);
+        let Some((_, what)) = transfer::endpoint(&mut request) else {
+            return self.send(&wrap(version, id, request, of).map_err(bare)?);
+        };
+        let none = "a save or a load over a scoped socket takes a descriptor passed with it \
+                    (SCM_RIGHTS)";
+        let fd = passed.take().ok_or((Error::Invalid, none.into()))?;
+        let asked = transfer::Asked {
+            version,
+            id,
+            request,
+            what,
+        };
+        transfer::start(self, of, client, fd, asked)
+    }
+
+    /// Asks the kernel for a transfer with the relay's `host`: its reply
+    /// goes to `running`.
+    fn ask(
+        &self,
         of: &Scope,
-        start: impl FnOnce(What) -> Result<(rhizo_control::Host, Running), (Error, String)>,
-    ) -> Result<Vec<u8>, Message> {
-        let mut request = Request::decode(frame).map_err(|e| refusal(e, ""))?;
-        if let Some((host, what)) = transfer::endpoint(&mut request) {
-            let (own, running) = start(what).map_err(|(error, why)| refusal(error, &why))?;
-            *host = own;
-            lock(&self.running).insert(frame.id, running);
+        asked: transfer::Asked,
+        host: rhizo_control::Host,
+        running: Running,
+    ) -> Result<(), (Error, String)> {
+        let mut request = asked.request;
+        if let Some((at, _)) = transfer::endpoint(&mut request) {
+            *at = host;
         }
-        wrap(frame, request, of).map_err(|e| {
-            lock(&self.running).remove(&frame.id);
-            refusal(e, "")
-        })
+        let bytes = wrap(asked.version, asked.id, request, of).map_err(|e| (e, String::new()))?;
+        lock(&self.running).insert(asked.id, running);
+        self.send(&bytes)
+    }
+
+    fn send(&self, bytes: &[u8]) -> Result<(), (Error, String)> {
+        let gone = |e| (Error::Failed, format!("the VM is gone: {e}"));
+        lock(&self.vm).write_all(bytes).map_err(gone)
     }
 
     fn answer(&self, id: u32, message: &Message) -> std::io::Result<()> {
@@ -230,8 +263,7 @@ impl Client {
     }
 
     /// Copies the kernel's frames to the client until either is gone. The
-    /// reply to a transfer ends it, and gives way to what went wrong with
-    /// the client's descriptor.
+    /// reply to a transfer goes to its thread, which answers the client.
     fn replies(&self, mut from: UnixStream) -> std::io::Result<()> {
         let mut decoder = Decoder::any_version();
         let mut buf = [0u8; 4096];
@@ -245,8 +277,8 @@ impl Client {
                     continue;
                 };
                 let running = lock(&self.running).remove(&f.id);
-                match running.and_then(|r| r.failure()) {
-                    Some(why) => self.answer(f.id, &refusal(Error::Failed, &why))?,
+                match running {
+                    Some(transfer) => transfer.replied(f),
                     None => lock(&self.back)
                         .write_all(&encode_frame_as(f.version, f.kind, f.id, &f.payload))?,
                 }

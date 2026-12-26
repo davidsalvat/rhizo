@@ -109,7 +109,7 @@ pub(super) fn cap_errno(e: CapError) -> u16 {
         CapError::Cycle | CapError::Invalid => EINVAL,
         CapError::NoMemory | CapError::NoNumber => ENOMEM,
         CapError::TooManyHandles => EMFILE,
-        CapError::Full => EAGAIN,
+        CapError::Full | CapError::Closing => EAGAIN,
         CapError::Pipe => EPIPE,
         CapError::TooBig => EMSGSIZE,
         CapError::TooManyRefs => ETOOMANYREFS,
@@ -565,14 +565,18 @@ impl Host {
         to: u32,
     ) -> Result<[(u32, u32); 2], u16> {
         let room = rhizo_cap::ROOM;
-        if self.with_live(cell, |l| l.frames.charge(room)) != Some(true) {
+        let charged = |l: &mut Live| l.frames.charge(room).then(|| held::has_limit(&l.frames));
+        let Some(limited) = self.with_live(cell, charged).flatten() else {
             return Err(ENOMEM);
-        }
+        };
         let made = self.with_handles(|net, tree, grants| {
             let ch = net
                 .channels_mut()
                 .create(tree, Actor::Cell(cell), &|_| Limits::ZERO)
                 .map_err(|e| (cap_errno(e), false))?;
+            if limited {
+                net.channels_mut().counted(ch);
+            }
             // From here the channel's end gives its room back.
             let mut made: Vec<(u32, u32)> = Vec::new();
             for (end, holder) in rhizo_cap::Channels::endpoints(ch)

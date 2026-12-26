@@ -31,6 +31,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(allocations_wait_for_a_report),
     ktest_case!(captured_output_waits_for_a_report),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
+    ktest_case!(memory_a_cell_filled_comes_back_whole),
 ];
 
 /// Memory that is not leaked: frames free in the allocator plus frames the
@@ -421,7 +422,7 @@ fn run_to_end(host: &mut Host, ids: &[u32]) {
 /// stepping the host until then: a step ends with its slice, which can
 /// come before the wait on a loaded host. Returns the free memory right
 /// before and right after the `park` that took it.
-fn park_when_waiting(host: &mut Host, id: u32) -> (u64, u64) {
+pub(super) fn park_when_waiting(host: &mut Host, id: u32) -> (u64, u64) {
     for _ in 0..100 {
         let live = memory::free_bytes();
         if host.park(id) {
@@ -973,4 +974,46 @@ fn pressure_parks_waiting_cells_before_refusing() {
     }
     drop((host, ids));
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Memory a cell filled with a file comes back whole once it ends: later
+/// cells get as many 2 MiB pages as before, whether the kernel heap grew
+/// past what the end of a cell trims (no limit; twice, as the most live
+/// allocations of an earlier test may make the first end trim) or stayed
+/// below it.
+fn memory_a_cell_filled_comes_back_whole() {
+    use crate::cell::KernelFrames;
+    use rhizo_cell::quota::Quota;
+    use rhizo_mm::cow::Frames;
+    use rhizo_mm::paging::PageSize;
+    let whole = || {
+        let mut pages = Vec::with_capacity(512);
+        pages.extend(core::iter::from_fn(|| KernelFrames.alloc_large()));
+        for &page in &pages {
+            KernelFrames.free(page, PageSize::Large);
+        }
+        pages.len()
+    };
+    for limited in [false, false, true] {
+        let before = whole();
+        let mut host = Host::new();
+        let hog = spawn(&mut host, "hog", &[b"write"]);
+        if limited {
+            let quota = Quota {
+                memory: memory::free_bytes() / 2,
+                ..Quota::NONE
+            };
+            assert!(host.set_quota(hog, quota));
+        }
+        host.run(|h| h.finished(hog).is_some());
+        let output = &host.finished(hog).expect("it ended").output;
+        assert!(output.ends_with(b"exhausted\n"));
+        drop(host);
+        let after = whole();
+        assert!(
+            after + 2 >= before,
+            "{after} pages of 2 MiB of {before}, limited {limited}, heap {:?}",
+            crate::heap::stats()
+        );
+    }
 }

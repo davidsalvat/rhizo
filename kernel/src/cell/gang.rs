@@ -24,7 +24,7 @@ pub(super) struct Gang {
     /// (`Host::with_live`, checked in [`leave_gang`]).
     counted: bool,
     /// [`Live::clean`], read as CPUs enter the cell's code.
-    clean: AtomicU32,
+    pub(super) clean: AtomicU32,
     /// The cell ended: the CPUs running its threads leave (design D6).
     ending: AtomicBool,
     /// The cell has signal state: a CPU looks for signals its thread can
@@ -191,6 +191,22 @@ impl GangCell {
         self.count_busy();
         self.live.cpus |= 1 << cpu;
         self.live.cell.ran = true;
+        if self.live.cell.threads.open == tid {
+            // As in `run_slice`: the kernel goes on with its cut memory call.
+            let live = &mut *self.live;
+            live.abi.go_on(&mut live.cell);
+            *regs = *live.cell.regs();
+            let after = self.syscall(gang, cpu, tid, regs);
+            // This CPU too: the cell's tables may not be loaded here, and a
+            // flush per CPU then missed its tag. Before the end of the
+            // section, as in `signals::with_cell`.
+            gang.clean.store(0, Ordering::SeqCst);
+            return match after {
+                After::Resume => Some(tid),
+                After::Switch(next) => next,
+                After::Leave => None,
+            };
+        }
         Some(tid)
     }
 
@@ -276,6 +292,9 @@ impl GangCell {
         if self.ending.is_some() {
             return false;
         }
+        if self.live.cell.threads.waits_for_open(tid) {
+            return true; // no frame is written meanwhile: at its next turn
+        }
         let threads = &mut self.live.cell.threads;
         threads.make_current(tid);
         threads.current_mut().regs = *regs;
@@ -306,6 +325,13 @@ impl GangCell {
     ) -> After {
         if self.ending.is_some() {
             return After::Leave;
+        }
+        if self.live.cell.threads.waits_for_open(tid) {
+            // It faults again, or not, once the other's memory call ended,
+            // which this CPU goes on with if none does (design D4 of
+            // `bound-long-calls`).
+            self.put_back(cpu, tid, Some(regs));
+            return After::Switch(self.choose(gang, cpu, now_ns(), regs));
         }
         let pc = regs.pc;
         let live = &mut *self.live;

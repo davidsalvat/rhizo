@@ -37,21 +37,42 @@ pub(super) fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter
     if !frames.charge(rhizo_cap::ROOM) {
         return None;
     }
-    let made = net
-        .channels_mut()
-        .create(tree, Actor::Cell(owner), &|_| Limits::ZERO);
-    if made.is_err() {
-        frames.credit(rhizo_cap::ROOM);
+    let limited = has_limit(frames);
+    let channels = net.channels_mut();
+    let made = match limited || cells_may_take(rhizo_cap::ROOM) {
+        true => channels.create(tree, Actor::Cell(owner), &|_| Limits::ZERO),
+        false => Err(rhizo_cap::Error::NoMemory),
+    };
+    match made {
+        Ok(ch) if limited => channels.counted(ch),
+        Ok(_) => {}
+        Err(_) => frames.credit(rhizo_cap::ROOM),
     }
     made.ok()
 }
 
+/// Whether `frames` counts within a memory limit.
+pub(super) fn has_limit(frames: &Meter) -> bool {
+    frames.limit() < Quota::NONE.frames()
+}
+
 /// Queues `messages` on endpoint `end` of a channel just made, oldest
-/// first (the bytes only: handles a message carried are not kept).
-fn queue(net: &mut Net, end: u32, messages: &[Vec<u8>]) {
-    for m in messages {
-        let _ = net.channels_mut().send(end ^ 1, m, &[]);
-    }
+/// first (the bytes only: handles a message carried are not kept). `false`
+/// if one was refused: the channel would miss it, so it must not stay.
+#[must_use]
+pub(super) fn queue(net: &mut Net, end: u32, messages: &[Vec<u8>]) -> bool {
+    let channels = net.channels_mut();
+    messages
+        .iter()
+        .all(|m| channels.send(end ^ 1, m, &[]).is_ok())
+}
+
+/// [`queue`] of what waits on each endpoint `from` for its copy `to`.
+fn copy_messages(net: &mut Net, ends: [(u32, u32); 2]) -> bool {
+    ends.into_iter().all(|(from, to)| {
+        let messages = net.channels().messages(from);
+        queue(net, to, &messages)
+    })
 }
 
 /// Makes the descriptors and entries of `fs` at socket positions `made`
@@ -282,9 +303,9 @@ impl Host {
                         continue;
                     };
                     let [a, b] = rhizo_cap::Channels::endpoints(ch);
-                    for (from, to) in [(2 * c, a), (2 * c + 1, b)] {
-                        let messages = net.channels().messages(from);
-                        queue(net, to, &messages);
+                    if !copy_messages(net, [(2 * c, a), (2 * c + 1, b)]) {
+                        net.drop_channel(ch);
+                        continue;
                     }
                     let ends = [(2 * c, a), (2 * c + 1, b)];
                     let Ok(pairs) = grants.copy_endpoints(tree, source, id, &ends) else {
@@ -328,9 +349,9 @@ impl Host {
                     };
                     let [a, b] = rhizo_cap::Channels::endpoints(ch);
                     let (mine, theirs) = if end & 1 == 0 { (a, b) } else { (b, a) };
-                    for (from, to) in [(end, mine), (end ^ 1, theirs)] {
-                        let messages = net.channels().messages(from);
-                        queue(net, to, &messages);
+                    if !copy_messages(net, [(end, mine), (end ^ 1, theirs)]) {
+                        net.drop_channel(ch);
+                        continue;
                     }
                     let new = grants
                         .copy_endpoints(tree, source, id, &[(end, mine)])
@@ -431,8 +452,8 @@ impl Host {
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
     /// stay as they were, the signals held for them now in them. `None` if a
-    /// member's parent is no member (the root's excepted), or without
-    /// memory for those signals.
+    /// member's parent is no member (the root's excepted), or if
+    /// memory cannot hold it.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -452,8 +473,14 @@ impl Host {
                 return None;
             }
         }
+        // Every member's export, and the bundle made of them, without the
+        // messages: each is asked for again when its size is known.
+        let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+        if !cells_may_take(2 * held) {
+            return None;
+        }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
-        self.with_handles(|net, _, grants| {
+        let fits = self.with_handles(|net, _, grants| {
             // Each member's endpoint records, with the endpoint they hold.
             let mut ends: Vec<(usize, usize, u32)> = Vec::new();
             for (k, (id, snapshot)) in members.iter().enumerate() {
@@ -477,6 +504,13 @@ impl Host {
                     channels.push(c);
                 }
             }
+            let both = channels.iter().flat_map(|&c| [2 * c, 2 * c + 1]);
+            let (number, bytes) = both
+                .filter_map(|end| net.channels().queued(end))
+                .fold((0, 0), |sum, q| (sum.0 + q.0, sum.1 + q.1));
+            if !cells_may_take(Handles::messages_room(number, bytes)) {
+                return false;
+            }
             let mut queued: Vec<u32> = Vec::new();
             for &(k, i, end) in &ends {
                 let Some(n) = channels.iter().position(|&c| c == end >> 1) else {
@@ -491,29 +525,30 @@ impl Host {
                     }
                 }
             }
+            true
         });
+        if !fits {
+            return None;
+        }
         let mut out = Vec::with_capacity(members.len());
         for ((k, (_, snapshot)), parent) in members.iter_mut().enumerate().zip(parents) {
             // Links and messages only in the bundle: the snapshot kept for
             // a resume goes back to what it recorded.
             let linked = handles[k].handles.iter().any(|h| h.link.is_some());
             let recorded = linked.then(|| snapshot.handles());
-            if linked {
-                snapshot.set_handles(&handles[k]);
+            if linked && !snapshot.set_handles(&handles[k]) {
+                return None;
             }
-            out.push((
-                parent,
-                snapshot.export(&DirectMap, crate::arch::mem::crc32c),
-            ));
+            let export = cells_may_take(snapshot.held_bytes())
+                .then(|| snapshot.export(&DirectMap, crate::arch::mem::crc32c));
             if let Some(recorded) = recorded {
-                snapshot.set_handles(&recorded);
+                let back = snapshot.set_handles(&recorded);
+                assert!(back, "no longer than with the links: no memory asked for");
             }
+            out.push((parent, export?));
         }
-        Some(bundle::encode(
-            user::MACHINE,
-            &out,
-            crate::arch::mem::crc32c,
-        ))
+        cells_may_take(out.iter().map(|m| m.1.len() as u64).sum())
+            .then(|| bundle::encode(user::MACHINE, &out, crate::arch::mem::crc32c))
     }
 
     /// Loads `bytes`, a bundle (design D13, subtree snapshots): each member
@@ -693,11 +728,6 @@ impl Host {
                     made.push((n, ch));
                 }
             }
-            let end_of = |link: u32| {
-                made.iter()
-                    .find(|m| m.0 == link >> 1)
-                    .map(|m| 2 * m.1 + (link & 1))
-            };
             for (_, kept, _) in lives.iter() {
                 let mut by: Vec<(u32, Vec<Vec<u8>>)> = Vec::new();
                 for (link, m) in &kept.handles.messages {
@@ -707,11 +737,21 @@ impl Host {
                     }
                 }
                 for (link, messages) in by {
-                    if let Some(end) = end_of(link) {
-                        queue(net, end, &messages);
+                    let Some(at) = made.iter().position(|m| m.0 == link >> 1) else {
+                        continue;
+                    };
+                    let ch = made[at].1;
+                    if !queue(net, 2 * ch + (link & 1), &messages) {
+                        made.swap_remove(at);
+                        net.drop_channel(ch);
                     }
                 }
             }
+            let end_of = |link: u32| {
+                made.iter()
+                    .find(|m| m.0 == link >> 1)
+                    .map(|m| 2 * m.1 + (link & 1))
+            };
             for (_, kept, live) in lives.iter_mut() {
                 let mut replaced: Vec<(usize, u32)> = Vec::new();
                 // The socket made for each record: a descriptor and an

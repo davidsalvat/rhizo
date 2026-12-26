@@ -330,12 +330,20 @@ fn benchmarks(console: &mut impl Console) {
     // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
     // AArch64 runner.
     let _ = match volumes() {
-        Some([poll, revoke, suspend]) => writeln!(
+        Some([poll, revoke, suspend, remove]) => writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend} remove_open_ns={remove}"
         ),
         None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
     };
+    // The dynamic program, whose file pages the page cache finds (change
+    // `count-dynamic-start`): before the runtimes, for the AArch64 runner.
+    if let Some((run, template)) = dynamic() {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-dynamic run_ns={run} template_ns={template}"
+        );
+    }
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).
@@ -388,6 +396,20 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-files write_read_ns={write_read} fork_ns={fork_files}"
     );
+    // After the figures the instruction counts gate, which they could move.
+    let [raise, rtt] = signals();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
+    );
+    // By the cell's own clock, so in timed runs only.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-alarm late_ns={}",
+            alarm_late()
+        );
+    }
     match wire_rtts() {
         Ok((rtt, rules, budget)) => {
             let _ = writeln!(
@@ -494,13 +516,6 @@ fn benchmarks(console: &mut impl Console) {
             rhizo_hal::ConsoleWriter(console),
             "rhizo-share domain_share_pct={}",
             domain_share_pct()
-        );
-    }
-    // Last: its files stay decoded in the kernel heap.
-    if let Some((run, template)) = dynamic() {
-        let _ = writeln!(
-            rhizo_hal::ConsoleWriter(console),
-            "rhizo-dynamic run_ns={run} template_ns={template}"
         );
     }
     // The longest stretch a CPU spent reporting free blocks, from the idle
