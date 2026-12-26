@@ -99,7 +99,10 @@ fn a_few_bus_locks_cost_a_cell_little() {
         none = none.min(time(b"0"));
         few = few.min(time(b"8"));
     }
-    assert!(few <= 2 * none, "{few} ns with 8 bus locks, {none} without");
+    assert!(
+        4 * few <= 5 * none,
+        "{few} ns with 8 bus locks, {none} without"
+    );
 }
 
 /// With the clearing forced, every return to a cell clears the CPU's

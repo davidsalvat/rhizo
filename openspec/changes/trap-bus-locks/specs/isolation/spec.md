@@ -3,9 +3,9 @@
 ### Requirement: Bus locks of cells
 On an x86_64 CPU that can report them, each operation of a cell that locks
 the bus SHALL trap to the kernel once, on every CPU, and the cell SHALL go on
-as if it had not. In the long run a cell SHALL make no more than one a
-millisecond, whatever its threads: a thread past that SHALL rest first, while
-the cell's other threads run. The time of the trap SHALL count as the cell's;
+as if it had not. In the long run the cells of a domain SHALL make no more than
+one a millisecond between them, whatever their threads: a thread past that
+SHALL rest first, while the cell's other threads run. The time of the trap SHALL count as the cell's;
 the rest is no CPU time, and no signal SHALL end it. No cell
 SHALL be able to turn this off. A debug exception for any other reason SHALL
 have the effect it has without this.
