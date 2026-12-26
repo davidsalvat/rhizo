@@ -4,7 +4,7 @@ Starts after #497 (`smaller-diffs` D1), which changes the same functions.
 
 ## 0. Design
 
-- [ ] 0.1 Proposal, design and delta specs, with the figures of run 51668058798 in D2 and the build chosen, its margin for MicroPython stated; verify `openspec validate cow-groups --strict`
+- [x] 0.1 Proposal, design and delta specs, with the figures of run 51668058798 in D2 and the build chosen, its margin for MicroPython stated; verify `openspec validate cow-groups --strict`
 
 ## 1. Library
 

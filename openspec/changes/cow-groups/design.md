@@ -24,7 +24,7 @@ No measured program writes 4 to 7 groups of one page.
 
 ## D1. The group, from a page's second write
 
-- **What a group is.** `GROUP` parts, aligned within the 2 MiB page: 16 for 64 KiB, or 8 for 32 KiB (the choice is in D2).
+- **What a group is.** `GROUP` parts, aligned within the 2 MiB page: 8, so 32 KiB (the choice is in D2).
 - **The first write** to a shared 2 MiB page splits it and copies the part written, as `split_large` does today.
   - A page written once, such as Node's four or the one byte a copy writes per request (`cell.large_write_bytes`), pays 4 KiB, not a group.
   - The probe copied the group at the split already, and paid for it: Node's fork took 2,284 KiB against 2,038, and `large_write_bytes` would grow by 60 KiB.
@@ -38,8 +38,42 @@ No measured program writes 4 to 7 groups of one page.
 
 - The count in the entry above (bits 52 to 58, `COPIES_SHIFT`) counts faults resolved in the table, as today. From the second fault on, each fault copies a group, so the count is one plus the groups copied.
 - At `PROMOTE`, `promote` copies the rest and maps the page whole, with its checks unchanged.
-- **The choice** comes from run 51668058798: the build that costs `fork_touch` least while MicroPython keeps a margin.
-  - (figures: `fork_touch`, `python_warm`, `node_warm` and bytes per fork, per build and machine, with the spread between rounds)
+- **The choice: 32 KiB groups (`GROUP` 8), `PROMOTE` 6.** It is the build that costs `fork_touch` least on the gated class while MicroPython keeps its margin (decided by the coordinator's rule).
+- **The run:** 51668058798, x86_64. Three machines, each alternating p8 (main), g64 P4, g64 P6 and g32 P6, 3 rounds each. Each figure below is the median against p8 on the same machine; the ranges run over the four VMMs.
+
+  | | EPYC 7763 | Xeon 6975P-C (gated) | Xeon 8370C |
+  |---|---|---|---|
+  | `fork_touch`, g64 P4 | −1.6 to +7.6 % | +10.9 to +27.6 % | +6.8 to +8.4 % |
+  | `fork_touch`, g64 P6 | +0.6 to +16.3 % | +20.5 to +31.0 % | +13.5 to +16.2 % |
+  | `fork_touch`, g32 P6 | −2.1 to +11.6 % | +7.4 to +15.1 % | +6.6 to +8.8 % |
+  | `python_warm`, all three | −19 to −24 % | −38 to −42 % | −33 to −41 % |
+  | `node_warm`, all three | −0.4 to +5.3 % | −1.5 to +1.8 % | −1.7 to +1.9 % |
+
+- **Spread between rounds:**
+  - p8's own `fork_touch`, on the 6975P-C: 4,856 to 7,040 µs.
+  - g32 P6's: 5,424 to 7,693 µs.
+  - On the 8370C the builds do not overlap: p8 9,204 to 9,657 µs against g32 P6 9,712 to 10,435 µs.
+  - `python_warm` varies by less than 5 % within any build.
+- **Unchanged by any build:** `agent_fork`, `numpy_warm`, `cpython_warm` and `resume_touch` stay within the spread of p8's rounds, as the count says they must.
+- **Bytes per fork** (`rhizo-probe` lines; the same on every machine):
+
+  | | p8 | g64 P4 | g64 P6 | g32 P6 |
+  |---|---|---|---|---|
+  | MicroPython | 2,124 KiB | 272 KiB | 272 KiB | 208 KiB |
+  | Node | 2.0 to 2.5 MiB | 2.2 to 2.8 MiB | 2.2 to 2.8 MiB | 2.1 to 2.6 MiB |
+  | Agent's branch | 2,239 KiB | the same | the same | the same |
+
+- **Why g32 P6:**
+  - It has the lowest `fork_touch` cost of the three on the gated class.
+  - It gives MicroPython's fork its fewest bytes: 208 KiB, 10 times fewer than main.
+  - MicroPython's margin is two groups: it writes 4 groups of 32 KiB, and the page is promoted at the 6th fault.
+  - g64 P4 leaves a margin of one group, and costs more on the 6975P-C.
+- **What it still costs.** `fork_touch` is +7 to +15 % on the 6975P-C and +7 to +9 % on the 8370C against main. A page written whole copies 5 groups part by part before it is promoted. That cost is the reason the pull request gives for that metric (rule 8).
+- **Not measured yet: the group from a page's second write (D1).**
+  - The probe copied the group at the split, so a dense page takes one fault more before the groups start.
+  - The bytes the design gives for that rule follow from the count, not from a run.
+  - Task 3.0 measures both before the code merges.
+- **Architectures.** The probe ran on x86_64 only. AArch64's figures come with task 3.0.
 - **MicroPython's margin.**
   - With 64 KiB groups it writes 3, so `PROMOTE` 4 leaves one group and 6 leaves three.
   - With 32 KiB groups it writes 4, so 6 leaves two.
@@ -49,7 +83,7 @@ No measured program writes 4 to 7 groups of one page.
 
 ## D3. No state per page
 
-Which parts are private is in the table: an entry that is writable, or not copy-on-write, is the hierarchy's own. The group reads the entries of its parts, at most 16 words in one or two cache lines. Nothing else is kept. Promoting on an adjacent group was ruled out by the count: MicroPython writes groups in a row.
+Which parts are private is in the table: an entry that is writable, or not copy-on-write, is the hierarchy's own. The group reads the entries of its parts: 8 words, one cache line. Nothing else is kept. Promoting on an adjacent group was ruled out by the count: MicroPython writes groups in a row.
 
 ## D4. Memory refused, and what a limited cell is charged
 
@@ -139,4 +173,4 @@ For each other part of the group:
 - **`PROMOTE` 2 with 4 KiB parts:** about the same as 8. Out.
 - **A group at the split:** +60 KiB to every page written once. Out (D1).
 - **Promote on an adjacent group:** MicroPython writes groups in a row. Out (D3).
-- **The AArch64 contiguous bit** for a 64 KiB group: one TLB entry instead of 16. x86_64 has nothing like it, and one rule for both architectures is preferred unless the gain is large (decided by the coordinator). Left for a change of its own, if a measure asks for it.
+- **The AArch64 contiguous bit**, which would need 64 KiB groups: one TLB entry instead of 16. x86_64 has nothing like it, and one rule for both architectures is preferred unless the gain is large (decided by the coordinator). Left for a change of its own, if a measure asks for it.

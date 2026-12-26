@@ -16,7 +16,7 @@ The count in #635 (run 51664067940) also shows who meets this path:
 - `fork_touch`: 50 MiB written whole.
 - CPython, numpy and the agent's branches never write a shared 2 MiB page.
 
-A probe that copied each write's aligned 64 KiB group cut MicroPython's fork from 2,124 to 272 KiB and its time by 18 to 40 %. Bytes per fork are agents per machine, the thesis of the project.
+A probe that copied each write's aligned 64 KiB group cut MicroPython's fork from 2,124 to 272 KiB and its time by 18 to 40 %. Bytes per fork are agents per machine, the thesis of the project. A second probe (run 51668058798) chose 32 KiB groups with `PROMOTE` 6: MicroPython's fork takes 208 KiB and 33 to 42 % less time, and `fork_touch` costs 7 to 15 % more on the gated class.
 
 ## What Changes
 
