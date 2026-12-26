@@ -31,6 +31,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_woken_by_a_pass_has_its_time),
     ktest_case!(a_cell_whose_sleep_ended_has_its_time),
     ktest_case!(cells_run_five_times_as_long_as_bytes_arrive),
+    ktest_case!(a_pass_that_ends_inside_a_frame_says_its_time),
     ktest_case!(only_bytes_wait_for_the_cells),
     ktest_case!(moving_its_bytes_is_a_cells_cpu_time),
     ktest_case!(a_cell_that_sends_pays_from_its_cap, 30),
@@ -726,23 +727,35 @@ fn bytes_frame(len: usize) -> Vec<u8> {
 }
 
 /// The host sends bytes without end, and cells compute: they have the CPU
-/// five times as long as the bytes took, and a pass of them ends.
+/// five times as long as the bytes took, and a pass of them ends. Now and
+/// then this CPU stops after a frame's head, as one of a busy machine does:
+/// that pass ends with no frame, and the next goes on with it.
 fn cells_run_five_times_as_long_as_bytes_arrive() {
     let mut host = Host::new();
     spin_everywhere(&mut host);
     let frame = bytes_frame(MAX_PIECE);
-    let mut at = 0;
+    let (mut at, mut frames) = (0, 0);
     let mut link = |take: &mut dyn FnMut(u8) -> bool| {
+        let head = at == 0;
         while take(frame[at]) {
             at = (at + 1) % frame.len();
         }
         at = (at + 1) % frame.len();
+        frames += usize::from(head);
+        if head && frames % 8 == 0 {
+            let from = now_ns();
+            while now_ns() - from < PASS_NS / 2 {
+                core::hint::spin_loop();
+            }
+        }
     };
     let (mut decoder, mut items, mut pace) = (Decoder::new(), Vec::new(), Pace::new());
-    for _ in 0..20 {
+    let mut passes = 0;
+    while passes < 20 {
         assert!(pace.is_due() && host.wants_cpu());
         let took = read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
-        assert!(items.iter().all(Item::is_bytes) && !items.is_empty());
+        assert!(items.iter().all(Item::is_bytes));
+        passes += usize::from(!items.is_empty());
         items.clear();
         pace.moved(took);
         let from = now_ns();
@@ -750,6 +763,37 @@ fn cells_run_five_times_as_long_as_bytes_arrive() {
             frame_waits(&mut decoder, &mut items, &mut link, moves, true)
         });
         assert!(now_ns() - from >= 5 * took, "the cells had their time");
+    }
+}
+
+/// A pass that ends inside a frame, whether after its head or in the middle
+/// of its bytes, says how long it took, as the cells' time is counted by it.
+fn a_pass_that_ends_inside_a_frame_says_its_time() {
+    const SLOW_NS: u64 = PASS_NS / 5;
+    let frame = bytes_frame(MAX_PIECE);
+    // How many bytes come at a time, each time slowly.
+    for piece in [1, 1000] {
+        let (mut decoder, mut items) = (Decoder::new(), Vec::new());
+        let mut left = frame.iter();
+        let mut link = |take: &mut dyn FnMut(u8) -> bool| {
+            let from = now_ns();
+            while now_ns() - from < SLOW_NS {
+                core::hint::spin_loop();
+            }
+            for &byte in left.by_ref().take(piece) {
+                if !take(byte) {
+                    break;
+                }
+            }
+        };
+        let from = now_ns();
+        let took = read_frames(&mut decoder, &mut items, &mut link, PASS_NS / 2, true);
+        let passed = now_ns() - from;
+        assert!(items.is_empty() && decoder.in_bytes());
+        assert!(
+            took <= passed && took >= PASS_NS / 2,
+            "{took} ns said of {passed}, {piece} bytes at a time"
+        );
     }
 }
 
