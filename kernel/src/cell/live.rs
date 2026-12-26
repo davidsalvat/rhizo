@@ -325,12 +325,12 @@ impl Lazy {
 
     /// Drops pending pages inside `addr..addr + len`.
     pub(super) fn discard(&mut self, addr: u64, len: u64) {
-        for i in 0..self.pending.len() {
+        for i in self.snapshot.first_from(addr)..self.pending.len() {
             let page = self.snapshot.page(i);
-            if self.pending[i] != DONE
-                && page.virt >= addr
-                && page.virt + page.size.bytes() <= addr + len
-            {
+            if page.virt + page.size.bytes() > addr + len {
+                break;
+            }
+            if self.pending[i] != DONE {
                 self.pending[i] = DONE;
                 self.left -= 1;
             }
