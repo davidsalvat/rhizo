@@ -546,26 +546,34 @@ fn a_moved_cell_pays_where_it_ran() {
     );
     let left = ALL - then;
 
-    // Suspended, then resumed and ended; its saved file says the same.
-    let cell = spinner_under(&mut host, a, spec(0));
-    let used = spin_for(&mut host, cell, SPIN);
-    let mut snapshot = host.suspend(cell).expect("suspended");
-    host.reparent(cell, b, Actor::Host).expect("moved");
-    assert_eq!(limit(&host, a), ALL - first - used);
-    host.record_suspended(&mut snapshot, cell);
-    let bytes = snapshot.export(&DirectMap, crc);
-    let cell = host
-        .resume(snapshot, Resume::Eager, false, false)
-        .unwrap_or_else(|_| panic!("not resumed"));
-    assert_eq!(
-        (host.cpu_ns(cell), limit(&host, cell)),
-        (Some(0), LIMIT - used)
-    );
-    assert!(host.kill(cell));
-    assert_eq!(limit(&host, b), left);
-    let file = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("a snapshot");
-    let state = file.state();
-    assert_eq!((state.cpu_ns, state.quota.cpu_ns), (0, LIMIT - used));
+    // Suspended, then resumed and ended, saved to a file on the way or not.
+    let (mut spent, mut file) = (first, None);
+    for save in [false, true] {
+        let cell = spinner_under(&mut host, a, spec(0));
+        let used = spin_for(&mut host, cell, SPIN);
+        let mut snapshot = host.suspend(cell).expect("suspended");
+        host.reparent(cell, b, Actor::Host).expect("moved");
+        spent += used;
+        assert_eq!(limit(&host, a), ALL - spent);
+        if save {
+            host.record_suspended(&mut snapshot, cell);
+            let bytes = snapshot.export(&DirectMap, crc);
+            let read = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("a snapshot");
+            let state = read.state();
+            assert_eq!((state.cpu_ns, state.quota.cpu_ns), (0, LIMIT - used));
+            file = Some((read, used));
+        }
+        let cell = host
+            .resume(snapshot, Resume::Eager, false, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        assert_eq!(
+            (host.cpu_ns(cell), limit(&host, cell)),
+            (Some(0), LIMIT - used)
+        );
+        assert!(host.kill(cell));
+        assert_eq!(limit(&host, b), left);
+    }
+    let (file, used) = file.expect("saved");
 
     // Loaded as a root, where it used more, then moved.
     let loaded = host

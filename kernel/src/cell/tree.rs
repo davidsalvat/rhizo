@@ -1169,6 +1169,18 @@ impl Host {
         Ok(())
     }
 
+    /// The module policy of cell `id` as `ps` shows it: with the CPU time
+    /// left of its budget (design D5 of `spend-module-cpu-time`).
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn modules_shown(&self, id: u32) -> Option<Box<rhizo_control::cell::Modules>> {
+        let mut m = super::asks::wire_modules(self.tree().get(id)?.modules())?;
+        m.cpu_ns = self.tree().module_budget(id)?.cpu_ns;
+        Some(m)
+    }
+
     /// Gives cell `id` module policy `policy` (design D3; only the host
     /// does once the cell is made): see `rhizo_cap::Tree::set_modules`.
     /// Its own budget loses the policy's.

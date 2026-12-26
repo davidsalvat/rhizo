@@ -565,6 +565,8 @@ fn add_until_refused(budget: u64, each: u64) -> usize {
             (before.0 - paid, own, before.2 - paid),
             "round {rounds}: {used} ns used"
         );
+        let shown = host.modules_shown(agent).expect("a policy");
+        assert_eq!(shown.cpu_ns, before.0 - paid, "what `ps` says");
         rounds += 1;
         assert!(host.wake(agent), "it waits for the next");
     }

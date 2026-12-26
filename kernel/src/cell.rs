@@ -87,7 +87,7 @@ pub use agent::*;
 pub use asks::last_look;
 use asks::{ASKED, asked};
 #[cfg(feature = "control")]
-pub use asks::{wire_egress, wire_limits, wire_modules};
+pub use asks::{wire_egress, wire_limits};
 #[cfg(feature = "ktest")]
 pub use barrier::domain_changes;
 #[cfg(feature = "bench-cell")]
