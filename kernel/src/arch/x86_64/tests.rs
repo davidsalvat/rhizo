@@ -11,6 +11,7 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(user_guards_are_on),
     ktest_case!(no_cpu_has_a_local_descriptor_table),
     ktest_case!(every_cpu_runs_on_the_kernel_s_state),
+    ktest_case!(bus_locks_of_cells_are_trapped),
     ktest_case!(a_cell_reads_the_counter),
     ktest_case!(the_timer_is_never_periodic_with_a_short_count),
     ktest_case!(the_clock_runs_at_the_apic_timer_s_rate),
@@ -18,6 +19,59 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(x87_pointers_never_survive_a_load),
     ktest_case!(clearing_the_buffers_changes_no_cell),
 ];
+
+/// Each operation of a cell that locks the bus is trapped once, on a CPU
+/// that can, and changes nothing the cell sees: with KPTI and without, in
+/// one thread and in two on several CPUs at once, and in a cell that steps
+/// itself. Other cells are never trapped, and the time counts against the
+/// cell (spec `isolation`, bus locks).
+fn bus_locks_of_cells_are_trapped() {
+    use super::user::{BUS_LOCKS, set_kpti};
+    use crate::cell::{Ending, Host, test_image};
+    use core::sync::atomic::Ordering::Relaxed;
+
+    let traps = super::cpu::debug_control() != 0;
+    let spawn = |host: &mut Host, args: &[&[u8]]| {
+        let image = test_image(core::str::from_utf8(args[0]).expect("a name"));
+        host.spawn(image, args, true, true).expect("spawn")
+    };
+    for kpti in [false, true] {
+        set_kpti(kpti);
+        let before = BUS_LOCKS.load(Relaxed);
+        for program in ["abi", "threads", "registers", "faults"] {
+            crate::tests::run_expected(program);
+        }
+        assert_eq!(BUS_LOCKS.load(Relaxed), before, "a program locked the bus");
+        for (args, locks) in [
+            (&[&b"faults"[..], b"bus_locks", b"40"][..], 2 * 40),
+            // A step is told of both at once: the cell's signal, as ever.
+            (&[b"faults", b"step_bus_lock"], 0),
+        ] {
+            let before = BUS_LOCKS.load(Relaxed);
+            let mut host = Host::new();
+            let id = spawn(&mut host, args);
+            host.run(|_| false);
+            let end = host.finished(id).expect("ended");
+            assert_eq!(
+                (end.ending, &*end.output),
+                (Ending::Exit(0), &b"bus locks ok\n"[..])
+            );
+            let trapped = BUS_LOCKS.load(Relaxed) - before;
+            assert_eq!(trapped, if traps { locks } else { 0 }, "kpti {kpti}");
+        }
+    }
+    let mut host = Host::new();
+    let id = spawn(&mut host, &[b"faults", b"bus_locks", b"1000000000"]);
+    let quota = rhizo_cell::quota::Quota {
+        cpu_ns: 30_000_000,
+        ..rhizo_cell::quota::Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    let other = spawn(&mut host, &[b"chatter", b"c"]);
+    host.run(|_| false);
+    assert_eq!(host.finished(id).expect("ended").ending, Ending::OutOfCpu);
+    assert_eq!(host.finished(other).expect("ended").ending, Ending::Exit(0));
+}
 
 /// With the clearing forced, every return to a cell clears the CPU's
 /// buffers once, through either instruction and with KPTI and without, and
@@ -300,8 +354,11 @@ fn own_state(_: u64) -> u64 {
     let efer = unsafe { rdmsr(EFER) };
     let auto_ibrs = super::speculation::auto_ibrs();
     assert_eq!(efer, u64::from(EFER_BITS) | LMA | auto_ibrs, "EFER");
-    for msr in [0x174, 0x1d9, 0xC000_0083, 0xC000_0102] {
-        // SAFETY: SYSENTER_CS, DEBUGCTL, CSTAR and KERNEL_GS_BASE exist on
+    // SAFETY: DEBUGCTL exists on every CPU with long mode.
+    let debug = unsafe { rdmsr(0x1d9) };
+    assert_eq!(debug, super::cpu::debug_control(), "DEBUGCTL");
+    for msr in [0x174, 0xC000_0083, 0xC000_0102] {
+        // SAFETY: SYSENTER_CS, CSTAR and KERNEL_GS_BASE exist on
         // every CPU with long mode.
         assert_eq!(unsafe { rdmsr(msr) }, 0, "MSR {msr:#x}");
     }
