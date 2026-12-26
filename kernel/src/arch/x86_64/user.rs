@@ -152,6 +152,8 @@ static USER_CR3: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS]
 /// enters a cell after [`set_kpti`]; off the path of every other entry).
 static KPTI_ENTRY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 static PCID: AtomicBool = AtomicBool::new(false);
+/// Whether the CPUs have `INVPCID` ([`drop_all`]).
+static INVPCID: AtomicBool = AtomicBool::new(false);
 /// FS base last written on each CPU (skipping the write when it does not
 /// change). What the register holds may differ while one cell keeps the
 /// CPU: ring 3 changes the base by loading FS.
@@ -291,6 +293,7 @@ pub fn init_tags() -> u16 {
         return 0;
     }
     enable_pcid();
+    INVPCID.store(has_invpcid(), Ordering::Relaxed);
     PCID.store(true, Ordering::Relaxed);
     4095
 }
@@ -365,6 +368,12 @@ pub fn user_guards_on() -> u64 {
     cr4 & (UMIP | SMEP | SMAP)
 }
 
+/// Whether `CPUID` lists `INVPCID`.
+fn has_invpcid() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 10) != 0
+}
+
 fn enable_pcid() {
     // SAFETY: CR4.PCIDE may be set while CR3 holds PCID 0, as it does (the
     // kernel's tables are loaded with no PCID bits).
@@ -406,8 +415,8 @@ fn load_cr3(value: u64) {
 /// untagged), from `regs` until it makes a system call, is interrupted or
 /// faults; `regs` then holds its state at that point.
 ///
-/// `flush` drops the tag's translations on this CPU as the cell's tables
-/// are loaded, so nothing a previous holder of the tag left (or that was
+/// `flush` drops every translation of this CPU as the cell's tables
+/// are loaded ([`drop_all`]), so nothing a previous holder of the tag left (or that was
 /// cached again while it was being released), and nothing stale from
 /// before the cell's translations shrank on another CPU, can be used
 /// (design D6 of `add-scheduler`, D5 of `add-smp-scheduling`).
@@ -481,9 +490,37 @@ fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> b
             super::cpu::set_syscall_entry(false);
         }
         let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
+        if !keep {
+            drop_all();
+        }
         load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
     }
     prepare_entry(cpu, other, regs)
+}
+
+/// Drops every translation of this CPU, whatever its tag, before a cell's
+/// tables are loaded with a tag that another cell may have had or with
+/// rights that shrank: dropping that tag alone is not relied on (change
+/// `drop-all-on-reuse`). Without PCIDs, the load itself drops them all.
+#[inline(never)]
+fn drop_all() {
+    if !PCID.load(Ordering::Relaxed) {
+        return;
+    }
+    if !INVPCID.load(Ordering::Relaxed) {
+        return super::cpu::flush_all();
+    }
+    let unused = [0u64; 2];
+    // SAFETY: the CPU has `INVPCID`; type 2 reads its descriptor, which must
+    // be zero, and only drops cached translations.
+    unsafe {
+        asm!(
+            "invpcid {}, [{}]",
+            in(reg) 2u64,
+            in(reg) unused.as_ptr(),
+            options(nostack, readonly, preserves_flags)
+        );
+    }
 }
 
 /// [`enter_user`] on a CPU that needs KPTI, its buffers cleared on the way
@@ -510,6 +547,9 @@ fn enter_with_needs(
         let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
         let cr3 = if keep { cr3 | NO_FLUSH } else { cr3 };
         let other = super::cpu::PERCPU.0[cpu].replace_user_cr3(cr3) || flush;
+        if other && !keep {
+            drop_all();
+        }
         prepare_entry(cpu, other, regs)
     } else {
         load_cell(cpu, cr3, tag, flush, regs)
@@ -637,14 +677,14 @@ pub fn leave_user() {
 /// Drops the translations of a cell that keeps running (its permissions
 /// shrank, as after a fork); the next entry reloads its tables.
 pub fn flush_user(root: u64, tag: u16) {
-    let pcid = PCID.load(Ordering::Relaxed);
-    // With KPTI the cell's tables cannot be loaded in the kernel (they map
-    // no kernel code): the caller marks it stale everywhere
-    // ([`stale_everywhere`]) and its next entry flushes its PCID.
-    if pcid && tag != 0 && !kpti() {
-        load_cr3(root | tag as u64); // without bit 63: flushes this PCID
-    }
+    // Off its tables first, so nothing of them is cached again.
     release_user(root, tag);
+    // With KPTI the caller marks the cell stale everywhere
+    // ([`stale_everywhere`]): its next entry drops them. An untagged cell's
+    // every entry from other tables does.
+    if tag != 0 && !kpti() {
+        drop_all();
+    }
 }
 
 /// Whether a TLB flush done in the kernel leaves every CPU, this one
