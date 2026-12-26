@@ -137,7 +137,7 @@ pub(super) fn host_op_stall() -> (u64, u64) {
     (median(&mut running), median(&mut stopped))
 }
 
-/// How long the host waits for a cell that another CPU runs (design D3 of
+/// How long the host waits for a cell that another CPU runs (design D4 of
 /// `bound-request-looks`): the 99th percentile of 1000 takes of a spinning
 /// cell from the run's stop condition, each long enough after the last for
 /// a CPU to run the cell again.

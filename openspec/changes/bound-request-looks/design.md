@@ -41,14 +41,45 @@ took about 350 ms.
 The length of a call is the cell's to choose: after a `getrandom` of 32 MiB
 one request took 71 to 107 ms. That is an issue of its own (#619).
 
-Two ways to remove the wait were looked at. Neither is small.
+Measured again once long calls give up the CPU (`bound-long-calls` 1.2), on
+two machines: 3.1 to 16.1 ms at worst. In each wait over 5 ms the asker's
+CPU had taken the interrupt within 51 µs, and the cell was back 5 to 10 ms
+later. The host took and let go the lock of `Shared` in a loop to see whether
+the cell was there; the CPU giving it back needs that lock, which is not
+fair, and seldom got it. D4 removes that.
+
+## D4. The host waits for a cell without the lock
+
+The host stores the cell's number in `CLAIM` and watches that word alone. The
+CPU that gives the cell back clears it, in the same section of the lock in
+which it puts the cell in `Shared::claimed` or files its end.
+
+- *Who writes `CLAIM`.* `Host::take` sets it, under the lock, having seen a
+  CPU's entry (`on_cpu`) name the cell. `give_back` clears it, under the lock.
+  There is one host, so there is one claim at a time.
+- *What the host may read once it is clear.* Nothing but `CLAIM`. It then
+  takes the lock, and only what it finds there counts. The accesses to
+  `CLAIM` are relaxed: the word is cleared while the lock is held, so the
+  host's section comes after the whole of the other.
+- *The claim is always cleared.* A CPU's entry is emptied only in
+  `give_back`, or by a CPU that leaves a gang others still run. The last one
+  to leave keeps its entry until its `give_back`. So whoever the host saw
+  under the lock gives the cell back after it, and sees the claim.
+- *A cell that ends meanwhile* ends in `give_back` too. The claim is cleared,
+  `claimed` stays empty, and the host collects the record.
+- *A CPU that does not answer* holds the host as before: both loops wait for
+  the same CPU. What it may be busy with is bounded by `bound-long-calls`.
+
+Measured on KVM (Firecracker, 4 CPUs, AMD EPYC 7763), three cells asking for
+channels without end, 10 runs of a second each, in turns: the longest request
+went from 3.1 to 10.0 ms to 1.2 to 5.2 ms, the mean from 0.43 to 1.03 ms to
+0.08 ms, and the requests answered from 945 to 2,186 to 9,444 to 9,848.
+
+So charging a channel's room without taking the asker is not worth its cost.
+The ways looked at:
 
 - *Charge without taking the cell.* The meter lives in the cell's record,
   which the CPU running it holds alone, and its counts are not atomic. It
   would have to be shared, on the path of every page fault.
-- *Answer the interruption while waiting for a lock.* The wait is inside a
-  system call that holds the cell's record, so there is nothing to give back.
-
-Charging the room in the asker's own `sendmsg` would avoid the wait for
-channels. It needs a refund for refused requests, and is left for a change of
-its own (task 2.1).
+- *Charge in the asker's own `sendmsg`.* It needs a refund for each request
+  refused, to save about 0.08 ms of the host's time.

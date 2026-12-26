@@ -25,6 +25,20 @@ s=open(r+'/kernel/src/cell.rs').read(); s+="\n#[cfg(feature = \"ktest\")]\npub u
 s=open(r+'/kernel/src/tests/hierarchy.rs').read(); i=s.index("fn endless_requests_do_not_hold_the_host() {\n"); j=s.index("\n}\n",i)
 s=s[:i]+'''fn endless_requests_do_not_hold_the_host() {
     use core::sync::atomic::Ordering::Relaxed;
+    for load in [&b""[..], b"spin", b"flood"] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "spin", &[]);
+        for _ in 0..crate::smp::count().max(2) - 1 {
+            if load == b"spin" { spawn(&mut host, "spin", &[]); }
+            if load == b"flood" { let a = spawn(&mut host, "asker", &[load]); host.grant_kernel(a, rhizo_control::cell::kernel::ALL).expect("kernel endpoint"); }
+        }
+        let (mut looks, mut waits) = (0, alloc::vec::Vec::new());
+        host.look_every(Some(1_000_000));
+        host.run(|h| { looks += 1; if looks > 1 { h.probe_waits(id, &mut waits); } waits.len() >= 1000 });
+        waits.sort_unstable();
+        let line = alloc::format!("looks 5 take beside {:?}: median {} us, p99 {} us, longest {} us, {}\\n", core::str::from_utf8(load), waits[500] / 1000, waits[990] / 1000, waits[waits.len() - 1] / 1000, waits.len());
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+    }
     for role in [&b"flood"[..]] {
         for _ in 0..5 {
             let mut host = Host::new();
@@ -54,3 +68,19 @@ s=open(r+'/kernel/src/tests/hierarchy.rs').read(); t=s[s.index("ALL: &"):]; t=t[
 names=[l for l in t.split('\n') if 'ktest_case!' in l]; k=[i for i,l in enumerate(names) if 'endless_requests' in l][0]
 p=r+'/kernel/src/tests.rs'; s=open(p).read(); i=s.index("    boot::ALL,\n"); j=s.index("    prof::ALL,\n")+len("    prof::ALL,\n")
 open(p,'w').write(s[:i]+"    hierarchy::ALL.split_at(%d).0.split_at(%d).1,\n"%(k+1,k)+s[j:])
+
+p=r+'/kernel/src/cell/host.rs'; s=open(p).read(); a="    fn take(&mut self, id: u32, tables: bool)"; assert s.count(a)==1
+open(p,'w').write(s.replace(a,"""    #[cfg(feature = "ktest")]
+    pub fn probe_waits(&mut self, id: u32, waits: &mut Vec<u64>) {
+        for _ in 0..100 {
+            let next = now_ns() + 50_000;
+            while now_ns() < next { core::hint::spin_loop(); }
+            if self.locked(|s| running_on(s, id)) != 0 {
+                let t0 = now_ns();
+                self.with_live(id, |_| ()).expect("spins");
+                waits.push(now_ns() - t0);
+            }
+        }
+    }
+
+"""+a))
