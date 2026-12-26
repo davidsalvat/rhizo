@@ -24,7 +24,7 @@
   it copies by writing counts. Verify with a hostile copy that trades a
   shared file for a new one, and one that writes the shared file again: a
   sixteenth is left. Before 2.1.
-- [ ] 2.1 `rhizo up` turns the rule on, `--unlimited` leaves it off, prints it
+- [x] 2.1 `rhizo up` turns the rule on, `--unlimited` leaves it off, prints it
   and records it; `rhizo ps --tree` shows the default (D6). Verify with host
   tests of the options and of what is printed, and the `control` step, which
   also loads a file whose cell holds more than the rule allows in that VM.

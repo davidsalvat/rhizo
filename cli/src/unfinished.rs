@@ -200,6 +200,7 @@ mod tests {
             unseen: None,
             pinned: false,
             production: false,
+            leave_free: false,
         };
         info.write(&dir).unwrap();
         Some(dir)
