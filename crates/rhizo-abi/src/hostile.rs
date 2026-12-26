@@ -198,7 +198,7 @@ impl<F: EntryFormat> Machine<F> {
             },
             fs,
             net: rhizo_net::Net::new(),
-            pages: PageCache::new(16),
+            pages: PageCache::new(),
             pager: Ranges::default(),
             kernel: kernel_frames,
             format: core::marker::PhantomData,
@@ -466,6 +466,7 @@ const SOUND: &[(u64, [u64; 6])] = &[
     (264, [AT_FDCWD, PATH, AT_FDCWD, NEW, 0, 0]), (269, [AT_FDCWD, PATH, 0, 0, 0, 0]), // renameat, faccessat
     (316, [AT_FDCWD, PATH, AT_FDCWD, NEW, 1, 0]), (439, [AT_FDCWD, PATH, 0, 0, 0, 0]), // renameat2, faccessat2
     (270, [0, 0, 0, 0, TIME, 0]), (271, [POLL, 1, TIME, 0, 0, 0]), // pselect6, ppoll
+    (436, [TCP, 90, 4, 0, 0, 0]), (436, [60, 90, 0, 0, 0, 0]), // close_range
     (291, [0; 6]), (292, [FILE_FD, 21, 0, 0, 0, 0]), (293, [SPARE, 0, 0, 0, 0, 0]), // epoll_create1, dup3, pipe2
     (302, [0, 3, 0, SPARE, 0, 0]), (318, [SPARE, 64, 0, 0, 0, 0]), // prlimit64, getrandom
     (332, [AT_FDCWD, PATH, 0, 0x7ff, SPARE, 0]), (63, [SPARE, 0, 0, 0, 0, 0]), // statx, uname

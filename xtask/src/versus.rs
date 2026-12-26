@@ -185,6 +185,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
     let run = RunOptions {
         stop_at_ready: false,
         timeout: crate::bench::RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,

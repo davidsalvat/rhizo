@@ -244,10 +244,16 @@ impl Host {
         let id = child.cell.id;
         let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
         let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
+        self.take_back(child, parent);
+        self.reshare_ended();
+    }
+
+    /// Gives `parent` back, in one step, what is set aside for `child`, which
+    /// the tree does not have.
+    pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
         let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
-        self.reshare_ended();
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets

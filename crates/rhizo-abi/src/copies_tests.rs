@@ -109,7 +109,7 @@ fn no_call_copies_shared_tables_without_memory() {
 #[test]
 fn calls_on_shared_files_are_refused_and_then_work() {
     // Name, number, arguments, and what it returns with memory.
-    let calls: [(&str, u64, &[u64], i64); 14] = [
+    let calls: [(&str, u64, &[u64], i64); 15] = [
         ("openat", 56, &[AT_FDCWD, A, 0o102], 9),
         ("mkdirat", 34, &[AT_FDCWD, A, 0], 0),
         ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
@@ -123,6 +123,7 @@ fn calls_on_shared_files_are_refused_and_then_work() {
         ("epoll_pwait", 22, &[EPOLL, DATA, 4, 0, 0], 1),
         ("close of a pipe's end", 57, &[PIPE_R], 0),
         ("close of a watched event", 57, &[EVENT], 0),
+        ("close_range", 436, &[PIPE_R, EVENT, 0], 0),
         (
             "dup3 over a pipe's end",
             24,

@@ -166,10 +166,18 @@ impl Client {
         {
             eprintln!("rhizo: warning: {why}");
         }
+        // `connect` took only versions that say every request.
+        let frame =
+            (request.encode_as(self.protocol, self.next_id)).map_err(|_| upgrade(self.protocol))?;
+        self.send_frame(|_| frame)
+    }
+
+    /// Sends the frame `encode` makes for the identifier it gets, which is
+    /// returned.
+    fn send_frame(&mut self, encode: impl FnOnce(u32) -> Vec<u8>) -> Result<u32, String> {
         let id = self.next_id;
         self.next_id += 1;
-        // `connect` took only versions that say every request.
-        let frame = (request.encode_as(self.protocol, id)).map_err(|_| upgrade(self.protocol))?;
+        let frame = encode(id);
         self.stream
             .write_all(&frame)
             .map_err(|e| format!("the VM's server is gone: {e}"))?;
@@ -232,6 +240,19 @@ impl Client {
     pub fn call(&mut self, request: &Request) -> Result<Reply, String> {
         let t0 = Instant::now();
         let id = self.send(request)?;
+        self.answer(id, t0)
+    }
+
+    /// [`call`](Self::call) with the frame `encode` makes: a request to the
+    /// server itself, which the protocol does not have.
+    pub fn ask(&mut self, encode: impl FnOnce(u32) -> Vec<u8>) -> Result<Reply, String> {
+        let t0 = Instant::now();
+        let id = self.send_frame(encode)?;
+        self.answer(id, t0)
+    }
+
+    /// The reply to request `id`, sent at `t0`.
+    fn answer(&mut self, id: u32, t0: Instant) -> Result<Reply, String> {
         let mut other = VecDeque::new();
         let reply = loop {
             match self.next()? {

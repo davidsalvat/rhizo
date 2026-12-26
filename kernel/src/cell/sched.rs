@@ -286,9 +286,25 @@ fn wake_classes(s: &Shared, cpu: usize, now: u64) {
 /// `charge-gangs`).
 fn join(s: &mut Shared, cpu: usize, now: u64) -> Option<GangPtr> {
     let sched = &s.sched;
-    s.gangs.join_where(cpu, now, |g| {
-        sched.allowed(g.1) & 1 << cpu != 0 && !sched.held(g.1)
-    })
+    s.gangs.join_where(cpu, now, |g| may_join(sched, cpu, g))
+}
+
+fn may_join(sched: &Scheduler<Box<Live>, Option<Fair>>, cpu: usize, g: GangPtr) -> bool {
+    sched.allowed(g.1) & 1 << cpu != 0 && !sched.held(g.1)
+}
+
+#[cfg(any(feature = "ktest", feature = "control"))]
+impl Host {
+    /// Whether a cell is ready for this CPU, the boot one: queued, or run by
+    /// other CPUs with threads left for more. One that a change of its
+    /// sockets woke counts, whoever made it: it joins the queue here.
+    pub fn wants_cpu(&self) -> bool {
+        self.shared.with(|s| {
+            wake_woken(s, 0, now_ns);
+            let gang = |g| may_join(&s.sched, 0, g);
+            s.sched.is_wanted(0) || s.gangs.offering(now_ns()).any(gang)
+        })
+    }
 }
 
 /// The earliest deadline of the cells that are not running, but for the

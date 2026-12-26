@@ -6,8 +6,8 @@ use crate::pages::FilePages;
 use core::cell::RefCell;
 use rhizo_cell::elf::{ElfError, Image, Machine};
 use rhizo_cell::space::Frames;
-use rhizo_cell::{Cell, map_program, start_at};
-use rhizo_fs::Fs;
+use rhizo_cell::{Cell, Load, start_at};
+use rhizo_fs::{Fs, HeldFile};
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, PageTable};
 
@@ -24,6 +24,68 @@ pub enum ExecError {
 impl From<ElfError> for ExecError {
     fn from(e: ElfError) -> Self {
         Self::Elf(e)
+    }
+}
+
+/// A program being loaded from the cell's files, a piece at a time (design
+/// D4 of `add-cell-processes`). It holds its files as they were at the
+/// start: a write to one meanwhile is not seen.
+struct Loading {
+    load: Load,
+    main: HeldFile,
+    interp: Option<HeldFile>,
+}
+
+impl Loading {
+    /// The executable at `path` in `fs` and its interpreter (`PT_INTERP`,
+    /// also from `fs`), with nothing mapped yet.
+    fn new<F: EntryFormat>(
+        fs: &Fs,
+        path: &[u8],
+        machine: Machine,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> Result<Self, ExecError> {
+        let main = fs.held_file(path).map_err(ExecError::File)?;
+        let head = main.page(0);
+        let image = Image::parse_file(head.bytes(), main.size(), machine)?;
+        let mut interp = None;
+        let interp_head;
+        let interp_image = match image.interpreter() {
+            None => None,
+            Some(path) => {
+                let file = fs.held_file(path).map_err(|_| ElfError::BadInterpreter)?;
+                interp_head = file.page(0);
+                let image = Image::parse_file(interp_head.bytes(), file.size(), machine);
+                interp = Some(file);
+                Some(image.map_err(|_| ElfError::BadInterpreter)?)
+            }
+        };
+        let load = Load::new::<F>(&image, interp_image.as_ref(), mem, frames)?;
+        Ok(Self { load, main, interp })
+    }
+
+    /// Maps the next piece ([`Load::step`]) with pages from `pages`.
+    fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+        &mut self,
+        mem: &mut M,
+        tlb: &mut impl Tlb,
+        frames: &mut A,
+        pages: &mut impl FilePages<M, A>,
+    ) -> Result<bool, ElfError> {
+        // Both callbacks reach the page source.
+        let pages = RefCell::new(pages);
+        let (main, interp) = (&self.main, &self.interp);
+        self.load.step::<F, _, _>(
+            mem,
+            tlb,
+            frames,
+            &mut |of_interp, i, mem, frames| {
+                let file = if of_interp { interp.as_ref()? } else { main };
+                pages.borrow_mut().frame(&file.page(i), mem, frames)
+            },
+            &mut |phys| pages.borrow_mut().code(phys),
+        )
     }
 }
 
@@ -47,37 +109,19 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
     envp: &[&[u8]],
     random: [u8; 16],
 ) -> Result<Cell, ExecError> {
-    let (ino, size) = fs.file_at(path).map_err(ExecError::File)?;
-    let head = fs.page(ino, 0).map_err(ExecError::File)?;
-    let main = Image::parse_file(head.bytes(), size, machine)?;
-    let mut interp_ino = ino;
-    let interp_head;
-    let interp = match main.interpreter() {
-        None => None,
-        Some(path) => {
-            let (ino, size) = fs.file_at(path).map_err(|_| ElfError::BadInterpreter)?;
-            interp_ino = ino;
-            interp_head = fs.page(ino, 0).map_err(|_| ElfError::BadInterpreter)?;
-            let image = Image::parse_file(interp_head.bytes(), size, machine);
-            Some(image.map_err(|_| ElfError::BadInterpreter)?)
+    let mut loading = Loading::new::<F>(fs, path, machine, mem, frames)?;
+    loop {
+        match loading.step::<F, _, _>(mem, tlb, frames, pages) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                loading.load.give_up::<F>(mem, frames);
+                return Err(e.into());
+            }
         }
-    };
-    // Both callbacks reach the page source.
-    let pages = RefCell::new(pages);
-    let (pt, layout) = map_program::<F, M, A>(
-        &main,
-        interp.as_ref(),
-        mem,
-        tlb,
-        frames,
-        &mut |interp, i, mem, frames| {
-            let page = fs.page(if interp { interp_ino } else { ino }, i).ok()?;
-            // A new cell is the root of a domain of its own: its identifier.
-            pages.borrow_mut().frame(&page, id, mem, frames)
-        },
-        &mut |phys| pages.borrow_mut().code(phys),
-    )?;
-    Ok(start_at(
+    }
+    let (pt, layout) = loading.load.finish::<F>();
+    Ok(start_at::<F, false>(
         id, &layout, machine, pt, kernel, mem, frames, argv, envp, random,
     )?)
 }
@@ -125,7 +169,7 @@ mod tests {
     }
 
     /// A program and its interpreter start from the cell's files; two
-    /// cells of it share its pages; what cannot start says why and leaves
+    /// cells of it map pages of their own; what cannot start says why and leaves
     /// nothing behind.
     #[test]
     fn programs_start_from_the_cells_files() {
@@ -155,7 +199,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
 
         let a = m.exec(b"/usr/bin/prog").unwrap();
@@ -173,7 +217,7 @@ mod tests {
                 .unwrap()
                 .phys
         };
-        assert_eq!(code(&a), code(&b), "one frame for both cells");
+        assert_ne!(code(&a), code(&b), "each cell counts its own");
         let s = m.exec(b"/usr/bin/static").unwrap();
         assert_eq!((s.regs().pc, s.mmap_next), (0x40_0000, MMAP_BASE));
         assert_eq!(&m.read(&s, 0x40_0000), b"STAT");
@@ -204,6 +248,65 @@ mod tests {
         assert_eq!(m.frames.outstanding(), 0);
     }
 
+    /// A program written over or removed between two pieces of its load, with
+    /// its interpreter, is the one it was when the load began; given up at
+    /// any piece, every frame comes back.
+    #[test]
+    fn a_load_in_pieces_keeps_its_files() {
+        // Its file part and its `.bss` cross into other 2 MiB regions, where
+        // a piece ends.
+        const DATA: u64 = 0x1f_f000;
+        let long = vec![7u8; 0x2234];
+        let old: [(u64, u32, &[u8], u64); 2] = [(0, 5, b"CODE", 4), (DATA, 6, &long, 0x20_3000)];
+        let new: [(u64, u32, &[u8], u64); 1] = [(0, 5, b"EVIL", 4)];
+        for (cut, change) in (0..).flat_map(|n| [(n, true), (n, false)]) {
+            let mut fs = Fs::new();
+            fs.put_file(b"/prog", &elf_with(183, 3, &old, Some(b"/ld")))
+                .unwrap();
+            fs.put_file(b"/ld", &elf_with(183, 3, &old, None)).unwrap();
+            let mut mem = FakePhysicalMemory::new();
+            let mut frames = CountingFrames::new(1024);
+            let mut cache = PageCache::new();
+            let machine = rhizo_cell::elf::Machine::Aarch64;
+            let mut load =
+                Loading::new::<Aarch64>(&fs, b"/prog", machine, &mut mem, &mut frames).unwrap();
+            let mut tlb = RecordingTlb::default();
+            let mut left = true;
+            for _ in 0..cut {
+                left = load
+                    .step::<Aarch64, _, _>(&mut mem, &mut tlb, &mut frames, &mut cache)
+                    .unwrap();
+            }
+            if change {
+                fs.put_file(b"/prog", &elf_with(183, 3, &new, None))
+                    .unwrap();
+                fs.unlink(None, b"/ld", false).unwrap();
+                while load
+                    .step::<Aarch64, _, _>(&mut mem, &mut tlb, &mut frames, &mut cache)
+                    .unwrap()
+                {}
+                let (pt, _) = load.load.finish::<Aarch64>();
+                for base in [PIE_BASE, MMAP_BASE] {
+                    let mut code = [0; 4];
+                    memory::copy_from(&pt, &mem, base, &mut code).unwrap();
+                    assert_eq!(&code, b"CODE", "changed after {cut}");
+                    let mut data = vec![0; long.len() + 1];
+                    memory::copy_from(&pt, &mem, base + DATA, &mut data).unwrap();
+                    assert!(data[..long.len()] == long && data[long.len()] == 0);
+                }
+                space::destroy(pt, &mut mem, &mut frames);
+            } else {
+                load.load.give_up::<Aarch64>(&mut mem, &mut frames);
+            }
+            cache.trim(&mut frames);
+            assert_eq!(frames.outstanding(), 0, "after {cut}");
+            if !left {
+                assert!(cut > 8, "{cut} pieces");
+                break;
+            }
+        }
+    }
+
     /// Memory running out at any step of a start, among them the tables of a
     /// data segment whose file part and `.bss` share the first page of a new
     /// 2 MiB region, and those of the stack, gives back every frame once.
@@ -218,7 +321,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
         let mut limit = 0;
         let cell = loop {
@@ -259,7 +362,7 @@ mod tests {
             fs,
             mem: FakePhysicalMemory::new(),
             frames: CountingFrames::new(1024),
-            cache: PageCache::new(64),
+            cache: PageCache::new(),
         };
         assert_eq!(
             m.exec(b"/prog").unwrap_err(),
@@ -304,7 +407,7 @@ mod tests {
                 fs,
                 mem: FakePhysicalMemory::new(),
                 frames: CountingFrames::new(1 << 16),
-                cache: PageCache::new(64),
+                cache: PageCache::new(),
             };
             m.frames.limit = 256;
             if let Ok(cell) = m.exec(b"/prog") {

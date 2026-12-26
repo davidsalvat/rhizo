@@ -211,6 +211,22 @@ pub fn trim_if_due() {
     ALLOCATOR.heap.with(|heap| heap.trim_if_due());
 }
 
+/// `take`, a 2 MiB page nobody found free, again if the heap gave idle pages
+/// back (`Heap::trim_small`): they lie wherever there was a frame when the
+/// memory was full, and each keeps a 2 MiB block in pieces (change
+/// `trim-heap-for-large-pages`). For callers outside the frame allocator's
+/// lock, which the heap takes under its own.
+#[cfg(feature = "cells")]
+#[cold]
+#[inline(never)]
+pub fn trimmed_for(take: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    ALLOCATOR
+        .heap
+        .with(|heap| heap.trim_small())
+        .then(take)
+        .flatten()
+}
+
 /// Frees the page tables the window of large allocations retired, now that
 /// every CPU can be asked to flush (after a host run).
 #[cfg(feature = "cells")]

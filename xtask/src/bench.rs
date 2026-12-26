@@ -24,7 +24,9 @@ const DETERMINISTIC: [&str; 4] = [
 ];
 
 /// Metrics for which higher is better (every other metric: lower is).
-const HIGHER_IS_BETTER: [&str; 4] = [
+const HIGHER_IS_BETTER: [&str; 6] = [
+    "control.published_down_mib_s",
+    "control.published_up_mib_s",
     "density.cells",
     "density.ops_per_s",
     "density.oom_cells",
@@ -813,6 +815,7 @@ fn measure_cells(
     let run_opts = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -1519,6 +1522,7 @@ fn measure_runtime(
     let run_opts = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -2143,6 +2147,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
     let opts = RunOptions {
         stop_at_ready: true,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel,
         gdb: false,

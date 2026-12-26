@@ -630,7 +630,7 @@ impl Host {
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
-    /// no trace (no [`Finished`]).
+    /// no trace (no [`Finished`]). What its limit set aside stays so.
     pub(super) fn discard(&mut self, live: &Live) {
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
@@ -640,7 +640,7 @@ impl Host {
             space::destroy(
                 PageTable::<Format>::from_root(live.cell.root),
                 &mut DirectMap,
-                &mut KernelFrames,
+                &mut cell_frames(&live.frames),
             )
         });
     }

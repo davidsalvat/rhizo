@@ -199,6 +199,7 @@ pub fn measure(
     let one = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: opts.accel,
         gdb: false,
@@ -293,6 +294,7 @@ fn icount(
     let opts = RunOptions {
         stop_at_ready: false,
         timeout: RUN_TIMEOUT,
+        limit: None,
         echo: false,
         accel: Accel::Icount,
         gdb: false,
@@ -578,6 +580,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
     let opts = RunOptions {
         stop_at_ready: false,
         timeout: std::time::Duration::from_secs(300),
+        limit: None,
         echo: false,
         accel: args.accel,
         gdb: false,

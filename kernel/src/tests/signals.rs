@@ -61,6 +61,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_signals_at_the_memory_limit),
     ktest_case!(a_host_signal_to_a_suspended_cell_waits_for_its_resume),
     ktest_case!(syscall_fuzzer_with_handlers),
+    ktest_case!(a_handler_reads_its_own_frame),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -1609,4 +1610,34 @@ fn a_timer_every_microsecond_holds_no_cpu() {
     host.run(|h| h.finished(id).is_some());
     let (ending, out) = ended(&host, id);
     assert_eq!(ending, Ending::OutOfCpu, "{out}");
+}
+
+/// A handler entered on a stack page the cell shares with a fork, and had
+/// read since, reads the frame the kernel wrote there (spec `multi-core`,
+/// TLB coherence across CPUs): beside a cell that spins, and in a cell
+/// whose other thread runs on, where there are CPUs for both. Several
+/// rounds: which CPU each one comes to is not chosen.
+fn a_handler_reads_its_own_frame() {
+    for args in [&[&b"first-read"[..]][..], &[b"first-read", b"threads"]] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "signals", args);
+        spawn(&mut host, "spin", &[]);
+        // Runs until cell `id` printed `n` more of `c`.
+        let more = |host: &mut Host, id: u32, c: u8, n: usize| {
+            let printed = |o: &[u8]| o.iter().filter(|&&b| b == c).count();
+            let until = host.output(id).map_or(0, printed) + n;
+            host.run(|h| h.output(id).is_none_or(|o| printed(o) >= until));
+            assert!(host.finished(id).is_none(), "{}", ended(host, id).1);
+        };
+        for _ in 0..20 {
+            let copy = host.fork(id, 1).expect("fork")[0];
+            // The second dot follows a read of the whole stack.
+            more(&mut host, id, b'.', 2);
+            // With one CPU, another cell's tables are loaded then.
+            more(&mut host, copy, b'.', 1);
+            assert_eq!(host.signal(id, 10), Posted::Live);
+            more(&mut host, id, b'!', 1);
+            assert!(host.kill(copy));
+        }
+    }
 }

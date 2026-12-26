@@ -197,6 +197,11 @@ pub fn tcp_socket(flags: usize) -> isize {
 
 /// Binds `fd` to 127.0.0.1:`port` (`SO_REUSEADDR` first) and listens.
 pub fn tcp_listen(fd: usize, port: u16) -> isize {
+    tcp_listen_for(fd, port, 16)
+}
+
+/// [`tcp_listen`] with a queue of `backlog`.
+pub fn tcp_listen_for(fd: usize, port: u16, backlog: usize) -> isize {
     let one = 1i32;
     syscall(
         nr::SETSOCKOPT,
@@ -207,7 +212,7 @@ pub fn tcp_listen(fd: usize, port: u16) -> isize {
     if r < 0 {
         return r;
     }
-    syscall(nr::LISTEN, [fd, 16, 0, 0, 0, 0])
+    syscall(nr::LISTEN, [fd, backlog, 0, 0, 0, 0])
 }
 
 /// Connects `fd` to 127.0.0.1:`port`.

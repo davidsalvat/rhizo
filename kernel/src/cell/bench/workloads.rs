@@ -70,7 +70,9 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
     if bytes.is_empty() {
         return None;
     }
-    let files = published(bytes);
+    let mut files = Fs::decode(bytes).expect("xtask packs a valid file system");
+    rhizo_files(&mut files);
+    let pages = publish_files(&mut files);
     let ns = |t0: u64, t1: u64| timer::cycles_to_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
     let mut run = Vec::with_capacity(RUNS);
@@ -105,6 +107,7 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
     drop(host);
+    withdraw_pages(&pages);
     PAGES.with(|pages| pages.trim(&mut ImageFrames));
     Some((robust(&mut run), robust(&mut warm)))
 }

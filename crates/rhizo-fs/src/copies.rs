@@ -308,11 +308,37 @@ impl Tables {
             }) => Some(*i as usize),
             _ => None,
         };
+        self.ask_ends(|listed| listed == fd, |i| pipe == Some(i))
+    }
+
+    /// As [`may_close`](Self::may_close), for all the descriptors that are
+    /// `gone`. A pipe counts whichever of its ends are among them, though
+    /// one that stays open elsewhere does not change.
+    pub(crate) fn may_close_all(&mut self, gone: impl Fn(Fd) -> bool) -> Result<()> {
+        if self.room == u64::MAX || self.objects.is_empty() {
+            return Ok(());
+        }
+        let mut pipes = alloc::vec![false; self.objects.len()];
+        for (fd, slot) in self.fds.iter().enumerate() {
+            if let Some((d, _)) = slot
+                && gone(fd as Fd)
+                && let Some(desc) = &self.descs[*d as usize]
+                && let Target::Pipe(i, _) = desc.target
+            {
+                pipes[i as usize] = true;
+            }
+        }
+        self.ask_ends(gone, |i| pipes[i])
+    }
+
+    /// Asks for the copies of the `epoll` lists that hold a descriptor that
+    /// is `gone`, and of the pipes `ends` says.
+    fn ask_ends(&mut self, gone: impl Fn(Fd) -> bool, ends: impl Fn(usize) -> bool) -> Result<()> {
         let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
             let o = o.as_ref().filter(|o| Arc::strong_count(o) > 1)?;
             let changes = match &**o {
-                io::Object::Epoll(list) => list.iter().any(|e| e.fd == fd),
-                _ => pipe == Some(i),
+                io::Object::Epoll(list) => list.iter().any(|e| gone(e.fd)),
+                _ => ends(i),
             };
             changes.then(|| o.size())
         };
