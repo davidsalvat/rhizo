@@ -540,12 +540,15 @@ fn long_calls_and_the_host_that_waits() {
             ..Spec::default()
         };
         host.place(id, HOST, spec, 0).expect("its CPU");
-        let (mut last, mut request, mut between) = (None, 0, 0);
+        let (mut last, mut answered, mut request, mut between) = (None, 0, 0, 0);
         host.run(|h| {
-            let asked = now_ns();
-            h.pending_pages(id);
-            let now = now_ns();
-            request = request.max(now - asked);
+            let mut now = now_ns();
+            if now - answered >= 1_000_000 {
+                h.pending_pages(id);
+                answered = now_ns();
+                request = request.max(answered - now);
+                now = answered;
+            }
             between = between.max(now - last.replace(now).unwrap_or(now));
             h.finished(id).is_some()
         });
