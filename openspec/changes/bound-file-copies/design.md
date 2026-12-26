@@ -184,10 +184,26 @@ its source has removed them.
 - **Names not counted yet** (`owed`) are kept over a suspend and resume in
   place by `Fs::uncounted` and `Fs::set_uncounted`: a snapshot does not hold
   them.
-- The tree of a live view copies its tables while it holds the volume's
-  spinlock (`Tree::tables`). It says what it needs, the lock is let go, the
-  kernel is asked, and the operation runs again. The copy itself stays under
-  the lock: at most 66 KB of tables, and the directory.
+- **The tree of a live view.** An owner that loses its view keeps the files
+  in a tree of its own, which shares the tables, directories and files of the
+  old one, and so does each copy of it. Reading such a tree copies nothing
+  (`Volume::read`), what it counts for the cell included, which every call
+  looks at. A change says what it needs, the lock is let go, the kernel is
+  asked, and the operation runs again (`Volume::change`): first for the
+  tables, then for the directory or the block list, so a call may ask twice.
+  The copy itself is made under the volume's lock: at most 66 KB of tables,
+  and the directory.
+- **Closing what is open on a shared tree** needs no memory: the descriptor is
+  noted and closed when the tables are copied. So a cell that ends, or an
+  owner that lost its view, copies no tables to close its files.
+- What a tree copies is asked of the kernel and not counted for the cell, as
+  a directory's copy by a source is (the known gap of D2), also for a cell
+  with a memory limit.
+- **Not asked for:** cells whose own files no copy ever shared change a view
+  in memory without asking. If its tree is shared because an owner lost it,
+  the first change copies it: once for each view so lost.
+- **A view taken from a cell** (its grant revoked) changes the cell's own
+  tables, which a copy may share. Task 2.7.
 
 ## D4. Cheaper copies
 

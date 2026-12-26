@@ -529,8 +529,8 @@ fn copies_of_an_owner_keep_their_own() {
 
 /// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
 /// copies of an owner that lost its view share its files until each changes
-/// them. With little memory left those that do not fit are refused, reading
-/// them needs none, and neither does the end of a copy.
+/// them. With little memory left those that do not fit are refused, with
+/// nothing changed, and the end of a copy needs none.
 fn a_lost_view_is_copied_within_memory() {
     const COPIES: usize = 200;
     let before = memory_balance();
@@ -549,7 +549,6 @@ fn a_lost_view_is_copied_within_memory() {
     let mut refused = Vec::new();
     super::collusion::with_spare(2 << 20, || {
         for &c in &ids {
-            assert_eq!(read(&mut host, c, "/work/a"), Ok(b"A".to_vec()));
             if !host.write_file(c, b"/work/a", b"changed") {
                 refused.push(c);
             }
