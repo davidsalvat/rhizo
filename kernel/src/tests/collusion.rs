@@ -5,6 +5,7 @@
 
 use super::*;
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
@@ -18,6 +19,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(colluders_on_loopback),
     ktest_case!(fork_bomb_in_a_subtree),
     ktest_case!(copies_leave_the_reserved_cells),
+    ktest_case!(a_childs_end_frees_nothing_of_its_parents),
+    ktest_case!(a_parents_end_frees_nothing_of_its_own_parents),
+    ktest_case!(no_other_cpu_sees_promised_memory_free),
     ktest_case!(tree_changes_with_no_memory_left),
     ktest_case!(forged_snapshot_authority),
 ];
@@ -269,18 +273,198 @@ fn with_many_names(host: &mut Host) -> u32 {
 /// checks that it left what is set aside alone, but for the kernel's own
 /// small needs.
 pub(super) fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
-    let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
-    memory::RESERVE.hold(held);
-    let r = f();
-    let (free, kept) = memory::with_frames(|m| (m.free_frames() as u64, memory::kept_frames(m)))
-        .expect("memory is set up");
-    memory::RESERVE.release(held);
-    let short = kept.saturating_sub(free) * FRAME_SIZE;
-    assert!(
-        short <= 512 << 10,
-        "{short} bytes of what is set aside taken"
-    );
-    r
+    // Blocks a report holds would come back as `f` asks for more.
+    crate::balloon::paused(|| {
+        let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
+        memory::RESERVE.hold(held);
+        let r = f();
+        let (free, kept) =
+            memory::with_frames(|m| (m.free_frames() as u64, memory::kept_frames(m)))
+                .expect("memory is set up");
+        memory::RESERVE.release(held);
+        let short = kept.saturating_sub(free) * FRAME_SIZE;
+        assert!(
+            short <= 512 << 10,
+            "{short} bytes of what is set aside taken"
+        );
+        r
+    })
+}
+
+/// The most cells without a limit may find free while memory is promised to
+/// others: `was`, and what the kernel itself gives back meanwhile.
+fn only_its_own(was: u64, most: u64, what: &str) {
+    let more = most.saturating_sub(was) * FRAME_SIZE;
+    assert!(more <= MIB, "{what}: {more} promised bytes looked free");
+}
+
+/// Spec `cell-hierarchy`, "What is set aside": a child with a memory limit
+/// ends on another CPU while the host is busy, having used little of its
+/// limit or all of it. Until the host gives its parent the limit back, no
+/// part of it looks free to cells without one; then all of it is the
+/// parent's again.
+fn a_childs_end_frees_nothing_of_its_parents() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    // The one that used it all more often: its frames go back in no time.
+    let (little, all) = (&[&b"wait"[..], b"quit"][..], &[&b"wait"[..]][..]);
+    for args in [little, all, all, all, all, all] {
+        let mut host = Host::new();
+        let parent = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, parent, b"idle\n");
+        assert!(host.set_limits(parent, reserved(32, 4), 4));
+        let aside = memory::RESERVE.frames();
+        let c = spawn(&mut host, "hog", args);
+        host.adopt(c, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let (mut looked, mut was, mut most) = (false, 0, 0);
+        host.run(|h| {
+            // The first call comes before the other CPUs run cells.
+            if !looked && was != 0 {
+                looked = true;
+                assert!(h.write_file(c, b"/go", b""));
+                let end = crate::cell::now_ns() + 20_000_000_000;
+                while !h.end_waits() && crate::cell::now_ns() < end {
+                    most = most.max(memory::free_for_cells());
+                }
+                assert!(h.end_waits(), "it did not end on another CPU");
+                most = most.max(memory::free_for_cells());
+            }
+            if !looked {
+                was = memory::free_for_cells();
+            }
+            looked
+        });
+        only_its_own(was, most, "ended");
+        host.run(|h| h.finished(c).is_some());
+        assert_eq!(memory::RESERVE.frames(), aside, "its parent's again");
+    }
+}
+
+/// The same with three generations: the middle cell and its child end on
+/// other CPUs before the host applies the end of either. Between the two,
+/// nothing promised looks free, and all of it is the oldest's at the end.
+fn a_parents_end_frees_nothing_of_its_own_parents() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    for child_first in [true, false] {
+        let mut host = Host::new();
+        let oldest = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, oldest, b"idle\n");
+        assert!(host.set_limits(oldest, reserved(40, 4), 4));
+        let aside = memory::RESERVE.frames();
+        let parent = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        host.adopt(parent, oldest, child(28, 0, 2), Actor::Host)
+            .expect("placed");
+        let c = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        host.adopt(c, parent, child(12, 0, 0), Actor::Host)
+            .expect("placed");
+        let order = match child_first {
+            true => [c, parent],
+            false => [parent, c],
+        };
+        let (mut calls, mut was, mut most) = (0, 0, 0);
+        host.run(|h| {
+            calls += 1;
+            if calls == 1 {
+                was = memory::free_for_cells();
+                return false; // the other CPUs do not run cells yet
+            }
+            for id in order {
+                assert!(h.write_file(id, b"/go", b""));
+                let end = crate::cell::now_ns() + 20_000_000_000;
+                while !h.end_waits() && crate::cell::now_ns() < end {
+                    core::hint::spin_loop();
+                }
+                assert!(h.end_waits(), "it did not end on another CPU");
+                if id == order[0] {
+                    // The host learns that it ended, and applies it later.
+                    assert!(h.output(id).is_none() && !h.end_waits());
+                }
+            }
+            Host::most_free_between_ends();
+            h.take_finished(); // applies them
+            most = Host::most_free_between_ends();
+            true
+        });
+        only_its_own(was, most, "ended");
+        assert_eq!(host.tree().children(oldest).count(), 0);
+        assert_eq!(memory::RESERVE.frames(), aside, "the oldest's again");
+    }
+}
+
+/// The same while the host ends, suspends and resumes cells with a limit,
+/// or drops their snapshots, looked at from another CPU all the while.
+fn no_other_cpu_sees_promised_memory_free() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    fn look(_: u64) -> u64 {
+        let mut most = memory::free_for_cells();
+        LOOKING.store(true, Ordering::Release);
+        while LOOKING.load(Ordering::Acquire) {
+            most = most.max(memory::free_for_cells());
+        }
+        most
+    }
+    // The most seen free while `f` runs.
+    let seen = |f: &mut dyn FnMut()| {
+        crate::smp::post(1, look, 0);
+        while !LOOKING.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        f();
+        LOOKING.store(false, Ordering::Release);
+        crate::smp::join(1)
+    };
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    until_said(&mut host, parent, b"idle\n");
+    assert!(host.set_limits(parent, reserved(32, 4), 4));
+    let mut root = spawn(&mut host, "idle", &[]);
+    until_said(&mut host, root, b"idle\n");
+    assert!(host.set_limits(root, reserved(16, 16), 4));
+    assert!(host.set_modules(root, super::modules::budget(12)).is_ok());
+    for _ in 0..20 {
+        let aside = memory::RESERVE.frames();
+        let mut c = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, c, b"idle\n");
+        host.adopt(c, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let was = memory::free_for_cells();
+        let mut snapshot = None;
+        let most = seen(&mut || snapshot = host.suspend(c));
+        only_its_own(was, most, "suspended");
+        let most = seen(&mut || {
+            let s = snapshot.take().expect("suspended");
+            c = host.resume(s, Resume::Eager, true, false).expect("room");
+        });
+        only_its_own(was, most, "resumed");
+        snapshot = host.suspend(c);
+        let most = seen(&mut || host.drop_snapshot(snapshot.as_ref().expect("suspended")));
+        only_its_own(was, most, "dropped suspended");
+        drop(snapshot.take());
+
+        c = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, c, b"idle\n");
+        host.adopt(c, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let was = memory::free_for_cells();
+        let most = seen(&mut || assert!(host.kill(c)));
+        only_its_own(was, most, "killed");
+        assert_eq!(memory::RESERVE.frames(), aside, "its parent's again");
+
+        // One whose limit is nearly all for its modules.
+        let was = memory::free_for_cells();
+        let most = seen(&mut || {
+            let s = host.suspend(root).expect("suspended");
+            root = host.resume(s, Resume::Eager, true, false).expect("room");
+        });
+        only_its_own(was, most, "its module budget");
+    }
 }
 
 /// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
@@ -508,12 +692,6 @@ fn copies_leave_the_reserved_cells() {
 /// made. (The kernel checked both on a copy of the whole tree, made
 /// whatever memory it took.)
 fn tree_changes_with_no_memory_left() {
-    // The kernel's tables (grants, sockets, shares) keep the room they
-    // grew to: a first round grows them, the second must give back all.
-    // The first is short of memory too: the heap's large blocks may then
-    // take the heap window for the first time, and freeing them frees the
-    // window's tables its `init` left (two frames), once.
-    changes_with_no_memory_left();
     let before = memory_balance();
     changes_with_no_memory_left();
     assert_eq!(memory_balance(), before, "every frame came back");

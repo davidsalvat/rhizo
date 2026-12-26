@@ -452,8 +452,8 @@ impl Host {
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
     /// stay as they were, the signals held for them now in them. `None` if a
-    /// member's parent is no member (the root's excepted), or without
-    /// memory for those signals.
+    /// member's parent is no member (the root's excepted), or if
+    /// memory cannot hold it.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -473,8 +473,14 @@ impl Host {
                 return None;
             }
         }
+        // Every member's export, and the bundle made of them, without the
+        // messages: each is asked for again when its size is known.
+        let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+        if !cells_may_take(2 * held) {
+            return None;
+        }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
-        self.with_handles(|net, _, grants| {
+        let fits = self.with_handles(|net, _, grants| {
             // Each member's endpoint records, with the endpoint they hold.
             let mut ends: Vec<(usize, usize, u32)> = Vec::new();
             for (k, (id, snapshot)) in members.iter().enumerate() {
@@ -498,6 +504,13 @@ impl Host {
                     channels.push(c);
                 }
             }
+            let both = channels.iter().flat_map(|&c| [2 * c, 2 * c + 1]);
+            let (number, bytes) = both
+                .filter_map(|end| net.channels().queued(end))
+                .fold((0, 0), |sum, q| (sum.0 + q.0, sum.1 + q.1));
+            if !cells_may_take(Handles::messages_room(number, bytes)) {
+                return false;
+            }
             let mut queued: Vec<u32> = Vec::new();
             for &(k, i, end) in &ends {
                 let Some(n) = channels.iter().position(|&c| c == end >> 1) else {
@@ -512,29 +525,30 @@ impl Host {
                     }
                 }
             }
+            true
         });
+        if !fits {
+            return None;
+        }
         let mut out = Vec::with_capacity(members.len());
         for ((k, (_, snapshot)), parent) in members.iter_mut().enumerate().zip(parents) {
             // Links and messages only in the bundle: the snapshot kept for
             // a resume goes back to what it recorded.
             let linked = handles[k].handles.iter().any(|h| h.link.is_some());
             let recorded = linked.then(|| snapshot.handles());
-            if linked {
-                snapshot.set_handles(&handles[k]);
+            if linked && !snapshot.set_handles(&handles[k]) {
+                return None;
             }
-            out.push((
-                parent,
-                snapshot.export(&DirectMap, crate::arch::mem::crc32c),
-            ));
+            let export = cells_may_take(snapshot.held_bytes())
+                .then(|| snapshot.export(&DirectMap, crate::arch::mem::crc32c));
             if let Some(recorded) = recorded {
-                snapshot.set_handles(&recorded);
+                let back = snapshot.set_handles(&recorded);
+                assert!(back, "no longer than with the links: no memory asked for");
             }
+            out.push((parent, export?));
         }
-        Some(bundle::encode(
-            user::MACHINE,
-            &out,
-            crate::arch::mem::crc32c,
-        ))
+        cells_may_take(out.iter().map(|m| m.1.len() as u64).sum())
+            .then(|| bundle::encode(user::MACHINE, &out, crate::arch::mem::crc32c))
     }
 
     /// Loads `bytes`, a bundle (design D13, subtree snapshots): each member
@@ -591,7 +605,8 @@ impl Host {
                 return Err(refused);
             }
         }
-        binds.members = members.iter().map(|m| m.1.tree().pid).collect();
+        binds.bundle = true;
+        let had: Vec<u32> = members.iter().map(|m| m.1.tree().pid).collect();
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
         let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
             for (_, _, live) in lives.into_iter().rev() {
@@ -631,6 +646,9 @@ impl Host {
         for (_, _, live) in lives {
             self.admit(|s| file(s, None, live));
         }
+        // Their signals name each other by the numbers they had until each
+        // has its own here (none runs before: the assertion above).
+        self.bundling = true;
         for (k, (parent, spec)) in placed.into_iter().enumerate() {
             let Some(p) = parent else { continue };
             let under = ids[p as usize];
@@ -655,12 +673,24 @@ impl Host {
                 ..spec
             };
             if self.place_used(ids[k], under, at, 0).is_err() {
+                self.bundling = false;
                 // Members not yet placed are roots of their own: each ends.
                 for &id in ids.iter().rev() {
                     self.kill_tree(id, Actor::Host).ok();
                 }
                 return Err(refused);
             }
+        }
+        self.bundling = false;
+        let number = |id: &u32| self.tree.get().get(*id).map_or(0, |n| n.pid());
+        let numbers: Vec<(u32, u32)> = had.into_iter().zip(ids.iter().map(number)).collect();
+        for &id in &ids {
+            let found = self.with_live(id, |live| {
+                if let Some(s) = live.cell.signals.as_deref_mut() {
+                    signals::moved(s, &numbers);
+                }
+            });
+            assert!(found.is_some(), "a member just placed is live");
         }
         Ok(ids)
     }

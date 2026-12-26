@@ -43,7 +43,8 @@ fn pan_is_on() {
 }
 
 /// Spec `isolation`, "CPU state is the kernel's own": on every CPU
-/// `SCTLR_EL1` holds the bits the kernel sets and no other.
+/// `SCTLR_EL1` holds the bits the kernel sets and no other, and so does
+/// `MDSCR_EL1`: no step nor breakpoint is on.
 fn every_cpu_runs_on_the_kernel_s_state() {
     assert_eq!(sctlr(0), sctlr_wanted(), "CPU 0");
     for cpu in 1..crate::smp::count() {
@@ -54,8 +55,13 @@ fn every_cpu_runs_on_the_kernel_s_state() {
 
 fn sctlr(_: u64) -> u64 {
     let v: u64;
-    // SAFETY: reading SCTLR_EL1 has no side effects.
-    unsafe { core::arch::asm!("mrs {}, sctlr_el1", out(reg) v, options(nomem, nostack)) };
+    let mdscr: u64;
+    // SAFETY: reading SCTLR_EL1 and MDSCR_EL1 has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {}, sctlr_el1", "mrs {}, mdscr_el1", out(reg) v,
+                         out(reg) mdscr, options(nomem, nostack));
+    }
+    assert_eq!(mdscr, 1 << 12, "MDSCR_EL1: TDCC alone");
     v
 }
 

@@ -44,6 +44,8 @@
 //!   prints `served`;
 //! - `send LABEL`: opens a channel to its handle `LABEL`, sends `hi`,
 //!   prints `sent`, waits, then prints `got M` of the message it reads;
+//! - `fill LABEL`: opens a channel to its handle `LABEL`, sends as many
+//!   messages and bytes as it holds, prints `sent` and waits;
 //! - `answer`: accepts a channel on its inbox, prints `accepted`, waits,
 //!   prints `got M` of the message it reads and answers `back`.
 //!
@@ -88,13 +90,13 @@
 //! - `hold CARRY`: takes a handle on `chan/CARRY` and prints `took K`,
 //!   waits, then prints `held read R write R` on it, then `later K read
 //!   R` for the next message's handle (`later 0` if it has none);
-//! - `fill LABEL N`: opens `N` channels to its handle `LABEL`, prints
+//! - `full LABEL N`: opens `N` channels to its handle `LABEL`, prints
 //!   `made N`, waits, sends 64 KiB messages on each until refused, prints
 //!   `full E` (the last refusal but "queue full", 0 for none) and sleeps;
 //! - `leaves LABEL CARRY N`: opens `N` channels to its handle `LABEL`, sends
 //!   its end of each on `chan/CARRY`, then ends;
 //! - `fills CARRY N`: accepts `N` channels on its inbox and takes the other
-//!   end of each on `chan/CARRY`, then does as `fill` with all it has;
+//!   end of each on `chan/CARRY`, then does as `full` with all it has;
 //! - `after LABEL`: waits, then prints `after read R write R` on
 //!   `chan/LABEL` (a read that would wait is `-11`).
 //!
@@ -409,7 +411,7 @@ fn accept2() {
     print(b"sent\n");
 }
 
-fn fill(label: &[u8], n: usize) {
+fn full(label: &[u8], n: usize) {
     let mut fds = [0usize; 64];
     for fd in &mut fds[..n] {
         let s = connect(label);
@@ -518,6 +520,16 @@ fn send(label: &[u8]) {
     wait();
     let mut buf = [0u8; 64];
     show(ch as usize, b"got ", &mut buf);
+}
+
+fn fill(label: &[u8]) {
+    let ch = connect(label);
+    check(ch >= 0, "connect");
+    for _ in 0..64 {
+        check(write(ch as usize, &[7; 4096]) == 4096, "send");
+    }
+    print(b"sent\n");
+    wait();
 }
 
 fn answer() {
@@ -983,7 +995,7 @@ fn run(at: usize) -> i32 {
             wait();
             client(label)
         }
-        Some(b"fill") => fill(label, number(arg(at + 2).unwrap_or(b"")) as usize),
+        Some(b"full") => full(label, number(arg(at + 2).unwrap_or(b"")) as usize),
         Some(b"leaves") => leaves(
             label,
             arg(at + 2).unwrap_or(b""),
@@ -1002,6 +1014,7 @@ fn run(at: usize) -> i32 {
             wait();
         }
         Some(b"send") => send(label),
+        Some(b"fill") => fill(label),
         Some(b"answer") => answer(),
         Some(b"talk") => talk(label),
         Some(b"reply") => reply(label),

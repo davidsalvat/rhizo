@@ -111,6 +111,44 @@ fn bytes_go_both_ways_once_connected() {
     assert!(drain(&mut s, PAYLOAD_MAX).is_empty());
 }
 
+/// Bytes of one kind among others in the queue: each run counts until its
+/// last byte left, sent or lost with its connection.
+#[test]
+fn bytes_of_one_kind_wait_until_they_left() {
+    let (mut s, mut ahead) = (connected(), Ahead::default());
+    let mut payload = Vec::new();
+    let mut write = |s: &mut Stream, n: usize, counts: bool| {
+        assert!(s.write(&vec![1; n]));
+        if counts {
+            ahead.add(n, s.end());
+        }
+        ahead.waiting(s.left())
+    };
+    assert_eq!(write(&mut s, 5000, false), 0);
+    assert_eq!(write(&mut s, 6000, true), 6000);
+    assert_eq!(write(&mut s, 300, false), 6000);
+    assert_eq!(write(&mut s, 5000, true), 11_000);
+    for (sent, waiting) in [
+        (5000, 11_000),
+        (5999, 11_000),
+        (1, 5000),
+        (300, 5000),
+        (4999, 5000),
+        (1, 0),
+    ] {
+        let mut left = sent;
+        while left > 0 {
+            let h = s.next_packet(left.min(PAYLOAD_MAX), &mut payload);
+            left -= h.expect("bytes to send").len as usize;
+        }
+        assert_eq!(ahead.waiting(s.left()), waiting, "after {sent} more");
+    }
+    assert!(s.write(&[1; 9000]));
+    ahead.add(9000, s.end());
+    s.take(&from_host(op::RST, 0), &[]);
+    assert_eq!(ahead.waiting(s.left()), 0, "the connection is gone");
+}
+
 #[test]
 fn a_second_connection_and_strangers_get_resets() {
     let mut s = connected();

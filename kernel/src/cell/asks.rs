@@ -109,7 +109,7 @@ pub(super) fn cap_errno(e: CapError) -> u16 {
         CapError::Cycle | CapError::Invalid => EINVAL,
         CapError::NoMemory | CapError::NoNumber => ENOMEM,
         CapError::TooManyHandles => EMFILE,
-        CapError::Full => EAGAIN,
+        CapError::Full | CapError::Closing => EAGAIN,
         CapError::Pipe => EPIPE,
         CapError::TooBig => EMSGSIZE,
         CapError::TooManyRefs => ETOOMANYREFS,

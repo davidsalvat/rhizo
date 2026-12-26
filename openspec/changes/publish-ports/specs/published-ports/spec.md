@@ -17,6 +17,38 @@ address, and `rhizo ps` SHALL show the ports of each cell.
 - **WHEN** a client connects to a published port and no program of the cell listens on its port
 - **THEN** the client's connection is closed with nothing received, and a later one is served once a program listens
 
+### Requirement: Clients a listener has no room for yet
+When as many connections wait on the cell's port as its listener lets, the
+server SHALL hold the client and ask again, for at most a second, and then
+close it with nothing received. A held client SHALL count among the
+connections of its cell and of the VM, and nothing SHALL be read from it.
+While nobody listens a client SHALL be closed at once.
+
+#### Scenario: More clients at once than wait
+- **WHEN** 20 clients connect at once to a published port whose listener lets 5 wait, and the cell goes on accepting
+- **THEN** all 20 are served
+
+#### Scenario: A queue that stays full
+- **WHEN** a client connects while the queue is full and the cell accepts nobody
+- **THEN** the client's connection is closed with nothing received after about a second, and counted as open until then
+
+#### Scenario: A held client that sent all it had
+- **WHEN** a client sends its request, closes its sending side and is held, and the cell then accepts it
+- **THEN** the cell gets the whole request and the client the whole answer
+
+#### Scenario: Suspended meanwhile
+- **WHEN** the cell is suspended, ends or stops listening while a client is held
+- **THEN** the client's connection is closed when the server asks next, and the cell stays suspended
+
+### Requirement: A full queue has its error code
+The kernel SHALL refuse a `connect` to a listener whose queue is full with
+the error code `full` (15), and one to a port nobody listens on with `failed`
+(10). A refusal with a code the reader does not know SHALL be malformed.
+
+#### Scenario: Full or nobody
+- **WHEN** the host asks for connections to a listener whose queue is full, and to a port nobody listens on
+- **THEN** the refusals have the codes `full` and `failed`, and neither leaves a socket in the cell
+
 ### Requirement: The port is taken first
 The port SHALL be listened on before the cell is made. If it cannot be, the
 command SHALL fail with the reason and no cell SHALL be made. A port whose
@@ -69,7 +101,9 @@ a scope, publish SHALL be refused.
 
 ### Requirement: Connections never mix
 The number of a published connection SHALL not be given to anything else
-while it is open, and a frame for a number that is not open SHALL be ignored.
+while it is open. The kernel SHALL refuse a second connection under a number
+in use, and SHALL ignore, without an answer, a frame for a number that is not
+open.
 
 #### Scenario: The numbers wrap
 - **WHEN** the relay's request numbers wrap while a published connection is open
@@ -79,11 +113,17 @@ while it is open, and a frame for a number that is not open SHALL be ignored.
 - **WHEN** the server sends bytes for a connection the cell has just closed
 - **THEN** no cell and no other connection reads them
 
+#### Scenario: A repeated number
+- **WHEN** the server asks for a connection under the number of an open one, to the same cell or another
+- **THEN** the kernel refuses it, and the open one goes on and loses no byte
+
 ### Requirement: Bounded connections
 A published connection SHALL hold at most 272 KiB of the server and, for its
 end in the kernel, one socket's memory, counted in the cell from its opening
 to its close. A cell without room for it SHALL refuse it. At most 64 SHALL be
-open per cell and 256 per VM; one more SHALL be closed at once.
+open per cell and 256 per VM, those the cell closed and its client did not
+among them; one more SHALL be closed at once. Bytes for which the kernel has
+no memory SHALL wait without keeping cells from running.
 
 #### Scenario: A client that reads nothing
 - **WHEN** a client requests 64 MiB from a cell and reads nothing, while another client of the same cell requests a page
@@ -93,14 +133,61 @@ open per cell and 256 per VM; one more SHALL be closed at once.
 - **WHEN** 64 connections of a cell are open and a client makes another
 - **THEN** that one is closed, the 64 go on, and another cell's port still takes connections
 
+#### Scenario: A server that closes first
+- **WHEN** a cell closes 64 connections whose clients keep their side open, and a client makes another
+- **THEN** that one is refused, and another cell's port still takes connections
+
 ### Requirement: Equal parts by cell
 Bytes of published connections SHALL enter the queue to the host only under
 the limit for cells' output, in equal parts by cell however many connections
-it has, the connections of a cell taking turns.
+it has, the connections of a cell taking turns. At most 256 KiB of them
+SHALL wait in that queue.
 
 #### Scenario: Sixty-four loud connections
 - **WHEN** a cell sends without pause on 64 connections whose clients read, a second cell on one, and a third, watched, prints one line
 - **THEN** `rhizo ps` is answered, the line arrives, audit records arrive, and the second cell gets at least a third of the bytes the first gets
+
+### Requirement: Cells run while bytes move
+Moving cells' output and the bytes of their connections, to the host and from
+it together, SHALL take at most a sixth of the boot CPU's time while a cell
+is ready there, however short the cells' slices, and at most 2 ms and one
+piece each way at a time. A cell whose wait ended SHALL count as ready at
+once, also when moving bytes ended it. While none is ready, bytes SHALL move
+without that limit, and what moved then SHALL hold nothing back later.
+
+#### Scenario: A cell that sends without end
+- **WHEN** a cell sends on a connection without pause to a client that takes everything at once, and another cell computes
+- **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
+
+#### Scenario: Sixty-four uploads
+- **WHEN** clients send without pause on 64 connections to a cell that reads it all, and another cell computes
+- **THEN** both cells and the uploads go on, and the one that computes has at least half of the CPU it has alone
+
+#### Scenario: An upload before a cell computes
+- **WHEN** a client sends for a second while no cell has other work, and then a cell computes
+- **THEN** the upload goes on beside it
+
+#### Scenario: A cell that waited for room
+- **WHEN** a pass takes bytes of a cell that slept because its connection was full, and other cells have more to send
+- **THEN** that cell runs before more bytes move, unless cells had their time already
+
+#### Scenario: No cell is ready
+- **WHEN** bytes moved, and every cell waits for something or has another CPU
+- **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
+
+### Requirement: Requests go on while bytes wait
+Requests from the host SHALL be answered between slices of the cells while
+bytes wait, but for those behind such bytes. The server SHALL let one
+connection at a time send to the kernel, so that a request waits behind one
+and not behind all.
+
+#### Scenario: A request before the bytes
+- **WHEN** cells are to run before more bytes move, and the host sends a request, bytes and another request
+- **THEN** the first is answered at once, and the other after the bytes
+
+#### Scenario: A request behind uploads
+- **WHEN** 32 connections have bytes to send, the way to the kernel is busy, and a client asks for the list of cells
+- **THEN** the request is sent before most of those bytes
 
 ### Requirement: Ports across suspend and copies
 Suspending a cell SHALL keep its port taken and its open connections, and

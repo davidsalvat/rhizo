@@ -122,6 +122,14 @@ pub mod window {
         unmap(ptr.as_ptr() as u64, count);
     }
 
+    /// Page tables the window has, neither free nor pages of the heap: two
+    /// from [`init`] go once it is first used and freed (tests).
+    #[cfg(feature = "ktest")]
+    pub fn tables() -> usize {
+        let slot = (BASE >> 39) % 512;
+        memory::kernel_tables().tables_below(&DirectMap, slot..slot + 1)
+    }
+
     /// Tables taken out of the window, not yet freed: a list linked through
     /// their first entry (a frame address: never a valid entry), 0 at its
     /// end. Changed under the heap's lock.
@@ -201,6 +209,22 @@ pub fn contention() -> rhizo_core::sync::Contention {
 #[cfg(feature = "cells")]
 pub fn trim_if_due() {
     ALLOCATOR.heap.with(|heap| heap.trim_if_due());
+}
+
+/// `take`, a 2 MiB page nobody found free, again if the heap gave idle pages
+/// back (`Heap::trim_small`): they lie wherever there was a frame when the
+/// memory was full, and each keeps a 2 MiB block in pieces (change
+/// `trim-heap-for-large-pages`). For callers outside the frame allocator's
+/// lock, which the heap takes under its own.
+#[cfg(feature = "cells")]
+#[cold]
+#[inline(never)]
+pub fn trimmed_for(take: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    ALLOCATOR
+        .heap
+        .with(|heap| heap.trim_small())
+        .then(take)
+        .flatten()
 }
 
 /// Frees the page tables the window of large allocations retired, now that

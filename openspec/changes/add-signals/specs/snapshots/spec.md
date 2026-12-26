@@ -45,13 +45,18 @@ signal state SHALL count in its memory whatever its limit.
 - **THEN** its memory counts the same after each
 
 ### Requirement: Senders of signals in another domain
-A cell that comes back in another domain than it was suspended in SHALL
-keep the numbers of its signals' senders only for itself and for the
-members of the bundle it is loaded from; any other SHALL read as 0.
+In the pending signals of a cell that comes to another domain, live,
+resumed or loaded, a sender that is the cell itself or a member of the
+bundle it is loaded from SHALL have the number that cell has there; any
+other SHALL read as 0.
 
 #### Scenario: A sender's number in another domain
-- **WHEN** a cell with a pending signal from its parent is loaded from a file alone, or moved to another domain while suspended and resumed
-- **THEN** its handler sees `si_pid` 0; resumed in place, or loaded in a bundle with its parent, it sees the parent's number
+- **WHEN** a cell with a pending signal from its parent is loaded from a file alone, or moved to another domain, live or suspended
+- **THEN** its handler sees `si_pid` 0; resumed in place, or loaded in a bundle with its parent, it sees the number the parent has now
+
+#### Scenario: An old number that is a child's now
+- **WHEN** cell 2 of a domain, with pending signals it sent itself, is loaded from a file alone or made a root, and its first child there gets the number 2
+- **THEN** its handler sees its own new number, not 2
 
 ### Requirement: Signal state from a file is checked
 Decoding a snapshot SHALL refuse handlers and alternate stacks outside

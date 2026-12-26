@@ -14,10 +14,11 @@ const OPTIONAL: [&str; 7] = [
 /// kernel too): elsewhere they read as not built, and take no memory from
 /// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
 /// benchmark needs most of it). The C cells here are those no benchmark
-/// runs.
-const TEST_ONLY: [&str; 19] = [
+/// runs, but for `signals`.
+const TEST_ONLY: [&str; 20] = [
     "cpuview",
     "distro-files",
+    "exec",
     "exec_wc",
     "faults",
     "libc_alloc",
@@ -102,6 +103,7 @@ fn embed_cells() {
     // The static chat agent (800 KiB) only in the control kernel, which
     // `rhizo chat` starts it in (change `add-cell-modules`).
     let control = std::env::var_os("CARGO_FEATURE_CONTROL").is_some();
+    let bench = std::env::var_os("CARGO_FEATURE_BENCH_CELL").is_some();
     // Node.js (over 100 MiB) only in the kernels built to run it, whose VMs
     // get the memory it needs (change `add-node-workload`).
     let node = std::env::var_os("CARGO_FEATURE_NODE").is_some();
@@ -110,11 +112,13 @@ fn embed_cells() {
     for name in &names {
         let data = match &from {
             // `peers` also in the control kernel, whose `control` step
-            // signals it from the host (task 3.2 of `add-signals`).
+            // signals it from the host (task 3.2 of `add-signals`), and
+            // `signals` in the benchmarks (task 5.1).
             Some(_)
                 if TEST_ONLY.contains(&name.as_str())
                     && !ktest
-                    && !(control && name == "peers") =>
+                    && !(control && name == "peers")
+                    && !(bench && name == "signals") =>
             {
                 Vec::new()
             }

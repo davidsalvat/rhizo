@@ -1,11 +1,12 @@
 //! What decoding a cell's files takes in memory, measured, against what
 //! [`Fs::decode_room`] says: the kernel refuses a file by that number, and
-//! an allocation it has no room for ends it.
+//! an allocation it has no room for ends it. And what a copy of a directory
+//! takes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rhizo_fs::{BLOCK, DATA_MAX, EpollOp, FD_MAX, Fs, OpenFlags};
+use rhizo_fs::{BLOCK, DATA_MAX, EpollOp, FD_MAX, Fs, INODES_MAX, OpenFlags};
 
 /// Counts the bytes this thread holds, and the most it held.
 struct Counting;
@@ -118,6 +119,26 @@ fn names_are_counted() {
         .chain(dir(n - 1, &[]))
         .collect();
     assert!(fits("directories", &table(1 + n, &deep)));
+}
+
+/// A copy of a cell that removes one of the most and longest names there
+/// are takes memory for the entries, not for the names it shares.
+#[test]
+fn a_copied_directory_shares_its_names() {
+    let mut fs = Fs::new();
+    let name = |i: usize| format!("/{i:0>255}").into_bytes();
+    for i in 1..INODES_MAX {
+        fs.put_file(&name(i), b"").unwrap();
+    }
+    let mut copy = fs.clone();
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    copy.own();
+    copy.grant();
+    copy.unlink(None, &name(1), false).unwrap();
+    copy.end_grant();
+    let took = HELD.get().1 - start;
+    assert!(took < 256 << 10, "{took} bytes");
 }
 
 /// Files' blocks and holes.

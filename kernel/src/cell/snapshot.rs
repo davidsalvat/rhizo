@@ -152,7 +152,6 @@ impl Host {
         if files.shares_with(&no_files()) {
             snapshot.mark_plain_files();
         }
-        // What its limit leaves stays set aside for it (design D4).
         let (used, limit) = (live.frames.used(), live.frames.limit());
         self.suspended.push(Suspended {
             id,
@@ -163,12 +162,12 @@ impl Host {
             sockets: live.fs.sockets_held(),
             resized: false,
         });
-        self.end(live, Ending::Suspended);
+        // What its limit leaves stays set aside for it (design D4).
         if limit < Quota::NONE.frames() {
-            let meter = Meter::new(used, limit);
-            memory::RESERVE.add(meter.move_budget(self.module_frames(id)));
+            let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
             self.held_aside.push((id, meter));
         }
+        self.end(live, Ending::Suspended);
         Some(snapshot)
     }
 
@@ -360,12 +359,12 @@ impl Host {
                 space::destroy(pt, &mut DirectMap, &mut KernelFrames);
                 return Err(lazy.into_snapshot());
             }
-            if let Some(state) = &mut signals {
-                let own = lazy.snapshot().tree().pid;
-                let members = binds.as_deref().map_or(&[][..], |b| &b.members);
-                state
-                    .signals
-                    .forget_senders(|pid| pid == own || members.contains(&pid));
+            // A bundle's members get theirs once each has its number.
+            if let Some(state) = &mut signals
+                && !binds.as_deref().is_some_and(|b| b.bundle)
+            {
+                let own = (lazy.snapshot().tree().pid, cell.pid);
+                signals::moved(&mut state.signals, &[own]);
             }
         }
         let mut heap = 0;
@@ -376,9 +375,6 @@ impl Host {
                 "another's record"
             );
             heap = held.map_or(0, |s| s.heap);
-            if !self.held_aside.is_empty() {
-                self.drop_aside(origin);
-            }
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
@@ -414,9 +410,10 @@ impl Host {
             let _ = lazy.finish(&pt, &meter);
             used = meter.used();
         }
+        let memory = core::mem::replace(&mut cell.quota.memory, u64::MAX);
         let mut live = self.new_live(cell, capture, echo, fs, used);
-        if live.frames.limit() < Quota::NONE.frames() {
-            memory::RESERVE.add(live.frames.move_budget(self.module_frames(id)));
+        if memory != u64::MAX || !self.held_aside.is_empty() {
+            self.limit_resumed(&mut live, memory, origin);
         }
         if heap != 0 {
             live.frames.bring(heap);
@@ -604,8 +601,21 @@ impl Host {
         })
     }
 
+    /// Gives `live`, just resumed, its memory limit `memory` and its module
+    /// budget, out of what was set aside for it as suspended cell `origin`,
+    /// if it was one, in one change.
+    #[cold]
+    #[inline(never)]
+    fn limit_resumed(&mut self, live: &mut Live, memory: u64, origin: u32) {
+        live.cell.quota.memory = memory;
+        let more = live.frames.move_limit(live.cell.quota.frames())
+            + live.frames.move_budget(self.module_frames(live.cell.id));
+        let aside = self.take_aside(origin).map_or(0, |m| m.end());
+        memory::RESERVE.add(more - aside as i64);
+    }
+
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
-    /// no trace (no [`Finished`]).
+    /// no trace (no [`Finished`]). What its limit set aside stays so.
     pub(super) fn discard(&mut self, live: &Live) {
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
@@ -615,7 +625,7 @@ impl Host {
             space::destroy(
                 PageTable::<Format>::from_root(live.cell.root),
                 &mut DirectMap,
-                &mut KernelFrames,
+                &mut cell_frames(&live.frames),
             )
         });
     }
@@ -649,9 +659,8 @@ impl Host {
         cell.generation += 1;
         let fs = fork_cell_files(fs, &mut cell);
         let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
-        if live.cell.signals.is_some() && !signals::copied(&mut live) {
-            self.discard(&live);
-            return None;
+        if live.cell.signals.is_some() {
+            signals::copied(&mut live);
         }
         live.shares = true;
         // One check for a cell without ranges, as most: `live` has none yet.
@@ -805,7 +814,11 @@ impl Host {
         let Some(used) = self.remove_template(id) else {
             return false;
         };
-        self.ends.push((id, used));
+        self.ends.push(End {
+            id,
+            cpu_ns: used,
+            aside: 0, // for a template nothing is
+        });
         self.settle();
         true
     }
@@ -1034,6 +1047,6 @@ pub(super) fn may_copy(cell: &Cell) -> bool {
 #[inline(never)]
 fn room_for_threads(threads: usize) -> bool {
     let table = (threads * core::mem::size_of::<rhizo_cell::threads::Thread>()) as u64;
-    // Its signal entries, and room to mark each (`signals::copied`).
-    cells_may_take(table + 2 * rhizo_cell::signals::Signals::marks_room(threads))
+    // And their signal entries.
+    cells_may_take(table + threads as u64 * rhizo_cell::signals::Signals::THREAD_BYTES)
 }

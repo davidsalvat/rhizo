@@ -308,11 +308,37 @@ impl Tables {
             }) => Some(*i as usize),
             _ => None,
         };
+        self.ask_ends(|listed| listed == fd, |i| pipe == Some(i))
+    }
+
+    /// As [`may_close`](Self::may_close), for all the descriptors that are
+    /// `gone`. A pipe counts whichever of its ends are among them, though
+    /// one that stays open elsewhere does not change.
+    pub(crate) fn may_close_all(&mut self, gone: impl Fn(Fd) -> bool) -> Result<()> {
+        if self.room == u64::MAX || self.objects.is_empty() {
+            return Ok(());
+        }
+        let mut pipes = alloc::vec![false; self.objects.len()];
+        for (fd, slot) in self.fds.iter().enumerate() {
+            if let Some((d, _)) = slot
+                && gone(fd as Fd)
+                && let Some(desc) = &self.descs[*d as usize]
+                && let Target::Pipe(i, _) = desc.target
+            {
+                pipes[i as usize] = true;
+            }
+        }
+        self.ask_ends(gone, |i| pipes[i])
+    }
+
+    /// Asks for the copies of the `epoll` lists that hold a descriptor that
+    /// is `gone`, and of the pipes `ends` says.
+    fn ask_ends(&mut self, gone: impl Fn(Fd) -> bool, ends: impl Fn(usize) -> bool) -> Result<()> {
         let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
             let o = o.as_ref().filter(|o| Arc::strong_count(o) > 1)?;
             let changes = match &**o {
-                io::Object::Epoll(list) => list.iter().any(|e| e.fd == fd),
-                _ => pipe == Some(i),
+                io::Object::Epoll(list) => list.iter().any(|e| gone(e.fd)),
+                _ => ends(i),
             };
             changes.then(|| o.size())
         };
@@ -338,7 +364,7 @@ impl Tables {
         }
     }
 
-    fn record(&self, ino: Ino) -> &Arc<Inode> {
+    pub(crate) fn record(&self, ino: Ino) -> &Arc<Inode> {
         self.inodes[ino as usize]
             .as_ref()
             .expect("inode numbers in use are valid")
@@ -387,8 +413,11 @@ impl Tables {
             + size_of_val(&self.inodes[..])
             + size_of_val(&self.descs[..])
             + size_of_val(&self.fds[..])
-            + (self.free.as_ref())
-                .map_or(0, |f| size_of_val(&f.fds[..]) + size_of_val(&f.descs[..]))
+            + self.opened.as_ref().map_or(0, |o| {
+                size_of_val(&o.free_fds[..])
+                    + size_of_val(&o.free_descs[..])
+                    + size_of_val(&o.on[..])
+            })
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
             + self.views().map_or(0, view::Views::size)
