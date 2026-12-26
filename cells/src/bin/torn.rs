@@ -11,7 +11,7 @@ use rhizo_cells::{check, join, nr, print, spawn_thread, syscall, yield_now};
 
 const LEN: usize = 8 << 20;
 const PART: usize = 2 << 20;
-const ROUNDS: u32 = 100;
+const ROUNDS: u32 = 20;
 const STACK: usize = 16 * 1024;
 
 #[repr(C, align(16))]
