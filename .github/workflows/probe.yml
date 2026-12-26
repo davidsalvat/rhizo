@@ -24,10 +24,15 @@ jobs:
           cargo build -p rhizo-cli
           rhizo=$PWD/target/debug/rhizo
           $rhizo up
-          get() { for i in 1 2 3 4 5 6; do curl -sS -m 5 http://127.0.0.2:$1 -o page -w 'README %{http_code} %{size_download}\n' && break; sleep 1; done; head -5 page; }
-          t() { echo "PROBE-RUN $*"; timeout 20 $rhizo run python --publish "$@" 2>&1 | sed 's/^/PROBE-OUT /' & sleep 6; get ${1%%:*}; wait; }
-          t 8081:8000 -- -m http.server 8000
-          t 8082:8000 -- -m http.server 8000 --bind 127.0.0.1
-          t 8083:8000 -- -c 'from http.server import *; HTTPServer(("127.0.0.1", 8000), SimpleHTTPRequestHandler).serve_forever()'
-          t 8084:8000 -- -c 'from socketserver import *; TCPServer(("127.0.0.1", 8000), BaseRequestHandler).serve_forever()'
-          $rhizo ps; $rhizo down
+          python3 - <<'X'
+          import re
+          t = open('README.md').read()
+          c = [b for b in re.findall(r'```bash\n(.*?)```', t, re.S) if '--publish' in b]
+          assert len(c) == 1
+          open('cmd.sh', 'w').write('rhizo() { %s/target/debug/rhizo "$@"; }\n' % __import__('os').getcwd() + c[0])
+          X
+          bash cmd.sh
+          for i in 1 2 3; do sleep 2; curl -sS -m 5 http://127.0.0.2:8080 -w 'README %{http_code} %{size_download}\n'; done
+          curl -sS -m 5 http://127.0.0.1:8080 -w 'README-1 %{http_code}\n'
+          $rhizo ps | sed 's/^/PROBE-OUT /'; $rhizo kill 1; sleep 1
+          curl -sS -m 5 http://127.0.0.2:8080 -w 'README-KILLED %{http_code}\n'; $rhizo down
