@@ -4,8 +4,8 @@
 //! it before the cell's code runs again.
 
 use crate::{
-    Arch, Context, EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, Outcome, Services,
-    put,
+    Arch, Context, EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, Kernel, Outcome,
+    Services, Sockets, put,
 };
 use frame::{BadFrame, Delivery, UserMemory};
 use rhizo_cap::{Object, Rights};
@@ -48,7 +48,7 @@ const SIGSET: u64 = 8;
 
 /// The cell's signal record, made if it has none; counted against its
 /// memory (design D2). `Err(-ENOMEM)` when the memory is not there.
-fn record<'s, F, M, T, A: Frames, S: Services>(
+fn record<'s, F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     signals: &'s mut Option<alloc::boxed::Box<Signals>>,
     cx: &mut Context<'_, F, M, T, A, S>,
 ) -> Result<&'s mut Signals, i64> {
@@ -63,7 +63,7 @@ fn record<'s, F, M, T, A: Frames, S: Services>(
 
 /// Thread `tid`'s entry in the cell's record, made (and counted) if it has
 /// none.
-fn entry<'s, F, M, T, A: Frames, S: Services>(
+fn entry<'s, F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     signals: &'s mut Option<alloc::boxed::Box<Signals>>,
     cx: &mut Context<'_, F, M, T, A, S>,
     tid: u32,
@@ -101,7 +101,7 @@ fn done(cell: &mut Cell, result: i64) -> Outcome {
     }
 }
 
-fn read_u64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn read_u64<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<u64, i64> {
@@ -111,7 +111,7 @@ fn read_u64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 }
 
 /// `rt_sigaction(sig, act, oldact, sigsetsize)`.
-pub(crate) fn rt_sigaction<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn rt_sigaction<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     x86_64: bool,
@@ -193,7 +193,13 @@ pub(crate) fn rt_sigaction<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
 }
 
 /// `rt_sigprocmask(how, set, oldset, sigsetsize)` on the calling thread.
-pub(crate) fn rt_sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn rt_sigprocmask<
+    F: EntryFormat,
+    M: PhysicalMemory,
+    T,
+    A: Frames,
+    S: Kernel<F, M, A>,
+>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -202,7 +208,7 @@ pub(crate) fn rt_sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S:
     done(cell, result)
 }
 
-fn sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -250,7 +256,7 @@ fn sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 
 /// `rt_sigpending(set, sigsetsize)`: what is pending for the calling
 /// thread and blocked by it.
-pub(crate) fn rt_sigpending<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn rt_sigpending<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     set: u64,
@@ -269,7 +275,7 @@ pub(crate) fn rt_sigpending<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// `sigaltstack(ss, old_ss)` of the calling thread (`stack_t`: `ss_sp`,
 /// `ss_flags`, `ss_size`, 24 bytes).
-pub(crate) fn sigaltstack<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn sigaltstack<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     x86_64: bool,
@@ -343,7 +349,7 @@ fn from(cell: &Cell, code: i32) -> Info {
 /// Makes `sig` pending on `cell` (`tid` 0) or one of its threads, with
 /// `info`, its record charged to it: `Ok(())` also when it is ignored or
 /// coalesced.
-fn post<F, M, T, A: Frames, S: Services>(
+fn post<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     sig: u8,
@@ -390,9 +396,13 @@ fn post<F, M, T, A: Frames, S: Services>(
 }
 
 /// The cell's memory, as frames are written and read through its pager.
-struct Memory<'c, 'a, F, M, T, A, S>(&'c mut Context<'a, F, M, T, A, S>);
+struct Memory<'c, 'a, F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    &'c mut Context<'a, F, M, T, A, S>,
+);
 
-impl<F: EntryFormat, M: PhysicalMemory, T, A, S> UserMemory for Memory<'_, '_, F, M, T, A, S> {
+impl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>> UserMemory
+    for Memory<'_, '_, F, M, T, A, S>
+{
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BadFrame> {
         self.0.write(addr, data).map_err(|_| BadFrame)
     }
@@ -418,7 +428,7 @@ pub enum Delivered {
 /// Where an AArch64 handler without a restorer returns: the return page
 /// at [`USER_END`] (design D5), mapped read-only and executable the first
 /// time a handler needs it. `Err` if it cannot be.
-fn return_page<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
+fn return_page<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
 ) -> Result<u64, BadFrame> {
     if cx.pt.translate(cx.mem, USER_END).is_some() {
@@ -451,7 +461,7 @@ fn return_page<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services
 /// lowest number first, as on Linux.
 #[cold]
 #[inline(never)]
-pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
+pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -507,7 +517,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
 /// thread of `cell`, whose FP/SIMD state is in memory: the frame on its
 /// stack, the handler's mask, `SA_RESETHAND`. `Err` when the
 /// frame cannot be written: the cell ends with `SIGSEGV`.
-fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
+fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -590,7 +600,7 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
 /// has its default action, which a fault cannot escape: the cell ends.
 #[cold]
 #[inline(never)]
-pub(crate) fn fault<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
+pub(crate) fn fault<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -619,7 +629,7 @@ pub(crate) fn fault<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Ser
 /// is the frame's, and a signal the old mask unblocks is delivered.
 #[cold]
 #[inline(never)]
-pub(crate) fn rt_sigreturn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn rt_sigreturn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -677,7 +687,7 @@ const MSG_NOSIGNAL: u64 = 0x4000;
 /// `EPIPE`. Stores the result and gives the outcome.
 #[cold]
 #[inline(never)]
-pub(crate) fn broken_pipe<F, M, T, A: Frames, S: Services>(
+pub(crate) fn broken_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
@@ -716,7 +726,7 @@ pub(crate) fn broken_pipe<F, M, T, A: Frames, S: Services>(
 /// A signal number from a call: `Ok(None)` for 0 (a check, nothing sent).
 /// A call that sent a signal to the caller's cell ended with `result`: the
 /// waits it ends end (design D6), and the result is stored.
-fn sent<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn sent<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -738,7 +748,7 @@ fn signal_number(sig: u64) -> Result<Option<u8>, i64> {
 
 /// `sig` (`None`: only the check) made pending on the caller's own cell
 /// (`tid` 0) or one of its threads, sent with `code`; the call's result.
-fn own<F, M, T, A: Frames, S: Services>(
+fn own<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     sig: Option<u8>,
@@ -757,7 +767,7 @@ fn own<F, M, T, A: Frames, S: Services>(
 /// holds a handle with the signal right. `EPERM` for a cell whose handle
 /// it holds without that right, `ESRCH` for every other number, whether a
 /// cell has it or not.
-fn reach<F, M, T, A, S>(
+fn reach<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     pid: u32,
@@ -782,7 +792,7 @@ fn reach<F, M, T, A, S>(
 /// `sig` (`None`: only the check) sent with `code` to thread `tid` (0: the
 /// cell) of the cell numbered `pid` in the caller's domain: a notice the
 /// kernel posts (design D8); `EAGAIN` past its bounds.
-fn to_cell<F, M, T, A, S>(
+fn to_cell<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     pid: u32,
@@ -814,7 +824,13 @@ fn to_cell<F, M, T, A, S>(
 /// handle under that label any more). `info` must be null and `flags` 0
 /// (`EINVAL`); `EBADF` on any other descriptor. `si_pid` is the sender's
 /// number only within its own domain, 0 otherwise.
-pub(crate) fn pidfd_send_signal<F, M, T, A: Frames, S: Services>(
+pub(crate) fn pidfd_send_signal<
+    F: EntryFormat,
+    M: PhysicalMemory,
+    T,
+    A: Frames,
+    S: Kernel<F, M, A>,
+>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -869,7 +885,7 @@ pub(crate) fn pidfd_send_signal<F, M, T, A: Frames, S: Services>(
 /// number: its process group, the cell alone), or another cell of its
 /// domain by its number, negated or not (design D3, D8). `-1` (every cell
 /// it may signal) is `ESRCH`.
-pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -890,7 +906,7 @@ pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>
 /// of the caller): a thread of the caller's own cell, or thread `tid` of
 /// another cell of its domain (design D8); the kernel drops a signal for
 /// a thread that cell does not have.
-pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -916,7 +932,7 @@ pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
 
 /// Drops the ignored signals pending that thread `tid` no longer blocks
 /// (see `Signals::drop_ignored`), the room of real-time ones given back.
-pub(super) fn drop_ignored<F, M, T, A: Frames, S>(
+pub(super) fn drop_ignored<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     tid: u32,
@@ -934,7 +950,7 @@ pub(super) fn drop_ignored<F, M, T, A: Frames, S>(
 /// threads it interrupts woken (design D6). A signal for a thread the cell
 /// does not have, or past its queue, is dropped. Returns whether a thread
 /// of `cell` can run now.
-pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
