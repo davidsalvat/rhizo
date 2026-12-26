@@ -48,19 +48,17 @@ jobs:
       - name: Host wait
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for n in 1 2 3; do for v in base fixed; do
-            git checkout -q HEAD -- kernel crates cells
+          for n in 1 2; do for b in dev rel; do for v in base fixed; do
+            git checkout -q HEAD -- kernel crates cells Cargo.toml
             [ $v = base ] && cp probe-base-host.rs kernel/src/cell/host.rs && cp probe-base-sched.rs kernel/src/cell/sched.rs
-            timeout 900 cargo xtask --arch x86_64 bench --vmm firecracker --runs 1 --output out.json > log.txt 2>&1; r=$?
-            python3 -c "
-          import json
-          o=json.load(open('out.json'))
-          for m in o['metrics']:
-              if m['name'] in ('cell.host_wait_us','cell.host_op_stall_us','cell.switch_ns','cell.switch_untagged_ns','cell.pipe_rtt_ns') or 'crowded' in m['name'] and m['name'].endswith('_us'): print('RESULT $v $n', m['name'], m['median'])
-          for s in o['skipped']:
-              if '4 CPUs' in str(s): print('RESULT $v $n SKIPPED', repr(str(s)[-1500:]))
-          "
-          done; done
+            python3 probe-looks.py "$PWD" $v
+            if [ $b = rel ]; then
+              sed -i '/^\[profile.dev.package.rhizo-kernel\]/,/^opt-level/s/^opt-level = 1/opt-level = 3/' Cargo.toml
+              printf '\n[profile.dev]\nopt-level = 3\nlto = "fat"\ncodegen-units = 1\npanic = "abort"\ndebug = false\ndebug-assertions = false\noverflow-checks = false\n' >> Cargo.toml
+            fi
+            timeout 1200 cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1; r=$?
+            grep -a 'looks 5\|actual\|^error' log.txt | sed "s/^/RESULT $b $v $n: $r /"
+          done; done; done
         shell: bash {0}
   report:
     # The only job with write access, and only to issues: it runs no code
