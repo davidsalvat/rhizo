@@ -1,23 +1,28 @@
 //! A scoped client's `save` or `load` (change `scoped-transfers`, design
 //! D1): the kernel connects to a listener of the relay's, never to an
 //! address the client names, and the bytes go to or come from a file or a
-//! pipe the client passed with its request.
+//! pipe the client passed with its request. They stop on the way in a file
+//! of the relay's (change `take-transfers-first`): the kernel never waits
+//! for the client's descriptor.
 
-use super::Scope;
+use super::{Client, Scope, lock, refusal};
 use crate::audit;
 use rhizo_control::audit::Kind;
-use rhizo_control::{Error, Host, Request};
+use rhizo_control::{Error, Frame, Host, Message, Request, encode_frame_as};
+use std::cell::Cell;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use xtask::control::{TRANSFER_WAIT, Transfer};
+use xtask::vmm::Vmm;
 
 /// Most transfers one `rhizo scope` runs at once, over all its clients.
 pub const MOST: usize = 4;
@@ -27,6 +32,13 @@ const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// Bytes copied at a time.
 const CHUNK: usize = 64 << 10;
+
+/// What transfers leave free where the relay's files are, for the audit log
+/// beside them: four of its files, which are 64 MiB each.
+pub const MARGIN: u64 = 256 << 20;
+
+/// Bytes the relay writes between two looks at what is free.
+const STRETCH: u64 = 1 << 20;
 
 /// What a request transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,20 +60,18 @@ pub fn endpoint(request: &mut Request) -> Option<(&mut Host, What)> {
     }
 }
 
-/// A transfer under way, as the relay of its client holds it until the
-/// kernel's reply: dropping it ends the transfer's thread.
+/// A transfer whose request the kernel has, as the relay of its client holds
+/// it: dropping it wakes the transfer's thread.
 #[derive(Debug)]
 pub struct Running {
     _signal: UnixStream,
-    failure: Arc<Mutex<Option<String>>>,
+    reply: Arc<Mutex<Option<Frame>>>,
 }
 
 impl Running {
-    /// Why the client's descriptor ended the transfer, if it did: what its
-    /// request is answered instead of the kernel's reply.
-    pub fn failure(&self) -> Option<String> {
-        let failure = self.failure.lock();
-        failure.unwrap_or_else(PoisonError::into_inner).take()
+    /// The kernel's reply, which the transfer's thread gives to the client.
+    pub fn replied(self, reply: Frame) {
+        *lock(&self.reply) = Some(reply);
     }
 }
 
@@ -84,61 +94,173 @@ impl Drop for Slot {
     }
 }
 
+/// A client's request that transfers, and under what it asked.
+pub(super) struct Asked {
+    pub version: u8,
+    pub id: u32,
+    pub request: Request,
+    pub what: What,
+}
+
 /// Starts the transfer of `client`'s request between the kernel of the VM
-/// and `passed`. Returns where the kernel is to connect.
+/// and `passed`, in a thread that answers the request. The kernel is asked
+/// for a save at once, and for a load only once the thread has its bytes.
 pub(super) fn start(
-    of: &Scope,
+    to: &Arc<Client>,
+    of: &Arc<Scope>,
     client: &UnixStream,
     passed: OwnedFd,
-    what: What,
-) -> Result<(Host, Running), (Error, String)> {
+    asked: Asked,
+) -> Result<(), (Error, String)> {
     let busy = || (Error::Failed, "too many transfers at once".into());
     let slot = Slot::take(&of.slots).ok_or_else(busy)?;
-    let load = matches!(what, What::Load(_));
+    let load = matches!(asked.what, What::Load(_));
+    if let What::Load(size) = asked.what
+        && size > of.memory
+    {
+        let why = format!("a load of {size} bytes, and the VM has {}", of.memory);
+        return Err((Error::NoMemory, why));
+    }
     let file = usable(passed, load).map_err(|why| (Error::Invalid, why))?;
-    let transfer = Transfer::new(of.vmm).map_err(|why| (Error::Failed, why))?;
-    let host = transfer.host;
-    let record = match (what, &of.log) {
-        (What::Save(cell), Some(log)) => Some(Record::new(log, of.root, cell, &host)),
-        _ => None,
-    };
     let at = |e: io::Error| (Error::Failed, format!("cannot start the transfer: {e}"));
+    let own = Own::new(&of.dir, of.free).map_err(at)?;
+    own.room().map_err(|e| no_room(&e))?;
     let (signal, ended) = UnixStream::pair().map_err(at)?;
-    let client = client.try_clone().map_err(at)?;
-    let failure = Arc::new(Mutex::new(None));
+    let reply = Arc::default();
     let running = Running {
         _signal: signal,
-        failure: Arc::clone(&failure),
+        reply: Arc::clone(&reply),
     };
-    // It owns the listener, the connection and the client's descriptor:
-    // all are gone when it returns, and its slot after them.
-    thread::Builder::new()
-        .spawn(move || {
-            let _slot = slot;
-            let transfer = transfer;
-            let watched = Watched { client, ended };
-            let Some(kernel) = watched.connection(&transfer) else {
-                return;
-            };
-            let copied = match what {
-                What::Load(size) => watched.load(&kernel, file, size),
-                What::Save(_) => match record.is_none_or(|r| r.written()) {
-                    true => watched.save(&kernel, file),
-                    false => {
-                        let why = "the audit log did not take the record";
-                        eprintln!("rhizo: a save is refused: {why}");
-                        Err(why.into())
-                    }
-                },
-            };
-            // Before the kernel's connection closes, and so before its
-            // reply comes.
-            if let Err(why) = copied {
-                *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
-            }
+    let watched = Watched {
+        client: client.try_clone().map_err(at)?,
+        ended: Some(ended),
+    };
+    let (to, of) = (Arc::clone(to), Arc::clone(of));
+    let id = asked.id;
+    // The thread owns the listener, the connection, the client's descriptor
+    // and the relay's file: all are gone before it answers.
+    let spawn = |run: Box<dyn FnOnce() -> Result<Option<Frame>, Failed> + Send>| {
+        let to = Arc::clone(&to);
+        thread::Builder::new()
+            .spawn(move || {
+                let answer = match run() {
+                    Ok(Some(f)) => encode_frame_as(f.version, f.kind, f.id, &f.payload),
+                    Ok(None) => return,
+                    Err((error, why)) => refusal(error, &why).encode(id),
+                };
+                let mut back = lock(&to.back);
+                // Its next transfer finds the place free.
+                drop(slot);
+                let _ = back.write_all(&answer);
+            })
+            .map(drop)
+            .map_err(at)
+    };
+    let transfer = Moving {
+        watched,
+        reply,
+        file,
+        own,
+    };
+    match asked.what {
+        What::Load(size) => {
+            let to = Arc::clone(&to);
+            spawn(Box::new(move || {
+                transfer.load(size, of.vmm, |host| to.ask(&of, asked, host, running))
+            }))
+        }
+        What::Save(cell) => {
+            let listener = Transfer::new(of.vmm).map_err(|why| (Error::Failed, why))?;
+            let host = listener.host;
+            let log = of.log.as_ref();
+            let record = log.map(|log| Record::new(log, of.root, cell, &host));
+            let most = of.memory;
+            spawn(Box::new(move || transfer.save(listener, record, most)))?;
+            to.ask(&of, asked, host, running)
+        }
+    }
+}
+
+/// Why a request fails.
+type Failed = (Error, String);
+
+/// A file of the relay's for a transfer's bytes, that no path names: in the
+/// state directory, which its user alone reaches. It takes no byte that
+/// would leave less than [`MARGIN`] free there.
+struct Own {
+    file: File,
+    free: fn(&File) -> io::Result<u64>,
+    /// Bytes it takes before the next look at what is free.
+    left: Cell<u64>,
+}
+
+impl Own {
+    fn new(dir: &Path, free: fn(&File) -> io::Result<u64>) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("transfer-{}-{n}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(Self {
+            file,
+            free,
+            left: Cell::new(0),
         })
-        .map_err(at)?;
-    Ok((host, running))
+    }
+
+    /// Whether it may take [`STRETCH`] bytes more.
+    fn room(&self) -> io::Result<()> {
+        if (self.free)(&self.file)? < MARGIN + STRETCH {
+            let why = format!("less than {} MiB would be left free", MARGIN >> 20);
+            return Err(io::Error::new(ErrorKind::StorageFull, why));
+        }
+        Ok(())
+    }
+}
+
+impl AsRawFd for Own {
+    fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
+impl Read for &Own {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.file).read(buf)
+    }
+}
+
+impl Write for &Own {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.left.get() == 0 {
+            self.room()?;
+            self.left.set(STRETCH);
+        }
+        let most = buf.len().min(self.left.get() as usize);
+        let n = (&self.file).write(&buf[..most])?;
+        self.left.set(self.left.get() - n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes a process without privileges may still write where `file` is.
+pub(super) fn free(file: &File) -> io::Result<u64> {
+    // SAFETY: a `statvfs` of zeros is a valid one.
+    let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open, and the call writes `found` alone.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut found) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(found.f_bavail.saturating_mul(found.f_frsize))
 }
 
 /// The kernel's record of a save still to be asked for (design D7 of
@@ -195,7 +317,7 @@ impl Record {
 /// flags), and another holder of the pipe may empty or fill it between a
 /// `poll` and what follows.
 fn usable(passed: OwnedFd, load: bool) -> Result<File, String> {
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::unix::fs::FileTypeExt;
     let at = |e: io::Error| format!("the descriptor of the transfer: {e}");
     // SAFETY: `F_GETFL` only reads the flags of a descriptor open here.
     let flags = unsafe { libc::fcntl(passed.as_raw_fd(), libc::F_GETFL) };
@@ -228,28 +350,33 @@ fn usable(passed: OwnedFd, load: bool) -> Result<File, String> {
 struct Watched {
     /// The client's connection to the relay.
     client: UnixStream,
-    /// Closed at the other end once the kernel replied.
-    ended: UnixStream,
+    /// Closed at the other end once the kernel replied, or never will;
+    /// `None` when that is no end.
+    ended: Option<UnixStream>,
+}
+
+/// Why a copy stopped before its end.
+enum Stop {
+    /// The client or the kernel's request is gone.
+    Gone,
+    Read(io::Error, u64),
+    Write(io::Error),
 }
 
 impl Watched {
-    /// Waits for one of `events`, on the listener or the kernel's
-    /// connection `kernel` and on the client's `file`; `false` when the
-    /// client, the kernel's request or its connection is gone, or `wait`
-    /// passed.
-    fn poll(&self, kernel: (RawFd, i16), file: Option<(RawFd, i16)>, wait: i32) -> bool {
+    /// Waits for `events` on `fd`, if not negative; `false` when the client
+    /// or the kernel's request is gone, or `wait` passed.
+    fn poll(&self, fd: RawFd, events: i16, wait: i32) -> bool {
         let on = |fd, events| libc::pollfd {
             fd,
             events,
             revents: 0,
         };
         // A negative descriptor is passed over.
-        let file = file.unwrap_or((-1, 0));
         let mut set = [
             on(self.client.as_raw_fd(), 0),
-            on(self.ended.as_raw_fd(), 0),
-            on(kernel.0, kernel.1),
-            on(file.0, file.1),
+            on(self.ended.as_ref().map_or(-1, |e| e.as_raw_fd()), 0),
+            on(fd, events),
         ];
         loop {
             // SAFETY: `set` is an array of `set.len()` entries this call
@@ -258,8 +385,8 @@ impl Watched {
             if n < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                 continue;
             }
-            let closed = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
-            return n > 0 && set[..3].iter().all(|p| p.revents & closed == 0);
+            let closed = libc::POLLHUP | libc::POLLERR;
+            return n > 0 && set[..2].iter().all(|p| p.revents & closed == 0);
         }
     }
 
@@ -268,8 +395,7 @@ impl Watched {
         let deadline = Instant::now() + TRANSFER_WAIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let listener = (transfer.as_raw_fd(), libc::POLLIN);
-            if !self.poll(listener, None, left.as_millis() as i32) {
+            if !self.poll(transfer.as_raw_fd(), libc::POLLIN, left.as_millis() as i32) {
                 return None;
             }
             if let Some(kernel) = transfer.admit().ok()? {
@@ -279,70 +405,140 @@ impl Watched {
         }
     }
 
-    /// Copies what the kernel sends to `file`, until it closes. An error
-    /// says why the client has not every byte the kernel sent.
-    fn save(&self, mut kernel: &TcpStream, mut file: File) -> Result<(), String> {
+    /// Copies `from` to `to` until its end, or `most` bytes; returns how
+    /// many.
+    fn copy<R: AsRawFd, W: AsRawFd>(&self, from: &R, to: &W, most: u64) -> Result<u64, Stop>
+    where
+        for<'a> &'a R: Read,
+        for<'a> &'a W: Write,
+    {
+        let (mut from_, mut to_) = (from, to);
         let mut buf = vec![0; CHUNK];
-        loop {
-            if !self.poll((kernel.as_raw_fd(), libc::POLLIN), None, -1) {
-                return Ok(()); // the kernel's reply says why
+        let mut copied = 0;
+        while copied < most {
+            if !self.poll(from.as_raw_fd(), libc::POLLIN, -1) {
+                return Err(Stop::Gone);
             }
-            let n = match kernel.read(&mut buf) {
-                Ok(0) => return Ok(()),
+            let room = CHUNK.min(usize::try_from(most - copied).unwrap_or(CHUNK));
+            let n = match from_.read(&mut buf[..room]) {
+                Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if again(&e) => continue,
-                Err(_) => return Ok(()),
+                Err(e) => return Err(Stop::Read(e, copied)),
             };
             let mut left = &buf[..n];
             while !left.is_empty() {
-                let writable = (file.as_raw_fd(), libc::POLLOUT);
-                if !self.poll((kernel.as_raw_fd(), 0), Some(writable), -1) {
-                    return Ok(());
+                if !self.poll(to.as_raw_fd(), libc::POLLOUT, -1) {
+                    return Err(Stop::Gone);
                 }
-                match file.write(left) {
+                match to_.write(left) {
                     Ok(n) => left = &left[n..],
                     Err(e) if again(&e) => {}
-                    Err(e) => return Err(format!("the descriptor took no more: {e}")),
+                    Err(e) => return Err(Stop::Write(e)),
                 }
+            }
+            copied += n as u64;
+        }
+        Ok(copied)
+    }
+}
+
+/// A transfer, as its thread holds it.
+struct Moving {
+    watched: Watched,
+    /// Where the kernel's reply is once `watched` tells of it.
+    reply: Arc<Mutex<Option<Frame>>>,
+    /// The client's descriptor.
+    file: File,
+    own: Own,
+}
+
+/// The relay's own file took no more.
+fn no_room(e: &io::Error) -> Failed {
+    let why = format!("no room on the host for the transfer: {e}");
+    (Error::Failed, why)
+}
+
+impl Moving {
+    /// Takes the `size` bytes a load announced from the client, then has
+    /// the kernel asked with `ask`, and gives them to it. Returns the
+    /// kernel's reply, or `None` if the client or the VM is gone.
+    fn load(
+        mut self,
+        size: u64,
+        vmm: Vmm,
+        ask: impl FnOnce(Host) -> Result<(), Failed>,
+    ) -> Result<Option<Frame>, Failed> {
+        let failed = |why| Err((Error::Failed, why));
+        match self.watched.copy(&self.file, &self.own, size) {
+            Ok(n) if n == size => {}
+            Ok(n) => return failed(format!("the descriptor ended after {n} of {size} bytes")),
+            Err(Stop::Gone) => return Ok(None),
+            Err(Stop::Read(e, n)) => return failed(format!("the descriptor: {e} after {n} bytes")),
+            Err(Stop::Write(e)) => return Err(no_room(&e)),
+        }
+        self.own.file.rewind().map_err(|e| no_room(&e))?;
+        let listener = Transfer::new(vmm).map_err(|why| (Error::Failed, why))?;
+        ask(listener.host)?;
+        if let Some(kernel) = self.watched.connection(&listener) {
+            // Whatever ends it early, the kernel's reply says so.
+            let _ = self.watched.copy(&self.own, &kernel, size);
+        }
+        drop(listener);
+        Ok(self.replied())
+    }
+
+    /// Takes a save's bytes from the kernel, `most` at most and once its
+    /// `record` is in the log, then gives them to the client. Returns the
+    /// kernel's reply, or `None` if the client or the VM is gone.
+    fn save(
+        mut self,
+        listener: Transfer,
+        record: Option<Record>,
+        most: u64,
+    ) -> Result<Option<Frame>, Failed> {
+        let failed = |why: &str| Err((Error::Failed, why.into()));
+        let taken = match self.watched.connection(&listener) {
+            None => Ok(()),
+            Some(_) if !record.is_none_or(|r| r.written()) => {
+                let why = "the audit log did not take the record";
+                eprintln!("rhizo: a save is refused: {why}");
+                failed(why)
+            }
+            Some(kernel) => match self.watched.copy(&kernel, &self.own, most + 1) {
+                Ok(n) if n > most => failed("the save is larger than the VM's memory"),
+                Err(Stop::Write(e)) => Err(no_room(&e)),
+                // The kernel's reply says why it was not whole.
+                _ => Ok(()),
+            },
+        };
+        drop(listener);
+        // Its connection is closed: the kernel, which waits for that,
+        // replies.
+        let Some(reply) = self.replied() else {
+            return Ok(None);
+        };
+        taken?;
+        if !matches!(Message::decode(&reply), Ok(Message::Done { .. })) {
+            return Ok(Some(reply));
+        }
+        self.own.file.rewind().map_err(|e| no_room(&e))?;
+        self.watched.ended = None; // the kernel's part is over
+        match self.watched.copy(&self.own, &self.file, u64::MAX) {
+            Ok(_) => Ok(Some(reply)),
+            Err(Stop::Gone) => Ok(None),
+            Err(Stop::Read(e, _)) => Err(no_room(&e)),
+            Err(Stop::Write(e)) => {
+                Err((Error::Failed, format!("the descriptor took no more: {e}")))
             }
         }
     }
 
-    /// Copies `size` bytes of `file` to the kernel, or until it closes. An
-    /// error says why there were not as many.
-    fn load(&self, mut kernel: &TcpStream, mut file: File, size: u64) -> Result<(), String> {
-        let mut buf = vec![0; CHUNK];
-        let mut sent = 0;
-        // The kernel sends nothing: it only closes, when it gives up.
-        let closes = |events| (kernel.as_raw_fd(), events | libc::POLLRDHUP);
-        while sent < size {
-            let readable = (file.as_raw_fd(), libc::POLLIN);
-            if !self.poll(closes(0), Some(readable), -1) {
-                return Ok(());
-            }
-            let most = CHUNK.min(usize::try_from(size - sent).unwrap_or(CHUNK));
-            let n = match file.read(&mut buf[..most]) {
-                Ok(0) => {
-                    return Err(format!("the descriptor ended after {sent} of {size} bytes"));
-                }
-                Ok(n) => n,
-                Err(e) if again(&e) => continue,
-                Err(e) => return Err(format!("the descriptor: {e} after {sent} bytes")),
-            };
-            let mut left = &buf[..n];
-            while !left.is_empty() {
-                if !self.poll(closes(libc::POLLOUT), None, -1) {
-                    return Ok(());
-                }
-                match kernel.write(left) {
-                    Ok(n) => left = &left[n..],
-                    Err(e) if again(&e) => {}
-                    Err(_) => return Ok(()),
-                }
-            }
-            sent += n as u64;
-        }
-        Ok(())
+    /// Waits for the kernel's reply; `None` if the client or the VM is
+    /// gone.
+    fn replied(&self) -> Option<Frame> {
+        self.watched.poll(-1, 0, -1);
+        lock(&self.reply).take()
     }
 }
 

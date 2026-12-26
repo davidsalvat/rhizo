@@ -619,6 +619,7 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
     fn take_expected(&mut self, size: PageSize, used: u64) -> Option<u64> {
         let meter = self.meter;
         if !meter.restoring.get() {
+            self.frames.over_limit();
             return None;
         }
         if used <= meter.limit() {

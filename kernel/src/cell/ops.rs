@@ -16,6 +16,14 @@ impl Host {
         })
     }
 
+    /// Whether live cell `id` stopped in the middle of a call (design D2 of
+    /// `bound-long-calls`), for the test that wants it to.
+    #[cfg(feature = "ktest")]
+    pub fn in_a_cut_call(&mut self, id: u32) -> bool {
+        let cut = |t: &rhizo_cell::threads::Thread| t.done & rhizo_cell::threads::Thread::CUT != 0;
+        self.with_live(id, |live| live.cell.threads.iter().any(cut)) == Some(true)
+    }
+
     /// What live cell `id` has printed so far (when captured).
     #[cfg_attr(
         not(feature = "ktest"),
@@ -298,6 +306,13 @@ impl Host {
                         None => !own_timer,
                     }
             })
+    }
+
+    /// When the timer that another CPU holds for the sleeping cells fires.
+    #[cfg(feature = "ktest")]
+    pub fn others_timer(&self) -> Option<u64> {
+        let armed = self.shared.with(|s| s.timer.armed());
+        armed.filter(|&(cpu, _)| cpu != 0).map(|(_, at)| at)
     }
 
     /// Ends live cell `id` if it exists; returns whether it did.
