@@ -25,11 +25,15 @@ jobs:
           grep -m1 "model name" /proc/cpuinfo
           git worktree add -q ../base daf1824
           git worktree add -q ../head 3b479a9
-          mkdir -p ../base/target ../head/target
-          cp -r target/cpython ../base/target/ 2>/dev/null || true
-          cp -r target/cpython ../head/target/ 2>/dev/null || true
+          for v in base head; do
+            git worktree add -q --detach ../$v-even $(git -C ../$v rev-parse HEAD)
+            # Every function at a multiple of 64 and every block nothing
+            # falls into at one of 32: both sides laid out the same way.
+            sed -i 's/"relocation-model=static"/&, "-C", "llvm-args=-align-all-functions=6 -align-all-nofallthru-blocks=5"/' ../$v-even/.cargo/config.toml
+          done
+          for v in base head base-even head-even; do mkdir -p ../$v/target; cp -r target/cpython ../$v/target/ 2>/dev/null || true; done
           for r in 1; do
-            for v in base head head base; do
+            for v in base head base-even head-even head-even base-even head base; do
               d=../$v
               (cd $d && cargo xtask --arch x86_64 bench --vmm fc --runs 3 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 $d/log.txt
               jq -r --arg v $v '.metrics[] | select(.name|test("switch|futex_wake|pipe_rtt|channel_rtt")) | "ZZ \($v) \(.name) \(.median)"' $d/out.json || true
