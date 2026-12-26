@@ -383,6 +383,35 @@ fn remove_files(n: usize) {
     }
 }
 
+/// Checks that the block of `fd` at `at` reads whole and as zeros; if not,
+/// prints what it read, twice: whether it was the read or the memory.
+fn zeros(fd: usize, back: &mut [u8; BLOCK], at: usize) {
+    let mut whole = true;
+    for _ in 0..2 {
+        let n = pread(fd, back, at);
+        let wrong = back.iter().position(|&b| b != 0);
+        if whole && n == BLOCK as isize && wrong.is_none() {
+            return;
+        }
+        whole = false;
+        field(b"at", at);
+        match n {
+            0.. => field(b"read", n as usize),
+            _ => field(b"errno", n.unsigned_abs()),
+        }
+        field(b"buffer", back.as_ptr() as usize);
+        if let Some(first) = wrong {
+            let word = first & !7;
+            field(b"wrong", back.iter().filter(|&&b| b != 0).count());
+            field(b"first", first);
+            let mut value = [0; 8];
+            value.copy_from_slice(&back[word..word + 8]);
+            field(b"word", u64::from_le_bytes(value) as usize);
+        }
+    }
+    check(false, "zeros");
+}
+
 fn probe() {
     let (mut data, mut back) = ([0; BLOCK], [0; BLOCK]);
     for go in [c"/go0", c"/go1"] {
@@ -391,8 +420,7 @@ fn probe() {
         let fd = made(c"/v/full");
         check(ftruncate(fd, 8 * BLOCK) == 0, "ftruncate");
         for i in 0..8 {
-            let n = pread(fd, &mut back, i * BLOCK);
-            check(n == BLOCK as isize && back == [0; BLOCK], "zeros");
+            zeros(fd, &mut back, i * BLOCK);
         }
         let (blocks, error) = fill_blocks(fd);
         field(b"blocks", blocks);
