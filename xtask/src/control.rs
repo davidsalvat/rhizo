@@ -12,6 +12,8 @@
 //! process reads the VMM's standard output. The secret is kept in memory
 //! only, and its line never reaches the console text.
 
+mod ports;
+
 use crate::bench::{Metric, summarize};
 use crate::report::Failure;
 use crate::vmm::{self, Accel, Guest, RunOptions, Vmm};
@@ -3850,6 +3852,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
     no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    ports::share_the_way(vmm, accel, kernel).map_err(|why| {
+        Failure::new("control", "connections to cells' ports share the channel")
+            .expected("every byte in its place, a third of a loud cell's for another, and replies")
+            .actual(why)
+            .hint("`Server::flush` in `kernel/src/control.rs` and `kernel/src/cell/inbound.rs`")
+            .reproduce(reproduce)
+            .into_error()
+    })?;
     let state = target_dir()
         .join("xtask-test")
         .join(arch::current().id())

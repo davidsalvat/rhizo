@@ -1,0 +1,346 @@
+//! Connections to cells' ports over the control channel itself (spec
+//! `published-ports`), driven frame by frame as `rhizo up` does.
+
+use super::{Event, Vm, run_options, vsock_required};
+use crate::vmm::{self, Accel, Vmm};
+use crate::{Result, report};
+use rhizo_control::audit::Kind;
+use rhizo_control::{Body, End, Error, MAX_PIECE, Message, Piece, Request, Run};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+/// Longest wait for anything, as for the cells that print
+/// ([`super::answers_past_output`]).
+const WAIT: Duration = Duration::from_secs(30);
+/// The kernel is told of bytes taken once they are this many: a quarter of
+/// what it sends without being told.
+const TELL: u32 = 64 << 10;
+/// Most connections of a cell.
+const PER_CELL: usize = 64;
+
+/// The host's end of an open connection.
+#[derive(Debug, Default)]
+struct Open {
+    cell: u32,
+    /// Bytes that came, and how many of them the kernel was told of.
+    got: u32,
+    told: u32,
+    /// What came, kept only for an echo; a flood's bytes are checked as
+    /// they come.
+    echo: Option<Vec<u8>>,
+    shut: bool,
+}
+
+/// A control kernel, the connections to its cells and what it sent that
+/// nobody took yet.
+struct Link<'a> {
+    vm: &'a mut Vm,
+    open: BTreeMap<u32, Open>,
+    reset: BTreeSet<u32>,
+    replies: BTreeMap<u32, Message>,
+    /// Output by request, and the requests whose cell ended.
+    output: BTreeMap<u32, Vec<u8>>,
+    ended: BTreeSet<u32>,
+}
+
+impl Link<'_> {
+    /// Takes one frame, if one comes before `deadline`.
+    fn step(&mut self, deadline: Instant) -> Result {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let f = match self.vm.next(left) {
+            Some(Event::Frame(f)) => f,
+            Some(Event::Text(t)) => {
+                self.vm.console.extend(t);
+                return Ok(());
+            }
+            None => return Ok(()),
+            other => return Err(format!("the kernel is gone: {other:?}")),
+        };
+        self.vm.keep_audit(&f);
+        match Message::decode(&f).map_err(|e| e.as_str().to_string())? {
+            Message::Bytes(piece) => self.bytes(f.id, &piece)?,
+            Message::Output { data, .. } => self.output.entry(f.id).or_default().extend(data),
+            Message::Ended { .. } => {
+                self.ended.insert(f.id);
+            }
+            reply @ (Message::Done { .. } | Message::Failed { .. }) => {
+                if let Some(twice) = self.replies.insert(f.id, reply) {
+                    return Err(format!("request {} answered twice: {twice:?}", f.id));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn bytes(&mut self, number: u32, piece: &Piece) -> Result {
+        let Some(c) = self.open.get_mut(&number) else {
+            return Err(format!("{piece:?} for connection {number}, not open"));
+        };
+        if c.shut && (!piece.data.is_empty() || piece.end == End::Shut) {
+            return Err(format!("connection {number}: {piece:?} after its end"));
+        }
+        for (&b, i) in piece.data.iter().zip(c.got..) {
+            match &mut c.echo {
+                Some(echo) => echo.push(b),
+                None if u32::from(b) == i % 251 => {}
+                None => return Err(format!("connection {number}: byte {i} is {b}")),
+            }
+        }
+        c.got += piece.data.len() as u32;
+        match piece.end {
+            End::Open => {}
+            End::Shut => c.shut = true,
+            End::Reset => {
+                self.open.remove(&number);
+                self.reset.insert(number);
+                return Ok(());
+            }
+        }
+        if c.got - c.told >= TELL {
+            c.told = c.got;
+            let taken = c.got;
+            self.send(number, taken, End::Open, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    fn send(&self, connection: u32, taken: u32, end: End, data: Vec<u8>) -> Result {
+        let piece = Piece { taken, end, data };
+        // Its identifier is of no reply.
+        self.vm
+            .send(&Request::Bytes { connection, piece }.encode(connection))
+    }
+
+    /// Takes frames until `done` holds; `what` it waits for.
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> Result {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            if Instant::now() > deadline {
+                return Err(format!("{what}: not in {WAIT:?}"));
+            }
+            self.step(deadline)?;
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, id: u32, what: &str) -> Result<Message> {
+        self.until(what, |l| l.replies.contains_key(&id))?;
+        self.replies.remove(&id).ok_or_else(|| what.into())
+    }
+
+    /// Starts a cell; returns it and the request that watches it.
+    fn start(&mut self, words: &[&str]) -> Result<(u32, u32)> {
+        let id = self.vm.submit(&Request::Run(Run {
+            image: words[0].into(),
+            argv: words.iter().map(|w| Vec::from(*w)).collect(),
+            watch: true,
+            ..Run::default()
+        }))?;
+        match self.reply(id, "a reply to `run`")? {
+            Message::Done {
+                body: Body::Cell(cell),
+                ..
+            } => Ok((cell, id)),
+            other => Err(format!("`run {words:?}`: {other:?}")),
+        }
+    }
+
+    /// Starts `server 80 mode` and returns it once it listens.
+    fn server(&mut self, mode: &str) -> Result<u32> {
+        let (cell, id) = self.start(&["server", "80", mode])?;
+        self.until("the server's `listening`", |l| {
+            l.output.get(&id).is_some_and(|o| o == b"listening\n")
+        })?;
+        Ok(cell)
+    }
+
+    /// Asks for a connection to `cell`; returns its number and the reply.
+    fn connect(&mut self, cell: u32, echo: bool) -> Result<(u32, Message)> {
+        let number = self.vm.submit(&Request::Connect { cell, port: 80 })?;
+        // Its bytes may come right behind the reply.
+        let echo = echo.then(Vec::new);
+        self.open.insert(
+            number,
+            Open {
+                cell,
+                echo,
+                ..Open::default()
+            },
+        );
+        let reply = self.reply(number, "a reply to `connect`")?;
+        if !matches!(reply, Message::Done { .. }) {
+            self.open.remove(&number);
+        }
+        Ok((number, reply))
+    }
+
+    fn connected(&mut self, cell: u32, echo: bool) -> Result<u32> {
+        match self.connect(cell, echo)? {
+            (number, Message::Done { .. }) => Ok(number),
+            (_, other) => Err(format!("`connect`: {other:?}")),
+        }
+    }
+
+    /// Bytes that came so far from `cell`.
+    fn got(&self, cell: u32) -> u64 {
+        let own = self.open.values().filter(|c| c.cell == cell);
+        own.map(|c| u64::from(c.got)).sum()
+    }
+
+    fn list(&mut self) -> Result<Duration> {
+        let t0 = Instant::now();
+        let id = self.vm.submit(&Request::List)?;
+        match self.reply(id, "a reply to `list`")? {
+            Message::Done { .. } => Ok(t0.elapsed()),
+            other => Err(format!("`list`: {other:?}")),
+        }
+    }
+
+    /// What goes to a server that sends it back comes back whole, then its
+    /// end.
+    fn echoes(&mut self) -> Result {
+        let cell = self.server("echo")?;
+        let number = self.connected(cell, true)?;
+        let sent: Vec<u8> = (0..100_000u32).map(|i| (i % 249) as u8).collect();
+        for data in sent.chunks(MAX_PIECE) {
+            self.send(number, 0, End::Open, data.to_vec())?;
+        }
+        self.send(number, 0, End::Shut, Vec::new())?;
+        self.until("the end of an echo", |l| {
+            l.open.get(&number).is_none_or(|c| c.shut)
+        })?;
+        let back = self.open.remove(&number).and_then(|c| c.echo);
+        match back {
+            Some(back) if back == sent => Ok(()),
+            back => Err(format!(
+                "an echo of {} bytes: {:?} came back, or others",
+                sent.len(),
+                back.map(|b| b.len())
+            )),
+        }
+    }
+
+    /// Scenario "Sixty-four loud connections".
+    fn shares(&mut self) -> Result<String> {
+        let (loud, single) = (self.server("flood")?, self.server("flood")?);
+        let numbers: Vec<u32> = (0..PER_CELL)
+            .map(|_| self.connected(loud, false))
+            .collect::<Result<_>>()?;
+        match self.connect(loud, false)? {
+            (_, Message::Failed { .. }) => {}
+            (_, other) => return Err(format!("connection {}: {other:?}", PER_CELL + 1)),
+        }
+        self.connected(single, false)?;
+
+        // A number in use is refused, and its connection goes on: every
+        // byte's place in it is checked as it comes.
+        let again = Request::Connect {
+            cell: single,
+            port: 80,
+        };
+        self.vm.send(&again.encode(numbers[0]))?;
+        match self.reply(numbers[0], "a reply to a repeated number")? {
+            Message::Failed {
+                error: Error::Invalid,
+                ..
+            } => {}
+            other => return Err(format!("a repeated number: {other:?}")),
+        }
+
+        let before = [self.got(loud), self.got(single)];
+        let t0 = Instant::now();
+        let quiet = self.start(&["hello"])?.1;
+        self.until("a quiet cell's line and end", |l| l.ended.contains(&quiet))?;
+        let line = t0.elapsed();
+        if self.output.get(&quiet).is_none_or(Vec::is_empty) {
+            return Err("a quiet cell's line did not come".into());
+        }
+        let list = self.list()?;
+        // Refused, and recorded.
+        self.vm.audit.clear();
+        let refused = self.vm.submit(&Request::Scoped {
+            root: loud,
+            save: false,
+            request: Box::new(Request::Connect {
+                cell: loud,
+                port: 80,
+            }),
+        })?;
+        self.reply(refused, "a reply to a scoped `connect`")?;
+        self.until("the record of a refusal", |l| {
+            l.vm.audit.iter().any(|r| r.kind == Kind::Scope)
+        })?;
+        let over = t0 + Duration::from_secs(2);
+        while Instant::now() < over {
+            self.step(over)?;
+        }
+        let [many, one] = [self.got(loud) - before[0], self.got(single) - before[1]];
+        let least = numbers
+            .iter()
+            .map(|n| self.open.get(n).map_or(0, |c| c.got));
+        let least = least.min().unwrap_or(0);
+        let said = format!(
+            "{PER_CELL} connections of a cell got {many} bytes, at least {least} each, and \
+             another cell's one {one}; a quiet cell ended in {line:?}, `list` answered in {list:?}"
+        );
+        if least == 0 || one * 3 < many {
+            return Err(said);
+        }
+
+        // Their cell killed, all are reset, and what still comes for them
+        // is not answered.
+        let kill = self.vm.submit(&Request::Kill(loud))?;
+        self.reply(kill, "a reply to `kill`")?;
+        self.until("the resets of a killed cell's connections", |l| {
+            numbers.iter().all(|n| l.reset.contains(n))
+        })?;
+        for &n in &numbers {
+            self.send(n, 0, End::Open, b"late".to_vec())?;
+        }
+        self.list()?;
+        if let Some(answer) = self.replies.first_key_value() {
+            return Err(format!("late bytes got an answer: {answer:?}"));
+        }
+        Ok(said)
+    }
+}
+
+/// Spec `published-ports`, "Equal parts by cell", with what the kernel does
+/// of "Connections never mix" and "Bounded connections": over the VM's
+/// vsock, since a serial line has no published ports, which the kernel says.
+pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::boot(vmm, kernel, opts, Stdio::null())?;
+    let over_vsock = vm.vsock.is_some();
+    let mut link = Link {
+        vm: &mut vm,
+        open: BTreeMap::new(),
+        reset: BTreeSet::new(),
+        replies: BTreeMap::new(),
+        output: BTreeMap::new(),
+        ended: BTreeSet::new(),
+    };
+    let said = if over_vsock {
+        link.echoes()?;
+        link.shares()?
+    } else if vsock_required(vmm, accel) {
+        return Err(format!(
+            "no vsock on a CI runner that has it: {}",
+            vm.channel
+        ));
+    } else {
+        let cell = link.server("echo")?;
+        match link.connect(cell, true)? {
+            (_, Message::Failed { message, .. })
+                if String::from_utf8_lossy(&message).contains("vsock") => {}
+            (_, other) => return Err(format!("`connect` over a serial line: {other:?}")),
+        }
+        "SKIPPED 64 connections to a cell's port: they need a vsock".into()
+    };
+    report::text(&format!("[xtask] control: {said}"));
+    vm.shutdown();
+    Ok(())
+}
