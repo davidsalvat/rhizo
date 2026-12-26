@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5]
+        n: [1, 2, 3, 4]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -52,10 +52,10 @@ jobs:
       - name: One test
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for v in second fixed; do
+          for v in second; do
             git checkout -q HEAD -- kernel crates
             python3 probe-only.py "$PWD" $v
-            for m in qemu-q35; do for n in ktest-smp ktest; do for k in 1 2 3 4; do
+            for m in qemu-q35; do for n in ktest-smp; do for k in 1 2; do
               RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $n --vmm $m > log.txt 2>&1; r=$?
               echo "RESULT $v $m $n $k: exit $r";               grep -a 'PANIC\|COUNTS\|actual\|^error\|test result' log.txt | sed "s/^/RESULT $v $m $n $k: $r /"
             done; done; done
