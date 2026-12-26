@@ -270,7 +270,7 @@ pub(crate) fn skip_inode(r: &mut Reader, room: &mut u64) -> core::result::Result
         1 => {
             r.u64()?; // size
             let count = r.count()?;
-            *room += count as u64 * HOLE_COST;
+            *room += count as u64 * SLOT_COST;
             for _ in 0..count {
                 if r.flag()? {
                     r.take(BLOCK)?;

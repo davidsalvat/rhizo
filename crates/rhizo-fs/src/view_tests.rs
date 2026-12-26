@@ -227,7 +227,7 @@ fn snapshot_view_is_counted_and_revoked() {
         + (NAME_COST + 3) + (NAME_COST + 4); // `sub`, `note`
     assert_eq!(
         receiver.charged(),
-        before + (16 * MIB + BLOCK) as u64 + names_cost
+        before + (16 * MIB + BLOCK) as u64 + (16 * MIB / BLOCK + 1) as u64 * SLOT_COST + names_cost
     );
     let file = receiver.open(None, b"/data/f2", RDONLY, 0).unwrap();
     let dir = receiver.open(None, b"/data/sub", DIR, 0).unwrap();
@@ -794,9 +794,9 @@ fn live_view_charged_to_the_owner() {
     let (mine, theirs) = (receiver.charged(), owner.charged());
     write_file(&mut receiver, b"/v/data", &[7; 8 * BLOCK]).unwrap();
     assert_eq!(receiver.charged(), mine);
-    let more = 8 * BLOCK as u64 + NAME_COST + 4;
+    let more = 8 * (BLOCK as u64 + SLOT_COST) + NAME_COST + 4;
     assert_eq!(owner.charged(), theirs + more);
-    let outside = (NAME_COST + 4) + (NAME_COST + 6) + BLOCK as u64; // `work`, `secret`
+    let outside = (NAME_COST + 4) + (NAME_COST + 6) + BLOCK as u64 + SLOT_COST; // `work`, `secret`
     assert_eq!(volume.charged(), owner.charged() - outside);
     volume.set_limit(volume.charged());
     let fd = receiver.open(None, b"/v/data", RW, 2).unwrap();
@@ -839,7 +839,11 @@ fn live_view_in_forks() {
     drop(fork);
     receiver.close(fd).unwrap();
     assert_eq!(open_in(&volume), held);
-    assert_eq!(volume.charged(), before - BLOCK as u64, "the file went");
+    assert_eq!(
+        volume.charged(),
+        before - BLOCK as u64 - SLOT_COST,
+        "the file went"
+    );
     // A receiver's encoding holds no file of the volume (format version
     // 13): the mount point is empty, and a descriptor through it comes
     // back revoked.
