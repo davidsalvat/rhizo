@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
+    ktest_case!(a_cut_unmapping_is_whole_for_other_threads),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -570,6 +571,37 @@ fn long_calls_and_the_host_that_waits() {
         );
         arch::console::BootConsole.write_bytes(line.as_bytes());
     }
+}
+
+/// A thread unmaps memory that another maps anew, again and again, while the
+/// host asks for the cell all the time, so that the unmapping gives up the
+/// CPU half way, and every eighth time saves it and loads it back: either
+/// call takes effect as a whole (spec `scheduling`, "Memory mapped behind a
+/// cut unmapping" and "A cell saved in the middle").
+fn a_cut_unmapping_is_whole_for_other_threads() {
+    let mut host = Host::new();
+    host.look_every(Some(200_000));
+    let mut id = spawn(&mut host, "torn", &[]);
+    let (mut asks, mut cut) = (0u32, 0u32);
+    host.run(|h| {
+        asks += 1;
+        if h.finished(id).is_some() {
+            return true;
+        }
+        cut += u32::from(h.in_a_cut_call(id));
+        if asks.is_multiple_of(8)
+            && let Some(snapshot) = h.suspend(id)
+        {
+            let resumed = h.resume(snapshot, Resume::Lazy, true, true);
+            id = resumed.expect("resumed");
+        }
+        false
+    });
+    let (ending, output) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(0), "{output}");
+    let line = alloc::format!("{asks} requests, {cut} between two parts\n");
+    arch::console::BootConsole.write_bytes(line.as_bytes());
+    assert!(cut > 0, "never cut in {asks} requests");
 }
 
 /// Runs `longcall fill` with `n` calls of `len` bytes, and returns how long

@@ -376,6 +376,13 @@ impl Host {
         r
     }
 
+    /// Whether live cell `id` stopped in the middle of a memory call (design
+    /// D4 of `bound-long-calls`), for the test that wants it to.
+    #[cfg(feature = "ktest")]
+    pub fn in_a_cut_call(&mut self, id: u32) -> bool {
+        self.with_live(id, |live| live.cell.threads.open != 0) == Some(true)
+    }
+
     /// Runs `f` on the shared state to put cells in it, then wakes an idle
     /// CPU to take the runnable ones (during a run; none idles between
     /// runs).
