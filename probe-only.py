@@ -28,3 +28,78 @@ sub('/kernel/src/cell/gang.rs',"match gang.locked(shared, ptr, |cell| cell.sysca
 sub('/kernel/src/cell/gang.rs',"{ MISSED.fetch_add(1, Ordering::Relaxed); }","{ MISSED.fetch_add(1, Ordering::Relaxed); if matches!(after, After::Resume) { SAME.fetch_add(if LAST.load(Ordering::Relaxed) == cpu as u32 { 1000 } else { 1 }, Ordering::Relaxed); } }")
 s=open(r+'/kernel/src/cell.rs').read().replace("pub fn missed() -> u32 { gang::MISSED.load(core::sync::atomic::Ordering::Relaxed) }","pub fn missed() -> (u32, u32) { (gang::MISSED.load(core::sync::atomic::Ordering::Relaxed), gang::SAME.load(core::sync::atomic::Ordering::Relaxed)) }"); open(r+'/kernel/src/cell.rs','w').write(s)
 s=open(r+'/kernel/src/tests/smp.rs').read().replace("missed {}\", crate","missed {:?}\", crate"); open(r+'/kernel/src/tests/smp.rs','w').write(s)
+
+g=r+'/kernel/src/cell/gang.rs'; t=open(g).read()
+a="if matches!(after, After::Resume) {"; assert t.count(a)==1
+t=t.replace(a,"if matches!(after, After::Resume) { crate::arch::user::peek(self.live.cell.root, self.live.tag, regs.gpr[0] + (2 << 20), LAST.load(Ordering::Relaxed) == cpu as u32);")
+b='            let after = self.syscall(gang, cpu, tid, regs);\n            '; assert t.count(b)==1
+t=t.replace(b,'            crate::arch::user::before(self.live.cell.root, self.live.tag, cpu);\n'+b)
+open(g,'w').write(t)
+p=r+'/kernel/src/arch/x86_64/user.rs'
+open(p,'a').write('''
+pub static PEEKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static AT: AtomicU64 = AtomicU64::new(0);
+/// Whether this CPU still holds the last page's translation (4: yes, 5: no).
+pub fn before(root: u64, tag: u16, _cpu: usize) {
+    use rhizo_hal::PhysicalMemory;
+    let virt = AT.load(Ordering::Relaxed) & !0xfff;
+    if virt == 0 || tag == 0 { return; }
+    let mut mem = crate::memory::DirectMap;
+    let pt = rhizo_mm::paging::PageTable::<super::platform::Format>::from_root(root);
+    match pt.translate(&mem, virt) { Some(t) if t.size == rhizo_mm::paging::PageSize::Small => {} _ => return }
+    let mut table = root;
+    for shift in [39, 30, 21] { table = mem.read_u64(table + (virt >> shift & 511) * 8) & 0x000f_ffff_ffff_f000; }
+    let slot = table + (virt >> 12 & 511) * 8;
+    let entry = mem.read_u64(slot);
+    let real = mem.read_u64(entry & 0x000f_ffff_ffff_f000);
+    let new = mem.read_u64(root);
+    mem.write_u64(slot, entry & !0x000f_ffff_ffff_f000 | root);
+    let cell = root | tag as u64 | NO_FLUSH;
+    let kernel = crate::memory::kernel_tables().root() | NO_FLUSH;
+    let seen: u64;
+    // SAFETY: probe only.
+    unsafe { asm!("mov cr3, {c}", "stac", "mov {b}, [{v}]", "clac", "mov cr3, {k}", c = in(reg) cell, b = out(reg) seen, v = in(reg) virt, k = in(reg) kernel) };
+    mem.write_u64(slot, entry);
+    if seen == real && real != new { PEEKS[4].fetch_add(1, Ordering::Relaxed); return; }
+    PEEKS[5].fetch_add(1, Ordering::Relaxed);
+    unsafe { asm!("mov cr3, {c}", "invlpg [{v}]", "mov cr3, {k}", c = in(reg) cell, v = in(reg) virt, k = in(reg) kernel) };
+}
+/// What the cell's tag still translates `virt` to, against its tables.
+pub fn peek(root: u64, tag: u16, virt: u64, same: bool) {
+    use rhizo_hal::PhysicalMemory;
+    let pt = rhizo_mm::paging::PageTable::<super::platform::Format>::from_root(root);
+    let Some(t) = pt.translate(&crate::memory::DirectMap, virt) else {
+        PEEKS[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if t.size != rhizo_mm::paging::PageSize::Small || tag == 0 { return; }
+    let _ = same;
+    AT.store(virt, Ordering::Relaxed);
+    let mut mem = crate::memory::DirectMap;
+    let mut table = root;
+    for shift in [39, 30, 21] { table = mem.read_u64(table + (virt >> shift & 511) * 8) & 0x000f_ffff_ffff_f000; }
+    let slot = table + (virt >> 12 & 511) * 8;
+    let entry = mem.read_u64(slot);
+    let cell = root | tag as u64 | NO_FLUSH;
+    let kernel = crate::memory::kernel_tables().root() | NO_FLUSH;
+    let read = |after: bool| -> u64 {
+        let seen: u64;
+        // SAFETY: probe only.
+        unsafe { asm!("mov cr3, {c}", "stac", "mov {b}, [{v}]", "clac", "test {f:e}, {f:e}", "jz 2f", "invlpg [{v}]", "2:", "mov cr3, {k}", c = in(reg) cell, b = out(reg) seen, v = in(reg) virt & !0xfff, f = in(reg) after as u32, k = in(reg) kernel) };
+        seen
+    };
+    let new = mem.read_u64(root);
+    for kind in 0..2usize {
+        let old = read(false);
+        mem.write_u64(slot, entry & !0x000f_ffff_ffff_f000 | root);
+        if kind == 1 { unsafe { asm!("invlpg [{}]", in(reg) virt & !0xfff) }; }
+        let seen = read(true);
+        mem.write_u64(slot, entry);
+        read(true);
+        PEEKS[kind * 2 + usize::from(seen == old && old != new)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+''')
+q=r+'/kernel/src/tests/smp.rs'; t=open(q).read()
+t=t.replace("missed {:?}\", crate::cell::missed()","missed {:?} plain fresh/stale, kernel-invlpg fresh/stale, before held/not {:?}\", crate::cell::missed(), crate::arch::user::PEEKS.each_ref().map(|n| n.load(core::sync::atomic::Ordering::Relaxed))"); assert "PEEKS" in t
+open(q,'w').write(t)
