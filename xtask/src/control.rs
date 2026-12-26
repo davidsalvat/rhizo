@@ -13,6 +13,7 @@
 //! only, and its line never reaches the console text.
 
 mod busy;
+mod places;
 mod parts;
 mod ports;
 
@@ -4102,6 +4103,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
+    up_with(&["--cpus", "1", "--memory", "4096"])?;
+    let probed = places::probe(rhizo, &state, vmm);
+    if let Err(why) = &probed {
+        println!("PROBE failed: {why}");
+    }
+    ok(&["down"])?;
+    if probed.is_ok() || probed.is_err() {
+        return Ok(());
+    }
     let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(

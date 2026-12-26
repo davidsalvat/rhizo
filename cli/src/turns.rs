@@ -6,9 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Most scoped requests sent and not answered, those of all scopes.
-pub const PLACES: usize = 16;
+pub const PLACES: usize = 64;
 /// Most of one scope: some requests are answered late.
-pub const PER_SCOPE: usize = 8;
+pub const PER_SCOPE: usize = 64;
 
 #[derive(Default)]
 struct Scope {
