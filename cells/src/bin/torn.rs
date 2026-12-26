@@ -8,9 +8,8 @@
 //! hole, and new memory is all zero. Then the code that makes the call maps
 //! the file it comes from over itself. With `code` only that, and the file
 //! has no call: the thread runs only what comes after it.
-//! `stale`: one maps a file and fresh memory in turns over the same range
-//! beside a thread that reads its last page, and reads there each time what
-//! it mapped last.
+//! `stale`: one maps a file over the same range again and again, and reads
+//! the last page each time, as the other thread always does.
 #![no_std]
 #![no_main]
 
@@ -170,44 +169,46 @@ fn over(at: usize) -> i32 {
     }
 }
 
-extern "C" fn last_reader(last: usize) -> usize {
+/// Reads the last page of `stale`, which holds a 2 whenever it is mapped.
+fn last(at: usize) {
+    // SAFETY: mapped and readable.
+    let byte = unsafe { ((at + LAST) as *const u8).read_volatile() };
+    check(byte == 2, "stale");
+}
+
+extern "C" fn last_reader(at: usize) -> usize {
     loop {
-        // SAFETY: mapped and readable from before this thread began.
-        let byte = unsafe { (last as *const u8).read_volatile() };
-        check(byte == 0 || byte == 2, "last page");
+        last(at);
     }
 }
 
+/// The last page of `stale`, in a last part of eight.
+const LAST: usize = PART + 7 * 4096;
+
 /// `stale`. The call has a long part, in which it is cut, and a last one of
-/// one page. Whichever CPU goes on with it holds that page's translation
-/// from a read before: both threads do nothing but read there.
+/// eight pages. Only the last of them is there before, and whichever CPU
+/// goes on with the call holds its translation: both threads do nothing but
+/// read it. Its frame, freed, is then that of a page before it, which hold
+/// a 3.
 fn stale(at: usize, stack: usize) -> i32 {
-    let fd = file(c"/twos", &[]);
-    let two = [2u8];
-    let n = syscall(nr::PWRITE64, [fd, two.as_ptr() as usize, 1, PART, 0, 0]);
-    check(n == 1, "pwrite");
-    let last = |byte: u8| {
-        // SAFETY: mapped and readable.
-        let got = unsafe { ((at + PART) as *const u8).read_volatile() };
-        check(got == byte, "stale");
-    };
-    let twos = || {
-        let r = syscall(nr::MMAP, [at, PART + 1, 1, 0x12, fd, 0]);
-        check(r == at as isize, "mmap of the file");
-    };
-    twos();
-    // The file's page stays mapped here: else its frame, freed, would be the
-    // next fresh page, and an old translation as good as the new one.
-    let r = syscall(nr::MMAP, [0, 1, 1, 0x02, fd, PART]);
-    check(r > 0, "mmap of the file's page");
-    let other = spawn_thread(last_reader, at + PART, stack, 0, &TID);
-    check(other > 0, "clone");
-    loop {
-        twos();
-        last(2);
-        map(at, PART + 1, 3, 0x10);
-        last(0);
+    let fd = file(c"/pages", &[]);
+    for i in (PART..=LAST).step_by(4096) {
+        let byte = [if i == LAST { 2u8 } else { 3 }];
+        let n = syscall(nr::PWRITE64, [fd, byte.as_ptr() as usize, 1, i, 0, 0]);
+        check(n == 1, "pwrite");
     }
+    for round in 0.. {
+        let r = syscall(nr::MMAP, [at, LAST + 1, 1, 0x12, fd, 0]);
+        check(r == at as isize, "mmap of the file");
+        last(at);
+        if round == 0 {
+            let other = spawn_thread(last_reader, at, stack, 0, &TID);
+            check(other > 0, "clone");
+        }
+        let r = syscall(nr::MUNMAP, [at + PART, LAST - PART, 0, 0, 0, 0]);
+        check(r == 0, "munmap");
+    }
+    0
 }
 
 /// Whether the kernel can write at `at`.
