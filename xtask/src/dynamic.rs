@@ -69,7 +69,9 @@ pub fn build(out: &Path) -> Result {
     let [hello, distro, node] = roots();
     let native = crate::differential::unavailable_reason().is_none();
     fresh(&hello, "usr/bin")?;
-    compile_hello(&hello.join("usr/bin/hello"))?;
+    for program in ["hello", "self"] {
+        compile(program, &hello.join("usr/bin").join(program))?;
+    }
     pack(&hello, native, &out.join("dynamic-files"))?;
     let node_files = out.join("node-files");
     if std::env::var_os("RHIZO_NODE").is_some() {
@@ -143,8 +145,8 @@ fn copy(from: &Path, to: &Path) -> Result {
 }
 
 /// `cells/c/dynamic/hello.c`, linked dynamically with the system glibc.
-fn compile_hello(target: &Path) -> Result {
-    let source = crate::workspace_root().join("cells/c/dynamic/hello.c");
+fn compile(program: &str, target: &Path) -> Result {
+    let source = crate::workspace_root().join(format!("cells/c/dynamic/{program}.c"));
     let cc = crate::c_compiler();
     let status = Command::new(cc)
         .args(["-O2", "-o"])
@@ -154,21 +156,22 @@ fn compile_hello(target: &Path) -> Result {
     if matches!(&status, Ok(s) if s.success()) {
         return Ok(());
     }
-    Err(
-        Failure::new("build", "cannot compile the dynamic C cell `hello`")
-            .location(source.display().to_string())
-            .expected("a dynamically linked executable")
-            .actual(match status {
-                Ok(s) => s.to_string(),
-                Err(e) => e.to_string(),
-            })
-            .reproduce(format!(
-                "{cc} -O2 -o {} {}",
-                target.display(),
-                source.display()
-            ))
-            .into_error(),
+    Err(Failure::new(
+        "build",
+        format!("cannot compile the dynamic C cell `{program}`"),
     )
+    .location(source.display().to_string())
+    .expected("a dynamically linked executable")
+    .actual(match status {
+        Ok(s) => s.to_string(),
+        Err(e) => e.to_string(),
+    })
+    .reproduce(format!(
+        "{cc} -O2 -o {} {}",
+        target.display(),
+        source.display()
+    ))
+    .into_error())
 }
 
 /// The standard library `python3` needs for `cells/python/dynamic_demo.py`

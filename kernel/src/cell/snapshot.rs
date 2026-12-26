@@ -38,6 +38,21 @@ pub fn to_place(snapshot: &mut Snapshot) {
     snapshot.set_tree(&spec);
 }
 
+/// Before the threads of `live`, which no CPU runs, are kept without the
+/// progress of their calls: a memory call cut half way is made again from
+/// its start (design D2 of `bound-long-calls`). `false`: no memory for it.
+fn undo_cut(live: &mut Live) -> bool {
+    if live.cell.threads.open == 0 {
+        return true;
+    }
+    live.clean = 0;
+    let frames = &mut cell_frames(&live.frames);
+    sharing(live.shares, || {
+        live.abi
+            .undo_cut::<Format>(&mut live.cell, &mut DirectMap, &mut CpuTlb, frames)
+    })
+}
+
 impl Host {
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
@@ -47,6 +62,10 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
+        if !undo_cut(&mut live) {
+            self.requeue(live, wake);
+            return None;
+        }
         // Its writable pages are its own: their frames pass to the snapshot
         // (design D2 of `incremental-suspend`), but for its wipe ranges'.
         // Any other page may be copied.
@@ -249,9 +268,7 @@ impl Host {
     pub fn load_template(&mut self, snapshot: Snapshot) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
         let live = self.restore(snapshot, Resume::Eager, (false, false), None)?;
-        if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
-        }
+        free_tag(live.tag);
         let id = live.cell.id;
         self.keep_template(*live);
         Ok(id)
@@ -501,7 +518,7 @@ impl Host {
                 memory::RESERVE.add(-self.copy_holds(id, own) * n as i64);
             }
             for child in &children {
-                self.discard(child);
+                Self::discard(child);
             }
             return None;
         }
@@ -596,6 +613,8 @@ impl Host {
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
         parent.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+        #[cfg(feature = "ktest")]
+        held_by(crate::arch::cpu::index(), parent.tag, parent.cell.id);
         parent.shares = true;
         self.requeue(parent, wake);
         if children.len() < n {
@@ -603,7 +622,7 @@ impl Host {
                 memory::RESERVE.add(-self.copy_holds(id, memory) * n as i64);
             }
             for child in &children {
-                self.discard(child);
+                Self::discard(child);
             }
             return None;
         }
@@ -631,10 +650,8 @@ impl Host {
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
     /// no trace (no [`Finished`]). What its limit set aside stays so.
-    pub(super) fn discard(&mut self, live: &Live) {
-        if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
-        }
+    pub(super) fn discard(live: &Live) {
+        free_tag(live.tag);
         release_sockets(&live.fs, live.cell.id, true);
         sharing(true, || {
             space::destroy(
@@ -682,7 +699,7 @@ impl Host {
         if !wx.is_empty() {
             live.demand.wx = wx;
             if wipe && !wipe_copy(&live) {
-                self.discard(&live);
+                Self::discard(&live);
                 return None;
             }
         }
@@ -715,17 +732,15 @@ impl Host {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
-        if let Some(lazy) = live.demand.lazy.as_mut()
-            && !lazy.finish(&pt, &live.frames)
-        {
+        let undone = undo_cut(&mut live);
+        let lazy = live.demand.lazy.as_mut();
+        if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);
             return false;
         }
         sync_fp(&mut live, true);
         user::release_user(live.cell.root, live.tag);
-        if live.tag != 0 {
-            self.locked(|s| s.tags.free(live.tag));
-        }
+        free_tag(live.tag);
         self.keep_template(*live);
         self.pause_deadline(id);
         true
@@ -918,7 +933,7 @@ impl Host {
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
-            self.discard(&copies[0]);
+            Self::discard(&copies[0]);
             return None;
         }
         if let Some(held) = held {

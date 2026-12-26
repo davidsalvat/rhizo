@@ -35,6 +35,8 @@ pub trait Frames {
             _ => self.alloc_large(),
         }
     }
+    /// Told that a cell's own memory limit refused it a page.
+    fn over_limit(&mut self) {}
     /// [`alloc`](Self::alloc) or [`alloc_large`](Self::alloc_large) for a
     /// cell whose memory limit set the frames aside in `aside`, which they
     /// leave as they are taken: an allocator several CPUs use does both in
