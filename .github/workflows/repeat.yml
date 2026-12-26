@@ -1,0 +1,39 @@
+name: Repeat
+on:
+  push:
+    branches: [w10-repeat-b89]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+        on: ["ktest"]
+    env:
+      RHIZO_JOBS: "1"
+      RHIZO_SHARDS: "1"
+    steps:
+      - id: cpu
+        run: |
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
+          echo "cpu is$cpu"
+          uname -r; lscpu | grep -i 'hyperv\|virtual\|stepping\|model:'; grep -m1 microcode /proc/cpuinfo
+          grep . /sys/module/kvm_amd/parameters/* /sys/module/kvm/parameters/* 2>/dev/null || true
+          case "$cpu" in
+            *9V45*) kinds=051212 ;;
+            *) kinds= ;;
+          esac
+          echo "kinds=$kinds" >> "$GITHUB_OUTPUT"
+      - if: steps.cpu.outputs.kinds
+        uses: actions/checkout@v4
+      - if: steps.cpu.outputs.kinds
+        uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - if: steps.cpu.outputs.kinds
+        run: bash .github/repeat.sh ${{ steps.cpu.outputs.kinds }} 1500 --vmm firecracker --only ${{ matrix.on }}

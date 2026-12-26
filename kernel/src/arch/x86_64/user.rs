@@ -281,33 +281,21 @@ pub fn fp_load(state: &FpState) {
     }
 }
 
-/// Whether this CPU has PCIDs and cells take them as tags
-/// ([`X86::takes_tags`](rhizo_core::speculation::X86::takes_tags)).
-pub(super) fn takes_tags() -> bool {
-    let leaf = core::arch::x86_64::__cpuid(1);
-    let cpu = rhizo_core::speculation::X86 {
-        amd: amd_like(),
-        signature: leaf.eax,
-        ..Default::default()
-    };
-    leaf.ecx & (1 << 17) != 0 && cpu.takes_tags(leaf.ecx & (1 << 31) != 0)
-}
-
 /// Enables UMIP, SMEP and SMAP, and PCIDs where cells take tags
 /// ([`takes_tags`]); returns the highest tag cells may use (4095), or 0
 /// without PCIDs (every switch flushes). Call once, on the boot CPU, before
 /// the others start.
-pub fn init_tags() -> u16 {
+pub fn init_tags(asked: bool) -> u16 {
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);
     init_cpu_features();
     #[cfg(feature = "ktest")]
     let takes = match turn() {
-        2 => false,
-        _ => core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0,
+        1 | 2 => false,
+        _ => asked || core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0,
     };
     #[cfg(not(feature = "ktest"))]
-    let takes = takes_tags();
+    let takes = asked && core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0;
     if !takes {
         return 0;
     }
@@ -318,8 +306,7 @@ pub fn init_tags() -> u16 {
 }
 
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
-/// 1 without KPTI and with a cell's tag dropped by `INVPCID` right after its
-/// flushing load of CR3, 2 without tags, 3 with everything flushed (CR4) at
+/// 1 without tags nor KPTI, 2 without tags, 3 with everything flushed (CR4) at
 /// a flushing entry, 4 the same without KPTI, 5 without KPTI, 6 with the
 /// change and without KPTI, 7 with everything dropped by
 /// `INVPCID` there, 8 with the change, 9 with no tag given twice.
@@ -441,6 +428,9 @@ fn enable_pcid() {
     }
 }
 
+/// RFLAGS trap flag: the CPU traps after each instruction.
+const TF: u64 = 1 << 8;
+
 /// RFLAGS direction flag (string instructions run backwards) and
 /// alignment-check flag (also lifts SMAP in ring 0).
 const DF: u64 = 1 << 10;
@@ -455,6 +445,8 @@ fn kernel_flags() -> u64 {
 }
 
 fn load_cr3(value: u64) {
+    #[cfg(feature = "ktest")]
+    owed::NOW[index()].store(value & 0x000f_ffff_ffff_f000, Ordering::SeqCst);
     // SAFETY: every value loaded is a cell root (sharing the kernel half) or
     // the kernel's own tables, so the kernel keeps running unchanged.
     unsafe { asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
@@ -493,6 +485,13 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
             super::cpu::flush_all();
         }
     }
+    #[cfg(feature = "ktest")]
+    let on = {
+        owed::entering(cpu, tag, flush);
+        // With KPTI the entry code loads the cell's tables, and the
+        // kernel's again on the way back.
+        owed::NOW[cpu].swap(root, Ordering::SeqCst)
+    };
     let vector = if needs != 0 {
         enter_with_needs(needs, cpu, cr3, tag, flush, regs)
     } else {
@@ -503,6 +502,10 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
         // kernel stack and callee-saved registers.
         unsafe { rhizo_enter_cell(regs, sysret as u64) }
     };
+    #[cfg(feature = "ktest")]
+    if kpti() {
+        owed::NOW[cpu].store(on, Ordering::SeqCst);
+    }
     debug_assert_eq!(
         kernel_flags() & (DF | AC),
         0,
@@ -677,10 +680,6 @@ fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> b
             drop_all();
         }
         load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
-        #[cfg(feature = "ktest")]
-        if flush && turn() == 1 && tag != 0 {
-            drop_by_invpcid(1, tag);
-        }
     }
     prepare_entry(cpu, other, regs)
 }
@@ -764,10 +763,13 @@ fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
     // system call. Threads of a cell share CR3, so this is a property of
     // the registers entered, not of the last exit (design D9 of
     // `add-threads`). It also needs a canonical lower-half RIP (else it
-    // faults in ring 0).
-    let user_flags = (regs.flags & 0xdd5) | 0x202;
-    let sysret =
-        regs.pc < 0x0000_8000_0000_0000 && regs.gpr[2] == regs.pc && regs.gpr[10] == user_flags;
+    // faults in ring 0). And TF clear: SYSRETQ traps before the cell's next
+    // instruction, IRETQ after it, so a cell back from its handler of that
+    // trap would never run the instruction.
+    let sysret = regs.pc < 0x0000_8000_0000_0000
+        && regs.gpr[2] == regs.pc
+        && regs.gpr[10] == regs.flags
+        && regs.flags & !(0xdd5 & !TF) == 0x202;
     if other && segments_loaded() {
         clear_segments();
     }
@@ -1098,4 +1100,124 @@ fn set_cpuid_faulting(hide: bool) {
     // and clearing bit 0 is what the MSR holds from reset otherwise; the
     // bit changes only what `CPUID` does at CPL 3.
     unsafe { wrmsr(MISC_FEATURES_ENABLES, hide as u64) };
+}
+
+/// What each CPU may still hold of each cell, kept apart from the marks the
+/// cell host keeps, and checked against them.
+#[cfg(feature = "ktest")]
+pub mod owed {
+    use super::*;
+
+    const CPUS: usize = 4;
+    const TAGS: usize = 4096;
+    const IDS: usize = 1 << 16;
+    /// The root in each CPU's CR3.
+    pub static NOW: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+    /// The cell each CPU works on, and its marks: `clean`, and in bit 32
+    /// whether it runs as a gang.
+    static WORKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+    static MARKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+    /// Times each cell's translations shrank, by identifier (never reused).
+    static SHRANK: [AtomicU32; IDS] = [const { AtomicU32::new(0) }; IDS];
+    /// Per CPU and tag: the last cell that dropped it there, and how often
+    /// that cell had shrunk then.
+    static HELD: [[AtomicU64; TAGS]; CPUS] = [const { [const { AtomicU64::new(0) }; TAGS] }; CPUS];
+    /// Unflushed entries checked.
+    pub static CHECKED: AtomicU64 = AtomicU64::new(0);
+
+    fn state(id: u32) -> u64 {
+        (id as u64) << 32 | SHRANK[id as usize % IDS].load(Ordering::SeqCst) as u64
+    }
+
+    /// Where cell `id` is noted: by its tag, or, so that the marks are
+    /// checked without tags too, by its identifier.
+    fn slot(id: u32, tag: u16) -> usize {
+        match tag {
+            0 => id as usize % TAGS,
+            t => t as usize % TAGS,
+        }
+    }
+
+    /// This CPU works on cell `id` from now on.
+    pub fn works_on(id: u32) {
+        WORKS[index()].store(id, Ordering::Relaxed);
+    }
+
+    /// The marks this CPU is about to enter with.
+    pub fn marks(clean: u32, gang: bool) {
+        MARKS[index()].store(clean as u64 | (gang as u64) << 32, Ordering::Relaxed);
+    }
+
+    /// This CPU enters the cell it works on, tagged `tag`.
+    pub fn entering(cpu: usize, tag: u16, flush: bool) {
+        let id = WORKS[cpu].load(Ordering::Relaxed);
+        if id == 0 {
+            return;
+        }
+        let (now, held) = (state(id), &HELD[cpu][slot(id, tag)]);
+        if flush {
+            held.store(now, Ordering::SeqCst);
+            return;
+        }
+        CHECKED.fetch_add(1, Ordering::Relaxed);
+        let was = held.load(Ordering::SeqCst);
+        let marks = MARKS[cpu].load(Ordering::Relaxed);
+        assert!(
+            was == now,
+            "OWED cpu {cpu} tag {tag} gang {} kpti {} clean {:#x}: enters cell {id} (shrank {}) unflushed, last dropped for cell {} (shrank {})",
+            marks >> 32,
+            kpti(),
+            marks as u32,
+            now as u32,
+            was >> 32,
+            was as u32
+        );
+    }
+
+    /// The translations of cell `id` shrank; `here`: this CPU dropped the
+    /// whole tag.
+    pub fn shrank(id: u32, tag: u16, here: bool) {
+        SHRANK[id as usize % IDS].fetch_add(1, Ordering::SeqCst);
+        if here && !kpti() {
+            HELD[index()][slot(id, tag)].store(state(id), Ordering::SeqCst);
+        }
+    }
+
+    /// The cell this CPU works on lost translations, which this CPU dropped
+    /// one by one: it owes nothing more if it owed nothing.
+    pub fn shrank_mine() {
+        let (cpu, id) = (index(), WORKS[index()].load(Ordering::Relaxed));
+        if id == 0 {
+            return;
+        }
+        let before = state(id);
+        SHRANK[id as usize % IDS].fetch_add(1, Ordering::SeqCst);
+        if kpti() {
+            return;
+        }
+        let tag = NOW_TAG[cpu].load(Ordering::Relaxed) as u16;
+        let _ = HELD[cpu][slot(id, tag)].compare_exchange(
+            before,
+            state(id),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+    /// The tag of the cell each CPU works on.
+    static NOW_TAG: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+    /// Notes the tag of [`works_on`]'s cell.
+    pub fn tagged(tag: u16) {
+        NOW_TAG[index()].store(tag as u32, Ordering::Relaxed);
+    }
+
+    /// The tables under `root` are about to be freed.
+    pub fn unloaded(root: u64, what: &str) {
+        for (cpu, now) in NOW.iter().enumerate() {
+            assert!(
+                now.load(Ordering::SeqCst) != root,
+                "LOADED cpu {cpu} still has {root:#x} kpti {}: {what}",
+                kpti()
+            );
+        }
+    }
 }

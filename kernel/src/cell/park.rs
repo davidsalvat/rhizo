@@ -100,6 +100,11 @@ pub(super) fn park(live: &mut Live) -> bool {
     // left only when another CPU could take it next. Nothing may walk
     // them once freed; the next entry loads the cell's new root.
     user::leave_user();
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    {
+        user::owed::unloaded(live.cell.root, "parked");
+        user::owed::shrank(live.cell.id, live.tag, false);
+    }
     let pt = PageTable::<Format>::from_root(live.cell.root);
     let Ok(list) = pt.park(&mut DirectMap, &mut KernelFrames) else {
         return false;

@@ -245,6 +245,11 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     // Its old translations go before its old frames do.
     user::flush_user(live.cell.root, live.tag);
     live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    {
+        user::owed::shrank(live.cell.id, live.tag, true);
+        user::owed::unloaded(old.root(), "unshared");
+    }
     sharing(live.shares, || {
         space::destroy(old, &mut DirectMap, &mut KernelFrames)
     });
@@ -268,7 +273,7 @@ fn shares_private(
 /// the kernel holds (a page a cache holds never tells a cell another's
 /// end). Under [`SHARING`].
 fn still_shared(pt: &PageTable<Format>) -> bool {
-    pt.shares(&DirectMap, &KernelFrames, &mut kept_frames())
+    pt.shares(&DirectMap, &KernelFrames, &mut public_frames(Vec::new()))
 }
 
 /// Frees `pt`, whose tables and pages other cells may share.

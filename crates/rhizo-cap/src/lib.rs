@@ -34,6 +34,7 @@ mod grants;
 pub mod limits;
 pub mod modules;
 mod tree;
+pub mod walk;
 
 pub use channels::{Channels, ROOM, Recv};
 pub use egress::{Egress, Proto, Rule};
@@ -95,6 +96,9 @@ pub enum Error {
     /// An exposure check that would pass its bound of work (`EMLINK`,
     /// design D10 of `park-idle-cells`).
     TooComplex,
+    /// The cell is in the subtree of a kill, suspend or end walking it
+    /// (`EAGAIN`, design D1 of `tree-in-parts`): try again once it is done.
+    Closing,
 }
 
 #[cfg(test)]

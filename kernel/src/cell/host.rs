@@ -609,6 +609,7 @@ impl Host {
         let random = start_random();
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
+        let used = Meter::new(0, u64::MAX);
         let cell = rhizo_abi::exec::<Format, _, _>(
             id,
             user::MACHINE,
@@ -617,13 +618,13 @@ impl Host {
             kernel_half,
             &mut DirectMap,
             &mut NewSpace,
-            &mut KernelFrames,
+            &mut cell_frames(&used),
             &mut KernelPages,
             argv,
             envp,
             random,
         )?;
-        let mut live = self.new_live(cell, capture, echo, files, 0);
+        let mut live = self.new_live(cell, capture, echo, files, used.used());
         if !self.enter_root(&mut live.cell) {
             self.discard(&live);
             return Err(ElfError::OutOfMemory.into());

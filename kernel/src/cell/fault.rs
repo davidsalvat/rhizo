@@ -29,6 +29,8 @@ impl Tlb for CellTlb<'_> {
         }
         CpuTlb.flush_page(virt);
         self.shrank = true;
+        #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+        user::owed::shrank_mine();
     }
 
     fn flush_pages(&mut self, virt: u64, count: u64) {
@@ -39,6 +41,8 @@ impl Tlb for CellTlb<'_> {
             CpuTlb.flush_page(virt + i * FRAME_SIZE);
         }
         self.shrank = true;
+        #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+        user::owed::shrank_mine();
     }
 
     /// The parts of a group: the other CPUs held once.
@@ -48,6 +52,8 @@ impl Tlb for CellTlb<'_> {
         }
         CpuTlb.flush_some(virt, parts);
         self.shrank = true;
+        #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+        user::owed::shrank_mine();
     }
 }
 

@@ -367,11 +367,16 @@ It asks before it takes:
 | Take `n` frames | `used + n` if within the limit, else refused | the allocation takes them out of it, under the frames' lock |
 | The allocation fails | `used - n` | unchanged |
 | Give back a frame others map | unchanged | unchanged |
-| Give back the last mapping of `n` | `used - n`, after they are free | `+ n` |
-| The lead's limit moves, or a child cell is carved from it | the limit changes if `used` fits | the difference |
+| Give back the last mapping of `n` | `used - n`, after the next column | `+ n`, in the section of the allocator's lock in which they become free |
+| The lead's limit moves, or a child cell is carved from it | the limit changes if `used` fits, in one exchange of both | the difference |
+| The lead ends | what is left of the limit stays set aside until its parent has it back, as `Meter::end` does | the parent's step |
 
-Frames are free before they are set aside again, so free frames never fall below
-`RESERVE`. File blocks, pipes and other kernel memory are charged in bytes, whole
+A frame is never free without being set aside, not even for a moment: a cell
+without a limit on another CPU could take it, and the crew be refused within its
+limit. This is the path of `count-inherited-memory` 1.3 (`Metered::free`).
+`used` and the limit are two halves of **one 64-bit word**, changed by compare and
+exchange. As two atomics, a process could pass its check against the old limit
+while a child is carved out. File blocks, pipes and other kernel memory are charged in bytes, whole
 frames of them to the account.
 
 **How the two kinds are told apart.** A process's `Meter` has a cap of 0 and

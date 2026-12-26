@@ -289,23 +289,40 @@ fn own_state(_: u64) -> u64 {
     use super::cpu::{CR0, CR4, EFER, EFER_BITS, rdmsr};
     const LMA: u64 = 1 << 10; // set by the CPU: long mode is active
     const TS: u64 = 1 << 3;
-    const PCIDE: u64 = 1 << 17;
     let (cr0, cr4): (u64, u64);
     // SAFETY: reading control registers has no side effects.
     unsafe { core::arch::asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4) };
     assert_eq!(cr0 & !TS, u64::from(CR0), "CR0");
     let guards = super::user::user_guards();
-    let tags = if super::user::tags_on() { PCIDE } else { 0 };
+    let tags = if super::user::tags_on() { 1 << 17 } else { 0 };
     assert_eq!(cr4, u64::from(CR4) | guards | tags, "CR4");
     // SAFETY: EFER exists on every CPU with long mode.
     let efer = unsafe { rdmsr(EFER) };
     let auto_ibrs = super::speculation::auto_ibrs();
     assert_eq!(efer, u64::from(EFER_BITS) | LMA | auto_ibrs, "EFER");
-    for msr in [0x174, 0xC000_0083, 0xC000_0102] {
-        // SAFETY: SYSENTER_CS, CSTAR and KERNEL_GS_BASE exist on every CPU
-        // with long mode.
+    for msr in [0x174, 0x1d9, 0xC000_0083, 0xC000_0102] {
+        // SAFETY: SYSENTER_CS, DEBUGCTL, CSTAR and KERNEL_GS_BASE exist on
+        // every CPU with long mode.
         assert_eq!(unsafe { rdmsr(msr) }, 0, "MSR {msr:#x}");
     }
+    // What can come right after a SYSCALL has a stack of its own: the
+    // `ist` byte of each gate.
+    let mut idtr = [0u16; 5];
+    // SAFETY: SIDT writes 10 bytes.
+    unsafe { core::arch::asm!("sidt [{}]", in(reg) &mut idtr, options(nostack)) };
+    let base = (1..5).fold(0, |b, i| b | u64::from(idtr[i]) << (16 * (i - 1)));
+    for vector in [1, 2, 8, 18] {
+        // SAFETY: the kernel's IDT has 256 gates of 16 bytes, which are only
+        // read after boot.
+        let ist = unsafe { *((base + vector * 16 + 4) as *const u8) };
+        assert_eq!(ist, 1, "the stack of vector {vector}");
+    }
+    // No breakpoint is on: one on a cell's data, hit as it loads SS, would
+    // trap at the kernel's first instruction after a `SYSCALL`.
+    let dr7: u64;
+    // SAFETY: reading DR7 has no side effects.
+    unsafe { core::arch::asm!("mov {}, dr7", out(reg) dr7) };
+    assert_eq!(dr7 & 0xff, 0, "DR7");
     0
 }
 

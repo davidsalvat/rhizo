@@ -33,6 +33,7 @@ mod cpython;
 mod density;
 mod disk;
 mod dynamic;
+mod exec;
 mod files;
 mod fork;
 mod handles;
@@ -85,6 +86,7 @@ const AREAS: &[&[TestCase]] = &[
     stack::ALL,
     libc::ALL,
     cpu::ALL,
+    exec::ALL,
     files::ALL,
     disk::ALL,
     volumes::ALL,

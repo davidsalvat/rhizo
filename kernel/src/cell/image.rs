@@ -480,7 +480,8 @@ impl Frames for ImageFrames {
 
     fn alloc_large(&mut self) -> Option<u64> {
         let _p = cost::scope(Part::Frames);
-        memory::alloc_for_cell((LARGE_PAGE_SIZE / FRAME_SIZE) as usize)
+        let take = || memory::alloc_for_cell((LARGE_PAGE_SIZE / FRAME_SIZE) as usize);
+        take().or_else(|| crate::heap::trimmed_for(take))
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {

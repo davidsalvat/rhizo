@@ -18,9 +18,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use rhizo_abi::{
-    Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, Share, own_copy,
-};
+use rhizo_abi::{Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, own_copy};
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
 use rhizo_cell::memory::{Paged, Pager};
@@ -248,8 +246,9 @@ static MAX_TAG: AtomicU16 = AtomicU16::new(0);
 /// runs with it (spec `isolation`, design D1 of `add-kpti`); returns how
 /// many CPUs are online. `clear_buffers`: clear the CPU's buffers even if
 /// it leaks them and does not show that it can (design D5 of
-/// `contain-speculation`). Call once, before any [`Host`].
-pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
+/// `contain-speculation`). `tags`: tag translations on x86_64 too, for
+/// measurements (change `untag-x86-cells`). Call once, before any [`Host`].
+pub fn init(smp: Option<u16>, clear_buffers: bool, tags: bool) -> usize {
     crate::heap::window::init();
     frames::init_refs();
     let (generator, strong) =
@@ -264,7 +263,7 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         );
     }
     irq::init(SLICE_NS);
-    let tags = user::init_tags();
+    let tags = user::init_tags(tags);
     MAX_TAG.store(tags, Ordering::Relaxed);
     if tags == 0 {
         use core::fmt::Write;

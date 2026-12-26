@@ -23,9 +23,9 @@ while [ $SECONDS -lt $end ]; do
     ok=$((ok + 1)); how=passed
   else
     bad=$((bad + 1)); how=failed
-    grep -a -A3 '^PANIC\|^hist\|^look live\|^look entered\|^silent' "$log" > "$log.seen" || tail -n 5 "$log" > "$log.seen"
-    cut -c1-6000 "$log.seen"
+    grep -a -A6 '^PANIC\|^hist\|^look live\|^look entered\|^silent' "$log" > "$log.seen" || tail -n 5 "$log" > "$log.seen"
+    cut -c1-12000 "$log.seen"
   fi
-  echo "boot $n $how in $((SECONDS - from)) s; $(grep -a -o 'turn=[0-9]' "$log" | head -n 1)${pin:+ pinned}; passed $ok, failed $bad"
+  echo "boot $n $how in $((SECONDS - from)) s; $(grep -a -o 'turn=[0-9]' "$log" | head -n 1) $(grep -a -o 'checked [0-9]* entries' "$log" | head -n 1)${pin:+ pinned}; passed $ok, failed $bad"
 done
 if [ -n "$PIN" ]; then kill %1; grep -c "new affinity" /tmp/pins; fi

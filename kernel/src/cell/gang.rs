@@ -24,7 +24,7 @@ pub(super) struct Gang {
     /// (`Host::with_live`, checked in [`leave_gang`]).
     counted: bool,
     /// [`Live::clean`], read as CPUs enter the cell's code.
-    clean: AtomicU32,
+    pub(super) clean: AtomicU32,
     /// The cell ended: the CPUs running its threads leave (design D6).
     ending: AtomicBool,
     /// The cell has signal state: a CPU looks for signals its thread can
@@ -144,6 +144,8 @@ impl Gang {
             None
         } else {
             let flush = self.clean.load(Ordering::SeqCst) & (1 << cpu) == 0;
+            #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+            user::owed::marks(self.clean.load(Ordering::SeqCst), true);
             if flush {
                 self.clean.fetch_or(flushed_on(cpu), Ordering::SeqCst);
             }
@@ -538,6 +540,11 @@ fn run_gang(
     // SAFETY: `cpu` is counted in `Shared::gangs` for this gang until
     // `leave_gang` below, and only the last CPU to leave frees it.
     let gang = unsafe { ptr.0.as_ref() };
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    {
+        user::owed::works_on(gang.id);
+        user::owed::tagged(gang.tag);
+    }
     // As in `run_slice`: the first tick may predate the slice.
     let mut ticks = 0;
     let mut next = first;

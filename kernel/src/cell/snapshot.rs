@@ -584,6 +584,8 @@ impl Host {
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
         parent.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+        #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+        user::owed::shrank(parent.cell.id, parent.tag, true);
         parent.shares = true;
         self.requeue(parent, wake);
         if children.len() < n {
@@ -605,7 +607,7 @@ impl Host {
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
-    /// no trace (no [`Finished`]).
+    /// no trace (no [`Finished`]). What its limit set aside stays so.
     pub(super) fn discard(&mut self, live: &Live) {
         if live.tag != 0 {
             self.locked(|s| given_back(s, live.tag));
@@ -615,7 +617,7 @@ impl Host {
             space::destroy(
                 PageTable::<Format>::from_root(live.cell.root),
                 &mut DirectMap,
-                &mut KernelFrames,
+                &mut cell_frames(&live.frames),
             )
         });
     }

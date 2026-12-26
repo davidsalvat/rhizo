@@ -596,6 +596,8 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         }
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
+            #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+            user::owed::unloaded(live.cell.root, "ended");
             sharing(live.shares, || {
                 space::destroy(
                     PageTable::<Format>::from_root(live.cell.root),

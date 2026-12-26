@@ -214,8 +214,11 @@ pub enum VmResult {
     Failed,
     /// The VMM ended without a success or failure report.
     Abnormal(Option<i32>),
-    /// The VM did not finish before the time limit and was killed.
+    /// The VM printed nothing for [`RunOptions::timeout`] and was killed.
     TimedOut,
+    /// The VM ran for all of [`RunOptions::limit`], this long, and was
+    /// killed.
+    PastLimit(Duration),
     /// The run was stopped by the host right after the ready marker.
     StoppedAtReady,
 }
@@ -343,6 +346,9 @@ pub struct RunOptions {
     /// Kill the VM after this long without console output: a hang, not a
     /// long run that keeps making progress.
     pub timeout: Duration,
+    /// Kill the VM after this long in all, whatever it prints: a hang that
+    /// goes on printing (the test steps).
+    pub limit: Option<Duration>,
     /// Echo console output to the terminal.
     pub echo: bool,
     /// QEMU acceleration.
@@ -922,7 +928,11 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
         .then(|| Disk::create(&scratch))
         .transpose()?;
     let disk = disk.as_ref().map(|d| d.0.as_path());
-    let mut cmd = command(vmm, guest, &opts, disk, &scratch)?;
+    watch(vmm, command(vmm, guest, &opts, disk, &scratch)?, &opts)
+}
+
+/// Runs `cmd`, which starts a VM of `vmm`, as [`run`] says.
+fn watch(vmm: Vmm, mut cmd: Command, opts: &RunOptions) -> Result<VmRun> {
     cmd.stdin(if opts.gdb {
         Stdio::inherit()
     } else {
@@ -1019,6 +1029,11 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
                 let _ = child.wait();
                 break VmResult::TimedOut;
             }
+            Ok(None) if opts.limit.is_some_and(|l| started.elapsed() >= l) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break VmResult::PastLimit(opts.limit.expect("just seen"));
+            }
             Ok(None) => thread::sleep(Duration::from_millis(1)),
             Err(e) => return Err(format!("failed to wait for {}: {e}", vmm.id())),
         }
@@ -1027,13 +1042,15 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
     let stderr_text = stderr_reader.join().unwrap_or_default();
 
     let output = String::from_utf8_lossy(&captured.lock().expect("capture lock")).into_owned();
-    if result == VmResult::TimedOut && opts.echo {
-        crate::report::text(&format!(
-            "\n[xtask] VM killed after {}s without output",
-            opts.timeout.as_secs()
-        ));
+    let killed = match result {
+        VmResult::TimedOut => Some(format!("{}s without output", opts.timeout.as_secs())),
+        VmResult::PastLimit(l) => Some(format!("{}s in all, still printing", l.as_secs())),
+        _ => None,
+    };
+    if let (Some(after), true) = (&killed, opts.echo) {
+        crate::report::text(&format!("\n[xtask] VM killed after {after}"));
     }
-    if matches!(result, VmResult::Abnormal(_) | VmResult::TimedOut)
+    if (killed.is_some() || matches!(result, VmResult::Abnormal(_)))
         && !stderr_text.trim().is_empty()
     {
         crate::report::text(&format!(
@@ -1072,6 +1089,23 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec `kernel-testing`, "A hang that goes on printing". The stand-in
+    /// for the VM would end by itself after 20 s.
+    #[test]
+    fn a_vm_that_prints_for_ever_is_ended_by_the_limit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "for i in $(seq 100); do echo tick; sleep 0.2; done"]);
+        let limit = Duration::from_secs(2);
+        let opts = RunOptions {
+            timeout: Duration::from_secs(60),
+            limit: Some(limit),
+            ..control_options(None)
+        };
+        let run = watch(Vmm::QemuVirt, cmd, &opts).unwrap();
+        assert_eq!(run.result, VmResult::PastLimit(limit));
+        assert!(run.output.starts_with("tick\n"), "{}", run.output);
+    }
 
     #[test]
     fn pss_comes_from_smaps_rollup() {

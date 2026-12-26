@@ -29,7 +29,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.spawn_us/rhizo/<vmm>` | timing | Time to create the `hello` cell (tables, image, stack; the image copied from its executable kept loaded, see below), measured inside the kernel over 101 runs per boot (`bench-cell` build) |
 | `cell.run_us/rhizo/<vmm>` | timing | Median time from spawn to the cell's exit and teardown (every frame returned) |
 | `cell.pt_frames` | deterministic | Page-table frames of the `hello` cell's own half |
-| `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags (ASID/PCID) |
+| `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags where cells have them (AArch64; change `untag-x86-cells`) |
 | `cell.suspend_us/rhizo/<vmm>` | timing | Suspending the `ballast` cell (8 MiB written) into a snapshot, its frames moved into it (change `incremental-suspend`), median of 14 |
 | `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
 | `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
@@ -60,7 +60,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `workload.agent_cpython_model_us/rhizo/<vmm>` | timing | The part of those turns spent on the model: from sending the request to having read the whole answer (network card, TCP, the host's server), as the agent times it |
 | `workload.agent_suspend_resume_us/rhizo/<vmm>` | timing | In the same runs, the agent suspended in its pause after a turn and resumed eagerly (every page back, nothing left to page faults), its connection to the model parked in the kernel meanwhile |
 | `workload.agent_fork_us/rhizo/<vmm>` | timing | In the same runs, the agent frozen at its decision point as a template and three cells started from it, each told its branch in `/branch`, until every branch has printed its first line |
-| `workload.dynamic_run_us/rhizo/<vmm>` | timing | The dynamically linked `hello` (`cells/c/dynamic/hello.c`, glibc) started from the cell's files and run to its exit: the kernel maps it and `ld.so`, `ld.so` maps `libc.so.6` with `mmap` of files, relocates and runs `main`; file pages come from frames kept by content after a first run (change `add-dynamic-linking`). Robust figure over 25 runs; compare with `cell.run_us` (a static `hello`) |
+| `workload.dynamic_run_us/rhizo/<vmm>` | timing | The dynamically linked `hello` (`cells/c/dynamic/hello.c`, glibc) started from the cell's files and run to its exit: the kernel maps it and `ld.so`, `ld.so` maps `libc.so.6` with `mmap` of files, relocates and runs `main`; file pages come from frames kept by content after a first run (change `add-dynamic-linking`). Robust figure over 25 runs; compare with `cell.run_us` (a static `hello`). Its count (`workload.dynamic_run_insns`) is what a start pays to find its file pages in the page cache |
 | `workload.dynamic_template_us/rhizo/<vmm>` | timing | The same program forked from a template frozen once it printed `ready` (`hello wait`), its libraries mapped and relocated: what a dynamically linked program costs once a template absorbs the dynamic linking |
 | `workload.numpy_cold_us/rhizo/<vmm>` | timing | numpy from its manylinux wheel in a dynamically linked CPython (pinned 3.13.18, change `add-pip-packages`): the interpreter started from the cell's files, `import numpy` (its extension modules and OpenBLAS opened with `dlopen`), array operations, a linear solve, a ufunc and a 64x64 matrix product (`cells/python/numpy_demo.py`), exit. Measured by a `bench-cell` kernel of its own, the only one embedding the packages (feature `packages`), in a 1 GiB VM; robust figure over 10 runs after a first that fills the page cache. Measured only where CPython is built (`RHIZO_CPYTHON_SRC`, set in CI) |
 | `workload.numpy_warm_us/rhizo/<vmm>` | timing | The same computation from a cell forked off a template frozen once numpy was imported (`numpy_demo.py wait`): import once, fork many |
@@ -140,6 +140,9 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.shootdown_us/rhizo/<vmm>` | timing | With 4 vCPUs: one `munmap` of a written page by a thread of the `shootdown` cell while its three other threads run on the other CPUs, median of 200 (x86_64: interrupts the other CPUs and waits until they left the cell's code; AArch64: broadcast invalidation, no interrupt) |
 | `cell.syscall_scaling_pct/rhizo/<vmm>` | rate | With 4 vCPUs: four `piper` cells per CPU (each writes and reads a byte through its pipe 20,000 times) run on every CPU, times the number of CPUs, over their time on one CPU after the other, in percent: 100 is perfect scaling, 400 means the calls took turns. Calls that use no socket take no global lock (change `split-sockets-lock`) |
 | `cell.futex_wake_ns/rhizo/<vmm>` | timing | One futex hand-off between two threads of a cell (wake the other, wait; the other runs): half a ping-pong round trip, best of five rounds of 200 |
+| `signal.raise_us/rhizo/<vmm>` | timing | `raise(SIGUSR1)` in a glibc cell, to the return of its handler through `rt_sigreturn`: 1000 of them, from the host's signal that starts them to the cell's exit (robust figure over 15; change `add-signals`) |
+| `signal.rtt_us/rhizo/<vmm>` | timing | Two cells that signal each other through a cell handle from their handlers, per round trip: 200 of them, from the host's signal that starts them to the exit of both (robust figure over 15) |
+| `signal.alarm_late_us/rhizo/<vmm>` | timing | How long after a timer of 1 ms (`setitimer`) is due the handler of `SIGALRM` runs, the cell in `sigsuspend`, by the cell's clock: the median of 100 |
 | `cell.timer_error_us/rhizo/<vmm>` | timing | With 4 vCPUs: a 10 ms wait on a secondary CPU's own timer (as an idle CPU waits), the median of five per CPU, its distance from 10 ms by the counter, the worst CPU's (change `fix-secondary-cpu-timer`: x86_64 secondary CPUs once woke after about 1.3 ms) |
 | `cell.host_op_stall_us/rhizo/<vmm>` | timing | With 4 vCPUs: while `progress` and a spinning cell run, the host forks the spinner, kills the child, suspends and resumes the spinner from the run's stop condition; the longest time `progress` went without running, from just before the operations until it has counted again after them, median of 21 rounds (change `host-ops-per-cell`: only the CPUs running the cell operated on stop) |
 | `cell.host_op_stall_stopped_us/rhizo/<vmm>` | timing | The same with each round between runs, every CPU stopped and started again: how host operations stalled every cell before change `host-ops-per-cell`, for comparison |
@@ -669,9 +672,10 @@ operations among 4,000 grants (`cell.crowded_*`; change
 (`cell.view_grant_insns`, `cell.view_read_insns`, `cell.own_read_insns`;
 `add-cell-hierarchy` 3.5; `cell.view_end_insns`) and the child count (`cell.child_spawn_insns`;
 `add-cell-hierarchy` 4.4) and what volumes cost others (`volume.*`;
-`add-volumes` 3.4b), not gated yet. The figures
-printed after the runtimes (threads, files, `cell.syscall_insns`, the
-dynamic program) and the counter passes are not measured there, and
+`add-volumes` 3.4b), not gated yet, and the dynamic program
+(`workload.dynamic_run_insns`; `count-dynamic-start`). The figures
+printed after the runtimes (threads, files, `cell.syscall_insns`) and
+the counter passes are not measured there, and
 `ci-arm` has no baseline for them. A new figure that AArch64 should gate
 is printed before the runtimes.
 

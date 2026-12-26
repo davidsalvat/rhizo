@@ -395,9 +395,9 @@ pub fn cell_kernel_half() -> rhizo_mm::paging::PageTable<super::platform::Format
 
 /// Enables FP/SIMD for cells (and for the save and load above), and 16-bit
 /// ASIDs when the CPU has them; returns the highest tag cells may use
-/// (65535, or 255 with 8-bit ASIDs). Call once, on the boot CPU, before the
+/// (65535, or 255 with 8-bit ASIDs), asked for or not. Call once, on the boot CPU, before the
 /// others start.
-pub fn init_tags() -> u16 {
+pub fn init_tags(_asked: bool) -> u16 {
     init_cpu();
     let mmfr0: u64;
     // SAFETY: reading an ID register has no side effects.

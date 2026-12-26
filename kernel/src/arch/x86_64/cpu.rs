@@ -524,10 +524,13 @@ fn load_idt() {
     let stubs = unsafe { &*core::ptr::addr_of!(rhizo_isr_table) };
     let pointer = IDT.0.with(|idt| {
         for (vector, &stub) in stubs.iter().enumerate() {
-            let ist = if vector == exception::DOUBLE_FAULT as usize {
-                DOUBLE_FAULT_IST
-            } else {
-                0
+            // Debug, NMI and machine check too: one right after a SYSCALL
+            // comes before the kernel leaves the cell's stack. They share one
+            // stack: each ends the VM if it comes in the kernel, so a second
+            // one overwrites the first and only the report can suffer.
+            let ist = match vector as u8 {
+                1 | 2 | 18 | exception::DOUBLE_FAULT => DOUBLE_FAULT_IST,
+                _ => 0,
             };
             idt[vector] = IdtEntry::interrupt_gate(stub, ist);
         }
@@ -620,6 +623,11 @@ pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
         // No entry by SYSENTER, nor by SYSCALL from 32-bit code.
         wrmsr(SYSENTER_CS, 0);
         wrmsr(CSTAR, 0);
+        // No breakpoint: one on a cell's data, hit as it loads SS, would trap
+        // at the kernel's first instruction after a SYSCALL. And a cell's
+        // TF traps after each instruction, not each branch.
+        asm!("mov dr7, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
+        wrmsr(DEBUGCTL, 0);
     }
 }
 
@@ -635,6 +643,7 @@ pub(super) const CR4: u32 = 1 << 5 | 1 << 9 | 1 << 10;
 /// `EFER` as every CPU starts with it: SCE, LME and NXE.
 pub(super) const EFER_BITS: u32 = 1 | 1 << 8 | 1 << 11;
 
+const DEBUGCTL: u32 = 0x1d9;
 const SYSENTER_CS: u32 = 0x174;
 #[cfg(feature = "cells")]
 pub(super) const EFER: u32 = 0xC000_0080;
@@ -712,7 +721,7 @@ core::arch::global_asm!(
     mov gs:[56], rax
     .endif
     mov rax, [rdi + 272]
-    and eax, 0xdd5                  // user flags only: CF PF AF ZF SF DF OF
+    and eax, 0xdd5                  // user flags only: CF PF AF ZF SF TF DF OF
     or eax, 0x202                   // reserved bit, IF: preemptible
     test rsi, rsi
     jz 2f
