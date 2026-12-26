@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3, 4, 7, 8, 9, 10, 11, 12]
         on: ["ktest-smp"]
         include: [{ n: 5, on: "ktest" }, { n: 6, on: "ktest" }]
     env:
@@ -26,7 +26,7 @@ jobs:
           grep . /sys/module/kvm_amd/parameters/* /sys/module/kvm/parameters/* 2>/dev/null || true
           case "$cpu" in
             *9V45*|*6975P*) kinds=73737305 ;;
-            *) kinds= ;;
+            *) kinds=; echo "skipped:$cpu" >> "$GITHUB_STEP_SUMMARY" ;;
           esac
           echo "kinds=$kinds" >> "$GITHUB_OUTPUT"
       - if: steps.cpu.outputs.kinds
