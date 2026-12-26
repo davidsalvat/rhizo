@@ -431,6 +431,7 @@ impl Host {
         }
         if mode == Resume::Eager {
             // Short of frames, what is left stays pending, restored lazily.
+            // Its limit refuses none of them: it held them before.
             let _ = lazy.finish(&pt, &live.frames);
         }
         if heap != 0 {
@@ -964,7 +965,9 @@ impl Host {
             .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys, p.size)))
             .map(|p| p.size.bytes())
             .sum();
-        let aside = self.aside(snapshot.origin()) * FRAME_SIZE;
+        // Set aside for it: by its limit, or as it was admitted just now.
+        let admitted = u64::try_from(self.admitted).unwrap_or(0);
+        let aside = (self.aside(snapshot.origin()) + admitted) * FRAME_SIZE;
         if !cells_may_take(copied.saturating_sub(aside)) {
             self.leave_restored(cell, snapshot.origin());
             return false;

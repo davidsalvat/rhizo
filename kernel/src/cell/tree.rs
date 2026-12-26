@@ -26,6 +26,13 @@ pub(super) static RESERVED_SOCKETS: AtomicU32 = AtomicU32::new(0);
 /// descendant limit, at most `rhizo_cap::limits::CELLS_MAX`.
 pub(super) static RESERVED_CELLS: AtomicU32 = AtomicU32::new(0);
 
+/// Sockets and cells the reserved roots hold.
+#[cfg(feature = "ktest")]
+pub fn reserved() -> (u32, u32) {
+    let now = |n: &AtomicU32| n.load(Ordering::Relaxed);
+    (now(&RESERVED_SOCKETS), now(&RESERVED_CELLS))
+}
+
 /// Most sockets the reserved roots may hold together.
 const RESERVED_SOCKETS_MAX: u64 = (rhizo_net::SOCKETS_MAX / 2) as u64;
 
@@ -135,7 +142,7 @@ impl Host {
                 closing_gives_way(more.memory);
                 let fits = admit(more.memory);
                 if fits {
-                    self.admitted = more.memory.div_ceil(FRAME_SIZE) as i64;
+                    self.admitted += more.memory.div_ceil(FRAME_SIZE) as i64;
                 }
                 fits
             })

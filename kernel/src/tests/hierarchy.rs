@@ -29,6 +29,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_raised_while_suspended_holds),
     ktest_case!(sockets_limited_while_suspended_hold),
     ktest_case!(cpu_time_limited_while_suspended_holds),
+    ktest_case!(a_limited_root_restored_elsewhere_copies_within_its_limit),
+    ktest_case!(a_cell_past_its_limit_comes_back_whole),
+    ktest_case!(copies_of_a_root_without_room_leave_nothing),
     ktest_case!(a_suspended_cell_keeps_what_it_holds),
     ktest_case!(a_reserved_root_copies_file_pages),
     ktest_case!(a_copy_wipes_pages_within_its_limit),
@@ -1076,6 +1079,90 @@ fn a_limit_refused_after_its_admission_sets_nothing_aside() {
     assert!(restored.is_err(), "no number");
     assert_eq!(memory::RESERVE.frames(), none, "a template restored");
     assert!(host.drop_template(root));
+}
+
+/// Spec `cell-hierarchy`, reserved roots: a root restored with a limit into
+/// a domain of its own copies the pages others share out of what was set
+/// aside for it, not out of as much again.
+fn a_limited_root_restored_elsewhere_copies_within_its_limit() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "ballast", &[b"all", b"8", b"hold"]);
+    host.run(|h| h.output(root) == Some(b"filled\n"));
+    let shares = host.fork(root, 1).expect("a copy")[0];
+    assert!(host.set_limits(root, quota(16), 0));
+    let snapshot = host.suspend(root).expect("suspended");
+    // For another host the cell is new, as one whose origin ended.
+    let mut other = Host::new();
+    let aside = memory::RESERVE.frames();
+    let mut held = Vec::new();
+    while memory::free_for_cells() > 20 * MIB / FRAME_SIZE {
+        held.push(memory::alloc_for_cell(1).expect("free"));
+    }
+    let back = other.resume(snapshot, Resume::Lazy, true, false);
+    let back = back.unwrap_or_else(|_| panic!("room for its limit"));
+    let unused = 16 * MIB / FRAME_SIZE - other.charged_frames(back).expect("live");
+    assert_eq!(memory::RESERVE.frames(), aside + unused);
+    for frame in held {
+        memory::with_frames(|f| f.free_contiguous(frame, 1));
+    }
+    assert!(other.kill(back) && host.kill(shares));
+}
+
+/// Spec `cell-hierarchy`, "What a restored cell counts": a cell that holds
+/// more pages and files than its limit, lowered meanwhile, has all of them
+/// again and counts the same, whether its pages come back at once or as it
+/// touches them.
+fn a_cell_past_its_limit_comes_back_whole() {
+    let mut host = Host::new();
+    let none = memory::RESERVE.frames();
+    let mut cell = spawn(&mut host, "hog", &[b"again", b"touch"]);
+    assert!(host.set_limits(cell, quota(8), 0));
+    host.run(|h| h.output(cell) == Some(b"full\n"));
+    assert!(host.set_limits(cell, quota(6), 0), "less than it holds");
+    let held = host.counted_frames(cell);
+    for mode in [Resume::Eager, Resume::Lazy, Resume::Eager] {
+        let snapshot = host.suspend(cell).expect("suspended");
+        let back = host.resume(snapshot, mode, true, false);
+        cell = back.unwrap_or_else(|_| panic!("what it held is its own"));
+        // And its program's, which it shared.
+        assert!(host.counted_frames(cell) >= held);
+        // Set aside: nothing but for pages to come.
+        let aside = memory::RESERVE.frames() - none;
+        assert!(aside == 0 || mode == Resume::Lazy, "{aside}");
+    }
+    assert!(host.write_file(cell, b"/go", b""));
+    assert!(host.write_file(cell, b"/touch", b""));
+    host.run(|h| h.output(cell).is_some_and(|o| o.ends_with(b"exhausted\n")));
+    assert!(host.kill(cell));
+}
+
+/// Copies of a root whose limit cannot hold the pages they wipe, live or of
+/// its template, are refused and leave nothing: no memory set aside, no
+/// socket and no place in the table reserved.
+fn copies_of_a_root_without_room_leave_nothing() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "asker", &[b"secret"]);
+    assert!(host.set_limits(cell, quota(8), 0));
+    host.run(|h| h.output(cell) == Some(b"ready\n"));
+    assert!(host.set_limits(cell, quota(1), 0), "less than it holds");
+    let held = |host: &Host| {
+        let reserved = crate::cell::reserved();
+        (
+            memory::RESERVE.frames(),
+            density::free_or_in_heap(),
+            reserved,
+            host.tree().len(),
+        )
+    };
+    assert_eq!(host.fork(cell, 2), None, "warms the kernel's tables");
+    let was = held(&host);
+    assert_eq!(host.fork(cell, 2), None, "no room to wipe its pages");
+    assert_eq!(held(&host), was, "all back");
+    assert!(host.freeze(cell));
+    let was = held(&host);
+    assert_eq!(host.spawn_from_template(cell, true, false), None);
+    assert_eq!(held(&host), was, "all back of the template's");
+    assert!(host.drop_template(cell));
 }
 
 /// Spec `cell-hierarchy`, "Limits changed while suspended": a suspended
