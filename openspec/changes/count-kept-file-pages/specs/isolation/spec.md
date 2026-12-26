@@ -1,72 +1,70 @@
 ## MODIFIED Requirements
 
-### Requirement: File pages kept per domain
-Pages of mapped files SHALL be shared only between cells of one domain
-without a memory limit, except pages of public objects: the page cache
-SHALL be keyed by domain (or public) and by contents, and bounded and
-emptied per domain. A cell whose memory is limited SHALL map copies of its
-own, counted against its limit. Public pages SHALL be loaded when published
-and never evicted while published or mapped.
+### Requirement: Hostile calls get answers, not crashes
+Whatever call number and arguments a cell passes, the kernel SHALL answer
+with a value or a negated Linux `errno`, SHALL NOT panic, and SHALL leave
+kernel memory unchanged; once the cell ends, every frame it held SHALL be
+free again. No count of references to a frame that a cell can grow
+(mapping one file page again and again) SHALL overflow or panic: past its
+bound, the cell gets a copy of the page instead.
 
-#### Scenario: Flushing another domain
-- **WHEN** a cell maps more file pages than its domain may keep, while a cell of another domain maps a library page again and again
-- **THEN** the second cell's mappings stay cache hits, and its page is never copied again
+#### Scenario: Random calls
+- **WHEN** a cell makes 20000 system calls with numbers and arguments from a fixed-seed generator, next to another cell
+- **THEN** every result is a value or an errno, both cells finish, and running it again leaves memory as it was
 
-#### Scenario: Changing files under a limit
-- **WHEN** a cell with an 8 MiB memory limit writes new contents into a file and maps them, 1024 times or until refused, keeping every mapping
-- **THEN** it is refused having taken at most 8 MiB and 1 MiB of the kernel's records, whatever its domain may keep, and a cell without a limit still gets the memory left
+#### Scenario: One page mapped without end
+- **WHEN** a cell maps the first page of a published library 70000 times, next to another cell
+- **THEN** every mapping reads the file's bytes, both cells finish, the kernel keeps running, and every frame comes back
 
-#### Scenario: A limited child of an unlimited root
-- **WHEN** a child with a memory limit maps a private file that its root, which has no limit, maps too
-- **THEN** the child's pages are copies of its own and count against its limit
+### Requirement: No cell reads another through shared counters
+What the kernel tells a cell about memory (`sysinfo`) and the ephemeral
+ports it gives a cell SHALL NOT depend on what other cells allocate or
+bind, and no cell SHALL make the kernel drop the kept file pages another
+cell maps (findings S24 to S26 in `docs/security.md`). Ports other cells
+hold, pages other cells keep in the cache, cell identifiers and errors
+from pools all cells share are outside this requirement (change
+`add-cell-hierarchy`).
 
-### Requirement: Mapped file pages stay within the domain's kept pages
-The page cache SHALL keep a domain's file page while a cell maps it, so
-the pages a domain's cells map from the cache never exceed the pages kept
-for that domain; a file page with no room SHALL be the cell's own copy,
-counted in its quota. A page kept SHALL take its frame only: once no file
-holds the bytes it was filled from, the kernel keeps no other copy of them.
+#### Scenario: Free memory
+- **WHEN** a cell with a 32 MiB memory quota, a reserved root whose limit the kernel sets aside, reads `sysinfo`, then again while another cell holds 16 MiB
+- **THEN** it reads 32 MiB of total memory both times and the same free memory
 
-#### Scenario: New file contents mapped without end
-- **WHEN** a cell without a memory limit, in a domain that keeps 64 file pages, writes new contents into a 64 KiB file and maps them 1024 times, keeping every mapping
-- **THEN** the domain keeps 64 pages, the cell counts the rest, and every frame comes back when it ends
+#### Scenario: Ports
+- **WHEN** another cell binds 100 sockets to ephemeral ports and closes them between two binds of a cell to port 0
+- **THEN** the cell's two ports are one apart
 
-#### Scenario: Old contents of a file mapped
-- **WHEN** the same cell runs in a domain that keeps 1024 file pages
-- **THEN** each page kept takes one frame, though the file no longer holds its contents
-
-#### Scenario: A file written after a map
-- **WHEN** a cell maps a page of a file, writes to the file in any way (part of the page, all of it, a cut inside it) and maps the page again
-- **THEN** the new mapping has the new bytes and the first one keeps the old ones
+#### Scenario: Page cache
+- **WHEN** a cell takes memory until refused while another cell maps a page of a published library
+- **THEN** that page stays kept
 
 ## ADDED Requirements
 
-### Requirement: A cell's first limit counts what it maps
-When the memory of a cell becomes limited, by a limit set on it, by its
-making as a child or by a move, the file pages it maps that were kept for a
-domain SHALL count against the limit at once and become copies of its own
-before it runs again. If the machine has no memory for them, the limit,
-child or move SHALL be refused and change nothing. Without such pages this
-SHALL cost no walk of its memory.
+### Requirement: Mapped file pages count
+The file pages a cell maps, but for those the kernel keeps for the host,
+SHALL count in its memory quota as its own memory, whenever it got the
+quota and whoever else maps the same file; a mapping past the quota SHALL
+fail with `-ENOMEM`.
 
-#### Scenario: A limit on a running program
-- **WHEN** the host sets a memory limit on a cell that maps private file pages kept for its domain
-- **THEN** the cell reads the same bytes, counts those pages, and the frames no other cell maps come back
+#### Scenario: New file contents mapped without end
+- **WHEN** a cell with an 8 MiB memory quota writes new contents into a 64 KiB file and maps them, 1024 times or until refused, keeping every mapping, next to a cell without quota that asks for 16 MiB
+- **THEN** the kernel's free memory drops by at most 8 MiB and 1 MiB for the first, the other gets all it asked for, and every frame comes back when both end
 
-#### Scenario: A copy as a child of a cell without a limit
-- **WHEN** a cell without a memory limit that maps private files makes a copy of itself as its child
-- **THEN** the child counts those pages and maps copies of its own, and its parent keeps its mappings
+#### Scenario: One private program, many children
+- **WHEN** a cell starts eight children with a memory limit from one program in its own files
+- **THEN** each child counts the pages it maps of it, and together they take no more than their limits
 
-#### Scenario: Only published files
-- **WHEN** a cell that maps only published files makes a copy of itself as its child
-- **THEN** no page is copied and the child is made in as many instructions as before
+#### Scenario: Limited after it mapped
+- **WHEN** a cell without a memory quota maps a file of its own and then gets a quota
+- **THEN** the mapped pages count in it
 
-### Requirement: Copies for a limit are made in parts
-The copies a cell takes for its first limit SHALL be made in parts of at
-most 512 pages, as its own CPU time, and between two parts the host SHALL be
-served. A cell ended between two parts SHALL give back everything set aside
-for it.
+## REMOVED Requirements
 
-#### Scenario: Ended half way
-- **WHEN** a cell that maps 65,536 kept pages gets a limit and is ended after a few parts
-- **THEN** the host waits at most 5 ms for it, and every frame comes back
+### Requirement: File pages kept per domain
+**Reason**: No page is kept for a domain any more. Published pages are the
+subject of "Public objects" in `cell-hierarchy`.
+**Migration**: None: cells see the same bytes.
+
+### Requirement: Mapped file pages stay within the domain's kept pages
+**Reason**: Replaced by "Mapped file pages count": there are no kept pages a
+cell could stay within.
+**Migration**: None.

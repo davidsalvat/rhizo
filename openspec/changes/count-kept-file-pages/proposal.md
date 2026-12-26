@@ -13,29 +13,27 @@ page. This change is about the other half, the frame that is mapped.
 
 ## What Changes
 
-- A cell whose memory is limited, by its own limit or by an ancestor's, neither
-  fills nor finds the file pages its domain keeps: it maps copies of its own,
-  which count like any page of its memory (D1). Public pages, those of files
-  the host published, are shared as today.
-- A cell that already maps kept pages when it gets a limit counts them at once
-  and takes copies of its own, in parts, before it runs again (D2). It is
-  the case of every child that a cell without a limit makes as its own copy.
-- The program a cell starts as its child is loaded for the right domain, or for
-  none when the child has a limit (D2).
-- A cell without a limit keeps what it has today, but filling the cache asks
-  for a frame as the cell itself would have to (D3).
+- File pages are no longer kept for a domain: each cell maps copies of its own,
+  which count like the rest of its memory.
+- The pages of executables and libraries the host published are shared by every
+  cell, as today.
+- The part of the page cache that belonged to domains goes, with its bound, its
+  keys and its evictions.
 
 ## Capabilities
 
 ### Modified Capabilities
 
-- `isolation`: who may use the file pages kept for a domain.
-- `cell-hierarchy`: the sentences that said the root pays.
+- `cells`: which file pages cells share, and which the kernel drops.
+- `isolation`: what a cell's mappings of files count, and the requirements on
+  pages kept for a domain, which go.
+- `cell-hierarchy`: what is charged, and what is shared by content.
 
 ## Impact
 
-- Several cells of one limited root, started apart on files private
-  to it, no longer share those pages. Copies made by fork do, as before. D4 has
-  the cost.
-- Nothing changes for cells on files the host published, which is how every
-  benchmark and the images of `rhizo` start their programs.
+- `crates/rhizo-abi` (`pages.rs`, `exec.rs`), `crates/rhizo-fs`,
+  `kernel/src/cell/pages.rs`: more goes than comes.
+- Cells of one domain that map the same private file, not forked from each other
+  after it was mapped, take a copy each. The design has the cost.
+- Nothing changes for programs and libraries the host published, which is how
+  the benchmarks and the images of `rhizo` start theirs.
