@@ -52,22 +52,31 @@ fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// A page knows whether anything else still holds its block: once the file
-/// dropped it, the page alone can name those bytes.
+/// A page's name keeps its key taken without holding its bytes: whatever
+/// the files write next, no block of theirs has that key.
 #[test]
-fn a_page_knows_whether_its_block_is_held_elsewhere() {
+fn a_page_name_keeps_the_key_taken() {
     let mut fs = Fs::new();
     fs.put_file(b"/f", &[1u8; 100]).unwrap();
     let (ino, _) = fs.file_at(b"/f").unwrap();
     let page = fs.page(ino, 0).unwrap();
-    assert!(page.is_held_elsewhere(), "the file holds it");
+    let (key, _name) = (page.key(), page.name().unwrap());
+    drop(page);
     let fork = fs.clone();
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     fs.write(fd, b"!", Some(0)).unwrap();
-    assert!(page.is_held_elsewhere(), "the fork still holds it");
     drop(fork);
-    assert!(!page.is_held_elsewhere(), "written over in the only file");
-    assert!(!fs.page(ino, 1).unwrap().is_held_elsewhere(), "no block");
+    assert_ne!(fs.page(ino, 0).unwrap().key(), key);
+    // Changed by the only file that holds it, with only the name left.
+    let (key, _name) = {
+        let page = fs.page(ino, 0).unwrap();
+        (page.key(), page.name().unwrap())
+    };
+    fs.write(fd, b"?", Some(0)).unwrap();
+    let page = fs.page(ino, 0).unwrap();
+    assert_ne!(page.key(), key, "other bytes, another key");
+    assert_eq!(page.bytes()[..2], [b'?', 1]);
+    assert!(fs.page(ino, 1).unwrap().name().is_none(), "no block");
 }
 
 /// A page of a file names its bytes for as long as it is held: a later
@@ -790,7 +799,7 @@ proptest! {
             let mut holes = 0;
             for name in self::names(&mut fs, b"/dir").into_iter().skip(2) {
                 let fd = fs.open(None, &[b"/dir/", &name[..]].concat(), RDONLY, 0).unwrap();
-                let cost: Vec<u64> = (0..8).map(|b| fs.write_cost(fd, b * BLOCK as u64)).collect();
+                let cost: Vec<u64> = (0..8).map(|b| fs.write_cost(fd, b * BLOCK as u64).0).collect();
                 let end = cost.iter().rposition(|&c| c == 0).unwrap_or(0);
                 holes += cost[..end].iter().filter(|&&c| c > 0).count() as u64;
                 fs.close(fd).unwrap();
@@ -1079,17 +1088,17 @@ fn metered_holes() {
     let fd = fs.open(None, b"/f", RW, 2).unwrap();
     let (named, block) = (fs.charged(), BLOCK as u64);
     let last = DATA_MAX / block - 1;
-    assert_eq!(fs.write_cost(fd, DATA_MAX - 1), block + last * HOLE_COST);
+    assert_eq!(fs.write_cost(fd, DATA_MAX - 1).0, block + last * HOLE_COST);
     assert_eq!(fs.write(fd, b"x", Some(DATA_MAX - 1)), Ok(1));
     assert_eq!(fs.charged(), named + block + last * HOLE_COST);
     assert!(last * HOLE_COST >= 512 << 10, "what the list takes");
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     assert_eq!(Fs::decode(&bytes).unwrap().charged(), fs.charged());
-    assert_eq!(fs.write_cost(fd, 0), block, "a hole filled");
+    assert_eq!(fs.write_cost(fd, 0).0, block, "a hole filled");
     assert_eq!(fs.write(fd, b"x", Some(0)), Ok(1));
     assert_eq!(fs.charged(), named + 2 * block + (last - 1) * HOLE_COST);
-    assert_eq!(fs.write_cost(fd, 1), 0, "a block it has");
+    assert_eq!(fs.write_cost(fd, 1).0, 0, "a block it has");
     // A write refused half way leaves nothing counted.
     fs.truncate(fd, 1).unwrap();
     assert_eq!(fs.charged(), named + block);

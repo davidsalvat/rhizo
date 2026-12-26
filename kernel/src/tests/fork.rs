@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::cell::cell_frames;
+use core::sync::atomic::Ordering;
 use rhizo_cell::quota::Meter;
 use rhizo_mm::LARGE_PAGE_SIZE;
 use rhizo_mm::cow::Frames;
@@ -16,12 +17,14 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copy_writing_one_byte_of_a_large_page_takes_one_page),
     ktest_case!(parts_of_a_split_page_come_back_one_by_one),
     ktest_case!(a_page_split_alone_comes_back_whole),
+    ktest_case!(shared_runs_agree_with_each_frame),
     ktest_case!(a_templates_large_page_credits_nobody),
     ktest_case!(sharing_a_page_takes_no_memory),
     ktest_case!(spawn_from_template_runs_like_the_program),
     ktest_case!(wipeonfork_reads_zero_in_copies),
     ktest_case!(a_large_page_wiped_in_part_loses_nothing_else),
     ktest_case!(generation_changes_only_in_copies),
+    ktest_case!(copies_made_in_the_middle_of_getrandom_share_no_bytes),
     ktest_case!(copy_pid_differs),
     ktest_case!(loads_of_a_copied_template_see_new_generations),
     ktest_case!(tainted_template_not_published),
@@ -50,6 +53,67 @@ fn forked_cells_see_only_their_own_writes() {
         // A child continues from the fork point: same output from there on.
         assert_eq!(ended(&host, child), (Ending::Exit(0), "own ok\n".into()));
     }
+}
+
+/// Runs `longcall copied` to the middle of its one `getrandom` and has
+/// `copy` copy it there: the first bytes of its buffer are filled and the
+/// last are not, before and after.
+fn copied_in_getrandom<R>(host: &mut Host, copy: impl Fn(&mut Host, u32) -> R) -> (u32, R) {
+    const LEN: u64 = 16 << 20;
+    host.look_every(Some(1_000_000));
+    let image = crate::cell::test_image("longcall");
+    let id = host.spawn(image, &[b"longcall", b"copied"], true, false);
+    let id = id.expect("spawn");
+    let mut words = None;
+    let mut copies = None;
+    host.run(|h| {
+        if words.is_none()
+            && let Some(line) = h.output(id).and_then(|o| o.strip_suffix(b"\n"))
+        {
+            let line = core::str::from_utf8(line).expect("a number");
+            let at: u64 = line.trim().parse().expect("its buffer");
+            words = Some([at, at + LEN - 8].map(|w| h.watch(id, w, 1).expect("its own page")));
+        }
+        let middle = || {
+            let filled = |w: &crate::cell::Watched| w.word(0).load(Ordering::Relaxed) != 0;
+            words.as_ref().map(|[a, b]| (filled(a), filled(b))) == Some((true, false))
+        };
+        if middle() {
+            copies = Some(copy(h, id));
+            assert!(middle(), "copied after the call");
+        }
+        assert!(h.finished(id).is_none(), "never seen in the middle");
+        copies.is_some()
+    });
+    host.look_every(None);
+    (id, copies.expect("copied"))
+}
+
+/// A cell copied while its `getrandom` is cut between two pieces, live and
+/// through a template: neither it nor any copy is given a piece another has
+/// (spec `scheduling`, "A cell copied in the middle").
+fn copies_made_in_the_middle_of_getrandom_share_no_bytes() {
+    let mut pieces = alloc::collections::BTreeSet::new();
+    let mut all_new = |host: &mut Host, ids: &[u32]| {
+        host.run(|_| false);
+        for &id in ids {
+            let (ending, output) = ended(host, id);
+            assert_eq!(ending, Ending::Exit(0), "{output}");
+            let words = output.split_ascii_whitespace().rev().take(1024);
+            let new = words.filter(|word| pieces.insert(word.parse::<u64>().expect("a word")));
+            assert_eq!(new.count(), 1024, "a piece of cell {id} is not its own");
+        }
+    };
+    let mut host = Host::new();
+    let (parent, copies) = copied_in_getrandom(&mut host, |h, id| h.fork(id, 2).expect("fork"));
+    all_new(&mut host, &[parent, copies[0], copies[1]]);
+    let mut host = Host::new();
+    let (template, ()) = copied_in_getrandom(&mut host, |h, id| assert!(h.freeze(id)));
+    let copies = [(); 2].map(|()| {
+        let copy = host.spawn_from_template(template, true, false);
+        copy.expect("from the template")
+    });
+    all_new(&mut host, &copies);
 }
 
 fn children_outlive_their_parent_and_frames_return() {
@@ -177,6 +241,15 @@ fn a_page_split_alone_comes_back_whole() {
     crate::cell::split_a_page_alone(); // the counts have room now
     let before = memory::free_bytes();
     crate::cell::split_a_page_alone();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// `is_shared_run` says what `is_shared` of each frame says (design D1 of
+/// `smaller-diffs`), and every frame comes back.
+fn shared_runs_agree_with_each_frame() {
+    crate::cell::shared_runs_agree(); // the counts have room now
+    let before = memory::free_bytes();
+    crate::cell::shared_runs_agree();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
 }
 
@@ -439,7 +512,7 @@ fn tainted_template_not_published() {
     let child = host.fork(id, 1).expect("fork")[0];
     // Records of earlier tests out of the way: nothing empties the ring
     // in a test build.
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     for template in [id, child] {
         assert!(host.freeze(template));
         assert_eq!(host.may_publish(template, false), Some(false), "refused");
@@ -502,8 +575,16 @@ fn loads_of_a_copied_template_see_new_generations() {
 }
 
 /// Runs `f` with every free frame taken but `keep`, the kernel's reserve
-/// too, then gives them back.
+/// too, then gives them back. Nothing else comes free as `f` asks for more:
+/// no image that earlier tests left loaded, and no block that a report of
+/// free memory to the host holds.
 pub(super) fn short_of_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
+    crate::cell::drop_images();
+    crate::balloon::paused(|| short_of_all_frames(keep, f))
+}
+
+/// [`short_of_frames`], reports paused.
+fn short_of_all_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
     while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {

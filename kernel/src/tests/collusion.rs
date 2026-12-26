@@ -5,6 +5,7 @@
 
 use super::*;
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
@@ -13,9 +14,14 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(differential_colluders, 60),
     ktest_case!(reserved_probe_beside_an_unlimited_hog),
     ktest_case!(a_reserved_cell_changes_shared_files_beside_a_hog),
+    ktest_case!(the_hosts_changes_to_copies_ask_for_memory),
+    ktest_case!(copies_with_handles_ask_for_their_tables),
     ktest_case!(colluders_on_loopback),
     ktest_case!(fork_bomb_in_a_subtree),
     ktest_case!(copies_leave_the_reserved_cells),
+    ktest_case!(a_childs_end_frees_nothing_of_its_parents),
+    ktest_case!(a_parents_end_frees_nothing_of_its_own_parents),
+    ktest_case!(no_other_cpu_sees_promised_memory_free),
     ktest_case!(tree_changes_with_no_memory_left),
     ktest_case!(forged_snapshot_authority),
 ];
@@ -59,15 +65,49 @@ fn said(host: &mut Host, ids: &[u32]) -> usize {
         .sum()
 }
 
+/// The senders of `differential_colluders`, past their first round: a
+/// reserved root of the receiver's size with two children, all sending, and
+/// copies of it, reserved roots of its domain, until the kernel refuses one
+/// (at most two). The root comes last.
+fn start_senders(host: &mut Host, outside: Option<&str>) -> Vec<u32> {
+    let mut argv: Vec<&[u8]> = alloc::vec![b"send"];
+    argv.extend(outside.map(str::as_bytes));
+    let sender = spawn(host, "colluder", &argv);
+    assert!(host.set_limits(sender, reserved(12, 16), 2));
+    assert!(host.set_egress(sender, crate::wire::echo_egress()));
+    let mut senders = Vec::new();
+    for _ in 0..2 {
+        let c = spawn(host, "colluder", &argv);
+        host.adopt(c, sender, child(4, 4, 0), Actor::Host)
+            .expect("placed");
+        senders.push(c);
+    }
+    until_said(host, sender, b"sending\n");
+    for _ in 0..2 {
+        match host.fork(sender, 1) {
+            Some(copies) => senders.extend(copies),
+            None => break,
+        }
+    }
+    senders.push(sender);
+    senders
+}
+
 /// The receiver of `differential_colluders` with its two children: its
-/// probe run once the host wakes it, with a sender's domain working beside
-/// it when `beside`. Returns the outputs of the receiver and its children.
-fn receive(host: &mut Host, outside: Option<&str>, beside: bool) -> Vec<String> {
+/// probe run once the host wakes it, beside `senders` of another domain.
+/// Returns the outputs of the receiver and its children, and whether a
+/// sender ended a round inside the probe: it printed its dot after the
+/// probe's first line and before its last.
+fn receive(host: &mut Host, outside: Option<&str>, senders: &[u32]) -> (Vec<String>, bool) {
+    const READY: &[u8] = b"ready\n";
     let mut argv: Vec<&[u8]> = alloc::vec![b"probe"];
     argv.extend(outside.map(str::as_bytes));
     let receiver = spawn(host, "colluder", &argv);
     assert!(host.set_limits(receiver, reserved(12, 16), 2));
     assert!(host.set_egress(receiver, crate::wire::echo_egress()));
+    for &sender in senders {
+        assert_ne!(host.domain(sender), host.domain(receiver));
+    }
     // Children it holds: they take their numbers in its domain.
     let children: Vec<u32> = (0..2)
         .map(|_| {
@@ -77,41 +117,23 @@ fn receive(host: &mut Host, outside: Option<&str>, beside: bool) -> Vec<String> 
             c
         })
         .collect();
-    until_said(host, receiver, b"ready\n");
+    until_said(host, receiver, READY);
     // Its own children's lives show in its own figures (their limits are
     // carved from its own): they end before it probes.
     host.run(|h| children.iter().all(|&c| h.finished(c).is_some()));
-    let mut senders = Vec::new();
-    let mut dots = 0;
-    if beside {
-        // A reserved root of the same size with two children, all sending,
-        // and copies of it, reserved roots of its domain, until the kernel
-        // refuses one (at most two).
-        let mut argv: Vec<&[u8]> = alloc::vec![b"send"];
-        argv.extend(outside.map(str::as_bytes));
-        let sender = spawn(host, "colluder", &argv);
-        assert!(host.set_limits(sender, reserved(12, 16), 2));
-        assert!(host.set_egress(sender, crate::wire::echo_egress()));
-        assert_ne!(host.domain(sender), host.domain(receiver));
-        for _ in 0..2 {
-            let c = spawn(host, "colluder", &argv);
-            host.adopt(c, sender, child(4, 4, 0), Actor::Host)
-                .expect("placed");
-            senders.push(c);
-        }
-        until_said(host, sender, b"sending\n");
-        for _ in 0..2 {
-            match host.fork(sender, 1) {
-                Some(copies) => senders.extend(copies),
-                None => break,
+    assert!(host.wake(receiver));
+    // What the senders had printed when the probe was first seen to have
+    // begun, and how far the probe was when they had printed more.
+    let (mut began, mut met) = (None, None);
+    host.run(|h| {
+        let probed = h.output(receiver).map_or(0, <[u8]>::len);
+        if met.is_none() && probed > READY.len() {
+            let dots = said(h, senders);
+            if dots > *began.get_or_insert(dots) {
+                met = Some(probed);
             }
         }
-        senders.push(sender);
-        dots = said(host, &senders);
-    }
-    assert!(host.wake(receiver));
-    host.run(|h| {
-        h.finished(receiver).is_some() && children.iter().all(|&c| h.finished(c).is_some())
+        h.finished(receiver).is_some()
     });
     let mut outputs = Vec::new();
     for id in core::iter::once(receiver).chain(children) {
@@ -119,20 +141,8 @@ fn receive(host: &mut Host, outside: Option<&str>, beside: bool) -> Vec<String> 
         assert_eq!(ending, Ending::Exit(0), "{out}");
         outputs.push(out);
     }
-    if beside {
-        // The senders went on working while the receiver probed.
-        let after = said(host, &senders);
-        assert!(
-            after > dots,
-            "no sender made a round while the receiver probed"
-        );
-        for id in senders.into_iter().rev() {
-            let _ = host.kill_tree(id, Actor::Host);
-        }
-        host.run(|_| false);
-    }
-    assert!(host.tree().is_empty(), "every cell ended");
-    outputs
+    let inside = met.is_some_and(|probed| probed < outputs[0].len());
+    (outputs, inside)
 }
 
 /// Hostile (spec `isolation`, "Differential colluders"): a receiver in one
@@ -143,13 +153,19 @@ fn receive(host: &mut Host, outside: Option<&str>, beside: bool) -> Vec<String> 
 /// and once while a sender's domain does each of these as hard as it can,
 /// copies of the sender included. Apart from times, every line it and its
 /// children print is the same both times, and every frame comes back.
+/// The senders go on, and new receivers probe beside them, until one of
+/// their rounds ended inside a probe: they work through every probe, but a
+/// round may outlast one (issue #728: 1 in 6 did on one CPU, so 8 in a row
+/// is not chance).
 fn differential_colluders() {
+    const PROBES: usize = 8;
     let mut host = Host::new();
     let echo = crate::wire::options().echo;
     let outside = echo
         .filter(|_| host.wire_address(10_000_000_000).is_some())
         .map(super::net::endpoint);
-    let alone = receive(&mut host, outside.as_deref(), false);
+    let (alone, _) = receive(&mut host, outside.as_deref(), &[]);
+    assert!(host.tree().is_empty(), "every cell ended");
     let probe = &alone[0];
     for line in [
         "memory mib=",
@@ -171,8 +187,18 @@ fn differential_colluders() {
     let before = memory_balance().0;
     for _ in 0..2 {
         let mut host = Host::new();
-        let beside = receive(&mut host, outside.as_deref(), true);
-        assert_eq!(alone, beside, "the receiver saw the sender");
+        let senders = start_senders(&mut host, outside.as_deref());
+        let inside = (0..PROBES).any(|_| {
+            let (beside, inside) = receive(&mut host, outside.as_deref(), &senders);
+            assert_eq!(alone, beside, "the receiver saw the sender");
+            inside
+        });
+        assert!(inside, "no sender ended a round inside {PROBES} probes");
+        for id in senders.into_iter().rev() {
+            let _ = host.kill_tree(id, Actor::Host);
+        }
+        host.run(|_| false);
+        assert!(host.tree().is_empty(), "every cell ended");
     }
     assert_eq!(crate::cell::open_sockets(), 0);
     assert_eq!(memory_balance().0, before, "every frame came back");
@@ -222,7 +248,6 @@ fn a_reserved_cell_changes_shared_files_beside_a_hog() {
     let mut host = Host::new();
     let aside = memory::RESERVE.frames();
     let source = spawn(&mut host, "namer", &[b"make"]);
-    // Before the fork: the host setting a limit makes a cell's tables its own.
     assert!(host.set_quota(source, reserved(4, 1)));
     let id = host.fork(source, 1).expect("fork namer")[0];
     host.run(|h| h.asleep(id) && h.asleep(source));
@@ -234,6 +259,280 @@ fn a_reserved_cell_changes_shared_files_beside_a_hog() {
     assert!(host.kill(source) && host.kill(hog));
     host.run(|_| false);
     assert_eq!(memory::RESERVE.frames(), aside, "nothing still set aside");
+}
+
+/// A cell with nearly all the names it may have, waiting for the host to
+/// copy it: each copy's tables take 66 KB.
+fn with_many_names(host: &mut Host) -> u32 {
+    let id = spawn(host, "namer", &[b"room"]);
+    until_said(host, id, b"names full\n");
+    id
+}
+
+/// Runs `f` with `spare` bytes left for cells, the rest set aside, and
+/// checks that it left what is set aside alone, but for the kernel's own
+/// small needs.
+pub(super) fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
+    // Blocks a report holds would come back as `f` asks for more.
+    crate::balloon::paused(|| {
+        let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
+        memory::RESERVE.hold(held);
+        let r = f();
+        let (free, kept) =
+            memory::with_frames(|m| (m.free_frames() as u64, memory::kept_frames(m)))
+                .expect("memory is set up");
+        memory::RESERVE.release(held);
+        let short = kept.saturating_sub(free) * FRAME_SIZE;
+        assert!(
+            short <= 512 << 10,
+            "{short} bytes of what is set aside taken"
+        );
+        r
+    })
+}
+
+/// The most cells without a limit may find free while memory is promised to
+/// others: `was`, and what the kernel itself gives back meanwhile.
+fn only_its_own(was: u64, most: u64, what: &str) {
+    let more = most.saturating_sub(was) * FRAME_SIZE;
+    assert!(more <= MIB, "{what}: {more} promised bytes looked free");
+}
+
+/// Spec `cell-hierarchy`, "What is set aside": a child with a memory limit
+/// ends on another CPU while the host is busy, having used little of its
+/// limit or all of it. Until the host gives its parent the limit back, no
+/// part of it looks free to cells without one; then all of it is the
+/// parent's again.
+fn a_childs_end_frees_nothing_of_its_parents() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    // The one that used it all more often: its frames go back in no time.
+    let (little, all) = (&[&b"wait"[..], b"quit"][..], &[&b"wait"[..]][..]);
+    for args in [little, all, all, all, all, all] {
+        let mut host = Host::new();
+        let parent = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, parent, b"idle\n");
+        assert!(host.set_limits(parent, reserved(32, 4), 4));
+        let aside = memory::RESERVE.frames();
+        let c = spawn(&mut host, "hog", args);
+        host.adopt(c, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let (mut looked, mut was, mut most) = (false, 0, 0);
+        host.run(|h| {
+            // The first call comes before the other CPUs run cells.
+            if !looked && was != 0 {
+                looked = true;
+                assert!(h.write_file(c, b"/go", b""));
+                let end = crate::cell::now_ns() + 20_000_000_000;
+                while !h.end_waits() && crate::cell::now_ns() < end {
+                    most = most.max(memory::free_for_cells());
+                }
+                assert!(h.end_waits(), "it did not end on another CPU");
+                most = most.max(memory::free_for_cells());
+            }
+            if !looked {
+                was = memory::free_for_cells();
+            }
+            looked
+        });
+        only_its_own(was, most, "ended");
+        host.run(|h| h.finished(c).is_some());
+        assert_eq!(memory::RESERVE.frames(), aside, "its parent's again");
+    }
+}
+
+/// The same with three generations: the middle cell and its child end on
+/// other CPUs before the host applies the end of either. Between the two,
+/// nothing promised looks free, and all of it is the oldest's at the end.
+fn a_parents_end_frees_nothing_of_its_own_parents() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    for child_first in [true, false] {
+        let mut host = Host::new();
+        let oldest = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, oldest, b"idle\n");
+        assert!(host.set_limits(oldest, reserved(40, 4), 4));
+        let aside = memory::RESERVE.frames();
+        let parent = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        host.adopt(parent, oldest, child(28, 0, 2), Actor::Host)
+            .expect("placed");
+        let c = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        host.adopt(c, parent, child(12, 0, 0), Actor::Host)
+            .expect("placed");
+        let order = match child_first {
+            true => [c, parent],
+            false => [parent, c],
+        };
+        let (mut calls, mut was, mut most) = (0, 0, 0);
+        host.run(|h| {
+            calls += 1;
+            if calls == 1 {
+                was = memory::free_for_cells();
+                return false; // the other CPUs do not run cells yet
+            }
+            for id in order {
+                assert!(h.write_file(id, b"/go", b""));
+                let end = crate::cell::now_ns() + 20_000_000_000;
+                while !h.end_waits() && crate::cell::now_ns() < end {
+                    core::hint::spin_loop();
+                }
+                assert!(h.end_waits(), "it did not end on another CPU");
+                if id == order[0] {
+                    // The host learns that it ended, and applies it later.
+                    assert!(h.output(id).is_none() && !h.end_waits());
+                }
+            }
+            Host::most_free_between_ends();
+            h.take_finished(); // applies them
+            most = Host::most_free_between_ends();
+            true
+        });
+        only_its_own(was, most, "ended");
+        assert_eq!(host.tree().children(oldest).count(), 0);
+        assert_eq!(memory::RESERVE.frames(), aside, "the oldest's again");
+    }
+}
+
+/// The same while the host ends, suspends and resumes cells with a limit,
+/// or drops their snapshots, looked at from another CPU all the while.
+fn no_other_cpu_sees_promised_memory_free() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    fn look(_: u64) -> u64 {
+        let mut most = memory::free_for_cells();
+        LOOKING.store(true, Ordering::Release);
+        while LOOKING.load(Ordering::Acquire) {
+            most = most.max(memory::free_for_cells());
+        }
+        most
+    }
+    // The most seen free while `f` runs.
+    let seen = |f: &mut dyn FnMut()| {
+        crate::smp::post(1, look, 0);
+        while !LOOKING.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        f();
+        LOOKING.store(false, Ordering::Release);
+        crate::smp::join(1)
+    };
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    until_said(&mut host, parent, b"idle\n");
+    assert!(host.set_limits(parent, reserved(32, 4), 4));
+    let mut root = spawn(&mut host, "idle", &[]);
+    until_said(&mut host, root, b"idle\n");
+    assert!(host.set_limits(root, reserved(16, 16), 4));
+    assert!(host.set_modules(root, super::modules::budget(12)).is_ok());
+    for _ in 0..20 {
+        let aside = memory::RESERVE.frames();
+        let mut c = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, c, b"idle\n");
+        host.adopt(c, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let was = memory::free_for_cells();
+        let mut snapshot = None;
+        let most = seen(&mut || snapshot = host.suspend(c));
+        only_its_own(was, most, "suspended");
+        let most = seen(&mut || {
+            let s = snapshot.take().expect("suspended");
+            c = host.resume(s, Resume::Eager, true, false).expect("room");
+        });
+        only_its_own(was, most, "resumed");
+        snapshot = host.suspend(c);
+        let most = seen(&mut || host.drop_snapshot(snapshot.as_ref().expect("suspended")));
+        only_its_own(was, most, "dropped suspended");
+        drop(snapshot.take());
+
+        c = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, c, b"idle\n");
+        host.adopt(c, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let was = memory::free_for_cells();
+        let most = seen(&mut || assert!(host.kill(c)));
+        only_its_own(was, most, "killed");
+        assert_eq!(memory::RESERVE.frames(), aside, "its parent's again");
+
+        // One whose limit is nearly all for its modules.
+        let was = memory::free_for_cells();
+        let most = seen(&mut || {
+            let s = host.suspend(root).expect("suspended");
+            root = host.resume(s, Resume::Eager, true, false).expect("room");
+        });
+        only_its_own(was, most, "its module budget");
+    }
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
+/// host gives a handle to each copy of a cell with nearly all the names it
+/// may have, which makes each copy's tables its own, with little memory left.
+/// Those that do not fit are refused, with nothing granted, and the rest
+/// have theirs.
+fn the_hosts_changes_to_copies_ask_for_memory() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = with_many_names(&mut host);
+    let ids = host.fork(source, 100).expect("fork namer");
+    let target = spawn(&mut host, "namer", &[b"make"]);
+    let give = |host: &mut Host, c| host.grant(Actor::Host, c, target, Rights::CONTROL, b"target");
+    let given: Vec<bool> = with_spare(2 << 20, || {
+        let one = |&c: &u32| match give(&mut host, c) {
+            Ok(_) => true,
+            Err(TreeError::NoMemory) => false,
+            Err(e) => panic!("{e:?}"),
+        };
+        ids.iter().map(one).collect()
+    });
+    let refused = given.iter().filter(|&&ok| !ok).count();
+    assert!((1..100).contains(&refused), "{refused} of 100 refused");
+    for (&c, ok) in ids.iter().zip(given) {
+        assert_eq!(host.held(c).len(), usize::from(ok));
+        if !ok {
+            give(&mut host, c).expect("there is memory now");
+        }
+    }
+    drop(ids);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Hostile (the same requirement): copies of a cell that holds a handle
+/// have tables of their own before they run. All of them fit, or the fork
+/// is refused and leaves nothing. Copies of a cell without one share its
+/// tables and ask for none, whatever other cells hold.
+fn copies_with_handles_ask_for_their_tables() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = with_many_names(&mut host);
+    let target = spawn(&mut host, "namer", &[b"make"]);
+    let other = spawn(&mut host, "namer", &[b"make"]);
+    host.grant(Actor::Host, other, target, Rights::CONTROL, b"target")
+        .expect("another's handle");
+    let ids = with_spare(4 << 20, || host.fork(source, 100)).expect("they fit");
+    assert!(ids.into_iter().all(|id| host.kill(id)));
+    host.grant(Actor::Host, source, target, Rights::CONTROL, b"target")
+        .expect("a control handle");
+    let (mut made, mut refused) = (0, 0);
+    for mib in (1..16).step_by(2) {
+        let cells = host.tree().len();
+        match with_spare(mib << 20, || host.fork(source, 100)) {
+            Some(ids) => {
+                made += 1;
+                for id in ids {
+                    assert!(host.kill(id));
+                }
+            }
+            None => refused += 1,
+        }
+        assert_eq!(host.tree().len(), cells);
+    }
+    assert!(made > 0 && refused > 0, "{made} made, {refused} refused");
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// Hostile (spec `networking`, "Echo between two cells", design D5): a
@@ -393,12 +692,6 @@ fn copies_leave_the_reserved_cells() {
 /// made. (The kernel checked both on a copy of the whole tree, made
 /// whatever memory it took.)
 fn tree_changes_with_no_memory_left() {
-    // The kernel's tables (grants, sockets, shares) keep the room they
-    // grew to: a first round grows them, the second must give back all.
-    // The first is short of memory too: the heap's large blocks may then
-    // take the heap window for the first time, and freeing them frees the
-    // window's tables its `init` left (two frames), once.
-    changes_with_no_memory_left();
     let before = memory_balance();
     changes_with_no_memory_left();
     assert_eq!(memory_balance(), before, "every frame came back");

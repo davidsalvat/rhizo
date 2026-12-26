@@ -101,6 +101,11 @@ pub struct Meter {
     cap: Counter<u64>,
     /// Whether frames are taken for a page that is being restored.
     restoring: Counter<bool>,
+    /// Frames, page tables included, a cell without a limit took to copy
+    /// what it shares since the host last forked it (design D3 of
+    /// `finite-default-limits`). A copy unmapped later still counts: nothing
+    /// tells its frame from another.
+    copied: Counter<u64>,
     /// Frames set aside beside the limit, which the cell itself may not
     /// take: what is left of its module budget.
     budget: Counter<u64>,
@@ -153,6 +158,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            copied: Counter::new(0),
             budget: Counter::new(0),
             pot: None,
         }
@@ -207,6 +213,7 @@ impl Meter {
             ahead: Counter::new(0),
             cap: Counter::new(limit),
             restoring: Counter::new(false),
+            copied: Counter::new(0),
             budget: Counter::new(0),
             pot: Some(pot.clone()),
         })
@@ -281,6 +288,24 @@ impl Meter {
             .set(pages + large * LARGE_COUNT + self.heap.get().div_ceil(FRAME_SIZE));
         self.pot = Some(Arc::new(Pot(AtomicI64::new(large as i64))));
         RESERVE.add(large as i64);
+    }
+
+    /// Ends the meter of a cell whose memory went back through it: its whole
+    /// limit and module budget stay set aside. Returns those frames, for the
+    /// caller to give back in the step in which its parent gets its limit
+    /// back, so that nobody takes in between what is promised to the parent.
+    /// The meter counts nothing and has no limit left.
+    #[inline]
+    pub fn end(&self) -> u64 {
+        let aside = held(0, self.limit()) + self.budget.get();
+        // Outside a family it gave back what others shared with it too, and
+        // may count less than its heap.
+        match self.pot {
+            None if aside == 0 => {}
+            None => RESERVE.add(aside as i64 + self.give_up(0)),
+            Some(_) => RESERVE.add(aside as i64 + self.leave()),
+        }
+        aside
     }
 
     /// Leaves the family with a count of zero and no limit left. What was
@@ -392,6 +417,30 @@ impl Meter {
     /// Frames counted, those of the pages not restored yet included.
     pub fn counted(&self) -> u64 {
         self.used() + self.ahead.get()
+    }
+
+    /// Frames a cell without a limit took to copy what it shares.
+    #[inline]
+    pub fn copied(&self) -> u64 {
+        self.copied.get()
+    }
+
+    /// Sets the frames [copied](Self::copied).
+    #[inline]
+    pub fn set_copied(&self, frames: u64) {
+        self.copied.set(frames);
+    }
+
+    /// What a cell of no family is credited for `counted` frames it gives
+    /// back, of which `freed` had no other holder: all of them against a
+    /// limit; without one only those, or a copy would trade what it shares
+    /// for new memory (design D3 of `finite-default-limits`).
+    #[inline(always)]
+    fn back(&self, counted: u64, freed: u64) -> u64 {
+        match self.limit() < Quota::NONE.frames() {
+            true => counted,
+            false => freed,
+        }
     }
 
     /// Whether the cell may take nothing more.
@@ -525,11 +574,12 @@ impl Reserve {
 
 /// Frames taken for one cell, counted against its [`Meter`]: an allocation
 /// that would take the count past the limit fails, as when memory runs
-/// out. Every frame the cell gives back is credited, whoever took it first,
-/// so a cell holds at most its quota plus what it inherited from its parent
-/// or template (counted against them).
+/// out. Every frame a cell with a limit gives back is credited, whoever took
+/// it first, so it holds at most its quota plus what it inherited from its
+/// parent or template (counted against them).
 ///
-/// Without a limit the cell must leave memory free, but not for the pages
+/// Without a limit only frames no one else holds are credited, and the cell
+/// must leave memory free, but not for the pages
 /// it had in its snapshot: with `BACK`, frames are for those (design D4 of
 /// `finite-default-limits`).
 #[derive(Debug)]
@@ -635,6 +685,23 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         }
     }
 
+    /// A family's 2 MiB page counts its table already ([`LARGE_COUNT`]),
+    /// whose frame comes out of the pot. Any other cell's table counts as
+    /// a frame of its own, but never its last one: a copy it needs next of
+    /// a page nobody counts (a page of the page cache) is not refused for
+    /// it. Without one, the page is not split.
+    #[inline(always)]
+    fn alloc_table(&mut self, page: u64) -> Option<u64> {
+        if self.counts(page) {
+            return self.alloc_shared(PageSize::Small);
+        }
+        let (used, limit) = (self.meter.used(), self.meter.limit());
+        if limit < Quota::NONE.frames() && used + 2 > limit {
+            return None;
+        }
+        self.alloc()
+    }
+
     /// In a family, frames that no one else holds any more go back to the
     /// pot: the copy was for nothing.
     #[inline(always)]
@@ -671,7 +738,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             let used = meter.used();
             if meter.pot.is_none() {
                 let count = size.bytes() / FRAME_SIZE;
-                return meter.set_used(used.saturating_sub(count));
+                return meter.set_used(used.saturating_sub(meter.back(count, freed)));
             }
             let count = match size {
                 PageSize::Small => 1,
@@ -686,7 +753,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.frames.release_run(phys, count, |counted, freed| {
             let used = meter.used();
             match meter.pot {
-                None => meter.set_used(used.saturating_sub(counted)),
+                None => meter.set_used(used.saturating_sub(meter.back(counted, freed))),
                 Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
             }
         });
@@ -700,6 +767,10 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         self.frames.is_shared(phys, size)
+    }
+
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        self.frames.is_shared_run(phys, count)
     }
 
     /// Not counted: the page's frames stay the same.
@@ -729,6 +800,12 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     fn credit(&mut self, bytes: u64) {
         self.meter.credit(bytes);
     }
+
+    fn copied(&mut self, frames: u64) -> u64 {
+        let copied = self.meter.copied() + frames;
+        self.meter.set_copied(copied);
+        copied
+    }
 }
 
 #[cfg(test)]
@@ -744,6 +821,29 @@ mod tests {
     pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Without a limit, giving back a page others hold credits nothing, one
+    /// frame or a run of them, until the last holder's (design D3 of
+    /// `finite-default-limits`).
+    #[test]
+    fn without_a_limit_shared_frames_credit_nothing() {
+        let _serial = serial();
+        let used = Meter::new(0, Quota::NONE.frames());
+        let mut m = Metered::<_> {
+            frames: CountingFrames::new(64),
+            meter: &used,
+        };
+        let own = [(); 3].map(|()| m.alloc().expect("no limit"));
+        for f in own {
+            m.share(f, PageSize::Small); // a copy holds it too
+        }
+        m.free(own[0], PageSize::Small);
+        m.free_run(own[1], 2);
+        assert_eq!(used.used(), 3, "nothing came back");
+        m.free(own[0], PageSize::Small);
+        m.free_run(own[1], 2);
+        assert_eq!(used.used(), 0, "all of it did");
     }
 
     /// Finding S30: a reference to a frame the kernel keeps (a page of
@@ -790,6 +890,9 @@ mod tests {
         fn free(&mut self, _: u64, _: PageSize) {}
         fn share(&mut self, _: u64, _: PageSize) {}
         fn is_shared(&self, _: u64, _: PageSize) -> bool {
+            false
+        }
+        fn is_shared_run(&self, _: u64, _: u64) -> bool {
             false
         }
     }
@@ -1004,6 +1107,28 @@ mod tests {
         RESERVE.hold(7);
         assert_eq!(RESERVE.frames(), 7);
         RESERVE.release(7);
+        assert_eq!(RESERVE.frames(), 0);
+    }
+
+    /// What a cell gave back and what it never took both stay set aside at
+    /// its end, for its parent.
+    #[test]
+    fn a_meter_that_ends_keeps_its_limit_set_aside() {
+        let _serial = serial();
+        let used = Meter::new(1, 4);
+        let mut m = Metered::<_> {
+            frames: CountingFrames::new(64),
+            meter: &used,
+        };
+        let page = m.alloc().expect("within quota");
+        assert!(m.charge(1));
+        RESERVE.add(used.move_budget(5));
+        assert_eq!(RESERVE.frames(), 1 + 5);
+        m.free(page, PageSize::Small);
+        assert_eq!(used.end(), 4 + 5);
+        assert_eq!(RESERVE.frames(), 4 + 5, "none of it free meanwhile");
+        RESERVE.release(4 + 5);
+        assert_eq!(Meter::new(5, Quota::NONE.frames()).end(), 0);
         assert_eq!(RESERVE.frames(), 0);
     }
 

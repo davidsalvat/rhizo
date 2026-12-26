@@ -1,67 +1,60 @@
 # Design
 
 This change builds on `add-signals` (cited as `S-Dn`) and on the cell
-hierarchy (`add-cell-hierarchy`, cited as `H-Dn`). The coordinator
-decided:
+hierarchy (`add-cell-hierarchy`, cited as `H-Dn`). It was written before
+signals, `bound-long-calls`, `bound-file-copies`, `count-inherited-memory`
+and `count-kept-file-pages`, and rewritten against main 19c5fda, by reading:
+nothing in it was measured unless a figure names its source.
 
-1. Processes are reinterpreted natively as child cells, not copied from
-   Linux's process table.
-2. Snapshot format version 22 is this change's; no other number is used.
-3. The control protocol gets no new version: additions are optional
-   trailing fields of version 6, which a version-5 frame cannot carry
-   (`encode_as(5)` returns `Error::Version` when one is set).
-4. New files hold the work: `kernel/src/cell/procs.rs`,
-   `crates/rhizo-abi/src/process.rs` and `crates/rhizo-cell/src/procs.rs`;
-   the hotspots `kernel/src/cell/{live,sched,host}.rs` take one-line
-   hooks only, named in D13.
-5. No benchmarked path regresses; a cell that never forks pays nothing.
-6. A process never crosses a domain, and never holds more than its
-   family root was given.
-7. Minimal code: only what `bash`, `git`, CPython's `subprocess` and
-   `gcc` need.
+**Words.** A **crew** is a cell and the processes that come from it. The cell
+it started with is its **lead**. (The first version said "family";
+`count-inherited-memory` uses that word for a cell and its forks, in code that
+is merged.)
 
-## D1. A process is a child cell
+**The rule everything rests on: a crew is one party.** Its processes share
+files, budget and authority, and the kernel promises no isolation between them
+beyond their memory. Whoever needs a tool kept apart uses a child cell, not a
+process.
 
-Rhizo already has every piece a process needs: a copy-on-write fork of
-a whole cell that shares page tables (`rhizo-mm` `cow`, spec `fork`),
-children made inside a domain with numbers there (spec `linux-abi`,
-identifiers per domain), budgets carved from a parent, handles to
-observe and control a child, and programs started from a cell's files
-(`rhizo-abi` `exec`). A Linux process tree adds nothing to that but
-names. So:
+What the coordinator decided is listed at the end.
 
-- **A process child** is a child cell in the parent's domain, made by
-  `fork`, `vfork`, `clone` or `clone3` (D2). Its pid is its number in
-  the domain; `getppid` is its parent's (D8).
-- **`execve`** replaces the program of a cell in place (D4). After a
-  fork, the cell is the child, so `fork` + `execve` (or glibc's
-  `posix_spawn`) starts a child cell from the parent's files, as the
-  kernel endpoint's `spawn` with `Source::Program` does, keeping the
-  number the parent already holds.
-- **The family** (D5) is a cell that is not itself a process child (the
-  **family root**) and all its process descendants. What processes
-  share on Linux (one file system, one network namespace, inherited
-  open files and pipes, one cgroup) they share within their family and
-  nowhere else.
-- **Who may**: a node flag, `procs`, in `rhizo-cap`'s tree. The host
-  sets it (`rhizo run --procs`), a cell's `spawn` request may set it for
-  a child only if the requester has it, and process children inherit
-  it. Without it every process call returns `ENOSYS` exactly as today
-  (spec `threads`, refused clones), so no existing cell changes. It is
-  not a right of the kernel endpoint, because process children hold no
-  endpoint (D6) and must still fork (`bash` runs `git`, which runs
-  `git-upload-pack`).
+## D1. A process is a cell
+
+Rhizo already has every piece a process needs: a copy-on-write fork of a whole
+cell that shares page tables, numbers inside a domain, and programs started
+from a cell's files. So:
+
+- **A process** is a cell made by `fork`, `vfork`, `clone` or `clone3` (D2),
+  in its parent's domain. Its pid is its number there.
+- **`execve`** replaces the program of a cell in place (D4).
+- **Who may**: a node flag, `procs`, in `rhizo-cap`'s tree, given when a cell
+  is made and never later: by the host (`rhizo run --procs`), or by a cell's
+  `spawn` request if the requester has it. Every process has it. Without it
+  the calls that make a process return `ENOSYS`, as today. `execve` needs no
+  flag: it makes no cell and gives none.
+
+A cell with the flag is a lead from its first instruction: it has an account
+and shared files (D5) before it ever forks. So nothing is converted at a first
+`fork`, and a cell without the flag has nothing new to look at.
+
+**The place in the tree is flat.** Every process of a crew is a child of the
+lead's node, whatever process made it. The parent that `getppid` and `wait4`
+speak of is kept in the process record (D7).
+
+- `make` in `make` is not bounded by the depth of the tree (16). Only a lead
+  that is itself at depth 16 cannot fork (`EAGAIN`).
+- An orphan changes its parent in a record. Its node does not move, so nothing
+  can refuse it.
+- The lead's children, processes or not, are at most 1,024 (`CHILDREN_MAX`).
 
 Alternatives:
 
-- **A process table inside a cell** (several address spaces under one
-  cell, as Linux tasks under one cgroup). Rejected: a second kind of
-  isolated unit beside cells, with its own scheduling, accounting and
-  snapshot story; everything Rhizo proves about cells (isolation,
-  quotas, suspend, copy) would have to be proved again.
-- **Processes only through the kernel endpoint's `spawn`**. Rejected:
-  unmodified programs call `fork` and `execve`, not Rhizo's endpoint;
-  that is the gap this change closes.
+- **A process table inside a cell.** Rejected: a second kind of isolated unit,
+  with its own scheduling, accounting and snapshots.
+- **Processes only through the kernel endpoint's `spawn`.** Rejected:
+  unmodified programs call `fork` and `execve`.
+- **Nodes that follow the parents.** Rejected: 15 nested processes at most, and
+  orphans that move in the tree, each with its subtree.
 
 ## D2. Which clones, and why
 
@@ -83,8 +76,9 @@ Refused:
   `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_PTRACE`, `CLONE_UNTRACED`,
   `CLONE_IO`, `CLONE_NEW*`, `CLONE_INTO_CGROUP`, `CLONE_SYSVSEM` alone,
   an exit signal above 64, a `clone3` `set_tid`: `EINVAL`.
-- Past the family's descendant limit: `EAGAIN` (Linux's
-  `RLIMIT_NPROC`; `bash` retries, then reports); past its memory:
+- Past the crew's descendant limit, or under a subtree that is being
+  ended or suspended (`tree-in-parts`): `EAGAIN` (Linux's
+  `RLIMIT_NPROC`; `bash` retries, then reports). Past its memory:
   `ENOMEM`.
 
 **`vfork` is a copy, not shared memory.** The child is a copy-on-write
@@ -116,397 +110,581 @@ Alternatives:
 
 ## D3. `fork`: the native copy, of one thread
 
-A process clone is served by the host, as the endpoint's `spawn` is
-(`kernel/src/cell/children.rs`), because it needs the tree and the cell
-off its CPUs:
+The host serves a process clone, as it serves the kernel endpoint's `spawn`,
+because it needs the tree and the scheduler:
 
-1. `rhizo-abi` (`process.rs`) checks the flags and the `procs` flag,
-   records the request in the calling thread's process record (flags,
-   stack, TLS, the `tid` pointers), puts the thread to wait
-   (`Wait::Sleep(u64::MAX)`, the record says why) and returns
-   `Outcome::Block`. The kernel queues `{cell, tid}` and sets `ASKED`
-   (`procs.rs`'s atomic), waking CPU 0.
-2. `Host::collect` (hook H2) calls `serve_procs`, which takes the cell
-   (`take_cell`), makes one copy with `Host::copies(id, 1, false)` (the
-   native fork, `kernel/src/cell/snapshot.rs`), and then in the copy:
-   keeps only the calling thread, renamed to the child's number (Linux:
-   a fork's only thread has `tid == pid`, and glibc writes it through
-   `CLONE_CHILD_SETTID`), with its result register 0, the given stack
-   and TLS, and `clear_tid` from `CLONE_CHILD_CLEARTID`; drops queued
-   signals and the timer (Linux does not inherit them); closes the
-   handle-backed descriptors (D6). It enters the copy as a child of the
-   parent in the tree, in budget mode `family` (D5), with the `procs`
-   flag, the parent's egress and ceiling, `on_parent_end` set to the
-   family rule (D7), and gives the parent an unlabelled handle on it
-   with `observe`, `control` and `signal` (D7).
-3. The parent's thread gets the child's number (and
-   `CLONE_PARENT_SETTID` written), or the error; it is filed again. For
-   `CLONE_VFORK` it keeps waiting until the child's `execve` or end
-   (D4, D7).
+1. `rhizo-abi` (`process.rs`) checks the flags, puts the request in the
+   thread's process record (flags, stack, TLS, the `tid` pointers), makes the
+   thread wait (below) and returns `Outcome::Block`. The kernel queues
+   `{cell, tid}` and sets `ASKED`, the flag the host's loop tests already.
+2. `Host::serve_requests` (`asks.rs`) takes it as one more request, within its
+   bounds (64 requests or 5 ms in one look). `Host::copies(id, 1, false)` makes
+   the native copy. What it returns has not run yet, so `procs.rs` changes it
+   there: only the calling thread stays, renamed to the child's number, with
+   result 0 and the stack, TLS and `clear_tid` the call gave; pending signals
+   and the timer go; wipe-on-fork ranges read as zero. It is entered under the
+   lead in mode `crew` (D5).
+3. The parent's thread gets the number (with `CLONE_PARENT_SETTID` written) or
+   the error. For `CLONE_VFORK` it goes on waiting for the child's `execve` or
+   end.
 
-A cell is never captured with a process request pending: a suspend,
-copy or save of it serves the request first (they take the cell the
-same way).
+So `host.rs`, `sched.rs` and `snapshot.rs` do not change, and `copies` gets no
+new argument.
+
+**The wait is of its own kind**, `Wait::Reply`: ended by the reply or by a
+signal that ends the cell, by nothing else. `Wait::Sleep` will not do: a
+handled signal ends it with `EINTR`, and a `fork` that did make a child would
+say it failed. A signal with a handler stays pending until the reply, as on
+Linux, where `fork` is not interrupted and a `vfork` parent waits until the
+child lets it go.
+
+A `Wait::Reply` before the copy is made is not recorded: a suspend serves the
+request first. A `vfork` parent's is (D12).
 
 Alternatives:
 
-- **Copy on the cell's own CPU inside the call**. Rejected: the copy
-  enters the tree, the grant table and the scheduler, all the host's;
-  doing it in the call would take those locks on every CPU. The round
-  trip through the host is what `cell.child_spawn_us` already measures
-  for `spawn`, and `proc.fork_us` will.
+- **Copy on the cell's own CPU, inside the call.** Rejected: the copy enters
+  the tree and the scheduler, whose locks every CPU would then take in a call.
 
 ## D4. `execve`: a new program in the same cell
 
-`execve(path, argv, envp)` (and `execveat` with `AT_FDCWD` or an empty
-path and `AT_EMPTY_PATH`) is also served by the host (hook H2), after
-the call copied its strings into the thread's process record (bounded:
-`ARG_MAX` of 2 MiB, else `E2BIG`):
+`execve(path, argv, envp)`, and `execveat` with `AT_FDCWD` or with an empty
+path and `AT_EMPTY_PATH`. It changes the calling cell only, so it runs **in the
+call, in the caller's own time**. On the host's loop it would hold the host for
+a whole load: 12 to 14 ms for `python3` on x86_64 (`count-kept-file-pages` D4),
+where one look may take 5 ms.
 
-- The program comes from the cell's files, which for a process are the
-  family volume (D5). `#!` lines are read as Linux reads them (the
-  interpreter and at most one argument, one level; deeper is
-  `ENOEXEC`). ELF files go through `rhizo_abi::exec` with their
-  interpreter, as `spawn` with `Source::Program` does.
-- The new address space is built first; on failure the call returns
-  the error (`ENOENT`, `EACCES`, `ENOEXEC`, `ENOMEM`, `E2BIG`) and the
-  old program goes on. On success the old space is released as at a
-  cell's end (`user::release_user`, `space::destroy`), and the cell
-  keeps its number, parent, family, `procs` flag, budget, group and
-  session, descriptors other than close-on-exec ones, mask, pending
-  signals, ignored dispositions and timer; handlers go back to default,
-  the alternate stack and the AArch64 return page mapping go
-  (`add-signals`), other threads end, `MADV_WIPEONFORK` ranges go.
-- A `vfork` parent waiting on this cell is released (D2).
-- `execve` in a cell without `procs` is `ENOSYS`, as today.
+**In steps.** The load gives the CPU back as other long calls do
+(`bound-long-calls` D1): after each piece of at most 512 pages it looks whether
+the host wants the cell or its slice is over, and if so returns
+`Outcome::Yield` and goes on at its next turn. The space being built, the
+strings and the place reached are kept in the cell's `Abi`, in no snapshot. A
+suspended cell drops them, and once resumed makes the call again from its start;
+so does a copy, while its source goes on. The old program is whole, so nothing
+is lost but time.
+
+*There is no bound on how often a load starts again*, and none is needed. It
+takes a suspend before each 12 to 14 ms of the cell's own CPU time (`python3`)
+to keep one from ending. Only the host or a cell that controls this one can do
+that, and either can stop it for good by leaving it suspended. The kernel's own
+parking takes cells that wait, and this one runs. Each turn costs the cell its
+own CPU time, and a CPU limit counts it.
+
+**The old program stays runnable until the new one is whole.**
+
+1. Copy the strings (`E2BIG` past 2 MiB in all). Take the file's record as it
+   is now: a write to the file meanwhile makes blocks of its own, so the load
+   never sees half of it.
+2. Read `#!` as Linux does: the interpreter, at most one argument, one level
+   (deeper: `ENOEXEC`).
+3. Build the new space: segments, interpreter, stack. Everything that can fail
+   is done here, and every failure returns its errno (`ENOENT`, `EACCES` for
+   what is no regular file, `ENOEXEC`, `ENOMEM`, `E2BIG`) with the partial space
+   given back. Files have fixed modes, so no execute bit is looked at. Last, the
+   call asks for what closing the descriptors needs (below).
+4. **The change**, which cannot fail and asks for no memory: the cell gets the
+   new page table and registers, close-on-exec descriptors close, handlers go
+   back to default, the alternate stack goes, and so does what described the old
+   space (write-or-execute and wipe-on-fork ranges, what a lazy resume had still
+   to bring in, the deadlines of waits).
+5. **The kernel lets go of the old space** and frees it as it does an ending
+   cell's: today in one go, and in steps of 512 references once
+   `free-in-pieces` 2.1 is in. The new program has not run yet.
+
+**The change of address space.** The cell keeps its tag (PCID or ASID), so old
+entries under it must go. The slice does it, in an arm of its own for a new
+`Outcome::Replaced`, in this order:
+
+1. `release_user`: the CPU leaves the old tables before they are freed. Without
+   KPTI an x86_64 kernel runs on them. On AArch64 this also drops the ASID's
+   entries on every CPU.
+2. The old space is freed.
+3. `live.clean = 0`: no CPU is clean, so each one flushes the tag as it next
+   enters the cell. That is the path a new holder of a tag takes today, and it
+   works with KPTI, where the kernel cannot flush the cell's PCID itself: of the
+   two tables only the cell's changes, and it is loaded with the flush.
+
+The value the slice sets after other calls that shrink a space
+(`flushed_by_kernel_on`) would be wrong here: it says this CPU is clean, which is
+true only where the kernel flushed page by page.
+
+**The CPU's state.** The registers are those `start_at` makes for a fresh cell:
+general registers, flags and TLS base zero, vector and x87 state initial. But the
+CPU still holds the old program's vector registers, and at the end of a slice
+they are saved into the thread. On one CPU that save asks nobody whether they are
+still its own, so the new program would read the old one's values at its first
+vector instruction. The same arm therefore gives them up first (`FP_STALE`) and
+saves nothing.
+
+So **`slice.rs` does change**: one arm. The first writing of this design said it
+did not.
+
+**What closing takes.** At most 1,024 descriptors, closed in one walk:
+
+| What closes | Asks for memory today | Takes long today | Here |
+|---|---|---|---|
+| Any, in a cell that shares its tables with a copy | A copy of the tables | No | Asked in step 3: the cell makes the tables its own, if a descriptor is to close |
+| A pipe's last end, a descriptor in an `epoll` list, when the object is shared with a copy | A copy of the object | Each close walks every `epoll` list | Asked in step 3; one walk of the lists for all the descriptors |
+| The last reference to a removed file | No | Its blocks, some 180 instructions each (`free-in-pieces` D1) | Its record leaves the table in step 4; the blocks are freed in step 5 |
+| A file in a view | No | As above, under its volume's lock | As `close` does today |
+| A socket | No | No: a listener's queue is at most 4,096 long | Released after the files, as after any call |
+| A channel, a cell handle | No | No | The grant is dropped at the end of the call, as today |
+
+The lists that note what was closed can grow by a few words of the kernel's heap,
+as with any `close` and at the end of a cell, which cannot fail either; those of
+the cell's own files are given their room in step 3.
+
+Kept: number, domain, parent, crew, budget and CPU time used, group and session,
+the other descriptors, the signal mask, pending and ignored signals, the timer,
+the CPU profile, the copy generation, and `exposed`, the mark of a cell that may
+hold a secret. `execve` changes the fields of the cell it runs in. It never puts a
+fresh `Cell` in its place, which would clear that mark. A `vfork` parent is let
+go at step 4.
+
+**Memory.** Until step 5 the old and the new program are both charged, so a
+cell near its limit gets `ENOMEM` where Linux would pass. Pages of files the
+host published are shared and charged to nobody. Those of any other file are the
+cell's own copies.
+
+**A private program started twice is loaded twice**, by the rule of
+`count-kept-file-pages` D1. A fork is not affected, as it shares pages. That
+design measured the second start 6 to 7 % dearer for `python3` and about 90 %
+for a small program (0.4 ms on x86_64). Nothing is shared within a crew now.
+Tasks 9.4 and 9.7 measure it with `bash` and `gcc`; if it matters, a crew is the easiest
+place to share, as its account counts a frame once however many processes map it
+(D5).
+
+**Several threads.** The first version serves cells with one thread, which every
+forked child is; with more, `ENOSYS`. Task 6.3 adds them: the others go on
+until step 4, which first takes them off their CPUs and ends them.
+
+Every cell may call it, with `procs` or without: it takes nothing but the cell's
+own memory and time. So an image whose entrypoint ends in `exec` runs before
+there are crews.
+
+**Modules.** What is signed and approved is a module's contents by digest, its
+entry, limits, egress and delegated policy (`cell-modules`). That says what the
+cell starts as and what it may reach, not which of its bytes run later: code in
+it can already map any of its files executable, and can write any bytes to
+anonymous memory and run them there (`node-jit`), a program loaded by hand
+included. `execve` reads the same files, asks no permission `mmap` does not, and
+changes none of what was approved: the cell keeps its number, label, handles,
+limits, egress, policy and `exposed`. So it gives a module nothing new. The
+difference is that the kernel does the loading, with the checks every program
+gets.
 
 Alternatives:
 
-- **`execve` as a new child cell**, the old one ending. Rejected: the
-  pid would change, or the new cell would have to take over the old
-  one's number, handles, descriptors and place in the tree, which is
-  what replacing the program in place already is.
+- **`execve` served by the host.** Rejected for its time, above.
+- **`execve` as a new child cell.** Rejected: the new cell would have to take
+  over number, descriptors and place in the tree.
 
-## D5. The family shares what Linux processes share
+## D5. What a crew shares
 
-**Files.** At a family root's first process clone, its tree (all of `/`
-except `/run/rhizo`, which the kernel keeps per cell) moves into a live
-volume (`Tables::share`, `kernel/src/cell/views.rs`), mounted at `/`;
-each process child mounts the same volume read-write. `bash`'s
-redirections, `git`'s objects and `gcc`'s temporary files are then seen
-at once by every process, as on one machine. Two limits of live views
-change for a family volume only:
+### Files: one table, one lock
 
-- Files in it can be mapped (private mappings: the mapping takes the
-  file's blocks as they are at the `mmap`, copy-on-write) and started
-  (`execve`, interpreters, `dlopen`). Live views refuse that (`ENODEV`)
-  because their volume may be shared with another domain; a family
-  volume is in one domain, so its pages go through the domain's page
-  cache as the cell's own files did (spec `cells`, file pages shared
-  between cells).
-- Unix socket names can be made in it (CPython's `multiprocessing`,
-  local servers): they name sockets of the family's one network.
+A live volume at `/` cannot do this: `Tables::share` refuses the root, a tree
+that holds `/run/rhizo` or a view, and one with a Unix socket name; a volume
+holds no view; and offsets belong to each cell.
 
-A cell that never forks keeps its own tree, and its file calls take no
-volume lock: nothing changes for it.
+Instead `rhizo-fs`'s `Tables` is split in two:
 
-**Open file descriptions.** On Linux a fork shares each open file
-description (offset, status flags) with the child: `{ echo a;
-/bin/echo b; echo c; } > out` relies on it. At a fork, each description
-the parent passes on moves into the family volume as a shared
-description (offset and flags behind the volume's lock), and both
-cells' descriptors refer to it; it ends when the last one closes.
-Descriptions a cell opens later stay its own until a fork passes them
-on. The change is in `rhizo-fs` (`ViewFd` gains a shared offset).
+| Shared by the crew | Of each process |
+|---|---|
+| inodes and mounts (views and volumes included), `/run/rhizo`, open descriptions with their offsets and flags, pipes, event counters, `epoll` instances, socket descriptions | descriptor numbers with their close-on-exec flags, the working directory, the limit on descriptors |
 
-**Pipes.** A pipe a fork passes on becomes a **family pipe**: its
-buffer moves from the cell's `rhizo-fs` into `rhizo-net`, beside Unix
-streams, which already wake waiting cells across CPUs. Readers and
-writers in any process of the family see one buffer; end of file comes
-when the last writer closes, `EPIPE` and `SIGPIPE` when the last reader
-did. A pipe used inside one cell stays in its `rhizo-fs`, untouched.
+A `fork` copies the right column and counts one more reference to each
+description. That is what Linux does, also for `epoll` instances and event
+counters, which the first version copied. `{ echo a; /bin/echo b; echo c; } >
+out` works because the offset is in the description. The child's files can be
+mapped and started as the lead's: it is the same tree.
 
-**Sockets.** A socket descriptor a fork passes on refers to the same
-`rhizo-net` socket in both cells (reference counted), and the family
-shares one loopback network: a process child joins its family root's
-network instead of getting its own. Listening in one process and
-connecting from another works as on one machine.
+**Pipes stay in `rhizo-fs`.** All processes reach the same buffer, so none moves
+to `rhizo-net`. End of file, `EPIPE` and `SIGPIPE` come from the count of
+descriptions, as today. What is missing is waking another cell: the shared part
+keeps the numbers of the processes that wait on it, and a change hands them to
+the sockets' list of woken cells (`Net::drain_woken`), which the scheduler reads
+already.
 
-**Not shared**: `epoll` instances and event counters are copied, as a
-native fork copies them; descriptors of handles are closed (D6).
+**The lock** is one spinlock for the shared part. It is not the one of the process
+records (D7): there are two, and no path holds both. The order of all of them:
 
-**Budget.** The budget record's mode field (spec `cell-hierarchy`,
-reserved children only) gets its second value, `family`. A process
-child's node is in mode `family`: it reserves nothing; its memory,
-sockets and CPU time count against its family root's reserved limits,
-through one shared meter (`kernel/src/cell/frames.rs`'s `Meter`, shared
-by reference), and each process counts as one of the root's
-descendants. So the family as a whole never exceeds what its root got,
-which was reserved from the root's own parent: domains and other
-families see nothing of it. Within the family, processes compete as
-Linux processes in one cgroup do; that is the behaviour programs
-expect of `fork`.
+> cell or host → `SHARING` → process records → sockets → files' shared half →
+> views' table, disk and its store → a volume → frames
+
+Files come after the sockets because a call that has used a socket keeps the
+sockets' lock until it ends and may then change its files (`accept`, a handle
+received). So nothing may take the sockets' lock while it holds the files': sockets
+whose last descriptor closed, and processes to wake, are handed on after it is let
+go. The rules of this one:
+
+- **Nothing is allocated or charged while it is held**, neither a frame nor heap
+  memory, so nobody waits in it for what a limit set aside (#399). An operation
+  that needs blocks says so and changes nothing (`Error::NoMemory` with what it
+  needs, `bound-file-copies` D1). The caller charges and allocates outside, and
+  makes the operation again with the blocks in hand. If the need grew meanwhile,
+  it goes round again.
+- **No path holds it over 5 ms.** Reads and writes go by pieces of 64 KiB. A
+  truncated or removed file's blocks leave the table in one step and are freed
+  after the lock. A directory read ends at the caller's buffer, at most 64 KiB
+  at a time. A snapshot takes the table by reference and copies outside.
+- **It is held for one piece of one call, never across a wait** or a return to
+  the scheduler.
+
+**A process that ends in the middle of a call** leaves the pieces it finished,
+as on Linux a `write` cut by a signal does. A cell ends between two pieces, so
+the lock is free and each change of a directory is whole or not made. Blocks it
+had in hand and never placed go back to the account. Its descriptors close: the
+last reference to a description ends it, a removed file's blocks go with it, and
+readers of its pipes see end of file.
+
+A cell without `procs` keeps its two halves in place, with no lock. The word in
+`Fs` that says today whether its tables are shared (`OWN`) tells them apart, so
+the test is one that is there already.
+
+### Memory: one account
+
+A crew has one **account**: an atomic count of frames and a limit, held by
+reference from the `Meter` of each process. Sharing one `Meter` is not possible:
+it counts in `core::cell::Cell`, for one CPU. Nor would today's count hold: a
+write to a shared page is not counted for a cell with a limit
+(`CopyFrames`, `kernel/src/cell/fault.rs`), as it replaces a page the cell was
+charged for. In a crew parent and child would each keep a page and pay for one:
+a process of 50 MiB could fork and hold 100.
+
+The account's rule: **a frame is charged when the crew takes it, copies
+included, and credited when the last mapping of it goes.** However many
+processes map a frame, it counts once. A lead starts with what it maps and the
+host does not own: published pages are the host's, and a template's will be
+(`count-inherited-memory` D3, whose kernel part is not in yet; until then a copy
+of a template pays for what it maps). So the count is never below what the crew
+holds, and the crew never holds more than its limit.
+
+It asks before it takes:
+
+| Step | Account | Set aside (`RESERVE`) |
+|---|---|---|
+| Take `n` frames | `used + n` if within the limit, else refused | the allocation takes them out of it, under the frames' lock |
+| The allocation fails | `used - n` | unchanged |
+| Give back a frame others map | unchanged | unchanged |
+| Give back the last mapping of `n` | `used - n`, after the next column | `+ n`, in the section of the allocator's lock in which they become free |
+| The lead's limit moves, or a child cell is carved from it | the limit changes if `used` fits, in one exchange of both | the difference |
+| The lead ends | what is left of the limit stays set aside until its parent has it back, as `Meter::end` does | the parent's step |
+
+A frame is never free without being set aside, not even for a moment: a cell
+without a limit on another CPU could take it, and the crew be refused within its
+limit. This is the path of `count-inherited-memory` 1.3 (`Metered::free`).
+`used` and the limit are two halves of **one 64-bit word**, changed by compare and
+exchange. As two atomics, a process could pass its check against the old limit
+while a child is carved out. File blocks, pipes and other kernel memory are charged in bytes, whole
+frames of them to the account.
+
+**How the two kinds are told apart.** A process's `Meter` has a cap of 0 and
+points to the account.
+
+- *Taking a frame, charging bytes*: past the cap a `Meter` already leaves the hot
+  path (`take_expected`), and that cold function asks the account. Other cells
+  run what they run today.
+- *Giving back a frame*: `Metered::free` tests today whether the meter has a pot
+  (`count-inherited-memory`). The pointer it tests becomes "a pot or an account",
+  and the difference is looked at only when there is one.
+- *A write to a shared page*: `CopyFrames` tests whether the cell has a limit. The
+  account is looked at on that side only. A cell without a limit runs what it
+  runs today; one with a limit pays one test.
+- *Giving back bytes*: one test, only when a whole frame comes back.
+
+The counts of `switch`, `cow_fault`, `fork` and `resume` have to stay level; if
+one moves, the test there finds another place before the task is done.
+
+**With `count-inherited-memory`.** Its pot serves cells with a limit each, and
+needs to know, for each frame, how many members count it. A crew would be *one*
+member, but a frame's one count of references does not say whether two mappings
+are of one crew or of two members. Until that is settled, a crew is in no pot,
+and nothing a crew took is shared with a cell outside it: the host's copy of a lead
+has pages of its own (D11), and so has a child cell that asks for a copy of a
+lead (`Source::Fork`). What a lead shares with a template was counted at its
+start.
+
+**CPU time** is charged to the account at the end of each slice, and a slice gets
+at most what is left. So a crew can pass its limit by at most one slice for each
+CPU. **Sockets** count against the lead's limit.
+
+At the limit, a call gets `ENOMEM` or `ENOSPC`, and a process that writes to a
+shared page ends as a cell at its limit does today; `wait4` reports `SIGKILL`.
+Which process that hits is luck, as in a Linux cgroup.
+
+### Sockets
+
+A socket description is shared like any other. The crew has the lead's loopback
+network, and every socket in it is the lead's: listening in one process and
+connecting from another works as on one machine. Unix socket names are in the
+shared tree.
 
 Alternatives:
 
-- **Copy the tree at each fork** (the native fork's private files).
-  Rejected: a shell's child writes a file its parent then reads.
-- **Carve a fixed share for each process child** (reserved mode).
-  Rejected: nothing in `fork` says how much a child needs; any fixed
-  share either starves `cc1` or leaves the shell without memory, and
-  pipelines would split the budget arbitrarily.
-- **Share pipes by moving every pipe into `rhizo-net`**. Rejected: it
-  would slow the pipes of every cell for the few that fork.
+- **A copy of the tree at each fork.** Rejected: a shell's child writes a file
+  its parent then reads.
+- **A fixed share of the budget for each process.** Rejected: any share either
+  starves `cc1` or leaves the shell without memory.
+- **An allowance of frames for each process**, to touch the account less often.
+  Rejected for now: a crew would be refused with memory left in other
+  processes' allowances. One atomic addition for each frame is small beside
+  clearing it.
 
-## D6. What a process child holds
+## D6. What a process holds
 
-A process child inherits its parent's descriptors (D5) and **no
-handle**. Before it runs, the kernel closes in it every descriptor of a
-`/run/rhizo` entry (channel endpoints, cell handles, accelerator
-sessions, the kernel endpoint, views' grants), and its `/run/rhizo`
-holds only `inbox` and `generation` (spec `cell-hierarchy`, no ambient
-authority). Authority moves only explicitly: `SCM_RIGHTS` over a
-channel, or a grant. The descriptors of the parent's views stay: views
-are mounts in the family volume's tree, seen by every process of the
-family, and they are the parent's, charged to it.
+**Grants are the crew's.** The holder of a grant is the lead, whichever process
+uses it. Where the kernel looks up what the caller holds (`grants.held_by`,
+`holds`, `rehome`), it uses the cell's *party*: the lead's number for a process,
+its own for any other cell. A cell outside a crew reads one field instead of
+another.
 
-Its egress policy and ceiling are its parent's, so a process can never
-reach more of the network than the cell that made it, and the exposure
-check holds unchanged.
+- Descriptors passed by `fork` go on working in the child, with the parent's
+  grants: a channel, a cell handle, the kernel endpoint, an accelerator session.
+- `/run/rhizo` is the crew's directory. A process sees there what it inherited; a
+  fork adds nothing. A handle that reaches any process of the crew afterwards is
+  the crew's, so it shows there for all.
+- A request on the kernel endpoint is the lead's request: a child cell it makes
+  is the lead's child, carved from the crew's account.
+- The bounds of a cell (256 handles, 128 channels) are the crew's.
+- Egress policy, exposure ceiling and module policy are the lead's. The node of a
+  process has none of its own, so a change to the lead's holds for all at once.
 
-## D7. Ends, `wait4`, `SIGCHLD` and orphans
+A message on a channel that two processes read goes to one of them, as with a
+socket shared on Linux.
 
-- **The parent's handle.** Each process child is reached through an
-  unlabelled cell handle its parent holds (`observe`, `control`,
-  `signal`; no `/run/rhizo/cell/` entry), counted against the parent's
-  256 handles. `kill(pid)` and `wait4(pid)` find it by the child's
-  number.
-- **The end.** When a process child ends, `Host::cell_left` (hook H3)
-  calls `procs::ended`, which turns the handle's last word into an
-  **ended record** in the parent's process record (number, status,
-  CPU time; about 32 bytes, charged to the parent, at most one per
-  child), drops the handle, wakes a thread of the parent waiting in
-  `wait4`, and raises the child's exit signal (normally `SIGCHLD`) on
-  the parent through `add-signals`' posting.
-- **`wait4(pid, status, options, rusage)`**: `pid > 0` a child, `-1` any
-  child, `0` and `< -1` a group (D9); `WNOHANG`; `WUNTRACED`,
-  `WCONTINUED`, `__WALL` and `__WCLONE` accepted (no stops are ever
-  reported); status as Linux encodes it (`code << 8`, or the signal);
-  `rusage` with user time from the child's CPU time, the rest zero.
-  With no child matching: `ECHILD`. With none ended: the thread waits
-  as for descriptors (`Wait::Io`), so the call is made again when it is
-  woken, and `SA_RESTART` applies (S-D6).
-- **Automatic reaping**: with `SIGCHLD` ignored or `SA_NOCLDWAIT`, no
-  ended record is kept, as on Linux.
-- **Orphans.** When a process other than the family root ends, hook H3
-  runs before the tree applies its end, and moves its live process
-  children to its family root (`rhizo-cap` re-parenting inside the domain; the
-  budget does not move, since all of it is the family's), whose
-  `wait4` reaps them, as a Linux subreaper does. Their `getppid` then
-  returns the family root's number. `bash -c 'sleep 10 &'` leaves
-  `sleep` running.
-- **The family root's end** ends its family: process children are made
-  with `on_parent_end = cascade`, and nothing moves them away from the
-  root first. It is the end of a PID namespace's init.
-- An ended child's record goes when the parent reaps it or ends; the
-  records are bounded by the children a cell can have (1024).
+## D7. Parents, ends and `wait4`
+
+The crew keeps one **process record** for each member: number, parent, group,
+session, exit signal, and once ended its status and CPU time. A child needs no
+handle for its parent to reach it.
+
+**The bound.** `members = live processes + ended ones not yet reaped` never
+passes the lead's descendant limit, nor 1,024 with the lead's other children. An
+ended process gives back its memory at once, but its place only when it is
+reaped, as on Linux. `fork` is refused with `EAGAIN` when there is no place.
+
+**When a process ends:**
+
+1. Its status and CPU time go into its record.
+2. Its children, live and ended, get the lead as their parent.
+3. Its parent gets the exit signal, normally `SIGCHLD`, and its threads in
+   `wait4` wake. The lead gets one for each ended orphan.
+
+All of it is one step under the records' lock, so no `wait4` sees a child with a
+parent that is gone. It walks at most 1,024 records. The signals and wake-ups are
+sent after the lock is let go.
+
+**The lead cannot be too full for an orphan.** Every process was counted when it
+was made, and a change of parent changes no count. A property test holds this:
+after any sequence of forks, ends, orphans and reaps, `members` is within the
+limit, every record's parent is a member that is live or the lead, and every
+ended process is reported exactly once.
+
+**When the lead ends, the crew ends**, processes that ignore every signal
+included. For the tree they are its children with `on_parent_end = cascade`, and
+`tree-in-parts` ends them in parts.
+
+**`wait4(pid, status, options, rusage)`**: `pid > 0` a child, `-1` any, `0` and
+`< -1` a group; `WNOHANG`; `WUNTRACED`, `WCONTINUED`, `__WALL` and `__WCLONE`
+accepted, though no stop is ever reported. Status as Linux encodes it; `rusage`
+with the CPU time as user time, the rest zero. `ECHILD` with no matching child.
+With none ended the thread waits as for descriptors (`Wait::Io`), so signals and
+`SA_RESTART` do what they do there.
+
+With `SIGCHLD` ignored, or `SA_NOCLDWAIT`, an ended child is reaped at once.
 
 ## D8. Identifiers
 
-- A process's pid is its cell's number in the domain, as for every cell
-  (spec `linux-abi`, identifiers per domain); a fork's copy differs from
-  its source (spec `linux-abi`, copies are told apart) by construction.
-- Thread identifiers stay unique **within their cell** (spec
-  `threads`): a fork's only thread is renamed to the child's number,
-  later threads count up from there. A thread identifier may equal
-  another cell's number; `kill` and `wait4` always name cells, `tgkill`
-  names a thread of a named cell and `tkill` a thread of the caller,
-  which is how glibc uses them (`raise` and `pthread_kill` use
-  `tgkill(getpid(), tid)`). Making thread identifiers unique in the
-  domain would put the tree's counter on the path of every thread
-  creation, for no program the target set runs.
-- `getppid`: the parent's number when the parent is in the same domain
-  (always, for a process), 0 for a root, as today.
+- A process's pid is its cell's number in the domain. Numbers are not used
+  again. Each process takes an identifier, of which a domain may ask for 1/16 of
+  those left (`bound-asked-identifiers`): past it, `EAGAIN`.
+- Thread identifiers are unique within their cell. A fork's only thread is
+  renamed to the child's number, and later ones count up from there, so one may
+  equal another cell's number. `kill` and `wait4` name cells, `tgkill` a thread
+  of a named cell, which is how glibc uses them.
+- `getppid` is the parent in the process record; 0 for a lead.
 
-## D9. Process groups and sessions
+## D9. Signals, groups and sessions
 
-Each process record holds `pgid` and `sid`, both numbers of the family.
-A family root starts with both equal to its own number.
+**Any process of a crew may signal any other**, the lead included, and none
+outside it that it could not signal before. They share files, budget and
+authority, so this gives nothing new. Without it `(kill $$)` in a subshell would
+get `ESRCH`.
 
-- `setpgid(pid, pgid)`: `pid` is the caller or one of its process
-  children (`ESRCH` otherwise); `pgid` is 0 (its own number) or an
-  existing group of the same session in the family (`EPERM`
-  otherwise); a session leader cannot move (`EPERM`).
-- `getpgid`, `getpgrp`, `getsid` of a family member; `ESRCH` for
-  anything else.
-- `setsid`: a new session and group numbered as the caller; `EPERM`
-  for a group leader.
-- `kill(0, sig)`, `kill(-pgid, sig)`: every cell of that group in the
-  caller's family that the caller may signal (S-D1: itself, its
-  descendants, grants); `ESRCH` if none. `wait4(0)`, `wait4(-pgid)`:
-  the caller's children in that group.
-- No controlling terminal: `TIOCGPGRP`, `TIOCSPGRP` and `TIOCSCTTY` are
-  `ENOTTY`, as on a descriptor that is not a terminal. `bash` started
-  without a terminal runs without job control, as it does under a pipe
-  on Linux.
-- Ctrl-C from `rhizo attach` (S-D9, decided by the coordinator; Ctrl-]
-  detaches) goes to the attached cell's process group, which this
-  change gives members: the live cells of its subtree whose `pgid` is the attached
-  cell's. A process that called `setsid` or moved to another group is
-  not interrupted, as a background job is not on a terminal. The
-  protocol does not change.
+| Call | Reaches |
+|---|---|
+| `kill(pid)`, `tgkill` | `pid` in the crew; outside it, what S-D8 allows: child cells of the lead, and cells the crew has a handle on with the signal right. Else `ESRCH`, or `EPERM` for a handle without the right |
+| `kill(0)` | the caller's group, the caller included |
+| `kill(-pgid)` | that group of the crew; `ESRCH` if it has no member |
+| `kill(-1)` | every process of the crew but the caller and the lead, as Linux leaves out init; `ESRCH` if there is none |
+
+`kill(-N)` names a group now. For a cell without `procs`, whose group is itself
+alone, it stays as `add-signals` has it. A group signal is one notice for each
+member, at most 1,024.
+
+**From outside**, a signal goes to the cell its handle or the host names, not to
+the crew. `SIGKILL` to the lead ends the crew, by D7.
+
+`add-signals` says that a cell signals itself, its descendants and what it holds a
+handle on. Its specs are not archived yet, so this change adds a requirement
+beside them ("Signals within a crew"); whichever is archived second changes the
+text of S-D8's two requirements to name crews.
+
+- `setpgid(pid, pgid)`: `pid` is the caller or a child of it that has not called
+  `execve` (`EACCES` if it has, `ESRCH` for others); `pgid` is 0 or a group of the
+  same session (`EPERM`); a session leader does not move (`EPERM`).
+- `getpgid`, `getpgrp`, `getsid` for a member, `ESRCH` for anything else.
+- `setsid`: `EPERM` for a group leader.
+- A lead starts as leader of a group and session with its number.
+- No controlling terminal: `TIOCGPGRP`, `TIOCSPGRP` and `TIOCSCTTY` are `ENOTTY`,
+  so `bash` runs without job control, as under a pipe on Linux.
+- Ctrl-C in `rhizo attach` (S-D9) goes to the attached cell's group, whose
+  members are now those of the record. The protocol has that bit already.
 
 ## D10. Isolation
 
-- A process is a cell of its parent's domain; nothing in this change
-  makes a cell in another domain or names one. `kill`, `wait4`,
-  `setpgid`, `getpgid` and `getsid` resolve numbers in the caller's
-  family (and `kill` also its grants, S-D1); a number outside is
-  `ESRCH` or `ECHILD`, whether or not a cell has it.
-- A family holds no more than its root's reserved limits (D5), and a
-  fork bomb stops at the root's descendant limit with `EAGAIN`.
-- No handle is inherited (D6); egress is the parent's (D6).
-- The family volume is in one domain, and its pages are kept per domain
-  (spec `isolation`, file pages kept per domain).
-- `execve` of a hostile file in the volume is refused as any cell's
-  program is (`ENOEXEC`), through the same ELF checks.
+- Outside a crew nothing changes: a process is a cell of its lead's domain, and no
+  number outside the crew answers `wait4`, `setpgid`, `getpgid` or `getsid`.
+- Inside a crew only memory is kept apart: no process reads or writes another's
+  pages. Any other harm one can do to another (files, signals, the budget, a
+  handle closed) is allowed by the rule at the top.
+- A crew holds no more than its lead's limits. A fork bomb stops at the descendant
+  limit with `EAGAIN`, or at the memory limit.
+- The files' lock is held for at most 5 ms and never while something is allocated
+  (D5). Only the crew's own processes wait for it, and the host when it suspends
+  or lists the crew.
+- `execve` of a hostile file goes through the checks every program does.
 
-Hostile tests (in `kernel/src/tests/procs.rs`):
+Hostile tests, in `kernel/src/tests/procs.rs`:
 
-- `fork_bomb_in_a_family`: a family root limited to 8 descendants and
-  64 MiB forks without end from every process: at most 8 processes,
-  the rest `EAGAIN`, another domain's cell runs undisturbed, and every
-  frame comes back when the root is killed.
-- `processes_stay_in_the_family`: two domains, and a second family in
-  the same domain; `kill`, `wait4`, `setpgid`, `getpgid` and `getsid`
-  of every number from 1 to 1000 reach only the caller's family
-  (`ESRCH`, `ECHILD` and `EPERM` otherwise), and nothing in another
-  family or domain changes.
-- `fork_inherits_no_handle`: a cell holding a channel, a cell handle, a
-  view grant, an accelerator handle and its kernel endpoint forks; the
-  child's descriptors of them are closed and its `/run/rhizo` holds only
-  `inbox` and `generation`.
-- `clone_flags_fuzzed`: 20 000 `clone` and `clone3` calls with flags,
-  stacks and argument blocks from a fixed-seed generator, next to
-  another cell: each returns a number or an errno, at most the
-  descendant limit of cells exist at once, both cells finish, every
-  frame comes back.
-- `exec_hostile_files`: `execve` of the hostile ELF files of the
-  existing loader tests, of `#!` loops and of files past the limits:
-  each refused with its error, and the calling program goes on.
-- `family_budget_holds`: a family whose processes together write files,
-  map memory and open sockets is refused at its root's limits, while a
-  reserved sibling family can still take all of its own.
+- `fork_bomb_in_a_crew`: a lead limited to 8 descendants and 64 MiB forks without
+  end from every process: at most 8 processes, `EAGAIN` after that, a cell of
+  another domain undisturbed, every frame back when the lead is killed.
+- `processes_stay_in_the_crew`: two domains, and a second crew in one of them:
+  `kill`, `wait4`, `setpgid`, `getpgid` and `getsid` of every number from 1 to
+  1,000, and `kill(-1)`, reach only the caller's crew.
+- `a_crew_holds_its_limit`: processes that write pages they share, write files and
+  open sockets are refused at the lead's limits, counted against a walk of what
+  they map, while a reserved sibling takes all of its own.
+- `clone_flags_fuzzed`: 20,000 `clone` and `clone3` calls from a fixed seed, next
+  to another cell.
+- `exec_hostile_files`: the hostile ELF files of the loader's tests, `#!` loops,
+  files past the limits, and a file rewritten during the load: each refused with
+  its error or run whole, and after a refusal the calling program goes on.
+- `ends_in_the_middle`: processes killed at every piece of a write, a rename, a
+  truncate and an `execve`, on 4 CPUs: the others go on, the tree of files is
+  sound, every frame comes back.
 
-## D11. Families under the host
+## D11. Crews under the host
 
-- `rhizo run --procs` sets the flag: the `run` request gets an
-  optional trailing byte in version 6 (`encode_as(5)` with it set
-  returns `Error::Version`). A cell's `spawn` request on its kernel
-  endpoint gets the same trailing byte (the cell protocol's frames),
-  refused with `EACCES` when the requester lacks `procs`.
-- `rhizo ps --tree` shows process children under their parent, marked
-  as processes.
-- **Suspend, resume, save, load**: a family is handled through its
-  root as a subtree (spec `control-plane`, saving a subtree; `rhizo
-  save --tree`): each process gets its snapshot, and the family's
-  volume, shared descriptions and pipes are recorded once (D12). The
-  same requests on a process that is not a family root are refused
-  with `EBUSY`, since half a family is not a state any process tree
-  can be in.
-- **Copies**: `rhizo fork`, `rhizo template` and a cell's
-  `spawn` with `Source::Fork` or a template of a cell that has live
-  process children are refused with `EBUSY`; with none (a shell at its
-  prompt), they work as today, the family volume copied as a snapshot
-  view would be. A copy of a whole family is out of scope.
-- Killing a family root kills its family (D7).
+**`rhizo run --procs`** sets the flag. A cell with children needs its memory,
+sockets and descendants bounded, so what is not given gets a value:
 
-## D12. Snapshots (format version 22)
+The values are chosen, not measured.
 
-Version 22 adds to each cell's tree section the `procs` flag and the
-budget mode `family`, and a process section after the handles section:
+| Limit | Default | Why |
+|---|---|---|
+| Memory | half of what the kernel could promise at that moment, at least 32 MiB, else refused | It fits any VM, where a constant would not: in one of 256 MiB (the default) about 100 MiB, room for `gcc`. A second crew still starts |
+| Sockets | 128 | Reserved limits may take 2,048 of the 4,096, so 16 crews. A cell gets 256 today, but reserves none of them |
+| Descendants | 256 | `make -j` and `configure` run tens of processes at once; a fork bomb stops soon |
 
-- the process record: `pgid`, `sid`, the exit signal, the ended
-  records, a pending `vfork` wait (the child's number);
-- for each descriptor, whether it refers to a shared description or a
-  family pipe, by its number in the family;
-- in the family root's snapshot only, the shared descriptions (offset,
-  flags, the file they name in the volume) and the family pipes (buffer,
-  ends), with the volume itself recorded as a live mount owned by the
-  root (version 13's views).
+An explicit `unlimited` for any of the three is refused with the reason. The
+answer to `run` and `rhizo ps` show the values taken. No default for CPU time.
 
-A pending fork or exec is never recorded (D3). The step from the version before it (21) writes
-an empty process section and mode `reserved`. Decoding refuses records
-whose numbers are not in the bundle, pipes past `PIPE_CAP`, and a
-`family` mode on a cell without a family root above it in the same
-bundle.
+A cell's `spawn` request may set `procs` only with all three limits given, as it
+must today.
 
-Version 22 is reserved by the coordinator (decided by the coordinator:
-18 `add-cpu-profile`, 19 `add-signals`, 20 `incremental-suspend`'s
-difference files, 21 budgets, 22 this change, 23 volumes). The upgrade
-is one step from the version before it (21). The coordinator may
-renumber at merge time if another reserved version lands first; the
-step then follows the new number.
+**`rhizo ps --tree`** shows the processes under their lead, marked, with the parent
+of each. The host may kill or signal one process.
 
-## D13. Where the change touches shared code
+**A crew is suspended, resumed, saved, loaded and forked whole**, through its lead.
+The same requests for one process are refused with `EBUSY`, and nothing changes:
+half a crew is no state its programs could be in.
 
-New files: `crates/rhizo-cell/src/procs.rs` (the process record),
-`crates/rhizo-abi/src/process.rs` (the calls),
-`kernel/src/cell/procs.rs` (serving requests, the family, exec, ends,
-reaping), `kernel/src/tests/procs.rs` (in-kernel tests).
+- *Suspend*: no process runs from the moment the first is captured until all are;
+  `tree-in-parts`' mark does that. If one cannot be captured, all go on.
+- *`rhizo fork` of a crew with processes*: programs keep pids in their memory
+  (`$!`, a pid file), so the copy must have the same numbers, and therefore a
+  domain of its own. Cells of two domains share no private page, so it is a save
+  and a load in the kernel's memory, and costs what they cost. The copy's lead is
+  a root, with the host as parent, whoever the original's parent is. Its limits are
+  the original lead's, reserved from the host's memory as for any new root, not
+  from the original's parent; if they do not fit, the fork is refused. No grant
+  comes along: handles become what they are in a file loaded with no grants. A cell
+  cannot ask for such a copy. This comes with step 8; until then it is `EBUSY`.
+- *`rhizo fork` of a lead without processes*: in its domain as today, but with pages
+  of its own (D5).
 
-Hotspots:
+  **Known limit.** That fork is no longer cheap: a copy of a lead of 50 MiB copies
+  50 MiB, where a cell without `--procs` shares them. It is a real loss, as agents
+  that run `bash` are the ones people will want to fork. Task 9.1 measures it, time
+  and memory, with and without `--procs`, and task 9.8 settles it with
+  `count-inherited-memory`. `--procs` cannot become a default before that.
+- *Templates, and `spawn` from a cell's own copy*: a lead without processes only,
+  else `EBUSY`. Copies share a template's pages, as today: one gives them back at
+  no credit it was not charged for (D5).
 
-- **H2, `kernel/src/cell/host.rs`, `Host::collect`**, after H1 of
-  `add-signals`:
-  `if procs::ASKED.load(Ordering::Relaxed) { self.serve_procs(); }`
-- `kernel/src/cell/live.rs`: none. The family's meter is `Live::frames`
-  (its type, `Meter`, becomes shareable in `frames.rs`), its volume is
-  in `Live::fs`, its network in `sockets.rs`.
-- `kernel/src/cell/sched.rs`: none. Waiting parents use the existing
-  waits (D3, D7), and the host files them again with `with_live`.
+## D12. Snapshots (format 24) and protocol 18
 
-Other shared files (not hotspots):
+Format version 24 adds:
 
-- **H3, `kernel/src/cell/handles.rs`, `Host::cell_left`**, first line:
-  `if procs::ANY.load(Ordering::Relaxed) { self.proc_left(id, ending); }`
-- `crates/rhizo-abi/src/threads.rs`, `clone`: the `-ENOSYS` line for a
-  process becomes `return process::clone(cell, cx, args);`.
-- `crates/rhizo-abi/src/lib.rs`: dispatch lines for `fork`, `vfork`,
-  `execve`, `execveat`, `wait4`, `setpgid`, `getpgid`, `getpgrp`,
-  `setsid`, `getsid`, `close_range`; `Getppid` reads the record.
-- `crates/rhizo-cell/src/lib.rs`: `Cell::proc: Option<Box<Proc>>`.
-- `kernel/src/cell/snapshot.rs`: `copies` keeps one thread when asked
-  (one argument).
-- `kernel/src/cell/children.rs`: `enter_child` takes the budget mode.
-- `kernel/src/cell/views.rs`: the family volume made at the first fork.
-- `kernel/src/cell/frames.rs`: `Meter` shared by reference.
-- `kernel/src/cell/sockets.rs`: a family's one network.
-- `crates/rhizo-cap`: the `procs` flag, mode `family`, orphans to the
-  family root.
-- `crates/rhizo-fs`: shared descriptions; family volumes mappable and
-  startable.
-- `crates/rhizo-net`: family pipes.
-- `crates/rhizo-snapshot`: version 22.
-- `crates/rhizo-control`: the trailing bytes of `run` and `spawn`.
+- to each cell, the flag `procs` and the mode `reserved` or `crew`;
+- to the lead's snapshot, the process records (D7) and the shared half of the
+  files (D5), once;
+- to each process, its descriptor numbers naming those descriptions, and a
+  `vfork` parent's wait with the child's number.
+
+A pending fork is served before a snapshot, and an `execve` in the middle is made
+again (D3, D4), so neither is recorded. The upgrade from version 23 writes no
+flag, mode `reserved` and no records.
+
+Decoding refuses: a process without its lead in the same bundle, a parent or
+group that is no member, more members than the lead's limit, a descriptor of a
+description that is not there, a description nobody refers to, two members with
+one number, a `vfork` wait for a number that is no live child.
+
+Control protocol version 18 carries `procs` in `run`, the mark and the parent in
+`ps`, and the limits taken in the answer to `run`. The cells' `spawn` frame gets
+the flag too.
+
+## D13. The cut
+
+Each line is one small pull request. New files: `crates/rhizo-cell/src/procs.rs`,
+`crates/rhizo-abi/src/process.rs`, `kernel/src/cell/procs.rs`,
+`kernel/src/tests/procs.rs`.
+
+| Step | What | Waits for |
+|---|---|---|
+| 1 | `close_range`; `execve` in place for one thread, `#!` included. Useful alone: the entrypoints of images end in `exec` | this design |
+| 2 | The process records as plain data | this design; beside 1 |
+| 3 | The account in `quota.rs` | the queues' memory change and the open fix, both in `Meter` |
+| 4 | `rhizo-cap`: `procs`, mode `crew`, the party of a cell | the kernel part of `tree-in-parts`, which changes the same byte of `Node` |
+| 5 | `rhizo-fs`: `Tables` in two halves with no change in behaviour; then the shared half behind its lock | `bound-file-copies` in `Tables` |
+| 6 | Kernel: `fork`; ends and `wait4`; `vfork` and `execve` with threads; groups; hostile tests | 1 to 5 |
+| 7 | The host: `--procs`, `ps`, protocol 18 | 6 |
+| 8 | Snapshots: format 24, whole crews | 7, `tree-in-parts`' marks |
+| 9 | Benchmarks, documents, workloads | 6 and 7 |
+
+Hotspots: `host.rs` and `sched.rs` do not change. `snapshot.rs` changes in step 8
+only. `slice.rs` gets one arm in step 1 (D4), after `charge-slices-whole`, which is
+open there.
 
 ## D14. Performance
 
-- A cell without `procs`, or that never forks, runs exactly the code it
-  runs today: no volume lock, pipes in its own files, its own meter.
-  Every existing metric and instruction count stays within its
-  threshold; `cell.fork_us`, `cell.spawn_us` and the file metrics are
-  the ones to watch.
-- New metrics, robust cell figures of the `bench-cell` kernel:
-  - `proc.fork_us`: a process of 50 MiB forks, the child `_exit`s, the
-    parent's `wait4` returns; per fork.
-  - `proc.spawn_us`: `posix_spawn` of a static program that exits at
-    once, to `wait4`; per spawn.
-  - `proc.shell_us`: `bash -c 'true | true'` from a warm shell process,
-    to `wait4` (where `bash` is packed: the cells' architecture is the
-    host's).
-- Families' file calls go through the volume's lock; `cell.view_read_us`
-  already measures that path.
+- A cell without `procs` has no lock, account or record to look at. The places
+  where the two are told apart are listed in D5 and D6. Every gated count stays
+  level: `switch`, `cow_fault`, `fork`, `resume`, and the file metrics for step 5.
+- New metrics of the `bench-cell` kernel:
+  - `proc.fork_us`: a process of 50 MiB forks, the child ends, `wait4` returns.
+  - `proc.spawn_us`: `posix_spawn` of a static program that ends at once, to
+    `wait4`.
+  - `rhizo fork` of a lead of 50 MiB, time and memory, beside the same cell without
+    `--procs` (D11).
+  - `proc.shell_us`: `bash -c 'true | true'` from a warm shell, where `bash` is
+    packed.
+- `execve` alone, before there is a `fork`, is timed by `proc.exec_us`: a static
+  program that replaces itself by one that ends at once.
 
 ## D15. Workloads checked against Linux
 
@@ -527,19 +705,24 @@ packed tree (the differential check):
 
 ## Decided by the coordinator
 
-1. **The family budget** (D5) is accepted as designed: the family is
-   carved from its root's parent, and its processes share it (budget
-   mode `family`).
-2. **`vfork` as a copy** (D2) is accepted. The exit status 127 on an
-   `execve` failure under glibc's `posix_spawn` is a recorded
-   limitation; CPython's `subprocess` reports exec errors through its
-   own error pipe (`_posixsubprocess`) and is unaffected. The exact
-   alternative (the child as a thread of its parent until `execve`)
-   stays recorded in D2.
-3. **Snapshot versions** (D12): 22 is this change's, one step from the
-   version before it; the coordinator may renumber at merge time.
-4. **Ctrl-C in `rhizo attach`** goes to the attached cell's process
-   group; Ctrl-] detaches (`add-signals` D9).
-5. **`SIGCHLD`** only for process children (D7).
-6. **Order**: this change waits for phases 1 and 2 of `add-signals`;
-   hook H1 lands before H2 (D13), in separate pull requests.
+1. **A crew is one party** (top): any process may signal any other, `kill(0)`,
+   `kill(-pgid)` and `kill(-1)` included, never outside it.
+2. **Descriptors passed by `fork` carry the parent's grants** (D6). The first
+   version closed them.
+3. **One atomic account** for each crew, and cells outside pay nothing for it (D5).
+4. **`Tables` split, one lock** (D5): nothing taken from what a limit set aside
+   while it is held, at most 5 ms.
+5. **No sharing of private programs now** (D4); measured with the workloads.
+6. **`fork` waits in a kind of its own** (D3), and **`execve` runs in steps in the
+   caller's time** (D4).
+7. **No handle for each child, no hook in `host.rs`, no argument for `copies`**
+   (D3, D7).
+8. **Flat in the tree**, if it can be: it can (D1).
+9. **`--procs` sets the three bounds** if they are not given, and refuses only an
+   explicit `unlimited` (D11).
+10. **Only a whole crew** is saved, forked or suspended (D11).
+11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 18 (16
+    is volumes', 17 `rhizo stats`').
+12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
+    a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for
+    processes; Ctrl-C goes to the attached cell's group.

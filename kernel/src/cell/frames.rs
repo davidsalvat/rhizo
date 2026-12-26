@@ -257,7 +257,8 @@ fn page_unlimited(holds: u64) -> Option<u64> {
 /// [`page_unlimited`], of 2 MiB.
 fn large_unlimited(holds: u64) -> Option<u64> {
     let _p = cost::scope(Part::Frames);
-    memory::alloc_unlimited((LARGE_PAGE_SIZE / FRAME_SIZE) as usize, holds)
+    let take = || memory::alloc_unlimited((LARGE_PAGE_SIZE / FRAME_SIZE) as usize, holds);
+    take().or_else(|| crate::heap::trimmed_for(take))
 }
 
 impl Frames for KernelFrames {
@@ -292,11 +293,12 @@ impl Frames for KernelFrames {
         let count = (size.bytes() / FRAME_SIZE) as usize;
         memory::alloc_set_aside(count, aside, true)
             .or_else(|| {
+                let take = || memory::alloc_set_aside(count, aside, true);
                 if size != PageSize::Small {
-                    return None; // as in `alloc_large`
+                    return crate::heap::trimmed_for(take); // as in `alloc_large`
                 }
                 drop_images();
-                memory::alloc_set_aside(count, aside, true)
+                take()
             })
             .or_else(|| {
                 closing_gives_way(0);
@@ -364,6 +366,19 @@ impl Frames for KernelFrames {
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         let _p = cost::scope(Part::Frames);
         SHARED.with(|s| s.is_shared(phys, size))
+    }
+
+    /// One lock, one pass over the counts.
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        let _p = cost::scope(Part::Frames);
+        SHARED.with(|s| {
+            let first = (phys / FRAME_SIZE) as usize;
+            s.wholes(phys).is_some()
+                || (s.extra.get(first..).unwrap_or_default())
+                    .iter()
+                    .take(count as usize)
+                    .any(|&n| n > 0)
+        })
     }
 
     fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
@@ -520,4 +535,46 @@ pub fn split_a_page_alone() {
     let page = KernelFrames.alloc_large().expect("a 2 MiB page");
     assert!(KernelFrames.split(page));
     KernelFrames.free_run(page, LARGE_FRAMES as u64);
+}
+
+/// `is_shared_run` of the frames of 2 MiB pages split, against
+/// `is_shared` of each (design D1 of `smaller-diffs`): held alone, one
+/// frame shared (whole runs and runs that leave it out), and held as a
+/// whole by another holder. Gives every frame back.
+#[cfg(feature = "ktest")]
+pub fn shared_runs_agree() {
+    let f = KernelFrames;
+    let agree = |page: u64, from: u64, count: u64| {
+        let one_by_one =
+            (from..from + count).any(|i| f.is_shared(page + i * FRAME_SIZE, PageSize::Small));
+        let run = f.is_shared_run(page + from * FRAME_SIZE, count);
+        assert_eq!(
+            run,
+            one_by_one,
+            "frames {from}..{} of {page:#x}",
+            from + count
+        );
+        run
+    };
+    let page = KernelFrames.alloc_large().expect("a 2 MiB page");
+    assert!(KernelFrames.split(page));
+    assert!(!agree(page, 0, 512), "held alone");
+    for shared in [0, 7, 511] {
+        KernelFrames.share(page + shared * FRAME_SIZE, PageSize::Small);
+        assert!(agree(page, 0, 512), "frame {shared} shared");
+        assert!(agree(page, shared, 1));
+        if shared > 0 {
+            assert!(!agree(page, 0, shared), "before it");
+        }
+        KernelFrames.free(page + shared * FRAME_SIZE, PageSize::Small);
+    }
+    assert!(!agree(page, 0, 512), "alone again");
+    KernelFrames.free_run(page, LARGE_FRAMES as u64);
+    // Another holder keeps it whole.
+    let page = KernelFrames.alloc_large().expect("a 2 MiB page");
+    KernelFrames.share(page, PageSize::Large);
+    assert!(KernelFrames.split(page));
+    assert!(agree(page, 0, 512), "held whole by another");
+    KernelFrames.free_run(page, LARGE_FRAMES as u64);
+    KernelFrames.free(page, PageSize::Large);
 }

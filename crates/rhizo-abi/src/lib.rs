@@ -20,7 +20,7 @@ mod streams;
 mod threads;
 
 pub use exec::{ExecError, exec};
-pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
+pub use pages::{FilePages, PageCache, own_copy};
 pub use signals::frame;
 
 use core::fmt;
@@ -134,6 +134,7 @@ enum Sys {
     Openat,
     Open,
     Close,
+    CloseRange,
     Read,
     Pread,
     Pwrite,
@@ -300,6 +301,7 @@ impl Arch {
             (Arch::Aarch64, 23) | (Arch::X86_64, 32) => Dup,
             (Arch::X86_64, 33) => Dup2,
             (Arch::Aarch64, 24) | (Arch::X86_64, 292) => Dup3,
+            (Arch::Aarch64, 436) | (Arch::X86_64, 436) => CloseRange,
             (Arch::Aarch64, 25) | (Arch::X86_64, 72) => Fcntl,
             (Arch::Aarch64, 48) | (Arch::X86_64, 269) => Faccessat,
             (Arch::Aarch64, 439) | (Arch::X86_64, 439) => Faccessat2,
@@ -424,12 +426,12 @@ impl Arch {
 
 impl Sys {
     /// Whether this call, which can wait and is made again then, takes
-    /// descriptor `fd` among its arguments `a`. `poll` and `select` are not
+    /// a descriptor that is `gone` among its arguments `a`. `poll` and `select` are not
     /// here: they move no bytes and take no event, and their answer is true
     /// of the file the number names when they give it.
-    fn uses(self, a: [u64; 6], fd: u32) -> bool {
+    fn uses(self, a: [u64; 6], gone: impl Fn(u32) -> bool) -> bool {
         use Sys::*;
-        let named = |i: usize| a[i] as u32 == fd;
+        let named = |i: usize| gone(a[i] as u32);
         match self {
             Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
             | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64
@@ -453,6 +455,12 @@ pub trait Services: Console {
     fn realtime_ns(&mut self) -> u64;
     /// Fills `out` with random bytes.
     fn random(&mut self, out: &mut [u8]);
+    /// Asked by a long call of cell `cell` between two pieces: whether it is
+    /// to give up the CPU, as the host waits for the cell or its time slice
+    /// is over (design D1 of `bound-long-calls`).
+    fn wanted(&mut self, _cell: u32) -> bool {
+        false
+    }
     /// Whether the cell may take `bytes` more memory (pages, or kernel-held
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself; a cell without a memory
@@ -781,7 +789,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
             Some(left) => ((counted + list.min(left)).min(bytes), 0),
-            None => (0, self.holds() + counted.div_ceil(FRAME_SIZE)),
+            None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
             self.services.make_room();
@@ -792,13 +800,50 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         let charged = self.frames.charge(counted);
         if !charged {
             self.services.release();
+        } else if !self.reserved() {
+            self.frames.copied(bytes / FRAME_SIZE);
         }
         charged
     }
 
-    /// [`files_hold`] of the cell's files.
+    /// [`files_hold`] of the cell's files, and without a memory limit what
+    /// they gave back that others hold: it freed nothing, so it is not
+    /// credited (design D3 of `finite-default-limits`). The volumes the cell
+    /// owns count too, and no call takes one from it: only the host does,
+    /// between calls.
     fn held(&self) -> u64 {
+        // Most cells have none: looked at before the limit.
         files_hold(self.fs)
+            + match self.fs.kept() {
+                0 => 0,
+                _ if self.reserved() => 0,
+                kept => kept,
+            }
+    }
+
+    /// What a cell without a memory limit is asked by for `bytes` it copies
+    /// of what its files share: what it copied and those (a source that
+    /// holds much goes on), half as much again. So it is refused at twice
+    /// what is left free and not at three times, as a page: a refusal here
+    /// is an error the cell sees, and it still can write its pages, where a
+    /// refusal ends it (design D3 of `finite-default-limits`).
+    fn copied_with(&mut self, bytes: u64) -> u64 {
+        let copied = self.frames.copied(0) + bytes.div_ceil(FRAME_SIZE);
+        copied + copied / 2
+    }
+
+    /// Before a cell without a memory limit copies a file block that others
+    /// hold: whether it may, by all it copied, and counts it (design D3 of
+    /// `finite-default-limits`).
+    #[cold]
+    #[inline(never)]
+    fn copy_block(&mut self) -> bool {
+        let copied = self.copied_with(files::FILE_BLOCK);
+        let given = self.services.can_store(files::FILE_BLOCK, copied);
+        if given {
+            self.frames.copied(files::FILE_BLOCK / FRAME_SIZE);
+        }
+        given
     }
 
     /// Makes the tables of the cell's files its own, which a copy of the cell
@@ -909,6 +954,10 @@ pub struct Abi {
     /// D2 of `close-cross-cell-leaks`): two bytes, so the handler, kept
     /// with every cell, does not grow.
     next_port: u16,
+    /// Whether a `getrandom` was cut in this cell: what its threads have of
+    /// one before that comes from the cell it is a copy of, which was given
+    /// the same bytes (design D2 of `bound-long-calls`).
+    cut: bool,
 }
 
 /// Kernel memory a pipe counts against the cell's memory, from `pipe2` to
@@ -949,6 +998,7 @@ impl Abi {
             arch,
             reported: [0; 16],
             next_port: 0,
+            cut: false,
         }
     }
 
@@ -1066,11 +1116,10 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
-            let t = cell.threads.current_mut();
-            if let Wait::Closed = t.wait {
+            if let Wait::Closed = cell.threads.current().wait {
                 return Self::end_closed(cell);
             }
-            t.wait = Wait::Ready;
+            cell.threads.looked();
             Some(cx.fs.changes())
         } else {
             None
@@ -1087,6 +1136,7 @@ impl Abi {
                 sys @ (Sys::Openat
                 | Sys::Open
                 | Sys::Close
+                | Sys::CloseRange
                 | Sys::Lseek
                 | Sys::Getdents64
                 | Sys::Mkdirat
@@ -1249,7 +1299,7 @@ impl Abi {
             Some(Sys::SchedGetscheduler) => sched_policy(cell, cx, a[0], None),
             // Declined on purpose, as `rseq`: libuv falls back to `epoll`.
             Some(Sys::IoUringSetup) => -ENOSYS,
-            Some(Sys::Getrandom) => getrandom(cx, a[0], a[1]),
+            Some(Sys::Getrandom) => return self.getrandom(cell, cx, a[0], a[1]),
             Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
             Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
@@ -1285,7 +1335,8 @@ impl Abi {
                 Err(e) => -e.errno(),
             },
             // Robust futex lists are never walked (no thread dies holding a
-            // lock without its cell ending too: there are no signals).
+            // lock without its cell ending too: a signal that ends a
+            // thread ends the cell).
             Some(Sys::SetRobustList) => 0,
             // Declined on purpose (as on Linux built without it): libc falls
             // back, so it is not reported as missing.
@@ -1356,6 +1407,23 @@ impl Abi {
             Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
             Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
+            Some(Sys::CloseRange) => {
+                let (first, last) = (a[0] as u32, a[1] as u32);
+                let alone = cell.threads.len() == 1;
+                match files::close_range_flags(first, last, a[2] as u32, alone) {
+                    None => -EINVAL,
+                    Some(true) => {
+                        cx.fs.mark_cloexec(first, last);
+                        0
+                    }
+                    Some(false) => {
+                        if !alone {
+                            self.end_calls_on(cell, cx, first, last);
+                        }
+                        files::close_range(cx, first, last)
+                    }
+                }
+            }
             Some(Sys::Dup2) => match cx.fs.kind(a[0] as u32) {
                 Ok(_) if a[0] as u32 == a[1] as u32 => (a[1] as u32).into(),
                 Ok(_) => {
@@ -1467,11 +1535,12 @@ impl Abi {
         fd: u64,
     ) {
         if cell.threads.len() > 1 {
-            self.end_calls_on(cell, cx, fd as u32);
+            self.end_calls_on(cell, cx, fd as u32, fd as u32);
         }
     }
 
-    /// [`replaced`](Self::replaced) in a cell with other threads. One that
+    /// [`replaced`](Self::replaced) in a cell with other threads, for the
+    /// descriptors open from `first` to `last`. One that
     /// was woken may run on another CPU already, its registers there: each
     /// is told, and ends its call itself ([`end_closed`](Self::end_closed)).
     /// One waiting for the commit of the bytes it moved sleeps on: its call
@@ -1483,25 +1552,86 @@ impl Abi {
         &self,
         cell: &mut Cell,
         cx: &mut Context<'_, F, M, T, A, S>,
-        fd: u32,
+        first: u32,
+        last: u32,
     ) {
-        if cx.fs.kind(fd).is_err() {
-            return;
-        }
+        let gone = |fd| (first..=last).contains(&fd) && cx.fs.kind(fd).is_ok();
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
             let (nr, a) = self.arch.call_in(&t.regs);
-            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
+            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, gone)) {
                 continue;
             }
             match &mut t.wait {
-                Wait::Again | Wait::Io { .. } | Wait::Volume => t.wait = Wait::Closed,
+                Wait::Again | Wait::Answered | Wait::Io { .. } | Wait::Volume => {
+                    t.wait = Wait::Closed;
+                }
                 Wait::Commit { result, .. } if t.done != 0 => {
                     *result = core::mem::take(&mut t.done).into();
                     t.regs.pc += self.arch.syscall_len();
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// `getrandom(buf, len, flags)`: fills all of it, giving up the CPU
+    /// between two pieces when it is wanted. The other threads of the cell go
+    /// on meanwhile (design D4 of `bound-long-calls`).
+    #[inline(never)]
+    fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        addr: u64,
+        len: u64,
+    ) -> Outcome {
+        const PIECE: u64 = 16 * 1024;
+        let was_cut = cell.threads.current().done & Thread::CUT != 0;
+        if was_cut {
+            self.own_cuts(cell);
+        }
+        let before = core::mem::take(&mut cell.threads.current_mut().done);
+        let mut done = match before & Thread::CUT {
+            0 => 0,
+            _ => u64::from(before & !Thread::CUT) * PIECE,
+        };
+        let result = 'call: loop {
+            let end = len.min(done + PIECE);
+            while done < end {
+                let n = (end - done).min(CHUNK as u64) as usize;
+                let mut buf = [0u8; CHUNK];
+                cx.services.random(&mut buf[..n]);
+                if cx.write(addr.wrapping_add(done), &buf[..n]).is_err() {
+                    break 'call if done == 0 { -EFAULT } else { done as i64 };
+                }
+                done += n as u64;
+            }
+            if done >= len {
+                break done as i64;
+            }
+            if cx.services.wanted(cell.id) {
+                self.own_cuts(cell);
+                let t = cell.threads.current_mut();
+                t.done = Thread::CUT | (done / PIECE) as u32;
+                t.regs.pc -= self.arch.syscall_len();
+                return Outcome::Yield;
+            }
+        };
+        cell.regs_mut().gpr[0] = result as u64;
+        // A signal that came between two pieces waited for the end.
+        match cell.signals {
+            Some(_) if was_cut => Outcome::Signal,
+            _ => Outcome::Resume,
+        }
+    }
+
+    /// The first time a `getrandom` is cut in this cell, or goes on: any
+    /// progress its threads have is that of the cell it is a copy of. Asked
+    /// here so that a copy, made far more often, pays nothing.
+    fn own_cuts(&mut self, cell: &mut Cell) {
+        if !core::mem::replace(&mut self.cut, true) {
+            cell.threads.forget_cuts();
         }
     }
 
@@ -1536,14 +1666,14 @@ impl Abi {
         let mut woken = false;
         for t in cell.threads.iter_mut() {
             match t.wait {
-                Wait::Volume => t.wait = Wait::Again,
+                Wait::Volume => t.wait = Wait::Answered,
                 Wait::Commit {
                     result,
                     mount,
                     number,
                 } => match fs.is_durable(mount, number) {
                     Ok(false) => continue,
-                    Ok(true) if t.done != 0 => t.wait = Wait::Again,
+                    Ok(true) if t.done != 0 => t.wait = Wait::Answered,
                     Ok(true) => {
                         t.regs.gpr[0] = result as u64;
                         t.wait = Wait::Ready;
@@ -1899,7 +2029,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
                 pf,
                 &mut |i, mem, frames| {
                     let page = fs.page(ino, first + i).ok()?;
-                    pages.frame(&page, cell.domain, mem, frames)
+                    pages.frame(&page, mem, frames)
                 },
             )
         }
@@ -2200,24 +2330,6 @@ fn sched_policy<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         Some(addr) => put(cx, addr, &[0; 4]),
         None => 0,
     }
-}
-
-fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-    cx: &mut Context<'_, F, M, T, A, S>,
-    addr: u64,
-    len: u64,
-) -> i64 {
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(CHUNK as u64) as usize;
-        let mut buf = [0u8; CHUNK];
-        cx.services.random(&mut buf[..n]);
-        if cx.write(addr.wrapping_add(done), &buf[..n]).is_err() {
-            return if done == 0 { -EFAULT } else { done as i64 };
-        }
-        done += n as u64;
-    }
-    done as i64
 }
 
 /// Monotonic deadline of a sleep on `clock` for the `timespec` at `addr`

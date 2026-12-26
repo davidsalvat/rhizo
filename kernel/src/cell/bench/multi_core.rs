@@ -209,6 +209,29 @@ pub(super) fn parallel_sets() -> u64 {
     t[ROUNDS / 2]
 }
 
+/// Four cells that sleep until the same moment and then keep a CPU for 2 ms
+/// each (change `wake-idle-cpus`): from that moment until the last has done
+/// its work, the median over 20 moments.
+pub(super) fn due_together() -> u64 {
+    let mut host = Host::new();
+    let argv: [&[u8]; 3] = [b"sleeper", b"2", b"together"];
+    let ids = [(); 4].map(|()| {
+        host.spawn(test_image("sleeper"), &argv, true, false)
+            .expect("spawn")
+    });
+    host.run(|_| false);
+    let mut late = [0u64; 20];
+    for id in ids {
+        let cell = host.finished(id).expect("it ended");
+        assert_eq!((cell.ending, cell.output.len()), (Ending::Exit(0), 20 * 8));
+        for (late, ns) in late.iter_mut().zip(cell.output.chunks(8)) {
+            *late = (*late).max(u64::from_le_bytes(ns.try_into().expect("8 bytes")));
+        }
+    }
+    late.sort_unstable();
+    late[10] + 2_000_000
+}
+
 /// Period of one bit of the CPU-contention channel: four slices (a
 /// sender woken at the start of a period may wait a slice for the CPU).
 const COVERT_PERIOD_NS: u64 = 4 * rhizo_sched::SLICE_NS;

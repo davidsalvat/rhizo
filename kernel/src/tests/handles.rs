@@ -510,6 +510,7 @@ fn handles_across_suspend_and_fork() {
     channel_to_a_tool_cell();
     a_copy_without_room_for_a_channel();
     a_bundle_keeps_its_channels();
+    a_bundle_without_room_for_its_messages();
     an_edited_file_names_no_endpoint();
 }
 
@@ -716,13 +717,10 @@ fn a_copy_without_room_for_a_channel() {
     assert!(host.tree().is_empty());
 }
 
-/// Design D13, subtree snapshots: a parent and its child, with a channel
-/// between them and a message queued on it, suspended and saved as one
-/// bundle, load whole: the child under the parent, the channel with its
-/// message.
-fn a_bundle_keeps_its_channels() {
-    let mut host = Host::new();
-    let parent = handles_in(&mut host, &[b"send", b"child"]);
+/// A parent running `mode` and its child, with a channel between them and
+/// what the parent sent queued on it, suspended.
+fn linked(host: &mut Host, mode: &[u8]) -> Vec<(u32, Snapshot)> {
+    let parent = handles_in(host, &[mode, b"child"]);
     assert!(host.set_limits(
         parent,
         Quota {
@@ -731,7 +729,7 @@ fn a_bundle_keeps_its_channels() {
         },
         4
     ));
-    let child = handles_in(&mut host, &[b"answer"]);
+    let child = handles_in(host, &[b"answer"]);
     let spec = Spec {
         limits: Limits {
             memory: 16 * MIB,
@@ -745,11 +743,53 @@ fn a_bundle_keeps_its_channels() {
         .expect("placed");
     host.grant(Actor::Host, parent, child, Rights::MESSAGE, b"child")
         .expect("message right");
-    until_printed(&mut host, parent, "sent\n");
-    until_printed(&mut host, child, "accepted\n");
-    let mut members = host.suspend_tree(parent, Actor::Host).expect("suspended");
+    until_printed(host, parent, "sent\n");
+    until_printed(host, child, "accepted\n");
+    let members = host.suspend_tree(parent, Actor::Host).expect("suspended");
     assert_eq!(members.len(), 2);
-    let bytes = host.bundle(&mut members).expect("a bundle");
+    members
+}
+
+/// The messages waiting between members are asked for too: with room above
+/// the kernel's reserve for the members' exports and their bundle, not for a
+/// channel full of messages (256 KiB, held four times), the bundle is
+/// refused, however far it gets, and nothing changes.
+fn a_bundle_without_room_for_its_messages() {
+    let mut host = Host::new();
+    let mut members = linked(&mut host, b"fill");
+    let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap();
+    let room = kept as usize + 2 * held.div_ceil(FRAME_SIZE) as usize;
+    let before: Vec<_> = members.iter().map(|m| m.1.handles()).collect();
+    for more in [1, 100, 160] {
+        let refused = short_of_frames(room + more, || host.bundle(&mut members));
+        assert!(refused.is_none(), "no room for the messages: {more}");
+        let after: Vec<_> = members.iter().map(|m| m.1.handles()).collect();
+        assert!(after == before, "the snapshots as they were: {more}");
+    }
+    let bytes = host.bundle(&mut members).expect("with room");
+    assert!(bytes.len() as u64 > held + (256 << 10), "messages in it");
+    for (_, snapshot) in &members {
+        crate::cell::close_parked(snapshot);
+        host.drop_snapshot(snapshot);
+    }
+}
+
+/// Design D13, subtree snapshots: a parent and its child, with a channel
+/// between them and a message queued on it, suspended and saved as one
+/// bundle, load whole: the child under the parent, the channel with its
+/// message.
+fn a_bundle_keeps_its_channels() {
+    let mut host = Host::new();
+    let mut members = linked(&mut host, b"send");
+    // With room above the kernel's reserve for one copy of its members, not
+    // for their exports and the bundle at once, it is refused.
+    let held: u64 = members.iter().map(|m| m.1.held_bytes()).sum();
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap();
+    let room = kept as usize + held as usize * 3 / 2 / FRAME_SIZE as usize;
+    let refused = short_of_frames(room, || host.bundle(&mut members));
+    assert!(refused.is_none(), "no room for both");
+    let bytes = host.bundle(&mut members).expect("a bundle, with room");
     // The same subtree with a child claiming more than its parent holds.
     members[1].1.set_tree(&Spec {
         limits: Limits {
@@ -828,9 +868,9 @@ fn an_edited_file_names_no_endpoint() {
     let mut original = host.suspend(holder).expect("suspended");
     let crc = crate::arch::mem::crc32c;
     let kept = original.handles();
-    original.set_handles(&Default::default());
+    assert!(original.set_handles(&Default::default()));
     let mut bytes = original.export(&crate::memory::DirectMap, crc);
-    original.set_handles(&kept);
+    assert!(original.set_handles(&kept));
     let mut records = original.sockets();
     let encode = |records: &[rhizo_net::Record]| {
         let mut b = Vec::new();

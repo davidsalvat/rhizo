@@ -465,3 +465,42 @@ fn what_a_waiting_thread_may_wait_for_is_counted() {
     fs.close(w).unwrap();
     changed(&fs, "the end of the pipe");
 }
+
+/// Closing a range leaves the tables as closing each of its descriptors
+/// does: descriptions, both ends of pipes, `epoll` lists and their counts.
+#[test]
+fn a_range_closes_as_its_descriptors_do() {
+    let world = || {
+        let mut fs = Fs::new();
+        let (r, _) = fs.pipe(false, false).unwrap();
+        fs.dup(r, 0, false, false).unwrap();
+        let event = fs.eventfd(1, false, false, false).unwrap();
+        let (one, two) = (
+            fs.epoll_create(false).unwrap(),
+            fs.epoll_create(false).unwrap(),
+        );
+        for epfd in [one, two] {
+            for fd in [r, event] {
+                fs.epoll_ctl(epfd, EpollOp::Add, fd, IN, fd.into()).unwrap();
+            }
+        }
+        fs.open_data(b"gone at its last close", 2).unwrap();
+        fs.dup(event, 11, false, false).unwrap();
+        fs
+    };
+    let encoded = |fs: &Fs| {
+        let mut out = Vec::new();
+        fs.encode(&mut out);
+        (out, fs.charged())
+    };
+    for first in 0..14 {
+        for last in first..14 {
+            let (mut range, mut each) = (world(), world());
+            range.close_range(first, last).unwrap();
+            for fd in first..=last {
+                let _ = each.close(fd);
+            }
+            assert_eq!(encoded(&range), encoded(&each), "{first}..={last}");
+        }
+    }
+}

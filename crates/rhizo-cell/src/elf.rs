@@ -209,7 +209,7 @@ impl<'a> Image<'a> {
                         .checked_add(file_size)
                         .ok_or(ElfError::Truncated)?;
                     // A relocatable image's addresses are checked once its
-                    // bias is known (`map_file`).
+                    // bias is known (`fits`).
                     let low = !relocatable && vaddr < USER_START;
                     if end > USER_END
                         || low
@@ -370,26 +370,19 @@ impl<'a> Image<'a> {
         Ok(())
     }
 
-    /// Maps every segment, moved by `bias` (0 unless
-    /// [`relocatable`](Self::relocatable)), from the file's pages as Linux
-    /// does (design D2 of `add-dynamic-linking`): a page of the segment's
-    /// file part is the frame `page(i)` gives for page `i` of the file
-    /// (shared, copy-on-write where writable); the page where the file part
-    /// ends and `.bss` begins is a private copy with the `.bss` zeroed; the
-    /// pages of `.bss` alone are zeroed. `code(phys)` is called for each
-    /// private executable page written here. On failure the caller destroys
-    /// `pt`, which returns every frame.
-    #[allow(clippy::too_many_arguments)]
-    pub fn map_file<F: EntryFormat, M: PhysicalMemory, A: Frames>(
-        &self,
-        bias: u64,
-        pt: &PageTable<F>,
-        mem: &mut M,
-        tlb: &mut impl Tlb,
-        frames: &mut A,
-        page: &mut impl FnMut(u64, &mut M, &mut A) -> Option<u64>,
-        code: &mut impl FnMut(u64),
-    ) -> Result<(), ElfError> {
+    /// The same image without its file's bytes, for a load in pieces: its
+    /// [`interpreter`](Self::interpreter) is no longer known.
+    pub(crate) fn without_file(&self) -> Image<'static> {
+        Image {
+            data: &[],
+            interp: None,
+            ..*self
+        }
+    }
+
+    /// Whether the image, moved by `bias` (0 unless
+    /// [`relocatable`](Self::relocatable)), lies where cells may have it.
+    pub(crate) fn fits(&self, bias: u64) -> Result<(), ElfError> {
         let span = self.span();
         let fits = span
             .start
@@ -402,89 +395,125 @@ impl<'a> Image<'a> {
         if !fits || moved {
             return Err(ElfError::BadSegment { vaddr: span.start });
         }
-        let error = |vaddr| {
-            move |e| match e {
-                MapError::OutOfFrames => ElfError::OutOfMemory,
-                _ => ElfError::BadSegment { vaddr },
-            }
-        };
-        for s in self.segments() {
-            let start = bias + s.vaddr;
-            let first = align_down(start, FRAME_SIZE);
-            let file_end = start + s.file_size;
-            let end = align_up(start + s.mem_size, FRAME_SIZE);
-            // Page `first` holds file page `first_page`.
-            let first_page = s
-                .file_offset
-                .checked_sub(start - first)
-                .ok_or(ElfError::BadSegment { vaddr: s.vaddr })?
-                / FRAME_SIZE;
-            // Whole file pages: up to the page where `.bss` begins, or to
-            // the end of the last page when there is no `.bss`.
-            let shared_end = if s.file_size == 0 {
-                first
-            } else if s.mem_size > s.file_size {
-                align_down(file_end, FRAME_SIZE)
-            } else {
-                align_up(file_end, FRAME_SIZE)
-            };
-            if shared_end > first {
-                space::map_frames(
-                    pt,
-                    mem,
-                    tlb,
-                    frames,
-                    first,
-                    shared_end - first,
-                    s.flags,
-                    &mut |i, mem, frames| page(first_page + i, mem, frames),
-                )
-                .map_err(error(s.vaddr))?;
-            }
-            let mut zero_from = shared_end;
-            if zero_from < end && !file_end.is_multiple_of(FRAME_SIZE) && s.file_size > 0 {
-                // The page shared by the file's last bytes and `.bss`.
-                let index = first_page + (zero_from - first) / FRAME_SIZE;
-                let source = page(index, mem, frames).ok_or(ElfError::OutOfMemory)?;
-                let copy = frames.alloc();
-                if let Some(copy) = copy {
-                    let mut bytes = [0u8; FRAME_SIZE as usize];
-                    let keep = (file_end - zero_from) as usize;
-                    mem.read_bytes(source, &mut bytes[..keep]);
-                    mem.zero_frame(copy);
-                    write_bytes(mem, copy, &bytes[..keep]);
-                }
-                frames.free(source, PageSize::Small);
-                let copy = copy.ok_or(ElfError::OutOfMemory)?;
-                // `map_frames` frees the copy if it cannot map it, unless it
-                // failed before taking it.
-                let mut left = Some(copy);
-                if let Err(e) = space::map_frames(
-                    pt,
-                    mem,
-                    tlb,
-                    frames,
-                    zero_from,
-                    FRAME_SIZE,
-                    s.flags,
-                    &mut |_, _, _| left.take(),
-                ) {
-                    if let Some(copy) = left {
-                        frames.free(copy, PageSize::Small);
-                    }
-                    return Err(error(s.vaddr)(e));
-                }
-                if s.flags.is_executable() {
-                    code(copy);
-                }
-                zero_from += FRAME_SIZE;
-            }
-            if zero_from < end {
-                space::map_anonymous(pt, mem, tlb, frames, zero_from, end - zero_from, s.flags)
-                    .map_err(error(s.vaddr))?;
-            }
-        }
         Ok(())
+    }
+
+    /// Maps the next piece of the image, moved by a `bias` it
+    /// [`fits`](Self::fits) at, from its file's pages as Linux does (design
+    /// D2 of `add-dynamic-linking`): a page of a segment's file part is the
+    /// frame `page(i)` gives for page `i` of the file (shared, copy-on-write
+    /// where writable); the page where the file part ends and `.bss` begins
+    /// is a private copy with the `.bss` zeroed; the pages of `.bss` alone
+    /// are zeroed. `code(phys)` is called for each private executable page
+    /// written here. A piece lies in one of these three and in one 2 MiB
+    /// region, so it is at most 512 pages and no cut takes a 2 MiB page
+    /// away. `place` is the segment and the bytes of it already mapped,
+    /// `(0, 0)` at first. Returns whether there was a piece left. On failure
+    /// the caller destroys `pt`, which returns every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_piece<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+        &self,
+        place: &mut (usize, u64),
+        bias: u64,
+        pt: &PageTable<F>,
+        mem: &mut M,
+        tlb: &mut impl Tlb,
+        frames: &mut A,
+        page: &mut impl FnMut(u64, &mut M, &mut A) -> Option<u64>,
+        code: &mut impl FnMut(u64),
+    ) -> Result<bool, ElfError> {
+        let (segment, done) = *place;
+        let Some(s) = self.segments().nth(segment) else {
+            return Ok(false);
+        };
+        let error = |e| match e {
+            MapError::OutOfFrames => ElfError::OutOfMemory,
+            _ => ElfError::BadSegment { vaddr: s.vaddr },
+        };
+        let start = bias + s.vaddr;
+        let first = align_down(start, FRAME_SIZE);
+        let file_end = start + s.file_size;
+        let end = align_up(start + s.mem_size, FRAME_SIZE);
+        // Page `first` holds file page `first_page`.
+        let first_page = s
+            .file_offset
+            .checked_sub(start - first)
+            .ok_or(ElfError::BadSegment { vaddr: s.vaddr })?
+            / FRAME_SIZE;
+        // Whole file pages: up to the page where `.bss` begins, or to
+        // the end of the last page when there is no `.bss`.
+        let shared_end = if s.file_size == 0 {
+            first
+        } else if s.mem_size > s.file_size {
+            align_down(file_end, FRAME_SIZE)
+        } else {
+            align_up(file_end, FRAME_SIZE)
+        };
+        let at = first + done;
+        let index = first_page + done / FRAME_SIZE;
+        let cut = align_down(at, LARGE_PAGE_SIZE) + LARGE_PAGE_SIZE;
+        let to = if at < shared_end {
+            let to = shared_end.min(cut);
+            space::map_frames(
+                pt,
+                mem,
+                tlb,
+                frames,
+                at,
+                to - at,
+                s.flags,
+                &mut |i, mem, frames| page(index + i, mem, frames),
+            )
+            .map_err(error)?;
+            to
+        } else if s.file_size > 0 && at < file_end {
+            // The page shared by the file's last bytes and `.bss`.
+            let source = page(index, mem, frames).ok_or(ElfError::OutOfMemory)?;
+            let copy = frames.alloc();
+            if let Some(copy) = copy {
+                let mut bytes = [0u8; FRAME_SIZE as usize];
+                let keep = (file_end - at) as usize;
+                mem.read_bytes(source, &mut bytes[..keep]);
+                mem.zero_frame(copy);
+                write_bytes(mem, copy, &bytes[..keep]);
+            }
+            frames.free(source, PageSize::Small);
+            let copy = copy.ok_or(ElfError::OutOfMemory)?;
+            // `map_frames` frees the copy if it cannot map it, unless it
+            // failed before taking it.
+            let mut left = Some(copy);
+            if let Err(e) = space::map_frames(
+                pt,
+                mem,
+                tlb,
+                frames,
+                at,
+                FRAME_SIZE,
+                s.flags,
+                &mut |_, _, _| left.take(),
+            ) {
+                if let Some(copy) = left {
+                    frames.free(copy, PageSize::Small);
+                }
+                return Err(error(e));
+            }
+            if s.flags.is_executable() {
+                code(copy);
+            }
+            at + FRAME_SIZE
+        } else {
+            let to = end.min(cut);
+            if at < to {
+                space::map_anonymous(pt, mem, tlb, frames, at, to - at, s.flags).map_err(error)?;
+            }
+            to
+        };
+        *place = if to < end {
+            (segment, to - first)
+        } else {
+            (segment + 1, 0)
+        };
+        Ok(true)
     }
 }
 
@@ -950,6 +979,9 @@ pub(crate) mod tests {
         }
         fn is_shared(&self, phys: u64, size: PageSize) -> bool {
             self.0.is_shared(phys, size)
+        }
+        fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+            self.0.is_shared_run(phys, count)
         }
     }
 

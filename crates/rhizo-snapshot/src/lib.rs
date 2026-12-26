@@ -165,6 +165,42 @@ const BASE: u8 = 2;
 /// `diff-save`, design D4): unchanged since the cell's last tracked save.
 /// In the kernel's snapshots only: a file has 0 there.
 const CLEAN_AT: usize = REFERS + 1;
+/// The bit of a record's [`CLEAN_AT`] byte that marks the first of 512
+/// records of 4 KiB pages that a tracked save found to be one 2 MiB page
+/// written densely since the save before (change `smaller-diffs`, design
+/// D1): a resume that gives the frames back maps them as one 2 MiB page
+/// again, if they still are one ([`Snapshot::restore_run`]). In the
+/// kernel's snapshots only: a file has 0 there, and one with it set is
+/// refused; a copy laid out anew ([`Snapshot::move_to`]) drops it.
+const JOINED: u8 = 2;
+/// Of the 512 pages of one 2 MiB page, how many written since the cell's
+/// last tracked save make the next tracked save join them (design D1 of
+/// `smaller-diffs`, measured).
+pub const JOIN: usize = 256;
+/// Bytes of a 2 MiB page, and its 4 KiB pages.
+const LARGE: u64 = rhizo_mm::LARGE_PAGE_SIZE;
+const ENTRIES: usize = (LARGE / FRAME_SIZE) as usize;
+
+/// The address and frame of `page`, whose record's kind is `kind`, if it
+/// may be part of a run that joins (design D1 of `smaller-diffs`): a 4 KiB
+/// page the snapshot refers to, writable, neither executable nor
+/// write-or-execute. A page of a wipe range never is: its contents are
+/// copied, as zeros.
+fn joins(page: &Page<'_>, kind: u8) -> Option<(u64, u64)> {
+    let f = page.flags;
+    match page.data {
+        Data::Frame(phys)
+            if kind == 1
+                && page.size == PageSize::Small
+                && f.is_writable()
+                && !f.is_executable()
+                && !f.contains(PageFlags::WRITE_OR_EXEC) =>
+        {
+            Some((page.virt, phys))
+        }
+        _ => None,
+    }
+}
 /// The kind of a record whose frame the snapshot gave back to the cell it
 /// restored (change `incremental-suspend`): in memory only, never
 /// released, never exported.
@@ -432,13 +468,15 @@ const EBADF: u64 = -9i64 as u64;
 /// mount is named by its mount point in `files`.
 ///
 /// One that makes its call again and has threads beside it (not `alone`),
-/// which may replace the descriptor meanwhile, waits on descriptors in the
-/// format: whoever restores it has it make the call again (design D6 of
-/// `bound-long-calls`). A call a sibling ended already is over in it.
+/// which may replace the descriptor meanwhile, or signal state, as a signal
+/// may end the call, waits on descriptors in the format: whoever restores
+/// it has it make the call again (design D6 of `bound-long-calls`). A call a
+/// sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
     machine: Machine,
     alone: bool,
+    signaled: bool,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
@@ -452,8 +490,9 @@ fn thread_words<'t>(
         // A thread waiting on descriptors is back at its system-call
         // instruction: it makes its call again with the time it had left
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
-        Wait::Again if !alone => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
-        Wait::Ready | Wait::Again => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Again if !alone || signaled => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Answered if !alone => (3, 0, 0, NO_DEADLINE),
+        Wait::Ready | Wait::Again | Wait::Answered => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
@@ -473,6 +512,9 @@ fn thread_words<'t>(
     let r = &t.regs;
     let mut gpr = r.gpr;
     let (mut pc, mut done) = (r.pc, t.done);
+    if done & Thread::CUT != 0 {
+        done = 0; // made again from its start
+    }
     if let Some(result) = over {
         gpr[0] = result;
         pc += if machine == Machine::X86_64 { 2 } else { 4 };
@@ -666,10 +708,11 @@ impl Snapshot {
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
         let alone = cell.threads.len() == 1;
+        let signaled = cell.signals.is_some();
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, machine, alone, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, signaled, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -783,14 +826,54 @@ impl Snapshot {
         tree::set_ids(&mut self.bytes, id.unwrap_or(kept), 0);
         let b = self.sealed(b, crc);
         if id.is_some() {
-            for i in 0..self.page_count() {
-                let flags = self.page(i).flags;
-                let at = self.records + i * RECORD + CLEAN_AT;
-                self.bytes[at] = !flags.contains(PageFlags::WRITE_OR_EXEC) as u8;
-            }
+            self.mark_clean();
             self.tracked = true;
         }
         b
+    }
+
+    /// Marks every page clean but write-or-execute ones, and the first
+    /// record of each run of 512 that [`joins`] (design D1 of
+    /// `smaller-diffs`): in the same pass, from the clean bits it replaces,
+    /// which tell the pages written since the last tracked save.
+    fn mark_clean(&mut self) {
+        // The run being followed: its first record, its length, and how
+        // many of its pages were written.
+        let (mut first, mut len, mut written) = (0, 0, 0);
+        for i in 0..self.page_count() {
+            let at = self.records + i * RECORD;
+            let page = self.page(i);
+            let was = self.bytes[at + CLEAN_AT];
+            // An aligned record starts a run, even one that continues the
+            // last on the next 2 MiB of frames: a record inside a run is
+            // never aligned.
+            len = match joins(&page, self.bytes[at + REFERS]) {
+                Some((virt, phys)) if (virt | phys) % LARGE == 0 => {
+                    (first, written) = (i, 0);
+                    1
+                }
+                Some((virt, phys)) if len > 0 && self.continues(first, len, i, virt, phys) => {
+                    len + 1
+                }
+                _ => 0,
+            };
+            written += usize::from(was & 1 == 0);
+            self.bytes[at + CLEAN_AT] = !page.flags.contains(PageFlags::WRITE_OR_EXEC) as u8;
+            if len == ENTRIES && written >= JOIN {
+                self.bytes[self.records + first * RECORD + CLEAN_AT] |= JOINED;
+            }
+        }
+    }
+
+    /// Whether record `i`, of a page at `virt` on frame `phys`, is the
+    /// `len`th of the run from record `first`: the next address, the next
+    /// frame, the same flags.
+    fn continues(&self, first: usize, len: usize, i: usize, virt: u64, phys: u64) -> bool {
+        let at = self.records + first * RECORD;
+        let step = len as u64 * FRAME_SIZE;
+        u64_at(&self.bytes, at) + step == virt
+            && u64_at(&self.bytes, at + 8) + step == phys
+            && self.bytes[at + 17] == self.bytes[self.records + i * RECORD + 17]
     }
 
     /// The export id of the cell's last tracked save, 0 if none (format
@@ -840,7 +923,7 @@ impl Snapshot {
                 }
             }
             b.extend_from_slice(&rec[16..REFERS]);
-            b.extend_from_slice(&[kind, rec[CLEAN_AT], 0, 0, 0, 0]);
+            b.extend_from_slice(&[kind, rec[CLEAN_AT] & !JOINED, 0, 0, 0, 0]);
         }
         for (i, &kind) in kinds.iter().enumerate() {
             match self.page(i).data {
@@ -1390,7 +1473,10 @@ impl Snapshot {
 
     /// The cell's threads, their deadlines taken as time left after
     /// monotonic time `now`. One waiting for a commit names, for its mount,
-    /// the mount point ([`Fs::sync_again`]).
+    /// the mount point ([`Fs::sync_again`]). Not inlined: a resume, which is
+    /// its only caller in the kernel, would then move them once more (about
+    /// 120 instructions).
+    #[inline(never)]
     pub fn threads(&self, now: u64) -> Threads {
         let thread = |index: usize| {
             let t = record::<THREAD>(&self.bytes, thread_at(index));
@@ -1515,38 +1601,25 @@ impl Snapshot {
     /// most, 0 without signal state.
     pub fn signals_room(&self) -> u64 {
         match self.has_signals() {
-            true => {
-                // The threads read to be marked, in a table that grew.
-                let table = 2 * self.thread_count() * size_of::<Thread>();
-                signals::decode_room(self.signals_bytes())
-                    + Signals::marks_room(self.thread_count())
-                    + table as u64
-            }
+            true => signals::decode_room(self.signals_bytes()),
             false => 0,
         }
     }
 
     /// The signal state recorded, for the cell [`cell`](Self::cell) makes at
-    /// `now`, the threads whose calls are made again marked
-    /// ([`Signals::calls_again`]). `None` without memory for the marks: the
-    /// cell is not to run. Apart from `cell`, out of the way of the cells
-    /// without any ([`has_signals`](Self::has_signals)).
+    /// `now`. Apart from `cell`, out of the way of the cells without any
+    /// ([`has_signals`](Self::has_signals)).
     #[cold]
     #[inline(never)]
-    pub fn signal_state(&self, now: u64) -> Option<SignalState> {
+    pub fn signal_state(&self, now: u64) -> SignalState {
         let (signals, left) = self.signals();
-        let mut signals = signals.unwrap_or_else(Signals::boxed);
-        let recorded = signals.bytes();
-        signals
-            .calls_again(&self.threads(now))
-            .then(|| SignalState {
-                marks: signals.bytes() - recorded,
-                signals,
-                alarm: match left {
-                    u64::MAX => u64::MAX,
-                    left => now.saturating_add(left).min(u64::MAX - 1),
-                },
-            })
+        SignalState {
+            signals: signals.unwrap_or_else(Signals::boxed),
+            alarm: match left {
+                u64::MAX => u64::MAX,
+                left => now.saturating_add(left).min(u64::MAX - 1),
+            },
+        }
     }
 
     /// The cell's signal state, and its timer's time left in ns (`u64::MAX`:
@@ -1622,37 +1695,59 @@ impl Snapshot {
     /// Records `h` in place of the handles [`capture`](Self::capture)
     /// wrote: a bundle adds the links of the channels between its members
     /// and their messages. The sections after it move; no page does.
-    pub fn set_handles(&mut self, h: &Handles) {
-        let after = self.tree - self.signals;
-        let rest = self.bytes.split_off(self.signals);
-        self.bytes.truncate(self.handles_at());
-        handles::encode(h, &mut self.bytes);
-        self.signals = self.bytes.len();
-        self.tree = self.signals + after;
-        self.bytes.extend_from_slice(&rest);
+    /// `false`, changing nothing, without memory for the bytes added, asked
+    /// for exactly: the snapshot may hold every page of the cell. A section
+    /// no longer than the old one asks for none.
+    #[must_use]
+    pub fn set_handles(&mut self, h: &Handles) -> bool {
+        let old = self.handles_at()..self.signals;
+        self.replace(old, handles::encoded_len(h), |b| handles::encode(h, b))
     }
 
     /// Records `fs` in place of the files [`capture`](Self::capture)
     /// wrote: a viewer's live mounts exported as snapshot views (`rhizo
     /// save --with-views`, design D11 of `add-cell-hierarchy`). The
-    /// sections after it move; no page does.
-    pub fn set_files(&mut self, fs: &Fs) {
-        let (at, sockets) = (self.files_at(), self.sockets_at());
-        let (signals, tree) = (self.signals - sockets, self.tree - sockets);
-        let rest = self.bytes.split_off(sockets);
-        self.bytes.truncate(at);
-        // Encoded in place, with the room it takes: growing by doubling
-        // would hold the files several times. The section's length is what
-        // was written, as in `capture`.
-        self.bytes.reserve_exact(8 + fs.encoded_len() + rest.len());
-        self.bytes.extend_from_slice(&[0; 8]);
-        fs.encode(&mut self.bytes);
-        let written = (self.bytes.len() - at - 8) as u64;
-        self.bytes[at..at + 8].copy_from_slice(&written.to_le_bytes());
-        self.signals = self.bytes.len() + signals;
-        self.tree = self.bytes.len() + tree;
-        self.bytes.extend_from_slice(&rest);
-        self.plain_files = false;
+    /// sections after it move; no page does. `false`, changing nothing,
+    /// without memory for the bytes added, as
+    /// [`set_handles`](Self::set_handles).
+    #[must_use]
+    pub fn set_files(&mut self, fs: &Fs) -> bool {
+        let old = self.files_at()..self.sockets_at();
+        let done = self.replace(old, 8 + fs.encoded_len(), |b| {
+            let at = b.len();
+            b.extend_from_slice(&[0; 8]);
+            fs.encode(b);
+            // What was written, as in `capture`.
+            let written = (b.len() - at - 8) as u64;
+            b[at..at + 8].copy_from_slice(&written.to_le_bytes());
+        });
+        self.plain_files &= !done;
+        done
+    }
+
+    /// Puts the `len` bytes `write` appends in place of `old`, a section
+    /// before the signals section. `false`, changing nothing, without memory
+    /// for the bytes added.
+    fn replace(
+        &mut self,
+        old: core::ops::Range<usize>,
+        len: usize,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> bool {
+        let more = len.saturating_sub(old.len());
+        if self.bytes.try_reserve_exact(more).is_err() {
+            return false;
+        }
+        let (at, end) = (old.start, self.bytes.len() - old.len());
+        let (signals, tree) = (self.signals - old.end, self.tree - old.end);
+        self.bytes.drain(old);
+        // Written last, where there is room, then moved to its place.
+        write(&mut self.bytes);
+        let written = self.bytes.len() - end;
+        self.bytes[at..].rotate_right(written);
+        self.signals = at + written + signals;
+        self.tree = at + written + tree;
+        true
     }
 
     /// Where the tree section starts (its length).
@@ -1923,6 +2018,116 @@ impl Snapshot {
         .inspect_err(|_| frames.free(phys, page.size))
     }
 
+    /// Whether any record may be restored with others as one 2 MiB page
+    /// ([`joined`](Self::joined)): a snapshot saved with tracking that
+    /// gives its frames back.
+    fn may_join(&self) -> bool {
+        self.tracked && self.gives
+    }
+
+    /// The records restored with page `index`: those of the run it lies
+    /// in if a tracked save marked that run to join (design D1 of
+    /// `smaller-diffs`) and this snapshot gives its frames back, to be
+    /// tried with [`restore_run`](Self::restore_run). A hint only: that
+    /// call checks the run.
+    pub fn joined(&self, index: usize) -> Option<core::ops::Range<usize>> {
+        if !self.may_join() {
+            return None;
+        }
+        let virt = self.page(index).virt;
+        let first = index.checked_sub(((virt % LARGE) / FRAME_SIZE) as usize)?;
+        let at = self.records + first * RECORD;
+        let run = first..first + ENTRIES;
+        (self.bytes[at + CLEAN_AT] & JOINED != 0 && run.end <= self.page_count()).then_some(run)
+    }
+
+    /// Every run [`joined`](Self::joined) gives, in order: none unless the
+    /// snapshot was saved with tracking and gives its frames back.
+    pub fn joined_runs(&self) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+        let pages = if self.may_join() {
+            self.page_count()
+        } else {
+            0
+        };
+        (0..pages)
+            .filter(|&i| self.bytes[self.records + i * RECORD + CLEAN_AT] & JOINED != 0)
+            .filter_map(|i| self.joined(i).filter(|run| run.start == i))
+    }
+
+    /// Maps the records `run` as one 2 MiB page, writable and unmarked, on
+    /// the frames they refer to, which `frames` adopt as one page (design
+    /// D1 of `smaller-diffs`), if they still are one, whatever a save
+    /// marked: 512 records of 4 KiB pages from a 2 MiB boundary, the
+    /// snapshot's own references (none given back yet) to the frames of
+    /// one 2 MiB page in order, all with the same flags, writable and
+    /// neither executable nor write-or-execute, none in a wipe range, and
+    /// no frame of it shared (a fork or a volume may have taken one since
+    /// the save). Only after [`give_back`](Self::give_back). Returns
+    /// whether it did. Otherwise no page is mapped, the frames are counted
+    /// as before and every record is still to restore, even when the
+    /// frames are refused as one page or a table is short (change
+    /// `no-memory-is-not-a-hole`): each is then restored by
+    /// [`restore_page`](Self::restore_page).
+    pub fn restore_run<F: EntryFormat>(
+        &mut self,
+        run: core::ops::Range<usize>,
+        pt: &PageTable<F>,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> bool {
+        if !self.gives || run.len() != ENTRIES || run.end > self.page_count() {
+            return false;
+        }
+        let at = self.records + run.start * RECORD;
+        let first = self.page(run.start);
+        let Some((base, phys)) = joins(&first, self.bytes[at + REFERS]) else {
+            return false;
+        };
+        let one_page = (base | phys) % LARGE == 0
+            && (1..ENTRIES).all(|k| {
+                let i = run.start + k;
+                let kind = self.bytes[self.records + i * RECORD + REFERS];
+                joins(&self.page(i), kind)
+                    .is_some_and(|(virt, phys)| self.continues(run.start, k, i, virt, phys))
+            });
+        let wiped = || {
+            tree::wiped(&self.bytes[self.tree_at() + 8..])
+                .iter()
+                .any(|&(s, e)| s < base + LARGE && base < e)
+        };
+        if !one_page || wiped() || frames.is_shared_run(phys, ENTRIES as u64) {
+            return false;
+        }
+        if !frames.adopt(phys, PageSize::Large) {
+            return false;
+        }
+        let flags = first.flags;
+        if pt
+            .map(
+                mem,
+                &mut || frames.alloc(),
+                base,
+                phys,
+                PageSize::Large,
+                flags,
+            )
+            .is_err()
+        {
+            // Not adopted after all: one more reference to each frame and
+            // its free give back the count, the snapshot keeping its own.
+            for k in 0..ENTRIES as u64 {
+                frames.share(phys + k * FRAME_SIZE, PageSize::Small);
+                frames.free(phys + k * FRAME_SIZE, PageSize::Small);
+            }
+            return false;
+        }
+        for i in run {
+            self.bytes[self.records + i * RECORD + REFERS] = GIVEN;
+        }
+        self.frames -= ENTRIES;
+        true
+    }
+
     /// The identifier of the cell this snapshot was taken from in this
     /// kernel, 0 if it was read from bytes: a snapshot from bytes refers to
     /// no cell of this kernel (spec `snapshots`, loaded snapshots hold no
@@ -1975,8 +2180,6 @@ pub struct SignalState {
     pub signals: Box<Signals>,
     /// Its timer's deadline (`u64::MAX`: not armed).
     pub alarm: u64,
-    /// Bytes the marks added to those of the state recorded.
-    pub marks: u64,
 }
 
 /// A cell's tree limits from its quotas (no limit on descendants).
@@ -2317,6 +2520,8 @@ mod cpu_tests;
 mod diff_tests;
 #[cfg(test)]
 mod handle_tests;
+#[cfg(test)]
+mod join_tests;
 #[cfg(test)]
 mod module_tests;
 #[cfg(test)]

@@ -236,9 +236,19 @@ impl Net {
                 if tight {
                     self.touch_end(end ^ 1);
                 }
+                let held = self.held.iter().find(|x| x.end == end ^ 1);
+                let (kernel, session) = held.map_or((false, false), |x| (x.kernel != 0, x.session));
                 // A reply of the kernel comes from no other cell.
-                if !self.serves(end ^ 1) {
+                if !kernel {
                     self.received();
+                }
+                // A turn may have waited for this room.
+                if session
+                    && self.channels.peek(end ^ 1).is_some()
+                    && !self.turns.contains(&(end ^ 1))
+                {
+                    self.turns.push(end ^ 1);
+                    self.after = true;
                 }
                 Ok(r)
             }
@@ -478,7 +488,6 @@ impl Net {
             input,
             kernel: 0,
             session: false,
-            taken: false,
             serial: 0,
         });
         Ok(())
@@ -504,7 +513,6 @@ impl Net {
             input: false,
             kernel: rights,
             session: false,
-            taken: false,
             serial: 0,
         });
         Ok(())
@@ -557,7 +565,6 @@ impl Net {
             input: false,
             kernel: 0,
             session: true,
-            taken: false,
             serial: self.serials,
         });
         Ok(SessionEnd {
@@ -574,9 +581,6 @@ impl Net {
     /// closed.
     pub fn restore_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<SessionEnd> {
         let held = self.hold_session(end, cell, grant)?;
-        if let Some(y) = self.held.last_mut() {
-            y.taken = true;
-        }
         if self.channels.peek(end).is_some() {
             // Room reserved by `hold_session`.
             self.turns.push(end);
@@ -587,18 +591,14 @@ impl Net {
 
     /// The kernel holds endpoint `to` as the kernel's end of a session of
     /// cell `cell` forked from the session it holds at `from` (change
-    /// `add-accelerators`, design D6): under the same handle, its first
-    /// turn taken if `from`'s was, and the turns already queued at `to`
-    /// waiting for the kernel. `Invalid` if `from` is no session or `to`
-    /// is closed.
+    /// `add-accelerators`, design D6): under the same handle, the turns
+    /// already queued at `to` waiting for the kernel. `Invalid` if `from`
+    /// is no session or `to` is closed.
     pub fn fork_session(&mut self, from: SessionEnd, to: u32, cell: u32) -> Result<SessionEnd> {
         let Some(&x) = self.held.iter().find(|x| x.is(from)) else {
             return Err(Error::Invalid);
         };
         let held = self.hold_session(to, cell, x.grant)?;
-        if let Some(y) = self.held.last_mut() {
-            y.taken = x.taken;
-        }
         if self.channels.peek(to).is_some() {
             // Room reserved by `hold_session`.
             self.turns.push(to);
@@ -642,59 +642,78 @@ impl Net {
         Some((x.cell, x.grant))
     }
 
-    /// The oldest turn of the next accelerator session: the kernel's end,
-    /// the message (any handles it carried are released), and whether it
-    /// is the session's first. Taking it wakes the sender's waiters for
-    /// room. `None` once none waits.
-    pub fn take_turn(&mut self) -> Option<(SessionEnd, Vec<u8>, bool)> {
-        while let Some(&end) = self.turns.first() {
-            let held = self.session_at(end);
-            let Some((len, held)) = self.channels.peek(end).zip(held) else {
-                self.turns.remove(0);
-                continue;
-            };
-            let mut bytes = Vec::new();
-            if bytes.try_reserve_exact(len).is_err() {
-                return None;
+    /// The next accelerator session to look at: its kernel's end. One with
+    /// a turn queued, or an answer read while turns are, since it was last
+    /// named here. The turns stay queued ([`take_turn`](Self::take_turn)).
+    /// `None` once there is no other.
+    pub fn next_session(&mut self) -> Option<SessionEnd> {
+        while !self.turns.is_empty() {
+            let end = self.turns.remove(0);
+            if let Some(held) = self.session_at(end) {
+                return Some(held);
             }
-            let mut hs = [0; MESSAGE_HANDLES_MAX as usize];
-            let got = self.channels.recv_with(end, len, &mut hs, &mut |piece| {
-                bytes.extend_from_slice(piece);
-                true
-            });
-            if let Ok(Recv::Message { handles, .. }) = got {
-                hs[..handles].iter().for_each(|&h| self.release(h));
-            }
-            // The next is another's, if others wait.
-            match self.channels.peek(end) {
-                None => _ = self.turns.remove(0),
-                Some(_) => self.turns.rotate_left(1),
-            }
-            self.touch_end(end ^ 1);
-            let x = self.held.iter_mut().find(|x| x.session && x.end == end);
-            let first = x.is_some_and(|x| !core::mem::replace(&mut x.taken, true));
-            return Some((held, bytes, first));
         }
         None
     }
 
+    /// How many turns are queued on the accelerator session the kernel
+    /// holds at `end`.
+    pub fn turns(&self, end: SessionEnd) -> usize {
+        self.channels.queued(end.number).map_or(0, |q| q.0)
+    }
+
+    /// Takes the oldest turn queued on the accelerator session the kernel
+    /// holds at `end` (looked for as [`session_near`](Self::session_near)
+    /// does): the message, any handles it carried released, and whether
+    /// more are queued. Taking it wakes the sender's waiters for room.
+    ///
+    /// Only once its answer fits: `longest` gives the bytes of the longest
+    /// one, from the turn's first word. Nobody but the kernel writes to
+    /// that queue, so an answer given before the next turn is taken fits.
+    ///
+    /// `Again` if none is queued, `TooMany` while its answer has no room
+    /// (or the kernel no memory for the message), `Pipe` once the session
+    /// ended.
+    pub fn take_turn(
+        &mut self,
+        end: SessionEnd,
+        near: &mut usize,
+        longest: impl Fn(u32) -> usize,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.session_near(end, near).ok_or(Error::Pipe)?;
+        let end = end.number;
+        let word = self.channels.first_word(end).ok_or(Error::Again)?;
+        let len = self.channels.peek(end).ok_or(Error::Again)?;
+        let mut bytes = Vec::new();
+        if !self.channels.fits(end ^ 1, longest(word)) || bytes.try_reserve_exact(len).is_err() {
+            return Err(Error::TooMany);
+        }
+        let mut hs = [0; MESSAGE_HANDLES_MAX as usize];
+        let got = self.channels.recv_with(end, len, &mut hs, &mut |piece| {
+            bytes.extend_from_slice(piece);
+            true
+        });
+        if let Ok(Recv::Message { handles, .. }) = got {
+            hs[..handles].iter().for_each(|&h| self.release(h));
+        }
+        self.touch_end(end ^ 1);
+        Ok((bytes, self.channels.peek(end).is_some()))
+    }
+
     /// Answers on the accelerator session the kernel holds at `end`:
-    /// `bytes`, one message, waking the cell's waiters. Dropped with
-    /// `Again` if the cell left more answers unread than its queue holds;
-    /// `Pipe` once the session ended, whoever has its number now.
+    /// `bytes`, one message, waking the cell's waiters. An answer that
+    /// cannot be queued ends the session, and the cell reads what it had,
+    /// then end of file: it never waits for one that was lost. `Pipe` once
+    /// the session ended, whoever has its number now.
     pub fn answer_turn(&mut self, end: SessionEnd, bytes: &[u8]) -> Result<()> {
-        if self.session(end).is_none() {
+        let held = self.held.iter().position(|x| x.is(end));
+        let held = held.ok_or(Error::Pipe)?;
+        if self.channels.send(end.number, bytes, &[]).is_err() {
+            self.unhold(held);
             return Err(Error::Pipe);
         }
-        let end = end.number;
-        match self.channels.send(end, bytes, &[]) {
-            Ok(()) => {
-                self.touch_end(end ^ 1);
-                Ok(())
-            }
-            Err(CapError::Full) => Err(Error::Again),
-            Err(_) => Err(Error::Pipe),
-        }
+        self.touch_end(end.number ^ 1);
+        Ok(())
     }
 
     /// The oldest request on a kernel endpoint, of each asker in turn: the
@@ -878,10 +897,12 @@ impl Net {
     /// room before the endpoints the kernel held for it close (its
     /// observers read end of file once they read what was queued, its
     /// input senders' writes fail with `EPIPE`), its inbox closes with the
-    /// channels waiting there, and the room of channels it made that ended
-    /// is forgotten.
+    /// channels waiting there, and the room of the channels it made is
+    /// forgotten, that of those others still hold too.
     pub fn cell_ended(&mut self, cell: u32, last: &[u8]) {
         self.tell(cell, last);
+        // Nobody is left to take their room back when they end.
+        self.channels.rekey(cell, rhizo_cap::HOST);
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
             if x.cell == cell {

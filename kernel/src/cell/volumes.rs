@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
-use rhizo_fs::store::{Op, Request};
+use rhizo_fs::store::{Op, Turns};
 use rhizo_fs::{Fs, Lock, Parked, Tables, Volume};
 use rhizo_snapshot::{HandleKind, Handles};
 use rhizo_virtio::blk::{self, BLOCK, Done};
@@ -87,9 +87,10 @@ pub struct Binds<'a> {
     pub volume_refused: Option<(Vec<u8>, VolumeError)>,
     /// The names of the volumes that changed after the commit recorded.
     pub newer: Vec<Vec<u8>>,
-    /// The numbers the members of the bundle being loaded had: signals keep
-    /// these senders (design D11 of `add-signals`).
-    pub members: Vec<u32>,
+    /// The cell is a member of a bundle: the senders of its signals keep the
+    /// numbers they had until all members have theirs (design D11 of
+    /// `add-signals`).
+    pub bundle: bool,
 }
 
 /// Frames set aside for a volume, less those it holds by now, until this is
@@ -172,8 +173,6 @@ struct Attached {
     /// Requests it gave that the disk has not answered, or that are being
     /// asked for or sent. It stays until there are none.
     out: usize,
-    /// Those the disk had no room for.
-    unsent: Vec<Request>,
     /// Whether cells have not been woken since an answer.
     answered: bool,
     /// Whether the console was told that it failed.
@@ -218,11 +217,18 @@ struct Store {
     /// The volume table, once read.
     table: Option<Table>,
     attached: Vec<Attached>,
-    /// The number the next one takes, and the one asked first for its
-    /// requests: the last that found no room at the disk, so that none
-    /// keeps the others out.
+    /// The number the next one takes.
     next: u32,
+    /// The requests of volumes that the disk had no room for: no other goes
+    /// before them, whatever cells call meanwhile.
+    waiting: Turns,
+    /// The one the poll asks first for more, after the last one that had to
+    /// wait.
     first: usize,
+    /// The first volumes that waited to be served, and how many were
+    /// ([`volumes_served`]).
+    #[cfg(feature = "ktest")]
+    served: ([u32; 8], usize),
     /// The last commits of volumes detached after they failed.
     lost: Vec<([u8; 16], Last)>,
     /// Who the attach under way is for.
@@ -243,7 +249,10 @@ static STORE: Global<Store> = Global::new(Store {
     table: None,
     attached: Vec::new(),
     next: 1,
+    waiting: Turns::new(),
     first: 0,
+    #[cfg(feature = "ktest")]
+    served: ([0; 8], 0),
     lost: Vec::new(),
     receiver: None,
     work: None,
@@ -367,6 +376,14 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
             if let Some(commit) = attach.dropped() {
                 say(&name, format_args!("last commit dropped ({commit})"));
             }
+            let room = STORE.with(|s| {
+                let n = s.attached.len() + 1;
+                s.attached.try_reserve(1).is_ok() && s.waiting.reserve(n)
+            });
+            if !room {
+                let needs = aside.frames * FRAME_SIZE;
+                return Err(VolumeError::NoMemory { needs, left: 0 });
+            }
             let frames = aside.frames;
             let wants = Arc::new(AtomicBool::new(true));
             let told = wants.clone();
@@ -387,7 +404,6 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                     #[cfg(feature = "ktest")]
                     asked: 0,
                     out: 0,
-                    unsent: Vec::new(),
                     answered: false,
                     failed: false,
                     leaving: None,
@@ -498,15 +514,24 @@ pub(super) fn send(now: u64, held: Option<&Fs>) {
     let mut asked = 0;
     loop {
         let next = STORE.with(|s| {
+            if held.is_none()
+                && let Some((number, request)) = s.waiting.take()
+            {
+                let a = s.attached.iter().find(|a| a.number == number);
+                let a = a.expect("it stays while a request of it is out");
+                return Some((number, a.volume.clone(), a.wants.clone(), Some(request)));
+            }
             let n = s.attached.len();
             if asked >= n {
                 return None;
             }
             let mine = |a: &Attached| match held {
-                Some(fs) => fs.live_mount(&a.volume).is_some(),
+                Some(fs) => {
+                    fs.live_mount(&a.volume).is_some() && s.waiting.volumes().all(|n| n != a.number)
+                }
                 None => {
                     let due = a.due.is_some_and(|at| at <= now);
-                    due || !a.unsent.is_empty() || a.wants.load(Ordering::Relaxed)
+                    due || a.wants.load(Ordering::Relaxed)
                 }
             };
             while !mine(&s.attached[(s.first + asked) % n]) {
@@ -516,20 +541,20 @@ pub(super) fn send(now: u64, held: Option<&Fs>) {
                 }
             }
             let a = &mut s.attached[(s.first + asked) % n];
-            let unsent = a.unsent.pop();
-            a.out += usize::from(unsent.is_none());
+            a.out += 1;
             if held.is_none() {
                 // Before it is asked: a call after that says so again.
                 a.wants.store(false, Ordering::Relaxed);
                 #[cfg(feature = "ktest")]
                 (a.asked += 1);
             }
-            Some((a.number, a.volume.clone(), a.wants.clone(), unsent))
+            Some((a.number, a.volume.clone(), a.wants.clone(), None))
         });
-        let Some((number, volume, wants, unsent)) = next else {
+        let Some((number, volume, wants, waited)) = next else {
             return;
         };
-        let Some(request) = unsent.or_else(|| volume.next(now)) else {
+        let had_waited = waited.is_some();
+        let Some(request) = waited.or_else(|| volume.next(now)) else {
             let due = held.is_none().then(|| volume.due(now).map(|ms| now + ms));
             drop(volume);
             let leaving = change(number, |a| {
@@ -546,15 +571,34 @@ pub(super) fn send(now: u64, held: Option<&Fs>) {
             continue;
         };
         let at = u64::from(number) << 32 | u64::from(request.tag);
-        match submit(&request.op, volume_answered, at) {
+        // A cell's own call goes behind those that wait, room or not.
+        let sent = if held.is_some() && STORE.with(|s| s.waiting.volumes().next().is_some()) {
+            Err(blk::Refused::Busy)
+        } else {
+            submit(&request.op, volume_answered, at)
+        };
+        if had_waited && !matches!(sent, Err(blk::Refused::Busy)) {
+            STORE.with(|s| {
+                s.waiting.served(number);
+                #[cfg(feature = "ktest")]
+                if let (first, n @ ..8) = &mut s.served {
+                    first[*n] = number;
+                    *n += 1;
+                }
+            });
+        }
+        match sent {
             Ok(_) => wants.store(true, Ordering::Relaxed), // it may have more
             Err(blk::Refused::Busy) => {
                 drop(volume);
                 STORE.with(|s| {
-                    let i = s.attached.iter().position(|a| a.number == number);
-                    let i = i.expect("it has a request");
-                    s.attached[i].unsent.push(request);
-                    s.first = i;
+                    if had_waited {
+                        return s.waiting.put_back(number, request);
+                    }
+                    s.waiting.push(number, request);
+                    if held.is_none() {
+                        s.first += asked + 1;
+                    }
                 });
                 return;
             }
@@ -608,7 +652,8 @@ fn detach_left() -> bool {
             let gone = s.attached.swap_remove(at);
             s.first = 0;
             if s.attached.is_empty() {
-                s.attached = Vec::new(); // its room too
+                // Their room too.
+                (s.attached, s.waiting) = (Vec::new(), Turns::new());
             }
             s.lost.retain(|l| l.0 != gone.id);
             s.lost.extend(gone.volume.last().map(|l| (gone.id, l)));
@@ -1134,11 +1179,36 @@ pub fn hold_volume_sends(hold: bool) {
 /// Whether a commit of attached volume `name` is under way (tests).
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volume_commits(name: &[u8]) -> bool {
-    let volume = STORE.with(|s| {
+    attached_volume(name).is_committing()
+}
+
+/// Attached volume `name` (tests and benchmarks).
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub(super) fn attached_volume(name: &[u8]) -> Volume {
+    STORE.with(|s| {
         let a = s.attached.iter().find(|a| a.name == name);
         a.expect("attached").volume.clone()
-    });
-    volume.is_committing()
+    })
+}
+
+/// The number of attached volume `name` (tests).
+#[cfg(feature = "ktest")]
+pub fn volume_number(name: &[u8]) -> u32 {
+    STORE.with(|s| {
+        let a = s.attached.iter().find(|a| a.name == name);
+        a.expect("attached").number
+    })
+}
+
+/// The volumes of the requests that wait as the disk had no room for them,
+/// and the first of those that did to be served since this was last called
+/// (tests).
+#[cfg(feature = "ktest")]
+pub fn volumes_served() -> (Vec<u32>, Vec<u32>) {
+    STORE.with(|s| {
+        let (first, n) = core::mem::take(&mut s.served);
+        (s.waiting.volumes().collect(), first[..n].to_vec())
+    })
 }
 
 /// How often the boot CPU asked attached volume `name` for requests (tests).

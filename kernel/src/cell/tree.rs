@@ -61,7 +61,60 @@ fn told(e: TreeError, at: u32) {
     }
 }
 
+/// See [`Host::most_free_between_ends`].
+#[cfg(feature = "ktest")]
+static MOST_FREE: AtomicU64 = AtomicU64::new(0);
+
 impl Host {
+    /// Runs `f`, which takes the identifiers of what cell `by` asked for, and
+    /// counts those it took, whether it then failed or not: what fails
+    /// before it takes one can be asked for without end and uses up nothing.
+    /// Not run, and the refusal recorded, once the cell's domain and those it
+    /// shares its count with have their part of what is left
+    /// ([`Tree::may_ask`]).
+    pub(super) fn taking_id<R>(
+        &mut self,
+        by: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, TreeError> {
+        let given = NEXT_ID.load(Ordering::Relaxed);
+        let left = ASKED_IDS.saturating_sub(given);
+        let family = self.tree_room(|t| t.may_ask(by, left));
+        if family == Err(TreeError::Budget) {
+            let detail = b"refused: its domain asked for its part of the identifiers left";
+            crate::audit::caused(Kind::Tree, by, 0, detail);
+        }
+        let got = family.map(|family| {
+            let r = f(self);
+            let took = NEXT_ID.load(Ordering::Relaxed) - given;
+            self.tree_room(|t| t.took(family, took));
+            r
+        });
+        if given >= ASKED_IDS / 4 * 3 && !ASKED_TOLD.load(Ordering::Relaxed) {
+            self.tell_asked(given);
+        }
+        got
+    }
+
+    /// Records, once, that three quarters of the identifiers cells can ask
+    /// for are used, `given` in all, and by whom most.
+    #[cold]
+    #[inline(never)]
+    fn tell_asked(&self, given: u32) {
+        let Some(asked) = self.tree.get().asked_most() else {
+            return;
+        };
+        let rest = u64::from(given).saturating_sub(asked.all);
+        let detail = alloc::format!(
+            "three quarters of the identifiers for what cells ask are used: most by this root and the domains on its count, {}; {rest} by the host and ended domains",
+            asked.most
+        );
+        // Not among what cells cause, which may have filled their part of the
+        // ring: there is one of it. Told again if it was dropped.
+        let told = crate::audit::recorded(Kind::Tree, asked.root, 0, detail.as_bytes());
+        ASKED_TOLD.store(told, Ordering::Relaxed);
+    }
+
     /// Whether the kernel can take reserved roots holding `more` than they
     /// do (design D4, roots and admission): memory that cells can take now,
     /// less what is set aside for other reserved domains (the kernel's
@@ -191,10 +244,16 @@ impl Host {
         let id = child.cell.id;
         let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
         let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
+        self.take_back(child, parent);
+        self.reshare_ended();
+    }
+
+    /// Gives `parent` back, in one step, what is set aside for `child`, which
+    /// the tree does not have.
+    pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
         let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
-        self.reshare_ended();
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets
@@ -541,18 +600,20 @@ impl Host {
         self.suspended.iter().any(|s| s.id == id)
     }
 
-    /// The cell `suspended[at]` is gone. Returns the CPU time it had used.
-    fn drop_waiting(&mut self, at: usize) -> u64 {
+    /// The cell `suspended[at]` is gone. Returns the CPU time it had used
+    /// and the frames still set aside for it.
+    fn drop_waiting(&mut self, at: usize) -> (u64, u64) {
         let Suspended { id, cpu_ns, .. } = self.suspended.swap_remove(at);
-        self.drop_aside(id);
-        cpu_ns
+        (cpu_ns, self.take_aside(id).map_or(0, |m| m.end()))
     }
 
-    /// Nothing is set aside for cell `id` as a suspended one any more.
+    /// The meter that sets memory aside for cell `id` while it is suspended,
+    /// which nothing does from now on.
     #[cold]
     #[inline(never)]
-    pub(super) fn drop_aside(&mut self, id: u32) {
-        self.held_aside.retain(|h| h.0 != id);
+    pub(super) fn take_aside(&mut self, id: u32) -> Option<Meter> {
+        let at = self.held_aside.iter().position(|h| h.0 == id)?;
+        Some(self.held_aside.swap_remove(at).1)
     }
 
     /// Takes `cell`, just entered by [`enter_restored`] from a snapshot of
@@ -666,15 +727,20 @@ impl Host {
         self.tree.get().may_wait(parent, used, bytes, waiting)
     }
 
-    /// Cell `id`, which used `cpu_ns` of CPU time, ended
-    /// (`Ending::Suspended` excepted): applies its end to the tree once the
-    /// host is between operations ([`settle`]).
+    /// A cell ended (`Ending::Suspended` excepted): applies its end to the
+    /// tree once the host is between operations ([`settle`]).
     ///
     /// [`settle`]: Self::settle
-    pub(super) fn ended(&mut self, id: u32, ending: Ending, cpu_ns: u64) {
-        self.cell_left(id, ending);
-        if ending != Ending::Suspended {
-            self.ends.push((id, cpu_ns));
+    pub(super) fn ended(&mut self, f: &Finished) {
+        self.cell_left(f.id, f.ending);
+        if f.ending != Ending::Suspended {
+            self.ends.push(End {
+                id: f.id,
+                cpu_ns: f.cpu_ns,
+                aside: f.aside.into(),
+            });
+        } else {
+            memory::RESERVE.release(f.aside.into());
         }
     }
 
@@ -698,10 +764,10 @@ impl Host {
     /// next [`settle`](Self::settle).
     fn end_suspended(&mut self, at: usize) {
         let id = self.suspended[at].id;
-        let used = self.drop_waiting(at);
+        let (cpu_ns, aside) = self.drop_waiting(at);
         self.forget_signals(id);
         self.cell_left(id, Ending::Killed);
-        self.ends.push((id, used));
+        self.ends.push(End { id, cpu_ns, aside });
     }
 
     /// Applies the ends of cells to the tree (design D3): the descendants
@@ -714,20 +780,34 @@ impl Host {
             return;
         }
         self.settling = true;
-        while let Some((id, mut used)) = self.ends.pop() {
+        while let Some(end) = self.ends.pop() {
+            let (id, mut used, mut aside) = (end.id, end.cpu_ns, end.aside);
             // A module child's reservation goes back to a module budget,
             // not to what its parent may use itself.
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
             let now = super::budgets::clock();
-            let Ok(ended) = self.tree_mut(|t| t.end(id, now, &mut fresh_domain)) else {
+            let ended = self.tree_mut(|t| t.end(id, now, &mut fresh_domain));
+            // Under a walk (design D1 of `tree-in-parts`) its node stays, and
+            // its charges on its parent: what is set aside for it has to stay
+            // too, for whoever opens walks. Nobody does yet.
+            debug_assert!(
+                match &ended {
+                    Ok(_) => aside == 0 || self.tree.get().get(id).is_none(),
+                    Err(e) => *e != TreeError::Closing,
+                },
+                "a walk's cell gives nothing back yet"
+            );
+            let Ok(ended) = ended else {
+                memory::RESERVE.release(aside);
                 continue;
             };
             for &gone in &ended.gone {
                 forget_network(gone);
                 self.cell_left(gone, Ending::Killed);
                 if let Some(at) = self.suspended.iter().position(|s| s.id == gone) {
-                    used += self.drop_waiting(at);
+                    let (cpu_ns, held) = self.drop_waiting(at);
+                    (used, aside) = (used + cpu_ns, aside + held);
                     self.forget_signals(gone);
                     self.finished.push(Finished {
                         id: gone,
@@ -737,6 +817,7 @@ impl Host {
                         cpu_ns: 0,
                         cpus: 0,
                         peak: 0,
+                        aside: 0,
                     });
                 } else if let Some(ns) = self.remove_template(gone) {
                     used += ns;
@@ -747,9 +828,11 @@ impl Host {
             // Those live until now, and those that ended before their
             // parent and were not looked at yet.
             if !ended.gone.is_empty() {
-                self.ends.retain(|&(c, ns)| {
-                    let gone = ended.gone.binary_search_by(|g| c.cmp(g)).is_ok();
-                    used += if gone { ns } else { 0 };
+                self.ends.retain(|e| {
+                    let gone = ended.gone.binary_search_by(|g| e.id.cmp(g)).is_ok();
+                    if gone {
+                        (used, aside) = (used + e.cpu_ns, aside + e.aside);
+                    }
                     !gone
                 });
             }
@@ -795,9 +878,19 @@ impl Host {
                     }
                 }
             }
-            // Its parent got its reservation back, less promoted ones.
+            // Its parent got its reservation back, less promoted ones: what
+            // was still set aside for those that ended goes in the same step.
             let more = self.sync_up(parent);
-            memory::RESERVE.add(more);
+            // A parent that ended too got nothing: its own end, whose record
+            // `sync_up` found, gives all of it to the next one up.
+            if aside != 0
+                && let Some(end) = self.ends.iter_mut().find(|e| e.id == parent)
+            {
+                end.aside += core::mem::take(&mut aside);
+            }
+            memory::RESERVE.add(more - aside as i64);
+            #[cfg(feature = "ktest")]
+            MOST_FREE.fetch_max(memory::free_for_cells(), Ordering::Relaxed);
         }
         self.settling = false;
         self.release_held();
@@ -805,6 +898,13 @@ impl Host {
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
+    }
+
+    /// The most frames free for cells after any of the ends applied since
+    /// the last call: what another CPU may have seen between two of them.
+    #[cfg(feature = "ktest")]
+    pub fn most_free_between_ends() -> u64 {
+        MOST_FREE.swap(0, Ordering::Relaxed)
     }
 
     /// Gives cell `id` (live or a template) what its node says: its number,
@@ -844,7 +944,14 @@ impl Host {
                 None => 0,
             };
         }
+        let bundling = self.bundling;
         self.with_live(id, |live| {
+            if !bundling
+                && live.cell.domain != domain
+                && let Some(s) = live.cell.signals.as_deref_mut()
+            {
+                signals::moved(s, &[(live.cell.pid, pid)]);
+            }
             apply(&mut live.cell);
             let q = live.cell.quota;
             let limited = |frames: u64| frames < Quota::NONE.frames();
@@ -1164,10 +1271,9 @@ impl Host {
     /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
     /// gives (control protocol version 5).
     pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
-        // A move can take an identifier for a new domain, again and again:
-        // refused where making a cell is.
-        let host = by == Actor::Host;
-        if !ids_below(if host { CELL_IDS } else { ASKED_IDS }) {
+        // The host's move can take an identifier for a new domain, again and
+        // again: refused where making a cell is.
+        if by == Actor::Host && !ids_below(CELL_IDS) {
             return Err(TreeError::NoMemory);
         }
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
@@ -1195,8 +1301,14 @@ impl Host {
         // until the move is made.
         let used = self.usage(to);
         let now = super::budgets::clock();
-        let planned =
-            self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain));
+        let plan = |h: &mut Self| {
+            h.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain))
+        };
+        // A cell's move to a root is refused as its children are.
+        let planned = match asked {
+            Actor::Cell(cell) if to == HOST => self.taking_id(cell, plan)?,
+            _ => plan(self),
+        };
         // A cell's promotion refused by a limit names it (design D7 of
         // `bound-promotion`).
         if to == HOST && by != Actor::Host {
@@ -1360,6 +1472,7 @@ impl Host {
                 cpu_ns: 0,
                 cpus: 0,
                 peak: 0,
+                aside: 0,
             });
             self.settle();
         } else if !self.drop_template(id) {

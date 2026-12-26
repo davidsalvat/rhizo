@@ -268,7 +268,7 @@ fn shares_private(
 /// the kernel holds (a page a cache holds never tells a cell another's
 /// end). Under [`SHARING`].
 fn still_shared(pt: &PageTable<Format>) -> bool {
-    pt.shares(&DirectMap, &KernelFrames, &mut kept_frames())
+    pt.shares(&DirectMap, &KernelFrames, &mut public_frames(Vec::new()))
 }
 
 /// Frees `pt`, whose tables and pages other cells may share.

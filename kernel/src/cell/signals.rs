@@ -8,7 +8,7 @@
 
 use super::*;
 use rhizo_abi::Delivered;
-use rhizo_cell::signals::{Notice, Notices, SIGKILL};
+use rhizo_cell::signals::{Notice, Notices, SIGKILL, Signals};
 use rhizo_hal::PhysicalMemory;
 use rhizo_snapshot::SignalState;
 
@@ -284,6 +284,18 @@ impl Host {
     }
 }
 
+/// Gives the senders in `signals`, of a cell now in another domain, their
+/// numbers there: `numbers` has what each that came along had and has now.
+/// Any other, whose number may be another cell's there, is not shown (0).
+#[cold]
+#[inline(never)]
+pub(super) fn moved(signals: &mut Signals, numbers: &[(u32, u32)]) {
+    signals.rename_senders(|pid| {
+        let known = numbers.iter().find(|n| pid != 0 && n.0 == pid);
+        known.map_or(0, |n| n.1)
+    });
+}
+
 /// `notice` as a cell of `domain` gets it: a sender's number means nothing
 /// in another domain, and is not shown there (the cell was moved while the
 /// signal was held).
@@ -295,20 +307,14 @@ fn seen_in(domain: u32, mut notice: Notice) -> Notice {
 }
 
 /// `live`, just made of another cell and in no scheduler, keeps what a copy
-/// keeps of its signal state, counted against its memory. `false` without
-/// memory for the marks of its calls: there is no such copy.
+/// keeps of its signal state, counted against its memory.
 #[cold]
 #[inline(never)]
-pub(super) fn copied(live: &mut Live) -> bool {
-    let Some(s) = live.cell.signals.as_deref_mut() else {
-        return true;
-    };
-    s.keep_for_copy();
-    if !s.calls_again(&live.cell.threads) {
-        return false;
+pub(super) fn copied(live: &mut Live) {
+    if let Some(s) = live.cell.signals.as_deref_mut() {
+        s.keep_for_copy();
+        live.frames.bring(s.bytes());
     }
-    live.frames.bring(s.bytes());
-    true
 }
 
 /// The signal state of `snapshot` for the cell restored from it at `now`,
@@ -317,29 +323,22 @@ pub(super) fn copied(live: &mut Live) -> bool {
 #[cold]
 #[inline(never)]
 pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<SignalState> {
-    cells_may_take(snapshot.signals_room())
-        .then(|| snapshot.signal_state(now))
-        .flatten()
+    cells_may_take(snapshot.signals_room()).then(|| snapshot.signal_state(now))
 }
 
 /// Gives `live`, just restored and in no scheduler, its signal state and
 /// its timer's deadline ([`recorded`]), and has its pending signals
 /// interrupt its threads: one held while the cell was suspended reached
 /// none yet. Its state counts whatever the limit (change
-/// `count-restored-cells`): all of it, or, for a cell that is `back` from its
-/// suspension with what it was counted for, what its marks added.
+/// `count-restored-cells`), unless the cell is `back` from its suspension
+/// with what it was counted for.
 #[cold]
 #[inline(never)]
 pub(super) fn restored(live: &mut Live, state: SignalState, back: bool) {
-    let SignalState {
-        signals,
-        alarm,
-        marks,
-    } = state;
-    live.frames.bring(match back {
-        true => marks,
-        false => signals.bytes(),
-    });
+    let SignalState { signals, alarm } = state;
+    if !back {
+        live.frames.bring(signals.bytes());
+    }
     live.cell.signals = Some(signals);
     live.cell.threads.alarm = alarm;
     let key = fp_key(live.cell.id, live.cell.threads.current().tid);
@@ -416,7 +415,9 @@ fn handled(delivered: Delivered, key: u64) -> Delivered {
 }
 
 /// The context a system call of `live`'s current thread (key `key`) has,
-/// given to `f` with the cell's handler and the cell.
+/// given to `f` with the cell's handler and the cell. Once `f` dropped a
+/// translation, every CPU flushes the cell's tag on its next entry (spec
+/// `multi-core`, TLB coherence across CPUs).
 fn with_cell<R>(
     live: &mut Live,
     gang: Option<(&Gang, usize)>,
@@ -442,7 +443,7 @@ fn with_cell<R>(
         fp_in_cpu: fp_owner() == key,
     };
     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
-    sharing(live.shares, || {
+    let result = sharing(live.shares, || {
         let mut sockets = CallNet::default();
         let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt,
@@ -457,7 +458,19 @@ fn with_cell<R>(
             pages: &mut KernelPages,
         };
         f(&mut live.abi, &mut live.cell, &mut cx)
-    })
+    });
+    // Unlike after a system call, this CPU is not left out: the cell's
+    // tables may not be loaded here yet, and a flush per CPU then missed its
+    // tag. In a gang this comes after `Gang::hold_others`, which counted
+    // this CPU as flushed, and before the end of the section lets the others
+    // back in: none can set its bit in between.
+    if !user::TLB_FLUSH_IS_BROADCAST && (tlb.shrank || pager_tlb.shrank) {
+        match gang {
+            Some((gang, _)) => gang.clean.store(0, Ordering::SeqCst),
+            None => live.clean = 0,
+        }
+    }
+    result
 }
 
 /// The frame of the AArch64 return page (design D5): `mov x8, #139` (the

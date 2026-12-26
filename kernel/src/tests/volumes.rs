@@ -4,7 +4,7 @@
 use super::*;
 use crate::cell::{
     VolumeBind, VolumeError, abandon_volume_request, detach_volume, hold_volume_sends,
-    volume_asked, volume_commits, volume_result, volumes_change,
+    volume_asked, volume_commits, volume_number, volume_result, volumes_change, volumes_served,
 };
 use crate::disk;
 use alloc::string::String;
@@ -12,7 +12,7 @@ use rhizo_cap::{Actor, Egress, Error as CapError, HOST, Limits, Object, Rights, 
 use rhizo_cell::quota::Quota;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::TableError;
-use rhizo_fs::store::format::Shape;
+use rhizo_fs::store::format::{Change, Log, Refused, Shape, Table, Writer};
 use rhizo_snapshot::{Handle, HandleKind};
 
 /// This area's tests, in execution order.
@@ -25,6 +25,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
+    ktest_case!(volumes_wait_for_the_disk_in_order),
+    ktest_case!(volume_colluders),
+    ktest_case!(volume_beside_an_fsync_storm),
+    ktest_case!(volume_forged),
     ktest_case!(volume_commit_halves_the_slices_beside_it),
     ktest_case!(volume_commit_moves_no_cpu_share, 90),
     ktest_case!(volume_larger_than_the_quota),
@@ -53,6 +57,15 @@ const SMALL: Shape = Shape {
     cache: 256,
 };
 
+/// A block of the disk.
+type Block = [u8; FRAME_SIZE as usize];
+
+/// As [`SMALL`], of few files.
+const FEW: Shape = Shape {
+    files: 128,
+    ..SMALL
+};
+
 /// Runs a sleeping cell until `stop`: the host's run loop is what polls
 /// the disk.
 fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
@@ -66,7 +79,7 @@ fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
 /// held.
 fn hold_in_fsync(host: &mut Host, cell: u32) {
     disk::hold_answers(true);
-    run_until(host, |h| h.waits(cell) && !h.asleep(cell));
+    run_until(host, |h| h.waits_on_disk(cell));
 }
 
 /// How the request under way ended, with the grant it made.
@@ -316,7 +329,7 @@ fn volume_commit_is_not_paid_by_another_domain() {
     assert!(host.kill(writer));
     let other = spawn(&mut host, "volume", &[b"rounds", b"1"]);
     grant(&mut host, b"small", other, true).expect("granted");
-    run_until(&mut host, |h| h.waits(other) && !h.asleep(other));
+    run_until(&mut host, |h| h.waits_on_disk(other));
     assert!(volume_commits(b"small"), "its own is begun by its call");
     assert!(!volume_commits(b"kept"), "begun by another domain's call");
     hold_volume_sends(false);
@@ -355,6 +368,236 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     run_until(&mut host, |h| h.finished(idle).is_some());
     assert_eq!(ended(&host, idle).1, "ready\nacross\n");
     detached(&mut host, before);
+}
+
+/// Two of [`waiters`] fill the disk's queue, and the others wait for room.
+const WAITERS: [&[u8]; 5] = [b"full0", b"full1", b"first", b"ends", b"last"];
+
+/// A cell for each volume of [`WAITERS`], ready to write more than the
+/// volume's requests carry at once.
+fn waiters(host: &mut Host) -> [u32; 5] {
+    let cells = WAITERS.map(|name| {
+        let cell = spawn(host, "volume", &[b"burst"]);
+        grant(host, name, cell, true).expect("granted");
+        run_until(host, |h| h.output(cell) == Some(b"ready\n"));
+        cell
+    });
+    run_until(host, |_| !volumes_change());
+    cells
+}
+
+/// Lets them write one after another, with the disk's answers held from here
+/// on; the numbers of the volumes that wait for room, in order.
+fn fill_the_disk(host: &mut Host, cells: [u32; 5]) -> Vec<u32> {
+    disk::hold_answers(true);
+    volumes_served();
+    for cell in cells {
+        assert!(host.write_file(cell, b"/go", b""));
+        run_until(host, |h| h.waits_on_disk(cell));
+    }
+    let mut waiting = volumes_served().0;
+    waiting.dedup(); // one volume's, from two CPUs at once
+    waiting
+}
+
+/// Hostile (design D11): volumes of other cells fill the disk's queue, and
+/// three more find no room, one after another; the cell of the second ends
+/// as it waits. The next requests the disk takes are one of each, in the
+/// order they came, though each has more to send.
+fn volumes_wait_for_the_disk_in_order() {
+    WAITERS.iter().for_each(|n| have(n, SMALL));
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cells = waiters(&mut host);
+    let numbers = WAITERS.map(volume_number);
+    let waiting = fill_the_disk(&mut host, cells);
+    assert_eq!(waiting, numbers[2..], "a full queue");
+    assert!(host.kill(cells[3]));
+    disk::hold_answers(false);
+    let mut served = Vec::new();
+    while served.len() < waiting.len() {
+        host.poll_disk(crate::cell::now_ns());
+        served.extend(volumes_served().1);
+    }
+    assert_eq!(served[..3], waiting, "in order, one of each");
+    for cell in cells.into_iter().filter(|&c| c != cells[3]) {
+        run_until(&mut host, |h| h.finished(cell).is_some());
+        assert_eq!(ended(&host, cell).1, "ready\nburst\n");
+    }
+    detached(&mut host, before);
+}
+
+/// The `probe` of a cell on new volume `name`, with a cell of another domain
+/// that floods volume `theirs` beside it: that one ends a round before each
+/// of the probe's, so it is at work all along.
+fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
+    create(name, FEW).expect("a new volume");
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let probe = spawn(&mut host, "volume", &[b"probe"]);
+    grant(&mut host, name, probe, true).expect("granted");
+    let flood = theirs.map(|theirs| {
+        have(theirs, FEW);
+        let flood = spawn(&mut host, "volume", &[b"flood"]);
+        grant(&mut host, theirs, flood, true).expect("granted");
+        assert_ne!(host.domain(flood), host.domain(probe));
+        flood
+    });
+    // Neither ends before it is told to: what it printed says why.
+    let live = |h: &Host, cell| {
+        if h.finished(cell).is_some() {
+            panic!("{:?}", ended(h, cell));
+        }
+    };
+    let said = |h: &mut Host, cell| h.output(cell).map_or(0, <[u8]>::len);
+    for go in [b"/go0", b"/go1"] {
+        run_until(&mut host, |h| {
+            live(h, probe);
+            h.output(probe).is_some_and(|o| o.ends_with(b"ready\n"))
+        });
+        if let Some(flood) = flood {
+            let done = said(&mut host, flood);
+            run_until(&mut host, |h| {
+                live(h, flood);
+                said(h, flood) > done
+            });
+        }
+        // Past the `ready` just seen: it may print the next before the host
+        // looks again.
+        let shown = said(&mut host, probe);
+        assert!(host.write_file(probe, go, b""));
+        run_until(&mut host, |h| {
+            h.finished(probe).is_some() || said(h, probe) > shown
+        });
+    }
+    run_until(&mut host, |h| h.finished(probe).is_some());
+    let (ending, says) = ended(&host, probe);
+    assert_eq!(ending, Ending::Exit(0), "{says}");
+    if let Some(flood) = flood {
+        assert!(host.kill(flood), "it went on");
+    }
+    detached(&mut host, before);
+    says
+}
+
+/// Hostile (spec `isolation`, "Colluders on two volumes"; spec `volumes`,
+/// "Full volume"): what a cell sees of its volume as it fills it, in blocks
+/// and in files, lists it and reads it is the same, apart from times, with a
+/// cell of another domain that does the same to its own. It holds what it
+/// was made for, and data written over other data always fits.
+fn volume_colluders() {
+    let alone = probed(b"alone", None);
+    let round = "ready\n blocks=512 errno=28 files=127 errno=28 names=";
+    assert_eq!(alone.matches(round).count(), 2, "{alone}");
+    assert_eq!(probed(b"beside", Some(b"flood")), alone);
+}
+
+/// Hostile (spec `isolation`, "fsync storm"): beside a cell whose 32 threads
+/// call `fsync` without pause on its volume, a cell writes 4 MiB to another
+/// and reads it all back, four times what the volume's cache holds.
+fn volume_beside_an_fsync_storm() {
+    have(b"storm", SMALL);
+    let blocks = 2048;
+    have(b"calm", Shape { blocks, ..SMALL });
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let storm = spawn(&mut host, "volume", &[b"storm"]);
+    grant(&mut host, b"storm", storm, true).expect("granted");
+    run_until(&mut host, |h| h.output(storm) == Some(b"storming\n"));
+    let calm = spawn(&mut host, "volume", &[b"large", b"4"]);
+    grant(&mut host, b"calm", calm, true).expect("granted");
+    run_until(&mut host, |h| h.finished(calm).is_some());
+    assert_eq!(ended(&host, calm), (Ending::Exit(0), "large ok\n".into()));
+    assert!(host.kill(storm), "it went on");
+    detached(&mut host, before);
+}
+
+/// Writes `blocks` to the disk from `at`, whatever they are.
+fn overwrite(at: u64, blocks: &[Box<Block>]) {
+    for (block, b) in (at..).zip(blocks) {
+        let data: &[&Block] = &[b];
+        let op = rhizo_virtio::blk::Op::Write { block, data };
+        disk::submit(op, |done, _| assert!(done.ok), 0).expect("a write");
+        settle_disk();
+    }
+}
+
+/// Hostile (spec `isolation`, "Forged store"): records with right checksums
+/// that name a block outside the volume, one block in two files, a file
+/// larger than the volume, a path for a name, and directories inside each
+/// other: the volume is refused whole, with the reason, and gives back what
+/// was set aside for it; another one works beside it. As it was, it is
+/// attached again.
+fn volume_forged() {
+    let crc = crate::arch::mem::crc32c;
+    have(b"small", SMALL);
+    have(b"forged", SMALL);
+    let raw = table();
+    let blocks: Vec<&Block> = raw.as_chunks().0.iter().collect();
+    let blocks = blocks.try_into().expect("the table's blocks");
+    let size = disk::blocks().expect("a disk");
+    let table = Table::decode(blocks, size, crc).expect("whole");
+    let volumes = table.expect("a store").volumes;
+    let forged = volumes.iter().find(|v| v.name == b"forged");
+    let forged = forged.expect("it is there");
+    // Its only record: the first of a new volume, in log 1.
+    let record = |changes: &[Change<'_>]| {
+        let mut out = Vec::new();
+        let mut writer = Writer::new(Log::new(crc, &forged.id, 1), 1, 0);
+        let mut push = |b: &Block| out.push(Box::new(*b));
+        for &c in changes {
+            writer.push(c, &mut push);
+        }
+        writer.finish(&mut push);
+        overwrite(forged.start + forged.shape.log_at(1), &out);
+    };
+    let make = |ino, dir| Change::Make { ino, dir, made: 1 };
+    let name = |dir, ino, name| Change::Name { dir, ino, name };
+    let size = |ino, blocks: u32| {
+        let size = u64::from(blocks) * FRAME_SIZE;
+        Change::Size { ino, size }
+    };
+    let held = |ino, at| Change::Held {
+        ino,
+        first: 0,
+        at,
+        count: 1,
+    };
+    let (a, b) = (name(0, 1, b"a"), name(0, 2, b"b"));
+    let file = [make(1, false), a, size(1, 1)];
+    let other = [make(2, false), b, size(2, 1)];
+    let past = held(1, forged.shape.data());
+    let twice = [held(1, 7), held(2, 7)];
+    let large = [make(1, false), a, size(1, forged.shape.blocks + 1)];
+    let up = [make(1, false), name(0, 1, b"../a")];
+    let dirs = [
+        make(1, true),
+        make(2, true),
+        name(1, 2, b"b"),
+        name(2, 1, b"a"),
+    ];
+    let forgeries = [
+        ([&file[..], &[past]].concat(), "a block's place"),
+        (
+            [&file[..], &other, &twice].concat(),
+            "a block in two places",
+        ),
+        (large.to_vec(), "a file's size"),
+        (up.to_vec(), "a file's name"),
+        (dirs.to_vec(), "a node outside the tree"),
+    ];
+    let before = balance();
+    for (changes, why) in &forgeries {
+        record(changes);
+        let refused = VolumeError::Refused(Refused::Corrupt(why));
+        assert_eq!(attach(b"forged"), Err(refused));
+        attach(b"small").expect("another volume of the store");
+        detach_volume(b"small").expect("detached");
+        assert_eq!(balance(), before, "{why}");
+    }
+    record(&[]);
+    attach(b"forged").expect("as it was made");
+    detach_volume(b"forged").expect("detached");
 }
 
 /// While a commit waits for the disk, the boot CPU looks at it twice as
@@ -918,7 +1161,7 @@ fn loaded(host: &mut Host, file: Snapshot, volume: VolumeBind) -> (u32, Vec<Vec<
 fn forge(file: &mut Snapshot, change: impl FnOnce(&mut Handle)) {
     let mut handles = file.handles();
     change(&mut handles.handles[0]);
-    file.set_handles(&handles);
+    assert!(file.set_handles(&handles));
 }
 
 /// Spec `snapshots`, "Loaded in another VM": a cell loaded from bytes with
@@ -1017,7 +1260,7 @@ fn volume_refused_at_load() {
         panic!("two volumes");
     };
     (second.kind, second.label) = (first.kind, first.label.clone());
-    twice.set_handles(&handles);
+    assert!(twice.set_handles(&handles));
     let refused = load(&mut host, cpu::reloaded(&twice), &[bind(b"small", true)]);
     let why = VolumeError::Grant(CapError::Exists);
     assert_eq!(refused.expect_err("twice").1, why);
@@ -1315,13 +1558,13 @@ fn volume_is_not_passed_to_a_child() {
 fn volume_attach_ends_with_the_disk() {
     have(b"small", SMALL);
     have(b"kept", SMALL);
+    WAITERS.iter().for_each(|n| have(n, SMALL));
     let empty = taken();
     let late = || crate::cell::now_ns() + 31_000_000_000;
     let mut host = Host::new();
     let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
     grant(&mut host, b"kept", cell, true).expect("granted");
     run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
-    let before = memory::RESERVE.frames();
     host.attach_volume(b"small").expect("started");
     let result = loop {
         settle_disk();
@@ -1332,12 +1575,28 @@ fn volume_attach_ends_with_the_disk() {
     };
     assert_eq!(result, Ok(None), "every request was answered");
     detach_volume(b"small").expect("detached");
-    disk::hold_answers(true);
+    let cells = waiters(&mut host);
+    let numbers = WAITERS.map(volume_number);
+    hold_in_fsync(&mut host, cell);
+    let waiting = fill_the_disk(&mut host, cells);
+    let last = waiting.ends_with(&numbers[2..]);
+    assert!(last, "a full queue: {waiting:?} of {numbers:?}");
+    // A cell without a volume runs to its end though the disk is silent.
+    let other = spawn(&mut host, "chatter", &[b"c"]);
+    run_until(&mut host, |h| h.finished(other).is_some());
+    assert_eq!(ended(&host, other), (Ending::Exit(0), "c\nc\nc\n".into()));
+    assert!(disk::busy(), "half slices as it is waited for");
+    let before = memory::RESERVE.frames();
     host.attach_volume(b"small").expect("started");
     host.poll_disk(late());
     disk::hold_answers(false);
+    assert_eq!(volumes_served().0, [], "none waits for a lost disk");
     assert_eq!(volume_result(), Some(Err(VolumeError::Disk)), "given up");
     assert_eq!(host.attach_volume(b"small"), Err(VolumeError::Disk));
+    for _ in 0..2 {
+        host.poll_disk(crate::cell::now_ns());
+    }
+    assert!(!disk::busy(), "whole slices again, for good");
     // Give or take what the volume in use held for its last requests.
     let moved = memory::RESERVE.frames().abs_diff(before);
     assert!(moved < 64, "{moved} frames of what it took are not back");
@@ -1345,6 +1604,11 @@ fn volume_attach_ends_with_the_disk() {
     run_until(&mut host, |h| h.finished(cell).is_some());
     let says = "going\neio\n".into();
     assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+    for cell in cells {
+        run_until(&mut host, |h| h.finished(cell).is_some());
+        let says = "ready\neio\n".into();
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+    }
     drop(host);
     assert_eq!(taken(), empty, "detached all the same");
 

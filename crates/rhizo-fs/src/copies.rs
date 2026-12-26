@@ -15,17 +15,22 @@ use core::cell::Cell;
 pub struct Fs {
     pub(crate) tables: Arc<Tables>,
     /// Whether the tables may be shared: [`OWN`], [`SOURCE`] or [`COPY`].
-    /// A word, moved together with the pointer beside it.
-    shared: Cell<usize>,
+    /// And [`LIMITS`] set while they may be, which would have to be copied
+    /// to hold them: the tables take them once its own. All in a word,
+    /// moved together with the pointer beside it, as every cell holds one.
+    shared: Cell<u64>,
 }
 
 /// Its tables are its own.
-const OWN: usize = 0;
+const OWN: u64 = 0;
 /// Copies were made of it since.
-const SOURCE: usize = 1;
+const SOURCE: u64 = 1;
 /// It is a copy that has not asked for tables of its own yet. Holds
 /// [`SOURCE`]'s bit: a copy of it leaves it one.
-const COPY: usize = 3;
+const COPY: u64 = 3;
+/// Limits wait beside the tables: descriptors ([`FD_MAX`] at most) from bit
+/// 16, sockets from bit 32.
+const LIMITS: u64 = 4;
 
 /// Memory an operation needs to change what other cells share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,11 +45,20 @@ pub struct Copies {
     pub list: u64,
 }
 
+/// The [`LIMITS`] in `shared`, if any wait there.
+fn waiting(shared: u64) -> Option<(usize, usize)> {
+    let files = shared >> 16 & 0xffff;
+    (shared & LIMITS != 0).then_some((files as usize, (shared >> 32) as usize))
+}
+
 impl Clone for Fs {
     fn clone(&self) -> Self {
         // A copy not changed yet still has its inherited names to count.
         self.shared.set(self.shared.get() | SOURCE);
-        Self::copy_of(&self.tables)
+        Self {
+            tables: self.tables.clone(),
+            shared: Cell::new(self.shared.get() | COPY),
+        }
     }
 }
 
@@ -68,6 +82,31 @@ impl Fs {
         }
     }
 
+    /// Sets the cell's quotas on descriptors and sockets
+    /// ([`Tables::set_limits`]). Copies nothing.
+    pub fn set_limits(&mut self, files: usize, sockets: usize) {
+        match self.is_shared() {
+            true => {
+                let sockets = u32::try_from(sockets).unwrap_or(u32::MAX);
+                let limits = (files.min(FD_MAX) as u64) << 16 | u64::from(sockets) << 32;
+                self.shared.set(self.shared.get() & COPY | LIMITS | limits);
+            }
+            false => Arc::make_mut(&mut self.tables).set_limits(files, sockets),
+        }
+    }
+
+    /// The limits [`set_limits`](Self::set_limits) set
+    /// ([`Tables::limits`]).
+    pub fn limits(&self) -> (usize, usize) {
+        waiting(self.shared.get()).unwrap_or_else(|| self.tables.limits())
+    }
+
+    /// Sockets the cell may still open ([`Tables::sockets_left`]).
+    pub fn sockets_left(&self) -> usize {
+        let (_, sockets) = self.limits();
+        sockets.saturating_sub(self.tables.socket_count() as usize)
+    }
+
     /// Whether `self` and `other` share their tables (nothing changed since
     /// one was cloned from the other).
     pub fn shares_with(&self, other: &Fs) -> bool {
@@ -78,7 +117,7 @@ impl Fs {
     /// files or descriptors: it was cloned, or is a clone.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        self.shared.get() != OWN
+        self.shared.get() & COPY != OWN
     }
 
     /// Which tables these are: two that differ are different copies.
@@ -101,7 +140,7 @@ impl Fs {
     /// Bytes of these tables counted against this cell's memory
     /// ([`own_cost`](Self::own_cost)).
     pub fn own_bytes(&self) -> u64 {
-        match self.shared.get() {
+        match self.shared.get() & COPY {
             COPY => 0, // by its source
             _ => self.tables.own_bytes,
         }
@@ -119,17 +158,39 @@ impl Fs {
         size
     }
 
+    /// Bytes of names this cell holds and has not counted against its
+    /// memory, which [`set_uncounted`](Self::set_uncounted) gives its files
+    /// again once restored in place.
+    pub fn uncounted(&self) -> u64 {
+        match self.shared.get() & COPY {
+            COPY => self.names,
+            _ => self.owed,
+        }
+    }
+
+    /// Takes `bytes` of the names of restored files as not counted yet: a
+    /// change to a directory counts its names first, as before the suspend.
+    /// Files that share their tables count all their names then, and stay so.
+    pub fn set_uncounted(&mut self, bytes: u64) {
+        if !self.is_shared() {
+            self.owed = bytes.min(self.names);
+        }
+    }
+
     /// Makes the tables this cell's own. From then on, an operation that
     /// would copy anything else other cells share fails with
     /// [`Error::NoMemory`] unless [`grant`](Tables::grant) gave it room.
     pub fn own(&mut self) {
-        let copy = core::mem::replace(self.shared.get_mut(), OWN) == COPY;
+        let was = self.shared.replace(OWN);
         let t = Arc::make_mut(&mut self.tables);
-        if copy {
+        if was & COPY == COPY {
             (t.owed, t.own_bytes) = (t.names, 0);
         }
         t.own_bytes = t.own_bytes.max(t.size());
         t.room = 0;
+        if let Some((files, sockets)) = waiting(was) {
+            t.set_limits(files, sockets);
+        }
     }
 }
 
@@ -247,11 +308,37 @@ impl Tables {
             }) => Some(*i as usize),
             _ => None,
         };
+        self.ask_ends(|listed| listed == fd, |i| pipe == Some(i))
+    }
+
+    /// As [`may_close`](Self::may_close), for all the descriptors that are
+    /// `gone`. A pipe counts whichever of its ends are among them, though
+    /// one that stays open elsewhere does not change.
+    pub(crate) fn may_close_all(&mut self, gone: impl Fn(Fd) -> bool) -> Result<()> {
+        if self.room == u64::MAX || self.objects.is_empty() {
+            return Ok(());
+        }
+        let mut pipes = alloc::vec![false; self.objects.len()];
+        for (fd, slot) in self.fds.iter().enumerate() {
+            if let Some((d, _)) = slot
+                && gone(fd as Fd)
+                && let Some(desc) = &self.descs[*d as usize]
+                && let Target::Pipe(i, _) = desc.target
+            {
+                pipes[i as usize] = true;
+            }
+        }
+        self.ask_ends(gone, |i| pipes[i])
+    }
+
+    /// Asks for the copies of the `epoll` lists that hold a descriptor that
+    /// is `gone`, and of the pipes `ends` says.
+    fn ask_ends(&mut self, gone: impl Fn(Fd) -> bool, ends: impl Fn(usize) -> bool) -> Result<()> {
         let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
             let o = o.as_ref().filter(|o| Arc::strong_count(o) > 1)?;
             let changes = match &**o {
-                io::Object::Epoll(list) => list.iter().any(|e| e.fd == fd),
-                _ => pipe == Some(i),
+                io::Object::Epoll(list) => list.iter().any(|e| gone(e.fd)),
+                _ => ends(i),
             };
             changes.then(|| o.size())
         };
@@ -277,7 +364,7 @@ impl Tables {
         }
     }
 
-    fn record(&self, ino: Ino) -> &Arc<Inode> {
+    pub(crate) fn record(&self, ino: Ino) -> &Arc<Inode> {
         self.inodes[ino as usize]
             .as_ref()
             .expect("inode numbers in use are valid")
@@ -321,13 +408,16 @@ impl Tables {
     }
 
     /// Bytes a copy of the tables takes, what they refer to not included.
-    fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         (size_of::<Self>()
             + size_of_val(&self.inodes[..])
             + size_of_val(&self.descs[..])
             + size_of_val(&self.fds[..])
-            + (self.free.as_ref())
-                .map_or(0, |f| size_of_val(&f.fds[..]) + size_of_val(&f.descs[..]))
+            + self.opened.as_ref().map_or(0, |o| {
+                size_of_val(&o.free_fds[..])
+                    + size_of_val(&o.free_descs[..])
+                    + size_of_val(&o.on[..])
+            })
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
             + self.views().map_or(0, view::Views::size)

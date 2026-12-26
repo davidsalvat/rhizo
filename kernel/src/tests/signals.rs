@@ -20,6 +20,12 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(glibc_handlers_behave_as_on_linux),
     ktest_case!(fault_to_handler),
     ktest_case!(a_fault_blocked_or_ignored_ends_the_cell),
+    ktest_case!(a_cell_that_steps_itself_steps_nothing_else),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_step_of_any_entry_ends_its_cell_alone),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_step_stays_with_its_thread_in_copies),
+    ktest_case!(a_loaded_snapshot_brings_no_flag_of_the_kernel),
     ktest_case!(sigpipe_default_ends),
     ktest_case!(sigpipe_ignored),
     ktest_case!(sa_restart_read),
@@ -27,6 +33,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sigsuspend_and_pending),
     ktest_case!(sigtimedwait),
     ktest_case!(waits_end_as_on_linux),
+    ktest_case!(a_signal_after_a_vain_wake_up_ends_the_wait),
     ktest_case!(signal_between_cells),
     ktest_case!(signal_to_suspended_cell),
     ktest_case!(signal_state_across_suspend),
@@ -36,6 +43,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(signal_state_past_the_limit_is_counted),
     ktest_case!(signal_state_counts_once_after_a_resume),
     ktest_case!(a_senders_number_stays_in_its_domain),
+    ktest_case!(an_old_number_names_no_child),
     ktest_case!(addresses_from_a_file_are_checked),
     ktest_case!(calls_a_file_makes_up_harm_only_its_cell),
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
@@ -53,6 +61,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_signals_at_the_memory_limit),
     ktest_case!(a_host_signal_to_a_suspended_cell_waits_for_its_resume),
     ktest_case!(syscall_fuzzer_with_handlers),
+    ktest_case!(a_handler_reads_its_own_frame),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -159,6 +168,128 @@ fn a_fault_blocked_or_ignored_ends_the_cell() {
     }
 }
 
+/// Hostile: cells that trap after each of their own instructions (x86_64's
+/// `RFLAGS.TF`; on AArch64 they ask for it, in vain) enter the kernel in
+/// every way they can, among cells that do not: no trap comes in the
+/// kernel, and none to another cell, which would end by it; with and
+/// without KPTI, whose entries differ (spec `isolation`).
+fn a_cell_that_steps_itself_steps_nothing_else() {
+    for kpti in [false, true] {
+        crate::arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let ids: Vec<(u32, &str)> = (0..12)
+            // One in three, so that each of 4 CPUs gets both kinds.
+            .map(|i| match i % 3 {
+                0 => (spawn(&mut host, "faults", &[b"step"]), "step ok\n"),
+                _ => {
+                    let id = spawn(&mut host, "registers", &[b"look", b"300"]);
+                    (id, "registers clean\n")
+                }
+            })
+            .collect();
+        host.run(|_| false);
+        for (id, out) in ids {
+            let end = ended(&host, id);
+            assert_eq!(end, (Ending::Exit(0), out.into()), "kpti {kpti}");
+        }
+    }
+}
+
+/// Hostile: cells set `RFLAGS.TF` right before each way into the kernel
+/// there is (`int3`, `int1`, `int 0x80`, `sysenter`, `syscall`), also with
+/// SS loaded in between, and before a plain instruction, without a handler:
+/// each ends, and nothing else does.
+#[cfg(target_arch = "x86_64")]
+fn a_step_of_any_entry_ends_its_cell_alone() {
+    for kpti in [false, true] {
+        crate::arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let look = spawn(&mut host, "registers", &[b"look", b"300"]);
+        let ids: Vec<u32> = (b'0'..=b'9')
+            .map(|k| spawn(&mut host, "faults", &[b"step_entry", &[k]]))
+            .collect();
+        host.run(|_| false);
+        for (k, id) in ids.into_iter().enumerate() {
+            let (ending, out) = ended(&host, id);
+            assert_eq!(ending, Ending::Fault, "entry {k}: {out}");
+            assert!(out.starts_with("stepping\n"), "entry {k}: {out}");
+            assert!(!out.contains("still here"), "entry {k}: {out}");
+        }
+        assert_eq!(ended(&host, look).0, Ending::Exit(0), "kpti {kpti}");
+    }
+}
+
+/// `snapshot` as a file, and where the flags of its thread are in it: the
+/// cell holds a mark in x28 or r15 while they matter (`cells/c/faults.c`).
+/// None if it does not hold it now.
+fn file_and_flags(snapshot: &Snapshot) -> (Vec<u8>, Option<usize>) {
+    let mark = 0x5afe_c0de_51e9_f1a6_u64.to_le_bytes();
+    let register = if cfg!(target_arch = "x86_64") { 14 } else { 28 };
+    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+    // The threads come before the pages: 31 registers, the thread pointer
+    // and the flags.
+    let at = bytes.windows(8).position(|w| w == mark);
+    let at = at.map(|at| at + (31 - register + 1) * 8);
+    (bytes, at)
+}
+
+fn load(host: &mut Host, bytes: Vec<u8>) -> u32 {
+    let crc = crate::arch::mem::crc32c;
+    let snapshot = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+    let resumed = host.resume(snapshot, Resume::Eager, true, true);
+    resumed.expect("memory for the cell")
+}
+
+/// A cell suspended while it steps itself goes on stepping when it comes
+/// back, and so does its fork (`step` looks at the flag after each call).
+#[cfg(target_arch = "x86_64")]
+fn a_step_stays_with_its_thread_in_copies() {
+    let mut host = Host::new();
+    let mut id = spawn(&mut host, "faults", &[b"step"]);
+    let mut copies = Vec::new();
+    while copies.len() < 3 {
+        host.step();
+        let snapshot = host.suspend(id).expect("it still steps");
+        let (bytes, at) = file_and_flags(&snapshot);
+        id = load(&mut host, bytes.clone());
+        if at.is_some_and(|at| bytes[at + 1] & 1 != 0) {
+            copies.extend(host.fork(id, 1).expect("memory for a fork"));
+        }
+    }
+    host.run(|_| false);
+    copies.push(id);
+    for id in copies {
+        let (ending, out) = ended(&host, id);
+        assert_eq!((ending, &*out), (Ending::Exit(0), "step ok\n"));
+    }
+}
+
+/// Hostile: a snapshot whose thread has every flag set runs with those a
+/// cell may set and no other: on x86_64 not `IOPL`, `NT`, `RF`, `VM` nor
+/// `AC`; on AArch64 `NZCV` alone, so at EL0 and without a step.
+fn a_loaded_snapshot_brings_no_flag_of_the_kernel() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "faults", &[b"flags"]);
+    while host.output(id) != Some(b"sleeping\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("it sleeps");
+    let (mut bytes, at) = file_and_flags(&snapshot);
+    let at = at.expect("the mark");
+    bytes[at..at + 8].fill(0xff);
+    let end = bytes.len() - 4;
+    let sum = crate::arch::mem::crc32c(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum.to_le_bytes());
+    let id = load(&mut host, bytes);
+    host.run(|_| false);
+    let want = if cfg!(target_arch = "x86_64") {
+        "flags 0xfd7, stepped\n"
+    } else {
+        "flags 0xf0000000, not stepped\n"
+    };
+    assert_eq!(ended(&host, id), (Ending::Exit(0), want.into()));
+}
+
 /// A write to a pipe without a reader at `SIGPIPE`'s default action ends
 /// the cell by `SIGPIPE` (spec `linux-abi`, `SIGPIPE`).
 fn sigpipe_default_ends() {
@@ -224,6 +355,42 @@ fn waits_end_as_on_linux() {
     run_expected("waits");
 }
 
+/// Spec `linux-abi`, "A signal after a wake-up in vain": input wakes a thread
+/// in `pause` (on AArch64 a wait on descriptors) or `poll`, which wait for
+/// none, and before its turn comes the only signal it waits for. The call
+/// ends with `EINTR` all the same.
+fn a_signal_after_a_vain_wake_up_ends_the_wait() {
+    for call in [&b"pause"[..], b"poll"] {
+        let mut host = Host::new();
+        let mut files = rhizo_fs::Fs::new();
+        files.host_input().expect("standard input");
+        let image = crate::cell::test_image("waits");
+        let argv: &[&[u8]] = &[b"waits", call];
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        let id = id.expect("spawn");
+        host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
+        assert_eq!(host.input(id, Some(b"x")), Some(Ok(())));
+        assert!(call == b"pause" || !host.waits(id), "woken, not run yet");
+        assert_eq!(host.signal(id, 10), Posted::Live);
+        host.run_until(now_ns() + 5_000_000_000, |h| h.finished(id).is_some());
+        let out = "ready\n-1 errno 4 hits 1\n";
+        assert_eq!(ended(&host, id), (Ending::Exit(0), out.into()), "{call:?}");
+    }
+}
+
+/// What a child gets of its parent, `cells` below it.
+fn child_spec(cells: u32) -> Spec {
+    Spec {
+        limits: Limits {
+            memory: 24 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells,
+        },
+        ..Spec::default()
+    }
+}
+
 /// A `peers target` cell placed under a `peers send 2` cell, once its
 /// handler is in: the target's number in the sender's domain is 2. The
 /// sender waits after sending, to be killed: its children end with it.
@@ -238,16 +405,7 @@ fn sender_and_target(host: &mut Host) -> (u32, u32) {
         ..rhizo_cell::quota::Quota::DEFAULT
     };
     assert!(host.set_limits(sender, quota, 1), "a budget");
-    let spec = rhizo_cap::Spec {
-        limits: rhizo_cap::Limits {
-            memory: 24 << 20,
-            cpu_ns: u64::MAX,
-            sockets: 16,
-            cells: 0,
-        },
-        ..rhizo_cap::Spec::default()
-    };
-    host.place(target, sender, spec, 0)
+    host.place(target, sender, child_spec(0), 0)
         .expect("placed under the sender");
     (sender, target)
 }
@@ -327,9 +485,15 @@ fn state(host: &mut Host) -> (u32, u64) {
 
 /// What the cell prints once `SIGALRM` came: each signal delivered once,
 /// after its mask let it, with its information, `SIGUSR1` on its stack.
-const SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 alt 1\n";
+/// All three it sent itself, and they name it by the number it had then
+/// (`own`), which it still has (`now`).
+const SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 now 3 alt 1\n";
+/// Resumed in place: they name it by the number it had, no cell's now.
+const RESUMED_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 now 0 alt 1\n";
+/// Loaded: they name it by the number it has now.
+const LOADED_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 0 now 3 alt 1\n";
 /// What a copy of it prints: its timer came, its source's signals did not.
-const COPY_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 0 rt 0 own 0 alt 0\n";
+const COPY_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 0 rt 0 own 0 now 0 alt 0\n";
 
 /// Lets `ns` pass without running a cell.
 fn spin(ns: u64) {
@@ -369,7 +533,8 @@ fn signal_state_across_suspend() {
         let resumed = host.resume(snapshot, mode, true, false).expect("resume");
         host.run(|h| h.finished(resumed).is_some());
         let took = now_ns() - start;
-        assert_eq!(ended(&host, resumed), (Ending::Exit(0), SEEN.into()));
+        let seen = if file { LOADED_SEEN } else { RESUMED_SEEN };
+        assert_eq!(ended(&host, resumed), (Ending::Exit(0), seen.into()));
         // Armed after `before`, it had at least this left. Slow hosts only
         // make it later.
         let left = 400_000_000u64.saturating_sub(ran);
@@ -550,10 +715,11 @@ fn signal_state_counts_once_after_a_resume() {
 }
 
 /// Spec `snapshots`, "A sender's number in another domain": a signal sent
-/// by the target's parent (1) and not yet delivered keeps its number where
-/// that number still names the parent, and nowhere else: resumed in place
-/// or loaded in a bundle with it, not loaded alone, nor resumed after the
-/// cell was made a root while suspended, the signal held or recorded.
+/// by the target's parent (1) and not yet delivered names the parent where
+/// it still is in the target's domain, by its number there: resumed in
+/// place or loaded in a bundle with it, not loaded alone, nor once the
+/// cell was made a root, live or while suspended, the signal held or
+/// recorded.
 fn a_senders_number_stays_in_its_domain() {
     #[derive(PartialEq, Debug)]
     enum Back {
@@ -561,13 +727,16 @@ fn a_senders_number_stays_in_its_domain() {
         Alone,
         Bundle,
         Moved { recorded: bool },
+        MovedLive,
     }
     for (back, from) in [
         (Back::InPlace, 1),
         (Back::Alone, 0),
-        (Back::Bundle, 1),
+        // A copy's root never has the number of its source: 2, not 1.
+        (Back::Bundle, 2),
         (Back::Moved { recorded: false }, 0),
         (Back::Moved { recorded: true }, 0),
+        (Back::MovedLive, 0),
     ] {
         let mut host = Host::new();
         let (sender, target) = sender_and_target(&mut host);
@@ -589,12 +758,17 @@ fn a_senders_number_stays_in_its_domain() {
                 if back == Back::Alone {
                     snapshot = through_a_file(&snapshot);
                     host = Host::new();
-                } else if back != Back::InPlace {
+                } else if matches!(back, Back::Moved { .. }) {
                     host.reparent(target, rhizo_cap::HOST, Actor::Host)
                         .expect("a root");
                 }
                 let cell = host.resume(snapshot, Resume::Eager, true, false);
-                cell.expect("resume")
+                let cell = cell.expect("resume");
+                if back == Back::MovedLive {
+                    host.reparent(cell, rhizo_cap::HOST, Actor::Host)
+                        .expect("a root");
+                }
+                cell
             }
         };
         host.run(|h| h.finished(cell).is_some());
@@ -602,6 +776,49 @@ fn a_senders_number_stays_in_its_domain() {
         let want = alloc::format!("SIGTERM from {from} uid 0 code 0");
         assert_eq!(ending, Ending::Exit(0), "{back:?}");
         assert_eq!(out.lines().next(), Some(&*want), "{back:?}");
+    }
+}
+
+/// Spec `snapshots`, "An old number that is a child's now": a cell with
+/// signals it sent itself as number 2 of a domain, loaded alone or made a
+/// root, is another number there, and its first child is number 2. Its
+/// handlers see its own number, 1 again (`now 3`).
+fn an_old_number_names_no_child() {
+    for load in [true, false] {
+        let mut host = Host::new();
+        let (mut id, _) = state(&mut host);
+        let parent = spawn(&mut host, "idle", &[]);
+        let room = Quota {
+            memory: 32 << 20,
+            ..Quota::DEFAULT
+        };
+        assert!(
+            host.set_limits(parent, room, 2),
+            "the first parent's budget"
+        );
+        let number = |host: &Host, id| host.tree().get(id).expect("in the tree").pid();
+        // It sent them as number 1: placed, they name it by its number too.
+        host.place(id, parent, child_spec(1), 0).expect("placed");
+        assert_eq!(number(&host, id), 2);
+        if load {
+            let file = through_a_file(&host.suspend(id).expect("suspend"));
+            host = Host::new();
+            id = host
+                .resume(file, Resume::Eager, true, false)
+                .expect("loads");
+        } else {
+            host.reparent(id, rhizo_cap::HOST, Actor::Host)
+                .expect("a root");
+        }
+        assert_eq!(number(&host, id), 1);
+        assert!(host.set_limits(id, room, 1), "its own budget");
+        let child = spawn(&mut host, "idle", &[]);
+        host.place(child, id, child_spec(0), 0).expect("placed");
+        assert_eq!(number(&host, child), 2, "the old number");
+        host.run(|h| h.finished(id).is_some());
+        let (ending, out) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0));
+        assert!(out.ends_with(SEEN), "{out}");
     }
 }
 
@@ -668,9 +885,8 @@ fn addresses_from_a_file_are_checked() {
 
 /// Spec `snapshots`, "A call its thread does not wait in": a file may say
 /// that a thread that runs, or waits on a futex, waits in another call.
-/// Signalled, its handler runs as without it, except that a running thread
-/// said to have a call to make again loses its place, and ends as its
-/// program then does; the kernel and another cell carry on.
+/// Signalled, its handler runs as without it; the kernel and another cell
+/// carry on.
 fn calls_a_file_makes_up_harm_only_its_cell() {
     let ours = alloc::boxed::Box::new(OURS);
     let at = ours.as_ptr() as u64;
@@ -681,13 +897,7 @@ fn calls_a_file_makes_up_harm_only_its_cell() {
         for (kind, words) in calls {
             let id = loaded_waiting(&mut host, how.as_bytes(), kind, words);
             assert_eq!(host.signal(id, 10), Posted::Live);
-            let until = now_ns() + 2_000_000_000;
-            let lost = how == "spin" && kind == 4;
-            host.run(|h| h.finished(id).is_some() || lost && now_ns() > until);
-            if lost {
-                host.kill(id); // if it still runs
-                continue;
-            }
+            host.run(|h| h.finished(id).is_some());
             let out = alloc::format!("{how} {r} handled 1\n");
             assert_eq!(ended(&host, id), (Ending::Exit(0), out), "call {kind}");
         }
@@ -1400,4 +1610,34 @@ fn a_timer_every_microsecond_holds_no_cpu() {
     host.run(|h| h.finished(id).is_some());
     let (ending, out) = ended(&host, id);
     assert_eq!(ending, Ending::OutOfCpu, "{out}");
+}
+
+/// A handler entered on a stack page the cell shares with a fork, and had
+/// read since, reads the frame the kernel wrote there (spec `multi-core`,
+/// TLB coherence across CPUs): beside a cell that spins, and in a cell
+/// whose other thread runs on, where there are CPUs for both. Several
+/// rounds: which CPU each one comes to is not chosen.
+fn a_handler_reads_its_own_frame() {
+    for args in [&[&b"first-read"[..]][..], &[b"first-read", b"threads"]] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "signals", args);
+        spawn(&mut host, "spin", &[]);
+        // Runs until cell `id` printed `n` more of `c`.
+        let more = |host: &mut Host, id: u32, c: u8, n: usize| {
+            let printed = |o: &[u8]| o.iter().filter(|&&b| b == c).count();
+            let until = host.output(id).map_or(0, printed) + n;
+            host.run(|h| h.output(id).is_none_or(|o| printed(o) >= until));
+            assert!(host.finished(id).is_none(), "{}", ended(host, id).1);
+        };
+        for _ in 0..20 {
+            let copy = host.fork(id, 1).expect("fork")[0];
+            // The second dot follows a read of the whole stack.
+            more(&mut host, id, b'.', 2);
+            // With one CPU, another cell's tables are loaded then.
+            more(&mut host, copy, b'.', 1);
+            assert_eq!(host.signal(id, 10), Posted::Live);
+            more(&mut host, id, b'!', 1);
+            assert!(host.kill(copy));
+        }
+    }
 }

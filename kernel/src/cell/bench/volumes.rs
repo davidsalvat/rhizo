@@ -4,6 +4,7 @@
 //! busy cell (task 3.4c).
 
 use super::*;
+use rhizo_fs::OpenFlags;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
 
@@ -44,13 +45,33 @@ fn volume_cell(host: &mut Host, argv: &[&[u8]]) -> u32 {
         .expect("spawn")
 }
 
+/// `volume.remove_open`, on attached volume `name`.
+fn remove_open(name: &[u8]) -> u64 {
+    let mut fs = rhizo_fs::Fs::new();
+    let volume = crate::cell::volumes::attached_volume(name);
+    fs.mount_live(b"/v", &volume, true).expect("mounted");
+    for _ in 0..1000 {
+        fs.open(None, b"/v", OpenFlags::default(), 0).expect("open");
+    }
+    let mut remove = 0;
+    for _ in 0..16 {
+        fs.mkdir(None, b"/v/removed").expect("made");
+        let t0 = bench_clock();
+        fs.unlink(None, b"/v/removed", true).expect("removed");
+        remove += bench_clock() - t0;
+    }
+    bench_ns(remove).unwrap_or(0) / 16
+}
+
 /// `volume.poll`: one poll of the disk while one of [`VOLUMES`] attached
 /// volumes commits and the others are idle, the mean of 1,000; and
 /// `volume.revoke_copies`: the host revoking the grant of a cell that has
 /// [`COPIES`] suspended copies, each with two files open on the volume; and
-/// `volume.suspend_copies`: suspending the last of [`CROWD`] such copies.
+/// `volume.suspend_copies`: suspending the last of [`CROWD`] such copies; and
+/// `volume.remove_open`: removing a name from a volume on which 1,000 files
+/// are open, the mean of 16.
 /// `None` without a disk.
-pub(super) fn volumes() -> Option<[u64; 3]> {
+pub(super) fn volumes() -> Option<[u64; 4]> {
     const POLLS: u64 = 1000;
     crate::disk::blocks()?;
     let before = crate::memory::RESERVE.frames();
@@ -108,11 +129,13 @@ pub(super) fn volumes() -> Option<[u64; 3]> {
             id
         })
         .collect();
+    let remove = remove_open(&names[1]);
+    run_until(&mut host, |_| !volumes_change());
     let busy = volume_cell(&mut host, &[b"volume", b"rounds", b"1000000"]);
     grant(&mut host, &names[0], busy, true);
     run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
     crate::disk::hold_answers(true);
-    run_until(&mut host, |h| h.waits(busy) && !h.asleep(busy));
+    run_until(&mut host, |h| h.waits_on_disk(busy));
     let t0 = bench_clock();
     for _ in 0..POLLS {
         host.poll_disk(now_ns());
@@ -126,7 +149,7 @@ pub(super) fn volumes() -> Option<[u64; 3]> {
     run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
     drop(host);
     no_handles_left();
-    Some([poll, revoke, suspend])
+    Some([poll, revoke, suspend, remove])
 }
 
 /// `volume.fsync_busy`: a 4 KiB write, its `fsync`, a read and a sleep of up

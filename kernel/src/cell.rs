@@ -18,9 +18,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use rhizo_abi::{
-    Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, Share, own_copy,
-};
+use rhizo_abi::{Abi, Context, ExecError, FilePages, Outcome, PageCache, Services, own_copy};
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
 use rhizo_cell::memory::{Paged, Pager};
@@ -47,6 +45,7 @@ mod barrier;
 #[cfg(feature = "bench-cell")]
 mod bench;
 mod budgets;
+mod changes;
 mod children;
 mod cpu;
 mod fault;
@@ -58,9 +57,13 @@ mod handles;
 mod held;
 mod host;
 mod image;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod inbound;
 mod live;
 mod modules;
 mod ops;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod pace;
 mod pages;
 mod park;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
@@ -95,20 +98,27 @@ pub use barrier::domain_changes;
 pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
+use changes::*;
 use cpu::seen;
 use fault::*;
+#[cfg(feature = "ktest")]
+pub use fault::{groups_stop_at_the_low_mark, meter_balances_through_splits};
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]
 pub use frames::KernelFrames;
 use frames::*;
 #[cfg(feature = "ktest")]
-pub use frames::{cell_frames, split_a_page_alone};
+pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
 use gang::*;
 use handles::*;
 pub use host::*;
 pub use image::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use inbound::{Inbound, Refusal};
 use live::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use pace::{frame_waits, read_frames};
 pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
@@ -134,7 +144,9 @@ use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeBind, detach_volume, hold_volume_sends, volume_asked};
+pub use volumes::{
+    VolumeBind, detach_volume, hold_volume_sends, volume_asked, volume_number, volumes_served,
+};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
 
@@ -185,9 +197,12 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// can be past the check with one identifier still to take.
 const CELL_IDS: u32 = u32::MAX - 2 * rhizo_cap::limits::CELLS_MAX;
 const _: () = assert!(MAX_CPUS < rhizo_cap::limits::CELLS_MAX as usize);
-/// Where they stop for what a cell asks for (children, moves), so that no
-/// cell leaves the host without.
+/// Where they stop for what a cell asks for (children, modules, moves to a
+/// root), so that no cell leaves the host without. A domain gets a part of
+/// what is left before it ([`Host::taking_id`]).
 const ASKED_IDS: u32 = 1 << 31;
+/// Whether the operator was told that three quarters of those are used.
+static ASKED_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// Whether fewer than `limit` identifiers were given.
 fn ids_below(limit: u32) -> bool {
@@ -201,9 +216,17 @@ fn new_id() -> Option<u32> {
     ids_below(CELL_IDS).then(|| NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Makes `next` the next identifier; returns what it was.
+/// How many identifiers were given, and one.
+#[cfg(feature = "ktest")]
+pub fn next_id() -> u32 {
+    NEXT_ID.load(Ordering::Relaxed)
+}
+
+/// Makes `next` the next identifier, as if nobody was told yet that they run
+/// out; returns what it was.
 #[cfg(feature = "ktest")]
 pub fn set_next_id(next: u32) -> u32 {
+    ASKED_TOLD.store(false, Ordering::Relaxed);
     NEXT_ID.swap(next, Ordering::Relaxed)
 }
 /// The kernel's generator, seeded from the hardware by [`init`]: each cell

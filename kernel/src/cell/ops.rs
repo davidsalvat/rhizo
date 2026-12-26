@@ -72,6 +72,20 @@ impl Host {
         })
     }
 
+    /// Whether live cell `id` waits for a volume's disk (tests and
+    /// benchmarks). Not `waits` and then `asleep`: another CPU may run the
+    /// cell between the two.
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    pub fn waits_on_disk(&mut self, id: u32) -> bool {
+        self.locked(|s| {
+            s.sched.find(id).is_some_and(|l| {
+                let threads = &l.cell.threads;
+                let on_disk = |w: &Wait| matches!(w, Wait::Volume | Wait::Commit { .. });
+                !threads.is_runnable() && threads.iter().any(|t| on_disk(&t.wait))
+            })
+        })
+    }
+
     /// Whether live cell `id` waits: none of its threads can run.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "bench-cell")),
@@ -94,8 +108,7 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        self.with_live(id, |l| l.fs.put_file(path, data).is_ok())
-            .unwrap_or(false)
+        self.change_files(id, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 
     /// The contents of file `path` in live cell `id`'s files, as the cell
@@ -136,8 +149,8 @@ impl Host {
         let result = match data {
             // The bytes wait in the kernel heap, as a cell's own pipe writes.
             Some(data) if !cells_may_take(data.len() as u64) => Err(rhizo_fs::Error::NoSpace),
-            Some(data) => live.fs.push_input(data),
-            None => live.fs.close_input(),
+            Some(data) => change(&mut live, |l| l.fs.push_input(data)),
+            None => change(&mut live, |l| l.fs.close_input()),
         };
         // Filed back from outside the scheduler, its threads waiting on
         // descriptors make their calls again.
@@ -263,6 +276,28 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn counted_frames(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| live.frames.counted())
+    }
+
+    /// Whether a cell ended on another CPU and the host has not looked yet.
+    #[cfg(feature = "ktest")]
+    pub fn end_waits(&self) -> bool {
+        self.shared.with(|s| !s.ended.is_empty())
+    }
+
+    /// Whether, in a run's stop condition, a cell sleeps, another CPU idles
+    /// and only the boot CPU's timer (`own_timer`), or none, covers its
+    /// deadline.
+    #[cfg(feature = "ktest")]
+    pub fn boot_leaves_sleeper(&self, own_timer: bool) -> bool {
+        self.others
+            && self.shared.with(|s| {
+                s.sched.next_wake().is_some()
+                    && s.idle & !1 != 0
+                    && match s.timer.armed() {
+                        Some((cpu, _)) => own_timer && cpu == 0,
+                        None => !own_timer,
+                    }
+            })
     }
 
     /// Ends live cell `id` if it exists; returns whether it did.
