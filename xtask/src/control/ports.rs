@@ -184,6 +184,20 @@ impl Link<'_> {
         }
     }
 
+    /// A connection to `cell`, a flood, that sends already. Asked for the
+    /// next only then, the cell keeps up: it fills each connection before it
+    /// accepts another, and its listener lets 16 wait.
+    fn flooded(&mut self, cell: u32) -> Result<u32> {
+        let number = self.connected(cell, false)?;
+        self.until("the first bytes of a connection", |l| {
+            l.open.get(&number).is_none_or(|c| c.got > 0)
+        })?;
+        match self.open.contains_key(&number) {
+            true => Ok(number),
+            false => Err(format!("connection {number} was reset")),
+        }
+    }
+
     /// Bytes that came so far from `cell`.
     fn got(&self, cell: u32) -> u64 {
         let own = self.open.values().filter(|c| c.cell == cell);
@@ -227,13 +241,14 @@ impl Link<'_> {
     fn shares(&mut self) -> Result<String> {
         let (loud, single) = (self.server("flood")?, self.server("flood")?);
         let numbers: Vec<u32> = (0..PER_CELL)
-            .map(|_| self.connected(loud, false))
+            .map(|_| self.flooded(loud))
             .collect::<Result<_>>()?;
         match self.connect(loud, false)? {
-            (_, Message::Failed { .. }) => {}
+            (_, Message::Failed { message, .. })
+                if String::from_utf8_lossy(&message).contains("too many connections") => {}
             (_, other) => return Err(format!("connection {}: {other:?}", PER_CELL + 1)),
         }
-        self.connected(single, false)?;
+        self.flooded(single)?;
         // A connection its cell closed, whose client does not until the
         // rest is over.
         let closer = self.server("shut")?;
