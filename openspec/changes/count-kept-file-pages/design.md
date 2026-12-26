@@ -29,6 +29,10 @@ a domain that maps one keeps its pages for itself today, and each cell will have
 its copy. So will a cell that maps a published page which gave way for want of
 memory.
 
+What a start from files takes to load counts too: `spawn_file` and a child's
+start took it from the kernel's frames, on nobody's account (74 frames for
+"hello" on x86_64), where `spawn` of a static program counts it.
+
 **Who loses a shared page.** Every parent and every child has a memory limit: a
 cell without one gets no child, module or moved cell, whoever asks
 (`Error::Unlimited`). So cells without a limit are alone in their domain, but
@@ -123,7 +127,7 @@ and Node.js 14 % less, but "hello" 11 to 20 % more (about 0.1 ms) and numpy 3 %
 more. Slower by the last column are, on private files another cell of the domain
 has mapped: children started as programs, copies of an agent that each
 load a package it installed, and copies the host makes of a cell without a
-limit.
+limit. These costs were accepted by the coordinator before the code.
 
 ### Before and after `drop-old-file-blocks`
 

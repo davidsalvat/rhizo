@@ -60,7 +60,8 @@ impl Host {
     /// the requester's domain, and the requester's end of the channel to
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
-    /// limits it cannot run in ([`can_run`]), an identifier past its domain's
+    /// limits it cannot run in ([`can_run`]) or below what its program takes
+    /// to load (`ENOMEM`), an identifier past its domain's
     /// part ([`taking_id`](Self::taking_id)), a label or handle the request
     /// names badly, a control handle under that label already (`EEXIST`), a
     /// template it holds no control handle
@@ -108,7 +109,11 @@ impl Host {
                 Some(mut c) => Ok((c.lives.pop().expect("one copy"), false, None)),
                 None => Err(ENOMEM),
             },
-            Source::Program { path, argv } => Ok((h.program_of(by, path, argv)?, true, None)),
+            Source::Program { path, argv } => Ok((
+                h.program_of(by, path, argv, spec.limits.memory)?,
+                true,
+                None,
+            )),
             Source::Template(l) => {
                 let t = h.controlled(asked, l)?;
                 Ok((h.template_copy(by, t)?, false, Some(t)))
@@ -118,12 +123,6 @@ impl Host {
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
             self.discard(&child);
             return Err(cap_errno(e));
-        }
-        // What a program takes to load is its own (design D1 of
-        // `count-kept-file-pages`).
-        if fresh && child.frames.used() > child.cell.quota.frames() {
-            self.abandon(&child);
-            return Err(ENOMEM);
         }
         if let Err(e) = self.bare_child(&mut child, by, template) {
             self.abandon(&child);
@@ -218,13 +217,31 @@ impl Host {
     }
 
     /// The program at `path` in live cell `by`'s files, started with
-    /// `argv` on a copy of them, its output kept as `by`'s is.
-    fn program_of(&mut self, by: u32, path: &[u8], argv: &[Vec<u8>]) -> Result<Box<Live>, u16> {
+    /// `argv` on a copy of them, its output kept as `by`'s is. What it takes
+    /// to load counts in it, at most `limit` bytes of what `by` has left:
+    /// past them it is refused with `ENOMEM` (design D1 of
+    /// `count-kept-file-pages`).
+    fn program_of(
+        &mut self,
+        by: u32,
+        path: &[u8],
+        argv: &[Vec<u8>],
+        limit: u64,
+    ) -> Result<Box<Live>, u16> {
         let id = new_id().ok_or(ENOMEM)?;
         let (parent, wake) = self.take_cell(by).ok_or(ENOENT)?;
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
         let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        // While it loads, that part of what is set aside for `by` is its.
+        let used = Meter::new(0, u64::MAX);
+        let own = parent.frames.limit();
+        let limited = own < Quota::NONE.frames();
+        if limited {
+            let left = own.saturating_sub(parent.frames.counted());
+            let lent = left.min(limit / FRAME_SIZE);
+            memory::RESERVE.add(parent.frames.move_limit(own - lent) + used.move_limit(lent));
+        }
         let cell = rhizo_abi::exec::<Format, _, _>(
             id,
             user::MACHINE,
@@ -233,12 +250,15 @@ impl Host {
             kernel_half,
             &mut DirectMap,
             &mut NewSpace,
-            &mut KernelFrames,
+            &mut cell_frames(&used),
             &mut KernelPages,
             &argv,
             &[],
             start_random(),
         );
+        if limited {
+            memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));
+        }
         let made = cell.map(|mut cell| {
             // It sees what its parent sees of the CPU (design D2 of
             // `add-cpu-profile`).
@@ -252,7 +272,7 @@ impl Host {
         self.requeue(parent, wake);
         let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
         let refused = files.is_none();
-        let live = self.new_live(cell, output, echo, files.unwrap_or_default(), 0);
+        let live = self.new_live(cell, output, echo, files.unwrap_or_default(), used.used());
         if refused {
             self.discard(&live);
             return Err(ENOMEM);

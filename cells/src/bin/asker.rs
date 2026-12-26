@@ -85,10 +85,10 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
-//! - `programs` (change `count-kept-file-pages`): starts `/usr/bin/hello
-//!   wait` of its files in four children with 4 MiB each, printing
-//!   `program E` for each, prints `small E` for one more with 64 KiB, and
-//!   sleeps until it is ended.
+//! - `programs [small]` (change `count-kept-file-pages`): with `small`,
+//!   prints `small E` for `/usr/bin/hello wait` of its files in a child with
+//!   4, 64 and 128 KiB; starts it in eight children with 4 MiB each,
+//!   printing `program E` for each, and sleeps until it is ended.
 //! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
 //!   E`), sleeps until the host wakes it, adds the same once more (`again
 //!   0 P`), prints `done` and sleeps until it is ended.
@@ -640,23 +640,26 @@ fn fill() {
     print(b"full\n");
 }
 
-/// Children that each run one program of its private files.
+/// Children that each run one program of its files.
 fn programs() -> i32 {
     let k = kernel_now();
-    let program = |label: &[u8]| {
+    let program = |label: &[u8], limit: u64| {
         let path = b"/usr/bin/hello";
         let mut p = Payload::new();
         p.u8(2).bytes(path).u32(2).bytes(path).bytes(b"wait");
-        let limit = p.len + 4 + label.len();
+        let at = p.len + 4 + label.len();
         child(&mut p, label, 4, 0, false, false, false);
-        (p, limit)
+        p.bytes[at..at + 8].copy_from_slice(&limit.to_le_bytes());
+        ask(k, SPAWN, p.get(), &[]).0
     };
-    for label in [b"p1", b"p2", b"p3", b"p4"] {
-        line(b"program", ask(k, SPAWN, program(label).0.get(), &[]).0);
+    if rhizo_cells::arg(2).is_some() {
+        for kib in [4, 64, 128] {
+            line(b"small", program(b"small", kib << 10));
+        }
     }
-    let (mut p, limit) = program(b"small");
-    p.bytes[limit..limit + 8].copy_from_slice(&(64u64 << 10).to_le_bytes());
-    line(b"small", ask(k, SPAWN, p.get(), &[]).0);
+    for n in b'1'..=b'8' {
+        line(b"program", program(&[b'p', n], 4 << 20));
+    }
     loop {
         rhizo_cells::sleep_ns(3_600_000_000_000);
     }

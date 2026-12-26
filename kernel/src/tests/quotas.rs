@@ -131,22 +131,45 @@ fn mapped_file_pages_count() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
-/// Four children started from one program in their parent's own files each
-/// count the pages they map of it: the memory taken is what they count.
-/// One with less than the program takes to load is refused, and its parent
-/// has its budget back.
+/// Children started from one program in their parent's own files each count,
+/// while they run, the pages they map of it (`libc` alone is more than
+/// 1 MiB); of the same program published by the host, none does. Children
+/// with less than the program takes to load, a page or most of it, are
+/// refused and leave nothing. The first round grows the kernel's tables,
+/// which keep their room.
 fn a_program_of_private_files_counts_in_each_child() {
-    let bytes = crate::cell::test_image("dynamic-files");
-    let files = rhizo_fs::Fs::decode(bytes).expect("xtask packs the dynamic hello");
+    let private = programs(false);
+    let least = SLACK / FRAME_SIZE;
+    assert!(private.iter().all(|&n| n > least), "{private:?}");
     let before = memory_balance();
+    let public = programs(true);
+    assert!(public.iter().all(|&n| n < least / 2), "{public:?}");
+    drop(public);
+    programs(false);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Runs eight children with 4 MiB each of one program in their parent's
+/// files, `published` by the host or not, and returns the frames each
+/// counted while it ran. All along, the memory taken is what the cells
+/// count; it is back once the children ended.
+fn programs(published: bool) -> Vec<u64> {
+    const LIMIT: u64 = 40 << 20;
+    let bytes = crate::cell::test_image("dynamic-files");
+    let mut files = rhizo_fs::Fs::decode(bytes).expect("xtask packs the dynamic hello");
+    let mut argv: Vec<&[u8]> = alloc::vec![b"asker", b"programs"];
+    if published {
+        crate::cell::publish_files(&mut files);
+    } else {
+        argv.push(b"small");
+    }
     let mut host = Host::new();
-    let argv: [&[u8]; 2] = [b"asker", b"programs"];
     let image = crate::cell::test_image("asker");
     let asker = host
         .spawn_with_files(image, &argv, files, true, false)
         .expect("spawn asker");
     let quota = Quota {
-        memory: 24 << 20,
+        memory: LIMIT,
         ..Quota::DEFAULT
     };
     assert!(host.set_limits(asker, quota, 8));
@@ -154,14 +177,12 @@ fn a_program_of_private_files_counts_in_each_child() {
         .expect("kernel endpoint");
     let free = memory::free_bytes();
     let base = host.charged_frames(asker).expect("live");
-    // Whenever it is looked at, until the last child ended.
-    let small = |h: &Host| h.output(asker).is_some_and(|o| o.ends_with(b"small 12\n"));
-    let mut most = 0;
+    let mut ran = Vec::new();
     loop {
+        // What the asker has and what its children do is all it was given.
         let live: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
-        if live == [asker] && small(&host) {
-            break;
-        }
+        let own = |&id: &u32| host.tree().own(id).expect("live").memory;
+        assert_eq!(live.iter().map(own).sum::<u64>(), LIMIT);
         let counted: u64 = live.iter().filter_map(|&id| host.charged_frames(id)).sum();
         let counted = counted.saturating_sub(base) * FRAME_SIZE;
         let took = free.saturating_sub(memory::free_bytes());
@@ -169,17 +190,28 @@ fn a_program_of_private_files_counts_in_each_child() {
             took <= counted + SLACK,
             "the kernel lost {took} bytes, the cells count {counted}"
         );
-        most = most.max(counted);
+        for &id in live.iter().filter(|&&id| id != asker) {
+            let frames = host.charged_frames(id).unwrap_or(0);
+            assert!(frames <= (4 << 20) / FRAME_SIZE, "{id}: {frames} frames");
+            if host.output(id) == Some(b"ready\n") && ran.iter().all(|&(r, _)| r != id) {
+                ran.push((id, frames));
+            }
+        }
+        if ran.len() == 8 && live == [asker] {
+            break;
+        }
         assert!(host.finished(asker).is_none(), "{:?}", ended(&host, asker));
         host.step();
     }
-    assert!(most > 2 * SLACK, "the children ran: {most} bytes");
+    let kept = free.saturating_sub(memory::free_bytes());
+    assert!(kept <= SLACK, "{kept} bytes stayed when the children ended");
     let out = alloc::string::String::from_utf8_lossy(host.output(asker).expect("live"));
-    assert_eq!(out.matches("program 0\n").count(), 4, "{out}");
+    let small = if published { "" } else { "small 12\n" };
+    let wanted = [small.repeat(3), "program 0\n".repeat(8)].concat();
+    assert_eq!(out, wanted);
     assert!(host.kill(asker));
     host.run(|h| h.finished(asker).is_some());
-    drop(host);
-    assert_eq!(memory_balance(), before, "every frame came back");
+    ran.into_iter().map(|(_, frames)| frames).collect()
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and
