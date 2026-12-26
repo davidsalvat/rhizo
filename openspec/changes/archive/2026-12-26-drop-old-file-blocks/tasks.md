@@ -7,5 +7,5 @@
 - [x] 2. A kept page takes one frame in the kernel. Verify: the in-kernel test
   `kept_file_pages_count` with 1,024 pages kept, which fails before 1, on both
   architectures.
-- [ ] 3. Instruction counts are level with main or better. Verify: the
+- [x] 3. Instruction counts are level with main or better. Verify: the
   instruction count jobs of the pull request.
