@@ -30,7 +30,16 @@
 //!   for `/go`; then writes the second half, makes `/v/written` and prints
 //!   `wrote`; or, a copy, whose changes all fail with `EROFS`, reads that
 //!   half once `/v/written` is there and prints `only reads`; or prints
-//!   `lost` on `EIO`.
+//!   `lost` on `EIO`;
+//! - `probe`: hostile: twice, prints `ready`, waits for `/go0`, then `/go1`,
+//!   and prints what the volume told it: the blocks and files it took until
+//!   refused, and a sum of its list of names. Each time it also checks that
+//!   a file made longer reads as zeros, and that a full volume takes a block
+//!   written over another;
+//! - `flood`: hostile: fills and empties the volume, in blocks and in files,
+//!   with an `fsync` after each, without end; prints a dot per round;
+//! - `storm`: hostile: 32 threads each write a block and call `fsync`
+//!   without end; prints `storming` once all were started.
 //!
 //! `rounds` in a copy prints `only reads` at its first write, having read
 //! what its source wrote there last or since.
@@ -39,7 +48,8 @@
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall};
+use core::sync::atomic::AtomicU32;
+use rhizo_cells::{arg, check, nr, number, print, sleep_ns, spawn_thread, syscall};
 
 #[cfg(target_arch = "aarch64")]
 const FSYNC: usize = 82;
@@ -49,6 +59,8 @@ const UNLINKAT: usize = 35;
 const CHDIR: usize = 49;
 #[cfg(target_arch = "aarch64")]
 const FTRUNCATE: usize = 46;
+#[cfg(target_arch = "aarch64")]
+const GETDENTS64: usize = 61;
 #[cfg(target_arch = "x86_64")]
 const FSYNC: usize = 74;
 #[cfg(target_arch = "x86_64")]
@@ -57,6 +69,8 @@ const UNLINKAT: usize = 263;
 const CHDIR: usize = 80;
 #[cfg(target_arch = "x86_64")]
 const FTRUNCATE: usize = 77;
+#[cfg(target_arch = "x86_64")]
+const GETDENTS64: usize = 217;
 
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR: usize = 2;
@@ -306,6 +320,159 @@ fn across() {
     });
 }
 
+/// Prints ` key=n`.
+fn field(key: &[u8], mut n: usize) {
+    let mut digits = [0; 20];
+    let mut at = digits.len();
+    while n > 0 || at == digits.len() {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    print(b" ");
+    print(key);
+    print(b"=");
+    print(&digits[at..]);
+}
+
+fn close(fd: usize) {
+    syscall(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+}
+
+/// Writes blocks to the end of `fd` until one is refused: how many, and
+/// the error.
+fn fill_blocks(fd: usize) -> (usize, isize) {
+    let mut data = [0; BLOCK];
+    for i in 0.. {
+        fill(&mut data, i * BLOCK);
+        let n = pwrite(fd, &data, i * BLOCK);
+        if n != BLOCK as isize {
+            return (i, n);
+        }
+    }
+    unreachable!()
+}
+
+/// The `i`th file of many.
+fn nth(i: usize) -> [u8; 9] {
+    let digit = |by: usize| b'0' + (i / by % 10) as u8;
+    let digits = [digit(1000), digit(100), digit(10), digit(1)];
+    let mut name = *b"/v/f0000\0";
+    name[4..8].copy_from_slice(&digits);
+    name
+}
+
+fn path(name: &[u8; 9]) -> &core::ffi::CStr {
+    core::ffi::CStr::from_bytes_with_nul(name).unwrap_or_default()
+}
+
+/// Makes files until one is refused: how many, and the error.
+fn fill_files() -> (usize, isize) {
+    for i in 0.. {
+        match open(path(&nth(i)), O_RDWR | O_CREAT) {
+            fd @ 0.. => close(fd as usize),
+            e => return (i, e),
+        }
+    }
+    unreachable!()
+}
+
+fn remove_files(n: usize) {
+    for i in 0..n {
+        check(unlink(path(&nth(i))) == 0, "unlink");
+    }
+}
+
+fn probe() {
+    let (mut data, mut back) = ([0; BLOCK], [0; BLOCK]);
+    for go in [c"/go0", c"/go1"] {
+        print(b"ready\n");
+        wait_for(go);
+        let fd = made(c"/v/full");
+        check(ftruncate(fd, 8 * BLOCK) == 0, "ftruncate");
+        for i in 0..8 {
+            let n = pread(fd, &mut back, i * BLOCK);
+            check(n == BLOCK as isize && back == [0; BLOCK], "zeros");
+        }
+        let (blocks, error) = fill_blocks(fd);
+        field(b"blocks", blocks);
+        field(b"errno", error.unsigned_abs());
+        fill(&mut data, 7);
+        check(
+            pwrite(fd, &data, 0) == BLOCK as isize,
+            "a block over another",
+        );
+        check(fsync(fd) == 0, "fsync");
+        for (at, from) in [(0, 7), ((blocks - 1) * BLOCK, (blocks - 1) * BLOCK)] {
+            check(pread(fd, &mut back, at) == BLOCK as isize, "a whole read");
+            check(filled(&back, from), "what was written");
+        }
+        close(fd);
+        check(unlink(c"/v/full") == 0, "unlink");
+
+        let (files, error) = fill_files();
+        field(b"files", files);
+        field(b"errno", error.unsigned_abs());
+        let dir = open(c"/v", 0) as usize;
+        let mut sum = 0usize;
+        loop {
+            let to = back.as_mut_ptr() as usize;
+            let n = syscall(GETDENTS64, [dir, to, BLOCK, 0, 0, 0]);
+            check(n >= 0, "getdents64");
+            if n == 0 {
+                break;
+            }
+            for &b in &back[..n as usize] {
+                sum = sum.wrapping_mul(31).wrapping_add(b.into());
+            }
+        }
+        field(b"names", sum);
+        close(dir);
+        remove_files(files);
+        print(b"\n");
+    }
+}
+
+fn flood() {
+    loop {
+        let fd = made(c"/v/flood");
+        fill_blocks(fd);
+        check(fsync(fd) == 0, "fsync");
+        check(unlink(c"/v/flood") == 0, "unlink");
+        let (files, _) = fill_files();
+        check(fsync(fd) == 0, "fsync");
+        remove_files(files);
+        check(fsync(fd) == 0, "fsync");
+        close(fd);
+        print(b".");
+    }
+}
+
+const THREADS: usize = 32;
+const STACK: usize = 16 << 10;
+
+extern "C" fn stormer(i: usize) -> usize {
+    static DATA: [u8; BLOCK] = [7; BLOCK];
+    let fd = made(c"/v/storm");
+    loop {
+        let wrote = pwrite(fd, &DATA, i * BLOCK);
+        check(wrote == BLOCK as isize, "a whole write");
+        check(fsync(fd) == 0, "fsync");
+    }
+}
+
+fn storm() {
+    static TID: AtomicU32 = AtomicU32::new(0);
+    let stacks = syscall(nr::MMAP, [0, THREADS * STACK, 3, 0x22, usize::MAX, 0]);
+    check(stacks > 0, "mmap");
+    for i in 1..THREADS {
+        let top = stacks as usize + i * STACK;
+        check(spawn_thread(stormer, i, top, 0, &TID) > 0, "clone");
+    }
+    print(b"storming\n");
+    stormer(0);
+}
+
 fn main() -> i32 {
     let n = arg(2).map_or(0, number);
     if arg(1) == Some(b"missing") {
@@ -356,6 +523,9 @@ fn main() -> i32 {
         }
         Some(b"across") => across(),
         Some(b"share") => share(),
+        Some(b"probe") => probe(),
+        Some(b"flood") => flood(),
+        Some(b"storm") => storm(),
         _ => check(false, "a mode"),
     }
     0

@@ -834,7 +834,7 @@ impl Tables {
             let end = at
                 .checked_add(n as u64)
                 .filter(|&end| end <= most)
-                .ok_or(Error::TooBig)?;
+                .ok_or(Error::NoSpace)?;
             if n == 0 {
                 return Ok(Some(0));
             }
