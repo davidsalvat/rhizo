@@ -462,6 +462,18 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
 /// The result of a call on a descriptor closed under it.
 const EBADF: u64 = -9i64 as u64;
 
+/// What the words of a thread depend on in its cell.
+#[derive(Clone, Copy)]
+struct Around {
+    machine: Machine,
+    /// It has no other thread.
+    alone: bool,
+    /// It has signal state.
+    signaled: bool,
+    /// The thread whose call is open, 0 for none.
+    open: u32,
+}
+
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again. A
@@ -476,14 +488,17 @@ const EBADF: u64 = -9i64 as u64;
 /// siblings wait (`open`): it is saved as one that computes, with its count.
 fn thread_words<'t>(
     t: &'t Thread,
-    machine: Machine,
-    alone: bool,
-    signaled: bool,
-    open: u32,
+    around: Around,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
 ) -> impl Iterator<Item = u64> + use<'t> {
+    let Around {
+        machine,
+        alone,
+        signaled,
+        open,
+    } = around;
     let left = |until: u64| until.saturating_sub(now).max(1);
     let over = matches!(t.wait, Wait::Closed).then_some(match t.done {
         0 => EBADF,
@@ -713,13 +728,16 @@ impl Snapshot {
             cell.quota.files as u64 | (cell.quota.sockets as u64) << 32,
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
-        let alone = cell.threads.len() == 1;
-        let signaled = cell.signals.is_some();
-        let open = cell.threads.open;
+        let around = Around {
+            machine,
+            alone: cell.threads.len() == 1,
+            signaled: cell.signals.is_some(),
+            open: cell.threads.open,
+        };
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, machine, alone, signaled, open, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, around, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
