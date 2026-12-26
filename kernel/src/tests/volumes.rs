@@ -431,7 +431,7 @@ fn volumes_wait_for_the_disk_in_order() {
 /// that floods volume `theirs` beside it: that one ends a round before each
 /// of the probe's, so it is at work all along.
 fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
-    create(name, FEW).expect("a new volume");
+    have(name, FEW);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let probe = spawn(&mut host, "volume", &[b"probe"]);
@@ -478,6 +478,8 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     says
 }
 
+const REPEAT: u32 = 200;
+
 /// Hostile (spec `isolation`, "Colluders on two volumes"; spec `volumes`,
 /// "Full volume"): what a cell sees of its volume as it fills it, in blocks
 /// and in files, lists it and reads it is the same, apart from times, with a
@@ -488,6 +490,9 @@ fn volume_colluders() {
     let round = "ready\n blocks=512 errno=28 files=127 errno=28 names=";
     assert_eq!(alone.matches(round).count(), 2, "{alone}");
     assert_eq!(probed(b"beside", Some(b"flood")), alone);
+    for _ in 0..REPEAT {
+        assert_eq!(probed(b"beside", Some(b"flood")), alone);
+    }
 }
 
 /// Hostile (spec `isolation`, "fsync storm"): beside a cell whose 32 threads

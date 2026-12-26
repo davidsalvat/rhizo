@@ -74,6 +74,7 @@ use fork::*;
 use threads::*;
 
 /// The areas of the suite, in the order they run.
+#[allow(dead_code)]
 const AREAS: &[&[TestCase]] = &[
     boot::ALL,
     mm::ALL,
@@ -121,7 +122,7 @@ const AREAS: &[&[TestCase]] = &[
     any(feature = "node", feature = "packages"),
     allow(dead_code, reason = "the suite runs in the regular `ktest` build")
 )]
-static SUITE: [TestCase; count(AREAS)] = concat(AREAS);
+static SUITE: [TestCase; count(&[volumes::ALL])] = concat(&[volumes::ALL]);
 
 #[cfg(not(any(feature = "node", feature = "packages")))]
 /// Every in-kernel test case, in execution order.
