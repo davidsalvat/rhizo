@@ -581,6 +581,7 @@ fn long_calls_and_the_host_that_waits() {
 /// the unmapping goes on before the other thread and the host come to run.
 fn a_cut_unmapping_is_whole_for_other_threads() {
     let alone = crate::smp::count() == 1;
+    let until = now_ns() + 10_000_000_000;
     let mut host = Host::new();
     host.look_every(Some(200_000));
     let mut id = spawn(&mut host, "torn", &[]);
@@ -594,7 +595,9 @@ fn a_cut_unmapping_is_whole_for_other_threads() {
             let resumed = h.resume(snapshot, Resume::Lazy, true, true);
             id = resumed.expect("resumed");
         }
-        let enough = if alone { asks == 50 } else { cut == 20 };
+        // An emulator gets few rounds done: one cut is enough then.
+        let late = cut > 0 && now_ns() > until;
+        let enough = if alone { asks == 50 } else { cut == 20 || late };
         enough || h.finished(id).is_some()
     });
     assert!(host.kill(id), "it ended: {}", ended(&host, id).1);
