@@ -17,7 +17,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_loses_a_revoked_view),
     ktest_case!(a_child_has_no_view_of_its_template),
     ktest_case!(copies_without_a_view_keep_their_limits),
-    ktest_case!(a_child_without_views_asks_for_its_files),
+    ktest_case!(a_child_without_views_shares_its_files),
+    ktest_case!(copies_past_the_grants_share_the_files),
     ktest_case!(copies_of_an_owner_keep_their_own),
     ktest_case!(a_lost_view_is_copied_within_memory),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
@@ -343,7 +344,7 @@ fn a_child_has_no_view_of_its_template() {
 }
 
 /// Spec `isolation`, "Descriptor and socket quotas per cell": copies of a
-/// cell that holds a view, whose files are made anew without it, keep its
+/// cell that holds a view, whose files lose it, keep its
 /// limits on descriptors and sockets, and so do copies of them: a child from a template that holds
 /// the view, and the copy past the longest chain of grants.
 fn copies_without_a_view_keep_their_limits() {
@@ -440,10 +441,10 @@ fn asks_for_a_copy(host: &mut Host, holder: u32) -> u32 {
     asker
 }
 
-/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
-/// files of such a child are copies, contents included: without memory for
-/// them it is refused.
-fn a_child_without_views_asks_for_its_files() {
+/// Spec `isolation`, "Copies of shared files ask for memory": such a child
+/// shares the files of its template, so it is made with less memory left
+/// than they take.
+fn a_child_without_views_shares_its_files() {
     let mut host = Host::new();
     let holder = spawn(&mut host, "idle", &[]);
     until_printed(&mut host, holder, "idle\n");
@@ -457,8 +458,60 @@ fn a_child_without_views_asks_for_its_files() {
         });
     });
     let said = String::from_utf8_lossy(host.output(asker).unwrap_or_default()).into_owned();
-    assert!(said.ends_with("template 12\n"), "it was given: {said:?}");
-    assert_eq!(host.tree().children(asker).count(), 0);
+    assert!(said.ends_with("template 0\n"), "{said:?}");
+    let child = host.tree().children(asker).next().expect("the copy");
+    let big = read(&mut host, child, "/big").expect("the template's file");
+    assert!(big.len() == 8 << 20 && big.iter().all(|&b| b == 7));
+    assert_eq!(
+        read(&mut host, child, "/w/a"),
+        Err(rhizo_fs::Error::NotFound)
+    );
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"): the
+/// copies of a view's owner past the longest chain of grants hold no grant.
+/// They share its files, so with less memory left than those take they are
+/// made, and each has them as they were, with nothing of what others write.
+fn copies_past_the_grants_share_the_files() {
+    const BIG: usize = 4 << 20;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let owner = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, owner, "idle\n");
+    assert!(host.write_file(owner, b"/big", &alloc::vec![1; BIG]));
+    assert!(host.write_file(owner, b"/work/big", &alloc::vec![2; BIG]));
+    let v = host.share_view(owner, b"/work", 16 << 20).expect("shared");
+    let reader = spawn(&mut host, "idle", &[]);
+    host.grant_view(v, reader, b"/r", false, b"r")
+        .expect("granted");
+    let mut last = owner;
+    loop {
+        let next = host.fork(last, 1).expect("forked")[0];
+        if host.held(next).is_empty() {
+            assert!(host.kill(next));
+            break;
+        }
+        last = next;
+    }
+    let ids = super::collusion::with_spare(6 << 20, || host.fork(last, 8).expect("forked"));
+    for (i, &c) in ids.iter().enumerate() {
+        assert!(host.held(c).is_empty(), "no grant");
+        assert!(host.write_file(c, b"/work/mine", &[i as u8]));
+    }
+    assert!(host.write_file(last, b"/work/late", b"L"));
+    assert!(read(&mut host, reader, "/r/late").is_ok(), "shared");
+    assert!(read(&mut host, reader, "/r/mine").is_err());
+    for (i, &c) in ids.iter().enumerate() {
+        assert!(read(&mut host, c, "/work/late").is_err());
+        assert_eq!(read(&mut host, c, "/work/mine"), Ok(alloc::vec![i as u8]));
+        for (path, byte) in [("/big", 1), ("/work/big", 2)] {
+            let data = read(&mut host, c, path).expect("its own");
+            assert!(data.len() == BIG && data.iter().all(|&b| b == byte));
+        }
+    }
+    drop(ids);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// Design D11 of `add-cell-hierarchy`, "as built": copies of a view's owner
