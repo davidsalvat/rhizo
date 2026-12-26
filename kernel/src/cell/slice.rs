@@ -218,6 +218,9 @@ pub(super) fn run_slice(
             live.clean |= flushed_on(cpu);
             match trap {
                 Trap::Syscall => {
+                    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+                    user::CALLS[live.cell.id as usize % 64]
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     let (outcome, shrank) = syscall(&mut live, pt, fp_mine, None);
                     if shrank {
                         live.clean = flushed_by_kernel_on(cpu);

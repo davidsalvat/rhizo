@@ -189,6 +189,62 @@ impl super::Host {
                 }
                 out += &alloc::format!(" words_not_zero={wrong} first={first:x?};");
             }
+            // Every page of its program and stack: what it sees from this
+            // CPU against what memory holds.
+            #[cfg(target_arch = "x86_64")]
+            {
+                out += &alloc::format!(
+                    " cpu={} cpus={:#x} calls={}",
+                    crate::arch::cpu::index(),
+                    live.cpus,
+                    user::CALLS[id as usize % 64].load(core::sync::atomic::Ordering::Relaxed)
+                );
+                let mut seen = alloc::vec![0u8; FRAME_SIZE as usize];
+                let mut held = alloc::vec![0u8; FRAME_SIZE as usize];
+                // As they are, then the tag flushed, then everything.
+                for pass in ["kept", "tag", "all"] {
+                    if pass == "all" {
+                        crate::arch::cpu::flush_all();
+                    }
+                    let (mut pages, mut differ) = (0, 0);
+                    let ranges = [0x20_0000..0x22_0000, 0x7fff_fffd_f000..0x7fff_ffff_f000u64];
+                    for virt in ranges.into_iter().flat_map(|r| r.step_by(4096)) {
+                        let Some(t) = pt.translate(&DirectMap, virt) else {
+                            continue;
+                        };
+                        pages += 1;
+                        let (root, tag) = (live.cell.root, live.tag);
+                        user::read_as_cell(root, tag, pass == "tag", virt, &mut seen);
+                        rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, t.phys, &mut held);
+                        if let Some(i) = seen.iter().zip(&held).position(|(a, b)| a != b) {
+                            differ += 1;
+                            let i = i & !15;
+                            out += &alloc::format!(
+                                " DIFFERS {virt:#x}->{:#x} at {i:#x}: sees {:x?} holds {:x?}",
+                                t.phys,
+                                &seen[i..i + 16],
+                                &held[i..i + 16]
+                            );
+                        }
+                        let sum = held
+                            .iter()
+                            .fold(0u32, |s, &b| s.wrapping_mul(31).wrapping_add(b.into()));
+                        out += &alloc::format!(" [{virt:#x} {:#x} {sum:x}]", t.phys);
+                    }
+                    out += &alloc::format!(" {pass}: pages={pages} differ={differ};");
+                }
+            }
+            // The top of its stack: its arguments.
+            let top = 0x7fff_ffff_e000;
+            if let Some(t) = pt.translate(&DirectMap, top) {
+                let mut words = [0; 256];
+                rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, t.phys + 4096 - 256, &mut words);
+                let shown: alloc::string::String = words
+                    .iter()
+                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                    .collect();
+                out += &alloc::format!(" stack {top:#x}->{:#x} {shown}", t.phys);
+            }
             if flush {
                 live.clean = 0;
             }

@@ -290,15 +290,27 @@ pub fn init_tags() -> u16 {
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
         return 0;
     }
-    // Every other boot or so without tags, so that both run on one machine.
-    // SAFETY: reading the time stamp counter has no side effects.
-    let turn = unsafe { core::arch::x86_64::_rdtsc() } >> 4 & 1;
-    if option_env!("RHIZO_TAGS_BY_TURNS").is_some() && turn == 1 {
+    if turn() == 2 {
         return 0;
     }
     enable_pcid();
     PCID.store(true, Ordering::Relaxed);
     4095
+}
+
+/// Which kind of boot this is, so that all run on one machine: 0 as it is,
+/// 1 without reports of free memory, 2 without tags, 3 with everything
+/// flushed at a cell's first entry on a CPU.
+#[cfg(feature = "ktest")]
+pub fn turn() -> u64 {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    if option_env!("RHIZO_TURNS").is_none() {
+        return 0;
+    }
+    // SAFETY: reading the time stamp counter has no side effects.
+    let now = unsafe { core::arch::x86_64::_rdtsc() } >> 4 & 3 | 4;
+    let _ = TURN.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    TURN.load(Ordering::Relaxed) & 3
 }
 
 /// Whether this boot tags translations.
@@ -487,6 +499,47 @@ pub static SWITCHED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "ktest")]
 pub static HELD_BY: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
 
+/// Reads mapped user memory at `virt` as the cell with tables `root` and
+/// tag `tag` sees it from this CPU: through the translations it kept, or
+/// with `flush` none.
+#[cfg(feature = "ktest")]
+pub fn read_as_cell(root: u64, tag: u16, flush: bool, virt: u64, out: &mut [u8]) {
+    let keep = if !flush && PCID.load(Ordering::Relaxed) && tag != 0 {
+        NO_FLUSH
+    } else {
+        0
+    };
+    let old: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { asm!("mov {}, cr3", out(reg) old, options(nomem, nostack, preserves_flags)) };
+    load_cr3(root | tag as u64 | keep);
+    // SAFETY: the caller found the page mapped in these tables, which share
+    // the kernel half; interrupts are masked, and SMAP is lifted (where the
+    // CPU has it) for this copy alone.
+    unsafe {
+        let smap = user_guards() & SMAP != 0;
+        if smap {
+            asm!("stac", options(nostack));
+        }
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = core::ptr::read_volatile((virt + i as u64) as *const u8);
+        }
+        if smap {
+            asm!("clac", options(nostack));
+        }
+    }
+    let keep = if PCID.load(Ordering::Relaxed) {
+        NO_FLUSH
+    } else {
+        0
+    };
+    load_cr3(old | keep);
+}
+
+/// System calls of each cell, by identifier modulo 64.
+#[cfg(feature = "ktest")]
+pub static CALLS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
 #[cfg(feature = "ktest")]
 fn switched(cr3: u64, tag: u16, flush: bool) {
     let n = SWITCHED.fetch_add(1, Ordering::Relaxed);
@@ -506,6 +559,10 @@ fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> b
     if other {
         #[cfg(feature = "ktest")]
         switched(cr3, tag, flush);
+        #[cfg(feature = "ktest")]
+        if flush && turn() == 3 {
+            super::cpu::flush_all();
+        }
         // `set_kpti` puts every CPU on the kernel's tables: the first
         // entry after it comes here and points `SYSCALL` at the entry
         // without KPTI.

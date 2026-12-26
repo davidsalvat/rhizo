@@ -514,13 +514,27 @@ fn storm() {
     stormer(0);
 }
 
+/// What the CPU reads of its argument, beside what the kernel does.
+fn say_mode() {
+    let Some(mode) = arg(1) else {
+        return print(b" no mode\n");
+    };
+    let seen = core::hint::black_box(mode)
+        .iter()
+        .fold(0, |sum: usize, &b| sum << 8 | b as usize);
+    field(b"argp", mode.as_ptr() as usize);
+    field(b"seen", seen);
+    print(b" said=");
+    print(mode);
+    print(b"\n");
+}
+
 fn main() -> i32 {
     let n = arg(2).map_or(0, number);
     if arg(1) == Some(b"missing") {
         missing();
         return 0;
     }
-    wait_for(c"/v");
     match arg(1) {
         Some(b"keep") => {
             write_pieces(made(c"/v/kept"), 1, true);
@@ -567,7 +581,10 @@ fn main() -> i32 {
         Some(b"probe") => probe(),
         Some(b"flood") => flood(),
         Some(b"storm") => storm(),
-        _ => check(false, "a mode"),
+        _ => {
+            say_mode();
+            check(false, "a mode");
+        }
     }
     0
 }

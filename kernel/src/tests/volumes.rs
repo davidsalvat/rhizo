@@ -437,11 +437,11 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     have(name, FEW);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
-    let probe = spawn(&mut host, "volume", &[b"probe"]);
+    let probe = spawn(&mut host, "volume", &[b"probe", b"7"]);
     grant(&mut host, name, probe, true).expect("granted");
     let flood = theirs.map(|theirs| {
         have(theirs, FEW);
-        let flood = spawn(&mut host, "volume", &[b"flood"]);
+        let flood = spawn(&mut host, "volume", &[b"flood", b"7"]);
         grant(&mut host, theirs, flood, true).expect("granted");
         assert_ne!(host.domain(flood), host.domain(probe));
         flood
@@ -482,21 +482,26 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         let mut told = false;
         run_until(&mut host, |h| {
             held(h);
-            if !told && crate::cell::now_ns() - from > 5_000_000_000 {
+            if !told && crate::cell::now_ns() - from > 2_000_000_000 {
                 told = true;
                 crate::cell::shout(format_args!("silent {:?}", h.output(probe)));
                 if let Some(flood) = flood {
                     h.look(flood, &[], false);
                 }
+                h.look(probe, &[], false);
                 h.look(probe, &[], true);
             }
-            assert!(crate::cell::now_ns() - from < 10_000_000_000, "silent");
+            assert!(crate::cell::now_ns() - from < 4_000_000_000, "silent");
             live(h, probe);
             h.output(probe).is_some_and(|o| o.ends_with(b"ready\n"))
         });
         if let Some(flood) = flood {
             let done = said(&mut host, flood);
             run_until(&mut host, |h| {
+                assert!(
+                    crate::cell::now_ns() - from < 20_000_000_000,
+                    "the flood is silent"
+                );
                 live(h, flood);
                 said(h, flood) > done
             });
@@ -508,6 +513,10 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         run_until(&mut host, |h| {
             held(h);
             crate::cell::check_kept_images("at work");
+            assert!(
+                crate::cell::now_ns() - from < 40_000_000_000,
+                "the probe is silent"
+            );
             h.finished(probe).is_some() || said(h, probe) > shown
         });
     }
@@ -536,7 +545,7 @@ fn volume_colluders() {
         let leaf = |l| core::arch::x86_64::__cpuid(l);
         let (one, eight, last) = (leaf(1), leaf(0x8000_0008), leaf(0x8000_0021));
         crate::cell::shout(format_args!(
-            "cpuid 1.eax={:#x} 1.ecx={:#x} 80000008.ebx={:#x} 80000021.eax={:#x} ecx={:#x} clears={} tags={}",
+            "cpuid 1.eax={:#x} 1.ecx={:#x} 80000008.ebx={:#x} 80000021.eax={:#x} ecx={:#x} clears={} tags={} turn={}",
             one.eax,
             one.ecx,
             eight.ebx,
@@ -544,6 +553,7 @@ fn volume_colluders() {
             last.ecx,
             crate::arch::speculation::clears(),
             crate::arch::user::tags_on(),
+            crate::arch::user::turn(),
         ));
     }
     let alone = probed(b"alone", None);
@@ -551,6 +561,15 @@ fn volume_colluders() {
     assert_eq!(alone.matches(round).count(), 2, "{alone}");
     assert_eq!(probed(b"beside", Some(b"flood")), alone);
     for _ in 0..20 {
+        // New cells on frames the host was just given.
+        #[cfg(target_arch = "x86_64")]
+        let blocks = if crate::arch::user::turn() == 1 {
+            0
+        } else {
+            crate::balloon::report()
+        };
+        #[cfg(target_arch = "x86_64")]
+        crate::cell::shout(format_args!("given {blocks} blocks"));
         probed(b"beside", Some(b"flood"));
     }
 }

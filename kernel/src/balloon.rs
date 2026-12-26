@@ -77,6 +77,10 @@ fn say(what: core::fmt::Arguments) {
 
 /// Brings up the first balloon device that offers page reporting, if any.
 pub fn init() {
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    if crate::arch::user::turn() == 1 {
+        return;
+    }
     let Some((at, dev)) = find() else {
         return;
     };
