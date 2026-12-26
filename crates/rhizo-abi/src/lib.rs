@@ -15,6 +15,7 @@ mod files;
 mod packets;
 mod pages;
 mod poll;
+mod proc;
 mod signals;
 mod sockets;
 mod streams;

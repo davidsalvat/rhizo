@@ -381,6 +381,10 @@ pub struct Snapshot {
     /// hold clean marks (change `diff-save`), which restore looks for only
     /// then; not encoded, false for one read from bytes.
     tracked: bool,
+    /// The file the cell was started from, by its number in the files
+    /// section, for a resume in this kernel (design D3 of
+    /// `add-bun-workload`); not encoded, `None` for one read from bytes.
+    program: Option<rhizo_fs::Ino>,
 }
 
 impl PartialEq for Snapshot {
@@ -796,6 +800,7 @@ impl Snapshot {
             plain_files: false,
             gives: false,
             tracked: cell.tracked,
+            program: files.named_program(),
         }
     }
 
@@ -1161,6 +1166,7 @@ impl Snapshot {
             plain_files: false,
             gives: false,
             tracked: false,
+            program: None,
         };
         let pages = snapshot.page_count();
         // Counts are 32-bit: these products cannot overflow a 64-bit usize.
@@ -1888,6 +1894,12 @@ impl Snapshot {
     pub fn files(&self) -> Fs {
         // Validated by `from_bytes` or written by `capture`.
         Fs::decode_trusted(self.files_bytes()).unwrap_or_default()
+    }
+
+    /// The file its cell was started from, by its number in
+    /// [`files`](Self::files), if known.
+    pub fn program(&self) -> Option<rhizo_fs::Ino> {
+        self.program
     }
 
     /// Number of pages.

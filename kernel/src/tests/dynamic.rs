@@ -6,6 +6,7 @@ use super::*;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(dynamically_linked_programs_behave_as_on_linux),
     ktest_case!(a_dynamically_linked_cell_suspends_resumes_and_forks),
+    ktest_case!(a_program_reads_itself_in_every_copy_but_one_from_bytes),
 ];
 
 /// Spawns the program at `path` in `files` with `argv` (a
@@ -90,4 +91,50 @@ fn a_dynamically_linked_cell_suspends_resumes_and_forks() {
     for id in [resumed].into_iter().chain(children).chain(from_template) {
         assert_eq!(ended(&host, id), (Ending::Exit(0), rest.into()));
     }
+}
+
+/// `/proc/self/exe` and the main thread's stack (change `add-bun-workload`)
+/// in a cell suspended and resumed in this kernel, its forks and a
+/// template's copies; loaded from bytes the cell has no `/proc/self/exe`,
+/// which nothing in the bytes names, and still knows its stack.
+fn a_program_reads_itself_in_every_copy_but_one_from_bytes() {
+    let files = crate::cell::dynamic_files().expect("xtask packs the program");
+    let mut host = Host::new();
+    let ready = |host: &mut Host| {
+        let id = spawn_dynamic(host, &files, "usr/bin/self", &["self", "wait"]);
+        host.run_to_pause(id, b"ready", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+        id
+    };
+    let id = ready(&mut host);
+    let snapshot = host.suspend(id).expect("live");
+    let resumed = host
+        .resume(snapshot, Resume::Lazy, true, true)
+        .expect("resume");
+    let mut knowing = host.fork(resumed, 2).expect("fork");
+    knowing.push(resumed);
+    let template = ready(&mut host);
+    assert!(host.freeze(template));
+    for _ in 0..2 {
+        let copy = host.spawn_from_template(template, true, true);
+        knowing.push(copy.expect("a copy"));
+    }
+    let id = ready(&mut host);
+    let bytes = host
+        .suspend(id)
+        .expect("live")
+        .export(&DirectMap, crate::arch::mem::crc32c);
+    let snapshot =
+        Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crate::arch::mem::crc32c)
+            .expect("valid");
+    let loaded = host
+        .resume(snapshot, Resume::Lazy, true, true)
+        .expect("load");
+    host.run(|_| false);
+    for id in knowing {
+        let said = "executable found, stack known\n";
+        assert_eq!(ended(&host, id), (Ending::Exit(0), said.into()));
+    }
+    let said = "executable absent, stack known\n";
+    assert_eq!(ended(&host, loaded), (Ending::Exit(0), said.into()));
 }
