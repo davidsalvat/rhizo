@@ -2134,7 +2134,13 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         },
     ] {
         match vm.call(&scoped(true, request))? {
-            (Message::Failed { error, .. }, _) if error == rhizo_control::Error::Denied => {}
+            (
+                Message::Failed {
+                    error: rhizo_control::Error::Denied,
+                    ..
+                },
+                _,
+            ) => {}
             (got, _) => return Err(format!("a scoped published connection: {got:?}")),
         }
     }

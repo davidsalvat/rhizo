@@ -1385,7 +1385,7 @@ fn pieces_of_a_published_connection_are_checked() {
         piece: piece(n),
     };
     let connect = Request::Connect { cell: 3, port: 80 };
-    for request in [connect.clone(), bytes(0), bytes(MAX_PIECE)] {
+    for request in [connect, bytes(0), bytes(MAX_PIECE)] {
         assert_eq!(
             Request::decode(&frames(&request.encode(1))[0]).as_ref(),
             Ok(&request)
