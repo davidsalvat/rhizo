@@ -602,7 +602,7 @@ impl Server {
     /// Whether host cell `id` is `root` (a kernel cell) or below it: a
     /// loaded cell that waits for its place in the tree is where the parent
     /// it will take is (design D4 of `scoped-transfers`).
-    fn inside(&self, root: u32, id: u32) -> bool {
+    pub(super) fn inside(&self, root: u32, id: u32) -> bool {
         self.at(id).is_some_and(|e| self.holds(root, e))
     }
 
@@ -750,6 +750,16 @@ impl Server {
             Request::List => return self.list(from, Some(top)).map(Some),
             // Whichever cell it is for (design D9 of `add-volumes`).
             _ if request.names_volumes() => {
+                return Err((
+                    Error::Denied,
+                    String::from("volumes are the host's to give"),
+                ));
+            }
+            Request::Resume(cell)
+                if self
+                    .at(*cell)
+                    .is_some_and(super::volumes::waits_for_volumes) =>
+            {
                 return Err((
                     Error::Denied,
                     String::from("volumes are the host's to give"),

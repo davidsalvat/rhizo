@@ -192,8 +192,20 @@ struct Receiver {
 
 /// What was asked for.
 enum Goal {
-    Create { name: Vec<u8>, shape: Shape },
-    Attach { name: Vec<u8> },
+    Create {
+        name: Vec<u8>,
+        shape: Shape,
+    },
+    Attach {
+        name: Vec<u8>,
+    },
+    #[cfg(feature = "control")]
+    Remove {
+        name: Vec<u8>,
+    },
+    /// Only the store's table.
+    #[cfg(feature = "control")]
+    List,
 }
 
 /// What is done for it, one request of the disk after another.
@@ -262,11 +274,16 @@ static STORE: Global<Store> = Global::new(Store {
     result: None,
 });
 
+/// Whether something a request on volumes may wait for came: a step of one
+/// ended, a volume's request was answered, or a volume was detached.
+static NEWS: AtomicBool = AtomicBool::new(false);
+
 /// Takes the disk's answer to the host's request.
 fn answered(done: &Done<'_, DirectMap>, _: u64) {
     STORE.with(|s| {
         let blocks = s.sent.take().unwrap_or(0);
         if s.work.is_none() {
+            NEWS.store(true, Ordering::Relaxed); // another may start now
             return;
         }
         s.answer = Some(done.ok.then(|| {
@@ -279,9 +296,10 @@ fn answered(done: &Done<'_, DirectMap>, _: u64) {
     });
 }
 
-/// The first step for `goal`, once the store's table was read; `None` in
-/// `table` if the store was never used.
-fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Work, VolumeError> {
+/// The first step for `goal`, once the store's table was read (`None` if
+/// there is nothing left to do); `None` in `table` if the store was never
+/// used.
+fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, VolumeError> {
     let crc = crate::arch::mem::crc32c;
     match goal {
         Goal::Create { name, shape } => {
@@ -298,8 +316,21 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Work, VolumeErro
                 .map_err(VolumeError::Table)?;
             ops.extend(more);
             let ops = ops.into_iter();
-            Ok(Work::Write { ops, table })
+            Ok(Some(Work::Write { ops, table }))
         }
+        #[cfg(feature = "control")]
+        Goal::Remove { name } => {
+            free_to_remove(&name)?;
+            let not_found = VolumeError::Table(TableError::NotFound);
+            let (table, ops) = table
+                .ok_or(not_found)?
+                .remove(&name, crc)
+                .map_err(VolumeError::Table)?;
+            let ops = ops.into_iter();
+            Ok(Some(Work::Write { ops, table }))
+        }
+        #[cfg(feature = "control")]
+        Goal::List => Ok(None),
         Goal::Attach { name } => {
             let entry: Entry = table
                 .and_then(|t| t.volumes.iter().find(|v| v.name == name))
@@ -314,12 +345,12 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Work, VolumeErro
             let aside = Aside::take(entry.shape.memory(), others)?;
             let id = entry.id;
             let attach = Box::new(Attach::new(entry, last, crc));
-            Ok(Work::Attach {
+            Ok(Some(Work::Attach {
                 name,
                 id,
                 attach,
                 aside,
-            })
+            }))
         }
     }
 }
@@ -327,7 +358,7 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Work, VolumeErro
 /// Takes `data`, the answer to what `work` asked for (`None`: it asked for
 /// nothing yet), and gives what it asks for next, or `None` once it is over.
 fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, VolumeError> {
-    let blocks = data.map_or(&[][..], |d| d.as_chunks::<BLOCK>().0);
+    let mut blocks = data.map_or(&[][..], |d| d.as_chunks::<BLOCK>().0);
     let work = match (work, data) {
         (Work::Open(goal), Some(_)) => {
             let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
@@ -336,7 +367,13 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                 .map_err(VolumeError::Refused)?;
             let work = plan(goal, table.as_ref(), disk)?;
             STORE.with(|s| s.table = table);
-            work
+            match work {
+                Some(work) => {
+                    blocks = &[]; // the table's: `work` asked for nothing yet
+                    work
+                }
+                None => return Ok(None),
+            }
         }
         (work, _) => work,
     };
@@ -664,6 +701,7 @@ fn detach_left() -> bool {
             Some(gone) => drop(gone),
             None => return any,
         }
+        NEWS.store(true, Ordering::Relaxed);
         any = true;
     }
 }
@@ -799,10 +837,10 @@ impl Live {
 }
 
 #[cfg_attr(
-    not(any(feature = "ktest", feature = "bench-cell")),
+    not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
     allow(
         dead_code,
-        reason = "used by in-kernel tests and benchmarks; grants use it next"
+        reason = "used by the control kernel, in-kernel tests and benchmarks"
     )
 )]
 impl Host {
@@ -818,6 +856,12 @@ impl Host {
     /// Starts attaching volume `name`: its memory is set aside, then all of
     /// it is read and checked. Nothing is written.
     pub fn attach_volume(&mut self, name: &[u8]) -> Result<(), VolumeError> {
+        STORE.with(|s| match s.attached.iter().find(|a| a.name == name) {
+            // It goes, and can then be attached again.
+            Some(a) if a.failed && a.leaving.is_some() => Err(VolumeError::Busy),
+            Some(_) => Err(VolumeError::Attached(true)),
+            None => Ok(()),
+        })?;
         let name = name.to_vec();
         self.start_volume(Goal::Attach { name })
     }
@@ -829,6 +873,10 @@ impl Host {
     /// volume is attached only if other cells hold it.
     ///
     /// [`volume_result`]: super::volume_result
+    #[cfg_attr(
+        feature = "control",
+        allow(dead_code, reason = "a request waits for the attach itself")
+    )]
     pub fn grant_volume(
         &mut self,
         name: &[u8],
@@ -860,6 +908,22 @@ impl Host {
         Ok(())
     }
 
+    /// Starts removing volume `name`, which no cell holds: `Busy` while it is
+    /// being detached.
+    #[cfg(feature = "control")]
+    pub fn remove_volume(&mut self, name: &[u8]) -> Result<(), VolumeError> {
+        free_to_remove(name)?;
+        let name = name.to_vec();
+        self.start_volume(Goal::Remove { name })
+    }
+
+    /// Starts reading the store's table, unless the kernel has it: then
+    /// [`volumes_made`] gives it.
+    #[cfg(feature = "control")]
+    pub fn read_volumes(&mut self) -> Result<(), VolumeError> {
+        self.start_volume(Goal::List)
+    }
+
     fn start_volume(&mut self, goal: Goal) -> Result<(), VolumeError> {
         let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
         let table = STORE.with(|s| {
@@ -871,7 +935,12 @@ impl Host {
         })?;
         let work = match table {
             Some(table) => plan(goal, Some(&table), disk)?,
-            None => Work::Open(goal),
+            None => Some(Work::Open(goal)),
+        };
+        let Some(work) = work else {
+            STORE.with(|s| s.result = Some(Ok(None)));
+            NEWS.store(true, Ordering::Relaxed);
+            return Ok(());
         };
         go_on(work, None)?;
         self.wire_due = 0;
@@ -879,24 +948,195 @@ impl Host {
     }
 }
 
+/// Whether volume `name` can be removed as far as cells go: none holds it,
+/// and it is not being detached (`Busy`).
+#[cfg(feature = "control")]
+fn free_to_remove(name: &[u8]) -> Result<(), VolumeError> {
+    STORE.with(|s| match s.attached.iter().find(|a| a.name == name) {
+        Some(a) if a.leaving.is_some() => Err(VolumeError::Busy),
+        Some(_) => Err(VolumeError::Attached(true)),
+        None => Ok(()),
+    })
+}
+
+/// The volumes of the store as last read, each with the live view cells
+/// hold it by.
+#[cfg(feature = "control")]
+pub fn volumes_made() -> Vec<(Vec<u8>, Shape, Option<u32>)> {
+    STORE.with(|s| {
+        let made = s.table.as_ref().map_or(&[][..], |t| &t.volumes[..]);
+        let row = |v: &Entry| {
+            let held = s.attached.iter().find(|a| a.name == v.name);
+            (v.name.clone(), v.shape, held.and_then(|a| a.view))
+        };
+        made.iter().map(row).collect()
+    })
+}
+
+/// Whether volume `name` is attached, for a grant to be made at once.
+#[cfg(feature = "control")]
+pub fn volume_attached(name: &[u8]) -> bool {
+    STORE.with(|s| {
+        let a = s.attached.iter().find(|a| a.name == name);
+        a.is_some_and(|a| !a.failed || a.leaving.is_none())
+    })
+}
+
+/// Whether live view `v` is of a volume.
+#[cfg(feature = "control")]
+pub fn is_volume(v: u32) -> bool {
+    super::views::stored(v)
+}
+
+/// Whether what a request on volumes may wait for came since this last
+/// said so to one that takes it.
+#[cfg(feature = "control")]
+pub fn volume_news(take: bool) -> bool {
+    match take {
+        true => NEWS.swap(false, Ordering::Relaxed),
+        false => NEWS.load(Ordering::Relaxed),
+    }
+}
+
+/// Commits that a save or the power off waits for: attached volumes by
+/// number, each with the commit that holds its changes so far.
+#[cfg(feature = "control")]
+pub type Commits = Vec<(u32, u64)>;
+
+/// Whether each of `commits` is durable, or its volume detached, which
+/// comes after that; `Disk` if a disk failed first.
+#[cfg(feature = "control")]
+pub fn commits_durable(commits: &Commits) -> Result<bool, VolumeError> {
+    for &(number, commit) in commits {
+        let volume = change(number, |a| a.volume.clone());
+        if let Some(volume) = volume
+            && volume.durable().map_err(|_| VolumeError::Disk)? < commit
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// In the records of `snapshot`, of a template: no commit after the last
+/// durable one. Its record is made as it is saved, with the commit of what
+/// other cells change meanwhile; what it has open is older, and was waited
+/// for ([`Host::ask_commits`]). `false`: no memory to write them again.
+#[cfg(feature = "control")]
+#[must_use]
+pub fn record_durable(snapshot: &mut Snapshot) -> bool {
+    if !snapshot.has_handles() {
+        return true;
+    }
+    let mut handles = snapshot.handles();
+    let mut any = false;
+    for h in &mut handles.handles {
+        if let HandleKind::Volume { id, commit } = &mut h.kind {
+            let volume = STORE.with(|s| {
+                let a = s.attached.iter().find(|a| a.id == *id);
+                a.map(|a| a.volume.clone())
+            });
+            let durable = volume.and_then(|v| v.durable().ok());
+            *commit = durable.map_or(*commit, |d| d.min(*commit));
+            any = true;
+        }
+    }
+    !any || snapshot.set_handles(&handles)
+}
+
+#[cfg(feature = "control")]
+impl Host {
+    /// As [`grant_volume`](Self::grant_volume), of a volume attached by now:
+    /// the grant is made at once.
+    pub fn grant_attached_volume(
+        &mut self,
+        name: &[u8],
+        cell: u32,
+        at: &[u8],
+        write: bool,
+        label: &[u8],
+    ) -> Result<u32, VolumeError> {
+        self.grant_attached(&Receiver {
+            name: name.to_vec(),
+            cell,
+            at: at.to_vec(),
+            write,
+            label: label.to_vec(),
+        })
+    }
+
+    /// Detaches volume `name` if it was attached for a cell that did not
+    /// get it, and no other holds it.
+    pub fn release_volume(&mut self, name: &[u8]) {
+        self.leave_unheld(name);
+    }
+
+    /// Asks for the commit of what the volumes that `cells` hold have not
+    /// made durable, and gives those to wait for.
+    pub fn ask_commits(&mut self, cells: &[u32]) -> Result<Commits, VolumeError> {
+        if STORE.with(|s| s.attached.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let views: Vec<u32> = self.with_handles(|_, _, grants| {
+            let held = cells.iter().flat_map(|&c| grants.held_by(c));
+            let view = |x: &rhizo_cap::Grant| match x.object() {
+                rhizo_cap::Object::View(v) => Some(v),
+                _ => None,
+            };
+            held.filter_map(|(_, x)| view(x)).collect()
+        });
+        let volumes: Vec<(u32, Volume)> = STORE.with(|s| {
+            let held = |a: &&Attached| a.view.is_some_and(|v| views.contains(&v));
+            let volume = |a: &Attached| (a.number, a.volume.clone());
+            s.attached.iter().filter(held).map(volume).collect()
+        });
+        let ask = |(number, v): (u32, Volume)| match v.finish() {
+            Ok(commit) => Ok((number, commit)),
+            Err(_) => Err(VolumeError::Disk),
+        };
+        volumes.into_iter().map(ask).collect()
+    }
+
+    /// Before the power off, with no cell running any more: makes what
+    /// every volume holds durable. One whose disk fails, or never answers,
+    /// ends the wait for it.
+    pub fn commit_all(&mut self) {
+        abandon_volume_request();
+        let numbers: Vec<u32> = STORE.with(|s| s.attached.iter().map(|a| a.number).collect());
+        let mut commits: Commits = Vec::new();
+        for number in numbers {
+            let volume = change(number, |a| a.volume.clone());
+            commits.extend(volume.and_then(|v| Some((number, v.finish().ok()?))));
+        }
+        while !commits.is_empty() {
+            let now = now_ns();
+            self.poll_disk(now);
+            commits.retain(|&c| commits_durable(&Vec::from([c])) == Ok(false));
+            if !commits.is_empty() {
+                idle_until(now + WIRE_PERIOD_NS);
+            }
+        }
+    }
+}
+
 /// How the last request ended, with the grant it made, if any; `None`
 /// while it is under way, and once this said it.
 #[cfg_attr(
-    not(any(feature = "ktest", feature = "bench-cell")),
+    not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
     allow(
         dead_code,
-        reason = "used by in-kernel tests and benchmarks; grants use it next"
+        reason = "used by the control kernel, in-kernel tests and benchmarks"
     )
 )]
 pub fn volume_result() -> Option<Result<Option<u32>, VolumeError>> {
     STORE.with(|s| s.result.take())
 }
 
-/// Drops the request under way, if any, with all it holds: also what a host
-/// that goes does.
+/// Drops the request under way, if any, with all it holds and what
+/// [`volume_result`] was to say: also what a host that goes does.
 pub fn abandon_volume_request() {
     let work = STORE.with(|s| {
-        (s.answer, s.unsent, s.receiver) = (None, None, None);
+        (s.answer, s.unsent, s.receiver, s.result) = (None, None, None, None);
         s.work.take()
     });
     drop(work);
@@ -928,6 +1168,7 @@ impl Host {
             let to = STORE.with(|s| s.receiver.take());
             let over = over.and_then(|()| to.map(|to| self.grant_attached(&to)).transpose());
             STORE.with(|s| s.result = Some(over));
+            NEWS.store(true, Ordering::Relaxed);
             news = true;
         }
         #[cfg(feature = "ktest")]
@@ -942,6 +1183,7 @@ impl Host {
             a.answered = false;
             Some((a.number, a.view))
         }) {
+            NEWS.store(true, Ordering::Relaxed);
             tell_failed(number);
             if let Some(v) = view {
                 news |= self.wake_holders(v);

@@ -214,6 +214,7 @@ pub fn measure(
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };
@@ -309,6 +310,7 @@ fn icount(
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };
@@ -595,6 +597,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };

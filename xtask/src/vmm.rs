@@ -388,6 +388,8 @@ pub struct RunOptions {
     /// `rhizo`, with its fake engine (`rhizo up --accelerator fake`): the
     /// file with the key of their link.
     pub broker: Option<&'static Path>,
+    /// The file of a control kernel's store, its disk (`rhizo up --store`).
+    pub store: Option<&'static Path>,
     /// A virtio socket device, for a control kernel's frames.
     pub vsock: Option<Vsock>,
     /// Cells without a memory limit leave memory free (`leave-free`), as

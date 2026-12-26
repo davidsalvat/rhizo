@@ -143,14 +143,20 @@ use views::*;
 pub use volumes::Binds;
 #[cfg(not(any(feature = "ktest", feature = "control", feature = "bench-cell")))]
 use volumes::Binds;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use volumes::VolumeBind;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
-#[cfg(feature = "ktest")]
+#[cfg(feature = "control")]
 pub use volumes::{
-    VolumeBind, detach_volume, hold_volume_sends, volume_asked, volume_number, volumes_served,
+    Commits, commits_durable, is_volume, record_durable, volume_attached, volume_news, volumes_made,
 };
+#[cfg(any(feature = "ktest", feature = "bench-cell", feature = "control"))]
+pub use volumes::{VolumeError, volume_result};
+#[cfg(feature = "ktest")]
+pub use volumes::{detach_volume, hold_volume_sends, volume_asked, volume_number, volumes_served};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
-pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
+pub use volumes::{volume_commits, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of

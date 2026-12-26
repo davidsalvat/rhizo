@@ -618,6 +618,33 @@ after a save (D8). Encoded for the version before, each is refused, and
 none is read there. An attach that reads a large log answers
 when done, cells running meanwhile, as a `load` does.
 
+**As built (task 4.2).**
+
+- A request that needs the disk waits aside, while cells run and other
+  requests are answered; those that wait take their turns, one step of the
+  store at a time, at most 32 of them. A new connection of the host drops
+  them with what they had done.
+- `run`, a grant and a load first attach every volume they name, and are
+  then executed whole. Whatever comes of them, a volume no cell holds is
+  detached.
+- A loaded cell takes its volumes as it is resumed, as it takes its other
+  bindings: its `resume` waits for the attach, and names the volumes that
+  changed. A bundle runs from its load, whose reply names them. If the cell
+  does not get its place in the tree, it is suspended without them.
+- An `fsync` after an attach commits once more though nothing changed (D4),
+  so a volume may be named as changed for that alone.
+- A save waits for the commit that holds what the volumes of its cells hold
+  as it is asked. The record of a template is made as it is saved: it never
+  names a commit later than the last durable one, as what the template has
+  open is older. A volume whose disk failed refuses the save, until its
+  grant is revoked. A grant revoked while the cell was suspended is not
+  waited for: a file that then names a commit the disk lost is refused as it
+  is bound.
+- `shutdown` stops the cells, then waits for every volume: for a disk that
+  never answers, until it counts as failed.
+- A scoped client gets none of it, nor may it resume a loaded cell that is
+  to get volumes. It may save, which waits as above.
+
 ## D10. Cost
 
 - **Without a volume**: `Node::Stored` exists only in volumes, which are

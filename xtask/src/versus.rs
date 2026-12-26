@@ -200,6 +200,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };

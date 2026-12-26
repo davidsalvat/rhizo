@@ -34,12 +34,14 @@ mod grants;
 mod publish;
 mod signals;
 mod tree;
+mod volumes;
 
 use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
 use crate::cell::{self, Captured, Ending, Host, Resume, now_ns};
 use crate::memory;
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -160,6 +162,8 @@ struct Pending {
     skip: u32,
     bind: Vec<rhizo_control::Bind>,
     bind_accel: Vec<rhizo_control::AccelGrant>,
+    /// The volumes bound to the labels recorded (`load --bind-volume`).
+    bind_volume: Vec<rhizo_control::VolumeBind>,
 }
 
 struct Server {
@@ -183,6 +187,8 @@ struct Server {
     /// The vsock connection frames go over, by its number (else the
     /// serial line).
     vsock: Option<u32>,
+    /// The requests that wait for the store's disk, in their order.
+    stored: VecDeque<volumes::Waiting>,
     /// The accelerators the host registered (version 6).
     accels: Vec<accel::Device>,
     /// The size and CRC-32C of the file the request in progress fetched,
@@ -226,6 +232,14 @@ struct Moving {
     stream: cell::Stream,
     /// A save's reply and what its cut records; else the load's request.
     then: Result<(Body, Cut), Request>,
+}
+
+impl Moving {
+    /// The volumes attached for the cells it loads.
+    fn names(&self, server: &Server) -> Vec<Vec<u8>> {
+        let load = self.then.as_ref().err();
+        load.map_or(Vec::new(), |request| server.names(request))
+    }
 }
 
 /// What the record of a cut save names.
@@ -314,6 +328,7 @@ pub fn serve() {
         decoder: Decoder::new(),
         items: Vec::new(),
         vsock: None,
+        stored: VecDeque::new(),
         accels: Vec::new(),
         fetched: None,
         scope: None,
@@ -358,7 +373,7 @@ pub fn serve() {
         }
         server.reap();
         server.expire();
-        let transfer = server.part();
+        let transfer = server.part() | server.go_on();
         if moves {
             moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
             server.pace.moved(moved);
@@ -400,9 +415,10 @@ pub fn serve() {
             ahead,
             pace,
             asks,
+            stored,
             ..
         } = &mut server;
-        let on = *vsock;
+        let (on, stores) = (*vsock, !stored.is_empty());
         host.look_every(Some(every));
         host.run_paced(pace, asks, |h, moves, asks| {
             let waits = cell::frame_waits(decoder, items, &mut |take| link::read(on, take), moves);
@@ -420,6 +436,7 @@ pub fn serve() {
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
                 || (transfer && (asks.is_due() || !h.wants_cpu()))
+                || (stores && cell::volume_news(false))
         });
     }
 }
@@ -435,9 +452,12 @@ impl Server {
             self.vsock = vsock;
             self.decoder = Decoder::new();
             self.inbound.cut_all(&mut self.host);
+            self.forget_stored();
             // Their replies would be lost with the connection that asked.
             self.waiting.clear();
             if let Some(m) = self.moving.take() {
+                let names = m.names(self);
+                self.release_all(&names);
                 cut(m, String::from("its connection ended"));
             }
             if vsock.is_some() {
@@ -482,17 +502,27 @@ impl Server {
         self.start(id, request, t0)
     }
 
-    /// [`respond`](Self::respond) past the queue: request `id` asked at
-    /// cycle `t0`, a transfer opened if it is one.
+    /// [`respond`](Self::respond) past the transfers' queue: request `id`,
+    /// which came at cycle `t0`, begins unless it waits for the store.
     fn start(&mut self, id: u32, request: Result<Request, Error>, t0: u64) -> bool {
+        let request = match request {
+            Ok(request) => match self.take(id, request, t0) {
+                Some(request) => request,
+                None => return false,
+            },
+            Err(error) => Err((error, String::new())),
+        };
+        self.begin(id, request, t0)
+    }
+
+    /// Request `id`, which came at cycle `t0`, with all it needs of the
+    /// store: a transfer opened if it is one.
+    fn begin(&mut self, id: u32, request: Result<Request, (Error, String)>, t0: u64) -> bool {
         let shutdown = request == Ok(Request::Shutdown);
-        let since = now_ns();
         // A load is asked again once its bytes came.
         let again = request.as_ref().ok().filter(|r| is_load(r)).cloned();
-        let outcome = match request {
-            Ok(request) => self.execute(id, request),
-            Err(error) => refuse(error),
-        };
+        let names = request.as_ref().map_or(Vec::new(), |r| self.names(r));
+        let outcome = request.and_then(|request| self.execute(id, request));
         let ns = timer::cycles_to_ns(Counter.cycles() - t0).unwrap_or(0);
         if let Some((stream, cut)) = self.opened.take() {
             let then = match (outcome, cut, again) {
@@ -501,18 +531,20 @@ impl Server {
                 (outcome, ..) => {
                     // Not reached: a request that opens a transfer ends there.
                     stream.cut();
+                    self.release_all(&names);
                     reply(id, ns, outcome);
                     return shutdown;
                 }
             };
             self.moving = Some(Moving {
                 id,
-                since,
+                since: now_ns().saturating_sub(ns),
                 stream,
                 then,
             });
             return shutdown;
         }
+        self.release_all(&names);
         reply(id, ns, outcome);
         shutdown
     }
@@ -554,6 +586,7 @@ impl Server {
     /// (`end`): a load is asked again with its bytes, its authority and
     /// its placement checked anew; nothing is kept if it is refused.
     fn ended(&mut self, m: Moving, end: Result<(), cell::Transfer>) {
+        let names = m.names(self);
         let Moving {
             id,
             since,
@@ -574,6 +607,7 @@ impl Server {
             }
             (Err(_), Err(e)) => Err(transfer(e)),
         };
+        self.release_all(&names);
         reply(id, now_ns() - since, outcome);
     }
 
@@ -757,10 +791,6 @@ impl Server {
             }
             None => {}
         }
-        // Task 4.2 of `add-volumes` serves them.
-        if request.names_volumes() {
-            return refuse(Error::UnknownKind);
-        }
         match request {
             Request::Run(run) => self.run(id, run),
             Request::List => self.list(None, None),
@@ -939,11 +969,15 @@ impl Server {
             }
             Request::Connect { cell, port } => self.connect(id, cell, port),
             Request::Bytes { .. } => refuse(Error::Invalid), // taken by `handle`
-            Request::Volumes | Request::VolumeCreate { .. } | Request::VolumeRemove(_) => {
-                refuse(Error::UnknownKind)
-            }
+            Request::Volumes => Ok(volumes::made()),
+            // Done by now (`volumes::Server::ready`).
+            Request::VolumeCreate { .. } | Request::VolumeRemove(_) => Ok(Body::None),
             Request::Stats => Ok(Body::Stats(self.stats())),
-            Request::Shutdown => Ok(Body::None),
+            Request::Shutdown => {
+                // No cell runs again: what they wrote stays.
+                self.host.commit_all();
+                Ok(Body::None)
+            }
             Request::Input { cell, data } => self.input(cell, Some(&data)),
             Request::CloseInput(cell) => self.input(cell, None),
             Request::Freeze(target) => {
@@ -992,11 +1026,19 @@ impl Server {
                 placement,
                 bind,
                 bind_accel,
-                bind_volume: _,
+                bind_volume,
             } => {
                 // A bundle is loaded from here, past `load`'s frame: a
                 // debug build's stack holds the deeper path of its members.
                 self.accel_bindable(template, &bind_accel)?;
+                if template && !bind_volume.is_empty() {
+                    return Err((
+                        Error::Invalid,
+                        String::from(
+                            "a template takes no volume: grant its copies theirs once they run",
+                        ),
+                    ));
+                }
                 let Some(bytes) = self.fetch(size, template, host, &placement, &bind)? else {
                     return Ok(Body::Bytes(0)); // replied to at the end
                 };
@@ -1007,8 +1049,12 @@ impl Server {
                             || !placement.is_root()
                             || !bind.is_empty()
                             || !bind_accel.is_empty(),
+                        &bind_volume,
                     ),
-                    false => self.load(bytes, template, placement, (bind, bind_accel)),
+                    false => {
+                        let binds = (bind, bind_accel, bind_volume);
+                        self.load(bytes, template, placement, binds)
+                    }
                 }
             }
             Request::Grant {
@@ -1149,6 +1195,9 @@ impl Server {
         // The accelerator handles its sessions take, while its device is
         // there.
         let binds = self.accel_binds(target)?;
+        // And the volumes, attached by now.
+        let pending = self.at(target).and_then(|e| e.pending.as_ref());
+        let volumes = volumes::host_binds(pending.map_or(&[], |p| &p.bind_volume));
         let entry = self.entry(target)?;
         let snapshot = match core::mem::replace(&mut entry.place, Place::Ended(State::Killed)) {
             Place::Suspended(snapshot) => snapshot,
@@ -1171,9 +1220,10 @@ impl Server {
             .map(|_| snapshot.handles());
         let mut bound = cell::Binds {
             accels: &binds,
+            volumes: &volumes,
             ..cell::Binds::default()
         };
-        let resumed = match binds.is_empty() {
+        let resumed = match binds.is_empty() && volumes.is_empty() {
             true => self.host.resume(snapshot, Resume::Lazy, true, false),
             false => self
                 .host
@@ -1183,7 +1233,8 @@ impl Server {
             Ok(cell) => cell,
             Err(snapshot) => {
                 self.entry(target)?.place = Place::Suspended(snapshot);
-                return Err((Error::NoMemory, String::from("the cell does not fit")));
+                let full = || (Error::NoMemory, String::from("the cell does not fit"));
+                return Err(volumes::refused_volume(&bound).unwrap_or_else(full));
             }
         };
         self.inbound.resumed(self.kernel_of(target), cell);
@@ -1211,13 +1262,23 @@ impl Server {
         }
         let recorded = recorded.unwrap_or_default();
         if let Err((error, why)) = self.bind(target, cell, &recorded, &pending.bind) {
+            self.unbind_volumes(cell);
             let left = self.suspend_again(target, cell)?;
             return Err((
                 error,
                 format!("{why}; the cell is {left}, holding no handle"),
             ));
         }
-        Ok(Body::None)
+        if !volumes.is_empty() {
+            self.audit_volumes(&[cell], " (bound at load)");
+        }
+        Ok(match bound.newer.is_empty() {
+            true => Body::None,
+            false => Body::Newer {
+                cells: Vec::from([target]),
+                volumes: bound.newer,
+            },
+        })
     }
 
     /// Suspends host cell `target`, kernel cell `cell`, again after its
@@ -1243,6 +1304,7 @@ impl Server {
         cell: u32,
         pending: Pending,
     ) -> Result<&'static str, (Error, String)> {
+        self.unbind_volumes(cell);
         let left = self.suspend_again(target, cell)?;
         let suspended = matches!(self.entry(target)?.place, Place::Suspended(_));
         if pending.placement.is_none() {
@@ -1255,6 +1317,7 @@ impl Server {
         self.entry(target)?.pending = Some(Pending {
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
             ..pending
         });
         Ok("suspended again, without its bindings")
@@ -1359,7 +1422,10 @@ impl Server {
                 }
             }
             &mut Place::Template(template) => {
-                let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
+                let mut snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
+                if !cell::record_durable(&mut snapshot) {
+                    return Err(full());
+                }
                 match views {
                     true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
                     false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
@@ -1561,7 +1627,11 @@ impl Server {
         bytes: Vec<u8>,
         template: bool,
         placement: Placement,
-        (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
+        (bind, bind_accel, bind_volume): (
+            Vec<rhizo_control::Bind>,
+            Vec<rhizo_control::AccelGrant>,
+            Vec<rhizo_control::VolumeBind>,
+        ),
     ) -> Outcome {
         // A delta file loads against its base module (design D4 of
         // `add-cell-modules`).
@@ -1579,10 +1649,12 @@ impl Server {
             cell::to_place(&mut snapshot);
         }
         let source = snapshot.tree().pid;
-        if !bind.is_empty() || !bind_accel.is_empty() {
+        let binds = !bind.is_empty() || !bind_accel.is_empty() || !bind_volume.is_empty();
+        if binds {
             let handles = snapshot.handles();
             grants::recorded(&handles, &bind)?;
             accel::recorded(&handles, &bind_accel)?;
+            volumes::recorded(&handles, &bind_volume)?;
         }
         let (place, cell, pending) = if template {
             let t = self
@@ -1603,12 +1675,13 @@ impl Server {
             }
             (Place::Template(t), t, None)
         } else {
-            let more = !placement.is_root() || !bind.is_empty() || !bind_accel.is_empty();
+            let more = !placement.is_root() || binds;
             let pending = more.then(|| Pending {
                 placement: (!placement.is_root()).then_some(placement),
                 skip: source,
                 bind,
                 bind_accel,
+                bind_volume,
             });
             (Place::Suspended(snapshot), 0, pending)
         };
@@ -1697,7 +1770,12 @@ impl Server {
     /// the next identifiers, its root a root (design D13 of
     /// `add-cell-hierarchy`). Refused if the load asked for more (`more`:
     /// a template, a placement or bindings).
-    fn load_tree(&mut self, bytes: &[u8], more: bool) -> Outcome {
+    fn load_tree(
+        &mut self,
+        bytes: &[u8],
+        more: bool,
+        bind_volume: &[rhizo_control::VolumeBind],
+    ) -> Outcome {
         if more {
             return Err((
                 Error::Invalid,
@@ -1707,32 +1785,48 @@ impl Server {
                 ),
             ));
         }
-        let cells = self
-            .host
-            .load_bundle(bytes, &mut cell::Binds::default())
-            .map_err(|e| {
-                let why = match e {
-                    BundleError::Bundle(FormatError::NoMemory) => {
-                        return refused(FormatError::NoMemory);
-                    }
-                    BundleError::Bundle(FormatError::BadTree) => String::from(
-                        "its tree is malformed, or a member does not fit under its parent",
-                    ),
-                    BundleError::Bundle(FormatError::Version(v)) => format!(
-                        "bundle format version {v}; this kernel reads version {}",
-                        rhizo_snapshot::bundle::VERSION
-                    ),
-                    BundleError::Bundle(e) => describe(e),
-                    BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
-                };
-                (Error::BadSnapshot, why)
-            })?;
+        let volumes = volumes::host_binds(bind_volume);
+        let mut bound = cell::Binds {
+            volumes: &volumes,
+            ..cell::Binds::default()
+        };
+        let loaded = self.host.load_bundle(bytes, &mut bound);
+        if let Some(refused) = volumes::refused_volume(&bound) {
+            return Err(refused);
+        }
+        let newer = bound.newer;
+        let cells = loaded.map_err(|e| {
+            let why = match e {
+                BundleError::Bundle(FormatError::NoMemory) => {
+                    return refused(FormatError::NoMemory);
+                }
+                BundleError::Bundle(FormatError::BadTree) => {
+                    String::from("its tree is malformed, or a member does not fit under its parent")
+                }
+                BundleError::Bundle(FormatError::Version(v)) => format!(
+                    "bundle format version {v}; this kernel reads version {}",
+                    rhizo_snapshot::bundle::VERSION
+                ),
+                BundleError::Bundle(e) => describe(e),
+                BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
+            };
+            (Error::BadSnapshot, why)
+        })?;
+        if !volumes.is_empty() {
+            self.audit_volumes(&cells, " (bound at load)");
+        }
         let top = self.next;
         let ids = cells
             .into_iter()
             .map(|c| self.add(b"loaded".to_vec(), c, Some(top)))
             .collect();
-        Ok(Body::Cells(ids))
+        Ok(match newer.is_empty() {
+            true => Body::Cells(ids),
+            false => Body::Newer {
+                cells: ids,
+                volumes: newer,
+            },
+        })
     }
 
     /// Writes into a cell's standard input, or closes it (design D1 of
@@ -1825,6 +1919,17 @@ impl Server {
             self.reap();
             return Err(refused);
         }
+        for v in &run.volumes {
+            let given = match v.write {
+                true => rhizo_control::rights::VOLUME,
+                false => rhizo_control::rights::READ,
+            };
+            if let Err(refused) = self.give_volume(cell, (&v.name, &v.at), given, &v.name) {
+                self.host.kill(cell);
+                self.reap();
+                return Err(refused);
+            }
+        }
         // Its module policy and kernel endpoint before it first runs
         // (`run --modules`, task 2.2 of `add-cell-modules`).
         if let Some(policy) = &run.modules
@@ -1860,6 +1965,9 @@ impl Server {
         }
         let root = self.domain_of(cell);
         let host_id = self.add(run.image, cell, root);
+        if !run.volumes.is_empty() {
+            self.audit_volumes(&[cell], " (as it is run)");
+        }
         if run.watch {
             self.entry(host_id)?.watchers.push(id);
         }
@@ -2322,6 +2430,20 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
                 true => format!("{limits:?}"),
                 false => format!("{limits:?} {budgets:?}"),
             },
+        )),
+        Request::VolumeCreate { name, shape } => Some((
+            Kind::Volume,
+            format!(
+                "volume `{}` made: {} blocks, {} files, a cache of {} blocks",
+                String::from_utf8_lossy(name),
+                shape.blocks,
+                shape.files,
+                shape.cache
+            ),
+        )),
+        Request::VolumeRemove(name) => Some((
+            Kind::Volume,
+            format!("volume `{}` removed", String::from_utf8_lossy(name)),
         )),
         // Design D4a: every module loaded and unloaded.
         Request::LoadModule {

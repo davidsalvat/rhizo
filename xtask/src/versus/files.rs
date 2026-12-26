@@ -415,6 +415,7 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>) -> Result<(u32, (Instant, Instant
             placement: Placement::root(),
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
         },
     )?;
     let sent = sent.join().map_err(|_| "the transfer panicked")??;

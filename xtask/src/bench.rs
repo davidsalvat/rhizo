@@ -830,6 +830,7 @@ fn measure_cells(
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };
@@ -1537,6 +1538,7 @@ fn measure_runtime(
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };
@@ -2162,6 +2164,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };
