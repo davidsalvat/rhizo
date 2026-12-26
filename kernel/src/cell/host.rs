@@ -652,7 +652,7 @@ impl Host {
     )]
     pub fn spawn_file(
         &mut self,
-        files: Fs,
+        mut files: Fs,
         path: &[u8],
         argv: &[&[u8]],
         envp: &[&[u8]],
@@ -678,6 +678,7 @@ impl Host {
             envp,
             random,
         )?;
+        files.set_program(path);
         let mut live = self.new_live(cell, capture, echo, files, used.used());
         if !self.enter_root(&mut live.cell) {
             self.discard(&live);
