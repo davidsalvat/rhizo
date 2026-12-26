@@ -232,6 +232,14 @@ impl Host {
         self.unwatched = true;
     }
 
+    /// In-kernel tests, from the stop condition: whether every other CPU
+    /// found nothing to run and waits, or is about to.
+    #[cfg(feature = "ktest")]
+    pub fn others_idle(&self) -> bool {
+        let others = (1 << crate::smp::count()) - 2;
+        self.others && self.shared.with(|s| s.idle & others == others)
+    }
+
     /// [`wait`], for [`WATCH_NS`] at most unless
     /// [`wait_unwatched`](Self::wait_unwatched). A run that a lost wake-up
     /// would have stopped goes on, so it is counted ([`UNANNOUNCED`]): the

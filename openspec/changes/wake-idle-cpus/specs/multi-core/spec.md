@@ -1,9 +1,9 @@
 ## ADDED Requirements
 
-### Requirement: Runnable cells reach idle CPUs
-During a host run, a CPU that takes a cell and leaves another runnable that
-an idle CPU may run SHALL wake one idle CPU for it. It SHALL NOT wake more
-than one, as the CPU it wakes does the same when it takes a cell.
+### Requirement: Cells due together reach idle CPUs
+During a host run without exclusive CPU sets, a CPU that takes a cell after
+its look at the sleeping cells made several runnable SHALL wake one idle CPU,
+while there are any, for each of them beyond the first.
 
 #### Scenario: Cells due together
 - **WHEN** three cells sleep until the same moment on 4 vCPUs that idle, and each then runs for 8 ms

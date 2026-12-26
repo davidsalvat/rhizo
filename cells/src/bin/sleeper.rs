@@ -5,9 +5,9 @@
 //! `epoll`, it prints `ready`, waits that long on an empty `epoll`
 //! instance, as libuv waits for its next timer, and prints `timed out`
 //! (`a_wait_on_descriptors_keeps_no_time`). With `together`, 20 times: it
-//! sleeps until the clock's next multiple of 50 ms, keeps its
-//! CPU for the milliseconds given and prints `.`, or `L` when it started
-//! later than one that started on time stopped (`cells_due_together_run_together`).
+//! sleeps until the clock's next multiple of 50 ms, prints how much later it
+//! started in nanoseconds (8 bytes) and keeps its CPU for the milliseconds
+//! given (`cells_due_together_run_together`, `sched.due_together_us`).
 #![no_std]
 #![no_main]
 
@@ -49,8 +49,8 @@ fn main() -> i32 {
             let due = (now_ns() / EVERY + 1) * EVERY;
             sleep_until(due);
             let start = now_ns();
+            print(&(start - due).to_le_bytes());
             while now_ns() - start < ns {}
-            print(if start - due < ns { b"." } else { b"L" });
         }
         return 0;
     }

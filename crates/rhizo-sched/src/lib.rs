@@ -874,6 +874,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
     }
 
+    /// How many times an entry joined a queue: between two reads, how many
+    /// did.
+    pub fn arrivals(&self) -> u64 {
+        self.arrivals
+    }
+
     /// Number of runnable entries, in every queue.
     pub fn runnable(&self) -> usize {
         self.queues.iter().map(VecDeque::len).sum()
