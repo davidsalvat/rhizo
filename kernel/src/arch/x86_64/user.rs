@@ -33,6 +33,9 @@ pub const CELL_ROOT_HAS_KERNEL_HALF: bool = true;
 /// Whether a TLB flush reaches every CPU: no, `INVLPG` and CR3 loads act
 /// on this CPU only.
 pub const TLB_FLUSH_IS_BROADCAST: bool = false;
+/// Tags there can be, the kernel's 0 among them.
+#[cfg(feature = "ktest")]
+pub const TAGS: usize = 4096;
 
 unsafe extern "C" {
     fn rhizo_enter_cell(regs: *mut Registers, sysret: u64) -> u64;

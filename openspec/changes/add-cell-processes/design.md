@@ -157,8 +157,9 @@ where one look may take 5 ms.
 **In steps.** The load gives the CPU back as other long calls do
 (`bound-long-calls` D1): after each piece of at most 512 pages it looks whether
 the host wants the cell or its slice is over, and if so returns
-`Outcome::Yield` and goes on at its next turn. The space being built, the
-strings and the place reached are kept in the cell's `Abi`, in no snapshot. A
+`Outcome::Yield` and goes on at its next turn. The space being built, with the
+strings in it, and the place reached are kept in the cell's `Abi`, in no
+snapshot. A
 suspended cell drops them, and once resumed makes the call again from its start;
 so does a copy, while its source goes on. The old program is whole, so nothing
 is lost but time.
@@ -172,11 +173,17 @@ own CPU time, and a CPU limit counts it.
 
 **The old program stays runnable until the new one is whole.**
 
-1. Copy the strings (`E2BIG` past 2 MiB in all). Take the file's record as it
-   is now: a write to the file meanwhile makes blocks of its own, so the load
-   never sees half of it.
-2. Read `#!` as Linux does: the interpreter, at most one argument, one level
-   (deeper: `ENOEXEC`).
+1. Take the file's record as it is now: a write to the file meanwhile makes
+   blocks of its own, so the load never sees half of it. Read `#!` as Linux
+   does: the interpreter, at most one argument, one level (deeper: `ENOEXEC`).
+2. Copy the strings straight into the new space's stack (`E2BIG` past 2 MiB in
+   all, pointers included, or 128 KiB in one string, as on Linux). They take no kernel memory of their
+   own, and giving the new space up gives them back. Each is measured and copied
+   once: the copy is as long as was measured and gets its end from the kernel,
+   so one that changes in between, in memory another cell shares, cannot pass
+   the limit nor lack its end; one that got a zero inside is `EFAULT`, as it
+   would be two arguments. A page that is not there yet is brought in or is
+   `EFAULT`; nothing here waits.
 3. Build the new space: segments, interpreter, stack. Everything that can fail
    is done here, and every failure returns its errno (`ENOENT`, `EACCES` for
    what is no regular file, `ENOEXEC`, `ENOMEM`, `E2BIG`) with the partial space
@@ -240,6 +247,17 @@ the CPU profile, the copy generation, and `exposed`, the mark of a cell that may
 hold a secret. `execve` changes the fields of the cell it runs in. It never puts a
 fresh `Cell` in its place, which would clear that mark. A `vfork` parent is let
 go at step 4.
+
+**A load that does not end.** A cell that ends or is killed, and one that is
+suspended, gives the unfinished space back through its own meter, before its
+`Abi` goes.
+
+**The files a load holds.** A record keeps its blocks alive after the file is
+removed or rewritten. With one thread nobody but the host can do that meanwhile,
+and the cell's table counts them. In a crew another process can, and a crew could
+so keep more than its limit. There the load counts the blocks of its files itself,
+from its start to its end, like a copy of them: a crew near its limit gets
+`ENOMEM`. Blocks of files the host published are counted to nobody, as always.
 
 **Memory.** Until step 5 the old and the new program are both charged, so a
 cell near its limit gets `ENOMEM` where Linux would pass. Pages of files the
@@ -726,3 +744,12 @@ packed tree (the differential check):
 12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
     a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for
     processes; Ctrl-C goes to the attached cell's group.
+
+## Open questions
+
+- **Should an append hold off other appends to the same file until it ends?** A
+  `write` of more than 64 KiB can give up its CPU between two pieces, and only the
+  threads of its own cell wait for its end (`bound-long-calls` D4). Two
+  processes are two cells, so long records that they append to one log could mix,
+  where Linux keeps each `write` whole. To be answered before the processes of a
+  crew share files (D5).

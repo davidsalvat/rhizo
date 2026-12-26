@@ -1169,6 +1169,9 @@ impl Tables {
 
     /// The absolute path of directory `ino` (`/` for the root).
     pub(crate) fn path_of(&self, ino: Ino) -> Vec<u8> {
+        if ino == dev::DEV {
+            return b"/dev".to_vec();
+        }
         let mut parts = Vec::new();
         let mut at = ino;
         while at != ROOT {
@@ -1218,7 +1221,7 @@ impl Tables {
         if !matches!(self.inode(root).node, Node::Dir { .. }) {
             return Err(Error::NotDir);
         }
-        if self.holds_rhizo(root) {
+        if self.holds_rhizo(root) || root == dev::DEV {
             return Err(Error::Busy);
         }
         // Breadth first, each record numbered by its place in the queue.
@@ -1267,9 +1270,12 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
-        let Some(&ino) = entries.get(name) else {
+        let Some(ino) = self.named(dir, entries, name) else {
             return Ok((dir, name, None));
         };
+        if ino == dev::DEV {
+            return Err(Error::ReadOnly);
+        }
         match &self.inode(ino).node {
             Node::Dir { entries, .. } if entries.is_empty() && !self.mount_root(ino) => {
                 Ok((dir, name, Some(ino)))
@@ -1382,7 +1388,7 @@ impl Tables {
         if self.snapshot_of(root).is_some() {
             return Err(Error::ReadOnly);
         }
-        if root == ROOT || self.holds_rhizo(root) {
+        if root == ROOT || self.holds_rhizo(root) || root == dev::DEV {
             return Err(Error::Busy);
         }
         // The subtree breadth first: its place is its number in the volume.
@@ -1399,7 +1405,9 @@ impl Tables {
                     }
                 }
                 Node::File(_) => {}
-                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => return Err(Error::Invalid),
+                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
+                    return Err(Error::Invalid);
+                }
             }
             next += 1;
         }
@@ -1463,7 +1471,7 @@ impl Tables {
                 follow.push((Some(d), tree.new_fd(held, 0, false)?));
             }
         }
-        if let Some(n) = number[self.cwd as usize] {
+        if let Some(n) = number.get(self.cwd as usize).copied().flatten() {
             let held = tree.new_desc(Target::Inode(n), 0);
             follow.push((None, tree.new_fd(held, 0, false)?));
         }
@@ -1853,7 +1861,7 @@ impl Tables {
                     self.used -= held;
                     self.holes -= holes;
                 }
-                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {}
+                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {}
             }
             if ino != root {
                 self.inodes[ino as usize] = None;

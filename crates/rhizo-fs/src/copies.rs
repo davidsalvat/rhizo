@@ -19,7 +19,15 @@ pub struct Fs {
     /// to hold them: the tables take them once its own. All in a word,
     /// moved together with the pointer beside it, as every cell holds one.
     shared: Cell<u64>,
+    /// The program's file while the tables may be shared, as [`LIMITS`]:
+    /// a cell started from files many share copies none of them. [`ROOT`]:
+    /// none waits, and [`NO_PROGRAM`]: the cell has none, whatever the one
+    /// it is a copy of has.
+    pub(crate) program: Ino,
 }
+
+/// See [`Fs::program`].
+pub(crate) const NO_PROGRAM: Ino = Ino::MAX;
 
 /// Its tables are its own.
 const OWN: u64 = 0;
@@ -60,6 +68,7 @@ impl Clone for Fs {
         Self {
             tables: self.tables.clone(),
             shared: Cell::new(self.shared.get() | COPY),
+            program: self.program,
         }
     }
 }
@@ -74,6 +83,7 @@ impl Fs {
         Self {
             tables: tables.clone(),
             shared: Cell::new(COPY),
+            program: ROOT,
         }
     }
 
@@ -81,6 +91,7 @@ impl Fs {
         Self {
             tables: Arc::new(tables),
             shared: Cell::new(OWN),
+            program: ROOT,
         }
     }
 
@@ -192,6 +203,12 @@ impl Fs {
         t.room = 0;
         if let Some((files, sockets)) = waiting(was) {
             t.set_limits(files, sockets);
+        }
+        if self.program != ROOT {
+            // One its source held, with no name any more, stays counted for
+            // this cell until it ends.
+            t.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
+            self.program = ROOT;
         }
     }
 }
