@@ -24,4 +24,5 @@ jobs:
       - name: Run
         run: |
           cargo xtask --arch ${{ matrix.arch }} test --only ${{ matrix.what }} > log.txt 2>&1 || true
-          grep -a "START\|^FAILED\|PANIC\|^error\|  actual" log.txt | sed "s/^/ZZ /"
+          grep -a "START\|^FAILED\|PANIC\|^error\|  actual" log.txt | sed "s/^/ZZ /" || true
+          tail -n 25 log.txt | sed "s/^/ZT /"
