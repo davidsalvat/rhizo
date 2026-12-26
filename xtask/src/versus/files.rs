@@ -283,9 +283,11 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
     let t0 = Instant::now();
     let (bytes, _, _) = save(vm, vmm, agent, None)?;
     add(samples, "file_save_busy_us", "us", micros(t0));
+    report::text(&format!("ab: save {:.0} us", micros(t0)));
     let t0 = Instant::now();
     let (copy, _) = load(vm, vmm, bytes)?;
     add(samples, "file_load_busy_us", "us", micros(t0));
+    report::text(&format!("ab: load {:.0} us", micros(t0)));
     let mut out = Vec::new();
     loop {
         match vm.next(STEP).map(|e| match e {
@@ -294,8 +296,14 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
         }) {
             Some(Some(Message::Output { cell, data })) if cell == spinner => out.extend(data),
             Some(Some(Message::Ended { cell, .. })) if cell == spinner => break,
-            Some(_) => {}
-            None => return Err("the spinner did not end".into()),
+            Some(e) => report::text(&format!("ab: beside: {e:?}")),
+            None => {
+                let list = done(vm, &Request::List);
+                return Err(format!(
+                    "the spinner {spinner} did not end: {out:?} {list:?}\n{:?}",
+                    vm.console
+                ));
+            }
         }
     }
     let text = String::from_utf8_lossy(&out);
@@ -472,6 +480,7 @@ pub fn ab(
         .chain(kernels.into_iter().enumerate())
         .chain(kernels.into_iter().enumerate())
     {
+        report::text(&format!("ab: 2 CPUs, kernel {i}"));
         let mut vm = Vm::start(
             vmm,
             kernel,
