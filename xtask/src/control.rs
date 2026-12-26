@@ -1335,6 +1335,7 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>, template: bool) -> Result<(u32, D
             placement: Placement::root(),
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
         },
     )?
     else {
@@ -2167,7 +2168,62 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     if !matches!(&found[..], [r] if r.contains(&format!("crc {}, ", crc_of(&bytes)))) {
         return Err(format!("the save of a template: {found:?}"));
     }
-    Ok(())
+    volumes_are_the_hosts(vm, cell, scoped)
+}
+
+/// Spec `control-plane`, "Giving a cell a volume": a scoped client lists,
+/// makes, removes and gives none, and each refusal is audited.
+fn volumes_are_the_hosts(
+    vm: &mut Vm,
+    cell: u32,
+    scoped: impl Fn(bool, Request) -> Request,
+) -> Result {
+    use rhizo_control::audit::Kind;
+    vm.audit.clear();
+    let requests = [
+        Request::Volumes,
+        Request::VolumeCreate {
+            name: b"data".to_vec(),
+            shape: rhizo_control::VolumeShape::default(),
+        },
+        Request::VolumeRemove(b"data".to_vec()),
+        Request::Grant {
+            to: cell,
+            object: rhizo_control::Grantable::Volume {
+                name: b"data".to_vec(),
+                at: b"/data".to_vec(),
+            },
+            rights: rhizo_control::rights::READ,
+            label: b"data".to_vec(),
+        },
+    ];
+    let asked = requests.len() as u32;
+    for request in requests {
+        match vm.call(&scoped(true, request))? {
+            (
+                Message::Failed {
+                    error: rhizo_control::Error::Denied,
+                    ..
+                },
+                _,
+            ) => {}
+            (got, _) => return Err(format!("volumes for a scope: {got:?}")),
+        }
+    }
+    // Some may share a record, which comes once its second is over.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        done(vm, &Request::Stats)?;
+        let of = |r: &&rhizo_control::audit::Record| r.kind == Kind::Scope;
+        let found: u32 = vm.audit.iter().filter(of).map(|r| r.count).sum();
+        if found == asked {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{asked} refusals about volumes, {found} audited"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The host's end of a vsock connection, read here and only when asked: a
@@ -7117,6 +7173,7 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
             },
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
         };
         ask(stream, next, &request, Some(from.as_raw_fd()))
     };
@@ -7412,6 +7469,7 @@ fn scoped_promotions(
         placement: promoted.clone(),
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     };
     let run = Request::Run(Run {
         image: b"idle".to_vec(),
@@ -7520,6 +7578,7 @@ fn scoped_transfers(
         },
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     };
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let loaded = match call(stream, &load(size, 8 << 20), Some(file.as_raw_fd()))? {

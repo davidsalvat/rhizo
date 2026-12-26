@@ -1065,6 +1065,7 @@ fn send_bound_load(
         placement,
         bind,
         bind_accel,
+        bind_volume: Vec::new(),
     })?;
     sent.join().map_err(|_| "the transfer panicked")??;
     Ok(reply)
@@ -1304,11 +1305,14 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
         rhizo_control::Held::Cell(c) => (format!("cell {c}"), "cell"),
         rhizo_control::Held::Endpoint(e) => (format!("channel {} end {}", e >> 1, e & 1), "chan"),
         rhizo_control::Held::Accel(a) => (format!("accelerator {a}"), "accel"),
+        // It has no entry there: it is a directory of the cell.
+        rhizo_control::Held::Volume(v) => (format!("volume {v}"), ""),
     };
     let label = shown(&row.label);
-    let at = match label.is_empty() {
-        true => "(no label)".to_string(),
-        false => format!("/run/rhizo/{dir}/{label}"),
+    let at = match (label.is_empty(), dir) {
+        (true, _) => "(no label)".to_string(),
+        (_, "") => label,
+        _ => format!("/run/rhizo/{dir}/{label}"),
     };
     format!("{what} [{rights}] as {at}")
 }

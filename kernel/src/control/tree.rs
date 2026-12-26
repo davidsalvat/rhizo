@@ -741,6 +741,13 @@ impl Server {
         }
         match request {
             Request::List => return self.list(from, Some(top)).map(Some),
+            // Whichever cell it is for (design D9 of `add-volumes`).
+            _ if request.names_volumes() => {
+                return Err((
+                    Error::Denied,
+                    String::from("volumes are the host's to give"),
+                ));
+            }
             Request::Run(run) if !placed(self, &run.placement) => {
                 return out("the new cell's parent");
             }
@@ -902,7 +909,10 @@ impl Server {
             | Request::LoadModule { .. }
             | Request::Modules
             | Request::UnloadModule { .. }
-            | Request::ModuleRequests => {
+            | Request::ModuleRequests
+            | Request::Volumes
+            | Request::VolumeCreate { .. }
+            | Request::VolumeRemove(_) => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),
