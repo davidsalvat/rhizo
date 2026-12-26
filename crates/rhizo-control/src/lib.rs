@@ -231,6 +231,9 @@ pub enum Error {
     /// A diff save names an export id other than the cell's last tracked
     /// save (version 7, design D2 of `diff-save`).
     NotTracked,
+    /// The program that listens on a `connect`'s port has its queue full:
+    /// asked again, it may take the connection (version 15).
+    Full,
 }
 
 impl Error {
@@ -250,6 +253,7 @@ impl Error {
             Error::Denied => 12,
             Error::Invalid => 13,
             Error::NotTracked => 14,
+            Error::Full => 15,
         }
     }
 
@@ -269,6 +273,7 @@ impl Error {
             12 => Error::Denied,
             13 => Error::Invalid,
             14 => Error::NotTracked,
+            15 => Error::Full,
             _ => return None,
         })
     }
@@ -290,6 +295,7 @@ impl Error {
             Error::Denied => "not allowed",
             Error::Invalid => "invalid tree request",
             Error::NotTracked => "not the cell's last tracked save",
+            Error::Full => "too many wait to be accepted",
         }
     }
 }
@@ -330,6 +336,13 @@ pub enum Item {
     /// A frame that cannot be read, with its identifier when its header
     /// had one.
     Bad { id: u32, error: Error },
+}
+
+impl Item {
+    /// Whether it is a frame with bytes of a connection, for the kernel.
+    pub fn is_bytes(&self) -> bool {
+        matches!(self, Self::Frame(f) if f.kind == kind::BYTES)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +405,14 @@ impl Decoder {
     /// Whether the decoder is inside a frame (more bytes are due).
     pub fn in_frame(&self) -> bool {
         self.state != Phase::Text
+    }
+
+    /// Whether the decoder is inside a `bytes` request with data, past its
+    /// header: it may wait there, where any other request may not. One
+    /// without data makes room for the other way.
+    pub fn in_bytes(&self) -> bool {
+        matches!(self.state, Phase::Payload { kind, len, .. }
+            if kind == kind::BYTES && len > Request::EMPTY_BYTES)
     }
 
     /// Takes the next byte of the stream.
@@ -1545,6 +1566,10 @@ pub struct Bind {
 }
 
 impl Request {
+    /// The payload of a `bytes` request without data: connection, count,
+    /// end and length.
+    const EMPTY_BYTES: usize = 4 + 4 + 1 + 4;
+
     /// The `n` copies of `cell`, placed as the defaults say.
     pub fn fork(cell: u32, n: u32) -> Self {
         Request::Fork {

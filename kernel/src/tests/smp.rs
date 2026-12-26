@@ -14,10 +14,13 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(every_cpu_has_its_number_and_own_stack),
     ktest_case!(kernel_globals_are_safe_across_cpus),
     ktest_case!(memory_set_aside_is_given_once),
+    ktest_case!(memory_set_aside_within_a_copy),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(cells_due_together_run_together, 2),
     ktest_case!(a_placed_cell_wakes_an_idle_cpu),
+    ktest_case!(a_sleeping_cell_wakes_while_the_host_works),
+    ktest_case!(a_cell_read_at_each_pass_stays_on_its_cpu),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
     ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
@@ -150,6 +153,44 @@ fn memory_set_aside_is_given_once() {
     }
 }
 
+/// Holds memory as a copy does and, within it, as a queue does: refused what
+/// the copy holds, given the rest, then given a little, of which the heap
+/// takes a frame. 0 if what is set aside is right after each step.
+fn hold_within(_: u64) -> u64 {
+    const COPY: u64 = 8;
+    const QUEUE: u64 = 4;
+    let before = memory::RESERVE.frames();
+    let is = |more: u64| memory::RESERVE.frames() == before + more;
+    let ask = |frames: u64| memory::set_aside(frames * FRAME_SIZE, 0, 0);
+    let free = memory::free_for_cells();
+    let mut right = ask(COPY) && is(COPY);
+    // What the copy holds is not there for the queue to take.
+    right &= !memory::set_aside_within(|| ask(free - COPY + 1)) && is(COPY);
+    right &= memory::set_aside_within(|| ask(free - COPY)) && is(free);
+    memory::release_within();
+    right &= memory::set_aside_within(|| ask(QUEUE));
+    right &= is(COPY + QUEUE);
+    memory::heap_took(1);
+    right &= is(COPY + QUEUE - 1);
+    memory::release_within();
+    right &= is(COPY);
+    memory::heap_took(1);
+    right &= is(COPY - 1);
+    memory::release_aside();
+    (!(right && is(0))).into()
+}
+
+/// A queue that grows while its CPU makes a copy takes nothing from what the
+/// copy holds, and leaves it held: neither is set aside for ever (spec
+/// `cell-hierarchy`, "Queues ask before they grow"). On each CPU in turn.
+fn memory_set_aside_within_a_copy() {
+    assert_eq!(hold_within(0), 0);
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, hold_within, 0);
+        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
+    }
+}
+
 /// A 20 ms wait on each CPU's own timer lasts 20 ms by the counter, on
 /// the secondary CPUs as on the boot CPU (spec `multi-core`: x86_64
 /// secondary CPUs once kept the local APIC timer's reset divider, and
@@ -237,6 +278,8 @@ fn a_placed_cell_wakes_an_idle_cpu() {
         if !h.others_idle() {
             return false;
         }
+        // They take over the sleeper's deadline first.
+        assert!(h.charged_frames(asleep).is_some());
         // Past a tick that was on its way to one of them as it went idle.
         let t0 = now();
         while now() - t0 < 20_000_000 {}
@@ -252,6 +295,68 @@ fn a_placed_cell_wakes_an_idle_cpu() {
     });
     assert!(ran, "no CPU took the cell in 500 ms");
     assert!(host.kill(asleep));
+}
+
+/// Spec `multi-core`, "A cell sleeping while the host works": the boot CPU
+/// works for the host in the stop condition, long after its first operation
+/// on a cell, and another CPU runs a cell whose sleep ends meanwhile, also
+/// when the boot CPU's own timer was to wake it, or when the cell went to
+/// sleep in the boot CPU's last slice, and no timer was.
+fn a_sleeping_cell_wakes_while_the_host_works() {
+    if crate::smp::count() == 1 {
+        return; // only the boot CPU could run it
+    }
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    // An idle CPU looks by itself within 2 s: some rounds start well before.
+    for round in 0..8 {
+        let own_timer = round % 2 == 0;
+        let mut host = Host::new();
+        // It looks for the file every millisecond.
+        let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        let mut seen = false;
+        host.run_until(now() + 30_000_000_000, |h| {
+            if !h.boot_leaves_sleeper(own_timer) {
+                return false;
+            }
+            seen = true;
+            assert!(h.write_file(id, b"/go", b""));
+            let t0 = now();
+            while !h.end_waits() && now() - t0 < 1_000_000_000 {}
+            assert!(h.end_waits(), "own timer {own_timer}: asleep for 1 s");
+            true
+        });
+        assert!(seen, "own timer {own_timer}: never left to the boot CPU");
+    }
+}
+
+/// A stop condition that reads a computing cell at each pass leaves it to
+/// the CPU that runs it (change `hand-over-while-host-works`): given to an
+/// idle CPU each time, it would be interrupted there by the next pass and
+/// hardly run. It may start on another CPU and be interrupted until the boot
+/// CPU has it: then a pass wakes nobody.
+fn a_cell_read_at_each_pass_stays_on_its_cpu() {
+    use crate::prof::{self, Count};
+    if crate::smp::count() == 1 {
+        return; // no other CPU to wake
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    host.look_every(Some(1_000_000));
+    let id = spawn(&mut host, "progress", &[]);
+    let mut woken = Vec::new();
+    while woken.len() < 10 && woken.last().is_none_or(|&n| n >= 25) {
+        let (before, mut passes) = (prof::get(Count::IdleWakeups), 0);
+        host.run(|h| {
+            assert!(h.output(id).is_some(), "it runs for ever");
+            passes += 1;
+            passes == 50
+        });
+        woken.push(prof::get(Count::IdleWakeups) - before);
+    }
+    assert!(
+        woken.last().is_some_and(|&n| n < 25),
+        "CPUs woken {woken:?} times in 50 passes each"
+    );
 }
 
 /// Cells that sleep an hour while every CPU idles: a run limited to 50 ms

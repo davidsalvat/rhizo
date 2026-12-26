@@ -310,68 +310,107 @@ pub fn start<F: EntryFormat>(
 /// mappings at [`MMAP_BASE`], and a multiple of every segment alignment.
 pub const PIE_BASE: u64 = 0x0000_0001_0000_0000;
 
-/// Maps a program from its files' pages into a new hierarchy (spec `cells`,
-/// dynamically linked executables): the executable `main` at its own
-/// addresses, or at [`PIE_BASE`] if it is position independent, and its
-/// interpreter `interp` (position independent) at the first mapping
-/// address, aligned as it asks; mappings continue above it. Page `i` of
-/// the executable's file is `page(false, i)`, of the interpreter's
-/// `page(true, i)` (see [`elf::Image::map_file`], which also says what
-/// `code` is for). Returns the hierarchy (its user half only) and where the
-/// program starts. On failure every frame is returned.
-pub fn map_program<F: EntryFormat, M: PhysicalMemory, A: Frames>(
-    main: &elf::Image<'_>,
-    interp: Option<&elf::Image<'_>>,
-    mem: &mut M,
-    tlb: &mut impl Tlb,
-    frames: &mut A,
-    page: &mut impl FnMut(bool, u64, &mut M, &mut A) -> Option<u64>,
-    code: &mut impl FnMut(u64),
-) -> Result<(PageTable<F>, Layout), elf::ElfError> {
-    use rhizo_mm::{FRAME_SIZE, align_up};
-    if interp.is_some_and(|i| !i.relocatable || i.interpreter().is_some()) {
-        return Err(elf::ElfError::BadInterpreter);
-    }
-    let pt =
-        PageTable::<F>::new(mem, &mut || frames.alloc()).map_err(|_| elf::ElfError::OutOfMemory)?;
-    let bias = if main.relocatable { PIE_BASE } else { 0 };
-    let mut layout = Layout {
-        pc: main.entry.wrapping_add(bias),
-        aux: elf::Aux::of(main, bias),
-        brk_start: main.end() + bias,
-        mmap_next: MMAP_BASE,
-    };
-    let mut mapped = main.map_file(
-        bias,
-        &pt,
-        mem,
-        tlb,
-        frames,
-        &mut |i, m, f| page(false, i, m, f),
-        code,
-    );
-    if let (Ok(()), Some(interp)) = (mapped, interp) {
-        // Its lowest page at the first mapping address.
-        let base = align_up(MMAP_BASE, interp.align).wrapping_sub(interp.span().start);
-        layout.pc = interp.entry.wrapping_add(base);
-        layout.aux.base = Some(base);
-        layout.mmap_next = align_up(interp.end().wrapping_add(base), FRAME_SIZE);
-        mapped = interp.map_file(
-            base,
-            &pt,
-            mem,
-            tlb,
-            frames,
-            &mut |i, m, f| page(true, i, m, f),
-            code,
-        );
-    }
-    match mapped {
-        Ok(()) => Ok((pt, layout)),
-        Err(e) => {
-            space::destroy(pt, mem, frames);
-            Err(e)
+/// A program being mapped from its files' pages into a new hierarchy, a
+/// piece at a time (spec `cells`, dynamically linked executables; design D4
+/// of `add-cell-processes`): the executable at its own addresses, or at
+/// [`PIE_BASE`] if it is position independent, and its interpreter (position
+/// independent) at the first mapping address, aligned as it asks; mappings
+/// continue above it. It ends in [`give_up`](Self::give_up) or, all pieces
+/// mapped, in [`finish`](Self::finish). All its calls take the same `F`.
+#[derive(Debug)]
+pub struct Load {
+    /// Root of the new hierarchy.
+    root: u64,
+    layout: Layout,
+    /// The executable and its interpreter, each with its bias.
+    images: [Option<(elf::Image<'static>, u64)>; 2],
+    /// The image being mapped, and the place in it.
+    image: usize,
+    place: (usize, u64),
+}
+
+impl Load {
+    /// A load of `main` and `interp` with nothing mapped yet.
+    pub fn new<F: EntryFormat>(
+        main: &elf::Image<'_>,
+        interp: Option<&elf::Image<'_>>,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> Result<Self, elf::ElfError> {
+        use rhizo_mm::{FRAME_SIZE, align_up};
+        if interp.is_some_and(|i| !i.relocatable || i.interpreter().is_some()) {
+            return Err(elf::ElfError::BadInterpreter);
         }
+        let bias = if main.relocatable { PIE_BASE } else { 0 };
+        main.fits(bias)?;
+        let mut layout = Layout {
+            pc: main.entry.wrapping_add(bias),
+            aux: elf::Aux::of(main, bias),
+            brk_start: main.end() + bias,
+            mmap_next: MMAP_BASE,
+        };
+        let mut images = [Some((main.without_file(), bias)), None];
+        if let Some(interp) = interp {
+            // Its lowest page at the first mapping address.
+            let base = align_up(MMAP_BASE, interp.align).wrapping_sub(interp.span().start);
+            interp.fits(base)?;
+            layout.pc = interp.entry.wrapping_add(base);
+            layout.aux.base = Some(base);
+            layout.mmap_next = align_up(interp.end().wrapping_add(base), FRAME_SIZE);
+            images[1] = Some((interp.without_file(), base));
+        }
+        let pt = PageTable::<F>::new(mem, &mut || frames.alloc())
+            .map_err(|_| elf::ElfError::OutOfMemory)?;
+        Ok(Self {
+            root: pt.root(),
+            layout,
+            images,
+            image: 0,
+            place: (0, 0),
+        })
+    }
+
+    /// Maps the next piece, of at most 512 pages. Page `i` of the
+    /// executable's file is `page(false, i)`, of the interpreter's
+    /// `page(true, i)` (see `elf::Image::map_piece`, which also says what
+    /// `code` is for). Returns whether there was one left. After a failure
+    /// it can only be [given up](Self::give_up).
+    pub fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+        &mut self,
+        mem: &mut M,
+        tlb: &mut impl Tlb,
+        frames: &mut A,
+        page: &mut impl FnMut(bool, u64, &mut M, &mut A) -> Option<u64>,
+        code: &mut impl FnMut(u64),
+    ) -> Result<bool, elf::ElfError> {
+        while let Some(Some((image, bias))) = self.images.get(self.image) {
+            let interp = self.image == 1;
+            if image.map_piece(
+                &mut self.place,
+                *bias,
+                &PageTable::<F>::from_root(self.root),
+                mem,
+                tlb,
+                frames,
+                &mut |i, m, f| page(interp, i, m, f),
+                code,
+            )? {
+                return Ok(true);
+            }
+            (self.image, self.place) = (self.image + 1, (0, 0));
+        }
+        Ok(false)
+    }
+
+    /// The hierarchy (its user half only) and where the program starts, once
+    /// [`step`](Self::step) said that nothing is left.
+    pub fn finish<F: EntryFormat>(self) -> (PageTable<F>, Layout) {
+        (PageTable::from_root(self.root), self.layout)
+    }
+
+    /// Returns every frame taken so far.
+    pub fn give_up<F: EntryFormat>(self, mem: &mut impl PhysicalMemory, frames: &mut impl Frames) {
+        space::destroy(PageTable::<F>::from_root(self.root), mem, frames);
     }
 }
 
@@ -706,6 +745,29 @@ mod tests {
     use rhizo_hal::testing::FakePhysicalMemory;
     use rhizo_mm::paging::{PageFlags, PageSize, X86_64};
 
+    /// A whole [`Load`], giving back every frame if it fails.
+    fn map_program<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+        main: &elf::Image<'_>,
+        interp: Option<&elf::Image<'_>>,
+        mem: &mut M,
+        tlb: &mut impl Tlb,
+        frames: &mut A,
+        page: &mut impl FnMut(bool, u64, &mut M, &mut A) -> Option<u64>,
+        code: &mut impl FnMut(u64),
+    ) -> Result<(PageTable<F>, Layout), elf::ElfError> {
+        let mut load = Load::new::<F>(main, interp, mem, frames)?;
+        loop {
+            match load.step::<F, _, _>(mem, tlb, frames, page, code) {
+                Ok(true) => {}
+                Ok(false) => return Ok(load.finish()),
+                Err(e) => {
+                    load.give_up::<F>(mem, frames);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     #[test]
     fn spawn_builds_a_runnable_cell_and_failures_leak_nothing() {
         let data = elf::tests::elf(
@@ -1016,6 +1078,99 @@ mod tests {
                 Err(e) => assert_eq!(e, elf::ElfError::OutOfMemory),
             }
             assert_eq!(frames.outstanding(), before, "limit {limit}");
+        }
+    }
+
+    /// Every piece is at most 512 pages; once all are mapped each segment
+    /// reads as the file says, and the cuts cost no 2 MiB page. Given up
+    /// after any number of pieces, every frame comes back.
+    #[test]
+    fn a_load_in_pieces_maps_the_whole_program() {
+        use rhizo_hal::testing::RecordingTlb;
+        let bytes: Vec<u8> = (0..0x21_1234u32).map(|i| (i % 251) as u8 + 1).collect();
+        let small = &bytes[..0x2234];
+        // The file parts and `.bss` cross into other 2 MiB regions; the
+        // program's `.bss` holds one whole.
+        let images = [
+            [
+                (0x1000, 5, &b"CODE"[..], 4),
+                (0x1f_f000, 6, &bytes[..], 0x60_1000),
+            ],
+            [(0, 5, b"LDSO", 4), (0x1f_e000, 6, small, 0x20_3000)],
+        ];
+        let files = images.map(|s| elf::tests::elf(62, 3, &s));
+        let parsed = [0, 1].map(|i| {
+            let size = files[i].len() as u64;
+            elf::Image::parse_file(&files[i], size, elf::Machine::X86_64).unwrap()
+        });
+        let mut mem = FakePhysicalMemory::new();
+        let mut frames = CountingFrames::new(1024);
+        let mut tlb = RecordingTlb::default();
+        let mut page =
+            |interp: bool, i: u64, mem: &mut FakePhysicalMemory, frames: &mut CountingFrames| {
+                let phys = frames.alloc()?;
+                mem.zero_frame(phys);
+                let data = &files[interp as usize][(i * 0x1000) as usize..];
+                memory::write_bytes(mem, phys, &data[..data.len().min(0x1000)]);
+                Some(phys)
+            };
+
+        let mut load =
+            Load::new::<X86_64>(&parsed[0], Some(&parsed[1]), &mut mem, &mut frames).unwrap();
+        let mut pieces = Vec::new();
+        loop {
+            let before = frames.outstanding();
+            if !load
+                .step::<X86_64, _, _>(&mut mem, &mut tlb, &mut frames, &mut page, &mut |_| {})
+                .unwrap()
+            {
+                break;
+            }
+            pieces.push(frames.outstanding() - before);
+        }
+        // With its tables: at most one of each level below the root.
+        assert!(pieces.iter().all(|&n| n <= 512 + 3), "{pieces:?}");
+        assert!(pieces.iter().any(|&n| n >= 512), "{pieces:?}");
+        let (pt, layout) = load.finish::<X86_64>();
+        assert_eq!(layout.aux.base, Some(MMAP_BASE));
+        let mut large = 0;
+        for (segments, base) in images.iter().zip([PIE_BASE, MMAP_BASE]) {
+            for &(vaddr, flags, data, size) in segments {
+                let mut read = vec![0xffu8; size as usize];
+                memory::copy_from(&pt, &mem, base + vaddr, &mut read).unwrap();
+                assert!(read[..data.len()] == *data, "{vaddr:#x}: the file's bytes");
+                assert!(read[data.len()..].iter().all(|&b| b == 0), "{vaddr:#x}");
+                let mut at = base + vaddr;
+                while at < base + vaddr + size {
+                    let page = pt.translate(&mem, at).unwrap();
+                    assert_eq!(page.flags.is_writable(), flags & 2 != 0, "{at:#x}");
+                    assert_eq!(page.flags.is_executable(), flags & 1 != 0, "{at:#x}");
+                    large += (page.size == PageSize::Large) as u32;
+                    at += page.size.bytes();
+                }
+                assert!(pt.translate(&mem, at).is_none(), "nothing past {at:#x}");
+            }
+        }
+        assert_eq!(large, 1);
+        space::destroy(pt, &mut mem, &mut frames);
+        assert_eq!(frames.outstanding(), 0);
+
+        // The interpreter's image alone, as a program: small.
+        for cut in 0.. {
+            let mut load = Load::new::<X86_64>(&parsed[1], None, &mut mem, &mut frames).unwrap();
+            let mut left = true;
+            let mut page = |_, i, mem: &mut _, frames: &mut _| page(true, i, mem, frames);
+            for _ in 0..cut {
+                left = load
+                    .step::<X86_64, _, _>(&mut mem, &mut tlb, &mut frames, &mut page, &mut |_| {})
+                    .unwrap();
+            }
+            load.give_up::<X86_64>(&mut mem, &mut frames);
+            assert_eq!(frames.outstanding(), 0, "given up after {cut}");
+            if !left {
+                assert!(cut > 5, "{cut} pieces");
+                break;
+            }
         }
     }
 

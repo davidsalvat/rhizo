@@ -287,6 +287,28 @@ impl Host {
         self.with_live(id, |live| live.frames.counted())
     }
 
+    /// Whether a cell ended on another CPU and the host has not looked yet.
+    #[cfg(feature = "ktest")]
+    pub fn end_waits(&self) -> bool {
+        self.shared.with(|s| !s.ended.is_empty())
+    }
+
+    /// Whether, in a run's stop condition, a cell sleeps, another CPU idles
+    /// and only the boot CPU's timer (`own_timer`), or none, covers its
+    /// deadline.
+    #[cfg(feature = "ktest")]
+    pub fn boot_leaves_sleeper(&self, own_timer: bool) -> bool {
+        self.others
+            && self.shared.with(|s| {
+                s.sched.next_wake().is_some()
+                    && s.idle & !1 != 0
+                    && match s.timer.armed() {
+                        Some((cpu, _)) => own_timer && cpu == 0,
+                        None => !own_timer,
+                    }
+            })
+    }
+
     /// Ends live cell `id` if it exists; returns whether it did.
     #[cfg_attr(
         not(feature = "ktest"),
