@@ -139,6 +139,10 @@ impl Frames for KeptFrames {
         ImageFrames.is_shared(phys, size)
     }
 
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        ImageFrames.is_shared_run(phys, count)
+    }
+
     fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
         ImageFrames.try_share(phys, size)
     }

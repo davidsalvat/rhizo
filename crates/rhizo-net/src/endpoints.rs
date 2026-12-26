@@ -628,10 +628,18 @@ impl Net {
     /// at `end`; `None` once it ended (its grant is none once the handle
     /// was dropped, [`forget_grant`](Self::forget_grant)).
     pub fn session(&self, end: SessionEnd) -> Option<(u32, u32)> {
-        self.held
-            .iter()
-            .find(|x| x.is(end))
-            .map(|x| (x.cell, x.grant))
+        self.session_near(end, &mut 0)
+    }
+
+    /// [`session`](Self::session), looked for first at `near`, where it was
+    /// found last: a session moves only when another one ends, so asking for
+    /// each of many costs one walk, not one each.
+    pub fn session_near(&self, end: SessionEnd, near: &mut usize) -> Option<(u32, u32)> {
+        if !self.held.get(*near).is_some_and(|x| x.is(end)) {
+            *near = self.held.iter().position(|x| x.is(end))?;
+        }
+        let x = &self.held[*near];
+        Some((x.cell, x.grant))
     }
 
     /// The oldest turn of the next accelerator session: the kernel's end,
@@ -870,10 +878,12 @@ impl Net {
     /// room before the endpoints the kernel held for it close (its
     /// observers read end of file once they read what was queued, its
     /// input senders' writes fail with `EPIPE`), its inbox closes with the
-    /// channels waiting there, and the room of channels it made that ended
-    /// is forgotten.
+    /// channels waiting there, and the room of the channels it made is
+    /// forgotten, that of those others still hold too.
     pub fn cell_ended(&mut self, cell: u32, last: &[u8]) {
         self.tell(cell, last);
+        // Nobody is left to take their room back when they end.
+        self.channels.rekey(cell, rhizo_cap::HOST);
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
             if x.cell == cell {

@@ -23,6 +23,10 @@ const _: () = {
     assert!(cell_row_max(LABEL_MAX, RULES_MAX, MODULE_ENTRIES_MAX) <= PART_BYTES);
 };
 
+/// Why a domain takes no more cells (change `bound-domain-numbers`).
+pub(super) const NO_NUMBER: &str = "the domain has given its last cell number: make new cells as \
+     roots";
+
 /// A tree refusal, for people.
 pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
     if e == cap::Error::TooComplex {
@@ -57,6 +61,7 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         ),
         cap::Error::Exists => (Error::Failed, "the cell is in the tree already"),
         cap::Error::NoMemory => (Error::NoMemory, "the tree's records do not fit"),
+        cap::Error::NoNumber => (Error::NoMemory, NO_NUMBER),
         // Refusals of handles and channels, which tree requests never make.
         cap::Error::TooManyHandles
         | cap::Error::Full
@@ -770,6 +775,14 @@ impl Server {
             // (design D1 of `end-watches`).
             Request::Unwatch { .. } => {
                 return Err((Error::Denied, String::from("unwatch is the host's")));
+            }
+            // So is a published port's traffic, whichever cell it is for
+            // (design D3 of `publish-ports`).
+            Request::Connect { .. } | Request::Bytes { .. } => {
+                return Err((
+                    Error::Denied,
+                    String::from("published ports are the host's"),
+                ));
             }
             Request::Grants(0) => return out("the whole grant table"),
             Request::Fork {

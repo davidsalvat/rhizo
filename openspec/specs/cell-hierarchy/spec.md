@@ -26,7 +26,8 @@ Suspending a cell SHALL NOT suspend its children.
 A domain SHALL be a tenant: a root the host makes or loads and its
 descendants, joined by the copies of its cells, which SHALL stay in their
 source's domain (roots among them) unless the host places them
-elsewhere. A promoted cell SHALL start a domain of its own.
+elsewhere. A cell promoted to root SHALL start a domain of its own; one
+that goes under an ancestor at its parent's end SHALL stay in its domain.
 
 #### Scenario: Copy of a root
 - **WHEN** the host forks root A, then A ends
@@ -76,16 +77,22 @@ by that reservation, so the total reserved by roots does not change.
 Each cell SHALL carry a policy, set by its creator and changed only by an
 ancestor or the host, for when its parent ends: `cascade`, the default,
 ends it and its descendants (suspended ones discarded, templates
-dropped), and `promote` makes it a root with its subtree. No cell SHALL
-be left without a parent.
+dropped), and `promote` keeps it with its subtree. A cell kept SHALL go
+under its nearest living ancestor with a CPU cap or an exclusive CPU set,
+in its domain, and become a root if it has none; it SHALL end if that
+ancestor has no room for it. No cell SHALL be left without a parent.
 
 #### Scenario: Cascade
 - **WHEN** a parent with a running, a suspended and a frozen child, one with a grandchild, exits
 - **THEN** all of them end, their snapshots and template are gone, and every frame and reservation comes back
 
 #### Scenario: Promote
-- **WHEN** a parent whose child has the policy `promote` exits
+- **WHEN** a parent whose child has the policy `promote` exits, and no ancestor of it has a CPU cap or an exclusive CPU set
 - **THEN** the child keeps running as a root with its own subtree
+
+#### Scenario: Under a capped ancestor
+- **WHEN** a root capped at 0.5 CPU has a child, that child has one of policy `promote`, and the first child exits
+- **THEN** the cell kept is a child of the root, with the domain and number it had, and the two together get at most 0.5 CPU
 
 ### Requirement: Budgets carved from the parent
 A child's limits on memory, CPU time, sockets and descendants SHALL be
@@ -123,13 +130,26 @@ modes can be added by a later change.
 A root with a memory limit SHALL have it reserved: the kernel SHALL refuse
 a reserved root whose limits, added to those of the other reserved roots,
 exceed what cells can take, and SHALL NOT let an unlimited root or the
-kernel's caches take memory a reserved root has not used. Socket and
-descendant limits SHALL be admitted the same way against the kernel's
-pools.
+kernel's caches take memory a reserved root has not used, its module budget
+and its children's limits included. A limit that changes SHALL be admitted
+for what it grows by. Socket and descendant limits SHALL be admitted the
+same way against the kernel's pools.
 
 #### Scenario: Unlimited neighbour
 - **WHEN** an unlimited root takes memory until refused next to a reserved root of 32 MiB
 - **THEN** the reserved root can still take all of its 32 MiB
+
+#### Scenario: Budget not used yet
+- **WHEN** an unlimited root takes memory until refused next to a reserved root of 48 MiB with a module budget of 16 MiB it has not used, and the reserved root then adds a module of 4 MiB
+- **THEN** the module is made and runs
+
+#### Scenario: Memory promised to modules
+- **WHEN** nothing is free but what is set aside for that reserved root, and a root of 8 MiB is asked for
+- **THEN** it is refused
+
+#### Scenario: Limits that change
+- **WHEN** nothing else is free and the limit of a reserved root is raised, or lowered by no more than it has unused
+- **THEN** raising it is refused and lowering it is not
 
 ### Requirement: Everything a cell takes is charged
 The memory a cell's actions take SHALL count against its memory limit:
@@ -555,3 +575,86 @@ cell, as any fault that finds none.
 #### Scenario: Limited before its pages are back
 - **WHEN** a cell without a memory limit is resumed lazily and gets a limit before it runs
 - **THEN** what it counts includes the pages still in its snapshot at once
+
+### Requirement: An entry names only its own handle
+An entry of `/run/rhizo` whose handle was revoked or ended SHALL reach no
+other handle, whatever the kernel gave its number to since: opening it or
+naming it in a request SHALL fail, and removing it SHALL drop no handle.
+
+#### Scenario: A number given again
+- **WHEN** a cell's handle is revoked, another handle takes its number, and the cell opens, connects to and removes its old entry
+- **THEN** each open and connect is refused, the removal succeeds, and the other handle still works
+
+### Requirement: No limit is taken off a cell that gave part of it away
+The kernel SHALL refuse to leave a cell that has children or a module budget
+without a memory, socket or descendant limit, and SHALL say why.
+
+#### Scenario: No limits with a module budget
+- **WHEN** the operator asks for no memory limit (`rhizo policy`) for a cell with a module budget
+- **THEN** it is refused, saying that its limits hold the budget and to give it others, and its limits stay
+
+### Requirement: Limits changed while suspended
+A cell the host holds suspended SHALL have, once resumed, the limits and
+policies its place in the tree has then, not those it was suspended with.
+While suspended it SHALL count for the memory and sockets it holds and the
+CPU time it has used, and what is set aside for it SHALL follow its memory limit.
+
+#### Scenario: Lowered and raised
+- **WHEN** a suspended cell's limit on memory, sockets or CPU time is lowered, or its memory limit raised, and it is resumed
+- **THEN** it gets as much as the new limit says, and no more
+
+#### Scenario: Below what it holds
+- **WHEN** the host sets a suspended cell's limit on memory or sockets below what the cell holds, or places a child under it that needs part of that
+- **THEN** it is refused, as while the cell runs, and nothing changes
+
+#### Scenario: What is set aside
+- **WHEN** a suspended cell's memory limit is changed twice and it is resumed
+- **THEN** after each step what its limit leaves unused is set aside, once
+
+#### Scenario: Policies
+- **WHEN** a suspended cell gets a deadline, a network budget, an egress policy or an exclusive CPU set, and is resumed
+- **THEN** each holds from its resume on
+
+### Requirement: Promotion sheds no limit
+A cell that becomes a root at a cell's request or at its parent's end
+SHALL keep the least time left among its own deadline and its former
+ancestors', with that deadline's action, and SHALL take its CPU weight
+from its former root's, which gets it back when the promoted cell ends.
+A promotion by the host SHALL be bound by none of its former ancestors'
+limits, and its audit record SHALL name those the cell left.
+
+#### Scenario: A copy promoted before the deadline
+- **WHEN** a cell with 300 ms left and the action `kill` forks itself and promotes the copy
+- **THEN** the copy is killed when the same 300 ms are up
+
+#### Scenario: Promoted copies weigh no more
+- **WHEN** a cell of weight 100 promotes three copies of itself and all spin beside another domain of weight 100 on one CPU
+- **THEN** the four together get half of the CPU within 5 %
+
+#### Scenario: The weight comes back
+- **WHEN** a root of weight 100 promotes a copy of itself, and the copy ends
+- **THEN** the root's weight is 100 again
+
+#### Scenario: Suspended while its parent ends
+- **WHEN** a suspended cell of policy `promote` has a parent with a deadline, the parent exits, and the cell is resumed
+- **THEN** it runs for no longer than its parent had left
+
+### Requirement: Promotion stays within CPU caps and sets
+A cell's request to promote a cell out of a subtree with a CPU cap, or
+out of a domain with an exclusive CPU set, SHALL be refused with `EACCES`
+and audited. The cells that a capped cell leaves at its end SHALL
+together never get more than its cap; one whose part would be nothing
+ends. The cells that a root with an exclusive set leaves at its end SHALL
+run on the shared CPUs.
+
+#### Scenario: Promoting out of a capped subtree
+- **WHEN** a cell capped at 0.25 CPU asks to promote its child
+- **THEN** the request fails with `EACCES`, the child stays where it is, and an audit record names the cap
+
+#### Scenario: The capped cell ends
+- **WHEN** a root capped at 0.5 CPU with two children of policy `promote` exits, and both spin
+- **THEN** each is a root capped at 0.25 CPU
+
+#### Scenario: Out of an exclusive set
+- **WHEN** a root with the exclusive CPU set 2-3 asks to promote its child, then a cell between that root and a child of policy `promote` exits
+- **THEN** the request fails with `EACCES`, and the cell kept is a child of the root and runs on CPUs 2 and 3 only

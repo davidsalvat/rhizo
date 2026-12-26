@@ -745,6 +745,8 @@ impl Server {
                     Err((Error::Failed, String::from("cannot write the file")))
                 }
             }
+            // Task 1.3 of `publish-ports` serves them.
+            Request::Connect { .. } | Request::Bytes { .. } => refuse(Error::UnknownKind),
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => Ok(Body::None),
             Request::Input { cell, data } => self.input(cell, Some(&data)),
@@ -1090,6 +1092,10 @@ impl Server {
     /// Why `n` copies of `target` were refused: the memory their limits
     /// reserve and what is left, if that is what they do not fit in.
     fn no_room(&self, target: u32, n: u32) -> String {
+        let domain = self.at(target).and_then(|e| self.host.domain(e.cell));
+        if domain.is_some_and(|d| self.host.tree().numbers_left(d) < n) {
+            return String::from(tree::NO_NUMBER);
+        }
         let one = self
             .at(target)
             .and_then(|e| self.host.tree().get(e.cell))
@@ -1962,6 +1968,8 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::ResumeTree(cell) => ("resume --tree", *cell),
         Request::Output(cell) => ("output", *cell),
         Request::Unwatch { .. } => ("unwatch", 0),
+        Request::Connect { cell, .. } => ("connect", *cell),
+        Request::Bytes { .. } => ("bytes", 0),
         Request::CloseInput(cell) => ("close input", *cell),
         Request::Freeze(cell) => ("freeze", *cell),
         Request::WriteFile { cell, .. } => ("write file", *cell),

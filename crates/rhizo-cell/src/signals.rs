@@ -542,6 +542,15 @@ impl Signals {
         None
     }
 
+    /// The lowest signal thread `tid` can take now that ends the cell, if any.
+    pub fn fatal(&self, tid: u32) -> Option<u8> {
+        let set = self.pending_for(tid) & !(self.mask(tid) & !UNBLOCKABLE);
+        (1..=64).find(|&sig| {
+            let action = self.action(sig);
+            set & bit(sig) != 0 && action.handler == SIG_DFL && !action.ignores(sig)
+        })
+    }
+
     /// Takes pending `sig` for thread `tid`: its own first, then the
     /// cell's; returns its information, `None` if it is not pending for it.
     pub fn take(&mut self, tid: u32, sig: u8) -> Option<Info> {

@@ -28,8 +28,14 @@ pub(crate) struct FakeServices {
     pub(crate) return_page: Option<u64>,
     /// Bytes `set_aside` and not released.
     pub(crate) aside: Option<u64>,
+    /// Whether `set_aside` refuses every copy, whatever room there is.
+    pub(crate) no_copies: bool,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
+    /// Random bytes given.
+    pub(crate) random: u64,
+    /// Whether every piece of a long call is told to give up the CPU.
+    pub(crate) wanted: bool,
 }
 
 impl Console for FakeServices {
@@ -50,6 +56,10 @@ impl Services for FakeServices {
     }
     fn random(&mut self, out: &mut [u8]) {
         out.fill(0xa5);
+        self.random += out.len() as u64;
+    }
+    fn wanted(&mut self, _cell: u32) -> bool {
+        self.wanted
     }
     fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
         if self.most.is_some_and(|most| holds > most) {
@@ -66,7 +76,7 @@ impl Services for FakeServices {
     }
     fn set_aside(&mut self, bytes: u64, _: u64, holds: u64) -> bool {
         assert_eq!(self.aside, None, "released before");
-        let ok = self.can_store(bytes, holds);
+        let ok = !(self.no_copies && bytes > 0) && self.can_store(bytes, holds);
         self.aside = ok.then_some(bytes);
         ok
     }
@@ -102,7 +112,7 @@ impl Services for FakeServices {
 /// its heap starting at `HEAP`.
 pub(crate) struct World {
     pub(crate) cell: Cell,
-    abi: Abi,
+    pub(crate) abi: Abi,
     pub(crate) mem: FakePhysicalMemory,
     tlb: RecordingTlb,
     pub(crate) frames: CountingFrames,
@@ -413,6 +423,9 @@ impl Frames for Ranges {
     fn free(&mut self, _: u64, _: PageSize) {}
     fn share(&mut self, _: u64, _: PageSize) {}
     fn is_shared(&self, _: u64, _: PageSize) -> bool {
+        false
+    }
+    fn is_shared_run(&self, _: u64, _: u64) -> bool {
         false
     }
 }
