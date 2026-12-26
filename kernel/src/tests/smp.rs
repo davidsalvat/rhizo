@@ -143,9 +143,9 @@ fn memory_set_aside_is_given_once() {
     }
 }
 
-/// Holds memory as a copy does and, within it, as a queue does twice, the
-/// second refused; the heap takes one of the frames of the queue. 0 if what
-/// is set aside is right after each step.
+/// Holds memory as a copy does and, within it, as a queue does: refused what
+/// the copy holds, given the rest, then given a little, of which the heap
+/// takes a frame. 0 if what is set aside is right after each step.
 fn hold_within(_: u64) -> u64 {
     const COPY: u64 = 8;
     const QUEUE: u64 = 4;
