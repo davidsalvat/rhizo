@@ -2220,7 +2220,7 @@ impl Tree {
     /// what the child's limit came from, the module budget or what `id` may
     /// still use itself: a child can end a time slice past its limit.
     pub fn spend(&mut self, id: u32, module: bool, ns: u64) {
-        if self.get(id).is_none() {
+        if ns == 0 || self.get(id).is_none() {
             return;
         }
         let left = match module {
@@ -2278,10 +2278,21 @@ impl Tree {
             self.spend(c, false, *used);
             *used = used.saturating_sub(own);
         }
-        for (&c, past) in sub.iter().zip(used) {
-            let (parent, module) = (self.node(c).parent, self.node(c).is_module());
-            self.spend(parent, module, past);
+        // Siblings come together in `sub`: each parent pays once.
+        let (mut parent, mut past) = (HOST, [0u64; 2]);
+        for (&c, used) in sub.iter().zip(used) {
+            let n = self.node(c);
+            let (of, module) = (n.parent, n.is_module());
+            if of != parent {
+                self.spend(parent, false, past[0]);
+                self.spend(parent, true, past[1]);
+                (parent, past) = (of, [0; 2]);
+            }
+            let past = &mut past[usize::from(module)];
+            *past = past.saturating_add(used);
         }
+        self.spend(parent, false, past[0]);
+        self.spend(parent, true, past[1]);
     }
 
     /// Puts the cells `sub` (a subtree, its top first) in domain `domain`
