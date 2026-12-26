@@ -578,8 +578,9 @@ struct Flow {
     got: u32,
     taken: u32,
     told: u32,
-    /// What the client did not take yet: at most [`WINDOW`].
-    queue: VecDeque<Vec<u8>>,
+    /// What the client did not take yet, at most [`WINDOW`]: bytes and not
+    /// pieces, whose size the cell chooses.
+    queue: VecDeque<u8>,
     /// The cell sends no more.
     shut: bool,
     cut: Option<Cut>,
@@ -617,7 +618,8 @@ impl Conn {
     /// `None` once cut.
     fn next(&self) -> Option<Option<Vec<u8>>> {
         let mut f = self.wait(|f| f.shut || !f.queue.is_empty())?;
-        Some(f.queue.pop_front())
+        let n = f.queue.len().min(MAX_PIECE);
+        Some((n > 0).then(|| f.queue.drain(..n).collect()))
     }
 
     /// Writes `data` to the client; returns whether it could. A client that
@@ -653,9 +655,7 @@ impl Conn {
             if kept {
                 f.read = piece.taken;
                 f.got = f.got.wrapping_add(len);
-                if len > 0 {
-                    f.queue.push_back(piece.data);
-                }
+                f.queue.extend(piece.data);
                 f.shut |= piece.end == End::Shut;
             }
             kept

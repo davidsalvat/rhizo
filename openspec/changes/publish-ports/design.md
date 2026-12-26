@@ -165,7 +165,14 @@ At most 64 connections per cell and 256 per VM are open; the server closes
 others at once. That is 68 MiB of the server at worst, and 1/8 of the
 kernel's sockets with both ends. There is no time limit on a connection that
 says nothing: a local user can hold a cell's 64, and stops nobody but those
-who want that port.
+who want that port. The same goes for one whose cell closed: it is its
+client's to end, and keeps its place among the 64 until then, though neither
+queue holds anything any more. A limit of time would give a local user who
+means harm nothing to overcome, since a silent open connection holds the same
+place, and would cut clients that are only slow to close.
+
+The server's queue holds bytes, not the pieces they came in: a cell that
+writes a byte at a time makes it hold no more.
 
 The server uses two threads per connection, one per direction. The thread
 that reads the kernel never waits for a client: it puts what came in the

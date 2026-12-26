@@ -377,7 +377,7 @@ fn a_client_that_reads_nothing_holds_one_window() {
             }
         }
     }
-    assert!(lock(&conn.flow).queue.len() * MAX_PIECE <= WINDOW as usize);
+    assert!(lock(&conn.flow).queue.len() <= WINDOW as usize);
     let (mut other, second) = w.client(at);
     w.bytes(second, 0, End::Shut, b"page".to_vec());
     let mut page = Vec::new();
@@ -390,6 +390,38 @@ fn a_client_that_reads_nothing_holds_one_window() {
     assert_eq!(w.piece(number).end, End::Reset);
     w.open(0);
     drop((stuck, conn));
+}
+
+/// The cell chooses how small its pieces are, not what the server holds: a
+/// window of them, a byte each, takes a window of memory.
+#[test]
+fn pieces_of_one_byte_hold_no_more_than_a_window() {
+    let (w, listener) = (
+        World::new("small"),
+        TcpListener::bind("127.0.0.2:0").unwrap(),
+    );
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    // No thread carries it: nothing leaves its queue.
+    let stream = listener.accept().unwrap().0;
+    let conn = w.ports.connect(stream, CELL, 80).unwrap();
+    let (number, _) = w.next();
+    let sent = pattern(WINDOW as usize);
+    for &b in &sent {
+        w.bytes(number, 0, End::Open, vec![b]);
+    }
+    let f = lock(&conn.flow);
+    assert_eq!((f.queue.len(), f.cut), (WINDOW as usize, None));
+    assert!(
+        f.queue.capacity() <= WINDOW as usize,
+        "{}",
+        f.queue.capacity()
+    );
+    drop(f);
+    let mut got = Vec::new();
+    while got.len() < sent.len() {
+        got.extend(conn.next().unwrap().unwrap());
+    }
+    assert!(got == sent);
 }
 
 /// Scenarios "Nobody listens" and, for a cell whose end was not heard of,
