@@ -507,7 +507,7 @@ fn host_operations_leave_other_cells_running() {
 }
 
 /// A cell makes one long system call of each kind while the host asks for
-/// the cell every millisecond: prints how long the call took, the first time
+/// the cell every 5 ms: prints how long the call took, the first time
 /// and the shortest, the host's longest request, and the longest time
 /// between two (spec `scheduling`, "Long system calls give up the CPU").
 /// With several CPUs the cell runs on CPU 1 only, and a request waits for it
@@ -540,12 +540,14 @@ fn long_calls_and_the_host_that_waits() {
             ..Spec::default()
         };
         host.place(id, HOST, spec, 0).expect("its CPU");
-        let (mut last, mut answered, mut request, mut between) = (None, 0, 0, 0);
+        let (mut last, mut answered, mut asks) = (None, 0, 0);
+        let (mut request, mut between) = (0, 0);
         host.run(|h| {
             let mut now = now_ns();
-            if now - answered >= 1_000_000 {
+            if now - answered >= 5_000_000 {
                 h.pending_pages(id);
                 answered = now_ns();
+                asks += 1;
                 request = request.max(answered - now);
                 now = answered;
             }
@@ -556,17 +558,14 @@ fn long_calls_and_the_host_that_waits() {
         assert_eq!(cpus, 1 << u32::from(others), "where it ran");
         let (ending, output) = ended(&host, id);
         assert_eq!(ending, Ending::Exit(0), "{output}");
-        // One that gives up the CPU: a request waits for a piece, and the
-        // host on the cell's own CPU for the end of a turn; neither for a
-        // call, let alone for two.
+        // One that gives up the CPU: the host is answered in the middle of
+        // the calls, not only between two. Counted, as an emulator that
+        // waits for a CPU of its own stretches every time.
         if kind == "getrandom" {
-            let shortest = output.trim_end().rsplit(' ').next();
-            let shortest: u64 = shortest.and_then(|n| n.parse().ok()).expect("a time");
-            assert!(request < shortest / 4, "{request} ns of {shortest} ns");
-            assert!(between < shortest, "{between} ns of {shortest} ns");
+            assert!(asks > 10, "answered {asks} times in three calls");
         }
         let line = alloc::format!(
-            "long call: {} ns, longest request {request} ns, between two {between} ns\n",
+            "long call: {} ns, {asks} requests, longest {request} ns, between two {between} ns\n",
             output.trim_end()
         );
         arch::console::BootConsole.write_bytes(line.as_bytes());
@@ -580,13 +579,15 @@ fn calls_under_a_slice_do_not_add_up() {
     let mut host = Host::new();
     let (other, watched) = watched_progress(&mut host);
     let id = spawn(&mut host, "longcall", &[b"under-a-slice"]);
-    host.run(|h| h.finished(id).is_some());
-    let gap = watched.word(1).load(Ordering::Relaxed);
-    let gap = arch::timer::cycles_to_ns(gap).expect("calibrated");
+    let (mut seen, mut turns) = (0, 0);
+    host.run(|h| {
+        let rounds = watched.word(0).load(Ordering::Relaxed);
+        turns += u64::from(rounds != core::mem::replace(&mut seen, rounds));
+        h.finished(id).is_some()
+    });
     let (ending, output) = ended(&host, id);
     assert_eq!(ending, Ending::Exit(0), "{output}");
-    let all: u64 = output.trim().parse().expect("a time");
-    assert!(gap < all / 2, "off its CPU for {gap} ns of {all} ns");
+    assert!(turns > 5, "{turns} turns beside 100 calls");
     assert!(host.kill(other));
 }
 

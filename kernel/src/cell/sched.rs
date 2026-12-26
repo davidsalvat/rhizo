@@ -468,8 +468,9 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
 
 /// The length and end of the slice `cpu` ran, ending now.
 fn slice(cpu: usize) -> (u64, u64) {
+    let taken = TAKEN[cpu].load(Ordering::Relaxed);
     let now = now_ns();
-    (now.saturating_sub(TAKEN[cpu].load(Ordering::Relaxed)), now)
+    (now.saturating_sub(taken), now)
 }
 
 /// [`charge`], only while cells share by weight.
