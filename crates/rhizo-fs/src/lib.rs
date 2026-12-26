@@ -26,7 +26,7 @@ mod view;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
@@ -175,9 +175,10 @@ type Block = [u8; BLOCK];
 type Shared = Arc<Box<Block>>;
 
 /// One page of a regular file as it is now, for mapping it into a cell
-/// (`mmap`, the loader): the file's block, held. While it is held, the
-/// block cannot change in place (a write to the file copies it first), so
-/// [`key`](Page::key) names these bytes and no others.
+/// (`mmap`, the loader): the file's block, held. While it is held, or its
+/// [`name`](Page::name), the block cannot change in place (a write to the
+/// file gives it another), so [`key`](Page::key) names these bytes and no
+/// others.
 #[derive(Debug, Clone)]
 pub struct Page {
     block: Option<Shared>,
@@ -194,13 +195,10 @@ impl Page {
         Some((Arc::as_ptr(block) as usize, self.len))
     }
 
-    /// Whether anything besides this `Page` holds its block (a file, a
-    /// copy of the page). When nothing does, no other page can ever have
-    /// its [`key`](Page::key).
-    pub fn is_held_elsewhere(&self) -> bool {
-        self.block
-            .as_ref()
-            .is_some_and(|b| Arc::strong_count(b) > 1)
+    /// What keeps the page's [`key`](Page::key) its own without its bytes;
+    /// `None` like the key.
+    pub fn name(&self) -> Option<PageName> {
+        self.block.as_ref().map(|b| PageName(Arc::downgrade(b)))
     }
 
     /// The file's bytes in this page (at most [`BLOCK`]); the rest of the
@@ -214,6 +212,22 @@ impl Page {
     /// written since. Only such a page may be shared between domains.
     pub fn is_public(&self) -> bool {
         self.public
+    }
+}
+
+/// Holds the [`key`](Page::key) of a page, not its bytes: while it lives, no
+/// other bytes get that key, and the block goes when the last file or
+/// [`Page`] drops it. The key is the address of the block's count, which a
+/// weak reference keeps taken; a write to the block moves its data under a
+/// new count (`Arc::make_mut`), so to a new key.
+#[derive(Debug)]
+pub struct PageName(Weak<Box<Block>>);
+
+impl PageName {
+    /// Whether a file or a [`Page`] still holds the block. When none does,
+    /// no page can ever have the key again.
+    pub fn is_held(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
