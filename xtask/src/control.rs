@@ -7250,30 +7250,35 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
         "full",
     ])?)?;
     let mut next = 300;
+    let request = |parent, size, port| Request::Load {
+        size,
+        template: false,
+        host: rhizo_control::Host {
+            ip: [10, 0, 2, 2],
+            port,
+            token: 1,
+        },
+        placement: Placement {
+            parent,
+            limits: rhizo_control::Limits {
+                memory: 1 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: 0,
+            },
+            ..Placement::root()
+        },
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
     let mut load = |stream: &mut UnixStream, parent: u32, size: u64, from: &std::fs::File| {
         next += 1;
-        let request = Request::Load {
-            size,
-            template: false,
-            host: rhizo_control::Host {
-                ip: [10, 0, 2, 2],
-                port: 9,
-                token: 1,
-            },
-            placement: Placement {
-                parent,
-                limits: rhizo_control::Limits {
-                    memory: 1 << 20,
-                    cpu_ns: u64::MAX,
-                    sockets: 0,
-                    cells: 0,
-                },
-                ..Placement::root()
-            },
-            bind: Vec::new(),
-            bind_accel: Vec::new(),
-        };
-        ask(stream, next, &request, Some(from.as_raw_fd()))
+        ask(
+            stream,
+            next,
+            &request(parent, size, 9),
+            Some(from.as_raw_fd()),
+        )
     };
     let open = |p: &Path| std::fs::File::open(p).map_err(|e| e.to_string());
     let loaded = |got: Result<Body>| match got {
@@ -7295,18 +7300,24 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
     if let Err(why) = ask(stream, 1, &Request::Kill(first), None)? {
         return Err(format!("kill of a waiting cell: {why}"));
     }
-    // Too large for what the parent has free: not a byte is read.
-    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
-    into.write_all(b"whole").map_err(|e| e.to_string())?;
-    drop(into);
-    let from = std::fs::File::from(std::os::fd::OwnedFd::from(from));
-    let got = load(stream, parent, 3 << 20, &from)?;
+    // Too large for what the parent has free; the kernel, asked by the
+    // operator, does not connect for it.
     let why = "wait for it, and this file is 3.0 MiB";
+    let wide = path("wide");
+    let file = std::fs::File::create_new(&wide).map_err(|e| e.to_string())?;
+    file.set_len(3 << 20).map_err(|e| e.to_string())?;
+    let got = load(stream, parent, 3 << 20, &open(&wide)?)?;
+    let _ = std::fs::remove_file(&wide);
     expect(got, "a load over the free memory", why)?;
-    let mut left = Vec::new();
-    (&from).read_to_end(&mut left).map_err(|e| e.to_string())?;
-    if left != b"whole" {
-        return Err(format!("a refused load took bytes: {left:?} left"));
+    let own = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .map_err(|e| e.to_string())?;
+    let port = own.local_addr().map_err(|e| e.to_string())?.port();
+    let mut operator = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let got = ask(&mut operator, 1, &request(parent, 3 << 20, port), None)?;
+    expect(got, "the operator's load over the free memory", why)?;
+    if own.accept().is_ok() {
+        return Err("the kernel connected for a load it refused".into());
     }
     let third = loaded(load(stream, parent, small_size, &open(&small)?)?)?;
     // The parent narrowed: they stay, and no more come.
@@ -7379,7 +7390,7 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
     // One without limits may have no child: refused before the load.
     let free = run(&[])?;
     let scope = Scope::start(rhizo, state, free)?;
-    let got = load(&mut scope.connect()?, free, 1 << 20, &open(&small)?)?;
+    let got = load(&mut scope.connect()?, free, small_size, &open(&small)?)?;
     expect(got, "a load under a cell without limits", "unlimited")?;
     drop(scope);
     ok(&["kill", &free.to_string()])?;
