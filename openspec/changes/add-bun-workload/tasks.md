@@ -9,6 +9,7 @@
 
 - [x] 2.1 `madvise` below a cell's first address (D2); verify `cargo test -p rhizo-abi madvise`
 - [x] 2.2 `/proc/self/exe` and `/proc/self/maps` (D3); verify `cargo test -p rhizo-abi proc_self`
+- [x] 2.3 `munmap`, `mprotect` and `MAP_FIXED` on part of a 2 MiB page (D6), with a property test against a model of 4 KiB pages and a cell with threads on four CPUs; verify `cargo test -p rhizo-cell parts_of` and `cargo xtask test --only ktest-smp`
 
 ## 3. Bun
 

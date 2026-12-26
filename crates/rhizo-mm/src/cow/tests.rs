@@ -1110,6 +1110,145 @@ impl Tlb for WrittenThrough {
     }
 }
 
+/// The TLB of [`split_page_keeps_every_part`]: at each flush the entry at
+/// `slot` is invalid (break-before-make).
+struct Broken<F> {
+    mem: SharedMemory,
+    slot: u64,
+    flushed: Vec<u64>,
+    _f: core::marker::PhantomData<F>,
+}
+
+impl<F: EntryFormat> Tlb for Broken<F> {
+    fn flush_page(&mut self, virt: u64) {
+        assert!(!F::is_valid(self.mem.read_u64(self.slot)), "still mapped");
+        self.flushed.push(virt);
+    }
+}
+
+/// `split_page` (change `add-bun-workload`, design D6): each of the 512
+/// parts has the frame, the permissions and the marks of the whole page,
+/// which goes break-before-make with one flush; without a frame for the
+/// table, or frames that cannot count its parts, nothing changes.
+fn split_page_keeps_every_part<F: EntryFormat>() {
+    let running = PageFlags::USER | PageFlags::WRITE_OR_EXEC;
+    for flags in [
+        RW,
+        RO,
+        PageFlags::USER,
+        RO | PageFlags::COPY_ON_WRITE,
+        WX,
+        running,
+        CLEAN,
+        RO | PageFlags::KEPT,
+    ] {
+        let mut w = World::<F>::new();
+        let pt = w.table();
+        w.map(&pt, BIG, PageSize::Large, flags);
+        let page = w.page(&pt, BIG);
+        let table = [3, 2].iter().fold(pt.root(), |table, &level| {
+            F::address(w.mem.read_u64(table + index(BIG, level) * 8))
+        });
+        let slot = table + index(BIG, 1) * 8;
+        let whole = pt.leaf_or_hole(&w.mem, true, BIG).unwrap().1;
+        let marks = |e| (F::is_clean(e), F::is_kept(e));
+        let marked = marks(w.mem.read_u64(slot));
+        let refs = w.frames.refs.len();
+        for no_split in [false, true] {
+            (w.frames.budget, w.frames.no_split) = (Some(usize::from(no_split)), no_split);
+            let tlb = &mut RecordingTlb::default();
+            let split = pt.split_page(&mut w.mem, &mut w.frames, tlb, BIG);
+            assert_eq!(split, Err(MapError::OutOfFrames));
+            assert_eq!(
+                w.leaves(&pt),
+                [(BIG, page, PageSize::Large, w.flags(&pt, BIG))]
+            );
+            assert_eq!(w.frames.refs.len(), refs, "nothing taken");
+        }
+        (w.frames.budget, w.frames.no_split) = (None, false);
+        let shared = SharedMemory(std::rc::Rc::new(std::cell::RefCell::new(w.mem)));
+        let mut mem = shared.clone();
+        let mut tlb = Broken::<F> {
+            mem: shared.clone(),
+            slot,
+            flushed: Vec::new(),
+            _f: core::marker::PhantomData,
+        };
+        let inside = BIG + 7 * FRAME_SIZE + 5;
+        for _ in 0..2 {
+            // The second time it is split already.
+            pt.split_page(&mut mem, &mut w.frames, &mut tlb, inside)
+                .unwrap();
+        }
+        assert_eq!(tlb.flushed, [BIG]);
+        let table = F::address(mem.read_u64(slot));
+        for i in 0..ENTRIES {
+            let at = BIG + i * FRAME_SIZE;
+            let found = pt.leaf_or_hole(&mem, true, at);
+            assert_eq!(found, Ok((PageSize::Small, whole)), "part {i} of {flags:?}");
+            let entry = mem.read_u64(table + i * 8);
+            assert_eq!(F::address(entry), page + i * FRAME_SIZE);
+            assert_eq!(marks(entry), marked, "part {i} of {flags:?}");
+        }
+        pt.destroy_lower_half(&mut mem, &mut w.frames);
+        assert_eq!(w.frames.live(), 0);
+    }
+}
+
+/// A page split to change part of it is never whole again, whatever is
+/// written around the part, in the cell nor in a fork; and a fork that held
+/// it whole keeps it so, with its bytes (change `add-bun-workload`).
+fn split_page_never_covers_a_changed_part<F: EntryFormat>() {
+    for unmapped in [false, true] {
+        let mut w = World::<F>::new();
+        let pt = w.table();
+        w.map(&pt, BIG, PageSize::Large, RW);
+        let page = w.page(&pt, BIG);
+        for i in 0..ENTRIES {
+            w.mem.write_u64(page + i * FRAME_SIZE, i);
+        }
+        let before = pt.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        let tlb = &mut RecordingTlb::default();
+        pt.split_page(&mut w.mem, &mut w.frames, tlb, BIG).unwrap();
+        let part = BIG + 100 * FRAME_SIZE;
+        if unmapped {
+            w.unmap(&pt, part);
+        } else {
+            pt.protect(&mut w.mem, tlb, part, RO).unwrap();
+        }
+        let after = pt.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        for pt in [&pt, &after] {
+            // A fault in each of twenty groups: enough to have an ordinary
+            // split page whole again.
+            for i in (0..ENTRIES).step_by(GROUP as usize).take(20) {
+                let at = BIG + i * FRAME_SIZE;
+                if at != part {
+                    assert!(w.write(pt, at, 1000 + i));
+                }
+            }
+            assert_eq!(pt.translate(&w.mem, BIG).unwrap().size, PageSize::Small);
+            match (unmapped, pt.translate(&w.mem, part)) {
+                (true, found) => assert!(found.is_none()),
+                (false, found) => {
+                    let flags = found.expect("mapped").flags;
+                    assert!(!flags.is_writable() && !flags.contains(PageFlags::COPY_ON_WRITE));
+                    assert!(!w.write(pt, part, 7), "read only");
+                    assert_eq!(w.read(pt, part), 100);
+                }
+            }
+        }
+        assert_eq!(before.translate(&w.mem, BIG).unwrap().size, PageSize::Large);
+        for i in 0..ENTRIES {
+            assert_eq!(w.read(&before, BIG + i * FRAME_SIZE), i, "the fork's bytes");
+        }
+        assert!(w.write(&before, part, 7), "and its permissions");
+        for pt in [pt, before, after] {
+            pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+        }
+        assert_eq!(w.frames.live(), 0);
+    }
+}
+
 /// While a split page is copied whole, another CPU running the cell writes
 /// a part that is private already: the write is in the new page.
 fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
@@ -1538,6 +1677,8 @@ fn fork_aarch64() {
     the_last_whole_mapping_is_split_in_place::<Aarch64>();
     split_page_promoted_after_many_copies::<Aarch64>();
     split_page_kept_split::<Aarch64>();
+    split_page_keeps_every_part::<Aarch64>();
+    split_page_never_covers_a_changed_part::<Aarch64>();
     promotion_keeps_writes_of_other_cpus::<Aarch64>();
     copies_are_break_before_make::<Aarch64>();
     unshare_tables_leaves_pages_shared::<Aarch64>();
@@ -1557,6 +1698,8 @@ fn fork_x86_64() {
     the_last_whole_mapping_is_split_in_place::<X86_64>();
     split_page_promoted_after_many_copies::<X86_64>();
     split_page_kept_split::<X86_64>();
+    split_page_keeps_every_part::<X86_64>();
+    split_page_never_covers_a_changed_part::<X86_64>();
     promotion_keeps_writes_of_other_cpus::<X86_64>();
     copies_are_break_before_make::<X86_64>();
     unshare_tables_leaves_pages_shared::<X86_64>();
