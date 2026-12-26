@@ -250,12 +250,27 @@ impl Host {
         let _p = cost::scope(Part::Spawn);
         let live = self.restore(snapshot, Resume::Eager, (false, false), None)?;
         free_tag(live.tag);
-        let Live {
-            cell, fs, demand, ..
-        } = *live;
-        let id = cell.id;
-        self.templates.push((cell, fs, demand.wx));
+        let id = live.cell.id;
+        self.keep_template(*live);
         Ok(id)
+    }
+
+    /// Puts `live`, which never runs again, among the templates. What a
+    /// child's memory limit leaves stays set aside, for its parent gets the
+    /// limit back once the template goes; a root's pages are the host's and
+    /// its limit nobody's (design D3 of `count-inherited-memory`).
+    fn keep_template(&mut self, live: Live) {
+        let Live {
+            cell,
+            fs,
+            demand,
+            frames,
+            ..
+        } = live;
+        if frames.limit() < Quota::NONE.frames() && !self.is_root(cell.id) {
+            self.held_aside.push((cell.id, frames));
+        }
+        self.templates.push((cell, fs, demand.wx));
     }
 
     /// The live cell `snapshot` holds, not yet scheduled; loaded from
@@ -410,8 +425,8 @@ impl Host {
         }
         let memory = core::mem::replace(&mut cell.quota.memory, u64::MAX);
         let mut live = self.new_live(cell, capture, echo, fs, used);
-        if memory != u64::MAX || !self.held_aside.is_empty() {
-            self.limit_resumed(&mut live, memory, origin);
+        if memory != u64::MAX || back && !self.held_aside.is_empty() {
+            self.limit_resumed(&mut live, memory, if back { origin } else { id });
         }
         if heap != 0 {
             live.frames.bring(heap);
@@ -602,15 +617,15 @@ impl Host {
     }
 
     /// Gives `live`, just resumed, its memory limit `memory` and its module
-    /// budget, out of what was set aside for it as suspended cell `origin`,
-    /// if it was one, in one change.
+    /// budget, out of what was set aside for it as cell `held`, if
+    /// something was, in one change.
     #[cold]
     #[inline(never)]
-    fn limit_resumed(&mut self, live: &mut Live, memory: u64, origin: u32) {
+    fn limit_resumed(&mut self, live: &mut Live, memory: u64, held: u32) {
         live.cell.quota.memory = memory;
         let more = live.frames.move_limit(live.cell.quota.frames())
             + live.frames.move_budget(self.module_frames(live.cell.id));
-        let aside = self.take_aside(origin).map_or(0, |m| m.end());
+        let aside = self.take_aside(held).map_or(0, |m| m.end());
         memory::RESERVE.add(more - aside as i64);
     }
 
@@ -707,10 +722,7 @@ impl Host {
         sync_fp(&mut live, true);
         user::release_user(live.cell.root, live.tag);
         free_tag(live.tag);
-        let Live {
-            cell, fs, demand, ..
-        } = *live;
-        self.templates.push((cell, fs, demand.wx));
+        self.keep_template(*live);
         self.pause_deadline(id);
         true
     }
@@ -807,29 +819,27 @@ impl Host {
     /// Drops template `id`: its memory and sockets go back once no copy
     /// shares them. Returns whether it existed.
     pub fn drop_template(&mut self, id: u32) -> bool {
-        let Some(used) = self.remove_template(id) else {
+        let Some((cpu_ns, aside)) = self.remove_template(id) else {
             return false;
         };
-        self.ends.push(End {
-            id,
-            cpu_ns: used,
-            aside: 0, // for a template nothing is
-        });
+        self.ends.push(End { id, cpu_ns, aside });
         self.settle();
         true
     }
 
     /// Drops template `id` without applying it to the tree; returns the CPU
-    /// time it used before it was one, `None` if it did not exist.
-    pub(super) fn remove_template(&mut self, id: u32) -> Option<u64> {
+    /// time it used before it was one and the frames still set aside for it,
+    /// `None` if it did not exist.
+    pub(super) fn remove_template(&mut self, id: u32) -> Option<(u64, u64)> {
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
         let (template, fs, _) = self.templates.swap_remove(index);
         self.forget_modules(template.id);
-        self.end_template_memory(template.id, template.root);
+        let meter = self.take_aside(template.id);
+        self.end_template_memory(template.id, template.root, meter.as_ref());
         release_sockets(&fs, template.id, true);
         drop(fs); // what it has open on volumes, while they are attached
         self.cell_left(template.id, Ending::Killed);
-        Some(template.cpu_ns)
+        Some((template.cpu_ns, meter.map_or(0, |m| m.end())))
     }
 
     /// Starts a new cell from template `id`: a fork of the frozen cell, with

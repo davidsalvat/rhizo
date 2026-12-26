@@ -120,7 +120,7 @@ impl Host {
                 read: true,
                 ..rhizo_fs::OpenFlags::default()
             };
-            let fd = l.fs.open(None, path, flags, 0)?;
+            let fd = l.fs.unasked(|t| t.open(None, path, flags, 0))?;
             let mut out = Vec::new();
             let mut buf = [0u8; 256];
             let read = loop {

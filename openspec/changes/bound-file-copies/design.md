@@ -175,19 +175,49 @@ its source has removed them.
   times their records, 66 KB of tables and the names of `/run/rhizo`: about
   70 MB for 1,024 copies. A fork of a cell without sockets or handles asks
   nothing, whatever other cells hold.
-- **Copies without the source's views** get files made anew, contents
-  included (`private_files`). A child a cell asks for is refused without the
-  memory for them. A fork by the host whose copies inherit no view (the
-  grant table refuses their grants) is not asked for it: at worst the
-  source's 256 MiB of files for each of 1,024 copies, and as much again
-  while one is made. Task 2.6.
+- **Copies without the source's views** (a child a cell asks for, and a copy
+  whose grants the grant table refuses) share its files as other copies do
+  (`Fs::leave_views`): a view the source owns becomes the copy's own, as for
+  an owner that loses it (below), and one it receives is unmounted. No
+  content is copied, so only the tables are asked for. All copies of a fork
+  get their tables before any of them takes a view's tree: files open there
+  are opened again for each copy, which would copy a tree already shared. As
+  in any live view, files in a view so kept cannot be mapped.
 - **Names not counted yet** (`owed`) are kept over a suspend and resume in
   place by `Fs::uncounted` and `Fs::set_uncounted`: a snapshot does not hold
   them.
-- The tree of a live view copies its tables while it holds the volume's
-  spinlock (`Tree::tables`). It says what it needs, the lock is let go, the
-  kernel is asked, and the operation runs again. The copy itself stays under
-  the lock: at most 66 KB of tables, and the directory.
+- **The tree of a live view.** An owner that loses its view keeps the files
+  in a tree of its own, which shares the tables, directories and files of the
+  old one, and so does each copy of it. Reading such a tree copies nothing
+  (`Volume::read`), what it counts for the cell included, which every call
+  looks at. A change says what it needs, the lock is let go, the kernel is
+  asked, and the operation runs again (`Volume::change`): first for the
+  tables, then for the directory or the block list, so a call may ask twice.
+  The copy itself is made under the volume's lock: at most 66 KB of tables,
+  and the directory.
+- **Closing what is open on a shared tree** needs no memory: the descriptor is
+  noted and closed when the tables are copied. So a cell that ends, or an
+  owner that lost its view, copies no tables to close its files.
+- What a tree copies is asked of the kernel and not counted for the cell, as
+  a directory's copy by a source is (the known gap of D2), also for a cell
+  with a memory limit.
+- **Not asked for:** cells whose own files no copy ever shared change a view
+  in memory without asking. If its tree is shared because an owner lost it,
+  the first change copies it: once for each view so lost.
+- **A view taken from a cell** (its grant revoked, or the view's owner ended)
+  changes the cell's own tables, which a copy may share. The memory for them,
+  and no estimate above it, is asked for as for a cell's own: executables and
+  file pages kept for later go first. Without it the revocation still
+  succeeds and nothing of the view is left: the cell ends. A template is
+  dropped, and a cell asked of it later is refused as of one that is not
+  there. The audit log says of each that it ended for lack of memory; to
+  others it reads as killed, as `State` in the control protocol has no word
+  for it. An end can take views from more cells: they end one after the
+  other, not nested.
+- **What that lets a cell do.** A cell that fills memory can end others as
+  they lose a view: only cells and templates that share their tables with a
+  copy, at that moment, with less than 66 KB left once what is kept is
+  dropped. Memory limits, which are set aside, bound what it can fill.
 
 ## D4. Cheaper copies
 
@@ -239,7 +269,9 @@ memory, as a cell's call does):
 
 The longest names now take 17 % more memory to hold: 16 bytes more put them
 in the heap's next size. What a name counts (`NAME_COST`) covers it. The
-kernel is still asked for the names' bytes too, more than a copy takes.
+kernel is asked for the entries alone, 64 bytes each: what they take in tree
+nodes as empty as they get, so up to 2.5 times what a copy takes, and 263 KB
+for the largest directory. What a cell counts for the names does not change.
 
 ## D5. Other memory a cell sizes in `rhizo-fs`
 
