@@ -748,7 +748,7 @@ fn cells_kept_stay_within_the_cap() {
     };
     let middle = spinner_under(&mut host, root, child(12, 1 << 52, 1, 500));
     let low = spinner_under(&mut host, middle, kept(0));
-    let _ = core::iter::from_fn(crate::audit::take).count();
+    crate::audit::forget();
     assert_eq!(
         host.reparent(low, HOST, Actor::Cell(middle)),
         Err(TreeError::Denied)
@@ -841,7 +841,7 @@ fn promoted_copies_weigh_no_more() {
     };
     host.place(least, HOST, spec, 0).expect("the least weight");
     let id = spinner_under(&mut host, least, child(1, 1 << 50, 0, u32::MAX));
-    let _ = core::iter::from_fn(crate::audit::take).count();
+    crate::audit::forget();
     assert_eq!(
         host.reparent(id, HOST, Actor::Cell(least)),
         Err(TreeError::Budget)

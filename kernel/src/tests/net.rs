@@ -266,7 +266,7 @@ fn egress_levels_against_the_echo_server() {
     ] {
         // Records of earlier tests out of the way: nothing empties the ring
         // in a test build.
-        while crate::audit::take().is_some() {}
+        crate::audit::forget();
         let id = spawn(&mut host, "reach", &argv);
         if let Some(egress) = egress {
             assert!(host.set_egress(id, egress));
