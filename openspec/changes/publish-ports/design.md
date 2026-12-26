@@ -69,6 +69,25 @@ such as 127.0.0.3. One address per cell by itself was considered: it would
 follow the cell's identifier, which changes at each load, so bookmarks would
 break and a new cell would get the cookies of an old one.
 
+**The browser on another system.** Who runs this inside WSL 2 has the browser
+on Windows. Microsoft documents two ways in, both by `localhost`:
+
+- NAT, the default: `localhostForwarding` says "if ports bound to wildcard or
+  localhost in the WSL 2 VM should be connectable from the host via
+  localhost:port" ([settings](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)).
+- Mirrored: Windows and the VM "can connect to each other using localhost
+  (127.0.0.1) as the destination address"
+  ([networking](https://learn.microsoft.com/en-us/windows/wsl/networking)).
+
+Neither page says anything of a listener on 127.0.0.2, so we take it as not
+reached. **Not verified:** that needs a Windows machine, and so does whether
+the form below works. When the server runs under WSL (the kernel's release
+names `microsoft`), `run` and `load` print after the address that a browser
+on Windows may not reach it, and that `--publish 127.0.0.1:8080:80` is the
+form Microsoft documents. It is a hint and not another default: with it the
+cell's page shares its cookies with what else Windows opens as `localhost`,
+and the message says that too.
+
 **Beyond this host.** An address outside 127.0.0.0/8 (0.0.0.0 among them) is
 refused unless the command also has `--publish-beyond-this-host`. Nothing
 encrypts or authenticates those connections, and the message says so.

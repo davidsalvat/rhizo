@@ -39,6 +39,20 @@ that the deny floor leaves open on an address of the host SHALL be refused.
 - **WHEN** the VM was started with `--allow-host-port 11434` and a cell is started with `--publish 127.0.0.1:11434:80`
 - **THEN** it is refused, and with `--publish 11434:80` it is not
 
+### Requirement: A browser outside WSL
+Under WSL, `run` and `load` with a port on a loopback address other than
+127.0.0.1 SHALL say that a browser on Windows may not reach it, name the form
+with 127.0.0.1, and say that the cell's pages then share cookies with the
+other services of `localhost`. The help SHALL name that form too.
+
+#### Scenario: Under WSL
+- **WHEN** `rhizo run --publish 8080:80` runs where the kernel's release is `6.6.87.2-microsoft-standard-WSL2`
+- **THEN** the cell runs, 127.0.0.2:8080 is printed, and the message names `--publish 127.0.0.1:8080:80` and the cookies
+
+#### Scenario: Elsewhere
+- **WHEN** the same runs on another Linux
+- **THEN** the address is printed without that message
+
 ### Requirement: The host alone opens connections
 Only the server of `rhizo up` SHALL open or feed a published connection. A
 cell SHALL gain nothing by a published port: what it can connect to is what

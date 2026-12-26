@@ -17,4 +17,4 @@ egress policy.
 
 #### Scenario: Help
 - **WHEN** `rhizo run --help` runs
-- **THEN** its text on `--publish` names web pages, the egress policy and the default address
+- **THEN** its text on `--publish` names web pages, the egress policy, the default address and the form for a browser on Windows
