@@ -439,7 +439,7 @@ fn tainted_template_not_published() {
     let child = host.fork(id, 1).expect("fork")[0];
     // Records of earlier tests out of the way: nothing empties the ring
     // in a test build.
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     for template in [id, child] {
         assert!(host.freeze(template));
         assert_eq!(host.may_publish(template, false), Some(false), "refused");

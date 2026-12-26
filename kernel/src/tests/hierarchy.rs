@@ -173,7 +173,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
         .expect("kernel endpoint");
     host.set_next_number(asker, LAST + 1);
-    records();
+    crate::audit::forget();
     host.run(|h| h.finished(asker).is_some());
     let enomem = (Ending::Exit(1), "kernel 0\nfork 12\n".into());
     assert_eq!(ended(&host, asker), enomem, "a child");
@@ -212,7 +212,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     };
     host.place(heavy, HOST, spec, 0).expect("a heavier root");
     host.set_next_number(heavy, LAST + 1);
-    records();
+    crate::audit::forget();
     assert!(host.fork(heavy, 1).is_none(), "a copy by weight");
     assert_eq!(records(), 1, "why it was refused");
     assert!(host.kill(heavy));
@@ -1159,7 +1159,7 @@ fn asks() {
     use rhizo_control::cell::kernel;
     // Records of earlier tests out of the way: nothing empties the ring in a
     // test build.
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     let mut host = Host::new();
     let basics = spawn(&mut host, "asker", &[b"basics"]);
     host.grant_kernel(basics, kernel::ALL)
