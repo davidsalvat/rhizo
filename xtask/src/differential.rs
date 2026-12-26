@@ -48,8 +48,10 @@ pub fn check(dir: &Path) -> Result {
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch)
             .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
+        // `replace` starts itself again by its name.
+        let own = path.to_str().filter(|_| name == "replace");
         let out = Command::new(&path)
-            .arg0(name)
+            .arg0(own.unwrap_or(name))
             .current_dir(&scratch)
             .output()
             .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
