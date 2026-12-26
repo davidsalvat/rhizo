@@ -22,12 +22,19 @@ test let it (5 s).
 
 ## What changes
 - The first operation on a cell in a stop condition takes the boot CPU out of
-  the idle ones, drops its timer, and wakes an idle CPU if a cell is runnable
-  or no timer covers the earliest deadline.
-- Each later operation that puts a cell back wakes one in the same cases.
+  the idle ones, drops its timer, and wakes an idle CPU if no timer covers
+  the earliest deadline.
+- Each later operation that takes a cell or puts one back wakes one in the
+  same case, and if a cell is runnable, as before.
 - The boot CPU counts as idle again once it next looks and finds nothing.
 
 ## What does not
+A runnable cell stays on the boot CPU's queue through an operation that only
+reads a cell in place. Handed over as well, it changed CPU at every pass of a
+run whose stop condition reads its output, and the next pass interrupted it
+there: on 2 CPUs with a busy network card, a cell that installs a package
+did not end in 150 s, against 15 s.
+
 A stop condition that operates on no cell, as most looks, sends no wake-up. It
 must not work long: the documentation of `Host::run` says so. Handing over
 before each stop condition would wake a CPU each time the boot CPU leaves its
@@ -36,4 +43,4 @@ wait.
 ## Impact
 - Spec: `multi-core` (a requirement changed).
 - Code: `kernel/src/cell/host.rs` (`working`, `hand_over`),
-  `kernel/src/cell/sched.rs` (`left_by_host`).
+  `kernel/src/cell/sched.rs` (`left_by_host`, `cover_sleepers`).
