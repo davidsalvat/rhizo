@@ -1475,6 +1475,13 @@ impl Snapshot {
         }
     }
 
+    /// Sets the CPU time the cell used to `ns`: the host may have moved it
+    /// since, and paid for it.
+    pub fn set_cpu_used(&mut self, ns: u64) {
+        let at = HEADER + 6 * 8;
+        self.bytes[at..at + 8].copy_from_slice(&ns.to_le_bytes());
+    }
+
     /// The cell's threads, their deadlines taken as time left after
     /// monotonic time `now`. One waiting for a commit names, for its mount,
     /// the mount point ([`Fs::sync_again`]). Not inlined: a resume, which is

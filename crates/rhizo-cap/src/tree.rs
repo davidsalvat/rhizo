@@ -121,7 +121,7 @@ impl Limits {
     }
 
     /// `self - b` where `self` is a limit: no limit stays no limit.
-    fn left(self, b: Self) -> Self {
+    pub(crate) fn left(self, b: Self) -> Self {
         Self::zip(
             self,
             b,
@@ -148,6 +148,14 @@ impl Limits {
             && (room.cpu_ns == u64::MAX || self.cpu_ns <= room.cpu_ns)
             && (room.sockets == u32::MAX || self.sockets <= room.sockets)
             && (room.cells == u32::MAX || self.cells <= room.cells)
+    }
+}
+
+/// `ns` of CPU time and nothing else.
+pub(crate) fn cpu(ns: u64) -> Limits {
+    Limits {
+        cpu_ns: ns,
+        ..Limits::ZERO
     }
 }
 
@@ -215,6 +223,9 @@ pub struct Spec {
     /// carved from its limits, and under a parent it is within the
     /// parent's.
     pub modules: modules::Policy,
+    /// How much CPU time of that budget is spent already, by the modules of
+    /// the cell this is the spec of ([`Tree::spec`]).
+    pub modules_spent: u64,
 }
 
 impl Default for Spec {
@@ -229,6 +240,7 @@ impl Default for Spec {
             cpu_max: u32::MAX,
             cpus: 0,
             modules: modules::Policy::EMPTY,
+            modules_spent: 0,
         }
     }
 }
@@ -356,23 +368,6 @@ impl Node {
     pub fn on_parent_end(&self) -> OnParentEnd {
         self.on_parent_end
     }
-    /// What a creator would give a cell to make it as this one: its
-    /// limits, its policy for when its parent ends and its policies (a
-    /// snapshot keeps them, and a refused move puts them back).
-    pub fn spec(&self) -> Spec {
-        let p = &self.policy;
-        Spec {
-            limits: self.limits,
-            on_parent_end: self.on_parent_end,
-            egress: p.egress.clone(),
-            ceiling: Some(p.ceiling.clone()),
-            label: p.label.clone(),
-            weight: p.weight,
-            cpu_max: p.cpu_max,
-            cpus: p.cpus,
-            modules: p.modules.clone(),
-        }
-    }
     /// Its policies, shared and immutable.
     pub fn policy(&self) -> &Arc<Policy> {
         &self.policy
@@ -449,6 +444,9 @@ pub struct Ended {
     /// The cells that were to be kept and ended (their subtrees are in
     /// `gone`), with why.
     pub unfit: Vec<(u32, &'static str)>,
+    /// Of each cell that was to be kept below capped ones that ended: such a
+    /// capped cell, the kept one, and how many share what the first owes.
+    pub owed: Vec<(u32, u32, u32)>,
     /// Empty, with room for as many cells as `promoted`, made before the
     /// tree changed: for the kernel to list those of `promoted` it refuses
     /// without allocating once the cells ended.
@@ -468,6 +466,9 @@ pub struct Change {
     top: u32,
     /// The subtree that changes, its top first (empty: nothing does).
     sub: Vec<u32>,
+    /// The CPU time each of `sub` used, spent before it moves (design D7 of
+    /// `spend-module-cpu-time`); empty if none used any.
+    used: Vec<u64>,
     /// The subtree's policies after the change, in its order (empty: as
     /// they are).
     policies: Vec<Arc<Policy>>,
@@ -506,6 +507,7 @@ impl Change {
         Self {
             top: id,
             sub: Vec::new(),
+            used: Vec::new(),
             policies: Vec::new(),
             places: Vec::new(),
             moved: None,
@@ -1019,6 +1021,39 @@ impl Tree {
             .unwrap_or(0)
     }
 
+    /// What a creator would give a cell to make it as cell `id`: its
+    /// limits, its policy for when its parent ends and its policies (a
+    /// snapshot keeps them, and a refused move puts them back).
+    pub fn spec(&self, id: u32) -> Option<Spec> {
+        let n = self.get(id)?;
+        let p = &n.policy;
+        Some(Spec {
+            limits: n.limits,
+            on_parent_end: n.on_parent_end,
+            egress: p.egress.clone(),
+            ceiling: Some(p.ceiling.clone()),
+            label: p.label.clone(),
+            weight: p.weight,
+            cpu_max: p.cpu_max,
+            cpus: p.cpus,
+            modules: p.modules.clone(),
+            modules_spent: if n.moduled() { self.spent(id) } else { 0 },
+        })
+    }
+
+    /// The module budget of `n` in force, as limits: its policy's, less the
+    /// CPU time spent (design D2 of `spend-module-cpu-time`).
+    fn budget_of(&self, n: &Node) -> Limits {
+        let budget = n.modules().budget().as_limits();
+        budget.left(cpu(self.spent(n.id)))
+    }
+
+    /// The module budget of cell `id` in force, for the operator to see.
+    pub fn module_budget(&self, id: u32) -> Option<modules::Budget> {
+        let n = self.get(id).filter(|n| n.moduled())?;
+        Some(modules::Budget::of_limits(self.budget_of(n)))
+    }
+
     /// What cell `id` reserved from its limits: its module budget whole,
     /// and the sum of its other children's charges.
     fn reserved_by(&self, id: u32) -> Limits {
@@ -1033,7 +1068,7 @@ impl Tree {
         // thousands of cells, and every move and quota sync sums this.
         let n = self.node(id);
         let mut sum = match n.moduled() {
-            true => n.modules().budget().as_limits(),
+            true => self.budget_of(n),
             false => Limits::ZERO,
         };
         let mut modules = 0u64;
@@ -1059,8 +1094,7 @@ impl Tree {
 
     /// What is left of cell `id`'s module budget.
     fn modules_free(&self, id: u32) -> Limits {
-        let budget = self.node(id).modules().budget().as_limits();
-        budget.left(self.modules_used(id))
+        self.budget_of(self.node(id)).left(self.modules_used(id))
     }
 
     /// Whether cell `id` is a module child or below one: its reservation
@@ -1471,6 +1505,9 @@ impl Tree {
         let mut node = self.made(id, parent, domain, spec)?;
         node.set(MODULE, module);
         let i = self.insert_at(id)?;
+        if module {
+            reserve(&mut self.extras, 1)?;
+        }
         node.pid = match number {
             Number::Unlike(skip) => self.enroll(domain, skip, 1)?,
             Number::Again(pid) => {
@@ -1481,6 +1518,9 @@ impl Tree {
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.link(id, parent);
+        if module {
+            self.start_spending(parent);
+        }
         Ok(())
     }
 
@@ -1522,8 +1562,9 @@ impl Tree {
         if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&spec.weight) {
             return Err(Error::Invalid);
         }
-        if !spec.modules.is_empty() {
-            let budget = spec.modules.budget();
+        let modules = spec.modules.less(spec.modules_spent)?;
+        if !modules.is_empty() {
+            let budget = modules.budget();
             if budget != modules::Budget::ZERO && !spec.limits.bounded() {
                 return Err(Error::Unlimited);
             }
@@ -1540,7 +1581,7 @@ impl Tree {
             weight: spec.weight,
             cpu_max: spec.cpu_max,
             cpus: spec.cpus,
-            modules: spec.modules,
+            modules,
         };
         let depth = if parent == HOST {
             1
@@ -1725,11 +1766,17 @@ impl Tree {
         };
         reserve(&mut self.nodes, ids.len())?;
         self.extras_room(ids.len())?;
-        // An exclusive CPU set stays with one domain.
+        // An exclusive CPU set stays with one domain, and the CPU time its
+        // modules spent does not come back.
         let set = self.nodes[si].policy.cpus != 0;
-        let policy = match set {
+        let spent = match self.nodes[si].moduled() {
+            true => self.spent(source),
+            false => 0,
+        };
+        let policy = match set || spent != 0 {
             true => Some(self.shared(Policy {
                 cpus: 0,
+                modules: self.nodes[si].modules().less(spent)?,
                 ..Policy::clone(&self.nodes[si].policy)
             })?),
             false => None,
@@ -1750,6 +1797,7 @@ impl Tree {
             (n.id, n.first_child, n.next_sibling, n.children) = (id, HOST, HOST, 0);
             if let Some(p) = &policy {
                 n.policy = p.clone();
+                n.set(MODULED, !p.modules.is_empty());
             }
             self.policed.tally(&self.nodes[i].policy, true);
             let p = first + k as u32;
@@ -1925,7 +1973,14 @@ impl Tree {
         if depth + self.height(&sub) > DEPTH_MAX {
             return Err(Error::TooDeep);
         }
-        let charge = n.limits.charge();
+        // What its subtree used is paid for where it used it: it moves with
+        // what is left.
+        let mut used = Vec::new();
+        if sub.iter().any(|&c| usage(c).cpu_ns != 0) {
+            reserve(&mut used, sub.len())?;
+            used.extend(sub.iter().map(|&c| usage(c).cpu_ns));
+        }
+        let charge = n.limits.left(cpu(self.leaves(&sub, usage))).charge();
         // Egress, ceiling and caps of the subtree under its new parent.
         let mut narrowed = Vec::new();
         if to != HOST {
@@ -1970,6 +2025,7 @@ impl Tree {
         Ok(Change {
             top: id,
             sub,
+            used,
             policies: narrowed,
             places,
             moved: Some(Move {
@@ -2010,11 +2066,13 @@ impl Tree {
         let Change {
             top,
             sub,
+            used,
             policies,
             moved,
             cpus,
             ..
         } = change;
+        self.spend_used(&sub, used);
         if let Some(Move {
             to,
             by,
@@ -2154,23 +2212,75 @@ impl Tree {
         }
     }
 
-    /// `ns` of CPU time, used by children of cell `id` that ended, are
-    /// spent: they leave its limit and those of its ancestors for good, each
-    /// one's free budget as it was with the children alive. At most what
-    /// `id` may still use itself: a child can end a time slice past its
-    /// limit. A module budget is counted whole in the limits above it, so
-    /// nothing changes above a module child.
-    pub fn spend(&mut self, id: u32, ns: u64) {
-        let Some(own) = self.own(id) else { return };
-        let spent = Limits {
-            cpu_ns: ns.min(own.cpu_ns),
-            ..Limits::ZERO
+    /// `ns` of CPU time, used by a child of cell `id` that ended (a module
+    /// child with `module`) and by those below it, are spent (design D1 of
+    /// `spend-module-cpu-time`): they leave the limits of `id` and of its
+    /// ancestors for good, and the module budgets on the way, each one's
+    /// free budget as it was with the child alive. At most what is left of
+    /// what the child's limit came from, the module budget or what `id` may
+    /// still use itself: a child can end a time slice past its limit.
+    pub fn spend(&mut self, id: u32, module: bool, ns: u64) {
+        if self.get(id).is_none() {
+            return;
+        }
+        let left = match module {
+            true => self.modules_free(id),
+            false => self.free(id, Limits::ZERO),
         };
-        let mut at = id;
-        while at != HOST {
+        let spent = ns.min(left.cpu_ns);
+        let (mut at, mut module) = (id, module);
+        while at != HOST && spent != 0 {
+            if module {
+                self.spend_modules(at, spent);
+            }
             let n = self.node_mut(at);
-            n.limits = n.limits.left(spent);
-            at = if n.is_module() { HOST } else { n.parent };
+            n.limits = n.limits.left(cpu(spent));
+            (at, module) = (n.parent, n.is_module());
+        }
+    }
+
+    /// What cells below cell `id`, each having used `usage`, used past their
+    /// limits: its module children's time, then its other children's.
+    fn past(&self, id: u32, usage: Usage) -> (u64, u64) {
+        let (mut modules, mut others) = (0u64, 0u64);
+        for c in self.children(id) {
+            let past = usage(c).cpu_ns;
+            let past = past.saturating_sub(self.free(c, Limits::ZERO).cpu_ns);
+            let sum = match self.node(c).is_module() {
+                true => &mut modules,
+                false => &mut others,
+            };
+            *sum = sum.saturating_add(past);
+        }
+        (modules, others)
+    }
+
+    /// How much CPU time leaves the limit of the top of the subtree `sub`,
+    /// each cell of it having used `usage`, once
+    /// [`spend_used`](Self::spend_used) spends that.
+    fn leaves(&self, sub: &[u32], usage: Usage) -> u64 {
+        sub.iter().fold(0, |sum: u64, &c| {
+            let own = self.free(c, Limits::ZERO).cpu_ns;
+            let used = usage(c).cpu_ns.min(own);
+            let (modules, others) = self.past(c, usage);
+            sum.saturating_add(used)
+                .saturating_add(others.min(own - used))
+                .saturating_add(modules.min(self.modules_free(c).cpu_ns))
+        })
+    }
+
+    /// Spends the CPU time `used` that each cell of the subtree `sub` used
+    /// (design D7 of `spend-module-cpu-time`): from what the cell may use
+    /// itself, and what is past that as at the cell's end.
+    fn spend_used(&mut self, sub: &[u32], mut used: Vec<u64>) {
+        for (&c, used) in sub.iter().zip(&mut used) {
+            let own = self.free(c, Limits::ZERO).cpu_ns;
+            self.spend(c, false, *used);
+            *used = used.saturating_sub(own);
+        }
+        for (&c, past) in sub.iter().zip(used) {
+            let (parent, module) = (self.node(c).parent, self.node(c).is_module());
+            self.spend(parent, module, past);
         }
     }
 
@@ -2199,9 +2309,15 @@ impl Tree {
 
     /// The CPU cap each of the cells `kept` gets when the cells `gone` above
     /// them end (design D3 of `bound-promotion`): the smaller of its own
-    /// and its even part of every cap that ends above it.
-    fn caps_left(&self, gone: &[u32], kept: &[u32]) -> Result<Vec<u32>, Error> {
-        let mut caps = Vec::new();
+    /// and its even part of every cap that ends above it; and
+    /// [`Ended::owed`].
+    #[allow(clippy::type_complexity, reason = "the two lists of `Ended`")]
+    fn caps_left(
+        &self,
+        gone: &[u32],
+        kept: &[u32],
+    ) -> Result<(Vec<u32>, Vec<(u32, u32, u32)>), Error> {
+        let (mut caps, mut owed) = (Vec::new(), Vec::new());
         reserve(&mut caps, kept.len())?;
         caps.extend(kept.iter().map(|&p| self.node(p).cpu_max()));
         // The capped cells that end and how many are kept below each.
@@ -2213,7 +2329,7 @@ impl Tree {
             }
         }
         if capped.is_empty() {
-            return Ok(caps);
+            return Ok((caps, owed));
         }
         capped.sort_unstable();
         let find = |capped: &[(u32, u32)], g: u32| capped.binary_search_by_key(&g, |c| c.0).ok();
@@ -2232,11 +2348,13 @@ impl Tree {
             while at != end {
                 if let Some(i) = find(&capped, at) {
                     *cap = (*cap).min(self.node(at).cpu_max() / capped[i].1);
+                    reserve(&mut owed, 1)?;
+                    owed.push((at, p, capped[i].1));
                 }
                 at = self.node(at).parent;
             }
         }
-        Ok(caps)
+        Ok((caps, owed))
     }
 
     /// Ends cell `id` (design D3): each child whose policy is `Promote`
@@ -2353,7 +2471,8 @@ impl Tree {
         // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
         let to = self.cpu_holder(parent).unwrap_or(HOST);
-        let mut caps = self.caps_left(&ended.gone, &ended.promoted)?;
+        let (mut caps, owed) = self.caps_left(&ended.gone, &ended.promoted)?;
+        ended.owed = owed;
         // As roots, they take their parts of their root's weight: of the
         // domain's CPU time, or once the root itself ends and uses none, of
         // what those kept had of it.
@@ -2551,7 +2670,7 @@ impl Tree {
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
             return Err(Error::Budget);
         }
-        if n.moduled() && !n.modules().budget().as_limits().fits(limits) {
+        if n.moduled() && !self.budget_of(n).fits(limits) {
             return Err(Error::Budget);
         }
         let parent = n.parent;
@@ -2639,6 +2758,7 @@ impl Tree {
         Ok(Change {
             top: id,
             sub,
+            used: Vec::new(),
             policies: narrowed,
             places,
             moved: None,
@@ -2714,7 +2834,7 @@ impl Tree {
         if policy.budget() != modules::Budget::ZERO && !n.limits.bounded() {
             return Err(Error::Unlimited);
         }
-        let old = n.modules().budget().as_limits();
+        let old = self.budget_of(n);
         let free = self.free(id, usage(id)).add(old);
         let budget = policy.budget().as_limits();
         if !budget.fits(free) || !self.modules_used(id).fits(budget) {
@@ -2728,6 +2848,7 @@ impl Tree {
         let n = self.node_mut(id);
         n.policy = policy;
         n.set(MODULED, moduled);
+        self.spent_none(id);
         Ok(())
     }
 
@@ -2770,7 +2891,7 @@ impl Tree {
             if count != usize::from(n.children) || count > usize::from(CHILDREN_MAX) {
                 return Err("children miscounted");
             }
-            let budget = n.modules().budget().as_limits();
+            let budget = self.budget_of(n);
             let (mut sum, mut modules) = (budget, Limits::ZERO);
             for c in self.children(n.id) {
                 let c = self.get(c).ok_or("a child not in the tree")?;
@@ -2797,6 +2918,9 @@ impl Tree {
             }
             if n.is_module() && n.is_root() {
                 return Err("a root module child");
+            }
+            if n.is_module() && !self.spends(n.parent) {
+                return Err("a module child its parent could not pay for");
             }
             if n.moduled() == n.modules().is_empty() {
                 return Err("a module policy flagged wrongly");

@@ -82,7 +82,8 @@ host
 ## Budgets: no fork bombs
 
 A child's memory, CPU time, sockets and number of descendants are carved
-from its parent's budget when it is created, and come back when it ends.
+from its parent's budget when it is created, and come back when it ends,
+except the CPU time it used: that is spent, for its parent too.
 
 - A subtree can never hold more than its root was given.
 - Children are reserved, only: siblings never compete, so one cannot
@@ -446,6 +447,9 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
   shares memory copy-on-write, in memory and on disk (delta files).
   Loaded modules are public objects, shared by every domain, and each
   module child reseeds after its copy.
+- **The CPU time modules use is spent**: from the agent's module budget
+  and its own limit, whichever way a module ends. An agent cannot buy more
+  by adding the same module again.
 - **File-only modules** are read-only views.
 - **The agent adds modules itself**, within a whitelist and a budget set
   when it was created. Sensitive modules, and anything that would give

@@ -290,6 +290,24 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
     }
 
+    /// After caps changed: entries asleep until the end of a stop that now
+    /// ends sooner look again, onto CPU 0's queue or back to sleep.
+    pub fn unhold(&mut self) {
+        while let Some(until) = self.share.sooner() {
+            let first = |s: &Self| s.sleeping.partition_point(|e| e.0 < until);
+            // One that sleeps again goes before these, or after them all.
+            for _ in first(self)..self.sleeping.partition_point(|e| e.0 <= until) {
+                let Some((_, _, key, entry)) = self.sleeping.remove(first(self)) else {
+                    break;
+                };
+                match entry {
+                    Some(entry) => self.push(0, key, entry, true),
+                    None => self.holes -= 1,
+                }
+            }
+        }
+    }
+
     /// Tells the share the queues again if its weights changed.
     #[inline]
     fn refresh(&mut self) {

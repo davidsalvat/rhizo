@@ -489,7 +489,7 @@ impl Host {
     /// the run ends.
     #[cold]
     #[inline(never)]
-    fn gather(&mut self) {
+    pub(super) fn gather(&mut self) {
         let ended = self.shared.with(|s| core::mem::take(&mut s.ended));
         if !ended.is_empty() {
             self.record_ended(ended);

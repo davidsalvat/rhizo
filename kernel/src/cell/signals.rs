@@ -205,6 +205,14 @@ impl Host {
                 park::Unparked::Kept => runs = post_kept(&mut live),
             }
             runs |= post(&mut live, notice);
+            // What a CPU cap holds ends now, not at its next turn (design D4
+            // of `owe-cap-overrun`).
+            if let Some(sig) = ends_by(&live)
+                && self.locked(|s| s.sched.held(live.cell.id))
+            {
+                self.end(live, Ending::Signal(sig.into()));
+                return Posted::Live;
+            }
             self.requeue(live, if runs { None } else { wake });
             return Posted::Live;
         }
@@ -343,6 +351,12 @@ pub(super) fn restored(live: &mut Live, state: SignalState, back: bool) {
     live.cell.threads.alarm = alarm;
     let key = fp_key(live.cell.id, live.cell.threads.current().tid);
     with_cell(live, None, key, |abi, cell, cx| abi.wake(cell, cx));
+}
+
+/// The signal pending in `live` that ends it once a thread takes it, if any.
+fn ends_by(live: &Live) -> Option<u8> {
+    let s = live.cell.signals.as_deref()?;
+    live.cell.threads.iter().find_map(|t| s.fatal(t.tid))
 }
 
 /// Posts `notice` into `live`, out of every CPU: whether a thread of it

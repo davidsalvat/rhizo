@@ -1075,6 +1075,25 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
     p
 }
 
+/// Adds `python` with `ns` of CPU time, and again each time the host wakes
+/// it, until refused; tells what each add gave.
+fn again(ns: u64) -> i32 {
+    let k = kernel_now();
+    for round in 0..100u8 {
+        let mut p = Payload::new();
+        p.bytes(b"python").bytes(b"3");
+        p.bytes(&[b'm', b'0' + round / 10, b'0' + round % 10]);
+        p.u64(1 << 20).u64(ns).u32(1).u32(1);
+        let e = ask(k, ADD, p.get(), &[]).0;
+        line(b"add", e);
+        if e != 0 {
+            break;
+        }
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+    0
+}
+
 /// The memory, the CPU time and the sockets of limits that start at `at`:
 /// what a line says of a request without each, where it is and its length.
 fn lacking(at: usize) -> [(&'static [u8], usize, usize); 3] {
@@ -1730,6 +1749,7 @@ fn main() -> i32 {
             }
             modules()
         }
+        Some(b"again") => again(rhizo_cells::arg(2).map_or(0, rhizo_cells::number) as u64),
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),
         Some(b"once") => once(),
