@@ -1,0 +1,128 @@
+diff --git a/crates/rhizo-sched/src/lib.rs b/crates/rhizo-sched/src/lib.rs
+index c691cad..7fe79ef 100644
+--- a/crates/rhizo-sched/src/lib.rs
++++ b/crates/rhizo-sched/src/lib.rs
+@@ -805,6 +805,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
+         }
+     }
+ 
++    /// How many times an entry joined a queue: between two reads, how many
++    /// did.
++    pub fn arrivals(&self) -> u64 {
++        self.arrivals
++    }
++
+     /// Number of runnable entries, in every queue.
+     pub fn runnable(&self) -> usize {
+         self.queues.iter().map(VecDeque::len).sum()
+diff --git a/kernel/src/cell/sched.rs b/kernel/src/cell/sched.rs
+index a6bd3cf..db40e1e 100644
+--- a/kernel/src/cell/sched.rs
++++ b/kernel/src/cell/sched.rs
+@@ -162,6 +162,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
+         }
+         let now = now_ns();
+         wake_woken(s, cpu, || now);
++        let before = s.sched.arrivals();
+         if prof::on() {
+             // When each due cell joins a queue, for its latency.
+             let q = if oldest { 0 } else { cpu };
+@@ -185,7 +186,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
+             s.taken[cpu] = now;
+             s.idle &= !(1 << cpu);
+             if s.idle != 0 || s.timer.armed().is_some() {
+-                cover(s, cpu, now);
++                cover(s, cpu, now, before);
+             }
+             return Take::Run(live, now);
+         }
+@@ -194,7 +195,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
+             s.taken[cpu] = now; // the last CPU to leave gives the cell back
+             s.idle &= !(1 << cpu);
+             if s.idle != 0 || s.timer.armed().is_some() {
+-                cover(s, cpu, now);
++                cover(s, cpu, now, before);
+             }
+             let nudged = !s.nudged.is_empty() && s.nudged.remove(&gang.1);
+             return Take::Join(gang, nudged);
+@@ -287,12 +288,15 @@ fn next_wake(s: &Shared, cpu: usize, now: u64) -> Option<u64> {
+ }
+ 
+ /// `cpu` took work: wakes an idle CPU so that its timer covers the
+-/// earliest deadline, if none does (design D1 of `add-tickless-idle`).
+-/// Under the host's lock: rare, only when a deadline loses its timer. Out
+-/// of line, so that taking a cell with no CPU idle costs a test.
++/// earliest deadline, if none does (design D1 of `add-tickless-idle`), and,
++/// if its look at the sleepers (`before` it, that many had joined a queue)
++/// made several cells runnable, one for each beyond the first (change
++/// `wake-idle-cpus`): nobody else was told of them. Under the host's lock:
++/// rare, only with a CPU idle. Out of line, so that taking a cell with none
++/// costs a test.
+ #[cold]
+ #[inline(never)]
+-fn cover(s: &mut Shared, cpu: usize, now: u64) {
++fn cover(s: &mut Shared, cpu: usize, now: u64, before: u64) {
+     if s.idle == 0 {
+         // No CPU idles: busy CPUs look at every slice's end. Only an idle
+         // CPU holds the timer, so it was this one, if any.
+@@ -301,9 +305,17 @@ fn cover(s: &mut Shared, cpu: usize, now: u64) {
+     }
+     s.timer.leave(cpu);
+     let next = next_wake(s, cpu, now);
+-    if let Some(other) = s.timer.cover(next, s.idle) {
+-        crate::smp::wake(other);
++    let mut wake = s.timer.cover(next, s.idle).map_or(0, |other| 1 << other);
++    let due = s.sched.arrivals() - before;
++    // With exclusive sets, `wake_classes` did so.
++    if due > 1 && s.sched.sets().is_none() {
++        let mut idle = s.idle;
++        for _ in 1..due.min(MAX_CPUS as u64) {
++            wake |= idle & idle.wrapping_neg();
++            idle &= idle.wrapping_sub(1);
++        }
+     }
++    wake_cpus(wake);
+ }
+ 
+ /// Wakes the cells whose sockets changed since the last call (design D2 of
+diff --git a/kernel/src/tests/smp.rs b/kernel/src/tests/smp.rs
+index 74e8ccb..f4c02b1 100644
+--- a/kernel/src/tests/smp.rs
++++ b/kernel/src/tests/smp.rs
+@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
+     ktest_case!(memory_set_aside_is_given_once),
+     ktest_case!(timed_waits_last_as_long_on_every_cpu),
+     ktest_case!(idle_cpus_wake_only_for_deadlines),
++    ktest_case!(cells_due_together_run_together, 2),
+     ktest_case!(a_run_with_a_time_limit_ends_on_time),
+     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
+     ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
+@@ -175,6 +176,28 @@ fn idle_cpus_wake_only_for_deadlines() {
+     assert!(took < 400_000_000, "the 300 ms sleeper took {took} ns");
+ }
+ 
++/// Spec `multi-core`, "Cells due together": three cells wake at the same
++/// moments while every CPU idles, and each then keeps its CPU for 8 ms, less
++/// than a slice. The CPU whose timer covers the deadline takes one and wakes
++/// a CPU for the next, which does the same: they all start before any can
++/// have stopped, where the others waited for the first to stop. In one of
++/// the 20 moments at least, as a busy host may hold a CPU back in any.
++fn cells_due_together_run_together() {
++    if crate::smp::count() < 3 {
++        return; // each needs a CPU
++    }
++    let mut host = Host::new();
++    host.wait_unwatched();
++    let cells = [(); 3].map(|()| spawn(&mut host, "sleeper", &[b"8", b"together"]));
++    host.run(|h| cells.iter().all(|&c| h.finished(c).is_some()));
++    let said = cells.map(|c| ended(&host, c));
++    for (ending, out) in &said {
++        assert_eq!((*ending, out.len()), (Ending::Exit(0), 20));
++    }
++    let soon = |at: usize| said.iter().all(|(_, out)| out.as_bytes()[at] == b'.');
++    assert!((0..20).any(soon), "one always waited: {said:?}");
++}
++
+ /// Cells that sleep an hour while every CPU idles: a run limited to 50 ms
+ /// ends soon after its limit (500 ms leaves room for an emulated machine on
+ /// a busy host, far below the hardware's longest wait, 2 s or more), again

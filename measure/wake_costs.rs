@@ -82,6 +82,32 @@ pub(super) fn wake_costs(console: &mut dyn rhizo_hal::Console) {
         host.run(|_| false);
         bench_ns(bench_clock() - t0).unwrap_or(0)
     });
+    // Cells due at the same 20 moments, each then busy for some time: from
+    // the moment until the last stopped, the mean over the moments.
+    fn together(cells: usize, us: &[u8]) -> u64 {
+        let mut host = Host::new();
+        let argv: [&[u8]; 3] = [b"sleeper", us, b"gain"];
+        let ids: Vec<u32> = (0..cells)
+            .map(|_| host.spawn(test_image("sleeper"), &argv, true, false).expect("spawn"))
+            .collect();
+        host.run(|_| false);
+        let mut last = [0u64; 20];
+        for id in ids {
+            let out = &host.finished(id).expect("ended").output;
+            assert_eq!(out.len(), 20 * 8);
+            for (last, d) in last.iter_mut().zip(out.chunks(8)) {
+                let us = d.iter().fold(0, |n, &c| n * 10 + u64::from(c - b'0'));
+                *last = us.max(*last);
+            }
+        }
+        last.iter().sum::<u64>() * 1000 / 20
+    }
+    say("due2_x_2ms", 1, &mut || together(2, b"2000"));
+    say("due3_x_5ms", 1, &mut || together(3, b"5000"));
+    say("due4_x_5ms", 1, &mut || together(4, b"5000"));
+    say("due8_x_2ms", 1, &mut || together(8, b"2000"));
+    say("due4_x_20us", 1, &mut || together(4, b"20"));
+    say("due20_x_20us", 1, &mut || together(20, b"20"));
     // An idle machine: 20 cells asleep for a second.
     say("asleep_1s", 1, &mut || {
         let mut host = Host::new();
