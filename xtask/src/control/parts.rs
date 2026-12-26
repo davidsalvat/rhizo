@@ -3,20 +3,25 @@
 
 use super::{Event, Transfer, Vm, done, receive, run_options};
 use crate::Result;
-use crate::vmm::{self, Accel, Vmm};
+use crate::vmm::{Accel, Vmm};
 use rhizo_control::{Body, Limits, Message, Placement, Request, Run};
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longest wait for a reply.
 const WAIT: Duration = Duration::from_secs(60);
+/// Longest a transfer whose client is gone may take to fail once its turn
+/// comes: no time limit of its own.
+const GONE_WAIT: Duration = Duration::from_secs(1);
 /// The ballast a saved cell fills, in MiB: far more than the network holds
 /// while the host reads nothing.
 const BALLAST_MIB: &str = "16";
+/// The VM's memory: room for the roots below and a file in flight.
+const MEMORY_MIB: u32 = 512;
 
 /// On 1 and 4 CPUs: the operator's `list` and `kill` are answered while a
 /// save and a load wait for the host; the saved cell is resumed, forked
@@ -25,7 +30,7 @@ const BALLAST_MIB: &str = "16";
 /// holds is given back on every way out.
 pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     for cpus in [1, 4] {
-        let opts = run_options(accel, cpus, vmm::DEFAULT_MEMORY_MIB);
+        let opts = run_options(accel, cpus, MEMORY_MIB);
         let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
         let on = |e: String| format!("{cpus} CPUs: {e}");
         save_in_parts(vm, vmm).map_err(on)?;
@@ -110,7 +115,13 @@ fn answered(vm: &mut Vm) -> Result {
         return Err("`list` replied no list".into());
     };
     let other = ballast(vm, 0)?;
-    done(vm, &Request::Kill(other)).map(drop)
+    gone(vm, other)
+}
+
+/// Kills `cell` and forgets it, its budget back with its parent.
+fn gone(vm: &mut Vm, cell: u32) -> Result {
+    done(vm, &Request::Kill(cell))?;
+    done(vm, &Request::Kill(cell)).map(drop)
 }
 
 /// A save whose host reads nothing until the cell was resumed, forked and
@@ -132,6 +143,16 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
         track: false,
         since: None,
     })?;
+    // One more, whose client is gone before its turn.
+    let late = ballast(vm, 0)?;
+    done(vm, &Request::Suspend(late))?;
+    let host = Transfer::new(vmm)?.host;
+    let waits = vm.submit(&Request::Save {
+        cell: late,
+        host,
+        track: false,
+        since: None,
+    })?;
     answered(vm)?;
     done(vm, &Request::Resume(cell))?;
     let fork = Request::Fork {
@@ -145,8 +166,8 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
         Body::Cells(c) => c.first().copied().ok_or("`fork` made no cell")?,
         other => return Err(format!("`fork` replied {other:?}")),
     };
-    done(vm, &Request::Kill(copy))?;
-    done(vm, &Request::Kill(cell))?;
+    gone(vm, copy)?;
+    gone(vm, cell)?;
     let _ = go.send(());
     let Message::Done {
         body: Body::Bytes(n),
@@ -155,6 +176,17 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     else {
         return Err("the save failed".into());
     };
+    let t0 = Instant::now();
+    if let Message::Done { .. } = reply_to(vm, waits)? {
+        return Err("a save whose client is gone succeeded".into());
+    }
+    if t0.elapsed() > GONE_WAIT {
+        return Err(format!(
+            "a save whose client is gone failed after {:?}",
+            t0.elapsed()
+        ));
+    }
+    gone(vm, late)?;
     let bytes = got.join().map_err(|_| "the transfer panicked")??;
     if bytes.len() as u64 != n {
         return Err(format!(
@@ -164,7 +196,7 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     }
     let (loaded, _) = super::load(vm, vmm, bytes, false)?;
     done(vm, &Request::Resume(loaded))?;
-    done(vm, &Request::Kill(loaded)).map(drop)
+    gone(vm, loaded)
 }
 
 /// How the host ends a load it was asked for.
@@ -185,7 +217,7 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     let cell = ballast(vm, 0)?;
     done(vm, &Request::Suspend(cell))?;
     let (file, _) = super::save(vm, vmm, cell)?;
-    done(vm, &Request::Kill(cell))?;
+    gone(vm, cell)?;
     for end in [End::ParentGone, End::ScopeGone, End::Cut] {
         let on = |e: String| format!("{end:?}: {e}");
         let before = free(vm)?;
@@ -240,7 +272,7 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
             )));
         }
         if !matches!(end, End::Cut) {
-            done(vm, &Request::Kill(parent)).map_err(on)?;
+            gone(vm, parent).map_err(on)?;
         }
         let _ = go.send(());
         if let Message::Done { .. } = reply_to(vm, id).map_err(on)? {
@@ -250,7 +282,7 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
             .map_err(|_| "the transfer panicked")?
             .map_err(on)?;
         if matches!(end, End::Cut) {
-            done(vm, &Request::Kill(parent)).map_err(on)?;
+            gone(vm, parent).map_err(on)?;
         }
         let after = free(vm)?;
         if after != before {
