@@ -3,7 +3,7 @@
 
 use super::cpu::{index, read_cr2, wrmsr};
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use rhizo_cell::cpu::{Features, Seen};
 use rhizo_cell::{FpState, Registers};
 use rhizo_core::exception::{self, ExceptionInfo};
@@ -37,6 +37,8 @@ pub const TLB_FLUSH_IS_BROADCAST: bool = false;
 unsafe extern "C" {
     fn rhizo_enter_cell(regs: *mut Registers, sysret: u64) -> u64;
     fn rhizo_enter_cell_kpti(regs: *mut Registers, sysret: u64) -> u64;
+    fn rhizo_enter_cell_clear(regs: *mut Registers, sysret: u64) -> u64;
+    fn rhizo_enter_cell_kpti_clear(regs: *mut Registers, sysret: u64) -> u64;
 }
 
 /// Why a cell stopped running.
@@ -409,23 +411,14 @@ fn load_cr3(value: u64) {
 pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Trap {
     let cr3 = root | tag as u64;
     let cpu = index();
-    // One test of KPTI on the way (design D2 of `add-kpti`): each case has
-    // its own copy of the entry code, and this path is the one from before.
-    let vector = if KPTI.load(Ordering::Relaxed) {
-        enter_with_kpti(cpu, cr3, tag, flush, regs)
+    // One test of what this CPU needs on the way (design D2 of `add-kpti`,
+    // D5 of `contain-speculation`): each case has its own copy of the entry
+    // code, and this path is the one from before.
+    let needs = NEEDS.load(Ordering::Relaxed);
+    let vector = if needs != 0 {
+        enter_with_needs(needs, cpu, cr3, tag, flush, regs)
     } else {
-        let other = USER_CR3[cpu].swap(cr3, Ordering::Relaxed) != cr3 || flush;
-        if other {
-            // `set_kpti` puts every CPU on the kernel's tables: the first
-            // entry after it comes here and points `SYSCALL` at the entry
-            // without KPTI.
-            if KPTI_ENTRY[cpu].swap(false, Ordering::Relaxed) {
-                super::cpu::set_syscall_entry(false);
-            }
-            let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
-            load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
-        }
-        let sysret = prepare_entry(cpu, other, regs);
+        let sysret = load_cell(cpu, cr3, tag, flush, regs);
         // SAFETY: `regs` lives across the call; the entry code returns to
         // ring 3 with user selectors and only the user flags, and comes back
         // through the SYSCALL entry or a ring-3 exception, which restore the
@@ -437,6 +430,13 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
         0,
         "the kernel runs with a cell's direction or alignment-check flag"
     );
+    #[cfg(feature = "ktest")]
+    ENTERED[cpu][match vector {
+        256 => 0,
+        32.. => 1,
+        _ => 2,
+    }]
+    .fetch_add(1, Ordering::Relaxed);
     if vector == 256 {
         return Trap::Syscall;
     }
@@ -465,24 +465,60 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
     }))
 }
 
-/// [`enter_user`] with KPTI: the cell's CR3 is loaded by the entry code,
-/// last, and the kernel's first on the way back. Kept apart so the path
-/// without KPTI stays as it was.
+/// Loads the cell's tables, without KPTI, and says whether `SYSRETQ` can
+/// return to it.
+#[inline(always)]
+fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> bool {
+    let other = USER_CR3[cpu].swap(cr3, Ordering::Relaxed) != cr3 || flush;
+    if other {
+        // `set_kpti` puts every CPU on the kernel's tables: the first
+        // entry after it comes here and points `SYSCALL` at the entry
+        // without KPTI.
+        if KPTI_ENTRY[cpu].swap(false, Ordering::Relaxed) {
+            super::cpu::set_syscall_entry(false);
+        }
+        let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
+        load_cr3(if keep { cr3 | NO_FLUSH } else { cr3 });
+    }
+    prepare_entry(cpu, other, regs)
+}
+
+/// [`enter_user`] on a CPU that needs KPTI, its buffers cleared on the way
+/// back, or both. With KPTI the cell's CR3 is loaded by the entry code,
+/// last, and the kernel's first on the way back. Kept apart so the path of
+/// a CPU that needs nothing stays as it was.
 #[cold]
 #[inline(never)]
-fn enter_with_kpti(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &mut Registers) -> u64 {
-    if !KPTI_ENTRY[cpu].swap(true, Ordering::Relaxed) {
-        super::cpu::set_syscall_entry(true);
-    }
-    // An untagged cell shares PCID 0 with the kernel: its CR3 always
-    // flushes it, so no kernel translation stays cached while it runs.
-    let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
-    let cr3 = if keep { cr3 | NO_FLUSH } else { cr3 };
-    let other = super::cpu::PERCPU.0[cpu].replace_user_cr3(cr3) || flush;
-    let sysret = prepare_entry(cpu, other, regs);
-    // SAFETY: as in `enter_user`, through the entry pages and the cell's
-    // tables, which map them.
-    unsafe { rhizo_enter_cell_kpti(regs, sysret as u64) }
+fn enter_with_needs(
+    needs: u8,
+    cpu: usize,
+    cr3: u64,
+    tag: u16,
+    flush: bool,
+    regs: &mut Registers,
+) -> u64 {
+    let kpti = needs & KPTI != 0;
+    let sysret = if kpti {
+        if !KPTI_ENTRY[cpu].swap(true, Ordering::Relaxed) {
+            super::cpu::set_syscall_entry(true);
+        }
+        // An untagged cell shares PCID 0 with the kernel: its CR3 always
+        // flushes it, so no kernel translation stays cached while it runs.
+        let keep = PCID.load(Ordering::Relaxed) && tag != 0 && !flush;
+        let cr3 = if keep { cr3 | NO_FLUSH } else { cr3 };
+        let other = super::cpu::PERCPU.0[cpu].replace_user_cr3(cr3) || flush;
+        prepare_entry(cpu, other, regs)
+    } else {
+        load_cell(cpu, cr3, tag, flush, regs)
+    };
+    let enter = match (kpti, needs & CLEARING != 0) {
+        (true, false) => rhizo_enter_cell_kpti,
+        (true, true) => rhizo_enter_cell_kpti_clear,
+        (false, _) => rhizo_enter_cell_clear,
+    };
+    // SAFETY: as in `enter_user`; with KPTI, through the entry pages and
+    // the cell's tables, which map them.
+    unsafe { enter(regs, sysret as u64) }
 }
 
 /// Loads the cell's thread pointer and says whether `SYSRETQ` can return
@@ -583,7 +619,7 @@ pub fn release_user(_root: u64, _tag: u16) {
 /// translations (another CPU may run it next, or free it; design D4 of
 /// `add-smp-scheduling`).
 pub fn leave_user() {
-    if KPTI.load(Ordering::Relaxed) {
+    if kpti() {
         return; // the kernel's tables are loaded already
     }
     let pcid = PCID.load(Ordering::Relaxed);
@@ -599,7 +635,7 @@ pub fn flush_user(root: u64, tag: u16) {
     // With KPTI the cell's tables cannot be loaded in the kernel (they map
     // no kernel code): the caller marks it stale everywhere
     // ([`stale_everywhere`]) and its next entry flushes its PCID.
-    if pcid && tag != 0 && !KPTI.load(Ordering::Relaxed) {
+    if pcid && tag != 0 && !kpti() {
         load_cr3(root | tag as u64); // without bit 63: flushes this PCID
     }
     release_user(root, tag);
@@ -609,15 +645,21 @@ pub fn flush_user(root: u64, tag: u16) {
 /// included, with stale translations of the cell: yes with KPTI, where the
 /// kernel runs on its own PCID and `INVLPG` cannot reach the cell's.
 pub fn stale_everywhere() -> bool {
-    KPTI.load(Ordering::Relaxed)
+    kpti()
 }
 
 // ---------------------------------------------------------------------------
 // KPTI (design D1-D3 of `add-kpti`)
 // ---------------------------------------------------------------------------
 
-/// Whether cells' tables carry only the entry pages of the kernel half.
-static KPTI: AtomicBool = AtomicBool::new(false);
+/// What entering a cell takes on these CPUs: [`KPTI`] and [`CLEARING`]. One
+/// word, so that a CPU that needs neither pays for one test.
+static NEEDS: AtomicU8 = AtomicU8::new(0);
+/// Cells' tables carry only the entry pages of the kernel half.
+const KPTI: u8 = 1 << 0;
+/// The CPU's buffers are cleared before every return to a cell and before
+/// a halt (change `contain-speculation`, design D5).
+const CLEARING: u8 = 1 << 1;
 /// The kernel half of cells' tables with KPTI ([`init_kpti`]).
 static ENTRY_ROOT: AtomicU64 = AtomicU64::new(0);
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
@@ -648,13 +690,39 @@ pub(super) fn amd_like() -> bool {
         || name == [0x6f67_7948, 0x6e65_476e, 0x656e_6975]
 }
 
+/// Turns one of the bits of [`NEEDS`] on or off.
+fn need(bit: u8, on: bool) {
+    if on {
+        NEEDS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        NEEDS.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+/// Clears the CPU's buffers from now on, before every return to a cell and
+/// before a halt, or stops.
+pub fn set_clearing(on: bool) {
+    need(CLEARING, on);
+}
+
+/// Clears this CPU's buffers if [`set_clearing`] says so: before a halt,
+/// where the core's other thread takes over what this one used.
+#[inline(always)]
+pub(super) fn clear_before_halt() {
+    if NEEDS.load(Ordering::Relaxed) & CLEARING != 0 {
+        super::cpu::clear_buffers();
+    }
+}
+
+/// How many times each CPU ran a cell until a system call, until an
+/// interrupt and until a fault.
+#[cfg(feature = "ktest")]
+pub(super) static ENTERED: [[AtomicU64; 3]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 3] }; MAX_CPUS];
+
 /// Whether KPTI is on.
-#[cfg_attr(
-    not(any(feature = "ktest", feature = "bench-cell")),
-    allow(dead_code, reason = "read by the tests and the benchmarks")
-)]
 pub fn kpti() -> bool {
-    KPTI.load(Ordering::Relaxed)
+    NEEDS.load(Ordering::Relaxed) & KPTI != 0
 }
 
 /// Builds the kernel half cells' tables carry with KPTI: the entry code,
@@ -701,7 +769,7 @@ pub fn init_kpti(cpus: usize) {
 /// live. With it, every CPU's entry code loads the kernel's tables first.
 pub fn set_kpti(on: bool) {
     leave_user();
-    KPTI.store(on, Ordering::Relaxed);
+    need(KPTI, on);
     let root = crate::memory::kernel_tables().root();
     let kernel = match (on, PCID.load(Ordering::Relaxed)) {
         (false, _) => 0,
@@ -719,9 +787,7 @@ pub fn set_kpti(on: bool) {
 /// the entry pages.
 pub fn cell_kernel_half() -> rhizo_mm::paging::PageTable<super::platform::Format> {
     match ENTRY_ROOT.load(Ordering::Relaxed) {
-        root if KPTI.load(Ordering::Relaxed) && root != 0 => {
-            rhizo_mm::paging::PageTable::from_root(root)
-        }
+        root if kpti() && root != 0 => rhizo_mm::paging::PageTable::from_root(root),
         _ => crate::memory::kernel_tables(),
     }
 }

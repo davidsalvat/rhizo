@@ -65,6 +65,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
             .as_ref()
             .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
         pin: up.pin,
+        clear_buffers: up.clear_buffers,
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())

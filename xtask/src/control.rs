@@ -390,6 +390,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         pci_card: false,
         cpus,
         pin: false,
+        clear_buffers: false,
         memory_mib,
         bench: None,
         shard: None,
@@ -6168,6 +6169,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     ok(&["down"])?;
     // Its server killed: no VM stays behind, and the next `up` works.
     up_with(&[])?;
+    report::text(&format!(
+        "[xtask] control: `list` with nothing printed: {:?}",
+        list_time(&state)?
+    ));
+    for (cells, serving) in [
+        (1, Serving::Freely),
+        (4, Serving::Freely),
+        (1, Serving::Slowly),
+        (1, Serving::Stopped),
+    ] {
+        let answered = answers_past_output(&state, cells, serving);
+        let (Ok(said) | Err(said)) = &answered;
+        report::text(&format!("[xtask] control: {said}"));
+        must(
+            answered.is_ok(),
+            &format!("cells that print leave room for others and the operator: {said}"),
+            "the end of every cell, and a reply to `list`",
+        )?;
+    }
+    ok(&["down"])?;
+    // Its server killed: no VM stays behind, and the next `up` works.
+    let hidden = up_with(&[])?.contains("--clear-buffers");
     let ended = vmm_ends_with_its_server(&state)?;
     must(
         ended,
@@ -6175,9 +6198,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "its VMM gone within 10 s",
     )?;
     // Each vCPU on a host core of its own, on every VMM (change
-    // `contain-speculation`, design D7).
-    up_with(&["--pin"])?;
+    // `contain-speculation`, design D7), with the clearing of buffers
+    // forced (design D5): where the CPU hides it, the kernel clears and
+    // `rhizo up` no longer warns of it; elsewhere nothing changes.
+    let cleared = up_with(&["--pin", "--clear-buffers"])?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    must(
+        !cleared.contains("--clear-buffers")
+            && console.contains("rhizo: speculation: clearing this CPU's buffers") == hidden,
+        "`rhizo up --clear-buffers` clears where the CPU leaks and hides that it can",
+        "the kernel's line if and only if `rhizo up` named the option, and no more warning of it",
+    )?;
     must(
         console.contains("[rhizo] vCPUs on host CPUs ["),
         "`rhizo up --pin` finds the VMM's vCPU threads and pins them",

@@ -29,7 +29,7 @@ const SMALL_COPY: usize = 64;
 
 /// Runs `f` with the `len` bytes of cell memory at `addr` (`-EFAULT` if
 /// they cannot be read).
-pub(crate) fn with_user_bytes<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn with_user_bytes<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: usize,
@@ -59,7 +59,7 @@ pub(crate) fn with_user_bytes<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// What a call that would wait returns: `-EAGAIN` on a non-blocking
 /// descriptor or once `timeout` passed, else [`BLOCK`].
-pub(crate) fn would_wait<F, M, T, A, S: Services>(
+pub(crate) fn would_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     nonblocking: bool,
     timeout: Option<u64>,
@@ -70,7 +70,7 @@ pub(crate) fn would_wait<F, M, T, A, S: Services>(
     block(cx, timeout).unwrap_or(-EAGAIN)
 }
 
-pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     flags: u64,
@@ -101,7 +101,7 @@ pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
     0
 }
 
-pub(crate) fn eventfd2<F, M, T, A, S>(
+pub(crate) fn eventfd2<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     count: u64,
     flags: u64,
@@ -122,7 +122,7 @@ pub(crate) fn eventfd2<F, M, T, A, S>(
     }
 }
 
-pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -156,7 +156,7 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Serv
 }
 
 #[inline(never)] // its buffer is on the stack
-pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -187,7 +187,7 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     })
 }
 
-pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -212,7 +212,7 @@ pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     }
 }
 
-pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -240,7 +240,10 @@ pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Se
 
 /// The events of `fd`, as `poll` reports them (`POLLRDNORM` and
 /// `POLLWRNORM` with `POLLIN` and `POLLOUT`).
-fn events_of<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: u32) -> Result<u32, Error> {
+fn events_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    fd: u32,
+) -> Result<u32, Error> {
     if cx.fs.status_flags(fd)? & rhizo_fs::O_PATH_FLAG != 0 {
         return Ok(POLLNVAL);
     }
@@ -254,7 +257,7 @@ fn events_of<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: u32) -> Res
 }
 
 /// A `timespec` timeout at `addr` (null: none), in nanoseconds.
-pub(crate) fn timespec_timeout<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn timespec_timeout<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<Option<u64>, i64> {
@@ -262,14 +265,14 @@ pub(crate) fn timespec_timeout<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 }
 
 /// A `timeval` timeout at `addr` (null: none), in nanoseconds.
-pub(crate) fn timeval_timeout<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn timeval_timeout<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<Option<u64>, i64> {
     timeout_at(cx, addr, 1_000_000)
 }
 
-fn timeout_at<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn timeout_at<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     per_second: i64,
@@ -292,7 +295,7 @@ fn timeout_at<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 }
 
 /// `poll`/`ppoll` (the signal mask is ignored: no signals are delivered).
-pub(crate) fn poll<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn poll<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     nfds: u64,
@@ -334,7 +337,7 @@ pub(crate) fn poll<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 
 /// `select`/`pselect6` with descriptors: `a` = nfds, read, write and
 /// exception sets.
-pub(crate) fn select<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn select<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
     timeout: Option<u64>,
@@ -387,7 +390,10 @@ pub(crate) fn select<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     ready
 }
 
-pub(crate) fn epoll_create<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, flags: u64) -> i64 {
+pub(crate) fn epoll_create<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    flags: u64,
+) -> i64 {
     if flags & !O_CLOEXEC != 0 {
         return -EINVAL;
     }
@@ -397,7 +403,7 @@ pub(crate) fn epoll_create<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, f
     }
 }
 
-pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     epfd: u64,
@@ -450,7 +456,7 @@ impl Arch {
 }
 
 /// `epoll_wait`/`epoll_pwait` (the signal mask is ignored).
-pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     epfd: u64,

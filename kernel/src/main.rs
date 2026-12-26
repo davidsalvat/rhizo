@@ -85,7 +85,7 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
 
     // Builds that run cells set up preemption and the other CPUs.
     #[cfg(feature = "cells")]
-    rhizo_core::boot::report_cpus(&mut console, cell::init(options.smp));
+    rhizo_core::boot::report_cpus(&mut console, cell::init(options.smp, options.clear_buffers));
 
     #[cfg(feature = "ktest")]
     let status = rhizo_core::ktest::run(

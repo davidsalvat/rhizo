@@ -36,6 +36,11 @@ pub const MAX_PAYLOAD: usize = 1 << 20;
 /// Bytes of an `Exported` payload besides its block (an `Import`'s take
 /// one fewer).
 const BLOCK_FRAME_LEN: usize = 9;
+/// Bytes of the longest encoded block an `Import` carries.
+pub const BLOCK_MAX: usize = MAX_PAYLOAD - BLOCK_FRAME_LEN;
+/// Most tokens an `Append` or a `Tokens` reply carries: besides them, their
+/// session, their count and `done`.
+pub const TOKENS_MAX: usize = (MAX_PAYLOAD - 9) / 4;
 /// Bytes of a `Hello` frame, and of a `Prove` frame.
 pub const GREETING_LEN: usize = HEADER_LEN + PROOF_LEN;
 /// Bytes of a `Challenge` frame.
