@@ -264,7 +264,7 @@ impl<F: EntryFormat> Machine<F> {
                 }
             }
         }
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: PageTable::<F>::from_root(self.cell.root),
             mem: &mut self.mem,
             tlb: &mut self.tlb,

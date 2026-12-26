@@ -35,6 +35,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_context_refused_half_way_goes_on_from_there),
     ktest_case!(copies_of_a_session_on_its_way_go_on),
     ktest_case!(a_copy_the_broker_refused_goes_on),
+    ktest_case!(answers_in_another_order_reach_their_sessions),
+    ktest_case!(a_close_answered_before_its_turn_owes_nothing),
     ktest_case!(a_context_on_its_way_holds_no_suspend),
     ktest_case!(a_context_not_kept_fails_every_turn),
     ktest_case!(a_request_of_nobody_waits_quietly),
@@ -1493,6 +1495,61 @@ fn a_copy_the_broker_refused_goes_on() {
     Host::refuse_accel_forks(false);
     assert_eq!(Host::accel_sessions_made(), made, "the copy was refused");
     all_go_on(&mut host, &[source, copy], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// Task 1.6 of `broker-provider-calls`: the turns of two domains are in
+/// flight and the broker answers the last one first. Each cell reads its
+/// own answer.
+fn answers_in_another_order_reach_their_sessions() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let modes: [&[u8]; 2] = [b"resume", b"bytes"];
+    let alone = modes.map(|mode| {
+        let id = with_context(&mut host, terms, mode);
+        go(&mut host, id);
+        host.run(|_| false);
+        last_line(&host, id)
+    });
+    assert_ne!(alone[0], alone[1]);
+    let cells = modes.map(|mode| with_context(&mut host, terms, mode));
+    Host::reverse_accel_replies(2);
+    for id in cells {
+        go(&mut host, id);
+    }
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    assert!(Host::accel_replies_reversed(), "in their order");
+    assert_eq!(cells.map(|id| last_line(&host, id)), alone);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Closed while its provider thinks": a cell ends
+/// with its turn in flight and the close is answered first. The late answer
+/// reaches nobody, and neither side has anything left.
+fn a_close_answered_before_its_turn_owes_nothing() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    // It keeps the connection, whose sessions are counted.
+    let other = with_context(&mut host, terms, b"resume");
+    let made = Host::accel_sessions_made();
+    let id = with_context(&mut host, terms, b"resume");
+    assert_eq!(Host::accel_sessions_made(), made + 1);
+    // Its turn, then its close.
+    Host::reverse_accel_replies(2);
+    let sent = Host::accel_sent();
+    go(&mut host, id);
+    host.run(|_| Host::accel_sent() > sent);
+    assert!(host.kill(id));
+    host.run_until(now_ns() + 30_000_000_000, |_| Host::accel_settled());
+    assert!(Host::accel_replies_reversed(), "in their order");
+    assert!(Host::accel_settled(), "the broker is owed something");
+    assert_eq!(Host::accel_sessions_made(), made, "a session is left");
+    all_go_on(&mut host, &[other], &expected);
     assert!(host.tree().is_empty());
 }
 

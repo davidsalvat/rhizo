@@ -1,8 +1,9 @@
 //! Several CPUs (spec `multi-core`).
 
 use super::*;
-use crate::cell::cell_frames;
+use crate::cell::{cell_frames, now_ns};
 use core::sync::atomic::{AtomicU64, Ordering};
+use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::{Meter, Quota};
 use rhizo_mm::LARGE_PAGE_SIZE;
 use rhizo_mm::cow::Frames;
@@ -24,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
+    ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -513,6 +515,61 @@ fn host_operations_leave_other_cells_running() {
     assert!(host.kill(spinner));
     assert!(host.kill(watcher));
     assert_eq!(host.live(), 0);
+}
+
+/// A cell makes one long system call of each kind while the host asks for
+/// the cell every millisecond: prints how long the call took, the first time
+/// and the shortest, the host's longest request, and the longest time
+/// between two (change `bound-long-calls`, task 1.1). With several CPUs the
+/// cell runs on CPU 1 only, and a request waits for it there; with one, the
+/// host waits for its own CPU.
+fn long_calls_and_the_host_that_waits() {
+    let kinds = [
+        "getrandom",
+        "mmap",
+        "mprotect-reserved",
+        "mprotect-large",
+        "mprotect-small",
+        "munmap-large",
+        "munmap-small",
+        "write-new",
+        "write-over",
+        "read",
+        "mmap-file",
+        "mmap-file-again",
+        "ftruncate",
+        "close",
+        "writev",
+    ];
+    let others = crate::smp::count() > 1;
+    for kind in kinds {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000));
+        let id = spawn(&mut host, "longcall", &[kind.as_bytes()]);
+        let spec = Spec {
+            cpus: u64::from(others) << 1,
+            ..Spec::default()
+        };
+        host.place(id, HOST, spec, 0).expect("its CPU");
+        let (mut last, mut request, mut between) = (None, 0, 0);
+        host.run(|h| {
+            let asked = now_ns();
+            h.pending_pages(id);
+            let now = now_ns();
+            request = request.max(now - asked);
+            between = between.max(now - last.replace(now).unwrap_or(now));
+            h.finished(id).is_some()
+        });
+        let cpus = host.finished(id).expect("ended").cpus;
+        assert_eq!(cpus, 1 << u32::from(others), "where it ran");
+        let (ending, output) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0), "{output}");
+        let line = alloc::format!(
+            "long call: {} ns, longest request {request} ns, between two {between} ns\n",
+            output.trim_end()
+        );
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+    }
 }
 
 /// Host operations mixed from the run's stop condition while cells run on

@@ -25,7 +25,7 @@
   session, and of the other scenarios of "A lost context", which fail
   without the change; a session whose token ids are no longer kept answers
   `EIO`.
-- [ ] 1.6 Replies in another order. Verify: in-kernel tests on both
+- [x] 1.6 Replies in another order. Verify: in-kernel tests on both
   architectures where the broker answers two sessions the other way round,
   and where a session closes with its request in flight and the broker is
   owed nothing after.
