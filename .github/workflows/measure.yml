@@ -4,10 +4,13 @@ on:
     branches: [measure-charge-timer]
 permissions:
   contents: read
+concurrency:
+  group: measure-charge-timer
+  cancel-in-progress: true
 jobs:
-  kvm:
+  pads:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -16,24 +19,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Only AMD
+        id: cpu
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          grep -q -m1 EPYC /proc/cpuinfo && echo amd=1 >> "$GITHUB_OUTPUT" || echo "ZZ skipped"
       - uses: ./.github/actions/setup
+        if: steps.cpu.outputs.amd
         with:
           qemu: qemu-system-x86
           sources: "true"
       - name: Run
+        if: steps.cpu.outputs.amd
         run: |
-          grep -m1 "model name" /proc/cpuinfo
-          nproc
-          git worktree add -q ../base c5a8ec9
-          git worktree add -q ../head 69ab783
-          mkdir -p ../base/target ../head/target
-          cp -r target/cpython ../base/target/ 2>/dev/null || true
-          cp -r target/cpython ../head/target/ 2>/dev/null || true
+          git worktree add -q ../w c5a8ec9
+          mkdir -p ../w/target
+          cp -r target/cpython ../w/target/ 2>/dev/null || true
           for r in 1 2; do
-            for v in base head head base; do
-              d=../$v
-              (cd $d && cargo xtask --arch x86_64 bench --vmm fc --runs 3 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 $d/log.txt
-              jq -r --arg v $v '.metrics[] | select(.name|test("switch|pipe_rtt|loopback_rtt|channel_rtt|futex|thread")) | "ZZ \($v) \(.name) \(.median)"' $d/out.json || true
-              rm -f $d/out.json
+            for v in base head headS headF base+16 head+16 base+32 head+32 base+48 head+48; do
+              python3 measure/variant.py ../w $v
+              (cd ../w && cargo xtask --arch x86_64 bench --vmm fc --runs 3 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 ../w/log.txt
+              if [ $r = 1 ]; then
+                for f in $(find ../w/target/x86_64-unknown-none/release -maxdepth 1 -type f -perm -100); do
+                  echo "ZZS $v $f $(nm "$f" | grep -i "run_slice\|give_back\|syscall_entry\|enter_user" | awk '{print $1":"$3}' | cut -c1-90 | tr '\n' ' ')"
+                done
+              fi
+              jq -r --arg v $v '.metrics[] | select(.name|test("cell.switch|pipe_rtt|channel_rtt|futex")) | "ZZ \($v) \(.name) \(.median)"' ../w/out.json || true
+              rm -f ../w/out.json
             done
           done
