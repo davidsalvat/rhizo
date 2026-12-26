@@ -104,7 +104,8 @@ entry of its own.
   that gets `ENOLCK`, as nobody would wake it. What a cell takes away at once,
   as it ends, is suspended or copied, is found in one pass over the locks and
   one over the waits: with 4,096 locks, 256 of them the cell's on 256 files,
-  1,024 waits and 1,024 descriptors, the volume's lock is held for up to 40 us.
+  1,024 waits and 1,024 descriptors, the volume's lock is held
+  for about 25 us, and under 60 us in 99 of 100.
 - Freeing a lock takes no memory: the place to wake a cell from is there from
   when it waits.
 - **The holder pays.** Locks on own files count as names do
