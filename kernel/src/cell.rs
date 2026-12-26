@@ -97,6 +97,9 @@ pub use bench::*;
 pub use budgets::deadline_due;
 use cpu::seen;
 use fault::*;
+/// Probe only: settle's promotion, by part (ns), and counts.
+pub static PROBE: [core::sync::atomic::AtomicU64; 11] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 11];
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]

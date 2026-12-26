@@ -1375,19 +1375,19 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         }
         Some(id)
     };
-    // `MIDS` children of `under` with `policy`, `LEAVES` below each.
-    let crowd = |host: &mut Host, under: u32, policy| -> bool {
-        for _ in 0..MIDS {
-            let Some(mid) = fork(host, under, spec(policy, LEAVES)) else {
+    // `mids` children of `under` with `policy`, `leaves` below each.
+    let crowd = |host: &mut Host, under: u32, policy, mids: u32, leaves: u32| -> bool {
+        for _ in 0..mids {
+            let Some(mid) = fork(host, under, spec(policy, leaves)) else {
                 return false;
             };
-            for _ in 0..LEAVES {
+            for _ in 0..leaves {
                 if fork(host, mid, spec(OnParentEnd::Cascade, 0)).is_none() {
                     return false;
                 }
             }
         }
-        for _ in 0..TREE_N {
+        for _ in 0..mids * (leaves + 1) {
             host.step(); // each cell runs into its sleep
         }
         true
@@ -1414,71 +1414,57 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         }
         Some(parent)
     };
-    for (name, policy) in [
-        ("cascade", OnParentEnd::Cascade),
-        ("promote_mids", OnParentEnd::Promote),
-    ] {
+    // One child, promoted, with `mids * (leaves + 1)` below: settle's
+    // parts, summed over the cells (profile asked by the coordinator).
+    for (mids, leaves) in [(8u32, 124u32), (MIDS, LEAVES), (8, 124)] {
+        let n = mids * (leaves + 1);
         let Some(parent) = root(&mut host, out) else {
             continue;
         };
-        let b0 = bench_clock();
-        let built = crowd(&mut host, parent, policy);
-        let _ = writeln!(
-            out,
-            "rhizo-probe-tree {name} build_ns={}",
-            ns(b0, bench_clock())
-        );
-        if !built {
-            let _ = writeln!(out, "rhizo-probe-tree {name} crowd refused");
-            let _ = write!(out, "{}", log.borrow());
-            clear(&mut host);
-            continue;
-        }
-        let t0 = bench_clock();
-        assert!(host.kill(parent));
-        let t1 = bench_clock();
-        let _ = writeln!(out, "rhizo-probe-tree {name}_end_ns={}", ns(t0, t1));
-        clear(&mut host);
-    }
-    // 1,024 single-cell children promoted.
-    if let Some(parent) = root(&mut host, out) {
-        let made =
-            (0..1024).all(|_| fork(&mut host, parent, spec(OnParentEnd::Promote, 0)).is_some());
-        for _ in 0..1024 {
-            host.step();
-        }
-        if made {
-            let t0 = bench_clock();
-            assert!(host.kill(parent));
-            let t1 = bench_clock();
-            let _ = writeln!(out, "rhizo-probe-tree promote_1024_end_ns={}", ns(t0, t1));
-        } else {
-            let _ = writeln!(out, "rhizo-probe-tree promote_1024 refused");
-        }
-        clear(&mut host);
-    }
-    // One child, promoted, with all of them below.
-    if let Some(parent) = root(&mut host, out) {
-        let child = fork(&mut host, parent, spec(OnParentEnd::Promote, TREE_N));
+        let child = fork(&mut host, parent, spec(OnParentEnd::Promote, n));
         if let Some(child) = child
-            && crowd(&mut host, child, OnParentEnd::Cascade)
+            && crowd(&mut host, child, OnParentEnd::Cascade, mids, leaves)
         {
+            for c in &crate::cell::PROBE {
+                c.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
             let t0 = bench_clock();
             assert!(host.kill(parent));
             let t1 = bench_clock();
-            host.kill_tree(child, Actor::Host).expect("ended");
-            let t2 = bench_clock();
+            let kept = host.tree().subtree(child).map_or(0, |s| s.len());
+            let live = host.tree().subtree(child).map_or(0, |s| {
+                s.iter().filter(|&&c| host.output(c).is_some()).count()
+            });
+            let v: Vec<u64> = crate::cell::PROBE
+                .iter()
+                .map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+                .collect();
             let _ = writeln!(
                 out,
-                "rhizo-probe-tree promote_one_end_ns={} kill_tree_ns={}",
+                "rhizo-probe-tree promote n={n} end_ns={} kept={kept} live={live} cells={} ended={} \
+                 tree_end_ns={} admit_ns={} subtree_ns={} sync_ns={} public_ns={} take_ns={} \
+                 unshare_live_ns={} requeue_ns={} end_node_ns={}",
                 ns(t0, t1),
-                ns(t1, t2)
+                v[9],
+                v[10],
+                v[0],
+                v[1],
+                v[2],
+                v[3],
+                v[4],
+                v[5],
+                v[6],
+                v[7],
+                v[8]
             );
         } else {
-            let _ = writeln!(out, "rhizo-probe-tree promote_one refused");
+            let _ = writeln!(out, "rhizo-probe-tree promote n={n} refused");
             let _ = write!(out, "{}", log.borrow());
         }
         clear(&mut host);
+    }
+    if TREE_N > 0 {
+        return;
     }
     // The largest cell.
     let mib = [
