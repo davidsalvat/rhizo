@@ -1355,8 +1355,10 @@ fn endless_requests_do_not_hold_the_host() {
             *n += usize::from(!look.cells().is_empty());
             assert!(*n <= floods.len() + 1, "not answered in {n} looks");
         }
-        if look.cells().contains(&one) {
-            answers += 1;
+        let given = look.cells().iter().filter(|&&c| c == one).count();
+        if given > 0 {
+            // One look may answer it several times: it asks again meanwhile.
+            answers += given;
             looks = None;
             told = h.output(one).map(<[u8]>::len);
         } else if looks.is_none() && h.waits(one) && h.output(one).map(<[u8]>::len) != told {
