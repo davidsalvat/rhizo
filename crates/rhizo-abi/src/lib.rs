@@ -805,6 +805,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<u64> {
         let bytes = c.bytes;
         self.lent_back(c.names + c.lent + c.list);
+        if self.limit_left().is_some() && !self.fs.may_lend(&c) {
+            return None;
+        }
         let (counted, own, holds) = match self.limit_left() {
             Some(left) => {
                 let (counted, list) = c.paid(left);

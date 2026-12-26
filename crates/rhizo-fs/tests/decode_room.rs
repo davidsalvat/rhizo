@@ -385,47 +385,29 @@ fn what_a_lender_points_to_is_asked_for_too() {
     }
 }
 
-/// A cell counts for so many things others hold and for no more: past them a
-/// change asks the kernel for all it copies. A look at all of them is short.
+/// A cell counts for so many things others hold and for no more, until they
+/// let go of some. A look at all of them is short.
 #[test]
 fn what_a_cell_lends_is_bounded() {
     let mut fs = Fs::new();
-    let files = INODES_MAX - 1;
-    for i in 0..files {
-        fs.put_file(format!("/{i}").as_bytes(), b"x").unwrap();
-    }
+    fs.put_file(b"/f", b"x").unwrap();
     let mut copies = Vec::new();
-    let mut most = 0;
-    for round in 0..6 {
+    let refused = loop {
         copies.push(fs.clone());
         let asked = fs.own_copies();
-        fs.own_lent(asked.lent);
-        for i in 0..files {
-            let path = format!("/{i}");
-            let write = OpenFlags {
-                write: true,
-                ..OpenFlags::default()
-            };
-            let fd = fs.open(None, path.as_bytes(), write, 1).unwrap();
-            assert_eq!(fs.write(fd, b"y", Some(0)), Err(Error::NoMemory));
-            let asked = fs.copies();
-            assert!(asked.lent > 0 || round > 3, "{round}: {i}");
-            fs.grant();
-            fs.lend(asked.lent);
-            fs.write(fd, b"y", Some(0)).unwrap();
-            fs.end_grant();
-            assert_eq!(fs.end_lend(), 0);
-            fs.close(fd).unwrap();
+        if !fs.may_lend(&asked) {
+            break asked;
         }
-        most = most.max(fs.lent());
-    }
-    assert_eq!(fs.lent(), most, "full");
+        fs.own_lent(asked.lent);
+    };
+    assert_eq!(copies.len(), 4 * INODES_MAX + 1);
+    assert!(refused.lent > 0 && fs.may_have_back(false));
     let start = std::time::Instant::now();
     assert_eq!(fs.lent_back(), 0);
     println!("a look at all: {:?}", start.elapsed());
-    copies.clear();
-    assert_eq!(fs.lent_back(), most);
-    assert_eq!(fs.lent(), 0);
+    drop(copies.remove(0));
+    assert_eq!(fs.lent_back(), refused.lent);
+    assert!(fs.may_lend(&refused));
 }
 
 /// A volume's lock is let go between what a change asks for and its next

@@ -490,6 +490,40 @@ fn shared_file_data_counts_when_copied_and_not_when_dropped() {
     }
 }
 
+/// A cell with a memory limit that copied as many things others hold as it
+/// may count for is refused the next, however much its limit leaves, with
+/// nothing changed or counted. Another cell is not, and neither is this one
+/// once a copy is gone.
+#[test]
+fn a_full_list_of_what_is_lent_refuses_its_cell_alone() {
+    let mut w = world(Arch::Aarch64);
+    w.frames.metered = Some((0, 1 << 30));
+    w.frames.kernel = 0;
+    let mut copies = alloc::vec::Vec::new();
+    let refused = loop {
+        copies.push(w.fs.clone());
+        let before = (w.frames.kernel, w.fs.lent());
+        match w.call(25, &[FILE, 2, 0]).0 {
+            0 => {}
+            e => break (e, before),
+        }
+        assert!(copies.len() <= 4 * rhizo_fs::INODES_MAX, "no end");
+        assert_eq!(
+            w.frames.kernel - before.0,
+            w.fs.lent() - before.1,
+            "counted"
+        );
+    };
+    let (e, before) = refused;
+    assert_eq!(e, -12, "ENOMEM");
+    assert_eq!((w.frames.kernel, w.fs.lent()), before, "nothing counted");
+    let lender = core::mem::replace(&mut w.fs, copies.pop().unwrap());
+    assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "its copy");
+    w.fs = lender;
+    copies.truncate(copies.len() - 1);
+    assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "one is gone");
+}
+
 /// The other side: a cell without a limit whose files others hold in part
 /// writes, maps and cuts a file of its own 100 times, and holds no more for
 /// it: a mapping, and the page kept for it, are no other holder.

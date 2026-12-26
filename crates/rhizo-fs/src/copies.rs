@@ -50,15 +50,23 @@ struct Lent {
 impl Lent {
     /// How many things a cell counts for at most: a look at all of them, on
     /// a cell at its limit at each call that wants memory, stays under a
-    /// millisecond. What it copies past them is asked of the kernel.
+    /// millisecond. A change that would lend more is refused.
     const MAX: usize = 4 * INODES_MAX;
     /// Kernel memory each takes in the lists, with room for them to grow.
     const COST: u64 = 64;
 
     /// What counts of a copy that takes `rest` besides what its names count:
-    /// no less than the old record, which stays until the cell looks.
+    /// no less than the old record, which stays until the cell looks. If the
+    /// names count it all, nothing is lent and nothing stays.
     fn counts(rest: u64) -> u64 {
-        rest.max(RECORD) + Self::COST
+        match rest {
+            0 => 0,
+            rest => rest.max(RECORD) + Self::COST,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.held.len() >= Self::MAX
     }
 }
 
@@ -257,7 +265,7 @@ impl Fs {
     pub fn own_copies(&self) -> Copies {
         let (bytes, names) = self.own_cost();
         let rest = bytes.saturating_sub(names);
-        self.limited(match Arc::strong_count(&self.tables) {
+        match Arc::strong_count(&self.tables) {
             // What it moves counts for its lender.
             1 => Copies {
                 bytes,
@@ -266,26 +274,18 @@ impl Fs {
                 lent: 0,
             },
             _ => Copies {
-                bytes: bytes + Lent::COST,
+                bytes: bytes - rest + Lent::counts(rest),
                 names,
                 list: 0,
                 lent: Lent::counts(rest),
             },
-        })
-    }
-
-    /// [`Tables::copies`], as this cell may count it.
-    pub fn copies(&self) -> Copies {
-        self.limited(self.tables.copies())
-    }
-
-    /// `c`, lending nothing if the cell counts for [`Lent::MAX`] already.
-    fn limited(&self, c: Copies) -> Copies {
-        let full = |l: &Lent| l.held.len() >= Lent::MAX;
-        match self.lent.as_deref().is_some_and(full) {
-            true => Copies { lent: 0, ..c },
-            false => c,
         }
+    }
+
+    /// Whether there is place for what a cell with a memory limit counts of
+    /// `c`: at [`Lent::MAX`] it is refused, until others let go of some.
+    pub fn may_lend(&self, c: &Copies) -> bool {
+        c.lent == 0 || !self.lent.as_ref().is_some_and(|l| l.full())
     }
 
     /// [`own`](Self::own), `paid` bytes of the copy counted as
@@ -361,12 +361,12 @@ impl Fs {
     }
 
     /// Whether [`lent_back`](Self::lent_back) is worth a look: always when
-    /// the cell is `short`, else once twice as much is held as it left.
+    /// the cell is `short` or at [`Lent::MAX`], else once twice as much is held as it left.
     #[inline]
     pub fn may_have_back(&self, short: bool) -> bool {
         self.lent
             .as_ref()
-            .is_some_and(|l| short || l.held.len() > l.most)
+            .is_some_and(|l| short || l.full() || l.held.len() > l.most)
     }
 
     /// The bytes counted for what others hold, or did when
@@ -667,9 +667,10 @@ impl Tables {
                 Holders::Lender => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
                 Holders::Others if bytes == 0 => {}
                 Holders::Others => {
-                    let lent = Lent::counts(bytes.saturating_sub(names));
+                    let rest = bytes.saturating_sub(names);
+                    let lent = Lent::counts(rest);
                     sharing.push((Held::Inode(ino), lent));
-                    (c.bytes, c.lent) = (c.bytes + bytes + Lent::COST, c.lent + lent);
+                    (c.bytes, c.lent) = (c.bytes + bytes - rest + lent, c.lent + lent);
                 }
             }
         }

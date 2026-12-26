@@ -308,41 +308,47 @@ fn a_limited_source_pays_for_what_its_copy_holds() {
 
 /// The other way round: the source changed its 1500 directories, so the copy
 /// is the only one left with the old ones, which move as it changes them.
-/// With a memory limit it can beside a cell that took every frame it could,
-/// and without one within the little that is left, taking no more of what
-/// is set aside than the kernel's own small needs.
+/// With a memory limit it can beside a cell that took every frame it could.
+/// Without one it asks: with nothing left for cells it is refused, and not
+/// if its source counts for nothing, as what it has then stays in place.
 fn a_copy_asks_for_what_its_source_points_to() {
     let before = memory_balance();
-    for limited in [true, false] {
+    let mut host = Host::new();
+    let source = spawn(&mut host, "namer", &[b"each"]);
+    assert!(host.set_quota(source, reserved(16, 1)));
+    host.run(|h| h.asleep(source));
+    let copy = host.fork(source, 1).expect("fork namer")[0];
+    assert!(host.set_quota(copy, reserved(16, 1)));
+    for id in [source, source, copy] {
+        assert!(host.wake(id));
+        host.run(|h| h.asleep(id));
+    }
+    let changed = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"changed\n"));
+    assert!(changed(&mut host, source) && !changed(&mut host, copy));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    assert!(host.wake(copy));
+    host.run(|h| h.finished(copy).is_some() || changed(h, copy));
+    assert!(host.finished(copy).is_none(), "{:?}", ended(&host, copy));
+    for id in [source, copy, hog] {
+        assert!(host.kill(id));
+    }
+    drop(host);
+
+    for lends in [true, false] {
         let mut host = Host::new();
-        let source = spawn(&mut host, "namer", &[b"each"]);
-        assert!(host.set_quota(source, reserved(16, 1)));
-        host.run(|h| h.asleep(source));
+        let source = with_many_names(&mut host);
+        if lends {
+            assert!(host.set_quota(source, reserved(16, 1)));
+        }
         let copy = host.fork(source, 1).expect("fork namer")[0];
-        let quota = match limited {
-            true => reserved(16, 1),
-            false => Quota::NONE,
-        };
-        assert!(host.set_quota(copy, quota));
-        for id in [source, source, copy] {
-            assert!(host.wake(id));
-            host.run(|h| h.asleep(id));
-        }
-        let changed = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"changed\n"));
-        assert!(changed(&mut host, source) && !changed(&mut host, copy));
-        let change = |host: &mut Host| {
-            assert!(host.wake(copy));
-            host.run(|h| h.finished(copy).is_some() || changed(h, copy));
-            assert!(host.finished(copy).is_none(), "{:?}", ended(host, copy));
-        };
-        if limited {
-            let hog = spawn(&mut host, "hog", &[b"hold"]);
-            until_said(&mut host, hog, b"exhausted\n");
-            change(&mut host);
-            assert!(host.kill(hog));
-        } else {
-            with_spare(2 << 20, || change(&mut host));
-        }
+        host.run(|h| h.asleep(copy) && h.output(copy).is_some_and(|o| o.ends_with(b"ready\n")));
+        assert!(host.write_file(source, b"/new", b""), "the source changes");
+        assert!(host.wake(copy));
+        with_spare(0, || host.run(|h| h.asleep(copy)));
+        let said: &[u8] = if lends { b"refused\n" } else { b"removed\n" };
+        let output = host.output(copy).expect("live");
+        assert!(output.ends_with(said), "{lends}");
         assert!(host.kill(source) && host.kill(copy));
         drop(host);
     }
