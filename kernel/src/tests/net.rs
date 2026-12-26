@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(connections_of_a_template_reset_in_its_cells),
     ktest_case!(a_blocked_cell_survives_suspend),
     ktest_case!(forked_servers_in_their_network),
+    ktest_case!(a_fork_of_a_waiting_server_serves),
     ktest_case!(pipes_and_sockets_of_a_fork),
     ktest_case!(a_cell_reaches_the_host, 31),
     ktest_case!(a_silent_connection_outlasts_the_timeout_and_reconnects_at_once),
@@ -757,6 +758,33 @@ fn a_blocked_cell_survives_suspend() {
     assert!(host.wake(pair));
     host.run(|_| false);
     assert_eq!(ended(&host, pair), (Ending::Exit(0), "paired\n".into()));
+}
+
+/// A live cell whose server thread waits in `accept` is forked while its
+/// client thread runs (on another CPU, where there are several), and while
+/// it sleeps: the copy's server waits on the copy's own listener, so that
+/// each client is served by its own. The client's sleep is not cut short.
+fn a_fork_of_a_waiting_server_serves() {
+    const MS: u64 = 1_000_000;
+    for how in [&b"spin"[..], b"wait"] {
+        let mut host = Host::new();
+        let args = [&b"pair"[..], b"7305", b"1", how, b"2000"];
+        let before = crate::cell::now_ns();
+        let pair = spawn(&mut host, "loopback", &args);
+        // The server's wait begins well within the client's two seconds.
+        host.run_until(before + 300 * MS, |_| false);
+        assert!(host.finished(pair).is_none(), "forked while one waits");
+        let copy = host.fork(pair, 1).expect("fork")[0];
+        host.run_until(before + 20_000 * MS, |h| {
+            [pair, copy].iter().all(|&c| h.finished(c).is_some())
+        });
+        for id in [pair, copy] {
+            assert!(host.finished(id).is_some(), "cell {id} waits for ever");
+            assert_eq!(ended(&host, id), (Ending::Exit(0), "paired\n".into()));
+        }
+        assert!(crate::cell::now_ns() - before >= 2_000 * MS);
+        assert_eq!(crate::cell::open_sockets(), 0);
+    }
 }
 
 /// A cell whose server thread waits in `accept` is frozen as a template;
