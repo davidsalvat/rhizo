@@ -803,6 +803,30 @@ impl Tables {
         }
     }
 
+    /// [`write_with`](Self::write_with) through a live view, within its
+    /// volume's limit. Out of line: most writes are to a cell's own files.
+    #[inline(never)]
+    pub(crate) fn write_through(
+        &mut self,
+        fd: Fd,
+        at: u64,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<Option<usize>> {
+        let file = self.through(fd)?.ok_or(Error::Io)?;
+        self.may_write(fd, file)?;
+        let limit = &file.volume.0.limit;
+        let done = file.change(self.room, |t, fd| {
+            match t.write_cost(fd, at).0 {
+                0 => {}
+                _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
+                more => Volume::room(t, limit, more)?,
+            }
+            t.write_with(fd, at, len, fill)
+        });
+        self.changed(done)
+    }
+
     /// The result of [`Volume::change`], what it needs kept for the caller
     /// to ask for.
     pub(crate) fn changed<R>(
@@ -1056,25 +1080,6 @@ impl Tables {
                     ..e.clone()
                 })
             })
-        })
-    }
-
-    /// `write_with` through a live view, within its volume's limit.
-    pub(crate) fn write_view(
-        file: &ViewFd,
-        room: u64,
-        at: u64,
-        len: usize,
-        fill: impl FnOnce(&mut [u8]) -> bool,
-    ) -> core::result::Result<Result<Option<usize>>, Copies> {
-        let limit = &file.volume.0.limit;
-        file.change(room, |t, fd| {
-            match t.write_cost(fd, at).0 {
-                0 => {}
-                _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
-                more => Volume::room(t, limit, more)?,
-            }
-            t.write_with(fd, at, len, fill)
         })
     }
 

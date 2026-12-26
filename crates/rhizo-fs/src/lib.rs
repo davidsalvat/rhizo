@@ -1328,12 +1328,8 @@ impl Tables {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<Option<usize>> {
-        if self.views.is_some()
-            && let Some(file) = self.through(fd)?
-        {
-            self.may_write(fd, file)?;
-            let done = Self::write_view(file, self.room, at, len, fill);
-            return self.changed(done);
+        if self.views.is_some() && self.through(fd)?.is_some() {
+            return self.write_through(fd, at, len, fill);
         }
         let (ino, file, _) = self.file_of(fd)?;
         let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
