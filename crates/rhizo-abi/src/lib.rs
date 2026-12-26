@@ -2136,7 +2136,9 @@ fn take_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     Ok(())
 }
 
-/// One part of [`map_parts`], of a range from `start` on.
+/// One part of [`map_parts`], of a range from `start` on. Inlined, as
+/// the others a `mmap` or `munmap` of one page goes through: most are short.
+#[inline(always)]
 fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     start: u64,
@@ -2170,6 +2172,7 @@ fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
 /// part as its new pages come, so that no thread meets a hole between two
 /// turns; else nothing is. `Ok(None)`: done; `Ok(Some(progress))`: cut, to be
 /// called again with it; `Err`: memory ran out, and nothing stays mapped.
+#[inline(always)]
 fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -2209,6 +2212,7 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 /// [`space::can_unmap`]: a page still in the snapshot that `addr..addr +
 /// len` would split is brought in first, to be refused as any other, or for
 /// lack of memory.
+#[inline(always)]
 fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -2232,6 +2236,7 @@ fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 /// Takes `addr..end` away, also what is still in a lazily resumed cell's
 /// snapshot. `Ok(None)`: done; `Ok(Some(progress))`: cut, to be called again
 /// with it.
+#[inline(always)]
 fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: u32,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -2272,6 +2277,7 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, 
 /// The call that takes away `addr..end`, checked to be the cell's own
 /// addresses: `munmap`, whose range also leaves the wipe ranges, or, without
 /// `gone`, `mprotect` with no permission. Done with 0 once all of it went.
+#[inline(always)]
 fn take_away<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
