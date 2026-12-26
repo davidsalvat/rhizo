@@ -18,6 +18,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_killed_cells_connections_are_reset),
     ktest_case!(a_connection_needs_room_in_the_cell),
     ktest_case!(a_cell_has_64_connections_at_most),
+    ktest_case!(a_cell_that_closes_first_has_64_at_most),
+    ktest_case!(a_piece_without_memory_lets_the_cells_run),
     ktest_case!(a_connection_wakes_a_parked_cell),
     ktest_case!(a_lost_host_resets_the_cells_side),
 ];
@@ -429,6 +431,57 @@ fn a_cell_has_64_connections_at_most() {
         c.end.is_some()
     });
     Client::new(&mut host, &mut inbound, 65, cell, 7320);
+    finish(host, inbound);
+}
+
+/// Connections their cell closed and their clients did not count for it
+/// still: it cannot fill the places of every other cell with them.
+fn a_cell_that_closes_first_has_64_at_most() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let cell = spawn(&mut host, "server", &[b"7320", b"shut"]);
+    let other = spawn(&mut host, "server", &[b"7320", b"echo"]);
+    let mut clients: Vec<Client> = Vec::new();
+    for number in 1..=64 {
+        let mut c = Client::new(&mut host, &mut inbound, number, cell, 7320);
+        run_client(&mut host, &mut inbound, cell, &mut c, |c| c.end.is_some());
+        assert_eq!(c.end, Some(End::Shut));
+        clients.push(c);
+    }
+    assert_eq!(
+        inbound.connect(&mut host, 65, cell, 7320),
+        Err(Refusal::TooMany)
+    );
+    Client::new(&mut host, &mut inbound, 66, other, 7320);
+    assert!(!clients[0].send(&mut host, &mut inbound, b"", End::Shut));
+    Client::new(&mut host, &mut inbound, 65, cell, 7320);
+    finish(host, inbound);
+}
+
+/// Bytes the kernel has no memory to send wait, and do not stop the host
+/// from running cells, which may give some back; then they arrive.
+fn a_piece_without_memory_lets_the_cells_run() {
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let mut client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
+    step_until(&mut host, "a whole piece", |_| inbound.is_ready(cell));
+    // Every frame, then every free block of the heap a piece fits in; the
+    // list's own room is taken before.
+    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    super::fork::short_of_frames(0, || {
+        while blocks.len() < blocks.capacity() {
+            let mut block = Vec::new();
+            if block.try_reserve_exact(MAX_PIECE).is_err() {
+                break;
+            }
+            blocks.push(block);
+        }
+        assert!(inbound.next(&mut host, cell, MAX_PIECE).is_none());
+        assert!(!inbound.is_ready(cell), "nothing to stop the cells for");
+        blocks.clear();
+    });
+    assert_eq!(inbound.ready(), [cell], "asked again at the next turn");
+    deliver(&mut host, &mut inbound, cell, &mut [&mut client]);
+    assert!(!client.got.is_empty() && is_pattern(&client.got));
     finish(host, inbound);
 }
 

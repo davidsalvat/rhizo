@@ -58,6 +58,8 @@ struct Connection {
     cell_done: bool,
     /// The cell ended.
     left: bool,
+    /// The kernel had no memory for its last piece.
+    starved: bool,
 }
 
 impl Connection {
@@ -98,7 +100,10 @@ impl Connection {
         } else if !self.cell_done && self.window() > 0 && ready & events::IN != 0 {
             let most = self.window().min(room).min(MAX_PIECE);
             // Without the memory, a later turn does.
-            data.try_reserve_exact(most).ok()?;
+            self.starved = data.try_reserve_exact(most).is_err();
+            if self.starved {
+                return None;
+            }
             let got = net.recv(h, most, false, &mut |bytes| {
                 data.extend_from_slice(bytes);
                 true
@@ -161,9 +166,12 @@ impl Inbound {
         looking(|net| self.cells_where(|c| c.is_ready(net)))
     }
 
-    /// Whether [`next`](Self::next) has something of cell `cell`.
+    /// Whether [`next`](Self::next) has something of cell `cell`, now: what
+    /// waits for memory only cells that run may give back is not, so that a
+    /// host that stops for this lets them run.
     pub fn is_ready(&self, cell: u32) -> bool {
-        looking(|net| self.open.iter().any(|c| c.cell == cell && c.is_ready(net)))
+        let ready = |c: &Connection, net: &Net| c.cell == cell && !c.starved && c.is_ready(net);
+        looking(|net| self.open.iter().any(|c| ready(c, net)))
     }
 
     fn cells_where(&self, f: impl Fn(&Connection) -> bool) -> Vec<u32> {
@@ -187,7 +195,9 @@ impl Inbound {
         if self.open.iter().any(|c| c.number == number) {
             return Err(Refusal::NumberInUse);
         }
-        let own = |c: &&Connection| c.cell == cell && c.socket.is_some();
+        // Those the cell closed and the host did not too: one cell never
+        // has the places of the others.
+        let own = |c: &&Connection| c.cell == cell;
         if self.open.len() >= PER_HOST || self.open.iter().filter(own).count() >= PER_CELL {
             return Err(Refusal::TooMany);
         }
@@ -242,6 +252,7 @@ impl Inbound {
                     host_done: false,
                     cell_done: false,
                     left: false,
+                    starved: false,
                 });
                 Ok(())
             }

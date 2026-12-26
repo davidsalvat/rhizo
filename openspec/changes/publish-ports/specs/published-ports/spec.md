@@ -89,7 +89,9 @@ open.
 A published connection SHALL hold at most 272 KiB of the server and, for its
 end in the kernel, one socket's memory, counted in the cell from its opening
 to its close. A cell without room for it SHALL refuse it. At most 64 SHALL be
-open per cell and 256 per VM; one more SHALL be closed at once.
+open per cell and 256 per VM, those the cell closed and its client did not
+among them; one more SHALL be closed at once. Bytes for which the kernel has
+no memory SHALL wait without keeping cells from running.
 
 #### Scenario: A client that reads nothing
 - **WHEN** a client requests 64 MiB from a cell and reads nothing, while another client of the same cell requests a page
@@ -98,6 +100,10 @@ open per cell and 256 per VM; one more SHALL be closed at once.
 #### Scenario: One connection too many
 - **WHEN** 64 connections of a cell are open and a client makes another
 - **THEN** that one is closed, the 64 go on, and another cell's port still takes connections
+
+#### Scenario: A server that closes first
+- **WHEN** a cell closes 64 connections whose clients keep their side open, and a client makes another
+- **THEN** that one is refused, and another cell's port still takes connections
 
 ### Requirement: Equal parts by cell
 Bytes of published connections SHALL enter the queue to the host only under

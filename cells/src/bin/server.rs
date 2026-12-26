@@ -6,10 +6,11 @@
 //!   for one that was reset;
 //! - `server PORT flood`: reads nothing and sends to every connection
 //!   without pause, byte `i` being `i % 251`;
+//! - `server PORT shut`: closes each connection at once;
 //! - `server PORT send N`: accepts one connection, sends `N` such bytes, as
 //!   far as the connection takes them, and exits with it open.
 //!
-//! Prints `listening` once it does. The first two never exit.
+//! Prints `listening` once it does. The first three never exit.
 #![no_std]
 #![no_main]
 
@@ -106,6 +107,11 @@ fn main() -> i32 {
     check(l >= 0 && tcp_listen(l as usize, port) == 0, "listen");
     let l = l as usize;
     print(b"listening\n");
+    while arg(2) == Some(b"shut") {
+        let fd = accept(l, 0);
+        check(fd >= 0, "accept");
+        syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+    }
     if arg(2) == Some(b"send") {
         let fd = accept(l, 0);
         check(fd >= 0, "accept");
