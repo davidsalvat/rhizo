@@ -113,7 +113,8 @@ impl Host {
     /// it, which then keeps it until none does (item 12 of design D12: no
     /// copy in one domain is ever the sole owner of a frame another domain
     /// shared, so no copy's write cost tells another copy's end).
-    pub(super) fn end_template_memory(&mut self, id: u32, root: u64) {
+    /// `meter` counts it, of a template that has something set aside.
+    pub(super) fn end_template_memory(&mut self, id: u32, root: u64, meter: Option<&Meter>) {
         self.withdraw(id);
         let pt = PageTable::<Format>::from_root(root);
         let published = self.published.templates.iter().position(|(t, _)| *t == id);
@@ -124,7 +125,12 @@ impl Host {
                 return;
             }
         }
-        destroy_shared(pt);
+        match meter {
+            Some(m) => sharing(true, || {
+                space::destroy(pt, &mut DirectMap, &mut cell_frames(m))
+            }),
+            None => destroy_shared(pt),
+        }
     }
 
     /// Frees the memory of the dropped templates held that no cell shares
@@ -245,6 +251,8 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     // Its old translations go before its old frames do.
     user::flush_user(live.cell.root, live.tag);
     live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+    #[cfg(feature = "ktest")]
+    held_by(crate::arch::cpu::index(), live.tag, live.cell.id);
     sharing(live.shares, || {
         space::destroy(old, &mut DirectMap, &mut KernelFrames)
     });
