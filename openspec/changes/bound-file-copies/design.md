@@ -175,12 +175,14 @@ its source has removed them.
   times their records, 66 KB of tables and the names of `/run/rhizo`: about
   70 MB for 1,024 copies. A fork of a cell without sockets or handles asks
   nothing, whatever other cells hold.
-- **Copies without the source's views** get files made anew, contents
-  included (`private_files`). A child a cell asks for is refused without the
-  memory for them. A fork by the host whose copies inherit no view (the
-  grant table refuses their grants) is not asked for it: at worst the
-  source's 256 MiB of files for each of 1,024 copies, and as much again
-  while one is made. Task 2.6.
+- **Copies without the source's views** (a child a cell asks for, and a copy
+  whose grants the grant table refuses) share its files as other copies do
+  (`Fs::leave_views`): a view the source owns becomes the copy's own, as for
+  an owner that loses it (below), and one it receives is unmounted. No
+  content is copied, so only the tables are asked for. All copies of a fork
+  get their tables before any of them takes a view's tree: files open there
+  are opened again for each copy, which would copy a tree already shared. As
+  in any live view, files in a view so kept cannot be mapped.
 - **Names not counted yet** (`owed`) are kept over a suspend and resume in
   place by `Fs::uncounted` and `Fs::set_uncounted`: a snapshot does not hold
   them.

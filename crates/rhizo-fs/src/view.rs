@@ -659,6 +659,27 @@ impl Fs {
         Ok(open)
     }
 
+    /// The files of a copy that holds none of its source's grants on views:
+    /// each volume the source owns is the copy's own from now on, as in
+    /// [`keep_own`](Self::keep_own), and what it receives is unmounted.
+    /// Copies its tables if they are shared, and no file. Copies made at
+    /// once get tables of their own first: what is open on a volume is
+    /// opened again for each, which copies a tree a copy shares already.
+    pub fn leave_views(&mut self) {
+        let given = |m: &Mount| {
+            let live = m.live.as_ref().filter(|l| !l.alone)?;
+            Some((m.at, live.owner.then(|| live.volume.clone())))
+        };
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        let given: Vec<_> = mounts.iter().flatten().filter_map(given).collect();
+        for (at, own) in given {
+            match own {
+                Some(volume) => drop((**self).keep_own(&volume).expect("in memory")),
+                None => self.unmount_at(at).expect("mounted"),
+            }
+        }
+    }
+
     /// From now on the volumes on disk mounted here are only read, through
     /// descriptors open for writing too (a copy's, design D8 of
     /// `add-volumes`). Files with none to write go on sharing their tables.

@@ -398,14 +398,15 @@ impl Tables {
     }
 
     /// Bytes a copy of these files copies if the kernel changes its sockets
-    /// and its `/run/rhizo` before it runs: the tables and those directories.
+    /// and its `/run/rhizo` before it runs: the tables, those of volumes with
+    /// files open if others share them, and those directories.
     pub fn rhizo_cost(&self) -> u64 {
         let dirs = self.rhizo.map(|r| self.rhizo_dirs(r)).unwrap_or_default();
         let names = |(at, i): (usize, &Ino)| match &self.inode(*i).node {
             Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::copy_of(entries),
             _ => 0,
         };
-        self.size() + dirs.iter().enumerate().map(names).sum::<u64>()
+        self.size() + self.volumes_cost() + dirs.iter().enumerate().map(names).sum::<u64>()
     }
 
     /// What the `/run/rhizo` entry `path` stands for, to open or connect

@@ -162,27 +162,6 @@ pub(super) fn view_key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
     net.seal(&[u64::from(g), u64::from(holder), u64::from(rights.bits())])
 }
 
-/// Files `fs` with no live mount: each volume's files the cell owns become
-/// its own, as they are now, and the mount points of the views it receives
-/// empty directories (a copy that inherits no grant). They have the limits
-/// of `fs`. Contents are copied: `None` if `may_take` refuses the memory.
-pub(super) fn private_files(fs: &Fs, may_take: impl Fn(u64) -> bool) -> Option<Fs> {
-    let len = fs.encoded_len();
-    if !may_take(len as u64) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(len);
-    fs.encode(&mut bytes);
-    if !may_take(Fs::decode_room(&bytes)) {
-        return None;
-    }
-    let mut out = Fs::decode(&bytes).unwrap_or_default();
-    out.forget_detached();
-    let (files, sockets) = fs.limits();
-    out.set_limits(files, sockets);
-    Some(out)
-}
-
 impl Host {
     /// Grants live cell `receiver` a snapshot view of live cell `owner`'s
     /// directory `path`, mounted read-only at `at` (spec `files`, snapshot
