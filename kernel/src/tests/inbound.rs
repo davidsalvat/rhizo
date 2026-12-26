@@ -838,42 +838,43 @@ fn moving_its_bytes_is_a_cells_cpu_time() {
     assert!(host.kill(other));
 }
 
-/// A cell with a CPU cap sends without end, and another computes: with the
-/// passes charged, the first sends less, as they are part of its cap, and
-/// the other has no less time.
+/// A cell with a CPU cap of three slices a period sends without end, and
+/// another computes. A pass takes two slices, as if the way to the host were
+/// slow: with the passes charged, the first sends less, as they are part of
+/// its cap, and the other has no less time.
 fn a_cell_that_sends_pays_from_its_cap() {
     let run = |charged: bool| {
         let (mut host, mut inbound) = (Host::new(), Inbound::new());
         let spin = spawn(&mut host, "spin", &[]);
         let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
         let capped = Spec {
-            cpu_max: 100, // a tenth of a CPU
+            cpu_max: 300, // thousandths of a CPU
             ..Spec::default()
         };
         host.place(cell, HOST, capped, 0).expect("a cap");
         let client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
         let mut sent = 0;
-        let (mut pace, before) = (Pace::new(), host.charged_ns(spin).expect("by weight"));
+        let before = host.charged_ns(spin).expect("by weight");
         let end = now_ns() + 2_000_000_000;
         while now_ns() < end {
             let from = now_ns();
-            while now_ns() - from < PASS_NS
-                && let Some((_, piece)) = inbound.next(&mut host, cell, MAX_PIECE)
-            {
+            while let Some((_, piece)) = inbound.next(&mut host, cell, MAX_PIECE) {
                 sent += piece.data.len();
+            }
+            while now_ns() - from < 2 * rhizo_sched::SLICE_NS {
+                core::hint::spin_loop();
             }
             let took = now_ns() - from;
             if charged {
                 host.charge_moved(cell, took);
             }
-            pace.moved(took);
             let taken = Piece {
                 taken: sent as u32,
                 end: End::Open,
                 data: Vec::new(),
             };
             assert!(!inbound.receive(&mut host, client.number, &taken));
-            host.run_paced(&mut pace, &mut Turn::new(), |_, moves, _| moves);
+            host.run(|_| inbound.is_ready(cell) || now_ns() > end);
         }
         let had = host.charged_ns(spin).expect("by weight") - before;
         assert!(host.kill(spin));
