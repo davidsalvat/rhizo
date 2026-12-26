@@ -304,10 +304,10 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
         .and_then(|w| w.parse::<f64>().ok());
     let longest = longest.ok_or_else(|| format!("the spinner printed {text:?}"))?;
     add(samples, "file_save_load_cell_wait_us", "us", longest);
-    for cell in [agent, copy, spinner] {
-        forget(vm, cell)?;
-    }
-    Ok(())
+    // The spinner ended: one kill forgets it.
+    done(vm, &Request::Kill(spinner))?;
+    forget(vm, agent)?;
+    forget(vm, copy)
 }
 
 /// When the bytes of a save reached the host: the guest's connection
