@@ -26,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(queues_find_the_room_they_count),
     ktest_case!(queues_without_a_limit_leave_the_rest),
     ktest_case!(card_sockets_find_the_room_they_count),
+    ktest_case!(queues_nobody_counts_leave_the_rest),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
@@ -682,7 +683,7 @@ fn late(host: &mut Host, kind: &[u8], n: &[u8], mib: Option<u64>) -> (u32, u32) 
         None => spawn(host, "hog", &args),
     };
     assert!(host.set_egress(id, rhizo_cap::Egress::Full));
-    host.run(|h| h.output(id).is_none_or(|o| o.starts_with(b"made ")));
+    host.run(|h| h.output(id).is_none_or(|o| o.starts_with(b"made")));
     assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
     if mib.is_none() {
         // Nobody writes it a file once the memory is taken.
@@ -775,6 +776,24 @@ fn queues_without_a_limit_leave_the_rest() {
         takes_its_own(&mut host, promised);
         a_new_cell_runs(&mut host);
     }
+}
+
+/// What a cell with a limit sends to connections it never accepts, and
+/// closes, is counted by nobody, so it asks as a cell without one (spec
+/// `isolation`, "Queues nobody counts ask").
+fn queues_nobody_counts_leave_the_rest() {
+    let mut host = Host::new();
+    let (id, promised) = late(&mut host, b"left", b"100", Some(8));
+    let made = host.charged_heap(id);
+    assert!(host.write_file(id, b"/go", b""));
+    // It closes a socket once done.
+    let half = rhizo_net::SOCKET_BYTES / 2;
+    run_short(&mut host, |h| h.charged_heap(id) < made.map(|m| m - half));
+    takes_its_own(&mut host, promised);
+    assert!(host.write_file(id, b"/end", b""));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id).0, Ending::Exit(105), "ENOBUFS");
+    a_new_cell_runs(&mut host);
 }
 
 /// Connections on the network card take their buffers from what their sockets

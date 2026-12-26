@@ -84,7 +84,26 @@ const _: () = assert!(STREAM_BUF >= 2 * wire::TCP_BUF && DGRAM_BUF <= STREAM_BUF
 /// What a queued datagram counts of [`DGRAM_BUF`]: its bytes and its place
 /// in the queue.
 fn dgram_cost(data: &[u8]) -> usize {
-    data.len() + size_of::<(Addr, Vec<u8>)>()
+    data.len() + PLACE
+}
+
+/// A datagram's place in its queue.
+const PLACE: usize = size_of::<(Addr, Vec<u8>)>();
+
+/// The memory a queue needs to grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Growth {
+    pub bytes: u64,
+    /// Whether a cell counts the queue's socket, so has it set aside if it
+    /// has a memory limit.
+    pub counted: bool,
+}
+
+impl Growth {
+    const NONE: Self = Self {
+        bytes: 0,
+        counted: false,
+    };
 }
 
 /// How long to make queue `q` for `n` more items: twice as long, never past
@@ -354,6 +373,17 @@ struct Socket {
 }
 
 impl Socket {
+    /// The places its queue is to have for datagram `data`, which fits, if
+    /// not those it has: twice as many, but never so many that with the data
+    /// they take more than [`DGRAM_BUF`]. Fewer than now once data takes
+    /// what unused places did: half of those there is room for, so that the
+    /// next datagrams do not move the queue again.
+    fn places_for(&self, data: &[u8]) -> Option<usize> {
+        let (now, need) = (self.dgrams.capacity(), self.dgrams.len() + 1);
+        let spare = (DGRAM_BUF - self.dgram_bytes - dgram_cost(data)) / PLACE;
+        (!(need..=need + spare).contains(&now)).then(|| (2 * now).clamp(need, need + spare / 2))
+    }
+
     /// Whether it is a connection through the card that never opened.
     fn is_connecting(&self) -> bool {
         matches!(
@@ -507,7 +537,7 @@ pub struct Net {
     /// cell's call may take ([`set_reserved`](Self::set_reserved)).
     reserved: usize,
     /// What [`take_growth`](Self::take_growth) returns.
-    growth: u64,
+    growth: Growth,
     /// The sockets the current call looked at: its waiter joins their wait
     /// queues if it blocks ([`end_call`](Self::end_call)).
     looked: RefCell<Vec<Handle>>,
@@ -661,7 +691,7 @@ impl Net {
             builders: Vec::new(),
             card_draws: 0,
             reserved: 0,
-            growth: 0,
+            growth: Growth::NONE,
             channels: Channels::new(),
             ends: Vec::new(),
             by_grant: Vec::new(),
@@ -1178,7 +1208,7 @@ impl Net {
     fn reset(&mut self, h: Handle) {
         if let Ok(s) = self.get_mut(h) {
             s.state = State::Reset { pending: true };
-            s.rx.clear();
+            s.rx = VecDeque::new(); // its memory too: nobody may count it
             s.eof = true;
             self.touch(h);
         }
@@ -1403,7 +1433,10 @@ impl Net {
             });
         let gone = |&&q: &&Handle| {
             let state = self.get(q).map(|q| &q.state);
-            matches!(state, Ok(State::Connected { peer: None }))
+            matches!(
+                state,
+                Ok(State::Connected { peer: None } | State::Reset { .. })
+            )
         };
         queues.flatten().filter(gone).count()
     }
@@ -1695,18 +1728,24 @@ impl Net {
     #[cold]
     #[inline(never)]
     fn grow(&mut self, h: Handle, n: usize, room: u64) -> Result<&mut Socket> {
-        let want = longer(&self.get(h)?.rx, n, STREAM_BUF);
-        self.within(want as u64, room)?;
+        let s = self.get(h)?;
+        let need = Growth {
+            bytes: longer(&s.rx, n, STREAM_BUF) as u64,
+            // Not before a cell accepts it.
+            counted: s.refs != 0,
+        };
+        self.within(need, room)?;
+        let want = need.bytes as usize;
         let s = self.get_mut(h)?;
         s.rx.try_reserve_exact(want - s.rx.len())
             .map_err(|_| Error::NoMemory)?;
         Ok(s)
     }
 
-    /// `NoMemory` if `need` bytes, noted for the caller to ask for, are more
-    /// than `room`.
-    fn within(&mut self, need: u64, room: u64) -> Result<()> {
-        if need <= room {
+    /// `NoMemory` if `need`, noted for the caller to ask for, is more than
+    /// `room`.
+    fn within(&mut self, need: Growth, room: u64) -> Result<()> {
+        if need.bytes <= room {
             return Ok(());
         }
         self.growth = need;
@@ -1714,10 +1753,21 @@ impl Net {
     }
 
     /// The memory a queue needs to grow for the
-    /// [`send_within`](Self::send_within) that just failed, 0 if it failed
-    /// for something else.
-    pub fn take_growth(&mut self) -> u64 {
-        core::mem::take(&mut self.growth)
+    /// [`send_within`](Self::send_within) that just failed, none if it
+    /// failed for something else.
+    pub fn take_growth(&mut self) -> Growth {
+        core::mem::replace(&mut self.growth, Growth::NONE)
+    }
+
+    /// Whether loopback connection `h` has sent bytes to an end that no cell
+    /// accepted yet, so counts.
+    pub fn uncounted(&self, h: Handle) -> bool {
+        self.get(h).is_ok_and(|s| match s.state {
+            State::Connected { peer: Some(p) } => {
+                self.get(p).is_ok_and(|p| p.refs == 0 && !p.rx.is_empty())
+            }
+            _ => false,
+        })
     }
 
     fn send_datagram(
@@ -1777,19 +1827,24 @@ impl Net {
             && r.dgram_bytes + dgram_cost(data) <= DGRAM_BUF
             && !r.shut_rd
         {
-            let place = size_of::<(Addr, Vec<u8>)>();
-            let want = longer(&r.dgrams, 1, DGRAM_BUF / place);
-            self.within((data.len() + want * place) as u64, room)?;
-            let mut kept = Vec::new();
-            let r = self.get_mut(i)?;
+            let places = r.places_for(data);
+            let need = Growth {
+                bytes: (data.len() + places.unwrap_or(0) * PLACE) as u64,
+                counted: true,
+            };
+            self.within(need, room)?;
+            let (mut kept, mut moved) = (Vec::new(), VecDeque::new());
             if kept.try_reserve_exact(data.len()).is_err()
-                || r.dgrams
-                    .try_reserve_exact(want.saturating_sub(r.dgrams.len()))
-                    .is_err()
+                || moved.try_reserve_exact(places.unwrap_or(0)).is_err()
             {
                 return Err(Error::NoMemory);
             }
             kept.extend_from_slice(data);
+            let r = self.get_mut(i)?;
+            if places.is_some() {
+                moved.append(&mut r.dgrams);
+                r.dgrams = moved;
+            }
             r.dgram_bytes += dgram_cost(data);
             r.dgrams.push_back((from, kept));
             self.touch(i);

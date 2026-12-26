@@ -197,7 +197,7 @@ fn with_card<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     f: impl FnOnce(&mut rhizo_net::Net) -> R,
 ) -> Option<R> {
     let bytes = cx.net.net().card_bytes(h, to);
-    if bytes != 0 && !cx.hold_queue(bytes) {
+    if bytes != 0 && !cx.hold_queue(bytes, true) {
         return None;
     }
     let done = f(cx.net.net());
@@ -218,10 +218,10 @@ fn send_growing<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M,
     dest: Option<&Addr>,
 ) -> Option<rhizo_net::Result<usize>> {
     let more = cx.net.net().take_growth();
-    if more == 0 || !cx.hold_queue(more) {
+    if more.bytes == 0 || !cx.hold_queue(more.bytes, more.counted) {
         return None;
     }
-    let sent = cx.net.net().send_within(h, bytes, dest, more);
+    let sent = cx.net.net().send_within(h, bytes, dest, more.bytes);
     cx.services.release();
     Some(sent)
 }

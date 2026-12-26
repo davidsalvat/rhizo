@@ -132,11 +132,14 @@ impl Connection {
     }
 
     /// Lets go of the kernel's end with `how`, giving the cell its memory
-    /// back.
+    /// back. What no cell accepted yet is counted no more: it is cut short
+    /// unless the kernel has the memory for it beside what is set aside.
     fn close(&mut self, host: &mut Host, how: fn(&mut Net, Handle)) {
         if let Some(h) = self.socket.take() {
-            with_net_noted(|net| how(net, h));
+            let uncounted = with_net(|net| net.uncounted(h));
             host.credit(self.cell, SOCKET_BYTES);
+            let short = uncounted && !cells_may_take(0);
+            with_net_noted(|net| if short { Net::abort } else { how }(net, h));
         }
     }
 }

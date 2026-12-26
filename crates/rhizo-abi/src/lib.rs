@@ -754,17 +754,20 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         self.frames.queue(-(bytes as i64));
     }
 
-    /// Holds `bytes` a queue is about to take, until `release`: counted and
-    /// set aside already for a cell with a memory limit, asked of the kernel
-    /// for one without, and `false` if it has them not.
+    /// Holds `bytes` a queue is about to take, until `release`: set aside
+    /// already if the queue is `counted` and the cell has a memory limit,
+    /// else asked of the kernel, and `false` if it has them not.
     #[cold]
     #[inline(never)]
-    fn hold_queue(&mut self, bytes: u64) -> bool {
-        if self.reserved() {
+    fn hold_queue(&mut self, bytes: u64, counted: bool) -> bool {
+        let holds = match self.reserved() {
+            true => 0, // has no part in what the others leave free
+            false => self.holds(),
+        };
+        if self.reserved() && counted {
             self.services.make_room();
             return self.services.set_aside(0, bytes, 0);
         }
-        let holds = self.holds();
         self.services.set_aside(bytes, 0, holds)
     }
 

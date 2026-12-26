@@ -49,7 +49,13 @@ fit in the buffer there is pays for it.
   happen; it is counted, and the tests check it stays at zero.
 - The buffers of a connection on the card are asked for or held the same way,
   before `connect`.
-- A datagram counts its place in the queue besides its bytes.
+- A datagram counts its place in the queue besides its bytes. The places
+  made ahead count too: with the data they never take more than the bound of a
+  queue, and they are made fewer when data needs what unused ones took.
+- What is sent to a connection not accepted yet is counted by no cell: it is
+  asked for like that of a cell without a limit, whoever sends. A connection
+  from outside that the host closes before a cell accepts it is cut short if
+  its bytes would then leave less than what is set aside.
 
 The errors are Linux's: `ENOBUFS` for a socket, `ENOMEM` for a pipe. A write
 that already queued a part returns its count.
@@ -72,3 +78,9 @@ Copies of a cell do not count the queues they share with their source (change
 reserve of D3 applies. Tables of records (descriptors, interest lists, waiters)
 are counted as they are made and are small; they still use allocations that
 cannot fail, for which the kernel's reserve is there.
+
+What waits in connections whose client closed before they were accepted is
+charged to nobody: at most 256 connections of a network, so 64 MiB, out of
+memory that is nobody's. Connections on the card that are still closing after
+their cell got its count back give way as soon as the kernel is short, down to
+16 of them, 2 MiB of its own reserve.

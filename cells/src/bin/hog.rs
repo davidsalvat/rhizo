@@ -53,7 +53,9 @@
 //! With `late KIND N`, it makes N empty queues of a KIND (`pipes`; `pairs`,
 //! `tcp` and `datagrams`: sockets on the loopback; `cards`: sockets for the
 //! card) and prints `made N`; once it has the file `/go`, fills each (`cards`
-//! connect), and once it has `/end` exits with the first error, or 0.
+//! connect), and once it has `/end` exits with the first error, or 0. Of KIND
+//! `left`, it makes a listener, and then N connections to it that it fills
+//! and closes, accepting none.
 //!
 //! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
 //! as long as which the server keeps its side of others open, prints `keeps`
@@ -67,7 +69,8 @@
 
 use core::ffi::CStr;
 use rhizo_cells::{
-    arg, check, loopback, nr, number, print, sleep_ns, syscall, tcp_connect, tcp_listen, yield_now,
+    arg, check, loopback, nr, number, print, sleep_ns, syscall, tcp_connect, tcp_listen_for,
+    yield_now,
 };
 
 const ENOMEM: isize = -12;
@@ -423,8 +426,24 @@ fn late(kind: &[u8], n: usize) -> isize {
     let mut ends = [0usize; 1024];
     let ends = &mut ends[..n];
     let listener = made(syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]));
-    if kind == b"tcp" {
-        made(tcp_listen(listener, PORT));
+    if kind == b"tcp" || kind == b"left" {
+        made(tcp_listen_for(listener, PORT, 256));
+    }
+    if kind == b"left" {
+        // Closed to tell the host that it is done.
+        let open = made(syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]));
+        print(b"made\n");
+        wait_for(c"/go");
+        let mut error = 0;
+        for _ in 0..n {
+            let s = made(syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]));
+            made(tcp_connect(s, PORT));
+            let e = fill_ends(&[s], kind, |_| loopback(PORT));
+            error = if error == 0 { e } else { error };
+            syscall(nr::CLOSE, [s, 0, 0, 0, 0, 0]);
+        }
+        syscall(nr::CLOSE, [open, 0, 0, 0, 0, 0]);
+        return error;
     }
     let mut fds = [0i32; 2];
     let out = fds.as_mut_ptr() as usize;

@@ -1518,3 +1518,58 @@ proptest! {
         }
     }
 }
+
+/// A datagram socket's queue takes no more than its bound, the places made
+/// ahead included, whatever the sizes; and takes what fits within it.
+#[test]
+fn datagrams_and_their_places_stay_within_the_bound() {
+    let to = inet(LOOPBACK, 5353);
+    // First small ones, for places, then larger ones for the bytes; some
+    // read in between.
+    for (small, large) in [(0, 1_000), (1, 60_000), (40, 200), (7, 3_000)] {
+        for part in [2, 9] {
+            let mut net = Net::new();
+            let b = net.socket(Family::Inet, Type::Dgram).unwrap();
+            net.bind(b, &to).unwrap();
+            let a = net.socket(Family::Inet, Type::Dgram).unwrap();
+            for i in 0..6_000 {
+                let size = match i * dgram_cost(&vec![0; small]) < DGRAM_BUF / part {
+                    true => small,
+                    false => large,
+                };
+                let before = net.get(b).unwrap();
+                let len = before.dgrams.len();
+                let fits = before.dgram_bytes + size + PLACE <= DGRAM_BUF;
+                assert_eq!(net.send(a, &vec![0; size], Some(&to)), Ok(size));
+                let s = net.get(b).unwrap();
+                assert_eq!(s.dgrams.len(), len + usize::from(fits));
+                let data = s.dgram_bytes - s.dgrams.len() * PLACE;
+                assert!(s.dgrams.capacity() * PLACE + data <= DGRAM_BUF);
+                if i % 5 == 4 {
+                    assert!(net.recv(b, 1, false, &mut |_| true).is_ok());
+                }
+            }
+        }
+    }
+}
+
+/// Filled with datagrams of one size, the queue is moved to a longer one a
+/// few times, not for each.
+#[test]
+fn filling_a_datagram_queue_moves_it_a_few_times() {
+    let to = inet(LOOPBACK, 5353);
+    for size in [0, 1, 40, 200, 3_000, 60_000] {
+        let mut net = Net::new();
+        let b = net.socket(Family::Inet, Type::Dgram).unwrap();
+        net.bind(b, &to).unwrap();
+        let a = net.socket(Family::Inet, Type::Dgram).unwrap();
+        let (mut places, mut moves) = (0, 0);
+        for _ in 0..DGRAM_BUF / dgram_cost(&vec![0; size]) {
+            assert_eq!(net.send(a, &vec![0; size], Some(&to)), Ok(size));
+            let now = net.get(b).unwrap().dgrams.capacity();
+            moves += usize::from(now != places);
+            places = now;
+        }
+        assert!(moves <= 26, "{size}: moved {moves} times");
+    }
+}

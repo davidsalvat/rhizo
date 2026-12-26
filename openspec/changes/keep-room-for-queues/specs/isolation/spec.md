@@ -24,6 +24,15 @@ set aside for cells with a limit nor kept by the kernel.
 - **WHEN** a cell without a limit fills pipes or sockets until the rest of the memory is promised or the kernel's
 - **THEN** its write fails with `ENOMEM` or `ENOBUFS`, it goes on running, and a cell with a limit still gets all of it
 
+### Requirement: Queues nobody counts ask
+A queue that no cell counts, that of a connection not accepted yet, SHALL grow
+only into memory neither set aside for cells with a limit nor kept by the
+kernel, whoever sends to it.
+
+#### Scenario: Connections filled and left
+- **WHEN** a cell with a memory limit fills connections that nobody accepts and closes them, with the rest of the memory promised
+- **THEN** its writes are refused with `ENOBUFS`, and another cell with a limit still gets all of it
+
 ### Requirement: A refused queue loses nothing
 A write to a queue that cannot grow SHALL move none of its bytes, or return the
 count of those it moved. A datagram SHALL be refused whole. Input for a cell
