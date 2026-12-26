@@ -43,7 +43,7 @@ without the maintainers' word, asked with the figures.
 
 ## 7. Fewer indirect branches (D8), once `rhizo-abi` is quiet
 
-- [ ] 7.1 Generics for `Sockets`, `Pager` and `FilePages`; verify gated counts on both architectures, timings on KVM runners, image size and reachable indirect branches before and after, in the pull request
+- [x] 7.1 Generics for `Sockets`, `Pager` and `FilePages`; verify gated counts on both architectures, timings on KVM runners, image size and reachable indirect branches before and after, in the pull request
 
 ## 8. Documentation
 
