@@ -307,6 +307,8 @@ pub fn init(smp: Option<u16>, clear_buffers: bool) -> usize {
         net.set_boot(Counter.cycles());
         let word = |i: usize| u64::from_le_bytes(secret[i..i + 8].try_into().unwrap_or_default());
         net.set_secret([word(0), word(8)]);
+        net.channels_mut()
+            .set_memory(sockets::queue_may_take, crate::memory::release_within);
         crate::wire::init(net, now_ns(), u64::from_le_bytes(seed));
     });
     crate::balloon::init();

@@ -84,6 +84,18 @@ pub(super) fn syscall(
     (outcome, tlb.shrank || pager_tlb.shrank)
 }
 
+/// Goes on with the call of `live` cut half way, in place of its thread
+/// (design D4 of `bound-long-calls`).
+#[cold]
+#[inline(never)]
+fn go_on(live: &mut Live) -> Outcome {
+    live.abi.go_on(&mut live.cell);
+    let pt = PageTable::<Format>::from_root(live.cell.root);
+    let (outcome, _) = syscall(live, pt, false, None);
+    live.clean = 0; // the cell's tables may not be loaded here
+    outcome
+}
+
 /// Whether calls of `live`'s threads woke threads of their own cell waiting
 /// on descriptors (two threads talking over loopback, design D5 of
 /// `add-cell-hierarchy`): then they are woken here, to run in this slice,
@@ -187,6 +199,22 @@ pub(super) fn run_slice(
     user::cpu_view(|| live.cell.cpu.hides());
     // Each thread that runs in the slice (design D2 of `add-threads`).
     let back = 'thread: loop {
+        // Its thread is the current one, and runs none of its code before
+        // the end of its call (design D4 of `bound-long-calls`).
+        if live.cell.threads.open != 0 {
+            let outcome = go_on(&mut live);
+            key = fp_key(live.cell.id, live.cell.threads.current().tid);
+            match outcome {
+                Outcome::Yield => break 'thread Back::Requeue,
+                // Its call came to wait for a disk.
+                Outcome::Block if live.hold || !live.cell.threads.next(now_ns()) => {
+                    break 'thread Back::File;
+                }
+                Outcome::Exit(status) => break 'thread Back::End(Ending::Exit(status)),
+                Outcome::Signaled(sig) => break 'thread signaled(sig),
+                _ => continue 'thread,
+            }
+        }
         key = fp_key(live.cell.id, live.cell.threads.current().tid);
         // Signals the thread can take, before its code runs (design D4 of
         // `add-signals`): at its turn, after a call that made one

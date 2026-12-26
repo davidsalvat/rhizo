@@ -16,6 +16,15 @@ impl Host {
         })
     }
 
+    /// Whether live cell `id` stopped in the middle of a call (design D2 of
+    /// `bound-long-calls`), for the test that wants it to.
+    #[cfg(feature = "ktest")]
+    pub fn in_a_cut_call(&mut self, id: u32) -> bool {
+        use rhizo_cell::threads::{Thread, Wait};
+        let cut = |t: &Thread| t.done & Thread::CUT != 0 || t.wait == Wait::Cut;
+        self.with_live(id, |live| live.cell.threads.iter().any(cut)) == Some(true)
+    }
+
     /// What live cell `id` has printed so far (when captured).
     #[cfg_attr(
         not(feature = "ktest"),

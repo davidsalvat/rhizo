@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(every_cpu_has_its_number_and_own_stack),
     ktest_case!(kernel_globals_are_safe_across_cpus),
     ktest_case!(memory_set_aside_is_given_once),
+    ktest_case!(memory_set_aside_within_a_copy),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(cells_due_together_run_together, 2),
@@ -31,6 +32,12 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
     ktest_case!(a_cell_beside_long_calls_gets_its_turns),
+    ktest_case!(a_cell_beside_long_prints_gets_its_turns),
+    ktest_case!(a_cut_unmapping_is_whole_for_other_threads),
+    ktest_case!(cut_mappings_are_whole_for_other_threads),
+    ktest_case!(a_cut_call_goes_on_without_its_code),
+    ktest_case!(a_cut_call_leaves_no_old_memory),
+    ktest_case!(cut_reads_and_writes_are_whole_for_other_threads),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -143,6 +150,44 @@ fn memory_set_aside_is_given_once() {
             crate::smp::join(cpu);
         });
         assert_eq!(memory::RESERVE.frames(), before);
+    }
+}
+
+/// Holds memory as a copy does and, within it, as a queue does: refused what
+/// the copy holds, given the rest, then given a little, of which the heap
+/// takes a frame. 0 if what is set aside is right after each step.
+fn hold_within(_: u64) -> u64 {
+    const COPY: u64 = 8;
+    const QUEUE: u64 = 4;
+    let before = memory::RESERVE.frames();
+    let is = |more: u64| memory::RESERVE.frames() == before + more;
+    let ask = |frames: u64| memory::set_aside(frames * FRAME_SIZE, 0, 0);
+    let free = memory::free_for_cells();
+    let mut right = ask(COPY) && is(COPY);
+    // What the copy holds is not there for the queue to take.
+    right &= !memory::set_aside_within(|| ask(free - COPY + 1)) && is(COPY);
+    right &= memory::set_aside_within(|| ask(free - COPY)) && is(free);
+    memory::release_within();
+    right &= memory::set_aside_within(|| ask(QUEUE));
+    right &= is(COPY + QUEUE);
+    memory::heap_took(1);
+    right &= is(COPY + QUEUE - 1);
+    memory::release_within();
+    right &= is(COPY);
+    memory::heap_took(1);
+    right &= is(COPY - 1);
+    memory::release_aside();
+    (!(right && is(0))).into()
+}
+
+/// A queue that grows while its CPU makes a copy takes nothing from what the
+/// copy holds, and leaves it held: neither is set aside for ever (spec
+/// `cell-hierarchy`, "Queues ask before they grow"). On each CPU in turn.
+fn memory_set_aside_within_a_copy() {
+    assert_eq!(hold_within(0), 0);
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, hold_within, 0);
+        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
     }
 }
 
@@ -483,6 +528,10 @@ fn parsum(threads: &[u8], millions: &[u8]) -> (alloc::string::String, u32) {
 /// speed-up itself is measured by `cell.thread_scaling_pct`, not here: it
 /// depends on the host's spare cores.
 fn threads_of_a_cell_run_on_several_cpus_at_once() {
+    in_both_table_modes(threads_run_at_once);
+}
+
+fn threads_run_at_once() {
     run_expected("parsum");
     let (one, _) = parsum(b"1", b"24");
     let (four, peak) = parsum(b"4", b"24");
@@ -504,9 +553,11 @@ fn threads_of_a_cell_run_on_several_cpus_at_once() {
 fn unmapped_page_is_gone_on_every_cpu() {
     run_expected("shootdown");
     let before = free_or_in_heap();
-    for _ in 0..4 {
-        run_expected("shootdown");
-    }
+    in_both_table_modes(|| {
+        for _ in 0..4 {
+            run_expected("shootdown");
+        }
+    });
     assert_eq!(free_or_in_heap(), before, "every frame returned");
 }
 
@@ -708,6 +759,85 @@ fn long_calls_and_the_host_that_waits() {
     }
 }
 
+/// A thread unmaps memory that another maps anew, again and again, while the
+/// host asks for the cell all the time, and every eighth time saves it and
+/// loads it back: either call takes effect as a whole, however often the
+/// unmapping gave up the CPU half way (spec `scheduling`, "Memory mapped
+/// behind a cut unmapping" and "A cell saved in the middle"). With one CPU
+/// the unmapping goes on before the other thread and the host come to run.
+fn a_cut_unmapping_is_whole_for_other_threads() {
+    in_both_table_modes(|| cut_calls_are_whole(&[], true));
+}
+
+/// The same with `mmap`, `brk` and `mprotect`: a thread reads memory another
+/// maps anew over itself and changes the permissions of, and never meets a
+/// hole; new memory is whole and zero, also when the cell is saved half way.
+fn cut_mappings_are_whole_for_other_threads() {
+    in_both_table_modes(|| cut_calls_are_whole(&[b"over"], true));
+}
+
+/// Code that makes a call maps other code over itself, which has none: the
+/// thread runs what comes after it, however often its call was cut. Not
+/// saved: loaded back, a thread makes such a call again itself (design D2 of
+/// `bound-long-calls`).
+fn a_cut_call_goes_on_without_its_code() {
+    cut_calls_are_whole(&[b"over", b"code"], false);
+}
+
+/// What a cut call replaced is gone for its thread too, whichever CPU went on
+/// with it (spec `multi-core`, TLB coherence across CPUs): also without KPTI,
+/// where a flush in the kernel reaches a cell's translations only while its
+/// tables are loaded.
+fn a_cut_call_leaves_no_old_memory() {
+    in_both_table_modes(|| cut_calls_are_whole(&[b"stale"], false));
+}
+
+/// The same with a file: two threads read 4 MiB at a time from one
+/// descriptor, each a part of the file without a gap, while they read at
+/// offsets of their own and write the file anew (spec `scheduling`, "Two
+/// threads read on one descriptor").
+fn cut_reads_and_writes_are_whole_for_other_threads() {
+    cut_calls_are_whole(&[b"files"], true);
+}
+
+/// `f` with KPTI off and on, where there is a choice: without it a flush in
+/// the kernel reaches a cell's translations only on some CPUs' tables.
+fn in_both_table_modes(f: impl Fn()) {
+    if cfg!(target_arch = "x86_64") {
+        arch::user::set_kpti(false);
+        f();
+        arch::user::set_kpti(true);
+    }
+    f();
+}
+
+/// Runs `torn` with `args` while the host asks for it, until its calls were
+/// often enough found cut, and with `saves` saves it every eighth time.
+fn cut_calls_are_whole(args: &[&[u8]], saves: bool) {
+    let alone = crate::smp::count() == 1;
+    let until = now_ns() + 10_000_000_000;
+    let mut host = Host::new();
+    host.look_every(Some(200_000));
+    let mut id = spawn(&mut host, "torn", args);
+    let (mut asks, mut cut) = (0u32, 0);
+    host.run(|h| {
+        asks += 1;
+        cut += u32::from(h.in_a_cut_call(id));
+        if saves
+            && asks.is_multiple_of(8)
+            && let Some(snapshot) = h.suspend(id)
+        {
+            let resumed = h.resume(snapshot, Resume::Lazy, true, true);
+            id = resumed.expect("resumed");
+        }
+        // An emulator gets few rounds done: one cut is enough then.
+        let late = cut > 0 && now_ns() > until;
+        let enough = if alone { asks == 50 } else { cut == 20 || late };
+        enough || h.finished(id).is_some()
+    });
+    assert!(host.kill(id), "it ended: {}", ended(&host, id).1);
+}
+
 /// Runs `longcall fill` with `n` calls of `len` bytes, and returns how long
 /// the shortest call took and the turns `beside` got meanwhile: how often
 /// its count moved again after it stood still.
@@ -718,6 +848,32 @@ fn fill(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>
         "longcall",
         &[b"fill", args[0].as_bytes(), args[1].as_bytes()],
     );
+    let turns = turns_until_it_ends(host, id, beside);
+    let (_, output) = ended(host, id);
+    (output.trim().parse().expect("nanoseconds"), turns)
+}
+
+/// Runs `longcall print` with `n` calls that write `len` bytes to the
+/// console, which nobody keeps, and returns how long one took and the turns
+/// `beside` got meanwhile.
+fn print(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>) -> (u64, u64) {
+    let args = [len, n].map(|n| alloc::format!("{n}"));
+    let image = crate::cell::test_image("longcall");
+    let argv: [&[u8]; 4] = [
+        b"longcall",
+        b"print",
+        args[0].as_bytes(),
+        args[1].as_bytes(),
+    ];
+    let start = now_ns();
+    let id = host.spawn(image, &argv, false, false).expect("spawned");
+    let turns = turns_until_it_ends(host, id, beside);
+    ((now_ns() - start) / n, turns)
+}
+
+/// Runs `host` until cell `id` ends well, and returns the turns `beside` got
+/// meanwhile.
+fn turns_until_it_ends(host: &mut Host, id: u32, beside: Option<&crate::cell::Watched>) -> u64 {
     let (mut seen, mut moved, mut turns) = (0, false, 0);
     host.run(|h| {
         if let Some(watched) = beside {
@@ -730,7 +886,7 @@ fn fill(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>
     });
     let (ending, output) = ended(host, id);
     assert_eq!(ending, Ending::Exit(0), "{output}");
-    (output.trim().parse().expect("nanoseconds"), turns)
+    turns
 }
 
 /// A cell that computes gets its turns beside one that makes calls of six
@@ -739,20 +895,29 @@ fn fill(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>
 /// `scheduling`, "Other cells on one CPU"). The calls are sized by what one
 /// takes on this machine, alone. With several CPUs each has its own.
 fn a_cell_beside_long_calls_gets_its_turns() {
+    turns_beside(fill);
+}
+
+/// The same beside a cell that prints a long list of buffers with one call.
+fn a_cell_beside_long_prints_gets_its_turns() {
+    turns_beside(print);
+}
+
+fn turns_beside(calls: fn(&mut Host, u64, u64, Option<&crate::cell::Watched>) -> (u64, u64)) {
     const PROBE: u64 = 2 << 20;
     const CALLS: u64 = 8;
     if crate::smp::count() > 1 {
         return;
     }
     let mut host = Host::new();
-    let (ns, _) = fill(&mut host, PROBE, 5, None);
+    let (ns, _) = calls(&mut host, PROBE, 5, None);
     let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, 32 << 20) & !0xffff;
     let (other, watched) = watched_progress(&mut host);
     // In turns, so that a machine that slows down does so for both.
     let (mut long, mut short) = (0, 0);
     for _ in 0..CALLS / 2 {
-        long += fill(&mut host, len, 2, Some(&watched)).1;
-        short += fill(&mut host, len / 16, 2 * 16, Some(&watched)).1;
+        long += calls(&mut host, len, 2, Some(&watched)).1;
+        short += calls(&mut host, len / 16, 2 * 16, Some(&watched)).1;
     }
     let turns = alloc::format!("{long} turns beside long calls, {short} beside short ones");
     arch::console::BootConsole
