@@ -598,7 +598,7 @@ impl Host {
     /// and the frames still set aside for it.
     fn drop_waiting(&mut self, at: usize) -> (u64, u64) {
         let Suspended { id, cpu_ns, .. } = self.suspended.swap_remove(at);
-        (cpu_ns, self.take_aside(id).map_or(0, Meter::end))
+        (cpu_ns, self.take_aside(id).map_or(0, |m| m.end()))
     }
 
     /// The meter that sets memory aside for cell `id` while it is suspended,
@@ -731,10 +731,10 @@ impl Host {
             self.ends.push(End {
                 id: f.id,
                 cpu_ns: f.cpu_ns,
-                aside: f.aside,
+                aside: f.aside.into(),
             });
         } else {
-            memory::RESERVE.release(f.aside);
+            memory::RESERVE.release(f.aside.into());
         }
     }
 

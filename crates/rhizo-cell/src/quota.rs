@@ -294,7 +294,9 @@ impl Meter {
     /// limit and module budget stay set aside. Returns those frames, for the
     /// caller to give back in the step in which its parent gets its limit
     /// back, so that nobody takes in between what is promised to the parent.
-    pub fn end(self) -> u64 {
+    /// The meter counts nothing and has no limit left.
+    #[inline]
+    pub fn end(&self) -> u64 {
         let aside = held(0, self.limit()) + self.budget.get();
         // Outside a family it gave back what others shared with it too, and
         // may count less than its heap.

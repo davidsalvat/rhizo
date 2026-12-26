@@ -24,9 +24,12 @@ pub struct Finished {
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
     pub peak: u32,
     /// The frames its limit and module budget still set aside, until its end
-    /// is applied to the tree.
-    pub(super) aside: u64,
+    /// is applied to the tree: never more than the machine has.
+    pub(super) aside: u32,
 }
+
+/// Moved as eight registers' worth: larger, every move is a call.
+const _: () = assert!(size_of::<Finished>() <= 64);
 
 /// The end of a cell, to be applied to the tree ([`Host::settle`]).
 #[derive(Debug)]
@@ -471,7 +474,7 @@ impl Host {
         self.ends.extend(ended.iter().map(|f| End {
             id: f.id,
             cpu_ns: f.cpu_ns,
-            aside: f.aside,
+            aside: f.aside.into(),
         }));
         self.finished.extend(ended);
     }
