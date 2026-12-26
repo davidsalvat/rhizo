@@ -707,6 +707,22 @@ pub fn measure(
             Ok(m) => metrics.extend(m),
             Err(e) => skipped.push((format!("control/{}", vmm.id()), e)),
         }
+        // Its VM needs the network card the one before had.
+        match busy::scope_waits(vmm, &kernel, accel) {
+            Ok(mut waits) => {
+                let (median, p90) = summarize(&mut waits);
+                metrics.push(Metric {
+                    name: "control.busy_scope_wait_us".into(),
+                    guest: "rhizo".into(),
+                    vmm: Some(vmm.id().into()),
+                    unit: "us".into(),
+                    median,
+                    p90,
+                    runs: waits.len(),
+                });
+            }
+            Err(e) => skipped.push((format!("control scope/{}", vmm.id()), e)),
+        }
     }
     Ok(())
 }
@@ -759,7 +775,10 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
         }
     }
     samples.extend(first_outputs(&mut vm)?);
-    samples.extend(busy::waits(vmm, kernel, accel)?);
+    let waits: Result<_> = (0..busy::ROUNDS)
+        .map(|_| busy::host_wait(&mut vm))
+        .collect();
+    samples.push(("control.busy_host_wait_us", waits?));
     samples.extend(serial_probes(&mut vm)?);
     let mut waits = Vec::new();
     for _ in 0..WAIT_ROUNDS {
