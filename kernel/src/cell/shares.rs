@@ -376,7 +376,7 @@ impl Host {
             if s.sched.sets().is_some() {
                 s.sched.set_sets(None);
             }
-            *s.sched.shares() = None;
+            s.sched.set_shares(None);
         });
     }
 
@@ -421,7 +421,7 @@ impl Host {
         });
         let nodes = || self.tree.get().iter();
         if nodes().all(even) {
-            self.locked(|s| *s.sched.shares() = None);
+            self.locked(|s| s.sched.set_shares(None));
             return;
         }
         flat.fill(nodes().map(|n| fair::Node {
@@ -439,7 +439,7 @@ impl Host {
         }));
         self.locked(|s| {
             if s.sched.shares().is_none() {
-                *s.sched.shares() = fair;
+                s.sched.set_shares(fair);
             }
             let Some(f) = s.sched.shares() else {
                 return;
