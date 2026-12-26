@@ -118,6 +118,14 @@ pub mod window {
         unmap(ptr.as_ptr() as u64, count);
     }
 
+    /// Page tables the window has, neither free nor pages of the heap: two
+    /// from [`init`] go once it is first used and freed (tests).
+    #[cfg(feature = "ktest")]
+    pub fn tables() -> usize {
+        let slot = (BASE >> 39) % 512;
+        memory::kernel_tables().tables_below(&DirectMap, slot..slot + 1)
+    }
+
     /// Tables taken out of the window, not yet freed: a list linked through
     /// their first entry (a frame address: never a valid entry), 0 at its
     /// end. Changed under the heap's lock.

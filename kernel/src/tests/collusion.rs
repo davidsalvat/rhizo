@@ -393,12 +393,6 @@ fn copies_leave_the_reserved_cells() {
 /// made. (The kernel checked both on a copy of the whole tree, made
 /// whatever memory it took.)
 fn tree_changes_with_no_memory_left() {
-    // The kernel's tables (grants, sockets, shares) keep the room they
-    // grew to: a first round grows them, the second must give back all.
-    // The first is short of memory too: the heap's large blocks may then
-    // take the heap window for the first time, and freeing them frees the
-    // window's tables its `init` left (two frames), once.
-    changes_with_no_memory_left();
     let before = memory_balance();
     changes_with_no_memory_left();
     assert_eq!(memory_balance(), before, "every frame came back");
