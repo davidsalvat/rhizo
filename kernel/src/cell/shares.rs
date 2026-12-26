@@ -382,7 +382,6 @@ impl Host {
     /// Round robin over every CPU: takes no memory.
     fn share_evenly(&mut self) {
         (self.by_weight, self.late) = (false, None);
-        WEIGHTS.store(false, Ordering::Relaxed);
         self.admit(|s| {
             if s.sched.sets().is_some() {
                 s.sched.set_sets(None);
@@ -457,7 +456,6 @@ impl Host {
             fair,
         } = *ready;
         (self.by_weight, self.late) = (true, None);
-        WEIGHTS.store(true, Ordering::Relaxed);
         let sets = self.sets(sets);
         self.locked(|s| {
             if sets.is_some() || s.sched.sets().is_some() {
