@@ -13,7 +13,7 @@ use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files, now_ns};
 use alloc::format;
 use alloc::string::String;
 use rhizo_accel::greet::{Key, TEST_KEY};
-use rhizo_cap::{AccelBudget, AccelTerms, Rights};
+use rhizo_cap::{AccelBudget, AccelTerms, Actor, Object, Rights};
 use rhizo_snapshot::Session;
 
 /// This area's tests, in execution order.
@@ -40,7 +40,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_context_on_its_way_holds_no_suspend),
     ktest_case!(a_context_not_kept_fails_every_turn),
     ktest_case!(a_request_of_nobody_waits_quietly),
-    ktest_case!(turns_nobody_answers_are_bounded),
+    ktest_case!(every_answer_arrives_whole),
+    ktest_case!(each_turn_is_answered_in_order),
+    ktest_case!(turns_that_wait_for_room_fail_with_the_link),
+    ktest_case!(a_cell_that_never_reads_holds_up_nobody),
+    ktest_case!(an_answer_past_what_was_asked_is_garbage),
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
     ktest_case!(sessions_past_the_export_deadline_resume_by_prefill),
@@ -457,30 +461,142 @@ fn suspend_and_resume(deadline: u64) -> ((Ending, String), String, Session, u64)
     ((ending, out), expected, sessions.remove(0), prefilled)
 }
 
-/// A cell that sends turns faster than its broker answers them has those
-/// past a queue's bounds refused: the kernel does not keep them.
-fn turns_nobody_answers_are_bounded() {
-    if crate::wire::options().accel.is_none() {
-        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+/// Spec `accelerators`, "Answers that do not fit together": five turns for
+/// the longest answer, all sent before the first is read.
+fn every_answer_arrives_whole() {
+    if no_broker() {
         return;
     }
-    let mut host = Host::new();
-    host.register_accel(ACCEL, &[FAKE_MODEL], HANDLE)
-        .expect("register the fake");
-    Host::hold_accel_turns(true);
-    let terms = AccelTerms {
-        models: 1,
-        budget: HANDLE,
+    let (mut host, terms) = roomy_host();
+    let id = mode_cell(&mut host, terms, b"whole");
+    host.run(|h| h.output(id) == Some(b"sent\n"));
+    host.run_until(now_ns() + 2_000_000_000, |_| Host::accel_settled());
+    go(&mut host, id);
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    assert_eq!(last_line(&host, id), "whole 5");
+    assert!(host.tree().is_empty());
+}
+
+/// The turns a session takes of a cell that reads no answer: those a queue
+/// holds the answers of, and those that wait in another.
+const UNREAD: u32 = 2 * rhizo_cap::limits::QUEUE_MESSAGES_MAX;
+
+/// An `accel flood` cell on `terms` that reads no answer, once it stopped
+/// sending.
+fn flooded(host: &mut Host, terms: AccelTerms) -> u32 {
+    let id = mode_cell(host, terms, b"flood");
+    host.run(|h| h.output(id).is_some_and(|o| o.ends_with(b"\n")));
+    let sent = format!("sent {UNREAD}\n");
+    assert_eq!(host.output(id), Some(sent.as_bytes()));
+    id
+}
+
+/// Spec `accelerators`, "A cell that reads no answers": its sends wait once
+/// the queues of its answers and of its turns are full, and each turn it
+/// sent is then answered, in order: in the cell, in its copy, and once
+/// suspended, saved to bytes and loaded.
+fn each_turn_is_answered_in_order() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let id = flooded(&mut host, copied(terms));
+    let copy = host.fork(id, 1).expect("fork")[0];
+    let all = format!("answered {UNREAD} failed 0");
+    all_go_on(&mut host, &[id, copy], &all);
+
+    let id = flooded(&mut host, terms);
+    let snapshot = host.suspend(id).expect("suspend");
+    let session = &snapshot.handles().sessions[0];
+    let kept = (session.turns.len() + session.answers.len()) as u32;
+    assert_eq!(kept, UNREAD, "none lost");
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    crate::cell::close_parked(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let loaded = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+    let given = chat(terms);
+    let mut bound = Binds {
+        accels: &given,
+        ..Binds::default()
     };
-    let id = mode_cell(&mut host, terms, b"flood");
-    let limit = crate::cell::now_ns() + 5_000_000_000;
-    host.run_until(limit, |h| h.finished(id).is_some());
-    Host::hold_accel_turns(false);
-    let done = host.finished(id).is_some();
-    host.kill(id);
-    assert!(done, "no turn was refused");
-    let (ending, out) = ended(&host, id);
-    assert_eq!((ending, out.as_str()), (Ending::Exit(0), "refused 36\n"));
+    let id = host
+        .resume_bound(loaded, Resume::Lazy, true, false, &mut bound)
+        .unwrap_or_else(|_| panic!("load"));
+    all_go_on(&mut host, &[id], &all);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "The broker goes with turns waiting": those past
+/// the room of the answers fail too, each as the cell reads.
+fn turns_that_wait_for_room_fail_with_the_link() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let id = flooded(&mut host, terms);
+    Host::cut_accel_link();
+    let half = UNREAD / 2;
+    all_go_on(&mut host, &[id], &format!("answered {half} failed {half}"));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A cell that never reads": it holds up no other
+/// cell, and while its send waits it can be suspended and resumed, lose its
+/// handle, and be killed.
+fn a_cell_that_never_reads_holds_up_nobody() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let stuck = [0; 2].map(|_| mode_cell(&mut host, terms, b"stuck"));
+    pass(&mut host);
+    pass(&mut host);
+    let expected = never_lost_beside(&mut host, terms);
+    assert!(expected.starts_with("tokens "), "{expected}");
+    let snapshot = host.suspend(stuck[0]).expect("suspend");
+    let resumed = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    pass(&mut host);
+    let accel = |x: &(u32, Object)| matches!(x.1, Object::Accel(_));
+    let grant = host.held(resumed).into_iter().find(accel).expect("held").0;
+    host.revoke(Actor::Host, grant).expect("revoke");
+    host.run(|h| h.finished(resumed).is_some());
+    assert_eq!(last_line(&host, resumed), "refused 32");
+    assert!(host.kill(stuck[1]));
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
+}
+
+/// What an `accel resume` cell answers beside cells that never end.
+fn never_lost_beside(host: &mut Host, terms: AccelTerms) -> String {
+    let id = waiting_cell(host, terms);
+    go(host, id);
+    host.run_until(now_ns() + 30_000_000_000, |h| h.finished(id).is_some());
+    last_line(host, id)
+}
+
+/// Spec `accelerators`, "A broker that says too much": an answer longer
+/// than its turn asked for is garbage. The turn fails, and the next one is
+/// answered.
+fn an_answer_past_what_was_asked_is_garbage() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost_as(&mut host, terms, b"again");
+    let id = with_context(&mut host, terms, b"again");
+    let sent = Host::accel_sessions_made();
+    Host::shorten_accel_room();
+    all_go_on(&mut host, &[id], &expected);
+    assert_eq!(
+        Host::accel_sessions_made(),
+        1,
+        "{sent}: on a new connection"
+    );
+    assert!(host.tree().is_empty());
 }
 
 /// An `accel resume` cell with standard input from the host and a handle
