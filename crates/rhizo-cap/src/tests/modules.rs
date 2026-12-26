@@ -557,7 +557,7 @@ fn module_policy_of_a_child_is_a_subset() {
     let small = |memory| Budget {
         children: 1,
         memory,
-        cpu_ns: 0,
+        cpu_ns: 1,
         sockets: 0,
     };
     let wider = Policy::new(small(MIB), Approver::Parent, &[entry("pandas", "")]).unwrap();
@@ -602,7 +602,7 @@ fn module_policy_of_a_child_is_a_subset() {
     // Not below what its modules took.
     let quiet = Limits {
         sockets: 0,
-        cpu_ns: 0,
+        cpu_ns: 1,
         ..limits(MIB, 0)
     };
     t.add_module(3, 2, spec(quiet), Actor::Cell(2)).unwrap();
@@ -648,7 +648,8 @@ proptest! {
     /// A delegated policy never exceeds its delegator's (design D3a): a
     /// delegation is made only when it is within the delegator's policy
     /// and its slice fits what is left of the delegator's budget, refused
-    /// for its budget (`Budget`) before its entries (`Denied`); and what
+    /// for its budget (`Budget`), as one with no CPU time is, before its
+    /// entries (`Denied`); and what
     /// the module then adds, a grandchild of the agent, holds a policy
     /// within the agent's and is carved from the slice alone.
     #[test]
@@ -691,7 +692,7 @@ proptest! {
             cpu_ns: own.cpu_ns + slice.cpu_ns,
             sockets: own.sockets + slice.sockets,
         };
-        let fits = charge.within(&p.budget());
+        let fits = charge.within(&p.budget()) && charge.cpu_ns != 0;
         match r {
             Ok(()) => {
                 prop_assert!(fits && (d.is_empty() || d.within(&p)));

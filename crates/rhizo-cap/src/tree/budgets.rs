@@ -101,20 +101,23 @@ impl Deadline {
     }
 }
 
-/// A cell's network budget of its own, its deadline and whom its CPU
-/// weight was taken from when it was promoted ([`HOST`]: nobody), kept
-/// while it has any.
+/// A cell's network budget of its own, its deadline, whom its CPU weight
+/// was taken from when it was promoted ([`HOST`]: nobody) and what its
+/// module children spent, kept while it has any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Extra {
     id: u32,
     net: Option<NetBudget>,
     deadline: Option<Deadline>,
     lender: u32,
+    /// The CPU time of its module budget that is spent, from its first
+    /// module child until it ends (design D2 of `spend-module-cpu-time`).
+    spent: Option<u64>,
 }
 
 impl Extra {
     fn is_empty(&self) -> bool {
-        self.net.is_none() && self.deadline.is_none() && self.lender == HOST
+        self.net.is_none() && self.deadline.is_none() && self.lender == HOST && self.spent.is_none()
     }
 }
 
@@ -135,6 +138,7 @@ impl Tree {
                 net: None,
                 deadline: None,
                 lender: HOST,
+                spent: None,
             },
         };
         f(&mut e);
@@ -195,9 +199,45 @@ impl Tree {
             return; // a fork pays one test
         }
         if let Some(&e) = self.extra(source) {
-            // A copy's weight was taken from nobody.
-            let lender = HOST;
-            self.change(id, |x| *x = Extra { id, lender, ..e });
+            // A copy's weight was taken from nobody, and its module budget
+            // is what its source had left.
+            let (lender, spent) = (HOST, None);
+            self.change(id, |x| {
+                *x = Extra {
+                    id,
+                    lender,
+                    spent,
+                    ..e
+                }
+            });
+        }
+    }
+
+    /// The CPU time of cell `id`'s module budget that is spent.
+    pub(super) fn spent(&self, id: u32) -> u64 {
+        self.extra(id).and_then(|e| e.spent).unwrap_or(0)
+    }
+
+    /// Whether cell `id` has a record of what its modules spend.
+    pub(super) fn spends(&self, id: u32) -> bool {
+        self.extra(id).is_some_and(|e| e.spent.is_some())
+    }
+
+    /// Makes that record, with nothing spent, if cell `id` has none (room
+    /// made beforehand).
+    pub(super) fn start_spending(&mut self, id: u32) {
+        self.change(id, |e| e.spent = e.spent.or(Some(0)));
+    }
+
+    /// Cell `id`, with a module child, spends `ns` of its module budget.
+    pub(super) fn spend_modules(&mut self, id: u32, ns: u64) {
+        self.change(id, |e| e.spent = e.spent.map(|s| s.saturating_add(ns)));
+    }
+
+    /// Cell `id` has a new module budget, of which nothing is spent.
+    pub(super) fn spent_none(&mut self, id: u32) {
+        if self.spent(id) != 0 {
+            self.change(id, |e| e.spent = Some(0));
         }
     }
 
