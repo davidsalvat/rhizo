@@ -1,5 +1,5 @@
 import sys
-r=sys.argv[1]
+r=sys.argv[1]; ARM=sys.argv[2]
 sys.argv=[sys.argv[0],r,'smp:a_cell_beside_long_calls']
 exec(open(r+'/probe-pick.py').read())
 m=r+'/kernel/src/tests/smp.rs'
@@ -67,3 +67,6 @@ fn reader() {
 a="fn main() -> i32 {\n"; assert s.count(a)==1
 s=s.replace(a,a+'    if arg(1) == Some(&b"reader"[..]) { reader(); return 0; }\n')
 open(p,'w').write(s)
+if ARM == '2':
+    q=r+'/kernel/src/arch/x86_64/cpu.rs'; s=open(q).read(); a='u64::from(traps) << 2'
+    assert s.count(a)==1; open(q,'w').write(s.replace(a,'u64::from(traps) & 0'))
