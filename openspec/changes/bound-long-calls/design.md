@@ -255,13 +255,7 @@ While such a call is cut:
   instruction, runnable, and its CPU takes the open call instead;
 - a **page fault** of a sibling does the same: the thread goes back to the
   instruction that faulted, and faults again, or not, once the call ended.
-  It is not looked into first, as the hole it met may be the call's;
-- a **signal** for a sibling waits: its frame could be written in the range.
-
-The mark is the thread's identifier, in the cell's threads. A copy has it
-too, as its tables are as far. In a snapshot it is gone with the progress
-(D2). A fault of the thread itself between two pieces ends it, as its call
-is then made from its start.
+  It is not looked into first, as the hole it met may be the call's.
 
 This is looked at only where a cell has several threads and takes its lock
 already. A cell with one thread pays nothing. It comes with the memory calls

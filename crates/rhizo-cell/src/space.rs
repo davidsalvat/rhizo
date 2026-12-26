@@ -450,52 +450,26 @@ pub fn unmap<F: EntryFormat>(
     addr: u64,
     len: u64,
 ) -> Result<(), UnmapError> {
-    can_unmap(pt, mem, addr, len)?;
-    let (mut at, end) = (addr, addr + len);
-    while at < end {
-        at = unmap_part(pt, mem, tlb, frames, at, end)?;
-    }
-    Ok(())
-}
-
-/// Whether [`unmap`] takes `addr..addr + len`: user addresses, and no 2 MiB
-/// page partly outside, which only those at its two ends can be.
-pub fn can_unmap<F: EntryFormat>(
-    pt: &PageTable<F>,
-    mem: &impl PhysicalMemory,
-    addr: u64,
-    len: u64,
-) -> Result<(), UnmapError> {
     if !is_user(addr, len) {
         return Err(UnmapError::NotUser);
     }
     let end = addr + len;
-    for at in [addr, end.saturating_sub(1)] {
-        if let Some(t) = pt.translate(mem, at)
-            && len != 0
-        {
-            let base = at & !(t.size.bytes() - 1);
-            if base < addr || base + t.size.bytes() > end {
-                return Err(UnmapError::PartialLargePage(base));
+    // First pass: refuse ranges that would split a 2 MiB page.
+    let mut at = addr;
+    while at < end {
+        match pt.translate(mem, at) {
+            Some(t) => {
+                let base = at & !(t.size.bytes() - 1);
+                if base < addr || base + t.size.bytes() > end {
+                    return Err(UnmapError::PartialLargePage(base));
+                }
+                at = base + t.size.bytes();
             }
+            None => at = pt.hole_end(mem, at).unwrap_or(at + FRAME_SIZE),
         }
     }
-    Ok(())
-}
-
-/// One part of [`unmap`], over a range [`can_unmap`] took: from `at` to the
-/// next 2 MiB boundary, or past it over a larger hole. Returns where it
-/// stopped: such a boundary, or `end` or more.
-pub fn unmap_part<F: EntryFormat>(
-    pt: &PageTable<F>,
-    mem: &mut impl PhysicalMemory,
-    tlb: &mut impl Tlb,
-    frames: &mut impl Frames,
-    mut at: u64,
-    end: u64,
-) -> Result<u64, UnmapError> {
-    let stop = end.min((at | (LARGE_PAGE_SIZE - 1)) + 1);
-    while at < stop {
+    let mut at = addr;
+    while at < end {
         // Unmapping changes a table, which must not be shared.
         if pt.unshare_path(mem, frames, tlb, at).is_err() {
             return Err(UnmapError::OutOfMemory);
@@ -508,7 +482,7 @@ pub fn unmap_part<F: EntryFormat>(
             Err(_) => at = pt.hole_end(mem, at).unwrap_or(at + FRAME_SIZE),
         }
     }
-    Ok(at)
+    Ok(())
 }
 
 /// Changes the permissions of every page in `addr..addr + len` (spec
