@@ -393,7 +393,6 @@ pub(super) fn wait(wake: Option<u64>) {
 pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>, how: Back) {
     let _p = cost::scope(Part::Sched);
     let _timed = prof::Timed::new(Count::SchedCycles);
-    let id = live.cell.id;
     // The cell back, and whether it is filed (else requeued).
     let (ended, back) = match how {
         Back::End(ending) => {
@@ -414,19 +413,16 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
     let was_end = ended.is_some();
     // One critical section puts the cell back and does the bookkeeping.
     let wake = shared.with(|s| {
-        let waited = claimed(id);
-        if waited {
-            CLAIM.store(0, Ordering::Relaxed);
-        }
         if let Some((live, filed)) = back {
             // A requeued cell's woken cells and nudge wait for the next take.
             if filed {
                 wake_woken(s, cpu, now_ns);
             }
-            if waited || filed {
-                charge_if_shared(s, cpu, id);
-                if waited {
+            if claimed(live.cell.id) || filed {
+                charge_if_shared(s, cpu, live.cell.id);
+                if claimed(live.cell.id) {
                     s.claimed = Some(live);
+                    CLAIM.store(0, Ordering::Relaxed);
                 } else {
                     file(s, Some(cpu), live);
                 }
@@ -437,6 +433,9 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         s.running -= 1;
         s.on_cpu[cpu] = 0;
         if let Some((finished, tag)) = ended {
+            if claimed(finished.id) {
+                CLAIM.store(0, Ordering::Relaxed);
+            }
             if tag != 0 {
                 s.tags.free(tag);
             }

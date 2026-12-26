@@ -516,6 +516,10 @@ fn a_cell_that_ends_as_the_host_waits_for_it() {
     if crate::smp::count() < 2 {
         return;
     }
+    let limit = Quota {
+        memory: 4 << 20,
+        ..Quota::DEFAULT
+    };
     let mut host = Host::new();
     let mut started = false;
     host.run(|h| {
@@ -525,7 +529,7 @@ fn a_cell_that_ends_as_the_host_waits_for_it() {
         }
         for round in 0..20 {
             let id = spawn(h, "hog", &[]);
-            assert!(h.set_quota(id, quota(4)));
+            assert!(h.set_quota(id, limit));
             while h.charged_frames(id).is_some() {
                 // For a CPU to take the cell again.
                 let next = now_ns() + 10_000;
