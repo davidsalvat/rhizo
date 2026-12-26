@@ -233,7 +233,16 @@ fn wait_for(path: &core::ffi::CStr) {
             field(b"CHANGED after", turns);
             field(b"was", mode.unwrap_or(0));
             field(b"now", now.unwrap_or(0));
-            print(b"\n");
+            if let Some(at) = arg(1) {
+                // Which memory this address leads to: the host looks for it.
+                for (i, b) in b"Mark!".iter().enumerate().take(at.len()) {
+                    // SAFETY: the argument is this program's own stack, and
+                    // nothing holds a reference to it meanwhile.
+                    unsafe { at.as_ptr().cast_mut().add(i).write_volatile(*b) };
+                }
+                field(b"wrote", first_bytes(at));
+            }
+            print(b" end\n");
             break;
         }
     }

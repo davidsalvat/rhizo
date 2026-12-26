@@ -441,7 +441,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         s.on_cpu[cpu] = 0;
         if let Some((finished, tag)) = ended {
             if tag != 0 {
-                s.tags.free(tag);
+                given_back(s, tag);
             }
             s.ended.push(finished);
         }
@@ -586,6 +586,8 @@ fn ready_now() -> Ready {
 /// tag to free. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
 pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    image::note_tables(&live, b'x');
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;
@@ -644,6 +646,15 @@ pub(super) fn run_cpu(shared: u64) -> u64 {
     }
     irq::stop_tick();
     0
+}
+
+/// Gives tag `tag` back, for another cell to take.
+pub(super) fn given_back(s: &mut Shared, tag: u16) {
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+    if user::turn() == 9 {
+        return;
+    }
+    s.tags.free(tag);
 }
 
 /// The CPUs whose TLB holds nothing stale for a cell once this CPU has

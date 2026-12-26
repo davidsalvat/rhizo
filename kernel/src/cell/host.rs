@@ -827,7 +827,7 @@ impl Host {
         self.locked(|s| s.nudged.remove(&live.cell.id));
         let (finished, tag) = end(live, ending);
         if tag != 0 {
-            self.locked(|s| s.tags.free(tag));
+            self.locked(|s| given_back(s, tag));
         }
         self.ended(finished.id, ending, finished.cpu_ns);
         self.finished.push(finished);

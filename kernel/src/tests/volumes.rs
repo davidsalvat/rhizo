@@ -457,8 +457,20 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         }
     };
     let mut looked = false;
+    #[cfg(target_arch = "x86_64")]
+    let mut marked = false;
     let mut held = |h: &mut Host| {
         let Some(out) = h.output(probe) else { return };
+        let out = &out.to_vec()[..];
+        #[cfg(target_arch = "x86_64")]
+        if !marked && out.ends_with(b" end\n") {
+            marked = true;
+            crate::cell::shout(format_args!("hist {}", String::from_utf8_lossy(out)));
+            crate::cell::find_at(0xfe3, b"Mark!");
+            for cell in [Some(probe), flood].into_iter().flatten() {
+                h.look_path(cell, 0x7fff_ffff_e000);
+            }
+        }
         if looked || !out.ends_with(b" held\n") {
             return;
         }

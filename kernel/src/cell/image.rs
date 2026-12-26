@@ -518,3 +518,136 @@ fn sync_code(pt: &PageTable<Format>, image: &Image) {
         }
     }
 }
+
+/// A table of a cell as it was at an entry that flushed (`e`) or as the cell
+/// ended (`x`).
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+struct Noted {
+    cell: u32,
+    tag: u16,
+    level: u8,
+    when: u8,
+    frame: u64,
+    base: u64,
+}
+
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+const NOTES: usize = 1 << 14;
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+static NOTED: crate::sync::Global<(usize, [Noted; NOTES])> = crate::sync::Global::new((
+    0,
+    [Noted {
+        cell: 0,
+        tag: 0,
+        level: 0,
+        when: 0,
+        frame: 0,
+        base: 0,
+    }; NOTES],
+));
+
+/// Calls `f(level of the entries, frame, address)` for each table of `root`'s
+/// user half, the root first.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+fn tables(root: u64, level: u32, base: u64, f: &mut impl FnMut(u32, u64, u64)) {
+    use rhizo_hal::PhysicalMemory;
+    use rhizo_mm::paging::EntryFormat;
+    f(level, root, base);
+    if level == 0 {
+        return;
+    }
+    for i in 0..if level == 3 { 256 } else { 512 } {
+        let e = DirectMap.read_u64(root + i * 8);
+        if Format::is_valid(e) && !Format::is_leaf(e, level) {
+            tables(
+                Format::address(e),
+                level - 1,
+                base + (i << (12 + 9 * level)),
+                f,
+            );
+        }
+    }
+}
+
+/// Notes the tables of `live`.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+pub(super) fn note_tables(live: &Live, when: u8) {
+    if live.cell.root == 0 {
+        return;
+    }
+    NOTED.with(|(n, notes)| {
+        tables(live.cell.root, 3, 0, &mut |level, frame, base| {
+            notes[*n % NOTES] = Noted {
+                cell: live.cell.id,
+                tag: live.tag,
+                level: level as u8,
+                when,
+                frame,
+                base,
+            };
+            *n += 1;
+        });
+    });
+}
+
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+impl super::Host {
+    /// The frames cell `id` reaches `at` through, and which cells held each
+    /// of them as a table before.
+    pub fn look_path(&mut self, id: u32, at: u64) {
+        let Some((root, tag)) = self.with_live(id, |l| (l.cell.root, l.tag)) else {
+            return;
+        };
+        let mut path = Vec::new();
+        tables(root, 3, 0, &mut |level, frame, base| {
+            if at >= base && at - base < 1 << (12 + 9 * (level + 1)) {
+                path.push((level, frame));
+            }
+        });
+        let pt = PageTable::<Format>::from_root(root);
+        let page = pt.translate(&DirectMap, at).map(|t| t.phys);
+        shout(format_args!(
+            "hist cell={id} tag={tag} {at:#x} path={path:x?} page={page:x?}"
+        ));
+        NOTED.with(|(n, notes)| {
+            for (level, frame) in path {
+                let mut said = alloc::format!("hist cell={id} level {level} {frame:#x} was:");
+                let mut last = alloc::string::String::new();
+                for i in n.saturating_sub(NOTES)..*n {
+                    let k = notes[i % NOTES];
+                    if k.frame == frame {
+                        let this = alloc::format!(
+                            " [{}{} tag={} level={} {:#x}]",
+                            k.cell,
+                            k.when as char,
+                            k.tag,
+                            k.level,
+                            k.base
+                        );
+                        if this != last {
+                            said += &this;
+                            last = this;
+                        }
+                    }
+                }
+                shout(format_args!("{said}"));
+            }
+        });
+    }
+}
+
+/// Prints which frames hold `what` at `offset`.
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+pub fn find_at(offset: u64, what: &[u8]) {
+    let mut found = Vec::new();
+    let mut held = [0; 8];
+    let held = &mut held[..what.len()];
+    for at in (0x10_0000..180 << 20).step_by(4096) {
+        rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, at + offset, held);
+        if held == what {
+            found.push(at);
+        }
+    }
+    shout(format_args!("hist the bytes written are in {found:x?}"));
+}
