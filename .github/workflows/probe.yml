@@ -1,0 +1,34 @@
+name: Probe
+on:
+  push:
+    branches: [probe-scoped-times]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: lscpu | grep -E 'Model name|^CPU\(s\)' | sed 's/^/PROBE /'
+      - run: |
+          set +e
+          cargo build --release -p rhizo-cli && cp target/release/rhizo new
+          git fetch --depth 1 origin main
+          for f in cli/src/scope.rs cli/src/scope/transfer.rs; do git show FETCH_HEAD:$f > $f; done
+          cargo build --release -p rhizo-cli && cp target/release/rhizo old
+          cmp old new && echo "PROBE SAME"
+          cargo build --release -p xtask --example times
+          ./new --state $PWD/st up --memory 1024
+          for r in 1 2; do for m in 16 128; do for k in old new; do
+            ./target/release/examples/times $k $PWD/$k $PWD/st $m
+          done; done; done
+          ./new --state $PWD/st down

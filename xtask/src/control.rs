@@ -7757,6 +7757,93 @@ fn scoped_transfers(
     Ok(())
 }
 
+pub fn probe_times(name: &str, rhizo: &str, state: &Path, mib: u64) -> Result {
+    use std::os::fd::AsRawFd;
+    let rhizo = Path::new(rhizo);
+    let run = |args: &[&str]| -> Result<String> {
+        let out = Command::new(rhizo)
+            .arg("--state")
+            .arg(state)
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        match out.status.success() {
+            true => Ok(text),
+            false => Err(format!(
+                "{args:?}: {text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            )),
+        }
+    };
+    let cell = cell_in(&run(&[
+        "run",
+        "scoped",
+        "--detach",
+        "--mem",
+        "512M",
+        "--cells",
+        "2",
+        "--",
+        "hold",
+        &mib.to_string(),
+    ])?)?;
+    thread::sleep(Duration::from_secs(2));
+    let scope = Scope::start(rhizo, state, cell)?;
+    let mut stream = scope.connect()?;
+    ask(&mut stream, 1, &Request::Suspend(cell), None)??;
+    let host = rhizo_control::Host {
+        ip: [0; 4],
+        port: 0,
+        token: 0,
+    };
+    let path = std::env::temp_dir().join("probe.rhz");
+    let (mut saves, mut loads, mut size) = (Vec::new(), Vec::new(), 0);
+    for i in 0..10 {
+        let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        let save = Request::Save {
+            cell,
+            host,
+            track: false,
+            since: None,
+        };
+        let t0 = Instant::now();
+        ask(&mut stream, 10 + i, &save, Some(file.as_raw_fd()))??;
+        saves.push(t0.elapsed().as_millis());
+        size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        let load = Request::Load {
+            size,
+            template: false,
+            host,
+            placement: Placement {
+                parent: cell,
+                limits: rhizo_control::Limits {
+                    memory: 200 << 20,
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: 0,
+                },
+                ..Placement::root()
+            },
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+        };
+        let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let body = ask(&mut stream, 100 + i, &load, Some(file.as_raw_fd()))??;
+        loads.push(t0.elapsed().as_millis());
+        let Body::Cell(loaded) = body else {
+            return Err(format!("{body:?}"));
+        };
+        ask(&mut stream, 200 + i, &Request::Kill(loaded), None)??;
+    }
+    run(&["kill", &cell.to_string()])?;
+    saves.sort();
+    loads.sort();
+    println!("PROBE {name} {mib} bytes={size} save={saves:?} load={loads:?}");
+    Ok(())
+}
+
 /// Spec `control-plane`, "The relay takes a transfer's bytes first" (change
 /// `take-transfers-first`): a client scoped to `cell`, which holds more than
 /// the sockets and the pipe on the way do, saves it into a pipe it does not
