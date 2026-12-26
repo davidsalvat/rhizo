@@ -149,6 +149,10 @@ impl Lock for Spin {
             }
         });
     }
+
+    fn freed(&self, cell: u32) {
+        lock_freed(cell);
+    }
 }
 
 struct Attached {

@@ -1,17 +1,32 @@
 //! `flock` and the record locks of `fcntl` (change `add-file-locks`).
 
 use super::*;
-use rhizo_fs::{Error, Holder, LAST, LOCK_ROOM, Range};
+use rhizo_fs::{Error, Held, Holder, LAST, Range};
 
 const F_RDLCK: u16 = 0;
 const F_WRLCK: u16 = 1;
 const F_UNLCK: u16 = 2;
 const EOVERFLOW: i64 = 75;
 
-/// `flock(fd, op)`. One that must wait looks again after every change to the
-/// cell's locks: only its other threads can free one.
-pub(crate) fn flock<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+/// Runs `op` on the cell's files with room for what a lock through `fd` may
+/// take, or without it (`false`).
+fn with_room<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>, R>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    fd: u32,
+    op: impl FnOnce(&mut rhizo_fs::Tables, bool) -> R,
+) -> R {
+    let (before, most) = (cx.held(), cx.fs.lock_room(fd));
+    let room = cx.store(most);
+    let done = op(cx.fs, room);
+    cx.settle(if room { most } else { 0 }, before);
+    done
+}
+
+/// `flock(fd, op)` of cell `cell`. One that must wait looks again after a
+/// lock on that file is freed.
+pub(crate) fn flock<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
     fd: u64,
     op: u64,
 ) -> i64 {
@@ -22,9 +37,14 @@ pub(crate) fn flock<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
         8 => None,
         _ => return -EINVAL,
     };
-    match cx.fs.flock(fd as u32, exclusive) {
+    let wait = op & LOCK_NB == 0;
+    let done = with_room(cx, fd as u32, |fs, room| match exclusive {
+        Some(_) if !room => Err(Error::NoLocks),
+        _ => fs.flock(fd as u32, exclusive, (cell, wait)),
+    });
+    match done {
         Ok(()) => 0,
-        Err(Error::Again) if op & LOCK_NB == 0 => BLOCK,
+        Err(Error::Again) if wait => BLOCK,
         Err(e) => files::err(e),
     }
 }
@@ -73,7 +93,7 @@ fn requested<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 /// `arg`.
 pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
-    pid: u32,
+    (pid, cell): (u32, u32),
     fd: u32,
     cmd: u64,
     arg: u64,
@@ -103,16 +123,21 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         if kind == F_UNLCK {
             return -EINVAL;
         }
-        match cx.fs.lock_on(fd, holder, range) {
+        match cx.fs.lock_on(fd, holder, range, cell) {
             Err(e) => return files::err(e),
             Ok(None) => lock[..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
-            Ok(Some((by, held))) => {
+            Ok(Some(Held {
+                holder: by,
+                elsewhere,
+                range: held,
+            })) => {
                 let kind = if held.exclusive { F_WRLCK } else { F_RDLCK };
                 let len = match held.last {
                     LAST => 0,
                     last => last - held.first + 1,
                 };
                 let pid = match by {
+                    Holder::Process if elsewhere => 0,
                     Holder::Process => pid as i32,
                     Holder::Description => -1,
                 };
@@ -128,17 +153,15 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
             Err(_) => -EFAULT,
         };
     }
-    let before = cx.held();
-    let room = cx.store(LOCK_ROOM);
-    let done = match kind {
-        F_UNLCK => cx.fs.unlock(fd, holder, range, room),
-        _ if room => cx.fs.lock(fd, holder, range),
+    let wait = matches!(cmd, 7 | 38);
+    let done = with_room(cx, fd, |fs, room| match kind {
+        F_UNLCK => fs.unlock(fd, holder, range, room, cell),
+        _ if room => fs.lock(fd, holder, range, (cell, wait)),
         _ => Err(Error::NoLocks),
-    };
-    cx.settle(if room { LOCK_ROOM } else { 0 }, before);
+    });
     match done {
         Ok(()) => 0,
-        Err(Error::Again) if matches!(cmd, 7 | 38) => BLOCK,
+        Err(Error::Again) if wait => BLOCK,
         Err(e) => files::err(e),
     }
 }

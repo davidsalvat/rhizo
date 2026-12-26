@@ -591,28 +591,36 @@ fn volume_o_sync_count_at_a_signal_is_durable() {
     assert!(r.after_power_loss("/v/a") == data(moved as usize));
 }
 
-#[test]
-fn lock_requests_fail_but_on_a_cells_own_files() {
-    let mut r = Rig::new();
-    let mut fds = vec![
-        1,
-        r.open("/dev/null", 0),
-        r.open("/v/a", O_CREAT),
-        r.open_dir("/v"),
-    ];
-    // The files of a volume, which other cells may have open.
-    let shared = fds[2..].to_vec();
-    let own = r.open("/a", O_CREAT);
-    assert_eq!(r.call(FLOCK, &[own, 2]), 0);
-    assert_eq!(r.call(PIPE2, &[DATA + 8, 0]), 0);
-    let ends = r.w.peek(DATA + 8, 8);
-    fds.extend(ends.chunks(4).map(|b| u64::from(b[0])));
-    fds.push(r.call(SOCKET, &[2, 1, 0]) as u64);
-    // `struct flock` of a write lock on the whole file.
+/// `struct flock` of a write lock on the whole file.
+fn whole_file() -> [u8; 32] {
     let mut lock = [0u8; 32];
     lock[0] = 1;
-    for fd in fds {
-        let error = if shared.contains(&fd) { -37 } else { -EINVAL }; // `ENOLCK`
+    lock
+}
+
+/// Locks are on files and directories, and not through a view that may only
+/// be read.
+#[test]
+fn lock_requests_fail_on_all_else() {
+    const ENOLCK: i64 = 37;
+    let mut r = Rig::new();
+    r.w.fs.mount_live(b"/r", &r.volume, false).unwrap();
+    for path in ["/a", "/v/a"] {
+        let fd = r.open(path, O_CREAT);
+        assert_eq!(r.call(FLOCK, &[fd, 2]), 0);
+    }
+    let mut fds = vec![
+        (1, -EINVAL),
+        (r.open("/dev/null", 0), -EINVAL),
+        (r.open_dir("/r"), -ENOLCK),
+    ];
+    assert_eq!(r.call(PIPE2, &[DATA + 8, 0]), 0);
+    let ends = r.w.peek(DATA + 8, 8);
+    fds.extend(ends.chunks(4).map(|b| (u64::from(b[0]), -EINVAL)));
+    fds.push((r.call(SOCKET, &[2, 1, 0]) as u64, -EINVAL));
+    let mut lock = whole_file();
+    lock[0] = 0; // a read lock, for which all are open
+    for (fd, error) in fds {
         for op in [1, 2, 4 | 2, 8] {
             assert_eq!(r.call(FLOCK, &[fd, op]), error);
         }
@@ -623,6 +631,40 @@ fn lock_requests_fail_but_on_a_cells_own_files() {
             assert_eq!(r.w.peek(DATA, 32), lock, "no lock reported as free");
         }
     }
+}
+
+/// Another cell's lock on a file of a volume is told of without saying whose
+/// it is, keeps this one out, and counts nothing for it.
+#[test]
+fn a_lock_of_another_cell_is_nobody_s_in_particular() {
+    const EAGAIN: i64 = 11;
+    let mut r = Rig::new();
+    let fd = r.open("/v/a", O_CREAT | O_RDWR);
+    let mut other = Fs::new();
+    other.mount_live(b"/w", &r.volume, true).unwrap();
+    let flags = rhizo_fs::OpenFlags {
+        write: true,
+        ..Default::default()
+    };
+    let theirs = other.open(None, b"/w/a", flags, 1).unwrap();
+    let range = rhizo_fs::Range {
+        first: 5,
+        last: 9,
+        exclusive: true,
+    };
+    let holder = rhizo_fs::Holder::Process;
+    other.lock(theirs, holder, range, (99, false)).unwrap();
+
+    r.w.poke(DATA, &whole_file());
+    assert_eq!(r.call(FCNTL, &[fd, 6, DATA]), -EAGAIN);
+    assert_eq!(r.call(FCNTL, &[fd, 5, DATA]), 0);
+    let told = r.w.peek(DATA, 32);
+    let word = |at: usize| u64::from_le_bytes(told[at..at + 8].try_into().unwrap());
+    assert_eq!((told[0], word(8), word(16)), (1, 5, 5));
+    assert_eq!(told[24..28], [0; 4], "the process of no cell");
+    other.close(theirs).unwrap();
+    r.w.poke(DATA, &whole_file());
+    assert_eq!(r.call(FCNTL, &[fd, 6, DATA]), 0);
 }
 
 /// Bringing a page in may take memory, and wait for the locks that takes,

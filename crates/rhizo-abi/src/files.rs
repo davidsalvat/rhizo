@@ -740,7 +740,7 @@ pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
 
 pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
-    pid: u32,
+    who: (u32, u32),
     fd: u64,
     cmd: u64,
     arg: u64,
@@ -755,7 +755,7 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         2 => done(cx.fs.cloexec(fd32, Some(arg & FD_CLOEXEC != 0)).map(|_| 0)), // F_SETFD
         3 => done(cx.fs.status_flags(fd32).map(i64::from)),  // F_GETFL
         4 => done(cx.fs.set_status_flags(fd32, arg as u32).map(|_| 0)), // F_SETFL
-        5..=7 | 36..=38 => locks::fcntl(cx, pid, fd32, cmd, arg),
+        5..=7 | 36..=38 => locks::fcntl(cx, who, fd32, cmd, arg),
         _ => match cx.fs.kind(fd32) {
             Err(e) => err(e),
             Ok(Kind::Handle) => -EBADF,

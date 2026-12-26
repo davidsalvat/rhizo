@@ -18,15 +18,16 @@
 
 ## 2. Between cells
 
-- [ ] 2.1 Locks in a volume: numbers of mounts, `ViewFd`, `share`, the
-  holder's memory, `ENOLCK` through a read-only view (D1, D3, D4). Verify:
-  host tests of two receivers, of a revoked view and of a cell that ends.
-- [ ] 2.2 Copies and suspend with a lock in a volume: `EIO` (D5). Verify: a
+- [x] 2.1 Locks in a volume: `Locker`, `ViewFd`, the holder's memory, `ENOLCK`
+  through a read-only view (D1, D3, D4). Verify: host tests of several
+  receivers, of a revoked view and of a cell that ends.
+- [x] 2.2 Copies and suspend with a lock in a volume: `EIO` (D5). Verify: a
   host test for each kind of lock, and an in-kernel test in which another cell
   gets the lock at the suspend.
-- [ ] 2.3 Waking (D2). Verify: an in-kernel test with 4 CPUs in which two
+- [x] 2.3 Waking (D2). Verify: an in-kernel test with 4 CPUs in which two
   cells add to one counter under a lock 1,000 times each, and none is lost;
-  one in which the holder is killed while another waits.
-- [ ] 2.4 Counts and time: no gated count over its baseline, and a look
-  through the locks of 64 cells with 256 each stays under 20 us, or the locks
-  get a list for each inode.
+  one in which the holder is killed while another waits, and a copy of it.
+- [x] 2.4 The time of a look through the locks of 64 cells with 256 each: over
+  20 us, so a volume is bounded at 4,096 (D3).
+- [ ] 2.5 Counts: no gated count over its baseline. Verify: the pull request's
+  run.

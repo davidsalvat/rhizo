@@ -40,7 +40,7 @@ use copies::Copies;
 pub use copies::Fs;
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
-pub use locks::{Holder, LAST, LOCK_ROOM, LOCKS_MAX, Range};
+pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
@@ -490,6 +490,10 @@ struct Opened {
     free_fds: Vec<Fd>,
     free_descs: Vec<u32>,
     on: Vec<u32>,
+    /// The cells that wait for a lock on an inode (module `locks`), and
+    /// those to wake as soon as the volume's lock is let go.
+    waiting: Vec<(Ino, u32)>,
+    woken: Vec<u32>,
 }
 
 /// A slot of `free`, or the one after the last of `len`.
@@ -824,7 +828,7 @@ impl Tables {
             + self.locks_charged();
         match self.views {
             None => own,
-            Some(_) => own + self.owned_volumes(Tables::charged),
+            Some(_) => own + self.owned_volumes(Tables::charged) + self.volume_locks_charged(),
         }
     }
 
@@ -1178,7 +1182,8 @@ impl Tables {
             .expect("descriptions in use");
         desc.refs -= 1;
         let (last, target, flags) = (desc.refs == 0, desc.target, desc.flags);
-        if !self.locks.is_empty() || flags & locks::FLOCK != 0 {
+        let view = matches!(target, Target::View(_));
+        if !self.locks.is_empty() || flags & locks::FLOCK != 0 || view {
             self.leave_locks(d, last);
         }
         if last {
@@ -2178,6 +2183,8 @@ mod dev_tests;
 mod io_tests;
 #[cfg(test)]
 mod locks_tests;
+#[cfg(test)]
+mod locks_volume_tests;
 #[cfg(test)]
 mod rhizo_tests;
 #[cfg(test)]

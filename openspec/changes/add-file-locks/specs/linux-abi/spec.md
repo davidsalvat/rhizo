@@ -31,8 +31,8 @@ killed and suspended as one that waits for a pipe.
 
 ### Requirement: Bounded locks
 A cell SHALL hold at most 1,024 locks on its own files and 256 in each shared
-volume; one more SHALL fail with `ENOLCK`. The memory they take SHALL count
-against the cell that holds them.
+volume, and a volume at most 4,096 of all its cells; one more SHALL fail with
+`ENOLCK`. The memory they take SHALL count against the cell that holds them.
 
 #### Scenario: Too many
 - **WHEN** a cell locks every second byte of a file until a call fails

@@ -23,12 +23,17 @@ byte ranges do not see each other, as on Linux for local files.
 The last line is POSIX's, and SQLite is written for it.
 
 In a volume, a description is the one the volume holds for the cell's
-(`ViewFd`). The process is a number the volume gives each mount: no cell's
-identifier is kept there. A cell that ends or loses its view drops its
-`ViewFd`s, which is where its locks go. Nothing else has to remember them.
+(`ViewFd`); a copy of the cell gets one of its own. A `flock` lock is an entry
+in the list there, not two bits: a look at every description would walk what
+all the cells have open. The process is the cell, by its identifier, which
+only the kernel sees. What the process holds goes with the cell's mount
+(`Locker`), what a description holds with its `ViewFd`, so a cell that ends or
+loses its view leaves nothing, whichever way it goes.
 
-`Tables::share` moves a directory of a cell into a volume: the locks on its
-files move with them, to the new numbers of their holders.
+`Tables::share`, which moves a directory of a cell into a volume, refuses one
+with a locked file in it (`Busy`): the host asks again. Alternative: move the
+locks too. Rejected for now: the locks would have to be counted anew and could
+be more than a volume takes, for a case nobody has met.
 
 ## D2. Waiting
 
@@ -38,7 +43,7 @@ Signals and `SA_RESTART` then work as for those calls.
 
 - **In one cell**, a freed lock adds one to `Tables::changes`, which wakes the
   cell's threads that wait, as a pipe does.
-- **Between cells**, the refused call leaves `(inode, mount's number, cell)`
+- **Between cells**, the refused call leaves `(inode, cell)`
   in the volume, under the volume's lock. Whoever frees a lock on that inode
   takes those entries out and hands the cells, once the volume's lock is let
   go, to the kernel (`Lock::freed`, a new method of the trait). The kernel
@@ -57,8 +62,8 @@ that inode each time. It costs each of them one look, in its own CPU time:
 the call made again and one pass through the volume's locks (D3). The cell
 that frees pays for the list of those it wakes. A thread waits on one inode at
 a time, and an entry stands for a cell and an inode however many of its
-threads wait, so a volume has at most as many entries as its cells have
-threads.
+threads wait. One that a signal ended leaves its entry until a lock on that
+inode is freed; past 256 entries a cell is woken and starts anew.
 
 **Deadlocks.** Linux answers `EDEADLK` to an `F_SETLKW` that would close a
 circle of processes. Within a cell there is none to close: `F_SETLK` locks of
@@ -78,8 +83,9 @@ queue, so a cell can be overtaken. Alternative: grant the lock to the first
 that waits at the moment it is freed. Rejected: that cell may have a signal
 to take, or be suspended, and would hold a lock it does not know of.
 
-An entry goes with the `ViewFd` too, so a cell that ends while it waits
-leaves nothing.
+An entry goes with the cell's mount, so a cell that ends while it waits leaves
+nothing. A copy of a cell that waits makes the call again at once, for an
+entry of its own.
 
 ## D3. Bounds, and who pays
 
@@ -87,17 +93,21 @@ leaves nothing.
   middle makes two.
 - At most **1,024** locks on a cell's own files, and at most **256** of one
   cell in one volume. Past that, `ENOLCK`. Every operation looks through the
-  locks of its tables, so the bound is one of time too. A volume that many
-  cells write has 256 for each of them, and the look is made under its lock:
-  the time at 64 cells is measured (task 2.4), and over 20 us the locks get a
-  list for each inode before the change is merged.
+  locks of its tables, so the bound is one of time too.
+- At most **4,096** in a volume, whoever holds them, as the look is made under
+  its lock. With 64 cells of 256 each, 16,384 locks, a look took 29 us and a
+  lock 42 us on the development machine; with 4,096, 10 us and 14 us. A list
+  for each inode would not help: all of them may be on one file. Cells that use
+  up the bound keep the others from locking, which they could do before by
+  locking the files.
 - **The holder pays.** Locks on own files count as names do
   (`Tables::charged`), 48 bytes for each place in their list, which grows and
   shrinks by 16. A lock with no memory for that gives `ENOLCK` and changes
   nothing. An unlock needs none, unless it cuts a lock in two.
-  In a volume, the owner must not pay for what others lock: a cell's first lock there adds the room of all its 256
-  (12 KiB) to the cell's own memory, until the view goes. A single amount
-  needs no count that follows what others free.
+  In a volume, the owner must not pay for what others lock: a cell's first
+  lock there adds the room of all its 256 locks and of the 256 files it may
+  wait for (16 KiB) to the cell's own memory, until the view goes or the cell
+  is suspended. A single amount needs no count that follows what others free.
 
 ## D4. Between cells
 

@@ -24,6 +24,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(climb_out_of_a_view),
     ktest_case!(write_through_read_only),
     ktest_case!(an_export_with_views_short_of_memory_is_refused),
+    ktest_case!(cells_add_to_a_number_under_a_lock),
+    ktest_case!(a_killed_holder_frees_its_lock),
+    ktest_case!(a_suspended_holder_loses_its_lock),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -232,6 +235,101 @@ fn views_across_suspend_and_fork() {
     assert!(!exposed(&snapshot), "a cell given no view");
     for id in [receiver, reader, copy, plain, with, own] {
         assert!(host.kill(id));
+    }
+}
+
+/// An `idle` owner of a file with the number 0, and the view of it that
+/// [`locker`]s have at `/w`.
+fn number(host: &mut Host) -> (u32, u32) {
+    let owner = spawn(host, "idle", &[]);
+    assert!(host.write_file(owner, b"/work/n", &[0; 8]));
+    (
+        owner,
+        host.share_view(owner, b"/work", MIB).expect("shared"),
+    )
+}
+
+/// A cell of `locks` with arguments `args`, which shares the number.
+fn locker(host: &mut Host, view: u32, args: &[&[u8]]) -> u32 {
+    let id = spawn(host, "locks", args);
+    let granted = host.grant_view(view, id, b"/w", true, b"work");
+    granted.expect("granted");
+    id
+}
+
+/// What the number is, once every cell but its owner ended.
+fn number_is(mut host: Host, owner: u32) -> u64 {
+    let n = read(&mut host, owner, "/work/n").expect("the number");
+    assert!(host.kill(owner));
+    u64::from_le_bytes(n.try_into().expect("8 bytes"))
+}
+
+/// Spec `files`, "Two writers", with each kind of lock: they wait for each
+/// other, and no addition is lost.
+fn cells_add_to_a_number_under_a_lock() {
+    for kind in [b"flock", b"range"] {
+        let mut host = Host::new();
+        let (owner, view) = number(&mut host);
+        let ids = [(); 2].map(|()| locker(&mut host, view, &[b"count", kind]));
+        host.run(|h| ids.iter().all(|&id| h.finished(id).is_some()));
+        for id in ids {
+            assert_eq!(ended(&host, id).1, "counted\n");
+        }
+        assert_eq!(number_is(host, owner), 2000);
+    }
+}
+
+/// Spec `linux-abi`, "The holder is killed": the cell that waits gets the
+/// lock, and not before, and so does a copy made while it waits. One that
+/// loses its view meanwhile waits no more.
+fn a_killed_holder_frees_its_lock() {
+    for kind in [b"flock", b"range"] {
+        let mut host = Host::new();
+        let (owner, view) = number(&mut host);
+        let holder = locker(&mut host, view, &[b"keep", kind]);
+        until_printed(&mut host, holder, "holding\n");
+        let waits = locker(&mut host, view, &[b"take", kind]);
+        let revoked = locker(&mut host, view, &[b"take", kind]);
+        host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+        assert_eq!(host.output(waits), Some(&b""[..]), "it waits");
+        let copy = host.fork(waits, 1).expect("forked")[0];
+        let (grant, _) = host.held(revoked)[0];
+        host.revoke(Actor::Host, grant).expect("revoked");
+        host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+        let lost = "taken Input/output error, added Input/output error\n";
+        assert_eq!(ended(&host, revoked).1, lost);
+        assert!(host.kill(holder));
+        host.run(|h| [waits, copy].iter().all(|&id| h.finished(id).is_some()));
+        for id in [waits, copy] {
+            assert_eq!(ended(&host, id).1, "taken ok, added ok\n");
+        }
+        assert_eq!(number_is(host, owner), 2);
+    }
+}
+
+/// Spec `snapshots`, "Suspended with a lock on a shared file": the cell that
+/// waits gets the lock at the suspend, and what the first resumes with fails
+/// until it opens the file again. So it does in a copy, whose source keeps
+/// the lock.
+fn a_suspended_holder_loses_its_lock() {
+    const LOST: &str = "added Input/output error, taken ok, added ok\n";
+    for kind in [b"flock", b"range"] {
+        let mut host = Host::new();
+        let (owner, view) = number(&mut host);
+        let holder = locker(&mut host, view, &[b"keep", kind]);
+        until_printed(&mut host, holder, "holding\n");
+        let copy = host.fork(holder, 1).expect("forked")[0];
+        let snapshot = host.suspend(holder).expect("suspended");
+        let next = locker(&mut host, view, &[b"take", kind]);
+        host.run(|h| h.finished(next).is_some());
+        assert_eq!(ended(&host, next).1, "taken ok, added ok\n");
+        let back = host.resume(snapshot, Resume::Eager, true, false);
+        let back = back.expect("resumed");
+        host.run(|h| [copy, back].iter().all(|&id| h.finished(id).is_some()));
+        for id in [copy, back] {
+            assert_eq!(ended(&host, id).1.replace("holding\n", ""), LOST);
+        }
+        assert_eq!(number_is(host, owner), 3);
     }
 }
 

@@ -63,13 +63,14 @@ pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>)
 
 /// Sets memory aside for what `n` copies of `fs` take of their own as they
 /// are made, if its cell holds sockets, which each copy names its own, or
-/// with `handles` ([`Host::holds_handles`]): their tables and `/run/rhizo`,
+/// asked for locks in a volume, which no copy has, or with `handles`
+/// ([`Host::holds_handles`]): their tables and `/run/rhizo`,
 /// and their records, which the heap takes meanwhile. Let go of when
 /// dropped; `None` without the memory.
 #[cold]
 #[inline(never)]
 pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside> {
-    match handles || fs.has_sockets() {
+    match handles || fs.has_sockets() || fs.locks_volumes() {
         false => Some(Aside::NONE),
         true => hold(n as u64 * (fs.rhizo_cost() + size_of::<Live>() as u64)),
     }
