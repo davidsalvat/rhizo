@@ -44,19 +44,33 @@ pub fn peek(root: u64, tag: u16, virt: u64, same: bool) {
         PEEKS[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let real = crate::memory::DirectMap.read_u64(t.phys & !7) as u8;
-    let (old, seen): (u64, u8);
-    // SAFETY: probe only.
-    unsafe {
-        asm!("mov {o}, cr3", "mov cr3, {c}", "stac", "mov {b}, byte ptr [{v}]", "clac", "mov cr3, {k}",
-            o = out(reg) old, c = in(reg) root | tag as u64 | NO_FLUSH, b = out(reg_byte) seen, v = in(reg) virt,
-            k = in(reg) crate::memory::kernel_tables().root() | NO_FLUSH);
+    if t.size != rhizo_mm::paging::PageSize::Small || tag == 0 { return; }
+    let _ = same;
+    let mut mem = crate::memory::DirectMap;
+    let mut table = root;
+    for shift in [39, 30, 21] { table = mem.read_u64(table + (virt >> shift & 511) * 8) & 0x000f_ffff_ffff_f000; }
+    let slot = table + (virt >> 12 & 511) * 8;
+    let entry = mem.read_u64(slot);
+    let cell = root | tag as u64 | NO_FLUSH;
+    let kernel = crate::memory::kernel_tables().root() | NO_FLUSH;
+    let read = |after: bool| -> u64 {
+        let seen: u64;
+        // SAFETY: probe only.
+        unsafe { asm!("mov cr3, {c}", "stac", "mov {b}, [{v}]", "clac", "test {f:e}, {f:e}", "jz 2f", "invlpg [{v}]", "2:", "mov cr3, {k}", c = in(reg) cell, b = out(reg) seen, v = in(reg) virt & !0xfff, f = in(reg) after as u32, k = in(reg) kernel) };
+        seen
+    };
+    let new = mem.read_u64(root);
+    for kind in 0..2usize {
+        let old = read(false);
+        mem.write_u64(slot, entry & !0x000f_ffff_ffff_f000 | root);
+        if kind == 1 { core::arch::x86_64::__cpuid(0); }
+        let seen = read(true);
+        mem.write_u64(slot, entry);
+        read(true);
+        PEEKS[kind * 2 + usize::from(seen == old && old != new)].fetch_add(1, Ordering::Relaxed);
     }
-    let _ = old;
-    PEEKS[usize::from(same) * 2 + usize::from(seen != real)].fetch_add(1, Ordering::Relaxed);
-    if tag == 0 { PEEKS[5].fetch_add(1, Ordering::Relaxed); }
 }
 ''')
 q=r+'/kernel/src/tests/smp.rs'; t=open(q).read()
-t=t.replace("missed {:?}\", crate::cell::missed()","missed {:?} other ok/stale, same ok/stale, unmapped, untagged {:?}\", crate::cell::missed(), crate::arch::user::PEEKS.each_ref().map(|n| n.load(core::sync::atomic::Ordering::Relaxed))"); assert "PEEKS" in t
+t=t.replace("missed {:?}\", crate::cell::missed()","missed {:?} no exit fresh/stale, exit fresh/stale {:?}\", crate::cell::missed(), crate::arch::user::PEEKS.each_ref().map(|n| n.load(core::sync::atomic::Ordering::Relaxed))"); assert "PEEKS" in t
 open(q,'w').write(t)
