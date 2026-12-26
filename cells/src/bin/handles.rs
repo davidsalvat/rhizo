@@ -42,6 +42,8 @@
 //!   prints `served`;
 //! - `send LABEL`: opens a channel to its handle `LABEL`, sends `hi`,
 //!   prints `sent`, waits, then prints `got M` of the message it reads;
+//! - `fill LABEL`: opens a channel to its handle `LABEL`, sends as many
+//!   messages and bytes as it holds, prints `sent` and waits;
 //! - `answer`: accepts a channel on its inbox, prints `accepted`, waits,
 //!   prints `got M` of the message it reads and answers `back`.
 //!
@@ -439,6 +441,16 @@ fn send(label: &[u8]) {
     wait();
     let mut buf = [0u8; 64];
     show(ch as usize, b"got ", &mut buf);
+}
+
+fn fill(label: &[u8]) {
+    let ch = connect(label);
+    check(ch >= 0, "connect");
+    for _ in 0..64 {
+        check(write(ch as usize, &[7; 4096]) == 4096, "send");
+    }
+    print(b"sent\n");
+    wait();
 }
 
 fn answer() {
@@ -915,6 +927,7 @@ fn run(at: usize) -> i32 {
             wait();
         }
         Some(b"send") => send(label),
+        Some(b"fill") => fill(label),
         Some(b"answer") => answer(),
         Some(b"talk") => talk(label),
         Some(b"reply") => reply(label),

@@ -1445,14 +1445,10 @@ impl Server {
         let sub = self.host.tree().subtree(top).map_err(tree::tree_error)?;
         // The entries of the members, parents first, as the bundle has them.
         let mut at = Vec::with_capacity(sub.len());
-        let mut size = 0u64;
         for &c in &sub {
             let k = self.cells.iter().position(|e| e.cell == c);
             match k.map(|k| (k, &self.cells[k].place)) {
-                Some((k, Place::Suspended(s))) => {
-                    size += s.held_bytes();
-                    at.push(k);
-                }
+                Some((k, Place::Suspended(_))) => at.push(k),
                 _ => {
                     return Err((
                         Error::NotSuspended,
@@ -1464,9 +1460,6 @@ impl Server {
                     ));
                 }
             }
-        }
-        if !cell::cells_may_take(size) {
-            return Err((Error::NoMemory, String::from("the file does not fit")));
         }
         let mut members = Vec::with_capacity(at.len());
         for &k in &at {
