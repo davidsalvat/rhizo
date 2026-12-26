@@ -5012,6 +5012,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the revocations",
             &format!("a `revoked` line with `grant {spare}`"),
         )?;
+        ports::through_rhizo(&rhizo_run, &must, &state)?;
         broker_key(&must, &state)?;
         accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels

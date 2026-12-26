@@ -262,6 +262,7 @@ fn main() -> ExitCode {
                 place,
                 bind,
                 bind_accel,
+                publish,
             } => {
                 // A diff is made whole before anything is sent.
                 let (digest, bytes) = whole(&file, base.as_deref())?;
@@ -271,6 +272,7 @@ fn main() -> ExitCode {
                     template,
                     &place,
                     (bind, bind_accel),
+                    &publish,
                 )
             }
             Command::Grant {
@@ -830,12 +832,15 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         cpu_profile: run.cpu_profile,
         ..template(run)?
     };
+    run.publish.take(&mut client)?;
     let reply = client.call(&Request::Run(request))?;
     let &Body::Cell(id) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
+    let published = run.publish.name(&mut client, id)?;
     give_budgets(&mut client, id, &place, asked)?;
     screen::say(&format!("cell {id} started in {}", reply.timing()));
+    published.iter().for_each(|line| screen::say(line));
     if run.detach {
         return Ok(());
     }
@@ -1186,7 +1191,14 @@ fn load(
     template: bool,
     place: &tree::Place,
     (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
+    publish: &publish::Publish,
 ) -> Result<(), String> {
+    if !publish.ports.is_empty() && bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
+        return Err(format!(
+            "{} holds a subtree: --publish is for one cell",
+            file.display()
+        ));
+    }
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
     let (placement, asked) = held(placement, place);
     let recorded = match bind.is_empty() {
@@ -1205,8 +1217,13 @@ fn load(
         (Some(limit), false) => past_limit(&bytes, limit),
         _ => None,
     };
+    publish.take(client)?;
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let published = match reply.body {
+        Body::Cell(cell) => publish.name(client, cell)?,
+        _ => Vec::new(),
+    };
     let made: &[u32] = match &reply.body {
         Body::Cell(cell) => std::slice::from_ref(cell),
         Body::Cells(cells) => cells,
@@ -1242,6 +1259,7 @@ fn load(
         reply.timing(),
         rate(n, reply.round_trip)
     );
+    published.iter().for_each(|line| println!("{line}"));
     if let Some(over) = over {
         println!("{over}");
     }
@@ -1381,8 +1399,10 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     if let Some(missing) = reply.missing() {
         eprintln!("rhizo: {missing}");
     }
+    let listed = publish::listed(dir);
+    let ports = |cell| publish::shown(&listed, cell);
     if as_tree {
-        for row in tree::tree_rows(cells, |c| describe(c.state)) {
+        for row in tree::tree_rows(cells, |c| describe(c.state), ports) {
             println!("{row}");
         }
         println!("({} cells, listed in {})", cells.len(), reply.timing());
@@ -1390,7 +1410,13 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     }
     println!("{:<6} {:<22} IMAGE", "ID", "STATE");
     for c in cells {
-        println!("{:<6} {:<22} {}", c.id, describe(c.state), shown(&c.image));
+        println!(
+            "{:<6} {:<22} {}{}",
+            c.id,
+            describe(c.state),
+            shown(&c.image),
+            ports(c.id)
+        );
     }
     println!("({} cells, listed in {})", cells.len(), reply.timing());
     Ok(())

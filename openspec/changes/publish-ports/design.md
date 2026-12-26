@@ -256,7 +256,8 @@ is refused before anything starts. The frames would take the serial line,
 where each byte stops the VM's CPU. The message says that, and to give this
 user access to `/dev/vhost-vsock` and start the VM again.
 
-`load --template --publish` is refused: a template never runs. With a kernel
+`load --template --publish` is refused: a template never runs. So is a file of
+a subtree, whose cells are several. With a kernel
 before version 15, `--publish` fails with the message for old kernels.
 
 ## D9. Metrics

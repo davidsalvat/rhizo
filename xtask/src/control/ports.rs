@@ -7,8 +7,11 @@ use crate::{Result, report};
 use rhizo_control::audit::Kind;
 use rhizo_control::{Body, End, Error, MAX_PIECE, Message, Piece, Request, Run};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Longest wait for anything, as for the cells that print
@@ -355,4 +358,146 @@ pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     report::text(&format!("[xtask] control: {said}"));
     vm.shutdown();
     Ok(())
+}
+
+/// Runs `rhizo` with these words: whether it succeeded, and what it said.
+type Rhizo<'a> = dyn Fn(&[&str]) -> Result<(bool, String)> + 'a;
+
+/// `rhizo run --publish` on the VM in `state` (task 2.3 of `publish-ports`):
+/// a client of the host gets its bytes back from a cell, and a page whole
+/// from one that exits as soon as it sent it; the port shows in `ps`, closes
+/// with the cell and is audited; a busy one starts no cell. Over a serial
+/// line it is refused, and starts none either.
+pub(super) fn through_rhizo(
+    run: &Rhizo,
+    must: &dyn Fn(bool, &str, &str) -> Result,
+    state: &Path,
+) -> Result {
+    let cells = || -> Result<Vec<String>> {
+        let ids = |out: String| {
+            let words = out.lines().filter_map(|l| l.split_whitespace().next());
+            words
+                .filter(|w| w.parse::<u32>().is_ok())
+                .map(String::from)
+                .collect()
+        };
+        Ok(ids(run(&["ps"])?.1))
+    };
+    let held = TcpListener::bind("127.0.0.2:0").map_err(|e| e.to_string())?;
+    let at = held.local_addr().map_err(|e| e.to_string())?;
+    let port = format!("{}:80", at.port());
+    let serve = |mode: &[&str]| {
+        let args = ["run", "server", "--detach", "--publish", &port, "--", "80"];
+        run(&[&args, mode].concat())
+    };
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    let before = cells()?;
+    if !console.contains("[rhizo] control frames over vsock") {
+        drop(held);
+        let (ran, out) = serve(&["echo"])?;
+        return must(
+            !ran && out.contains("/dev/vhost-vsock") && cells()? == before,
+            "`--publish` over a serial line is refused before a cell is made",
+            "a failure that names /dev/vhost-vsock, and no new cell in `rhizo ps`",
+        );
+    }
+    let (ran, out) = serve(&["echo"])?;
+    must(
+        !ran && out.contains(&at.to_string()) && cells()? == before,
+        "`--publish` on a busy port fails before a cell is made",
+        &format!("a failure that names {at}, and no new cell in `rhizo ps`"),
+    )?;
+    drop(held);
+
+    let page: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+    let (ran, out) = serve(&["echo"])?;
+    let line = format!("{at} is port 80 of cell ");
+    let cell = out.split(&line).nth(1).and_then(|l| l.lines().next());
+    must(
+        ran && cell.is_some(),
+        "`rhizo run --publish` prints the whole address",
+        &format!("a line `{line}N`"),
+    )?;
+    let cell = cell.unwrap_or_default();
+    must(
+        run(&["ps"])?.1.contains(&format!("{at} -> 80")),
+        "`rhizo ps` shows the published port",
+        &format!("`{at} -> 80` in a row"),
+    )?;
+    must(
+        fetch(at, &page) == page,
+        "1 MiB sent to a published port comes back whole",
+        "the bytes sent",
+    )?;
+    run(&["kill", cell])?;
+    must(
+        closes(at),
+        "a killed cell's port closes",
+        "connections refused within 10 seconds",
+    )?;
+    let (_, out) = run(&["audit", "tail"])?;
+    let told = |kind: &str| {
+        let named = |l: &str| l.contains(kind) && l.contains(&at.to_string());
+        out.lines().any(named)
+    };
+    must(
+        told("host published ") && told("host unpublished ") && run(&["audit", "verify"])?.0,
+        "the audit log has the port published and ended",
+        &format!("a `published` and an `unpublished` record of {at}, and a whole log"),
+    )?;
+
+    let (ran, _) = serve(&["send", &page.len().to_string()])?;
+    must(
+        ran && fetch(at, b"") == page,
+        "a page of 1 MiB arrives whole though its cell exits once it sent it",
+        "the page",
+    )?;
+    must(
+        closes(at),
+        "the port of a cell that exited closes",
+        "connections refused within 10 seconds",
+    )
+}
+
+/// What comes back on a connection to `at` that sends `bytes` and ends its
+/// side. A cell that does not listen yet closes it with nothing: asked
+/// again, for as long as [`WAIT`].
+fn fetch(at: SocketAddr, bytes: &[u8]) -> Vec<u8> {
+    let once = || -> std::io::Result<Vec<u8>> {
+        let stream = TcpStream::connect(at)?;
+        stream.set_read_timeout(Some(WAIT))?;
+        let mut got = Vec::new();
+        thread::scope(|s| {
+            let mut to = &stream;
+            let sends = s.spawn(move || {
+                let sent = to.write_all(bytes);
+                sent.and_then(|()| to.shutdown(Shutdown::Write))
+            });
+            let read = (&stream).read_to_end(&mut got);
+            // A cell that does not listen takes none of them.
+            let _ = sends.join();
+            read
+        })?;
+        Ok(got)
+    };
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match once() {
+            Ok(got) if !got.is_empty() => return got,
+            _ if Instant::now() > deadline => return Vec::new(),
+            _ => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Whether nobody listens on `at` within ten seconds.
+fn closes(at: SocketAddr) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(at).is_ok() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
 }

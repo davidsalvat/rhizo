@@ -12,7 +12,9 @@
 //! connection. Who reads what the kernel sends takes the last two only, so
 //! it waits neither for the kernel nor for a client.
 
+use crate::client::{Client as Vm, upgrade};
 use crate::floor::Floor;
+use crate::state::Dir;
 use crate::watch::{Client, Watches};
 use rhizo_control::{End, Error, Frame, MAX_PIECE, Message, Piece, Request, VERSION, encode_frame};
 use serde_json::json;
@@ -20,7 +22,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -51,7 +52,6 @@ pub struct Port {
 }
 
 /// The [`LISTEN`] of `ports`, `beyond` this host if the operator said so.
-#[cfg_attr(not(test), allow(dead_code, reason = "sent by `--publish`, task 2.3"))]
 pub fn listen_request(id: u32, ports: &[Port], beyond: bool) -> Vec<u8> {
     let mut payload = vec![u8::from(beyond)];
     for p in ports {
@@ -63,9 +63,128 @@ pub fn listen_request(id: u32, ports: &[Port], beyond: bool) -> Vec<u8> {
 }
 
 /// The [`NAME`] of `cell`.
-#[cfg_attr(not(test), allow(dead_code, reason = "sent by `--publish`, task 2.3"))]
 pub fn name_request(id: u32, cell: u32) -> Vec<u8> {
     encode_frame(NAME, id, &cell.to_le_bytes())
+}
+
+/// What `--publish` and `--publish-beyond-this-host` gave.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Publish {
+    pub ports: Vec<Port>,
+    pub beyond: bool,
+}
+
+/// Where a port is published without an address (design D2): to a browser
+/// another host, and another site, than the services of `localhost`.
+const DEFAULT: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+impl Publish {
+    /// Takes option `flag`, if it is one of the two, and its value.
+    pub fn option<'a>(
+        &mut self,
+        flag: &str,
+        rest: &mut impl Iterator<Item = &'a String>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--publish" => {
+                let value = rest.next().ok_or("--publish needs a value")?;
+                self.ports.push(port(value)?);
+            }
+            "--publish-beyond-this-host" => self.beyond = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Whether what was given goes together.
+    pub fn check(&self) -> Result<(), String> {
+        match self.beyond && self.ports.is_empty() {
+            true => Err("--publish-beyond-this-host goes with --publish".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Takes the ports, before the cell is made (design D3).
+    pub fn take(&self, vm: &mut Vm) -> Result<(), String> {
+        if self.ports.is_empty() {
+            return Ok(());
+        }
+        if vm.protocol != VERSION {
+            return Err(upgrade(vm.protocol));
+        }
+        vm.ask(|id| listen_request(id, &self.ports, self.beyond))?;
+        Ok(())
+    }
+
+    /// Gives the ports taken to `cell`; what to tell of them, a line each.
+    pub fn name(&self, vm: &mut Vm, cell: u32) -> Result<Vec<String>, String> {
+        if self.ports.is_empty() {
+            return Ok(Vec::new());
+        }
+        vm.ask(|id| name_request(id, cell))
+            .map_err(|e| format!("cell {cell} is there, its ports are not published: {e}"))?;
+        let line = |p: &Port| format!("{} is port {} of cell {cell}", p.host, p.cell);
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let ports = self.ports.iter().map(line);
+        Ok(ports.chain(self.windows_hint(&release)).collect())
+    }
+
+    /// What to say of a browser on Windows, if the kernel's `release` is
+    /// WSL's and there is a port it may not reach (design D2).
+    fn windows_hint(&self, release: &str) -> Option<String> {
+        if !release.to_ascii_lowercase().contains("microsoft") {
+            return None;
+        }
+        let away = |p: &&Port| p.host.ip().is_loopback() && *p.host.ip() != Ipv4Addr::LOCALHOST;
+        let p = self.ports.iter().find(away)?;
+        Some(format!(
+            "a browser on Windows may not reach {}: `--publish 127.0.0.1:{}:{}` is the form \
+             Microsoft documents, with which the cell's pages share cookies with the other \
+             services of localhost",
+            p.host.ip(),
+            p.host.port(),
+            p.cell
+        ))
+    }
+}
+
+/// `[ADDRESS:]HOST:CELL`.
+fn port(value: &str) -> Result<Port, String> {
+    let parse = || {
+        let (host, cell) = value.rsplit_once(':')?;
+        let (ip, host) = match host.rsplit_once(':') {
+            Some((ip, host)) => (ip.parse().ok()?, host),
+            None => (DEFAULT, host),
+        };
+        let number = |n: &str| n.parse().ok().filter(|&n: &u16| n != 0);
+        Some(Port {
+            host: SocketAddrV4::new(ip, number(host)?),
+            cell: number(cell)?,
+        })
+    };
+    parse().ok_or_else(|| {
+        format!("--publish {value}: expected [ADDRESS:]HOST:CELL, as 8080:80 or 127.0.0.3:8080:80")
+    })
+}
+
+/// The published ports of the VM of `dir` and their cells, as its server
+/// wrote them.
+pub fn listed(dir: &Dir) -> Vec<(Port, u32)> {
+    let text = std::fs::read_to_string(dir.ports()).unwrap_or_default();
+    let row = |line: &str| {
+        let mut words = line.split(' ');
+        let host = words.next()?.parse().ok()?;
+        let cell = words.next()?.parse().ok()?;
+        Some((Port { host, cell }, words.next()?.parse().ok()?))
+    };
+    text.lines().filter_map(row).collect()
+}
+
+/// What `ps` adds to the row of `cell`.
+pub fn shown(listed: &[(Port, u32)], cell: u32) -> String {
+    let own = listed.iter().filter(|(_, of)| *of == cell);
+    own.map(|(p, _)| format!("  {} -> {}", p.host, p.cell))
+        .collect()
 }
 
 fn ports_of(payload: &[u8]) -> Option<(Vec<Port>, bool)> {
@@ -87,8 +206,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Ports {
     kernel: Writer,
     watches: Arc<Mutex<Watches>>,
-    /// The audit log's directory.
-    audit: PathBuf,
+    /// Whether the kernel is reached over vsock: over a serial line each
+    /// byte of a connection would stop the VM's CPU (design D8).
+    vsock: bool,
+    /// The VM's state: its audit log, and the list `ps` shows.
+    dir: Dir,
     floor: Floor,
     /// This host's addresses, as cells may reach them.
     own: Vec<Ipv4Addr>,
@@ -130,14 +252,16 @@ impl Ports {
     pub fn new(
         kernel: Writer,
         watches: Arc<Mutex<Watches>>,
-        audit: PathBuf,
+        vsock: bool,
+        dir: Dir,
         floor: Floor,
         own: Vec<Ipv4Addr>,
     ) -> Arc<Self> {
         Arc::new(Self {
             kernel,
             watches,
-            audit,
+            vsock,
+            dir,
             floor,
             own,
             state: Mutex::default(),
@@ -181,6 +305,14 @@ impl Ports {
     /// Listens on `ports`, all or none, for the cell `client` will name
     /// (design D3). Nothing is accepted before.
     fn listen(&self, client: Client, ports: &[Port], beyond: bool) -> Result<(), String> {
+        if !self.vsock {
+            return Err(
+                "published ports need the control channel over vsock, and this VM's is its serial \
+                 line: give this user access to /dev/vhost-vsock, then `rhizo down` and \
+                 `rhizo up`"
+                    .into(),
+            );
+        }
         let mut taken = Vec::new();
         for &port in ports {
             self.allowed(port.host, beyond)?;
@@ -234,6 +366,7 @@ impl Ports {
                 named.push((t.port, Arc::clone(&t.listener)));
             }
         }
+        self.list(&state);
         let over = state.ended.contains(&cell);
         state.forget_ended();
         drop(state);
@@ -269,9 +402,27 @@ impl Ports {
             .into_iter()
             .partition(|t| t.of == Of::Cell(cell));
         state.taken = left;
+        if !over.is_empty() {
+            self.list(&state);
+        }
         drop(state);
         for t in over {
             self.record("unpublished", t.port, cell);
+        }
+    }
+
+    /// Writes the list `ps` shows, at once: a reader never sees half of it.
+    fn list(&self, state: &State) {
+        let row = |t: &Taken| match t.of {
+            Of::Cell(cell) => Some(format!("{} {} {cell}\n", t.port.host, t.port.cell)),
+            Of::Client(_) => None,
+        };
+        let text: String = state.taken.iter().filter_map(row).collect();
+        let new = self.dir.0.join("ports.new");
+        let written =
+            std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, self.dir.ports()));
+        if let Err(e) = written {
+            eprintln!("rhizo: cannot write {}: {e}", self.dir.ports().display());
         }
     }
 
@@ -282,7 +433,7 @@ impl Ports {
             "cell": cell,
             "port": port.cell,
         });
-        if let Err(e) = crate::audit::append_host(&self.audit, &what) {
+        if let Err(e) = crate::audit::append_host(&crate::audit::dir(&self.dir.0), &what) {
             eprintln!("rhizo: {kind} {}: {e}", port.host);
         }
     }

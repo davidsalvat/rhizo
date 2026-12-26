@@ -39,15 +39,21 @@ struct World {
     sent: Receiver<Frame>,
     kernel: Writer,
     watches: Arc<Mutex<Watches>>,
-    audit: PathBuf,
+    dir: Dir,
 }
 
 impl World {
     /// One operator is connected; its cells reach port 11434 of the host.
     fn new(name: &str) -> Self {
-        let audit =
-            std::env::temp_dir().join(format!("rhizo-publish-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&audit);
+        Self::over(name, true)
+    }
+
+    /// [`new`](Self::new), the kernel reached over vsock or a serial line.
+    fn over(name: &str, vsock: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!("rhizo-publish-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Dir(dir);
+        dir.create().unwrap();
         let (kernel, sent) = link();
         let mut watches = Watches::new();
         watches.client(OPERATOR);
@@ -60,7 +66,8 @@ impl World {
         let ports = Ports::new(
             kernel.clone(),
             Arc::clone(&watches),
-            audit.clone(),
+            vsock,
+            dir.clone(),
             floor,
             own,
         );
@@ -69,7 +76,7 @@ impl World {
             sent,
             kernel,
             watches,
-            audit,
+            dir,
         }
     }
 
@@ -162,7 +169,7 @@ impl World {
     /// The kinds of the server's own records.
     fn records(&self) -> Vec<String> {
         let mut kinds = Vec::new();
-        for file in std::fs::read_dir(&self.audit)
+        for file in std::fs::read_dir(crate::audit::dir(&self.dir.0))
             .into_iter()
             .flatten()
             .flatten()
@@ -179,7 +186,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.audit);
+        let _ = std::fs::remove_dir_all(&self.dir.0);
     }
 }
 
@@ -528,6 +535,9 @@ fn a_port_closes_with_its_cell() {
     let (mut client, number) = w.client(at);
     w.ports.ended(CELL + 1);
     assert!(TcpListener::bind(at).is_err());
+    let row = shown(&listed(&w.dir), CELL);
+    assert_eq!(row, format!("  {at} -> 80"));
+    assert_eq!(shown(&listed(&w.dir), CELL + 1), "");
     w.ports.ended(CELL);
     w.bytes(number, 0, End::Shut, b"last words".to_vec());
     let mut got = Vec::new();
@@ -535,8 +545,9 @@ fn a_port_closes_with_its_cell() {
     assert_eq!(got, b"last words");
     drop(client);
     assert!(TcpStream::connect(at).is_err());
+    assert_eq!(listed(&w.dir), []);
     assert_eq!(w.records(), ["published", "unpublished"]);
-    crate::audit::verify(&w.audit).unwrap();
+    crate::audit::verify(&crate::audit::dir(&w.dir.0)).unwrap();
 }
 
 #[test]
@@ -573,4 +584,65 @@ fn malformed_requests_are_refused() {
     assert!(w.ask(OPERATOR, &encode_frame(NAME, 1, &[0; 5])).is_err());
     let list = decoded(&Request::List.encode(1));
     assert!(w.ports.request(OPERATOR, &list).is_none());
+}
+
+/// Scenario "QEMU without a socket device".
+#[test]
+fn a_vm_without_vsock_publishes_nothing() {
+    let w = World::over("serial", false);
+    let at = free_port();
+    let why = w.listen(at).unwrap_err();
+    assert!(why.contains("/dev/vhost-vsock"), "{why}");
+    assert!(TcpListener::bind(at).is_ok());
+}
+
+fn given(words: &str) -> Result<Publish, String> {
+    let words: Vec<String> = words.split(' ').map(String::from).collect();
+    let mut publish = Publish::default();
+    let mut it = words.iter();
+    while let Some(word) = it.next() {
+        assert!(publish.option(word, &mut it)?, "{word}");
+    }
+    publish.check().map(|()| publish)
+}
+
+#[test]
+fn ports_are_given_with_or_without_an_address() {
+    let p = given("--publish 8080:80 --publish 127.0.0.3:1:65535").unwrap();
+    let port = |host: &str, cell| Port {
+        host: host.parse().unwrap(),
+        cell,
+    };
+    let expected = [port("127.0.0.2:8080", 80), port("127.0.0.3:1", 65535)];
+    assert_eq!(p.ports, expected);
+    assert!(!p.beyond);
+    let beyond = given("--publish 0.0.0.0:1:2 --publish-beyond-this-host");
+    assert!(beyond.unwrap().beyond);
+    for bad in [
+        "8080",
+        "0:80",
+        "80:0",
+        "localhost:80:80",
+        "65536:1",
+        "1:2:3:4",
+        "::1:80:80",
+        "",
+    ] {
+        let why = given(&format!("--publish {bad}")).unwrap_err();
+        assert!(why.contains("[ADDRESS:]HOST:CELL"), "{bad}: {why}");
+    }
+    assert!(given("--publish").is_err());
+    assert!(given("--publish-beyond-this-host").is_err());
+}
+
+/// Requirement "A browser outside WSL".
+#[test]
+fn only_wsl_is_told_of_a_browser_on_windows() {
+    let wsl = "6.6.87.2-microsoft-standard-WSL2";
+    let p = given("--publish 8080:80").unwrap();
+    let said = p.windows_hint(wsl).unwrap();
+    assert!(said.contains("--publish 127.0.0.1:8080:80") && said.contains("cookies"));
+    assert_eq!(p.windows_hint("6.8.0-45-generic"), None);
+    let there = given("--publish 127.0.0.1:8080:80").unwrap();
+    assert_eq!(there.windows_hint(wsl), None);
 }

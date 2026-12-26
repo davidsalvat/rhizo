@@ -123,8 +123,9 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     }
     .write(dir)?;
     own.extend(xtask::hostnet::host_address(vmm).parse::<std::net::Ipv4Addr>());
+    let vsock = vm.over_vsock();
     let relay = Relay::new(vm.writer(), |kernel, watches| {
-        Ports::new(kernel, watches, crate::audit::dir(&dir.0), floor, own)
+        Ports::new(kernel, watches, vsock, dir.clone(), floor, own)
     });
     {
         let relay = Arc::clone(&relay);
@@ -381,7 +382,14 @@ mod tests {
 
     fn no_ports(kernel: Writer, watches: Arc<Mutex<Watches>>) -> Arc<Ports> {
         let none = Default::default();
-        Ports::new(kernel, watches, PathBuf::new(), none, Vec::new())
+        Ports::new(
+            kernel,
+            watches,
+            false,
+            Dir(PathBuf::new()),
+            none,
+            Vec::new(),
+        )
     }
 
     fn relay() -> (Arc<Relay>, Receiver<Frame>) {
