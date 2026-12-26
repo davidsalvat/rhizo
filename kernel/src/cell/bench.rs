@@ -87,8 +87,8 @@ pub fn bench(console: &mut impl Console) {
         let (one, four, shootdown) = parallel_threads();
         let timer_error = timer_error();
         let (stall, stall_stopped) = host_op_stall();
-        let sets = parallel_sets();
-        let due = due_together();
+        let sets = multi_core::late(false);
+        let due = multi_core::late(true);
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
             "rhizo-smp cpus={} serial_ns={serial} parallel_ns={parallel} ipi_wake_ns={wake} \

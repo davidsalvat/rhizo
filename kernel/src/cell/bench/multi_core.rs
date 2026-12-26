@@ -302,3 +302,25 @@ pub(super) fn covert() -> (u64, u64, u64, u64) {
     };
     (COVERT_PERIOD_NS, COVERT_BITS, shared, sets)
 }
+
+/// Temporary: how late one sleeper starts, the stop condition working on it
+/// at each pass or not; the median of 20.
+pub(super) fn late(works: bool) -> u64 {
+    let mut host = Host::new();
+    let argv: [&[u8]; 3] = [b"sleeper", b"0", b"together"];
+    let id = host
+        .spawn(test_image("sleeper"), &argv, true, false)
+        .expect("spawn");
+    host.run(|h| {
+        if works {
+            let _ = h.charged_frames(id);
+        }
+        false
+    });
+    let cell = host.finished(id).expect("it ended");
+    let mut late: Vec<u64> = (cell.output.chunks(8))
+        .map(|ns| u64::from_le_bytes(ns.try_into().expect("8 bytes")))
+        .collect();
+    late.sort_unstable();
+    late[late.len() / 2]
+}
