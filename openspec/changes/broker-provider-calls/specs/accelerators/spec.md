@@ -66,6 +66,25 @@ no other session SHALL notice.
 - **WHEN** a turn whose answer no frame carries reaches the broker, and another domain sends a turn on the same connection
 - **THEN** the first fails, and the second is answered
 
+### Requirement: Hosted transcripts are bounded
+A session on a hosted model SHALL count its transcript in its handle's
+`accel.mem`, a byte for each byte; a request past it SHALL fail with
+`EDQUOT`. The host memory of the transcripts and of the calls made with
+them SHALL be bounded, for each domain and in all; a request past a bound
+SHALL fail at once with `EIO`. The session SHALL go on as it was.
+
+#### Scenario: A transcript past its handle's memory
+- **WHEN** a turn and the answer it asks for would take a hosted session's transcript past its handle's `accel.mem`
+- **THEN** it fails with `EDQUOT`, and a shorter one is taken
+
+#### Scenario: One domain's transcripts
+- **WHEN** the transcripts of one domain, copies made by forks among them, take all that a domain may hold, and it sends more
+- **THEN** that request fails with `EIO`, and another domain's is taken
+
+#### Scenario: All of them
+- **WHEN** the transcripts of several domains take all that the broker may hold, and one of them then closes a session
+- **THEN** a request refused before is taken
+
 ### Requirement: A failed turn leaves nothing
 A turn that fails SHALL leave the session's context as it was before the
 turn, in the broker, in the kernel and in a snapshot, whatever the

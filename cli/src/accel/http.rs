@@ -102,9 +102,8 @@ fn exchange(
     body: &str,
     until: Instant,
 ) -> Result<Value, Error> {
-    let request =
-        format!("{line} HTTP/1.1\r\nHost: {address}\r\n{head}Connection: close\r\n\r\n{body}");
-    let reply = talk(address, request.as_bytes(), until).map_err(|_| Error::NoAnswer)?;
+    let head = format!("{line} HTTP/1.1\r\nHost: {address}\r\n{head}Connection: close\r\n\r\n");
+    let reply = talk(address, &head, body, until).map_err(|_| Error::NoAnswer)?;
     let (status, body) = response(&reply).ok_or(Error::NoAnswer)?;
     match status {
         200 => serde_json::from_slice(body).map_err(|_| Error::NoAnswer),
@@ -112,9 +111,9 @@ fn exchange(
     }
 }
 
-/// What the server at `address` answers to `request` by `until`; cut at
-/// [`REPLY_MAX`], and then no JSON.
-fn talk(address: &str, request: &[u8], until: Instant) -> std::io::Result<Vec<u8>> {
+/// What the server at `address` answers to `head` and `body` by `until`;
+/// cut at [`REPLY_MAX`], and then no JSON.
+fn talk(address: &str, head: &str, body: &str, until: Instant) -> std::io::Result<Vec<u8>> {
     let mut last = std::io::ErrorKind::AddrNotAvailable.into();
     for address in address.to_socket_addrs()? {
         match TcpStream::connect_timeout(&address, left(until)?) {
@@ -123,7 +122,11 @@ fn talk(address: &str, request: &[u8], until: Instant) -> std::io::Result<Vec<u8
                     stream: &stream,
                     until,
                 };
-                stream.write_all(request)?;
+                // Not joined: a body may be a long transcript, held twice
+                // already.
+                stream.stream.set_nodelay(true)?;
+                stream.write_all(head.as_bytes())?;
+                stream.write_all(body.as_bytes())?;
                 let mut reply = Vec::new();
                 stream.take(REPLY_MAX).read_to_end(&mut reply)?;
                 return Ok(reply);

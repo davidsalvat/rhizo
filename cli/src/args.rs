@@ -99,7 +99,9 @@ Commands:
       --accel <name>:<r,..>  On accelerator <name> with rights infer,
                              compute, stats, as /run/rhizo/accel/<label>
       --accel-label <name>   Its label (default chat)
-      --accel-mem <size>     Device memory it reserves (default 256M)
+      --accel-mem <size>     Device memory it reserves (default 256M); on a
+                             hosted model, the text its sessions may hold:
+                             a turn past it fails with EDQUOT
       --accel-time <pct>     Share of device time (default 100%)
       --accel-sessions <n>   Sessions open at once (default 4)
       --accel-kv <size>      Memory of the cell its sessions' KV may take
