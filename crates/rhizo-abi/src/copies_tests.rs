@@ -168,6 +168,84 @@ fn calls_on_shared_files_are_refused_and_then_work() {
     }
 }
 
+/// A volume's lock.
+struct Locked(std::sync::Mutex<rhizo_fs::Tree>);
+
+impl rhizo_fs::Lock for Locked {
+    fn with(&self, f: &mut dyn FnMut(&mut rhizo_fs::Tables)) {
+        f(self.0.lock().unwrap().tables());
+    }
+    fn tree(&self, f: &mut dyn FnMut(&mut rhizo_fs::Tree)) -> bool {
+        f(&mut self.0.lock().unwrap());
+        true
+    }
+    fn copy(&self) -> Option<Box<dyn rhizo_fs::Lock>> {
+        let tree = self.0.lock().unwrap().copy();
+        Some(Box::new(Locked(tree.into())))
+    }
+}
+
+/// The same for the files of a view the cell owned and keeps, whose tree its
+/// copies share too: calls that read them need no memory; each that changes
+/// them is refused for the tree, then for what is in it, and works with
+/// memory.
+#[test]
+fn calls_on_a_kept_volume_are_refused_and_then_work() {
+    let calls: [(&str, u64, &[u64], i64); 8] = [
+        ("openat", 56, &[AT_FDCWD, A, 0o102], 9),
+        ("mkdirat", 34, &[AT_FDCWD, A, 0], 0),
+        ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
+        ("renameat2", 276, &[AT_FDCWD, B, AT_FDCWD, A, 0], 0),
+        ("chdir", 49, &[B], 0),
+        ("write", 64, &[FILE, DATA, 100], 100),
+        ("pwrite64", 68, &[FILE, DATA, 100, 30_000], 100),
+        ("ftruncate", 46, &[FILE, 10_000], 0),
+    ];
+    for (what, nr, args, works) in calls {
+        let mut w = world(Arch::Aarch64);
+        w.fs.rename(None, b"/f", None, b"/d/f").unwrap();
+        for fd in [FILE, DIR] {
+            w.fs.close(fd as u32).unwrap();
+        }
+        let volume =
+            w.fs.share(b"/d", |t| Box::new(Locked(rhizo_fs::Tree::new(t).into())))
+                .unwrap();
+        let rw = OpenFlags {
+            read: true,
+            write: true,
+            ..OpenFlags::default()
+        };
+        let open = |fs: &mut rhizo_fs::Fs| fs.open(None, b"/d/f", rw, 2).map(u64::from);
+        assert_eq!(open(&mut w.fs), Ok(FILE));
+        assert_eq!(open(&mut w.fs), Ok(DIR));
+        drop(w.fs.keep_own(&volume, &mut None).unwrap());
+        drop(volume);
+        let source = w.fs.clone();
+        let kept = encoded(&source);
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        let (before, counted) = (encoded(&w.fs), w.frames.kernel);
+
+        let refused = match what {
+            "write" | "pwrite64" | "ftruncate" => -28, // ENOSPC
+            _ => -ENOMEM,
+        };
+        // The tree is over 1000 bytes, its directory over the rest.
+        w.services.room = Some(1000);
+        assert_eq!(w.call(63, &[FILE, DATA + 0x400, 100]).0, 100, "read");
+        assert_eq!(w.call(79, &[AT_FDCWD, B, DATA + 0x400, 0]).0, 0, "fstatat");
+        assert_eq!(w.call(62, &[FILE, 0, 0]).0, 0, "lseek");
+        assert_eq!(w.call(nr, args).0, refused, "{what}");
+        assert_eq!(w.services.aside, None, "{what}: refused, memory kept");
+        assert_eq!(encoded(&w.fs), before, "{what} changed something");
+        assert_eq!(w.frames.kernel, counted, "{what}: counted, and refused");
+
+        w.services.room = None;
+        assert_eq!(w.call(nr, args).0, works, "{what}: with memory");
+        assert_eq!(w.services.aside, None, "{what}: memory still set aside");
+        assert_eq!(encoded(&source), kept, "{what} changed the source");
+    }
+}
+
 /// A write with room for its bytes and not for the copy of the file's block
 /// list fails as one without room for a block does.
 #[test]
@@ -201,6 +279,36 @@ fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
         assert_eq!(got == 0, works, "{limit:?}: {got}");
         assert_eq!(w.services.aside, None);
     }
+}
+
+/// So it does in a directory whose few names, or none, do not pay for its
+/// copy: the room its limit leaves does. Also once it was copied itself.
+#[test]
+fn a_reserved_cell_changes_a_small_directory_when_the_kernel_is_short() {
+    for name in [&b"/small"[..], b"/empty"] {
+        for (limit, works) in [(Some((0, 1024)), true), (Some((0, 0)), false)] {
+            let mut w = world(Arch::Aarch64);
+            w.fs.mkdir(None, b"/small").unwrap();
+            w.fs.put_file(b"/small/a", b"").unwrap();
+            w.fs.mkdir(None, b"/empty").unwrap();
+            let copy = w.fs.clone();
+            let _source = core::mem::replace(&mut w.fs, copy);
+            w.poke(A, &[name, b"/new\0"].concat());
+            w.services.room = Some(0);
+            w.frames.metered = limit;
+            w.frames.kernel_limit = limit.map_or(u64::MAX, |(_, frames)| frames * FRAME_SIZE);
+            let got = w.call(34, &[AT_FDCWD, A, 0o700]).0;
+            assert_eq!(got == 0, works, "{limit:?}: {got}");
+            assert_eq!(w.services.aside, None);
+        }
+    }
+    let mut w = world(Arch::Aarch64);
+    w.fs.mkdir(None, b"/empty").unwrap();
+    let _copy = w.fs.clone();
+    w.poke(A, b"/empty/new\0");
+    w.services.room = Some(0);
+    w.frames.metered = Some((0, 1024));
+    assert_eq!(w.call(34, &[AT_FDCWD, A, 0o700]).0, 0, "a source");
 }
 
 /// The block list of a cell's own long file grows within what its memory
