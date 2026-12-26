@@ -106,6 +106,10 @@ pub struct BootOptions {
     /// Cells without a memory limit leave memory free (`leave-free`, change
     /// `finite-default-limits`).
     pub leave_free: bool,
+    /// Tag the translations of cells on x86_64 (`tags`, change
+    /// `untag-x86-cells`): for measurements only, never for a machine in
+    /// use. AArch64 tags them whatever it says.
+    pub tags: bool,
 }
 
 impl Default for BootOptions {
@@ -125,6 +129,7 @@ impl Default for BootOptions {
             shard: None,
             clear_buffers: false,
             leave_free: false,
+            tags: false,
         }
     }
 }
@@ -225,6 +230,7 @@ impl BootOptions {
                 b"bench=server" => options.bench = Some(Workload::Server),
                 b"bench=compare" => options.bench = Some(Workload::Compare),
                 b"leave-free" => options.leave_free = true,
+                b"tags" => options.tags = true,
                 _ => {
                     if let Some(v) = word.strip_prefix(b"ip=") {
                         options.ip = ip_option(v).or(options.ip);
@@ -315,6 +321,12 @@ mod tests {
     fn cells_leave_memory_free_only_if_asked() {
         assert!(!BootOptions::parse(b"console=e9").leave_free);
         assert!(BootOptions::parse(b"console=e9 leave-free exit=psci").leave_free);
+    }
+
+    #[test]
+    fn cells_are_tagged_on_x86_64_only_if_asked() {
+        assert!(!BootOptions::parse(b"console=e9 leave-free").tags);
+        assert!(BootOptions::parse(b"console=e9 tags exit=psci").tags);
     }
 
     #[test]

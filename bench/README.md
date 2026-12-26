@@ -29,7 +29,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.spawn_us/rhizo/<vmm>` | timing | Time to create the `hello` cell (tables, image, stack; the image copied from its executable kept loaded, see below), measured inside the kernel over 101 runs per boot (`bench-cell` build) |
 | `cell.run_us/rhizo/<vmm>` | timing | Median time from spawn to the cell's exit and teardown (every frame returned) |
 | `cell.pt_frames` | deterministic | Page-table frames of the `hello` cell's own half |
-| `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags (ASID/PCID) |
+| `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags where cells have them (AArch64; change `untag-x86-cells`) |
 | `cell.suspend_us/rhizo/<vmm>` | timing | Suspending the `ballast` cell (8 MiB written) into a snapshot, its frames moved into it (change `incremental-suspend`), median of 14 |
 | `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
 | `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
