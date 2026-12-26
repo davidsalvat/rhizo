@@ -469,6 +469,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                 // Its last slice, without its teardown (design D3 of
                 // `charge-gangs`).
                 charge_if_shared(s, cpu, live.cell.id);
+                s.sched.uncount(live.cell.id);
             });
             (Some(end(live, ending)), None)
         }
@@ -541,17 +542,18 @@ fn slice(cpu: usize) -> (u64, u64) {
     (now.saturating_sub(taken), now)
 }
 
-/// [`charge`], only while cells share by weight.
+/// [`charge`], only while cells share by weight or their time is counted.
 #[inline(always)]
 pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
-    if s.sched.shares().is_some() {
+    if s.sched.takes_slices() {
         charge(s, cpu, id);
     }
 }
 
 /// Charges cell `id` the slice it just ran on `cpu`, before it is put back
 /// (design D23 of `add-cell-hierarchy`): a subtree past its CPU cap leaves
-/// the run queues until its period ends. Only while cells share by weight.
+/// the run queues until its period ends, and its count grows if it has one
+/// (design D2 of `show-cell-usage`). Only while either is on.
 #[inline(never)]
 fn charge(s: &mut Shared, cpu: usize, id: u32) {
     let (ns, now) = slice(cpu);

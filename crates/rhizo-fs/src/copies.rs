@@ -40,8 +40,10 @@ pub struct Copies {
     /// Bytes of inherited names to count against the cell's memory: those
     /// of the directories it changes, or what is left of all of them.
     pub names: u64,
-    /// How many of `bytes` are the longer block list of a file that is the
-    /// cell's own, which it needs for what its memory may hold.
+    /// How many of `bytes` the room a memory limit leaves may pay for: the
+    /// longer block list of a file that is the cell's own, which it needs
+    /// for what its memory may hold, and what copies of directories take
+    /// beyond their names, 1.1 KB each at most.
     pub list: u64,
 }
 
@@ -132,7 +134,7 @@ impl Fs {
         let size = self.tables.size();
         let copied = match Arc::strong_count(&self.tables) {
             1 => 0,
-            _ => size,
+            _ => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
     }
@@ -253,8 +255,9 @@ impl Tables {
     /// its names counted, or there is room for the copies.
     #[inline]
     pub(crate) fn may_change(&mut self, inos: &[Ino]) -> Result<()> {
-        // Given room, it asked for all of them: the cell is locked in between.
-        let own = self.room > 0
+        // Room given is looked at too: others may have let go of a volume's
+        // tables since they were asked for, and not of what is in them.
+        let own = self.room == u64::MAX
             || self.owed == 0 && inos.iter().all(|&i| Arc::strong_count(self.record(i)) == 1);
         match own {
             true => Ok(()),
@@ -380,15 +383,15 @@ impl Tables {
             }
             let held = self.record(ino);
             let (bytes, names) = match &held.node {
-                Node::Dir { entries, .. } => {
-                    let names = view::names_of(entries);
-                    (names, names)
-                }
+                Node::Dir { entries, .. } => (view::copy_of(entries), view::names_of(entries)),
                 Node::File(f) => (list(f.blocks.len()), 0),
                 _ => (0, 0),
             };
             if Arc::strong_count(held) > 1 {
                 c.bytes += bytes;
+                if let Node::Dir { .. } = held.node {
+                    c.list += bytes.saturating_sub(names);
+                }
             }
             c.names += names;
         }

@@ -888,6 +888,11 @@ fn a_full_volume_can_be_overwritten() {
         m.write(fd, 0, &data).unwrap();
         assert!(m.read(fd) == data);
     }
+    // Its length may be the volume's size, and no more.
+    let long = |blocks: u64| move |fs: &mut Fs| fs.truncate(fd, blocks * BLOCK as u64);
+    assert_eq!(m.call(long(601)), Err(Error::TooBig));
+    assert_eq!(m.call(long(600)), Ok(()));
+    assert_eq!(m.call(long(599)), Ok(()));
     // Removed but open, a file keeps its blocks; closed, it gives them back.
     m.call(|fs| fs.unlink(None, b"/v/f", false)).unwrap();
     m.sync();

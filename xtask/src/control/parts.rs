@@ -260,6 +260,7 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
             },
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
         };
         let load = match end {
             End::ScopeGone => Request::Scoped {

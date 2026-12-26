@@ -15,6 +15,7 @@
 mod busy;
 mod parts;
 mod ports;
+mod usage;
 
 use crate::bench::{Metric, summarize};
 use crate::report::Failure;
@@ -1379,6 +1380,7 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>, template: bool) -> Result<(u32, D
             placement: Placement::root(),
             bind: Vec::new(),
             bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
         },
     )?
     else {
@@ -2211,7 +2213,62 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     if !matches!(&found[..], [r] if r.contains(&format!("crc {}, ", crc_of(&bytes)))) {
         return Err(format!("the save of a template: {found:?}"));
     }
-    Ok(())
+    volumes_are_the_hosts(vm, cell, scoped)
+}
+
+/// Spec `control-plane`, "Giving a cell a volume": a scoped client lists,
+/// makes, removes and gives none, and each refusal is audited.
+fn volumes_are_the_hosts(
+    vm: &mut Vm,
+    cell: u32,
+    scoped: impl Fn(bool, Request) -> Request,
+) -> Result {
+    use rhizo_control::audit::Kind;
+    vm.audit.clear();
+    let requests = [
+        Request::Volumes,
+        Request::VolumeCreate {
+            name: b"data".to_vec(),
+            shape: rhizo_control::VolumeShape::default(),
+        },
+        Request::VolumeRemove(b"data".to_vec()),
+        Request::Grant {
+            to: cell,
+            object: rhizo_control::Grantable::Volume {
+                name: b"data".to_vec(),
+                at: b"/data".to_vec(),
+            },
+            rights: rhizo_control::rights::READ,
+            label: b"data".to_vec(),
+        },
+    ];
+    let asked = requests.len() as u32;
+    for request in requests {
+        match vm.call(&scoped(true, request))? {
+            (
+                Message::Failed {
+                    error: rhizo_control::Error::Denied,
+                    ..
+                },
+                _,
+            ) => {}
+            (got, _) => return Err(format!("volumes for a scope: {got:?}")),
+        }
+    }
+    // Some may share a record, which comes once its second is over.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        done(vm, &Request::Stats)?;
+        let of = |r: &&rhizo_control::audit::Record| r.kind == Kind::Scope;
+        let found: u32 = vm.audit.iter().filter(of).map(|r| r.count).sum();
+        if found == asked {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{asked} refusals about volumes, {found} audited"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The host's end of a vsock connection, read here and only when asked: a
@@ -4917,6 +4974,21 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         ok(&["kill", &other])?;
         waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        let idle = || -> Result<u32> {
+            let limits = ["--mem", "32M", "--cells", "20", "--sockets", "0"];
+            cell_in(&ok(&[&["run", "idle", "--detach"], &limits[..]].concat())?)
+        };
+        let roots = [idle()?, idle()?, idle()?];
+        let longest = busy::loads_hold_few_places(vmm, &state, roots)
+            .map_err(|e| fail(&e, "loads that do not move hold up no other scope"))?;
+        report::text(&format!(
+            "  longest wait for a scoped `list` beside two scopes' loads: {longest:?}"
+        ));
+        for root in roots {
+            ok(&["kill", &root.to_string()])?;
+        }
+        usage::cells_use(rhizo, &state, &ok)
+            .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
@@ -7303,6 +7375,7 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
         },
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     };
     let mut load = |stream: &mut UnixStream, parent: u32, size: u64, from: &std::fs::File| {
         next += 1;
@@ -7613,6 +7686,7 @@ fn scoped_promotions(
         placement: promoted.clone(),
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     };
     let run = Request::Run(Run {
         image: b"idle".to_vec(),
@@ -7721,6 +7795,7 @@ fn scoped_transfers(
         },
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     };
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let loaded = match call(stream, &load(size, 8 << 20), Some(file.as_raw_fd()))? {
@@ -7902,6 +7977,7 @@ fn slow_clients(
         },
         bind: Vec::new(),
         bind_accel: Vec::new(),
+        bind_volume: Vec::new(),
     };
     let (from, mut into) = std::io::pipe().map_err(io)?;
     into.write_all(&got[..1]).map_err(io)?;

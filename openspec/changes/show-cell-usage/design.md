@@ -1,6 +1,6 @@
 # Design
 
-Read, not measured: this change has no code yet.
+Read, not measured, unless a figure says where it comes from.
 
 ## The threat
 
@@ -19,11 +19,15 @@ and escaped in JSON.
 
 | Column | From | Unknown when |
 |---|---|---|
-| CPU time, and since when | the scheduler's count (D2) | first asked now |
-| Memory, and its limit | the cell's meter; suspended: what its snapshot holds | |
+| CPU time, and for how long it is counted | the scheduler's count (D2) | first asked now; suspended and never asked before; no room for its entry |
+| Memory, and its limit | the cell's meter; suspended: what its snapshot holds. The limit is the tree's, as `ps` shows it | |
 | of which files | the bytes its own files take | suspended |
 | Sockets and descriptors, and their limits | its file table | suspended |
-| Model sessions, tokens in their contexts | the sessions' table | tokens: one session's ids no longer kept |
+| Model sessions, tokens in their contexts | the sessions' table | suspended; tokens: one session's ids no longer kept |
+
+The bytes of a volume a cell has mounted are in its memory, as the quota
+counts them, and not in its files: to tell them apart the kernel would take
+the volume's lock while it holds the host's.
 
 What is not known is a dash in the table and `null` in JSON, never a zero.
 Templates and ended cells have no row.
@@ -84,9 +88,18 @@ nothing, and a file has none.
 kernel's row of the cell keeps what was counted before the suspend and adds
 the two, so `rhizo stats` shows one time across suspends. A cell loaded from a
 file starts at nothing. What the row keeps names the start of the count it
-belongs to, so when the count stops no row has to be visited. Room for an
-entry is looked for first, as a list does for its rows: without it the CPU
-time stays unknown, and the rest of the row is shown.
+belongs to, so when the count stops no row has to be visited. A cell counted
+before a suspend goes on being counted when it resumes, without a question;
+what it runs between the resume and that step is left out.
+
+**Only a cell that lives gets an entry**: it is made while the cell is held,
+so a question about a number no cell has leaves nothing behind.
+
+**Short of memory.** The table grows under the scheduler's lock, where it
+cannot fail. So the kernel looks for 16 KiB of free memory before, by the
+rule of the lists, and an insertion needs less: a node for each of at most 7
+levels. Without that room there is no new entry: the CPU time stays unknown,
+and the rest of the row is shown.
 
 **No step grows with the cells counted** (bounds from the structure, not
 measured):

@@ -406,7 +406,8 @@ phases:
   per cell; egress policies checked on every socket; the host places,
   re-parents, suspends and kills subtrees; CPUs shared between domains by
   weight, with caps per subtree; a hash-chained audit log of every tree
-  change.
+  change; `rhizo stats` shows the CPU time, memory, files and sockets each
+  cell uses.
 - **Phase 2:** capability handles whose rights only shrink, and channels
   between cells.
 - **Phase 3:** shared file views, as snapshots or live.

@@ -236,7 +236,7 @@ rhizo attach N                        # its output until it ends
 rhizo kill N                          # a second kill forgets it
 rhizo run python --file /app/x.py='print(6*7)' -- /app/x.py
 rhizo ps
-rhizo stats
+rhizo stats                           # memory, and what each cell uses
 ```
 
 Every command prints the kernel's time and the round trip.

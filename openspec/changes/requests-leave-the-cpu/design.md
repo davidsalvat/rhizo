@@ -178,9 +178,12 @@ ends a volume's last grant replies before the last commit is for 4.2 to say.
 
 A turn comes only when a place is free, so 16 late replies of one scope would
 stop the others. **One scope holds at most 8 of the 16.** Two scopes that both
-hold 8 late ones still stop a third. All of the list are transfers, and one
-`rhizo scope` runs 4 at once at most, so that takes four of them; a change
-that adds other late replies has to look at this again.
+hold 8 late ones would still stop a third.
+Transfers cannot do it: the kernel moves one, lets one of each scope wait,
+three at most, and refuses the others at once, so they hold 4 places at most
+whatever they take. The `control` step shows it: with 16 loads of two scopes
+whose host sends nothing, a third scope's `list` is answered. A change that
+adds other late replies has to look at this again.
 
 **The operator** is who sends requests without a scope. They take no place
 and wait for no turn. On its way into the kernel's stream such a request

@@ -64,6 +64,7 @@ mod snapshots;
 mod speculation;
 mod stack;
 mod threads;
+mod usage;
 mod views;
 mod volumes;
 mod wasm;
@@ -105,6 +106,7 @@ const AREAS: &[&[TestCase]] = &[
     views::ALL,
     sharing::ALL,
     shares::ALL,
+    usage::ALL,
     budgets::ALL,
     micropython::ALL,
     net::ALL,

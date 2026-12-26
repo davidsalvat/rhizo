@@ -124,6 +124,13 @@ inherits is not counted for it today.
   most, and the names of the directory. Its limit then has that much less. It
   is not refused memory it was promised later, because the same frames are no
   longer promised.
+- A copy of a directory takes a node and its records however few names it
+  has: 1.1 KB at most beyond its names, as asked for. In a cell with a
+  memory limit that comes out of the room its limit leaves, held during the
+  call and not counted after it, so its neighbours cannot have it refused.
+  So a cell that changes every directory it inherited, 4096 at most, ends
+  with up to 4.5 MB (1.1 KB each) that were promised to it and count for
+  nobody. Task 2.2 counts them.
 - Block lists, pipes and `epoll` lists are asked for and not counted, as
   today.
 - A file that is the cell's own needs a longer block list as it grows. In a
@@ -131,12 +138,12 @@ inherits is not counted for it today.
   during the call and not counted after it. Only what does not fit is asked
   of the kernel. The copy of a list that others share is always asked of the kernel:
   a copy after each fork would otherwise take memory without end.
-- What stays uncounted is the slot of each block, 16 bytes at most with the
-  room a grown list has to spare (a hole is counted at those 16): 1/256 of
-  the file data the cell counts, 1 MiB for the 256 MiB a cell's files may
-  hold, however many they are. All cells together: 1/256 of the memory full
-  of files, which passes the kernel's reserve of 8 MiB on a machine with
-  more than 2 GiB of them. It was so before this change; task 2.4 counts it.
+- The slot of each block counts as a hole's does, 16 bytes with the room a
+  grown list has to spare: 1/256 of the file data, 1 MiB for the 256 MiB a
+  cell's files may hold. Uncounted, all cells together passed the kernel's
+  reserve of 8 MiB on a machine with more than 2 GiB of file data. A limit,
+  of a cell or of a volume, holds that much less data. What a file or its
+  copies gave back while others hold it keeps counting without its slot.
 
 **Known gap** (accepted by the coordinator until then). Until file data goes
 through the family's pot (D7 of `count-inherited-memory`), the source's copy
@@ -155,6 +162,13 @@ its source has removed them.
   `/run/rhizo`, input, a module's mount) asks in the same way and is refused
   as it is refused today when it fails. It counts for the cell what the
   cell's own call would.
+- **A file the host writes** says before what it adds
+  (`Tables::write_file_cost`): the names it makes and its blocks with
+  their slots, less those of a file it writes over. That is asked for and counted together with what
+  the write copies, and set right by what the files hold after it. A block
+  others hold gives no memory back, so it is asked for although a cell with a
+  limit counts no more. Through a view, where the volume counts, the ask may
+  be more than the write takes, and only near a limit does that refuse one.
 - Under the host's lock only the allocator is asked. If it says no, the lock
   is let go, what the kernel keeps for speed is dropped and a report of free
   blocks waited for, and the change is made again, four times at most.
@@ -175,19 +189,49 @@ its source has removed them.
   times their records, 66 KB of tables and the names of `/run/rhizo`: about
   70 MB for 1,024 copies. A fork of a cell without sockets or handles asks
   nothing, whatever other cells hold.
-- **Copies without the source's views** get files made anew, contents
-  included (`private_files`). A child a cell asks for is refused without the
-  memory for them. A fork by the host whose copies inherit no view (the
-  grant table refuses their grants) is not asked for it: at worst the
-  source's 256 MiB of files for each of 1,024 copies, and as much again
-  while one is made. Task 2.6.
+- **Copies without the source's views** (a child a cell asks for, and a copy
+  whose grants the grant table refuses) share its files as other copies do
+  (`Fs::leave_views`): a view the source owns becomes the copy's own, as for
+  an owner that loses it (below), and one it receives is unmounted. No
+  content is copied, so only the tables are asked for. All copies of a fork
+  get their tables before any of them takes a view's tree: files open there
+  are opened again for each copy, which would copy a tree already shared. As
+  in any live view, files in a view so kept cannot be mapped.
 - **Names not counted yet** (`owed`) are kept over a suspend and resume in
   place by `Fs::uncounted` and `Fs::set_uncounted`: a snapshot does not hold
   them.
-- The tree of a live view copies its tables while it holds the volume's
-  spinlock (`Tree::tables`). It says what it needs, the lock is let go, the
-  kernel is asked, and the operation runs again. The copy itself stays under
-  the lock: at most 66 KB of tables, and the directory.
+- **The tree of a live view.** An owner that loses its view keeps the files
+  in a tree of its own, which shares the tables, directories and files of the
+  old one, and so does each copy of it. Reading such a tree copies nothing
+  (`Volume::read`), what it counts for the cell included, which every call
+  looks at. A change says what it needs, the lock is let go, the kernel is
+  asked, and the operation runs again (`Volume::change`): first for the
+  tables, then for the directory or the block list, so a call may ask twice.
+  The copy itself is made under the volume's lock: at most 66 KB of tables,
+  and the directory.
+- **Closing what is open on a shared tree** needs no memory: the descriptor is
+  noted and closed when the tables are copied. So a cell that ends, or an
+  owner that lost its view, copies no tables to close its files.
+- What a tree copies is asked of the kernel and not counted for the cell, as
+  a directory's copy by a source is (the known gap of D2), also for a cell
+  with a memory limit.
+- **Not asked for:** cells whose own files no copy ever shared change a view
+  in memory without asking. If its tree is shared because an owner lost it,
+  the first change copies it: once for each view so lost.
+- **A view taken from a cell** (its grant revoked, or the view's owner ended)
+  changes the cell's own tables, which a copy may share. The memory for them,
+  and no estimate above it, is asked for as for a cell's own: executables and
+  file pages kept for later go first. Without it the revocation still
+  succeeds and nothing of the view is left: the cell ends. A template is
+  dropped, and a cell asked of it later is refused as of one that is not
+  there. The audit log says of each that it ended for lack of memory; to
+  others it reads as killed, as `State` in the control protocol has no word
+  for it. An end can take views from more cells: they end one after the
+  other, not nested.
+- **What that lets a cell do.** A cell that fills memory can end others as
+  they lose a view: only cells and templates that share their tables with a
+  copy, at that moment, with less than 66 KB left once what is kept is
+  dropped. Memory limits, which are set aside, bound what it can fill.
 
 ## D4. Cheaper copies
 
@@ -239,7 +283,9 @@ memory, as a cell's call does):
 
 The longest names now take 17 % more memory to hold: 16 bytes more put them
 in the heap's next size. What a name counts (`NAME_COST`) covers it. The
-kernel is still asked for the names' bytes too, more than a copy takes.
+kernel is asked for the entries alone, 64 bytes each: what they take in tree
+nodes as empty as they get, so up to 2.5 times what a copy takes, and 263 KB
+for the largest directory. What a cell counts for the names does not change.
 
 ## D5. Other memory a cell sizes in `rhizo-fs`
 

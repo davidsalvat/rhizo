@@ -227,7 +227,7 @@ fn snapshot_view_is_counted_and_revoked() {
         + (NAME_COST + 3) + (NAME_COST + 4); // `sub`, `note`
     assert_eq!(
         receiver.charged(),
-        before + (16 * MIB + BLOCK) as u64 + names_cost
+        before + (16 * MIB + BLOCK) as u64 + (16 * MIB / BLOCK + 1) as u64 * SLOT_COST + names_cost
     );
     let file = receiver.open(None, b"/data/f2", RDONLY, 0).unwrap();
     let dir = receiver.open(None, b"/data/sub", DIR, 0).unwrap();
@@ -746,6 +746,43 @@ fn live_view_revoked_by_volume() {
     assert_eq!(read_all(&mut owner, b"/work/a").unwrap(), b"A");
 }
 
+/// Copies that hold none of their source's grants: the volume it owns is
+/// each copy's own, with what was open there, the one it receives is gone,
+/// and the source and the other holders go on as they were.
+#[test]
+fn copies_that_leave_their_views() {
+    let (mut source, volume) = shared();
+    let (mut other, theirs) = shared();
+    source.mount_live(b"/v", &theirs, true).unwrap();
+    source.set_limits(16, 3);
+    let own = source.open(None, b"/work/a", RW, 2).unwrap();
+    let received = source.open(None, b"/v/a", RW, 2).unwrap();
+    source.chdir(b"/work/sub").unwrap();
+    let held = [&volume, &theirs].map(open_in);
+    let charged = source.charged();
+    let mut copies: Vec<Fs> = (0..3).map(|_| source.clone()).collect();
+    copies.iter_mut().for_each(|c| c.unasked(|_| ()));
+    copies.iter_mut().for_each(Fs::leave_views);
+    for (i, c) in copies.iter_mut().enumerate() {
+        assert_eq!((c.limits(), c.charged()), ((16, 3), charged));
+        assert_eq!(c.write(own, &[b'0' + i as u8], Some(0)), Ok(1));
+        assert_eq!(c.read(received, &mut [0], None), Err(Error::Io));
+        assert_eq!(names(c, b"/v"), list(&[".", ".."]));
+        assert_eq!(c.getcwd(), b"/work/sub");
+        assert_eq!(read_all(c, b"b").unwrap(), b"B");
+        write_file(c, b"/work/mine", b"M").unwrap();
+    }
+    for (i, c) in copies.iter_mut().enumerate() {
+        assert_eq!(read_all(c, b"/work/a").unwrap(), [b'0' + i as u8]);
+    }
+    assert_eq!(read_all(&mut source, b"/work/a").unwrap(), b"A");
+    assert!(source.open(None, b"/work/mine", RDONLY, 0).is_err());
+    write_file(&mut source, b"/v/new", b"N").unwrap();
+    assert_eq!(read_all(&mut other, b"/work/new").unwrap(), b"N");
+    drop(copies);
+    assert_eq!([&volume, &theirs].map(open_in), held);
+}
+
 /// A volume's data and names are charged to its owner, whoever writes
 /// them, and its limit (the owner's budget) refuses a receiver's writes
 /// with `ENOSPC`.
@@ -757,9 +794,9 @@ fn live_view_charged_to_the_owner() {
     let (mine, theirs) = (receiver.charged(), owner.charged());
     write_file(&mut receiver, b"/v/data", &[7; 8 * BLOCK]).unwrap();
     assert_eq!(receiver.charged(), mine);
-    let more = 8 * BLOCK as u64 + NAME_COST + 4;
+    let more = 8 * (BLOCK as u64 + SLOT_COST) + NAME_COST + 4;
     assert_eq!(owner.charged(), theirs + more);
-    let outside = (NAME_COST + 4) + (NAME_COST + 6) + BLOCK as u64; // `work`, `secret`
+    let outside = (NAME_COST + 4) + (NAME_COST + 6) + BLOCK as u64 + SLOT_COST; // `work`, `secret`
     assert_eq!(volume.charged(), owner.charged() - outside);
     volume.set_limit(volume.charged());
     let fd = receiver.open(None, b"/v/data", RW, 2).unwrap();
@@ -802,7 +839,11 @@ fn live_view_in_forks() {
     drop(fork);
     receiver.close(fd).unwrap();
     assert_eq!(open_in(&volume), held);
-    assert_eq!(volume.charged(), before - BLOCK as u64, "the file went");
+    assert_eq!(
+        volume.charged(),
+        before - BLOCK as u64 - SLOT_COST,
+        "the file went"
+    );
     // A receiver's encoding holds no file of the volume (format version
     // 13): the mount point is empty, and a descriptor through it comes
     // back revoked.
