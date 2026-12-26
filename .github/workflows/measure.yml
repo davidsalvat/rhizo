@@ -23,12 +23,12 @@ jobs:
       - name: Run
         run: |
           grep -m1 "model name" /proc/cpuinfo
-          git worktree add -q ../base ae90388
-          git worktree add -q ../head 2dd7091
+          git worktree add -q ../base daf1824
+          git worktree add -q ../head 3b479a9
           mkdir -p ../base/target ../head/target
           cp -r target/cpython ../base/target/ 2>/dev/null || true
           cp -r target/cpython ../head/target/ 2>/dev/null || true
-          for r in 1 2; do
+          for r in 1; do
             for v in base head head base; do
               d=../$v
               (cd $d && cargo xtask --arch x86_64 bench --vmm fc --runs 3 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 $d/log.txt
