@@ -633,7 +633,7 @@ impl Host {
     /// ([`wipe_copy`]).
     pub(super) fn child_of(
         &mut self,
-        cell: Cell,
+        mut cell: Cell,
         fs: Fs,
         wx: WxRanges,
         (capture, echo): (bool, bool),
@@ -644,14 +644,11 @@ impl Host {
         let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
-        let cell = Cell {
-            id,
-            root: child.root(),
-            cpu_ns: 0,
-            generation: cell.generation + 1,
-            ..cell
-        };
-        let mut live = self.new_live(cell, capture, echo, fork_files(fs, id), 1); // its root
+        // Changed in place: a new one would copy the cell's record once more.
+        (cell.id, cell.root, cell.cpu_ns) = (id, child.root(), 0);
+        cell.generation += 1;
+        let fs = fork_cell_files(fs, &mut cell);
+        let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
         if live.cell.signals.is_some() && !signals::copied(&mut live) {
             self.discard(&live);
             return None;

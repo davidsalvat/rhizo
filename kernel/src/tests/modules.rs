@@ -9,6 +9,7 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
+    ktest_case!(a_module_takes_an_identifier),
     ktest_case!(module_budgets_are_set_aside),
     ktest_case!(a_module_runs_beside_a_greedy_neighbour),
     ktest_case!(limits_change_in_a_full_machine),
@@ -316,6 +317,35 @@ fn entry(module: &[u8], version: &[u8], mib: Option<u64>) -> Entry {
     }
 }
 
+/// Hostile, spec `cells`, "A cell leaves the host identifiers": past the
+/// half, an `add` is refused with `EDQUOT` (122).
+fn a_module_takes_an_identifier() {
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"once"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    let entries = [entry(b"python", b"3", None)];
+    let policy = Policy::new(ONE, Approver::Host, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("a module policy");
+    host.grant_kernel(agent, rhizo_control::cell::kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
+        .expect("a module");
+    let next = crate::cell::set_next_id(1 << 31);
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    crate::cell::set_next_id(next);
+    assert_eq!(
+        host.output(agent),
+        Some(&b"kernel 0\nfirst 122\ndone\n"[..])
+    );
+    assert!(host.kill(agent));
+}
+
 /// One round of [`modules_are_child_cells`].
 fn adds() {
     use rhizo_control::cell::kernel;
@@ -617,7 +647,7 @@ fn approvals_are_of_the_module_shown() {
     // dropped, the operator still finds the add, and its answer is
     // recorded (change `audit-every-refusal`, design D3).
     use crate::audit::Kind;
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     for _ in 0..1000 {
         crate::audit::caused(Kind::Moved, 1, 0, &[b'm'; 100]);
     }
@@ -678,7 +708,7 @@ fn an_approval_names_what_was_shown_and_holds_once() {
             .expect("a module");
     };
     load(&mut host, 1);
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     host.run(|h| !h.host_approvals().is_empty());
     let (id, shown) = host.host_approvals().remove(0);
     let grants = shown.grants.clone();
@@ -847,7 +877,7 @@ fn root_adds_need_the_operator() {
         .expect("a module");
     // Records of earlier tests out of the way: nothing empties the ring
     // in a test build.
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     host.run(|h| !h.host_approvals().is_empty());
     let asked = host.host_approvals();
     assert_eq!(asked.len(), 1);
@@ -1000,7 +1030,7 @@ fn siblings() {
     assert!(host.freeze(docs));
     host.load_module(docs, b"docs", b"1", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
     host.run(|h| done(h, agent));
     let tree = host.tree();
@@ -1114,7 +1144,7 @@ fn delegations() {
         host.load_module(echo, name, b"3.13", &[0; 64], false, egress, MIN)
             .expect("a module");
     }
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
     host.run(|h| done(h, agent));
     let tree = host.tree();
@@ -1604,7 +1634,7 @@ fn no_internet(targets: &[alloc::string::String]) {
         MIN,
     )
     .expect("a module");
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     // Egress the entry does not grant: it waits for the operator.
     host.run(|h| !h.host_approvals().is_empty());
     let asked = host.host_approvals();
@@ -1709,7 +1739,7 @@ fn refusals() {
         host.load_module(echo, name, b"3.13", &[0; 64], unsigned, egress, least)
             .expect("a module");
     }
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     assert!(host.host_approvals().is_empty(), "nothing waits");
     let children: Vec<u32> = host.tree().children(agent).collect();
@@ -2071,7 +2101,7 @@ fn lockfiles() {
     let agent = spawn(&mut host, "asker", &[b"lockfile"]);
     host.grant_kernel(agent, kernel::MODULES)
         .expect("kernel endpoint");
-    while crate::audit::take().is_some() {}
+    crate::audit::forget();
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     let out =
         alloc::string::String::from_utf8_lossy(host.output(agent).expect("live")).into_owned();

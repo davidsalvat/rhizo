@@ -3,15 +3,14 @@
 ### Requirement: Long system calls give up the CPU
 
 A system call whose work grows with an argument SHALL give up its CPU,
-within a bounded amount of work, once the host asks for its cell or its
-time slice is over, and SHALL go on when the cell runs again. The program
-SHALL see one call, with its whole result and no signal handler running in
-the middle. Memory calls, and reads and writes at a descriptor's own offset,
-SHALL NOT let another thread's system call or page fault take effect in the
-middle. A call that nobody waits for SHALL NOT be cut.
+within a bounded amount of work, once the host asks for its cell or its time
+slice is over, and only then. The program SHALL see one call, whole, with no
+signal handler running in the middle. No other thread's system call or page
+fault SHALL take effect in the middle of a memory call, or of a read or
+write at a descriptor's own offset.
 
 #### Scenario: The host asks during a long call
-- **WHEN** a cell fills 32 MiB with one `getrandom` while the host answers its requests and those of others
+- **WHEN** a cell fills 32 MiB with one `getrandom` on one CPU while the host, on another, answers its requests and those of others
 - **THEN** no request waits 5 ms for that call, and the call returns 33,554,432
 
 #### Scenario: Other cells on one CPU
@@ -21,6 +20,10 @@ middle. A call that nobody waits for SHALL NOT be cut.
 #### Scenario: Memory mapped behind a cut unmapping
 - **WHEN** a `munmap` gives up its CPU half way and another thread asks to map memory in the part already unmapped
 - **THEN** that thread's call takes effect after the `munmap`, and its memory stays
+
+#### Scenario: A cell copied in the middle
+- **WHEN** a cell is copied, live or as a template, between two pieces of a `getrandom` of 16 MiB
+- **THEN** the call fills 16 MiB in the cell and in each copy, and no 16 KiB piece of one is in another
 
 #### Scenario: A cell saved in the middle
 - **WHEN** a cell is suspended, loaded and copied between two pieces of a long call

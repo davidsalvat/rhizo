@@ -213,7 +213,8 @@ fn names_cannot_fill_kernel_memory() {
 /// Hostile (spec `isolation`, "Loud cells with no memory left"): beside a
 /// cell that took all the memory it could, cells print 1 MiB each, far more
 /// in all than the kernel keeps for itself, and stay. The kernel still has
-/// memory for its own work, and a cell that prints little loses nothing.
+/// memory for its own work, a cell that prints little loses nothing, and what
+/// the others lose is counted.
 fn output_cannot_fill_kernel_memory() {
     let mut host = Host::new();
     // Memory for the printing cells to start in, given back below.
@@ -254,6 +255,15 @@ fn output_cannot_fill_kernel_memory() {
         ended(&host, quiet),
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
+    // What the loud ones lost is counted, though each printed no more than
+    // the kernel keeps of one cell.
+    let mut lost = 0;
+    for &id in &printers {
+        let taken = host.take_output(id).expect("it is live");
+        assert_eq!(taken.bytes.len() + taken.lost as usize, 1 << 20);
+        lost += taken.lost;
+    }
+    assert!(lost > 0, "not all of it fits");
 }
 
 /// What a cell prints past what the kernel keeps is counted (spec

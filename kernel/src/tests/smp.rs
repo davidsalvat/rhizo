@@ -26,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
+    ktest_case!(a_cell_beside_long_calls_gets_its_turns),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -518,11 +519,11 @@ fn host_operations_leave_other_cells_running() {
 }
 
 /// A cell makes one long system call of each kind while the host asks for
-/// the cell every millisecond: prints how long the call took, the first time
-/// and the shortest, the host's longest request, and the longest time
-/// between two (change `bound-long-calls`, task 1.1). With several CPUs the
-/// cell runs on CPU 1 only, and a request waits for it there; with one, the
-/// host waits for its own CPU.
+/// the cell every 5 ms, 32 times at most: prints how long the call took, the
+/// first time and the shortest, the host's longest request, and the longest
+/// time between two looks (spec `scheduling`, "Long system calls give up the
+/// CPU"). With several CPUs the cell runs on CPU 1 only, and a request waits
+/// for it there; with one, the host waits for its own CPU.
 fn long_calls_and_the_host_that_waits() {
     let kinds = [
         "getrandom",
@@ -551,12 +552,17 @@ fn long_calls_and_the_host_that_waits() {
             ..Spec::default()
         };
         host.place(id, HOST, spec, 0).expect("its CPU");
-        let (mut last, mut request, mut between) = (None, 0, 0);
+        let (mut last, mut answered, mut asks) = (None, 0, 0);
+        let (mut request, mut between) = (0, 0);
         host.run(|h| {
-            let asked = now_ns();
-            h.pending_pages(id);
-            let now = now_ns();
-            request = request.max(now - asked);
+            let mut now = now_ns();
+            if asks < 32 && now - answered >= 5_000_000 {
+                h.pending_pages(id);
+                answered = now_ns();
+                asks += 1;
+                request = request.max(answered - now);
+                now = answered;
+            }
             between = between.max(now - last.replace(now).unwrap_or(now));
             h.finished(id).is_some()
         });
@@ -564,12 +570,73 @@ fn long_calls_and_the_host_that_waits() {
         assert_eq!(cpus, 1 << u32::from(others), "where it ran");
         let (ending, output) = ended(&host, id);
         assert_eq!(ending, Ending::Exit(0), "{output}");
+        // One that gives up the CPU: the host is answered in the middle of
+        // the calls, not only between two. Counted, as an emulator that
+        // waits for a CPU of its own stretches every time.
+        if kind == "getrandom" {
+            assert!(asks > 24, "answered {asks} times in three calls");
+        }
         let line = alloc::format!(
-            "long call: {} ns, longest request {request} ns, between two {between} ns\n",
+            "long call: {} ns, {asks} requests, longest {request} ns, between two {between} ns\n",
             output.trim_end()
         );
         arch::console::BootConsole.write_bytes(line.as_bytes());
     }
+}
+
+/// Runs `longcall fill` with `n` calls of `len` bytes, and returns how long
+/// the shortest call took and the turns `beside` got meanwhile: how often
+/// its count moved again after it stood still.
+fn fill(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>) -> (u64, u64) {
+    let args = [len, n].map(|n| alloc::format!("{n}"));
+    let id = spawn(
+        host,
+        "longcall",
+        &[b"fill", args[0].as_bytes(), args[1].as_bytes()],
+    );
+    let (mut seen, mut moved, mut turns) = (0, false, 0);
+    host.run(|h| {
+        if let Some(watched) = beside {
+            let rounds = watched.word(0).load(Ordering::Relaxed);
+            let before = core::mem::replace(&mut moved, rounds != seen);
+            turns += u64::from(moved && !before);
+            seen = rounds;
+        }
+        h.finished(id).is_some()
+    });
+    let (ending, output) = ended(host, id);
+    assert_eq!(ending, Ending::Exit(0), "{output}");
+    (output.trim().parse().expect("nanoseconds"), turns)
+}
+
+/// A cell that computes gets its turns beside one that makes calls of six
+/// time slices, one after another, and no fewer beside one that makes the
+/// same work in calls under a slice: those do not add up (spec
+/// `scheduling`, "Other cells on one CPU"). The calls are sized by what one
+/// takes on this machine, alone. With several CPUs each has its own.
+fn a_cell_beside_long_calls_gets_its_turns() {
+    const PROBE: u64 = 2 << 20;
+    const CALLS: u64 = 8;
+    if crate::smp::count() > 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let (ns, _) = fill(&mut host, PROBE, 5, None);
+    let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, 32 << 20) & !0xffff;
+    let (other, watched) = watched_progress(&mut host);
+    // In turns, so that a machine that slows down does so for both.
+    let (mut long, mut short) = (0, 0);
+    for _ in 0..CALLS / 2 {
+        long += fill(&mut host, len, 2, Some(&watched)).1;
+        short += fill(&mut host, len / 16, 2 * 16, Some(&watched)).1;
+    }
+    let turns = alloc::format!("{long} turns beside long calls, {short} beside short ones");
+    arch::console::BootConsole
+        .write_bytes(alloc::format!("{turns}: {len} bytes, {ns} ns for 2 MiB\n").as_bytes());
+    // Uncut, one turn for each call.
+    assert!(long > 2 * CALLS, "{turns}");
+    assert!(3 * short >= 2 * long, "{turns}");
+    assert!(host.kill(other));
 }
 
 /// Host operations mixed from the run's stop condition while cells run on
