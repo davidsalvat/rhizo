@@ -540,6 +540,12 @@ impl Host {
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
     }
 
+    /// Whether a used-up CPU cap holds live cell `id` (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub fn cap_holds(&mut self, id: u32) -> bool {
+        self.locked(|s| s.sched.held(id))
+    }
+
     /// Whether an end left the shares for later (in-kernel tests).
     #[cfg(feature = "ktest")]
     pub fn shares_late(&self) -> bool {

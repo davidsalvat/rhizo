@@ -333,7 +333,7 @@ fn a_cap_holds_over_time() {
             let busy: Vec<u32> = (0..cells)
                 .map(|_| {
                     let id = spawn(&mut host, name, args);
-                    let spec = child(8, 1 << 58, 0, u32::MAX);
+                    let spec = child(8, 1 << 58, 0, cpu_max);
                     host.adopt(id, top, spec, Actor::Host).expect("placed");
                     id
                 })
@@ -390,7 +390,7 @@ fn a_stopped_cell_ends_at_once() {
         while cpu_of(&mut host, &[cell]) == 0 {
             host.step();
         }
-        assert!(host.asleep(cell), "its cap holds it");
+        assert!(host.cap_holds(cell), "its cap holds it");
         match how {
             0 => {
                 assert_eq!(host.signal(cell, 15), Posted::Live);
