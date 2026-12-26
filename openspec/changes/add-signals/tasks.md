@@ -40,4 +40,4 @@ this change (task 4.1).
 
 - [x] 5.1 `signal.raise_us`, `signal.rtt_us` and `signal.alarm_late_us` in the `bench-cell` kernel and `xtask/src/bench.rs` (design D12); verify `cargo xtask bench` reports them on QEMU on both architectures, and `--icount-only` shows no gated count worse than the baseline before this change
 - [ ] 5.2 Baselines of the three metrics in `bench/baseline.json` (hotspot) from one run on main; verify `cargo xtask bench --env ci --check` with a run of main
-- [ ] 5.3 `docs/security.md` (hotspot): signals as notices, the authority rule, what `rt_sigreturn` loads, the bounds, the timing a signal carries between cells allowed to signal each other (design D13); verify the `docs` job (links) and review
+- [x] 5.3 `docs/security.md` (hotspot): signals as notices, the authority rule, what `rt_sigreturn` loads, the bounds, the timing a signal carries between cells allowed to signal each other (design D13); verify the `docs` job (links) and review (text delivered in #771; folded in by the coordinator's PR)
