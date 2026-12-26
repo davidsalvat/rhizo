@@ -557,10 +557,13 @@ contradicts its thread can end a call the thread did not make, in that
 cell only.
 
 A sender's number names a cell in the domain where it was sent. A cell
-that comes back in another domain, loaded from bytes or moved while it
-was suspended, keeps a sender's number only if it was its own or that of
-a member of the same bundle; any other becomes 0, as a sender of another
-domain is shown. A plain suspend and resume keeps all.
+that comes to another domain, loaded from bytes or moved there, live or
+suspended, has new numbers there, and an old one may be the number of
+another cell, its own child among them. So its own number in its signals
+becomes the one it has now, and so do those of the members of the bundle
+it is loaded from; any other becomes 0, as a sender of another domain is
+shown. The members of a bundle do not run before all have their numbers.
+A plain suspend and resume keeps all.
 
 A thread that waited on descriptors (`poll`, and `pause` on AArch64,
 which is a `ppoll`) and is woken makes its call again at its next turn,
