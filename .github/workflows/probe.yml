@@ -28,7 +28,15 @@ jobs:
               [ $k = kernel-old ] || git checkout -q FETCH_HEAD -- cli
             fi
             cargo xtask --arch x86_64 bench --workload control --json > out.json || true
-            grep -o '"control\.[^,]*' out.json | sort -u | sed "s/^/PROBE $k /"
-            ls bench-results.json target/bench-results.json 2>/dev/null
-            grep -h -o '"control\.[^,]*' bench-results.json target/bench-results.json 2>/dev/null | sort -u | sed "s/^/PROBE $k file /"
+            python3 - $k <<'E'
+          import json, sys
+          for line in open("out.json"):
+              try: v = json.loads(line)
+              except ValueError: continue
+              if v.get("kind") == "bench-results":
+                  for m in v["value"]["metrics"]:
+                      if "control" in m["name"]:
+                          print("PROBE", sys.argv[1], m["name"], m["vmm"], round(m["median"], 1), round(m["p90"], 1))
+                  print("PROBE", sys.argv[1], "skipped", v["value"]["skipped"])
+          E
           done
