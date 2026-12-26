@@ -32,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cut_unmapping_is_whole_for_other_threads),
     ktest_case!(cut_mappings_are_whole_for_other_threads),
     ktest_case!(a_cut_call_goes_on_without_its_code),
+    ktest_case!(a_cut_call_leaves_no_old_memory),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -668,6 +669,12 @@ fn cut_mappings_are_whole_for_other_threads() {
 /// `bound-long-calls`).
 fn a_cut_call_goes_on_without_its_code() {
     cut_calls_are_whole(&[b"over", b"code"], false);
+}
+
+/// What a cut call replaced is gone for its thread too, whichever CPU went on
+/// with it (spec `multi-core`, TLB coherence across CPUs).
+fn a_cut_call_leaves_no_old_memory() {
+    cut_calls_are_whole(&[b"stale"], false);
 }
 
 /// Runs `torn` with `args` while the host asks for it, until its calls were

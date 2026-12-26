@@ -12,6 +12,7 @@ const MPROTECT: u64 = 226;
 const MMAP: u64 = 222;
 const CLONE: u64 = 220;
 const BRK: u64 = 214;
+const GETRANDOM: u64 = 278;
 const BASE: u64 = rhizo_cell::MMAP_BASE;
 const ANON: u64 = MAP_ANONYMOUS | MAP_PRIVATE;
 const LARGE: u64 = LARGE_PAGE_SIZE;
@@ -242,6 +243,43 @@ fn a_loaded_count_skips_no_check() {
         let (result, cuts) = whole(&mut w, MPROTECT, &[BASE, end - BASE, 7]);
         assert_eq!((result, cuts), (-ENOMEM, 4));
         assert_eq!(state(&w, end), before);
+    }
+}
+
+/// A thread cut in a `getrandom` comes to a memory call instead, as another
+/// thread changed its code: the call does all it does for any other thread.
+#[test]
+fn progress_of_another_call_counts_for_nothing() {
+    for (from, len) in [(0, 1024), (100, 1000), (512, 512), (0, 1100)] {
+        for kind in 0..12 {
+            let made = |left: bool| {
+                let (mut w, end) = mapped(&[(0, 1100)]);
+                let how = rhizo_fs::OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                };
+                let fd = w.fs.open(None, b"/f", how, 2).unwrap();
+                w.fs.write(fd, &[1; 5000], None).unwrap();
+                w.pager
+                    .wx
+                    .add(BASE + 300 * FRAME_SIZE, BASE + 2 * LARGE)
+                    .unwrap();
+                w.services.wanted = true;
+                let random = [BASE, 4 * 16 * 1024, 0];
+                assert_eq!(call(&mut w, GETRANDOM, &random).1, Outcome::Yield);
+                assert_ne!(w.cell.threads.current().done, 0);
+                w.poke(BASE, &[0; 8]); // what `state` sees of it
+                if !left {
+                    w.cell.threads.current_mut().done = 0;
+                }
+                let (nr, args) = request(kind, from, len, fd.into(), w.cell.brk);
+                let result = whole(&mut w, nr, &args);
+                (result, state(&w, end + 2400 * FRAME_SIZE))
+            };
+            assert!(made(true) == made(false), "kind {kind}, {from} + {len}");
+        }
     }
 }
 

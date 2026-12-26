@@ -2098,7 +2098,10 @@ fn part_end(at: u64, end: u64) -> u64 {
 
 /// Makes the memory call `call` with arguments `a`, or goes on with it. While
 /// it is cut, the other threads of the cell wait for its end (design D4 of
-/// `bound-long-calls`).
+/// `bound-long-calls`). Only then has it progress: what a thread cut in a
+/// `getrandom` has, whose code another changed, is none of this call's. A
+/// `getrandom` never meets that of a memory call, which the kernel itself
+/// goes on with ([`Abi::go_on`]).
 fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'c, F, M, T, A, S>,
@@ -2106,10 +2109,11 @@ fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
     a: [u64; 6],
     call: impl FnOnce(&mut Cell, &mut Context<'c, F, M, T, A, S>, [u64; 6], Option<u64>) -> Turn,
 ) -> Outcome {
-    let before = parts_done(cell);
-    cell.threads.open = 0;
+    let open = core::mem::take(&mut cell.threads.open);
+    let left = parts_done(cell);
+    let before = left.filter(|_| open == cell.threads.current().tid);
     match call(cell, cx, a, before) {
-        Turn::Done(result) => end_call(cell, result, before.is_some()),
+        Turn::Done(result) => end_call(cell, result, left.is_some()),
         Turn::Cut(parts) => {
             cell.threads.open = cell.threads.current().tid;
             cut(cell, arch, parts)
@@ -2238,16 +2242,17 @@ fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F
     if before.is_none() {
         can_unmap(cx, addr, end - addr)?;
     }
-    let mut at = part_start(addr, before.unwrap_or(0));
+    let from = part_start(addr, before.unwrap_or(0));
+    let mut at = from;
     while at < end {
         at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
         if at < end && cx.services.wanted(cell) {
             // Now: a copy of the cell brings in every page left there.
-            cx.pager.discard(addr, at - addr);
+            cx.pager.discard(from, at - from);
             return Ok(Some(parts_from(addr, at)));
         }
     }
-    cx.pager.discard(addr, end - addr);
+    cx.pager.discard(from, end.saturating_sub(from));
     Ok(None)
 }
 
