@@ -175,8 +175,15 @@ where it wants to map. The suspend unmaps the part first. Nobody was told
 its address, and its pages are zero, so nothing is lost. That costs almost
 nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
 pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
-known (#628). A copy of a running cell needs none of this: it keeps the
-progress.
+known (#628).
+
+**Copies of a live cell, or of a template.** A memory call keeps its
+progress in a copy, which has the same tables: none of the above is needed.
+`getrandom` does not: each copy makes it again from its first byte, and the
+cell copied goes on. Kept, the bytes given before the copy would be the same
+in the cell and in all its copies, in a call that returns after it. A
+program that reseeds because it was copied would trust them, and those in a
+wipe-on-fork range would read as zero.
 
 An older kernel reads such a file rightly, as it holds nothing new.
 

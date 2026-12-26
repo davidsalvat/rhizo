@@ -21,6 +21,10 @@ write at a descriptor's own offset.
 - **WHEN** a `munmap` gives up its CPU half way and another thread asks to map memory in the part already unmapped
 - **THEN** that thread's call takes effect after the `munmap`, and its memory stays
 
+#### Scenario: A cell copied in the middle
+- **WHEN** a cell is copied, live or as a template, between two pieces of a `getrandom` of 16 MiB
+- **THEN** the call fills 16 MiB in the cell and in each copy, and no 16 KiB piece of one is in another
+
 #### Scenario: A cell saved in the middle
 - **WHEN** a cell is suspended, loaded and copied between two pieces of a long call
 - **THEN** the call ends with its whole result in each of them

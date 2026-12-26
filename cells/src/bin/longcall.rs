@@ -2,7 +2,8 @@
 //! `bound-long-calls`; `getrandom`: 32 MiB, `writev`: 1,024 entries). Makes
 //! it three times, each on memory or a file made in short calls, and prints
 //! `<kind> <first> <shortest>`, in nanoseconds.
-//! `under-a-slice` makes 100 shorter calls instead.
+//! `under-a-slice` makes 100 shorter calls instead; `copied` one, to be
+//! copied in the middle.
 #![no_std]
 #![no_main]
 
@@ -252,8 +253,27 @@ fn under_a_slice() {
     }
 }
 
+/// Prints where its buffer of 16 MiB is, fills it with one call, and prints
+/// the first word of each 16 KiB.
+fn copied() {
+    const PIECE: usize = 16 << 10;
+    let at = map(0, 2 * LEN, READ_WRITE, 0);
+    number(at as u64);
+    print(b"\n");
+    let (n, _) = timed(nr::GETRANDOM, [at, 2 * LEN, 0, 0, 0, 0]);
+    check(n == 2 * LEN, "all of it");
+    for i in (0..2 * LEN).step_by(PIECE) {
+        // SAFETY: an aligned word of the buffer, mapped above for good.
+        number(unsafe { ((at + i) as *const u64).read_volatile() });
+    }
+}
+
 fn main() -> i32 {
     let kind = arg(1).unwrap_or_default();
+    if kind == b"copied" {
+        copied();
+        return 0;
+    }
     if kind == b"under-a-slice" {
         under_a_slice();
         return 0;

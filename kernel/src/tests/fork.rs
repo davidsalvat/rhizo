@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::cell::cell_frames;
+use core::sync::atomic::Ordering;
 use rhizo_cell::quota::Meter;
 use rhizo_mm::LARGE_PAGE_SIZE;
 use rhizo_mm::cow::Frames;
@@ -22,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(wipeonfork_reads_zero_in_copies),
     ktest_case!(a_large_page_wiped_in_part_loses_nothing_else),
     ktest_case!(generation_changes_only_in_copies),
+    ktest_case!(copies_made_in_the_middle_of_getrandom_share_no_bytes),
     ktest_case!(copy_pid_differs),
     ktest_case!(loads_of_a_copied_template_see_new_generations),
     ktest_case!(tainted_template_not_published),
@@ -50,6 +52,69 @@ fn forked_cells_see_only_their_own_writes() {
         // A child continues from the fork point: same output from there on.
         assert_eq!(ended(&host, child), (Ending::Exit(0), "own ok\n".into()));
     }
+}
+
+/// Runs `longcall copied` to the middle of its one `getrandom` and has
+/// `copy` copy it there: the first bytes of its buffer are filled and the
+/// last are not, before and after.
+fn copied_in_getrandom<R>(host: &mut Host, copy: impl Fn(&mut Host, u32) -> R) -> (u32, R) {
+    const LEN: u64 = 16 << 20;
+    host.look_every(Some(1_000_000));
+    let id = spawn(host, "longcall", &[b"copied"]);
+    let mut words = None;
+    let mut copies = None;
+    host.run(|h| {
+        if words.is_none()
+            && let Some(line) = h.output(id).and_then(|o| o.strip_suffix(b"\n"))
+        {
+            let line = core::str::from_utf8(line).expect("a number");
+            let at: u64 = line.trim().parse().expect("its buffer");
+            words = Some([at, at + LEN - 8].map(|w| h.watch(id, w, 1).expect("its own page")));
+        }
+        let middle = || {
+            let filled = |w: &crate::cell::Watched| w.word(0).load(Ordering::Relaxed) != 0;
+            words.as_ref().map(|[a, b]| (filled(a), filled(b))) == Some((true, false))
+        };
+        if middle() {
+            copies = Some(copy(h, id));
+            assert!(middle(), "copied after the call");
+        }
+        assert!(h.finished(id).is_none(), "never seen in the middle");
+        copies.is_some()
+    });
+    (id, copies.expect("copied"))
+}
+
+/// A cell copied while its `getrandom` is cut between two pieces, live and
+/// through a template: neither it nor any copy is given a piece another has
+/// (spec `scheduling`, "A cell copied in the middle").
+fn copies_made_in_the_middle_of_getrandom_share_no_bytes() {
+    let mut pieces = alloc::collections::BTreeSet::new();
+    let mut all_new = |host: &mut Host, ids: &[u32]| {
+        host.run(|_| false);
+        for &id in ids {
+            let (ending, output) = ended(host, id);
+            assert_eq!(ending, Ending::Exit(0), "{output}");
+            let line = output.lines().last().expect("its words");
+            let words = line.split_ascii_whitespace();
+            let (mut n, mut seen) = (0, 0);
+            for word in words {
+                n += 1;
+                seen += u32::from(!pieces.insert(word.parse::<u64>().expect("a word")));
+            }
+            assert_eq!((n, seen), (1024, 0), "pieces of cell {id}, seen before");
+        }
+    };
+    let mut host = Host::new();
+    let (parent, copies) = copied_in_getrandom(&mut host, |h, id| h.fork(id, 2).expect("fork"));
+    all_new(&mut host, &[parent, copies[0], copies[1]]);
+    let mut host = Host::new();
+    let (template, ()) = copied_in_getrandom(&mut host, |h, id| assert!(h.freeze(id)));
+    let copies = [(); 2].map(|()| {
+        let copy = host.spawn_from_template(template, true, false);
+        copy.expect("from the template")
+    });
+    all_new(&mut host, &copies);
 }
 
 fn children_outlive_their_parent_and_frames_return() {
