@@ -2072,9 +2072,6 @@ fn protect_none<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<
 /// `gone`, [`protect_none`]. Gives up the CPU between two parts of 2 MiB
 /// when it is wanted; the other threads of the cell wait for its end
 /// (designs D3 and D4 of `bound-long-calls`).
-// Out of line: inlined into `handle`, it costs every other system call
-// a few instructions on AArch64.
-#[inline(never)]
 fn unmap_in_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
