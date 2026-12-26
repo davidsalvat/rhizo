@@ -229,7 +229,7 @@ So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
   requests on their way still keeps cells waiting, as before this change.)
 
 A slice is not cut short for this, so bytes may wait for one slice more than
-they have to. A cell with CPUs of its own (`--cpus`) is not concerned: the
+they have to: in practice moving takes about a ninth. A cell with CPUs of its own (`--cpus`) is not concerned: the
 boot CPU is never in a set, and the others never move bytes.
 
 The time of a pass is charged to nobody yet: a cell makes the kernel work

@@ -217,12 +217,21 @@ fn a_domain_leaves_identifiers_to_the_others() {
     // From 48 to 63 left, three for each: one more for `a`, one for `b`.
     crate::cell::set_next_id(HALF - 60);
     assert_eq!(leave(&mut host, last, a), Ok(()));
-    records(REFUSED);
     let refused = Err(TreeError::Budget);
-    for _ in 0..3 {
-        assert_eq!(leave(&mut host, other, a), refused);
-    }
-    assert_eq!(records(REFUSED), [a], "recorded, and folded");
+    // Those of one second fold, and their count comes out as one more record
+    // once it is over: again until all are made and read within one second.
+    let second = || crate::cell::now_ns() / 1_000_000_000;
+    let told = (0..100).find_map(|_| {
+        crate::audit::forget();
+        let start = second();
+        for _ in 0..3 {
+            assert_eq!(leave(&mut host, other, a), refused);
+        }
+        let told = records(REFUSED);
+        (second() == start).then_some(told)
+    });
+    let told = told.expect("three refusals within a second");
+    assert_eq!(told, [a], "recorded, and folded");
     assert_eq!(leave(&mut host, below[1], promoted), refused, "promoted");
     assert_eq!(
         host.reparent(other, group, Actor::Cell(a)),
