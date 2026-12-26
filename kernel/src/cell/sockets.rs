@@ -124,12 +124,17 @@ pub(super) fn lock_freed(cell: u32) {
     WOKEN.store(true, Ordering::Release);
 }
 
-/// Takes them out, if there are any.
-#[inline]
-pub(super) fn take_freed() -> Option<BTreeSet<u32>> {
+/// Whether there may be any.
+#[inline(always)]
+pub(super) fn any_freed() -> bool {
+    ANY_FREED.load(Ordering::Acquire)
+}
+
+/// Takes them out.
+pub(super) fn take_freed() -> BTreeSet<u32> {
     // Unset first: one that comes meanwhile is taken now or next time.
-    (ANY_FREED.load(Ordering::Acquire) && ANY_FREED.swap(false, Ordering::AcqRel))
-        .then(|| FREED.with(core::mem::take))
+    ANY_FREED.swap(false, Ordering::AcqRel);
+    FREED.with(core::mem::take)
 }
 
 /// The sockets as a system call reaches them (design D1 of
