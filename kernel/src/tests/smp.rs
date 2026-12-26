@@ -507,11 +507,11 @@ fn host_operations_leave_other_cells_running() {
     assert_eq!(host.live(), 0);
 }
 
-/// The host forks short cells over and over while other CPUs run them to
-/// their end, so some end while the host waits for them: it then finds
-/// their record, and every cell exits as if nobody had asked (spec
-/// `multi-core`, cells stopped before host operations). Needs a second CPU
-/// to run them.
+/// The host asks for a cell over and over while another CPU runs it to its
+/// end. Giving back the cell's 4 MiB takes that CPU a while, so the host is
+/// often waiting for the cell by then: it finds the record, and the cell
+/// ended as if nobody had asked (spec `multi-core`, cells stopped before
+/// host operations). Needs a second CPU to run the cell.
 fn a_cell_that_ends_as_the_host_waits_for_it() {
     if crate::smp::count() < 2 {
         return;
@@ -523,17 +523,18 @@ fn a_cell_that_ends_as_the_host_waits_for_it() {
         if !core::mem::replace(&mut started, true) {
             return false;
         }
-        for round in 0..200 {
-            let id = spawn(h, "spin", &[b"0"]);
-            while let Some(children) = h.fork(id, 1) {
-                assert!(h.kill(children[0]));
-                // For a CPU to take the cell.
-                let next = crate::cell::now_ns() + 10_000;
-                while crate::cell::now_ns() < next {
+        for round in 0..20 {
+            let id = spawn(h, "hog", &[]);
+            assert!(h.set_quota(id, quota(4)));
+            while h.charged_frames(id).is_some() {
+                // For a CPU to take the cell again.
+                let next = now_ns() + 10_000;
+                while now_ns() < next {
                     core::hint::spin_loop();
                 }
             }
-            assert_eq!(ended(h, id).0, Ending::Exit(0), "round {round}");
+            let end = (Ending::Exit(0), expected_output("hog").into());
+            assert_eq!(ended(h, id), end, "round {round}");
         }
         true
     });
