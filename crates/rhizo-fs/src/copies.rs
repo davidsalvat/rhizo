@@ -40,8 +40,10 @@ pub struct Copies {
     /// Bytes of inherited names to count against the cell's memory: those
     /// of the directories it changes, or what is left of all of them.
     pub names: u64,
-    /// How many of `bytes` are the longer block list of a file that is the
-    /// cell's own, which it needs for what its memory may hold.
+    /// How many of `bytes` the room a memory limit leaves may pay for: the
+    /// longer block list of a file that is the cell's own, which it needs
+    /// for what its memory may hold, and what copies of directories take
+    /// beyond their names, 1.1 KB each at most.
     pub list: u64,
 }
 
@@ -386,6 +388,9 @@ impl Tables {
             };
             if Arc::strong_count(held) > 1 {
                 c.bytes += bytes;
+                if let Node::Dir { .. } = held.node {
+                    c.list += bytes.saturating_sub(names);
+                }
             }
             c.names += names;
         }

@@ -204,6 +204,52 @@ fn takes(f: impl FnOnce()) -> (i64, i64) {
     (HELD.get().1 - start, HELD.get().0 - start)
 }
 
+/// What a change to an inherited directory asks for covers what the change
+/// takes, from an empty directory up, whatever its names. And a cell with a
+/// memory limit asks the machine for none of it: its names count for it, and
+/// what a few names do not pay for, less than 1.1 KB, the room its limit
+/// leaves does.
+#[test]
+fn a_small_directorys_copy_is_paid_by_the_cell() {
+    const MARGIN: u64 = 1100;
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut Fs) -> Result<()>);
+    for len in [1, 20, 200] {
+        let name = |i: usize| format!("/d/{i:x<len$}").into_bytes();
+        for made in (0..=40).chain([100, 1000]) {
+            for left in [made, made / 2, 1.min(made)] {
+                let mut source = Fs::new();
+                source.mkdir(None, b"/d").unwrap();
+                for i in 0..made {
+                    source.put_file(&name(i), b"").unwrap();
+                }
+                for i in left..made {
+                    source.unlink(None, &name(i), false).unwrap();
+                }
+                let changes: [Change<'_>; 3] = [
+                    ("create", &|fs| fs.write_file(&name(made), b"")),
+                    ("mkdir", &|fs| fs.mkdir(None, &name(made))),
+                    ("unlink", &|fs| fs.unlink(None, &name(0), false)),
+                ];
+                for (what, change) in &changes[..if left > 0 { 3 } else { 2 }] {
+                    let mut copy = source.clone();
+                    copy.own();
+                    let before = copy.charged();
+                    let what = format!("{what}, {left} of {made} names of {len}");
+                    assert_eq!(change(&mut copy), Err(Error::NoMemory), "{what}");
+                    let asked = copy.copies();
+                    assert_eq!(asked.bytes.saturating_sub(asked.names + asked.list), 0);
+                    assert!(asked.list <= MARGIN, "{what}: {asked:?}");
+                    copy.grant();
+                    let (took, _) = takes(|| change(&mut copy).unwrap());
+                    let new = copy.charged().saturating_sub(before);
+                    let paid = (asked.bytes + new) as i64;
+                    assert!(took <= paid, "{what}: {took} of {paid}");
+                }
+            }
+        }
+    }
+}
+
 /// Copies of a cell with a volume of its own share its tree as they share
 /// the cell's tables: reading it copies nothing, a change says what it
 /// copies before it takes it, and neither a close nor the end of a copy

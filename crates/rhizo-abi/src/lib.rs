@@ -784,11 +784,14 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// Counts `counted` against the cell's memory and holds the memory of a
     /// copy of `bytes`, until `release`. What a cell with a memory limit
     /// counts is set aside for it already, and so is the room its limit
-    /// leaves, which a longer block `list` of its own file may take: only
-    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    /// leaves, which `list` of them may take: only the rest is asked of the
+    /// kernel (design D2 of `bound-file-copies`).
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
-            Some(left) => ((counted + list.min(left)).min(bytes), 0),
+            Some(left) => (
+                (counted + list.min(left.saturating_sub(counted))).min(bytes),
+                0,
+            ),
             None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
