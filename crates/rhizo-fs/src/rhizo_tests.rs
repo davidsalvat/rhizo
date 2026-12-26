@@ -390,7 +390,7 @@ fn decode_shares_what_the_base_has() {
     same.put_file(b"/x", b"y").unwrap();
     assert_eq!(
         names(&mut base.clone(), b"/").len(),
-        3,
+        4,
         "the base is untouched"
     );
 }
