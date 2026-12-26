@@ -557,21 +557,32 @@ contradicts its thread can end a call the thread did not make, in that
 cell only.
 
 A sender's number names a cell in the domain where it was sent. A cell
-that comes back in another domain, loaded from bytes or moved while it
-was suspended, keeps a sender's number only if it was its own or that of
-a member of the same bundle; any other becomes 0, as a sender of another
-domain is shown. A plain suspend and resume keeps all.
+that comes to another domain, loaded from bytes or moved there, live or
+suspended, has new numbers there, and an old one may be the number of
+another cell, its own child among them. So its own number in its signals
+becomes the one it has now, and so do those of the members of the bundle
+it is loaded from; any other becomes 0, as a sender of another domain is
+shown. The members of a bundle do not run before all have their numbers.
+A plain suspend and resume keeps all.
 
-A restored cell's threads that waited on descriptors (`poll`, and
-`pause` on AArch64, which is a `ppoll`) make their calls again. A signal
-that comes before a thread does, such as an alarm due during the
-suspension, must still end the call: otherwise its handler runs first,
-the call is then made and waits for a signal that has already come. So
-the thread's entry says its call is still to be made (`Blocking::Again`,
-a kind of blocking call in the section), and a handler it enters before
-its next turn ends that call with `EINTR` past it, or leaves it to be
+A thread that waited on descriptors (`poll`, and `pause` on AArch64,
+which is a `ppoll`) and is woken makes its call again at its next turn,
+whether what woke it satisfies the call or not. So do the threads of a
+restored cell and of a copy. A signal that comes before the thread does,
+such as an alarm due during the suspension, must still end the call:
+otherwise its handler runs first, the call is then made and waits for a
+signal that has already come. The thread's wait says so by itself
+(`Wait::Again`, change `bound-long-calls`): a handler it enters before it
+makes the call ends that call with `EINTR` past it, or leaves it to be
 made again where `SA_RESTART` says so, as if the thread still waited.
-The copies of a cell get the same mark.
+Marking the threads in the signal state instead cost each wake-up about
+425 instructions (#589).
+A thread the disk answered is told apart (`Wait::Answered`): no signal
+ends its call. Entering the kernel ends the state, which a cell of one
+thread without signal state does not note; installing a handler does. In
+a snapshot, such a thread of a cell with signal state waits on
+descriptors. Files written before may say in the thread's entry that a
+call is to be made again (kind 4): nothing reads it any more.
 
 What copies keep:
 
@@ -1023,10 +1034,6 @@ Phase 4 (task 4.1):
   `Host::template_snapshot` drop the undelivered signals of the copy
   (`Signals::keep_for_copy`); until then a copy ran its source's. A
   copy's record is now counted in its memory, as a restored one is.
-- `Signals::calls_again` marks the waiting threads, at a restore and in
-  `child_of`. `signal_state_across_suspend` found the need: a cell
-  suspended in `pause` past its alarm waited for ever once resumed. A
-  live cell keeps a narrow form of the race: a thread a socket change
-  woke, whose signal comes before its turn, makes its call again after
-  the handler instead of returning `EINTR` (not changed here: the mark
-  would cost every wake-up of a cell with signals).
+- `signal_state_across_suspend` found that a cell suspended in `pause`
+  past its alarm waited for ever once resumed. The same race in a live
+  cell was #589, and one state of the thread serves both (D11).

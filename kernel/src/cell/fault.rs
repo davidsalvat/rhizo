@@ -40,6 +40,15 @@ impl Tlb for CellTlb<'_> {
         }
         self.shrank = true;
     }
+
+    /// The parts of a group: the other CPUs held once.
+    fn flush_some(&mut self, virt: u64, parts: u8) {
+        if let Some((gang, cpu)) = self.gang {
+            gang.hold_others(cpu);
+        }
+        CpuTlb.flush_some(virt, parts);
+        self.shrank = true;
+    }
 }
 
 /// The pager of system calls: a lazily resumed cell's pending pages, and
@@ -207,6 +216,23 @@ impl Frames for CopyFrames<'_> {
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
         self.copy(PageSize::Large)
+    }
+
+    /// A part of a group (design D4 of `cow-groups`): counted as a copy
+    /// is, but only above the low mark, and never one the meter's limit
+    /// would refuse a copy of; nothing dropped, nothing waited for.
+    #[inline(always)]
+    fn alloc_spare(&mut self, _of: u64) -> Option<u64> {
+        if self.meter.is_full() {
+            return None;
+        }
+        let copied = match self.meter.limit() < Quota::NONE.frames() {
+            true => 0,
+            false => self.meter.copied() + 1,
+        };
+        let phys = memory::alloc_spare(copied)?;
+        self.meter.set_copied(copied);
+        Some(phys)
     }
 
     /// A 4 KiB frame given back here is a table ([`alloc_table`]), which
@@ -423,6 +449,85 @@ pub(super) fn writes_own_code(pt: &PageTable<Format>, pc: u64, addr: u64) -> boo
 
 #[cfg(feature = "ktest")]
 use rhizo_cell::MMAP_BASE;
+
+/// Design D4 of `cow-groups`: a forked 2 MiB page's second write in its
+/// split table copies the shared parts of its group while memory is above
+/// the low mark, and only the part written below it or with the cell at
+/// its limit; each write resolves, and the parts left shared read the
+/// template's bytes.
+#[cfg(feature = "ktest")]
+pub fn groups_stop_at_the_low_mark() {
+    use rhizo_hal::PhysicalMemory;
+    let write = |pt: &PageTable<Format>, meter: &Meter, at: u64| {
+        assert!(
+            resolve_write(pt, &mut CellTlb::new(None), meter, at),
+            "{at:#x}"
+        );
+    };
+    let template = Meter::new(0, Quota::NONE.frames());
+    for case in ["room", "low", "limit"] {
+        let pt = {
+            let frames = &mut cell_frames(&template);
+            let pt =
+                PageTable::<Format>::new(&mut DirectMap, &mut || frames.alloc()).expect("a root");
+            let page = frames.alloc_large().expect("a 2 MiB page");
+            for i in 0..LARGE_PAGE_SIZE / FRAME_SIZE {
+                DirectMap.write_u64(page + i * FRAME_SIZE, i + 1);
+            }
+            let flags = PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::WRITABLE;
+            pt.map(
+                &mut DirectMap,
+                &mut || frames.alloc(),
+                MMAP_BASE,
+                page,
+                PageSize::Large,
+                flags,
+            )
+            .expect("mapped");
+            pt
+        };
+        let meter = Meter::new(0, Quota::NONE.frames());
+        let child = pt
+            .fork_lower_half(&mut DirectMap, &mut cell_frames(&meter))
+            .expect("forked");
+        write(&child, &meter, MMAP_BASE);
+        if case == "limit" {
+            meter.set_limit(meter.used());
+        }
+        let mut held = u64::MAX;
+        while case == "low" && !memory::low() {
+            let frame = memory::alloc_for_cell(1).expect("a frame");
+            DirectMap.write_u64(frame, held);
+            held = frame;
+        }
+        let before = memory::free_bytes();
+        write(&child, &meter, MMAP_BASE + FRAME_SIZE);
+        let taken = (before - memory::free_bytes()) / FRAME_SIZE;
+        let group = rhizo_mm::cow::GROUP;
+        assert_eq!(taken, if case == "room" { group - 1 } else { 1 }, "{case}");
+        while held != u64::MAX {
+            let next = DirectMap.read_u64(held);
+            memory::with_frames(|f| f.free_contiguous(held, 1));
+            held = next;
+        }
+        memory::low(); // clears the mark
+        for i in 2..group {
+            let t = child
+                .translate(&DirectMap, MMAP_BASE + i * FRAME_SIZE)
+                .expect("mapped");
+            assert_eq!(t.flags.is_writable(), case == "room", "{case}: part {i}");
+            assert_eq!(
+                DirectMap.read_u64(t.phys & !0xfff),
+                i + 1,
+                "{case}: part {i}"
+            );
+        }
+        meter.set_limit(Quota::NONE.frames());
+        child.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
+        pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&template));
+        assert_eq!((meter.used(), template.used()), (0, 0), "{case}");
+    }
+}
 
 /// Frames a hierarchy holds, as its meter should count them: its tables,
 /// root included, and its pages, 512 for a 2 MiB one.

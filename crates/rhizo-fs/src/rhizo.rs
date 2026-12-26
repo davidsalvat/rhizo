@@ -169,10 +169,7 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return None;
         };
-        entries
-            .iter()
-            .find(|&(_, &i)| i == ino)
-            .map(|(n, _)| n.as_slice())
+        entries.iter().find(|&(_, &i)| i == ino).map(|(n, _)| &**n)
     }
 
     /// Removes entry `name` of kept directory `dir` and hands what it held
@@ -197,7 +194,7 @@ impl Tables {
                 self.kept_sockets -= 1;
                 self.released.push(h);
             }
-            Kept::Grant(g) => self.dropped.push((g, name)),
+            Kept::Grant(g) => self.dropped.push((g, name.to_vec())),
             Kept::Inbox | Kept::Generation => {}
         }
         let empty =
@@ -224,7 +221,7 @@ impl Tables {
 
     /// Names `ino` `name` in directory `dir` again.
     #[cold]
-    fn put_back(&mut self, dir: Ino, name: Vec<u8>, ino: Ino) {
+    fn put_back(&mut self, dir: Ino, name: Arc<[u8]>, ino: Ino) {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
             entries.insert(name, ino);
         }
@@ -377,7 +374,7 @@ impl Tables {
         self.may_change(&self.rhizo_dirs(rhizo))?;
         for sub in [&b"chan"[..], b"cell", b"accel"] {
             let names: Vec<Vec<u8>> = match self.step(rhizo, sub).map(|d| &self.inode(d).node) {
-                Ok(Node::Dir { entries, .. }) => entries.keys().cloned().collect(),
+                Ok(Node::Dir { entries, .. }) => entries.keys().map(|n| n.to_vec()).collect(),
                 _ => continue,
             };
             for n in &names {

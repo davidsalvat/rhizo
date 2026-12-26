@@ -129,8 +129,7 @@ fn both(c: &Cell, now: u64) -> [Snapshot; 2] {
 pub(crate) fn resumed(snap: &Snapshot, now: u64) -> Cell {
     let mut cell = snap.cell(5, 0, now);
     if snap.has_signals() {
-        let state = snap.signal_state(now).expect("memory");
-        assert_eq!(state.marks, 0, "no call is made again");
+        let state = snap.signal_state(now);
         (cell.signals, cell.threads.alarm) = (Some(state.signals), state.alarm);
     }
     cell
@@ -446,7 +445,6 @@ fn any_signals() -> impl Strategy<Value = Box<Signals>> {
                     0 => Blocking::None,
                     1 => Blocking::Sleep { remaining: mask },
                     2 => Blocking::Suspend,
-                    3 => Blocking::Again,
                     _ => Blocking::TimedWait {
                         set: mask & !UNBLOCKABLE,
                         info: mask,
