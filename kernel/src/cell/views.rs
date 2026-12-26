@@ -50,6 +50,10 @@ impl Lock for Spin {
         let tree = self.0.with(Tree::copy);
         Some(Box::new(Spin(Global::new(tree))))
     }
+
+    fn freed(&self, cell: u32) {
+        lock_freed(cell);
+    }
 }
 
 fn spin(tree: Tables) -> Box<dyn Lock> {
@@ -176,6 +180,16 @@ fn tables_held(fs: &Fs, held: bool) -> Result<(), u64> {
         bytes if bytes > 0 && !held => Err(bytes),
         _ => Ok(()),
     }
+}
+
+/// Runs `op`, which takes locks of `live` in volumes away with their views,
+/// on its files: its memory no longer counts them.
+pub(super) fn without_locks<R>(live: &mut Live, op: impl FnOnce(&mut Fs) -> R) -> R {
+    let before = live.fs.volume_locks_charged();
+    let done = op(&mut live.fs);
+    let after = live.fs.volume_locks_charged();
+    live.frames.credit(before - after);
+    done
 }
 
 impl Host {
@@ -381,14 +395,15 @@ impl Host {
     /// `holder`. While the memory for the tables it copies is not there
     /// (`false`), `op` changes nothing and says how much that is: kept images
     /// are dropped if that is what it takes, and without it `holder` is to
-    /// end, its files as they were. `None` then, and if it is neither.
+    /// end, its files as they were, and its file locks go with them. `None`
+    /// then, and if it is neither.
     fn take_view<R>(
         &mut self,
         holder: u32,
         mut op: impl FnMut(&mut Fs, bool) -> Result<R, u64>,
     ) -> Option<R> {
         let mut on_files = |host: &mut Self, held| {
-            if let Some(done) = host.with_live(holder, |l| op(&mut l.fs, held)) {
+            if let Some(done) = host.with_live(holder, |l| without_locks(l, |fs| op(fs, held))) {
                 return Some(done);
             }
             let template = host.templates.iter_mut().find(|t| t.0.id == holder)?;
@@ -446,13 +461,18 @@ impl Host {
         volume: &Volume,
         last: &mut Option<(Fs, Fs)>,
     ) -> Option<rhizo_fs::Parked> {
-        self.take_view(holder, |fs, held| {
+        let open = self.take_view(holder, |fs, held| {
             if fs.keep_shared(last) {
                 return Ok(None);
             }
             tables_held(fs, held)?;
             Ok(fs.keep_own(volume, last).ok())
-        })?
+        })?;
+        // What waits for a file lock there looks for it in its own.
+        if self.with_live(holder, |l| l.cell.threads.wake_io()) == Some(true) {
+            self.rouse(holder);
+        }
+        open
     }
 
     /// Live cell or template `holder` loses its mount of `volume`; calls of its threads
@@ -462,7 +482,11 @@ impl Host {
             tables_held(fs, held)?;
             Ok(fs.unmount_live(volume).is_ok())
         });
-        let woken = gone.and_then(|gone| self.with_live(holder, |l| gone && l.disk_answered()));
+        let woken = gone.and_then(|gone| {
+            self.with_live(holder, |l| {
+                gone && l.cell.threads.wake_io() | l.disk_answered()
+            })
+        });
         if woken.is_none() {
             // It ended, is to end, is suspended, or is a template.
             volumes::take_answered(holder);

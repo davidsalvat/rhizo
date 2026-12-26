@@ -13,6 +13,7 @@ mod devices;
 mod exec;
 mod execve;
 mod files;
+mod locks;
 mod packets;
 mod pages;
 mod poll;
@@ -163,6 +164,7 @@ enum Sys {
     Dup2,
     Dup3,
     Fcntl,
+    Flock,
     Faccessat,
     Faccessat2,
     Access,
@@ -316,6 +318,7 @@ impl Arch {
             (Arch::Aarch64, 221) | (Arch::X86_64, 59) => Execve,
             (Arch::Aarch64, 281) | (Arch::X86_64, 322) => Execveat,
             (Arch::Aarch64, 25) | (Arch::X86_64, 72) => Fcntl,
+            (Arch::Aarch64, 32) | (Arch::X86_64, 73) => Flock,
             (Arch::Aarch64, 48) | (Arch::X86_64, 269) => Faccessat,
             (Arch::Aarch64, 439) | (Arch::X86_64, 439) => Faccessat2,
             (Arch::X86_64, 21) => Access,
@@ -448,8 +451,10 @@ impl Sys {
         match self {
             Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
             | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64
-            | Fstat | Lseek | Ftruncate | Fsync | Fchmod | Fadvise64 | Openat | Mkdirat
-            | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat => named(0),
+            | Fstat | Lseek | Ftruncate | Fsync | Fcntl | Flock | Fchmod | Fadvise64 | Openat
+            | Mkdirat | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat => {
+                named(0)
+            }
             Renameat | Renameat2 => named(0) || named(2),
             Mmap => named(4) && a[3] & MAP_ANONYMOUS == 0,
             _ => false,
@@ -1230,6 +1235,7 @@ impl Abi {
                 | Sys::Dup2
                 | Sys::Dup3
                 | Sys::Fcntl
+                | Sys::Flock
                 | Sys::Ioctl
                 | Sys::Pipe2
                 | Sys::Pipe
@@ -1540,7 +1546,8 @@ impl Abi {
                 }
                 files::dup3(cx, a[0], a[1], a[2])
             }
-            Some(Sys::Fcntl) => files::fcntl(cx, a[0], a[1], a[2]),
+            Some(Sys::Fcntl) => files::fcntl(cx, (cell.pid, cell.id), a[0], a[1], a[2]),
+            Some(Sys::Flock) => locks::flock(cx, cell.id, a[0], a[1]),
             Some(Sys::Faccessat) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Faccessat2) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Access) => files::faccessat(cx, AT_FDCWD, a[0], a[1]),

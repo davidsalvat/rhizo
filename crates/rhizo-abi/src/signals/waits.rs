@@ -317,6 +317,8 @@ fn restarts(arch: Arch, nr: u64) -> bool {
                 | Sendmsg
                 | Accept
                 | Accept4
+                | Flock
+                | Fcntl
         )
     )
 }

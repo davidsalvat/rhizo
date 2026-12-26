@@ -21,6 +21,7 @@ mod codec;
 mod copies;
 mod dev;
 mod io;
+mod locks;
 mod program;
 mod rhizo;
 pub mod store;
@@ -39,6 +40,7 @@ pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
+pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
@@ -111,6 +113,8 @@ pub enum Error {
     /// It would copy what other cells share, and was not given the memory
     /// ([`Tables::copies`]): it changed nothing.
     NoMemory,
+    /// The cell holds [`LOCKS_MAX`] locks, or locks are not for this file.
+    NoLocks,
     /// Past the largest file size.
     TooBig,
     /// It would wait (`EAGAIN`).
@@ -148,6 +152,7 @@ impl Error {
             Error::NoDevice => 6,
             Error::Again | Error::Wait => 11,
             Error::NoMemory => 12,
+            Error::NoLocks => 37,
             Error::Pipe => 32,
             Error::NotSocket => 88,
             Error::Refused => 111,
@@ -489,6 +494,9 @@ struct Opened {
     free_fds: Vec<Fd>,
     free_descs: Vec<u32>,
     on: Vec<u32>,
+    /// On disk, the file locks there; a view in memory has them in its
+    /// [`Tree`].
+    locks: locks::Locks,
 }
 
 /// A slot of `free`, or the one after the last of `len`.
@@ -563,6 +571,8 @@ pub struct Tables {
     places: Vec<(u32, Box<[u8]>)>,
     /// Bytes they take: [`PLACE_COST`] and the name each.
     place_bytes: u64,
+    /// Ranges of its files locked (module `locks`).
+    locks: Vec<locks::Lock>,
     /// Counts changes to pipes, event counters and `epoll` instances
     /// ([`Tables::changes`]).
     changes: u64,
@@ -607,6 +617,7 @@ impl Tables {
             kept: 0,
             places: Vec::new(),
             place_bytes: 0,
+            locks: Vec::new(),
             names: 0,
             socket_descs: 0,
             pipes: 0,
@@ -828,7 +839,7 @@ impl Tables {
         let own = self.charged_apart();
         match self.views {
             None => own,
-            Some(_) => own + self.owned_volumes(Tables::charged),
+            Some(_) => own + self.owned_volumes(Tables::charged) + self.volume_locks_charged(),
         }
     }
 
@@ -839,6 +850,7 @@ impl Tables {
             + self.names
             + self.interests * INTEREST_COST
             + self.place_bytes
+            + self.locks_charged()
     }
 
     /// Descriptors open.
@@ -1208,8 +1220,12 @@ impl Tables {
             .as_mut()
             .expect("descriptions in use");
         desc.refs -= 1;
-        if desc.refs == 0 {
-            let target = desc.target;
+        let (last, target, flags) = (desc.refs == 0, desc.target, desc.flags);
+        let view = matches!(target, Target::View(_));
+        if !self.locks.is_empty() || flags & locks::FLOCK != 0 || view {
+            self.leave_locks(d, last);
+        }
+        if last {
             self.free_desc(d);
             match target {
                 Target::Inode(ino) => self.maybe_free(ino),
@@ -1246,7 +1262,7 @@ impl Tables {
 
     /// `fcntl(F_GETFL)`.
     pub fn status_flags(&self, fd: Fd) -> Result<u32> {
-        Ok(self.desc(fd)?.flags)
+        Ok(self.desc(fd)?.flags & !locks::FLOCK)
     }
 
     /// `fcntl(F_SETFL)`: only `O_APPEND` and `O_NONBLOCK` can change.
@@ -2260,6 +2276,10 @@ mod copies_tests;
 mod dev_tests;
 #[cfg(test)]
 mod io_tests;
+#[cfg(test)]
+mod locks_tests;
+#[cfg(test)]
+mod locks_volume_tests;
 #[cfg(test)]
 mod rhizo_tests;
 #[cfg(test)]
