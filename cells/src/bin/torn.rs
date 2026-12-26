@@ -206,12 +206,12 @@ fn main() -> i32 {
     let at = map(0, LEN + PART, 0, 0).next_multiple_of(PART);
     RANGE.store(at, Ordering::Relaxed);
     let stack = core::ptr::addr_of_mut!(OTHER) as usize + STACK;
+    if arg(1) == Some(b"stale") {
+        check(spawn_thread(spinner, 0, stack, 0, &TID) > 0, "clone");
+        return stale(at);
+    }
     if arg(1).is_some() {
         map(at, LEN, 3, 0x10);
-        if arg(1) == Some(b"stale") {
-            check(spawn_thread(spinner, 0, stack, 0, &TID) > 0, "clone");
-            return stale(at);
-        }
         check(spawn_thread(reader, 0, stack, 0, &TID) > 0, "clone");
         return over(at);
     }
