@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3, 4, 5]
+        run: [1]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -19,17 +19,15 @@ jobs:
           qemu: qemu-system-x86
           sources: "true"
       - run: lscpu | grep -E 'Model name|^CPU\(s\)'
-      - run: cargo xtask --arch x86_64 bench --workload control --vmm firecracker,cloud-hypervisor --runs 2
-      - if: always()
-        run: |
-          cargo xtask --arch x86_64 test --only control --vmm cloud-hypervisor
-          cargo xtask --arch x86_64 test --only control --vmm cloud-hypervisor
-      - if: always()
-        run: |
-          env | grep RHIZO; ls -l /dev/kvm /dev/vhost-vsock
+      - run: |
+          set +e
           cargo build -p rhizo-cli
           rhizo=$PWD/target/debug/rhizo
           $rhizo up
-          $rhizo run python --detach --publish 8080:8000 -- -m http.server 8000
-          for i in 1 2 3 4 5 6 7 8 9 10; do curl -sS -m 5 http://127.0.0.2:8080 -o page -w 'README %{http_code} %{size_download}\n' && break; sleep 1; done
-          head -5 page; $rhizo ps; $rhizo down
+          get() { for i in 1 2 3 4 5 6; do curl -sS -m 5 http://127.0.0.2:$1 -o page -w 'README %{http_code} %{size_download}\n' && break; sleep 1; done; head -5 page; }
+          t() { echo "PROBE-RUN $*"; timeout 20 $rhizo run python --publish "$@" 2>&1 | sed 's/^/PROBE-OUT /' & sleep 6; get ${1%%:*}; wait; }
+          t 8081:8000 -- -m http.server 8000
+          t 8082:8000 -- -m http.server 8000 --bind 127.0.0.1
+          t 8083:8000 -- -c 'from http.server import *; HTTPServer(("127.0.0.1", 8000), SimpleHTTPRequestHandler).serve_forever()'
+          t 8084:8000 -- -c 'from socketserver import *; TCPServer(("127.0.0.1", 8000), BaseRequestHandler).serve_forever()'
+          $rhizo ps; $rhizo down
