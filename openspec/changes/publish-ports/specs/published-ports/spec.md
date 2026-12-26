@@ -114,6 +114,21 @@ it has, the connections of a cell taking turns.
 - **WHEN** a cell sends without pause on 64 connections whose clients read, a second cell on one, and a third, watched, prints one line
 - **THEN** `rhizo ps` is answered, the line arrives, audit records arrive, and the second cell gets at least a third of the bytes the first gets
 
+### Requirement: Cells run while bytes move
+Moving cells' output and the bytes of their connections to the host SHALL
+take at most a sixth of the boot CPU's time while a cell is ready there,
+however short the cells' slices, and at most 2 ms and one piece at a time.
+While none is ready, bytes SHALL move without that limit. Requests from the
+host SHALL be answered between slices meanwhile.
+
+#### Scenario: A cell that sends without end
+- **WHEN** a cell sends on a connection without pause to a client that takes everything at once, and another cell computes
+- **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
+
+#### Scenario: No cell is ready
+- **WHEN** bytes moved, and every cell waits for something
+- **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
+
 ### Requirement: Ports across suspend and copies
 Suspending a cell SHALL keep its port taken and its open connections, and
 resuming it in place SHALL lose no byte of them; new connections SHALL be

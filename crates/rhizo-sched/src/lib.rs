@@ -6,7 +6,9 @@
 //! and how domains and cells share the CPUs by weight, within caps
 //! ([`fair`], design D23 of `add-cell-hierarchy`); and which CPUs each
 //! domain may run on ([`Sets`], design D17 there); and the cells that walks
-//! over a subtree stopped ([`Stopped`], design D3 of `tree-in-parts`).
+//! over a subtree stopped ([`Stopped`], design D3 of `tree-in-parts`); and
+//! how long cells run between two passes of their bytes to the host
+//! ([`Pace`], design D6 of `publish-ports`).
 //!
 //! The scheduler never reads a clock and never asks which CPU runs it:
 //! every operation that depends on time takes `now` in nanoseconds, and
@@ -24,11 +26,13 @@ use alloc::vec::Vec;
 pub mod fair;
 mod gangs;
 mod idle;
+mod pace;
 mod sets;
 mod stopped;
 pub use fair::{Fair, Share};
 pub use gangs::Gangs;
 pub use idle::IdleTimer;
+pub use pace::{PASS_NS, Pace};
 pub use sets::Sets;
 pub use stopped::Stopped;
 
@@ -872,6 +876,15 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Whether an entry `cpu` may take is queued.
+    pub fn is_wanted(&self, cpu: usize) -> bool {
+        let class = self.peers(cpu);
+        let queues = self.queues.iter().enumerate();
+        queues
+            .filter(|(c, _)| class & 1 << c != 0)
+            .any(|(_, q)| !q.is_empty())
     }
 
     /// Number of runnable entries, in every queue.

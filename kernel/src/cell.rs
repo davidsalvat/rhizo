@@ -63,6 +63,7 @@ mod inbound;
 mod live;
 mod modules;
 mod ops;
+mod pace;
 mod pages;
 mod park;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]

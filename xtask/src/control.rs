@@ -757,6 +757,13 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     }
     samples.extend(first_outputs(&mut vm)?);
     samples.extend(serial_probes(&mut vm)?);
+    let mut waits = Vec::new();
+    for _ in 0..WAIT_ROUNDS {
+        waits.extend(ports::longest_wait(&mut vm)?);
+    }
+    if !waits.is_empty() {
+        samples.push(("control.loud_port_wait_us", waits));
+    }
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
     if cpython {
         let [turn, channel, agent] = chat_turns(&mut vm, vmm, false)?;
@@ -801,6 +808,9 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     }
     Ok(metrics)
 }
+
+/// Seconds a cell computes beside a busy published port.
+const WAIT_ROUNDS: usize = 5;
 
 /// Cells started per boot and timed to their first output.
 const FIRST_OUTPUT_ROUNDS: usize = 20;

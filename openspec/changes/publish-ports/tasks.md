@@ -11,6 +11,7 @@ the-server` (#686) is merged: both change `serve.rs`.
 - [x] 1.3 `kernel/src/cell/inbound.rs` and `kernel/src/control/publish.rs` (D1, D5, D7, D8): `connect`, `bytes` both ways, windows, the cell's meter and mark, resets when the host's connection changes. Verify with in-kernel tests on both architectures: echo; suspend and resume with bytes on the way; fork; kill; a cell with no room; the 65th connection; a client that reads nothing; a parked cell woken; a late frame of a closed connection; a second `connect` under a number in use
 - [ ] 1.4 Room by cell (D6). Verify in the `control` step: one cell with 64 connections that send without pause beside a watched cell that prints one line: `list` is answered and the line arrives, within the bounds the step has for #670
 - [ ] 1.5 `cell.loopback_rtt_insns` and `cell.syscall_insns` unchanged on both architectures. Verify with CI's counts before and after, in the pull request
+- [ ] 1.6 Moving bytes takes at most a sixth of the boot CPU while cells want it (D6). Verify with a host test of the rule for slices of any length, and in-kernel tests on both architectures: a cell that sends without end beside one that computes; bytes that wait only while a cell is ready. Before and after on KVM in the pull request
 
 ## 2. The host
 
@@ -23,3 +24,4 @@ the-server` (#686) is merged: both change `serve.rs`.
 - [ ] 3.1 The metrics of D9, reported and not gated until there are ten runs. Verify with a `bench` run
 - [ ] 3.2 What an upload takes from another cell on one CPU (D6), in the pull request; the reader takes slices if it is more than an equal part
 - [ ] 3.3 README and `docs/security.md`: the port as a way out of the cell, the browser, what is left
+- [ ] 3.4 Charge the time of a pass to the cells whose bytes it moves (D6), after `show-cell-usage` settles what the kernel's time counts for. Verify with an in-kernel test: a cell with a CPU limit that sends without end gets less, one beside it that computes does not

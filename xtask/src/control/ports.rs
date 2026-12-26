@@ -45,7 +45,18 @@ struct Link<'a> {
     ended: BTreeSet<u32>,
 }
 
-impl Link<'_> {
+impl<'a> Link<'a> {
+    fn new(vm: &'a mut Vm) -> Self {
+        Self {
+            vm,
+            open: BTreeMap::new(),
+            reset: BTreeSet::new(),
+            replies: BTreeMap::new(),
+            output: BTreeMap::new(),
+            ended: BTreeSet::new(),
+        }
+    }
+
     /// Takes one frame, if one comes before `deadline`.
     fn step(&mut self, deadline: Instant) -> Result {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -335,6 +346,29 @@ impl Link<'_> {
     }
 }
 
+/// Beside a connection a cell sends on without pause, the longest a cell
+/// that computes for a second waited for the CPU, in microseconds; `None`
+/// over a serial line, which has no published ports.
+pub(super) fn longest_wait(vm: &mut Vm) -> Result<Option<f64>> {
+    if !vm.over_vsock() {
+        return Ok(None);
+    }
+    let mut link = Link::new(vm);
+    let loud = link.server("flood")?;
+    link.flooded(loud)?;
+    let (_, watch) = link.start(&["spin", "gap", "1000"])?;
+    link.until("the end of a cell that computes", |l| {
+        l.ended.contains(&watch)
+    })?;
+    let kill = link.vm.submit(&Request::Kill(loud))?;
+    link.reply(kill, "a reply to `kill`")?;
+    let said = link.output.remove(&watch).unwrap_or_default();
+    let said = String::from_utf8_lossy(&said);
+    let us = said.trim().parse();
+    us.map(Some)
+        .map_err(|e| format!("`spin gap` said {said:?}: {e}"))
+}
+
 /// Spec `published-ports`, "Equal parts by cell", with what the kernel does
 /// of "Connections never mix" and "Bounded connections": over the VM's
 /// vsock, since a serial line has no published ports, which the kernel says.
@@ -342,14 +376,7 @@ pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
     let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
     let over_vsock = vm.over_vsock();
-    let mut link = Link {
-        vm: &mut vm,
-        open: BTreeMap::new(),
-        reset: BTreeSet::new(),
-        replies: BTreeMap::new(),
-        output: BTreeMap::new(),
-        ended: BTreeSet::new(),
-    };
+    let mut link = Link::new(&mut vm);
     let said = if over_vsock {
         link.echoes()?;
         link.shares()?

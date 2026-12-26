@@ -9,7 +9,7 @@
 //! 0, its own.
 
 use super::{Body, Error, FRAMES, Outcome, Server, send};
-use crate::cell::{Host, Inbound, Refusal};
+use crate::cell::{Host, Inbound, Refusal, now_ns};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -97,14 +97,24 @@ impl Server {
 }
 
 /// Sends the host what the connections of `cell` have, in frames of at most
-/// `part` bytes together; returns how many they take.
-pub(super) fn send_part(inbound: &mut Inbound, host: &mut Host, cell: u32, part: usize) -> usize {
+/// `part` bytes together, one at least and no more after `end`; returns how
+/// many they take.
+pub(super) fn send_part(
+    inbound: &mut Inbound,
+    host: &mut Host,
+    cell: u32,
+    part: usize,
+    end: u64,
+) -> usize {
     let mut left = part;
     while left > FRAMES
         && let Some((number, piece)) = inbound.next(host, cell, left - FRAMES)
     {
         left -= FRAMES + piece.data.len();
         send(number, &Message::Bytes(piece));
+        if now_ns() >= end {
+            break;
+        }
     }
     part - left
 }
