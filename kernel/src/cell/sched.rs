@@ -70,10 +70,11 @@ static ENDED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NOT_COUNTED) }; MA
 
 const NOT_COUNTED: u64 = u64::MAX;
 
-/// Whether a quota ever counted a slice on this machine: until then, a slice
-/// nothing counts has no end to forget, and pays one test for it. Each CPU
-/// stores its own ends only, so it never misses the first.
-static COUNTS: AtomicBool = AtomicBool::new(false);
+/// The largest quota to look at as a slice ends: `u64::MAX`, of a cell
+/// without one, once a quota counted a slice on this machine. Until then a
+/// slice nothing counts has no end to forget, and pays nothing for it. Each
+/// CPU stores its own ends only, so it never misses the first.
+pub(super) static QUOTAS: AtomicU64 = AtomicU64::new(u64::MAX - 1);
 
 /// Cells share by weight: every slice is counted.
 pub(super) static WEIGHTS: AtomicBool = AtomicBool::new(false);
@@ -522,7 +523,7 @@ fn slice_apart(cpu: usize, taken: u64, ended: u64) -> (u64, u64) {
 /// The length of the slice `cpu` ran, for a quota: the shares, asking after
 /// it, count the same.
 pub(super) fn count_slice(cpu: usize) -> u64 {
-    COUNTS.store(true, Ordering::Relaxed);
+    QUOTAS.store(u64::MAX, Ordering::Relaxed);
     let (ns, end) = slice(cpu);
     TAKEN[cpu].store(end - ns, Ordering::Relaxed);
     ns
@@ -530,16 +531,7 @@ pub(super) fn count_slice(cpu: usize) -> u64 {
 
 /// `cpu` ran a slice no quota counts: while cells share by turns, the next
 /// starts when its cell is taken.
-#[inline(always)]
 pub(super) fn not_counted(cpu: usize) {
-    if COUNTS.load(Ordering::Relaxed) {
-        forget_end(cpu);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn forget_end(cpu: usize) {
     if !WEIGHTS.load(Ordering::Relaxed) {
         ENDED[cpu].store(NOT_COUNTED, Ordering::Relaxed);
     }
