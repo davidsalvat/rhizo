@@ -2577,6 +2577,14 @@ fn server_pid(state: &Path) -> Result<i32> {
         .ok_or_else(|| "the state names no server".into())
 }
 
+/// A client of the socket at `path`, none of whose writes waits longer than
+/// `wait` for the server to read.
+fn client(path: &Path, wait: Duration) -> Result<UnixStream> {
+    let stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    let limited = stream.set_write_timeout(Some(wait));
+    limited.map(|()| stream).map_err(|e| e.to_string())
+}
+
 /// Spec `control-plane`, "The server connects again": the audit log of the VM
 /// in `state` cannot be written (its lock is taken), so the server reads no
 /// more from the kernel. With `ends`, a client then asks for lists until one
@@ -2587,12 +2595,13 @@ fn server_pid(state: &Path) -> Result<i32> {
 /// made after. Returns how many got an error, and what happened in figures.
 fn answers_past_a_stuck_log(state: &Path, ends: bool) -> Result<(usize, String)> {
     let server = server_pid(state)?.to_string();
-    let stream = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let stream = client(&socket_in(state), Duration::from_secs(60))?;
     let mut to = stream.try_clone().map_err(|e| e.to_string())?;
     let mut frames = Frames(stdio::BufReader::new(stream), Decoder::any_version());
     let mut ask = |request: &Request, ids: std::ops::Range<u32>| {
         let all: Vec<u8> = ids.flat_map(|id| request.encode(id)).collect();
-        to.write_all(&all).map_err(|e| e.to_string())
+        to.write_all(&all)
+            .map_err(|e| format!("the server takes no more requests: {e}"))
     };
     let run = Request::Run(Run {
         image: b"idle".to_vec(),
@@ -7685,6 +7694,20 @@ mod tests {
         to.write_all(b"ping").unwrap();
         assert_eq!(vmm.join().unwrap(), [&secret[..], b"ping"].concat());
         let _ = std::fs::remove_file(v.socket());
+    }
+
+    /// A server that takes no more requests does not hold up a check for ever.
+    #[test]
+    fn a_client_does_not_wait_for_ever_to_write() {
+        let path = std::env::temp_dir().join(format!("rhizo-client-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _reads_nothing = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut to = client(&path, Duration::from_millis(50)).unwrap();
+        let (tx, wrote) = mpsc::channel();
+        thread::spawn(move || tx.send(to.write_all(&vec![0; 64 << 20]).map_err(|e| e.kind())));
+        let wrote = wrote.recv_timeout(Duration::from_secs(20));
+        assert_eq!(wrote, Ok(Err(stdio::ErrorKind::WouldBlock)));
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Connected again means that the kernel said hello (spec
