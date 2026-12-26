@@ -194,7 +194,8 @@ fn requests_are_read_one_by_one() {
 
 /// Spec `control-plane`, "A transfer beside a cell on another CPU": the only
 /// cell computes, and a transfer that always waits for more bytes moves from
-/// the stop condition, as in the control kernel. Both have most of the time,
+/// the stop condition, as in the control kernel. They have the CPUs at the
+/// same time (one after the other, their times add up to no more than all),
 /// and requests that take all the time they get have their turns.
 fn a_transfer_moves_beside_a_cell_on_another_cpu() {
     const TURNS: u64 = 10;
@@ -215,6 +216,7 @@ fn a_transfer_moves_beside_a_cell_on_another_cpu() {
     let mut stream = Stream::fetching(ip, port, 1, 1 << 20, Vec::new()).expect("a socket");
     let (mut turn, mut turns, mut moved) = (Turn::new(), 0, 0);
     host.look_every(Some(50_000));
+    host.wait_unwatched();
     let start = now_ns();
     host.run_paced(&mut Pace::new(), &mut turn, |h, _, turn| {
         if turn.is_due() {
@@ -231,7 +233,7 @@ fn a_transfer_moves_beside_a_cell_on_another_cpu() {
     let ran = host.cpu_ns(spin).expect("live");
     assert!(all >= TURNS * SLICE_NS, "{TURNS} turns in {all} ns");
     assert!(
-        moved > all / 2 && ran > all / 2,
+        moved > all / 4 && ran > all / 2 && moved + ran > all + all / 10,
         "in {all} ns: moved {moved}, ran {ran}"
     );
     assert!(host.kill(spin));

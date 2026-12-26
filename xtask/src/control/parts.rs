@@ -36,6 +36,9 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         save_in_parts(vm, vmm).map_err(on)?;
         queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
+        if cpus > 1 {
+            moves_beside_watched_output(vm, vmm).map_err(on)?;
+        }
     }
     Ok(())
 }
@@ -298,6 +301,26 @@ fn load_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
         }
     }
     Ok(())
+}
+
+/// A save goes on while a cell whose output is watched computes: the kernel
+/// ends a run of cells for that output as often as a slice ends, and a
+/// transfer without its part each time stalls.
+fn moves_beside_watched_output(vm: &mut Vm, vmm: Vmm) -> Result {
+    let saved = ballast(vm, 0)?;
+    done(vm, &Request::Suspend(saved))?;
+    let spin = Request::Run(Run {
+        image: b"spin".to_vec(),
+        argv: Vec::from([b"spin".to_vec()]),
+        ..Run::default()
+    });
+    let (Body::Cell(spinner), _) = done(vm, &spin)? else {
+        return Err("`run` names no cell".into());
+    };
+    done(vm, &Request::Output(spinner))?;
+    super::save(vm, vmm, saved).map_err(|e| format!("beside watched output: {e}"))?;
+    gone(vm, spinner)?;
+    gone(vm, saved)
 }
 
 /// Three scopes take the places scoped transfers may wait in; a fourth is
