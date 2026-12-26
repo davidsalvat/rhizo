@@ -96,6 +96,8 @@ pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
 use cpu::seen;
+#[cfg(feature = "ktest")]
+pub use fault::meter_balances_through_splits;
 use fault::*;
 pub use files::*;
 use fp::*;
@@ -103,7 +105,7 @@ use fp::*;
 pub use frames::KernelFrames;
 use frames::*;
 #[cfg(feature = "ktest")]
-pub use frames::{cell_frames, split_a_page_alone};
+pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
 use gang::*;
 use handles::*;
 pub use host::*;
@@ -114,6 +116,8 @@ pub use pages::*;
 pub use pause::*;
 pub use publish::*;
 use sched::*;
+#[cfg(feature = "control")]
+pub use services::Captured;
 #[cfg(feature = "ktest")]
 pub use services::captured;
 use services::*;
@@ -183,9 +187,12 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// can be past the check with one identifier still to take.
 const CELL_IDS: u32 = u32::MAX - 2 * rhizo_cap::limits::CELLS_MAX;
 const _: () = assert!(MAX_CPUS < rhizo_cap::limits::CELLS_MAX as usize);
-/// Where they stop for what a cell asks for (children, moves), so that no
-/// cell leaves the host without.
+/// Where they stop for what a cell asks for (children, modules, moves to a
+/// root), so that no cell leaves the host without. A domain gets a part of
+/// what is left before it ([`Host::taking_id`]).
 const ASKED_IDS: u32 = 1 << 31;
+/// Whether the operator was told that three quarters of those are used.
+static ASKED_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// Whether fewer than `limit` identifiers were given.
 fn ids_below(limit: u32) -> bool {
@@ -199,9 +206,17 @@ fn new_id() -> Option<u32> {
     ids_below(CELL_IDS).then(|| NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Makes `next` the next identifier; returns what it was.
+/// How many identifiers were given, and one.
+#[cfg(feature = "ktest")]
+pub fn next_id() -> u32 {
+    NEXT_ID.load(Ordering::Relaxed)
+}
+
+/// Makes `next` the next identifier, as if nobody was told yet that they run
+/// out; returns what it was.
 #[cfg(feature = "ktest")]
 pub fn set_next_id(next: u32) -> u32 {
+    ASKED_TOLD.store(false, Ordering::Relaxed);
     NEXT_ID.swap(next, Ordering::Relaxed)
 }
 /// The kernel's generator, seeded from the hardware by [`init`]: each cell

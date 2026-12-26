@@ -1,0 +1,140 @@
+# published-ports
+
+## ADDED Requirements
+
+### Requirement: Publishing a port
+`rhizo run` and `rhizo load` with `--publish [ADDRESS:]HOST:CELL` SHALL make
+the server of `rhizo up` listen on TCP port HOST of ADDRESS, 127.0.0.2
+without one, and carry each connection, every byte in order both ways, to
+port CELL of the cell's loopback network. The command SHALL print the whole
+address, and `rhizo ps` SHALL show the ports of each cell.
+
+#### Scenario: A web server
+- **WHEN** a cell started with `--publish 8080:80` and egress `none` listens on 127.0.0.1:80, and a client of the host fetches a page of 1 MiB from 127.0.0.2:8080
+- **THEN** the client gets the page whole, and the cell saw a client at 127.0.0.1
+
+#### Scenario: Nobody listens
+- **WHEN** a client connects to a published port and no program of the cell listens on its port
+- **THEN** the client's connection is closed with nothing received, and a later one is served once a program listens
+
+### Requirement: The port is taken first
+The port SHALL be listened on before the cell is made. If it cannot be, the
+command SHALL fail with the reason and no cell SHALL be made. A port whose
+client went before the cell was made SHALL close.
+
+#### Scenario: A busy port
+- **WHEN** `rhizo run --publish 8080:80` runs while another program listens on 127.0.0.2:8080
+- **THEN** it fails, names the port, and `rhizo ps` shows no new cell
+
+### Requirement: Addresses beyond this host
+An ADDRESS outside 127.0.0.0/8 SHALL be refused unless the command has
+`--publish-beyond-this-host`. On 127.0.0.1 and outside 127.0.0.0/8, a port
+that the deny floor leaves open on an address of the host SHALL be refused.
+
+#### Scenario: Every interface
+- **WHEN** `rhizo run --publish 0.0.0.0:8080:80` runs without the flag
+- **THEN** it fails, names the flag and says that other machines could connect
+
+#### Scenario: In the model's place
+- **WHEN** the VM was started with `--allow-host-port 11434` and a cell is started with `--publish 127.0.0.1:11434:80`
+- **THEN** it is refused, and with `--publish 11434:80` it is not
+
+### Requirement: A browser outside WSL
+Under WSL, `run` and `load` with a port on a loopback address other than
+127.0.0.1 SHALL say that a browser on Windows may not reach it, name the form
+with 127.0.0.1, and say that the cell's pages then share cookies with the
+other services of `localhost`. The help SHALL name that form too.
+
+#### Scenario: Under WSL
+- **WHEN** `rhizo run --publish 8080:80` runs where the kernel's release is `6.6.87.2-microsoft-standard-WSL2`
+- **THEN** the cell runs, 127.0.0.2:8080 is printed, and the message names `--publish 127.0.0.1:8080:80` and the cookies
+
+#### Scenario: Elsewhere
+- **WHEN** the same runs on another Linux
+- **THEN** the address is printed without that message
+
+### Requirement: The host alone opens connections
+Only the server of `rhizo up` SHALL open or feed a published connection. A
+cell SHALL gain nothing by a published port: what it can connect to is what
+it could connect to without one. Requests of clients to open, feed or, under
+a scope, publish SHALL be refused.
+
+#### Scenario: Another cell
+- **WHEN** a cell with egress `full` connects to port 8080 of the card's gateway, of the host's addresses and of its own loopback while another cell is published on 127.0.0.2:8080
+- **THEN** no attempt reaches the published cell
+
+#### Scenario: A client writes to another's connection
+- **WHEN** a client of the server's socket, scoped or not, sends `bytes` with the number of an open connection
+- **THEN** it is refused, and neither end of that connection reads anything
+
+### Requirement: Connections never mix
+The number of a published connection SHALL not be given to anything else
+while it is open, and a frame for a number that is not open SHALL be ignored.
+
+#### Scenario: The numbers wrap
+- **WHEN** the relay's request numbers wrap while a published connection is open
+- **THEN** no request and no other connection takes its number
+
+#### Scenario: A late frame
+- **WHEN** the server sends bytes for a connection the cell has just closed
+- **THEN** no cell and no other connection reads them
+
+### Requirement: Bounded connections
+A published connection SHALL hold at most 272 KiB of the server and, for its
+end in the kernel, one socket's memory, counted in the cell from its opening
+to its close. A cell without room for it SHALL refuse it. At most 64 SHALL be
+open per cell and 256 per VM; one more SHALL be closed at once.
+
+#### Scenario: A client that reads nothing
+- **WHEN** a client requests 64 MiB from a cell and reads nothing, while another client of the same cell requests a page
+- **THEN** the server holds at most 272 KiB for the first, the cell waits in its write to it, and the second gets its page
+
+#### Scenario: One connection too many
+- **WHEN** 64 connections of a cell are open and a client makes another
+- **THEN** that one is closed, the 64 go on, and another cell's port still takes connections
+
+### Requirement: Equal parts by cell
+Bytes of published connections SHALL enter the queue to the host only under
+the limit for cells' output, in equal parts by cell however many connections
+it has, the connections of a cell taking turns.
+
+#### Scenario: Sixty-four loud connections
+- **WHEN** a cell sends without pause on 64 connections whose clients read, a second cell on one, and a third, watched, prints one line
+- **THEN** `rhizo ps` is answered, the line arrives, audit records arrive, and the second cell gets at least a third of the bytes the first gets
+
+### Requirement: Ports across suspend and copies
+Suspending a cell SHALL keep its port taken and its open connections, and
+resuming it in place SHALL lose no byte of them; new connections SHALL be
+refused meanwhile and SHALL NOT resume the cell. A cell that sleeps or is
+parked SHALL wake for a connection. A copy of the cell, and a file saved of
+it, SHALL have no published port. The port SHALL close when the cell ends.
+
+#### Scenario: Suspended during a download
+- **WHEN** a cell is suspended and resumed ten times while a client downloads 16 MiB from it
+- **THEN** the client gets every byte in order
+
+#### Scenario: A client of a suspended cell
+- **WHEN** a client connects to the port of a suspended cell
+- **THEN** the connection is closed, the cell stays suspended, and after a resume the next one is served
+
+#### Scenario: Fork
+- **WHEN** a cell with a published port and an open connection is forked
+- **THEN** the source serves the connection and the port, and the copy reads `ECONNRESET` on its inherited one
+
+### Requirement: Published connections across a lost link
+When the connection between the server and the kernel ends, every published
+connection SHALL end with a reset on both sides, never as an orderly close,
+and no part of a frame that arrived in part SHALL be delivered. Published
+ports SHALL serve again once the server is connected again.
+
+#### Scenario: Lost in the middle of an upload
+- **WHEN** the link ends after half of a `bytes` frame of an upload
+- **THEN** the cell reads `ECONNRESET` and no byte of that frame, the client's connection is reset, and a new connection is served afterwards
+
+### Requirement: Publishing needs vsock
+Where the control channel is the serial line, `--publish` SHALL be refused
+before a cell is made, saying why and what to change.
+
+#### Scenario: QEMU without a socket device
+- **WHEN** `rhizo run --publish 8080:80` runs on a VM whose control channel is the serial line
+- **THEN** it fails, names `/dev/vhost-vsock`, and no cell is made

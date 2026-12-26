@@ -460,6 +460,22 @@ SHALL be restored with its contents.
 - **WHEN** a lazily resumed cell calls `mprotect` on 2 MiB not restored yet while there is memory for a part of them only, and again once there is enough
 - **THEN** the first call returns `ENOMEM`, the second succeeds, and the cell reads back what it had written
 
+### Requirement: Addresses in snapshots
+Loading a snapshot SHALL refuse one with a page or a write-or-execute range
+below 64 KiB, one with a write-or-execute range in the range the kernel keeps
+for model state, and one whose heap or mapping cursor no cell can have: a heap
+that starts below 64 KiB, ends before it starts or grew past the start of the
+mappings, or a cursor below that start or past the start of the range for model state.
+The members of a bundle SHALL be held to the same.
+
+#### Scenario: A page below 64 KiB
+- **WHEN** a snapshot with a page record at 60 KiB is loaded
+- **THEN** it is refused, and one with that page at 64 KiB is not
+
+#### Scenario: A mapping cursor at 0
+- **WHEN** a snapshot whose next mapping would be at address 0 is loaded
+- **THEN** it is refused
+
 ### Requirement: Pages in the KV range of a file
 A cell loaded from bytes SHALL have no page in the address range kept for a
 suspended cell's model KV, whatever its file holds there and whether or not

@@ -1,18 +1,23 @@
-# <tree> <variant>: narrows the tests and breaks one thing
 import sys
 r,v=sys.argv[1:]
-def ed(p,a,b):
-    s=open(r+p).read(); assert s.count(a)==1,(p,a); open(r+p,'w').write(s.replace(a,b))
-f="    fork::ALL.split_at(14).0.split_at(13).1,\n"; b="    smp::ALL.split_at(16).0.split_at(15).1,\n"; l="    smp::ALL.split_at(15).0.split_at(14).1,\n"
-t={'green':l+b+f,'copies':f,'nocut':b,'fromcall':b}[v]
-s=open(r+'/kernel/src/tests.rs').read(); i=s.index("    boot::ALL,\n"); j=s.index("    prof::ALL,\n")+len("    prof::ALL,\n")
-open(r+'/kernel/src/tests.rs','w').write(s[:i]+t+s[j:])
-S='/kernel/src/cell/services.rs'; k="        claimed(cell) || now_ns().saturating_sub(taken) >= rhizo_sched::SLICE_NS\n"
-if v=='copies': ed('/kernel/src/cell/snapshot.rs',"        live.cell.threads.copied();\n","")
-if v=='nocut': ed(S,k,"        let _ = (cell, taken);\n        false\n")
-if v=='fromcall':
-    ed(S,k,"        let taken = taken.max(CALLED.load(Ordering::Relaxed));\n"+k)
-    ed('/kernel/src/cell/slice.rs',"    let t0 = prof::syscall_start();\n","    let t0 = prof::syscall_start();\n    CALLED.store(now_ns(), Ordering::Relaxed);\n")
-    p=r+'/kernel/src/cell/sched.rs'; s=open(p).read(); open(p,'w').write(s+"\n/// Probe: when the call began.\npub(super) static CALLED: AtomicU64 = AtomicU64::new(0);\n")
-if v=='green':
-    p=r+'/kernel/src/tests/smp.rs'; s=open(p).read(); s=s.replace('        "getrandom",\n        "mmap",\n','        "getrandom",\n        "getrandom",\n        "mmap",\n',1); open(p,'w').write(s)
+s=open(r+'/kernel/src/tests/smp.rs').read(); t=s[s.index("ALL: &"):]; t=t[:t.index("];")]
+names=[l.strip() for l in t.split('\n') if 'ktest_case!' in l]
+n=[i for i,l in enumerate(names) if 'a_cut_unmapping' in l or 'long_calls_and' in l]
+p=r+'/kernel/src/tests.rs'; s=open(p).read(); i=s.index("    boot::ALL,\n"); j=s.index("    prof::ALL,\n")+len("    prof::ALL,\n")
+open(p,'w').write(s[:i]+''.join("    smp::ALL.split_at(%d).0.split_at(%d).1,\n"%(k+1,k) for k in n[::-1])+s[j:])
+if v=='trace':
+    p=r+'/kernel/src/tests/smp.rs'; s=open(p).read(); a='        cut += u32::from(h.in_a_cut_call(id));\n'; assert s.count(a)==1
+    open(p,'w').write(s.replace(a,a+'''        if asks.is_multiple_of(200) {
+            let line = alloc::format!("trace {asks} requests {cut} between two, {} ms\\n", now_ns() / 1_000_000);
+            arch::console::BootConsole.write_bytes(line.as_bytes());
+        }
+'''))
+    p=r+'/cells/src/bin/torn.rs'; s=open(p).read(); a='        whole += u32::from(parts != 0);\n'; assert s.count(a)==1
+    open(p,'w').write(s.replace(a,a+'        print(b"round "); print_number(round);\n'))
+if v=='noopen':
+    p=r+'/crates/rhizo-abi/src/lib.rs'; s=open(p).read(); a="            cell.threads.open = cell.threads.current().tid;\n"; assert s.count(a)==1
+    open(p,'w').write(s.replace(a,""))
+    p=r+'/kernel/src/tests/smp.rs'; s=open(p).read(); a='    assert!(cut > 0, "never cut in {asks} requests");\n'; assert s.count(a)==1; open(p,'w').write(s.replace(a,""))
+if v in('green','base'):
+    p=r+'/kernel/src/tests/smp.rs'; s=open(p).read(); i=s.index("        \"getrandom\",\n        \"mmap\""); j=s.index("    ];\n",i)
+    open(p,'w').write(s[:i]+"        \"munmap-small\",\n"*3+s[j:])

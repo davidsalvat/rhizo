@@ -181,6 +181,10 @@ pub struct Threads {
     /// Whether a system call looks at its thread's [`Wait`] first: the cell
     /// has several threads, or the only one left is [`Wait::Closed`].
     look: bool,
+    /// The thread whose memory call gave up the CPU between two pieces, 0
+    /// for none: it runs first, and no other thread's call or fault takes
+    /// effect until it ends (design D4 of `bound-long-calls`).
+    pub open: u32,
 }
 
 impl Threads {
@@ -193,6 +197,7 @@ impl Threads {
             next_tid,
             alarm: u64::MAX,
             look: false,
+            open: 0,
         }
     }
 
@@ -216,14 +221,13 @@ impl Threads {
             next_tid,
             alarm: u64::MAX,
             look,
+            open: 0,
         })
     }
 
-    /// The cell is a copy of one that may have stopped in the middle of a
-    /// `getrandom`: the copy makes that call from its start, or the bytes
-    /// given before it was made would be the same in every copy (design D2
-    /// of `bound-long-calls`).
-    pub fn copied(&mut self) {
+    /// Every thread in the middle of a `getrandom` makes it from its start
+    /// (design D2 of `bound-long-calls`).
+    pub fn forget_cuts(&mut self) {
         for t in self.iter_mut() {
             if t.done & Thread::CUT != 0 {
                 t.done = 0;
@@ -396,6 +400,9 @@ impl Threads {
     /// the lowest of all: turns by identifier among several CPUs (design D5
     /// of `add-parallel-threads`). Leaves the current thread as it is.
     pub fn pick(&mut self, now: u64, after: u32, busy: impl Fn(u32) -> bool) -> Option<u32> {
+        if self.open != 0 && !busy(self.open) {
+            return Some(self.open);
+        }
         let (mut next, mut first) = (None::<u32>, None::<u32>);
         for t in core::iter::once(&mut self.current).chain(&mut self.others) {
             if busy(t.tid) {
@@ -422,6 +429,9 @@ impl Threads {
     pub fn next(&mut self, now: u64) -> bool {
         if self.others.is_empty() && self.current.wait.is_ready() {
             return true;
+        }
+        if self.open != 0 {
+            return self.make_current(self.open);
         }
         self.current.expire(now);
         let mut found = None;
@@ -457,6 +467,11 @@ impl Threads {
             }
         }
         woken
+    }
+
+    /// Whether thread `tid` waits for the end of another's memory call.
+    pub fn waits_for_open(&self, tid: u32) -> bool {
+        self.open != 0 && self.open != tid
     }
 
     /// Whether a thread waits on descriptors.
@@ -632,6 +647,35 @@ mod tests {
         assert!(!t.waits_on_io());
         assert!(t.next(60));
         assert!(!t.wake_io(), "nobody waits any more");
+    }
+
+    #[test]
+    fn only_threads_waiting_on_descriptors_make_their_calls_again() {
+        let commit = Wait::Commit {
+            result: 0,
+            mount: 1,
+            number: 2,
+        };
+        for wait in [
+            Wait::Sleep(1000),
+            Wait::Sleep(u64::MAX),
+            futex(0x2000, u32::MAX, None),
+            futex(0x2000, u32::MAX, Some(1000)),
+            Wait::Volume,
+            commit,
+        ] {
+            let mut t = three();
+            t.block(Wait::Io { until: None }); // 7
+            assert!(t.next(0));
+            t.block(wait); // 8
+            assert!(t.next(0));
+            assert!(t.wake_io());
+            let waits: Vec<Wait> = [7, 8, 9]
+                .iter()
+                .map(|&tid| t.get_mut(tid).unwrap().wait)
+                .collect();
+            assert_eq!(waits, [Wait::Again, wait, Wait::Ready]);
+        }
     }
 
     #[test]

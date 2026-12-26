@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fresh_memory_never_holds_another_cells_data, 32),
     ktest_case!(names_cannot_fill_kernel_memory, 91),
     ktest_case!(output_cannot_fill_kernel_memory),
+    ktest_case!(output_not_kept_is_counted),
     ktest_case!(growths_at_once_share_what_is_spare),
     ktest_case!(copies_of_names_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
@@ -212,7 +213,8 @@ fn names_cannot_fill_kernel_memory() {
 /// Hostile (spec `isolation`, "Loud cells with no memory left"): beside a
 /// cell that took all the memory it could, cells print 1 MiB each, far more
 /// in all than the kernel keeps for itself, and stay. The kernel still has
-/// memory for its own work, and a cell that prints little loses nothing.
+/// memory for its own work, a cell that prints little loses nothing, and what
+/// the others lose is counted.
 fn output_cannot_fill_kernel_memory() {
     let mut host = Host::new();
     // Memory for the printing cells to start in, given back below.
@@ -253,6 +255,42 @@ fn output_cannot_fill_kernel_memory() {
         ended(&host, quiet),
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
+    // What the loud ones lost is counted, though each printed no more than
+    // the kernel keeps of one cell.
+    let mut lost = 0;
+    for &id in &printers {
+        let taken = host.take_output(id).expect("it is live");
+        assert_eq!(taken.bytes.len() + taken.lost as usize, 1 << 20);
+        lost += taken.lost;
+    }
+    assert!(lost > 0, "not all of it fits");
+}
+
+/// What a cell prints past what the kernel keeps is counted (spec
+/// `isolation`, "Captured output leaves the kernel memory"), for each take
+/// from a cell that runs, and once it ended.
+fn output_not_kept_is_counted() {
+    const PRINTED: usize = 17 * (64 << 10);
+    let mut host = Host::new();
+    let mut spill = |then: &[u8]| {
+        let mut files = rhizo_fs::Fs::new();
+        files
+            .put_file(b"/spill", &[b'x'; 64 << 10])
+            .expect("its file");
+        let argv: &[&[u8]] = &[b"spill", b"17", then];
+        let image = crate::cell::test_image("spill");
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        id.expect("spawn spill")
+    };
+    let (stays, ends) = (spill(b"hold"), spill(b"end"));
+    host.run(|h| h.asleep(stays) && h.finished(ends).is_some());
+    let f = host.finished(ends).expect("it ended");
+    assert_eq!(f.output.len() + f.lost as usize, PRINTED);
+    assert!(f.output.len() <= 1 << 20, "{}", f.output.len());
+    let taken = host.take_output(stays).expect("it is live");
+    assert_eq!(taken.bytes.len() + taken.lost as usize, PRINTED);
+    assert!(taken.bytes.len() <= 1 << 20, "{}", taken.bytes.len());
+    assert_eq!(host.take_output(stays), Some(Default::default()));
 }
 
 /// Two captures that grow at once, each to two thirds of the memory to

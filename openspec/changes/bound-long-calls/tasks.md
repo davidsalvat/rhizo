@@ -30,13 +30,16 @@ Each task is one pull request. No metric may get worse; `syscall`,
 
 ## 2. Memory
 
-- [ ] 2.1 `munmap`, `mprotect`, `mmap` and `brk` (D3), and the open call of a
-  cell with several threads (D4). Verify: host tests, cut
-  after every piece, compared with the same calls uncut by a property test
-  over random ranges; a thread that maps in the done part keeps its memory;
-  `MAP_FIXED` over memory another thread reads, on 4 CPUs; a cell suspended
-  after every piece of each call ends with the memory of an uncut one; a
-  loaded count before `mprotect` skips no check for write-and-execute pages.
+- [x] 2.1 `munmap` and `mprotect` to `PROT_NONE`, which take memory away (D3),
+  and the open call of a cell with several threads (D4). Verify: host tests,
+  cut after every piece, compared with the same calls uncut by a property test
+  over random ranges, also with the cell saved after its first pieces; a
+  thread that maps in the done part keeps its memory; signals and faults
+  between two pieces; on 4 CPUs, one thread unmaps what another maps while the
+  host asks for the cell and saves it.
+- [ ] 2.1b `mmap`, `brk` and the rest of `mprotect` (D3). Verify: as 2.1, with
+  `MAP_FIXED` over memory another thread reads, on 4 CPUs, and a loaded count
+  before `mprotect` skips no check for write-and-execute pages.
 - [ ] 2.2 `munmap` looks only at its own pages still in the snapshot (D5).
   Verify: counted before and after with 33,240 pages pending.
 

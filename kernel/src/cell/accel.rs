@@ -228,8 +228,10 @@ fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 
 /// One session, from its first turn.
 struct Session {
-    /// The kernel's end of its channel.
+    /// The kernel's end of its channel, and where the sockets hold it
+    /// ([`Net::session_near`]).
     end: SessionEnd,
+    near: usize,
     domain: u32,
     model: Fingerprint,
     /// What it may hold on the device: its handle's `accel.mem` less what
@@ -284,6 +286,7 @@ impl Session {
     fn new(end: SessionEnd, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
         Self {
             end,
+            near: 0,
             domain,
             model,
             mem: 0,
@@ -1019,11 +1022,11 @@ impl Link {
     /// ended with their cell or handle).
     fn sweep(&mut self, net: &Net) {
         let mut i = 0;
-        while let Some(s) = self.sessions.get(i) {
-            if let Some((_, grant)) = net.session(s.end) {
+        while let Some(s) = self.sessions.get_mut(i) {
+            if let Some((_, grant)) = net.session_near(s.end, &mut s.near) {
                 // None once the handle was dropped: its number may name
                 // another one now.
-                self.sessions[i].grant = grant;
+                s.grant = grant;
                 i += 1;
                 continue;
             }
@@ -1032,6 +1035,39 @@ impl Link {
         }
     }
 }
+
+/// Nanoseconds of one look at [`LOOKED`] open sessions with nothing to do
+/// (`accel.look_insns` under QEMU's instruction counting): what each poll
+/// of the card pays for them, less the connection to the broker.
+#[cfg(feature = "bench-cell")]
+pub(super) fn look_ns() -> Option<u64> {
+    use rhizo_cap::Channels;
+    const LOOKS: u64 = 100;
+    let mut net = alloc::boxed::Box::new(Net::new());
+    LINK.with(|l| {
+        for _ in 0..LOOKED {
+            let tree = rhizo_cap::Tree::new();
+            let limits = |_| rhizo_cap::Limits::ZERO;
+            let channels = net.channels_mut();
+            let made = channels.create(&tree, rhizo_cap::Actor::Host, &limits);
+            let end = net.hold_session(Channels::endpoints(made.ok()?)[1], 1, 1);
+            l.sessions.push(Session::new(end.ok()?, 1, 1, [0; 32], 1));
+        }
+        l.sweep(&net);
+        let t0 = super::bench::bench_clock();
+        for _ in 0..LOOKS {
+            l.sweep(core::hint::black_box(&net));
+            l.pump(&mut net);
+        }
+        let ns = super::bench::bench_ns(super::bench::bench_clock() - t0)? / LOOKS;
+        l.sessions.clear();
+        Some(ns)
+    })
+}
+
+/// The sessions [`look_ns`] looks at: half of what one handle may have.
+#[cfg(feature = "bench-cell")]
+const LOOKED: usize = 512;
 
 /// What sessions of suspended cell `was`, ended meanwhile, are still to give
 /// back goes to `id`, the cell it came back as.
@@ -1772,7 +1808,9 @@ impl Host {
                 let mut any = false;
                 l.sweep(net);
                 for s in &mut l.sessions {
-                    s.hold = net.session(s.end).is_some_and(|x| x.0 == id);
+                    s.hold = net
+                        .session_near(s.end, &mut s.near)
+                        .is_some_and(|x| x.0 == id);
                     any |= s.hold;
                 }
                 any

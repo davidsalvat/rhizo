@@ -183,7 +183,11 @@ progress in a copy, which has the same tables: none of the above is needed.
 cell copied goes on. Kept, the bytes given before the copy would be the same
 in the cell and in all its copies, in a call that returns after it. A
 program that reseeds because it was copied would trust them, and those in a
-wipe-on-fork range would read as zero.
+wipe-on-fork range would read as zero. The cut call pays for this, not the
+copy: a copy starts, as every cell, with a handler of its own (`Abi`), which
+says whether a `getrandom` was cut in this cell. The first time one is cut
+or goes on there, whatever progress its threads have is another cell's, and
+is dropped.
 
 An older kernel reads such a file rightly, as it holds nothing new.
 
@@ -251,7 +255,13 @@ While such a call is cut:
   instruction, runnable, and its CPU takes the open call instead;
 - a **page fault** of a sibling does the same: the thread goes back to the
   instruction that faulted, and faults again, or not, once the call ended.
-  It is not looked into first, as the hole it met may be the call's.
+  It is not looked into first, as the hole it met may be the call's;
+- a **signal** for a sibling waits: its frame could be written in the range.
+
+The mark is the thread's identifier, in the cell's threads. A copy has it
+too, as its tables are as far. In a snapshot it is gone with the progress
+(D2). A fault of the thread itself between two pieces ends it, as its call
+is then made from its start.
 
 This is looked at only where a cell has several threads and takes its lock
 already. A cell with one thread pays nothing. It comes with the memory calls

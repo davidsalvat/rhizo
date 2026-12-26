@@ -110,7 +110,7 @@ impl Services for FakeServices {
 /// its heap starting at `HEAP`.
 pub(crate) struct World {
     pub(crate) cell: Cell,
-    abi: Abi,
+    pub(crate) abi: Abi,
     pub(crate) mem: FakePhysicalMemory,
     tlb: RecordingTlb,
     pub(crate) frames: CountingFrames,
@@ -421,6 +421,9 @@ impl Frames for Ranges {
     fn free(&mut self, _: u64, _: PageSize) {}
     fn share(&mut self, _: u64, _: PageSize) {}
     fn is_shared(&self, _: u64, _: PageSize) -> bool {
+        false
+    }
+    fn is_shared_run(&self, _: u64, _: u64) -> bool {
         false
     }
 }
