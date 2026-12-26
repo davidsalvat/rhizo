@@ -1342,7 +1342,7 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     let spec = |policy, cells: u32| Spec {
         limits: Limits {
             memory: each * u64::from(cells + 1),
-            cpu_ns: 1 << 40,
+            cpu_ns: (1 << 30) * u64::from(cells + 1),
             sockets: 0,
             cells,
         },
