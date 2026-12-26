@@ -187,7 +187,8 @@ own CPU time, and a CPU limit counts it.
 3. Build the new space: segments, interpreter, stack. Everything that can fail
    is done here, and every failure returns its errno (`ENOENT`, `EACCES` for
    what is no regular file, `ENOEXEC`, `ENOMEM`, `E2BIG`) with the partial space
-   given back. Files have fixed modes, so no execute bit is looked at. Last, the
+   given back. Files keep no mode (`stat` says 0644 of each), so no execute bit is
+   looked at: a text file is `ENOEXEC` where Linux says `EACCES`. Last, the
    call asks for what closing the descriptors needs (below).
 4. **The change**, which cannot fail and asks for no memory: the cell gets the
    new page table and registers, close-on-exec descriptors close, handlers go
@@ -196,7 +197,8 @@ own CPU time, and a CPU limit counts it.
    to bring in, the deadlines of waits).
 5. **The kernel lets go of the old space** and frees it as it does an ending
    cell's: today in one go, and in steps of 512 references once
-   `free-in-pieces` 2.1 is in. The new program has not run yet.
+   `free-in-pieces` 2.5 is in. Until then a cell with much memory holds the CPU for
+   it, as one that ends does. The new program has not run yet.
 
 **The change of address space.** The cell keeps its tag (PCID or ASID), so old
 entries under it must go. The slice does it, in an arm of its own for a new

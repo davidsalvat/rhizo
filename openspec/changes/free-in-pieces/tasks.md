@@ -47,6 +47,10 @@ change is archived after `tree-in-parts`, one of whose requirements it modifies.
   without end, is ended within 100 ms.
 - [ ] 2.4 Files' blocks, after 3.2 of `bound-long-calls`. Verify: as 2.1, for a
   cell with a file of 64 MiB.
+- [ ] 2.5 The old program of a cell that calls `execve` (`add-cell-processes` D4,
+  `slice.rs`'s `replace`), which is freed in one hold today. Verify: a cell on
+  the same CPU gets its slices while one with 64 MiB in 4 KiB pages starts
+  another program; that cell killed and suspended half way.
 
 ## 3. The first copy
 
