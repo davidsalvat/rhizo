@@ -103,10 +103,15 @@ static int hop(char **argv, char **envp) {
         printf("own bytes\n");
         return 0;
     }
-    char next[12];
+    static char next[12];
     snprintf(next, sizeof(next), "%d", left - 1);
     argv[2] = next;
-    execve(argv[0], argv, envp);
+    // This CPU has them all at hand as the next program starts.
+    int sum = *first;
+    for (int page = 0; page < 16; page++)
+        sum += own[page][7];
+    if (sum == 17 * left)
+        execve(argv[0], argv, envp);
     return 1;
 }
 
