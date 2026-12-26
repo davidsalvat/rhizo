@@ -983,10 +983,12 @@ pub(super) fn signals() -> [u64; 2] {
 pub(super) fn execs() -> u64 {
     let mut host = Host::new();
     let image = test_image("replace");
-    let mut run = |times: &[u8]| {
+    let mut run = |times: &[u8], file: bool| {
         host.finished.clear();
         let mut files = Fs::new();
-        files.put_file(b"/replace", image).expect("file");
+        if file {
+            files.put_file(b"/replace", image).expect("file");
+        }
         let argv: &[&[u8]] = &[b"/replace", b"again", times];
         let t0 = bench_clock();
         let id = host.spawn_with_files(image, argv, files, true, false);
@@ -998,10 +1000,15 @@ pub(super) fn execs() -> u64 {
         took
     };
     let mut samples: Vec<u64> = (0..ROUNDS)
-        .map(|_| run(b"11").saturating_sub(run(b"1")) / 10)
+        .map(|_| run(b"11", true).saturating_sub(run(b"1", true)) / 10)
         .collect();
+    let mut with: Vec<u64> = (0..3 * ROUNDS).map(|_| run(b"0", true)).collect();
+    let mut without: Vec<u64> = (0..3 * ROUNDS).map(|_| run(b"0", false)).collect();
+    DBG[0].store(robust(&mut with), Ordering::Relaxed);
+    DBG[1].store(robust(&mut without), Ordering::Relaxed);
     robust(&mut samples)
 }
+pub(super) static DBG: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The time from `sig`, sent to the first of `cells` once all wait, to the
 /// end of all.
