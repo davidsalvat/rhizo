@@ -503,7 +503,9 @@ fn a_lost_connection_answers_every_request_once() {
     let mut both = [watch, asked];
     both.sort_unstable();
     assert_eq!(ended(w.back()), both.map(unwatch));
-    // The kernel had accepted `run`, which only its output shows now.
+    // Nothing is kept of `run`, which the kernel may never have seen. It had
+    // accepted it, which its output shows.
+    assert!(!w.routes.contains_key(&run));
     assert_eq!(ended(output(&mut w, run, b"kept")), [unwatch(run)]);
 }
 

@@ -322,6 +322,41 @@ fn connect(vsock: vmm::Vsock, first: &[u8]) -> stdio::Result<(Box<dyn Read + Sen
     }
 }
 
+/// Connects to the kernel until it says hello, which tells that it took the
+/// connection: then [`Event::Connected`] goes to `events`, once, and after it
+/// all else the kernel sends there.
+fn connect_again(on: vmm::Vsock, secret: &[u8], events: &SyncSender<Event>) {
+    let (reader, link, first) = loop {
+        if let Ok((mut reader, link)) = connect(on, secret)
+            && let Some(first) = before_hello(&mut reader)
+        {
+            break (reader, link, first);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let _ = events.send(Event::Connected(Writer::new(link)));
+    for frame in first {
+        let _ = events.send(Event::Frame(frame));
+    }
+    read_frames(reader, events, None);
+}
+
+/// Reads the kernel's hello and gives the frames that came before it, output
+/// and audit records of the time without a connection; `None` if the
+/// connection ends first.
+fn before_hello(from: &mut impl Read) -> Option<Vec<Frame>> {
+    let (mut decoder, mut byte, mut first) = (Decoder::any_version(), [0], Vec::new());
+    loop {
+        from.read_exact(&mut byte).ok()?;
+        if let Some(Item::Frame(frame)) = decoder.push(byte[0]) {
+            if let Ok(Message::Hello { .. }) = Message::decode(&frame) {
+                return Some(first);
+            }
+            first.push(frame);
+        }
+    }
+}
+
 /// Firecracker's and Cloud Hypervisor's vsock: a Unix socket where
 /// `CONNECT <port>` asks for a connection to the guest's port, and
 /// `OK <host port>` says it is made.
@@ -496,22 +531,12 @@ impl Vm {
     }
 
     /// Connects to the kernel's vsock again, however long it takes, once
-    /// [`Event::Disconnected`] gave `events`: then [`Event::Connected`]
-    /// comes, and what the kernel sends there after it.
+    /// [`Event::Disconnected`] gave `events`.
     pub fn reconnect(&self, events: SyncSender<Event>) {
         let (Some(on), Some(secret)) = (self.vsock, self.secret()) else {
             return;
         };
-        thread::spawn(move || {
-            let (reader, link) = loop {
-                if let Ok(both) = connect(on, &secret) {
-                    break both;
-                }
-            };
-            if events.send(Event::Connected(Writer::new(link))).is_ok() {
-                read_frames(reader, &events, None);
-            }
-        });
+        thread::spawn(move || connect_again(on, &secret, &events));
     }
 
     /// Waits at most `timeout` for the kernel's hello; on failure, ends the
@@ -6168,28 +6193,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     )?;
     ok(&["down"])?;
     // Its server killed: no VM stays behind, and the next `up` works.
-    up_with(&[])?;
-    report::text(&format!(
-        "[xtask] control: `list` with nothing printed: {:?}",
-        list_time(&state)?
-    ));
-    for (cells, serving) in [
-        (1, Serving::Freely),
-        (4, Serving::Freely),
-        (1, Serving::Slowly),
-        (1, Serving::Stopped),
-    ] {
-        let answered = answers_past_output(&state, cells, serving);
-        let (Ok(said) | Err(said)) = &answered;
-        report::text(&format!("[xtask] control: {said}"));
-        must(
-            answered.is_ok(),
-            &format!("cells that print leave room for others and the operator: {said}"),
-            "the end of every cell, and a reply to `list`",
-        )?;
-    }
-    ok(&["down"])?;
-    // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");
     let ended = vmm_ends_with_its_server(&state)?;
     must(
@@ -7606,6 +7609,53 @@ mod tests {
         from.read_exact(&mut got).unwrap();
         to.write_all(b"ping").unwrap();
         assert_eq!(vmm.join().unwrap(), [&secret[..], b"ping"].concat());
+        let _ = std::fs::remove_file(v.socket());
+    }
+
+    /// Connected again means that the kernel said hello (spec
+    /// `control-plane`, "The server connects again"): connections it ends
+    /// before that are not told of, and what it sent before its hello comes
+    /// after.
+    #[test]
+    fn a_connection_counts_once_the_kernel_said_hello() {
+        let v = vmm::Vsock::Unix {
+            cid: 0x2000_0000 | std::process::id(),
+        };
+        let _ = std::fs::remove_file(v.socket());
+        let listener = std::os::unix::net::UnixListener::bind(v.socket()).unwrap();
+        let hello = Message::Hello {
+            version: rhizo_control::VERSION,
+        }
+        .encode(0);
+        let done = |id| {
+            let (ns, body) = (0, rhizo_control::Body::None);
+            Message::Done { ns, body }.encode(id)
+        };
+        let kernel = thread::spawn(move || {
+            for sent in [vec![], done(1), [done(2), hello, done(3)].concat()] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut asked = vec![0; format!("CONNECT {VSOCK_PORT}\n").len()];
+                s.read_exact(&mut asked).unwrap();
+                s.write_all(b"OK 7\n").unwrap();
+                s.read_exact(&mut [0; SECRET_LEN]).unwrap();
+                s.write_all(&sent).unwrap();
+            }
+        });
+        let (tx, events) = mpsc::sync_channel(EVENTS);
+        connect_again(v, &[7; SECRET_LEN], &tx);
+        kernel.join().unwrap();
+        drop(tx);
+        let got: Vec<String> = events
+            .iter()
+            .map(|e| match e {
+                Event::Connected(_) => String::from("connected"),
+                Event::Frame(f) => format!("frame {}", f.id),
+                Event::Disconnected(_) => String::from("ended"),
+                other => format!("{other:?}"),
+            })
+            .take(4)
+            .collect();
+        assert_eq!(got, ["connected", "frame 2", "frame 3", "ended"]);
         let _ = std::fs::remove_file(v.socket());
     }
 

@@ -230,6 +230,22 @@ impl Watches {
             self.drop_route(route);
             return Vec::new();
         }
+        if !self.routes.contains_key(&frame.id)
+            && let Ok(Message::Output { .. }) = Message::decode(frame)
+        {
+            // Of a start whose reply was lost, which nobody watches now.
+            let route = Route {
+                client: 0,
+                id: 0,
+                version: frame.version,
+                ends: Some(0),
+                cell: None,
+                cells: Vec::new(),
+                accepted: false,
+                gone: true,
+            };
+            self.routes.insert(frame.id, route);
+        }
         let Some(route) = self.routes.get(&frame.id) else {
             return Vec::new();
         };
@@ -381,11 +397,13 @@ impl Watches {
         for id in ids {
             let route = self.routes.get_mut(&id).expect("listed above");
             out.extend(route.fail(Error::Failed, LOST));
-            if route.ends.is_none() {
-                self.routes.remove(&id);
-            } else if let Some((cell, true)) = route.cell {
+            if let Some((cell, true)) = route.cell {
                 // The kernel may have accepted it.
                 self.learn(id, cell);
+            } else if !route.accepted {
+                // Its reply will not come. If it was a start that watches,
+                // its first output enters it again (`kernel`).
+                self.routes.remove(&id);
             }
         }
         out

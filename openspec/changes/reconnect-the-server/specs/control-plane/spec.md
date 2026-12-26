@@ -17,6 +17,10 @@ lost, and between which two some are.
 - **WHEN** a client asks for something before the server is connected again
 - **THEN** it gets an error at once that says nothing was done, and the same request on the same client connection is answered later
 
+#### Scenario: Connections the kernel does not take
+- **WHEN** the kernel ends new connections before its hello, then takes one
+- **THEN** only that one counts as connected, and the audit log has one `reconnected` record
+
 #### Scenario: Records lost with the connection
 - **WHEN** the kernel's first record after a new connection is numbered 8, the last one logged is 2, and it says that 2 were dropped
 - **THEN** the log has a `records-lost` record from 2 to 8 with a count of 3 before it, and `rhizo audit verify` reports 3 missing records

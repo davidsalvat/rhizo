@@ -15,6 +15,14 @@ The thread that empties the queue then:
    thread puts `Event::Connected` in the queue, and only then do requests go
    out over the new connection.
 
+Connected means that the kernel said hello there. The VMM can accept a
+connection that the kernel then resets: on QEMU any local process can connect,
+which replaces one whose secret has not come yet, and a secret that takes over
+2 s is refused. The thread tries again after 20 ms, and neither the log nor any
+client sees those attempts. The kernel may send output and records before its
+hello, as it admits a connection while it sends: they are handled after
+`Event::Connected`.
+
 A request is entered in the server's table and sent under one lock, the
 writer's. So it belongs to one connection: it cannot be entered before the
 end, answered with an error, and sent after.
@@ -25,6 +33,8 @@ output may be gone. The kernel still has the watch, so the server ends it with
 names its cell, and the first output of a `run` or `fork` tells it. Output
 that still comes for such a watch goes to the next client that attaches, as
 that of any client that went.
+So the server keeps nothing for a `run` or `fork` whose reply was lost: its
+output, if it ever comes, is enough to end the watch.
 
 ## D2: A bound without a deadlock
 
