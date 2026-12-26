@@ -19,7 +19,8 @@
 //!   into the other and prints `moved`;
 //! - `burst`: writes 100 KiB into `/v/burst`, calls `fsync`, prints `ready`
 //!   and waits for a file `/go`; then writes 1 MiB there, more than a
-//!   volume's requests carry at once, calls `fsync` and prints `burst`;
+//!   volume's requests carry at once, calls `fsync` and prints `burst`, or
+//!   `eio` if a call failed with `EIO`;
 //! - `across`: reads half of `/v/across`, removes `/v/gone` while it is open,
 //!   works in `/v`, prints `ready` and waits for `/go`; then reads the rest,
 //!   the removed file and its directory, and prints `across`, or `loaded`
@@ -344,8 +345,13 @@ fn main() -> i32 {
             write_pieces(fd, 1, true);
             print(b"ready\n");
             wait_for(c"/go");
-            write_pieces(fd, 10, true);
-            print(b"burst\n");
+            let data = [0; PIECE];
+            let mut written = (0..10).map(|i| pwrite(fd, &data, i * PIECE));
+            if written.any(|n| n == EIO) || fsync(fd) == EIO {
+                print(b"eio\n");
+            } else {
+                print(b"burst\n");
+            }
         }
         Some(b"across") => across(),
         Some(b"share") => share(),

@@ -132,7 +132,9 @@ use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeBind, detach_volume, hold_volume_sends, volume_asked, volume_waited};
+pub use volumes::{
+    VolumeBind, detach_volume, hold_volume_sends, volume_asked, volume_number, volumes_served,
+};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
 

@@ -664,7 +664,10 @@ log and tree, as for snapshots.
   the disk has no room for wait, one of each volume in turn, and no other
   goes before them, whatever cells call meanwhile. So a volume waits behind
   one request of each other, not behind all it has. Whether its cell still
-  lives makes no difference: the boot CPU's poll sends what waits.
+  lives makes no difference: the boot CPU's poll sends what waits. If
+  the disk is lost, each of them fails instead. Room for all that a volume
+  can have waiting (8 requests) is made as it is attached, so waiting never
+  needs memory.
 - A removed file's blocks, or a removed volume's, are never readable
   again: a block never written reads as zeros without touching the disk.
   The bytes stay in the host's file until overwritten.
