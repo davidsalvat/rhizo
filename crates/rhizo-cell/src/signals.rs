@@ -331,15 +331,13 @@ impl Signals {
         threads as u64 * (2 * Self::THREAD_BYTES + 8)
     }
 
-    /// Forgets the senders `keeps` does not name, as those of another domain
-    /// are not shown (0): a sender's number means a cell only in the domain
-    /// it was sent in, and in another it may be some other cell's.
-    pub fn forget_senders(&mut self, keeps: impl Fn(u32) -> bool) {
+    /// Gives the senders the numbers `now` says they have, 0 for those not
+    /// shown: a number means a cell only in the domain it was sent in, and
+    /// in another it may be some other cell's.
+    pub fn rename_senders(&mut self, now: impl Fn(u32) -> u32) {
         let queued = self.queued.iter_mut().map(|q| &mut q.info);
         for info in self.infos.iter_mut().chain(queued) {
-            if !keeps(info.pid) {
-                info.pid = 0;
-            }
+            info.pid = now(info.pid);
         }
     }
 
@@ -783,9 +781,9 @@ mod tests {
         assert_eq!(s.take(1, SIGUSR1), None, "once");
     }
 
-    /// Senders of another domain have no number in this one.
+    /// Senders have the numbers given, pending and queued alike.
     #[test]
-    fn signals_forget_senders_of_another_domain() {
+    fn signals_rename_their_senders() {
         let mut s = Signals::new();
         for (sig, pid) in [
             (SIGUSR1, 3),
@@ -796,10 +794,10 @@ mod tests {
         ] {
             assert_eq!(s.post(sig, 0, from(pid)), Ok(true));
         }
-        s.forget_senders(|pid| pid == 3 || pid == 5);
-        assert_eq!(s.take(1, SIGUSR1), Some(from(3)));
+        s.rename_senders(|pid| if pid == 3 || pid == 5 { pid + 10 } else { 0 });
+        assert_eq!(s.take(1, SIGUSR1), Some(from(13)));
         assert_eq!(s.take(1, SIGTERM), Some(from(0)));
-        for pid in [3, 5, 0] {
+        for pid in [13, 15, 0] {
             assert_eq!(s.take(1, SIGRTMIN), Some(from(pid)));
         }
     }

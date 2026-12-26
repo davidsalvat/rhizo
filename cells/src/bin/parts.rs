@@ -27,8 +27,11 @@ const WIPEONFORK: usize = 18;
 const KEEPONFORK: usize = 19;
 const PAGE: usize = 4096;
 const PARTS: usize = 512;
-/// Parts written by a round: more than the kernel copies one by one.
+/// Parts written by a round: more than the kernel copies one by one,
+/// each in a group of its own (32 KiB, design D2 of `cow-groups`), as a
+/// write copies its whole group.
 const WRITTEN: usize = 16;
+const GROUP: usize = 8;
 
 fn main() -> i32 {
     // Twice the size, for a 2 MiB page on 2 MiB wherever it lies.
@@ -47,7 +50,7 @@ fn main() -> i32 {
     yield_now();
     let mode = arg(1).unwrap_or(b"mark");
     if mode == b"late" {
-        (0..WRITTEN).for_each(write);
+        (0..WRITTEN).map(|k| k * GROUP).for_each(write);
         print(b"filled\n");
         yield_now();
     }
@@ -66,7 +69,7 @@ fn main() -> i32 {
         }
         _ => advise(0, 1, WIPEONFORK),
     }
-    (1..WRITTEN).for_each(write);
+    (1..WRITTEN).map(|k| k * GROUP).for_each(write);
     print(b"marked\n");
     yield_now();
     // SAFETY: a part of the mapping.

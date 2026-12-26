@@ -343,6 +343,21 @@ impl Tlb for CpuTlb {
             );
         }
     }
+
+    /// The parts of a group (design D6 of `cow-groups`): one barrier
+    /// before and one after all their invalidations.
+    fn flush_some(&mut self, virt: u64, parts: u8) {
+        // SAFETY: as in `flush_page`: invalidations only drop cached
+        // entries, ordered after the table writes before them.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        for i in (0..8).filter(|i| parts & (1 << i) != 0) {
+            let page = ((virt + i * 4096) >> 12) & 0xfff_ffff_ffff;
+            // SAFETY: as above.
+            unsafe { asm!("tlbi vaae1is, {page}", page = in(reg) page, options(nostack)) };
+        }
+        // SAFETY: as above; completes them on every core.
+        unsafe { asm!("dsb ish", "isb", options(nostack)) };
+    }
 }
 
 /// Drops every EL1 translation and walk-cache entry on every core (inner

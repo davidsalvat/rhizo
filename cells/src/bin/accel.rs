@@ -54,9 +54,16 @@
 //!   in their places and leave nothing, against a second session without
 //!   them; then a turn for as many tokens as an answer carries; prints
 //!   `most N`, the tokens it got;
-//! - `flood LABEL`: sends [`FLOOD`] turns before it reads any answer, then
-//!   reads answers while they are `EAGAIN`, up to those past the 64 the
-//!   kernel keeps, and prints `refused N`;
+//! - `whole LABEL`: sends [`WHOLE`] turns for as many tokens as an answer
+//!   carries, prints `sent`, waits for a line, reads their answers and
+//!   prints `whole N`, how many came whole;
+//! - `flood LABEL`: sends turns, each for another number of tokens than the
+//!   last, until its descriptor takes no more for 300 ms, prints `sent N`
+//!   and waits for a line; reads an answer for each, those of a failure
+//!   after the others, takes one more turn, and prints `answered N failed
+//!   N`;
+//! - `stuck LABEL`: prints `open` and sends turns, reading no answer, until
+//!   a send fails, and prints `refused E`, its error number;
 //! - `none LABEL PORT ADDR`: opens `/run/rhizo/accel/LABEL` and connects a
 //!   TCP socket to ADDR:PORT, the broker's address, and prints `open E
 //!   connect E`, each an error number (0 for none).
@@ -464,22 +471,109 @@ fn none(label: &[u8], port: u16, ip: [u8; 4]) {
     print(b"\n");
 }
 
-/// Turns `flood` sends.
-const FLOOD: usize = 100;
+/// Turns `whole` sends: one more than the answers a queue holds.
+const WHOLE: usize = 5;
+
+fn whole(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    let fd = fd as usize;
+    for _ in 0..WHOLE {
+        send(fd, ANSWER_MAX, &[]);
+    }
+    print(b"sent\n");
+    line();
+    let mut all = [0u8; 64 << 10];
+    let read = [fd, all.as_mut_ptr() as usize, all.len(), 0, 0, 0];
+    let mut whole = 0;
+    for _ in 0..WHOLE {
+        whole += usize::from(syscall(nr::READ, read) == all.len() as isize && all[..4] == [0; 4]);
+    }
+    print(b"whole ");
+    print_number(whole);
+    print(b"\n");
+}
+
+#[cfg(target_arch = "aarch64")]
+const PPOLL: usize = 73;
+#[cfg(target_arch = "x86_64")]
+const PPOLL: usize = 271;
+
+/// Tokens turn `i` of `flood` asks for.
+fn asked(i: usize) -> u32 {
+    1 + i as u32 % 7
+}
 
 fn flood(label: &[u8]) {
     let fd = open(label);
     check(fd >= 0, "open a session");
-    for _ in 0..FLOOD {
-        send(fd as usize, 1, &[]);
+    let fd = fd as usize;
+    let flags = |f: usize| check(syscall(nr::FCNTL, [fd, 4, f, 0, 0, 0]) == 0, "F_SETFL");
+    flags(0o4000); // O_NONBLOCK
+    let mut sent = 0;
+    loop {
+        let turn = asked(sent).to_le_bytes();
+        match syscall(nr::WRITE, [fd, turn.as_ptr() as usize, 4, 0, 0, 0]) {
+            4 => {
+                sent += 1;
+                continue;
+            }
+            e => check(e == -11, "EAGAIN from a full queue"),
+        }
+        // `struct pollfd`: POLLOUT.
+        let poll = [fd as u32, 4];
+        let wait: [usize; 2] = [0, 300_000_000];
+        let (poll, wait) = (poll.as_ptr() as usize, wait.as_ptr() as usize);
+        if syscall(PPOLL, [poll, 1, wait, 0, 8, 0]) == 0 {
+            break;
+        }
     }
+    print(b"sent ");
+    print_number(sent);
+    print(b"\n");
+    line();
+    flags(0);
     let mut out = [0u32; 1024];
-    let mut refused = 0;
-    while refused < FLOOD - 64 && answer(fd as usize, &mut out) == Err(11) {
-        refused += 1;
+    let mut answered = 0;
+    while answered < sent {
+        match answer(fd, &mut out) {
+            Ok(n) => check(n == asked(answered) as usize, "the answers in order"),
+            Err(e) => {
+                check(e == 5, "EIO");
+                break;
+            }
+        }
+        answered += 1;
     }
+    let failed = sent - answered;
+    for _ in 1..failed {
+        check(
+            answer(fd, &mut out) == Err(5),
+            "the turns after a failed one",
+        );
+    }
+    check(turn(fd, 9, &[], &mut out) == Ok(9), "one more turn");
+    print(b"answered ");
+    print_number(answered);
+    print(b" failed ");
+    print_number(failed);
+    print(b"\n");
+}
+
+fn stuck(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    print(b"open\n");
+    let turn = 1u32.to_le_bytes();
+    let args = [fd as usize, turn.as_ptr() as usize, 4, 0, 0, 0];
+    let refused = loop {
+        let n = syscall(nr::WRITE, args);
+        if n != 4 {
+            break -n;
+        }
+    };
     print(b"refused ");
-    print_number(refused);
+    print_number(refused as usize);
     print(b"\n");
 }
 
@@ -514,7 +608,9 @@ fn main() -> i32 {
         Some(b"parts") => context(label, 9, Wait::Line, Before::Again),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
+        Some(b"whole") => whole(label),
         Some(b"flood") => flood(label),
+        Some(b"stuck") => stuck(label),
         Some(b"none") => none(
             label,
             arg(3).map_or(0, number) as u16,

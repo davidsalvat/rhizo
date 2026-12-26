@@ -8,7 +8,7 @@
 
 use super::*;
 use rhizo_abi::Delivered;
-use rhizo_cell::signals::{Notice, Notices, SIGKILL};
+use rhizo_cell::signals::{Notice, Notices, SIGKILL, Signals};
 use rhizo_hal::PhysicalMemory;
 use rhizo_snapshot::SignalState;
 
@@ -282,6 +282,18 @@ impl Host {
             self.held_signals.take(id);
         }
     }
+}
+
+/// Gives the senders in `signals`, of a cell now in another domain, their
+/// numbers there: `numbers` has what each that came along had and has now.
+/// Any other, whose number may be another cell's there, is not shown (0).
+#[cold]
+#[inline(never)]
+pub(super) fn moved(signals: &mut Signals, numbers: &[(u32, u32)]) {
+    signals.rename_senders(|pid| {
+        let known = numbers.iter().find(|n| pid != 0 && n.0 == pid);
+        known.map_or(0, |n| n.1)
+    });
 }
 
 /// `notice` as a cell of `domain` gets it: a sender's number means nothing
