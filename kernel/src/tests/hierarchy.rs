@@ -999,6 +999,7 @@ fn copies_of_a_secret() {
     all.retain(|f| f.id != asker);
     assert_eq!(all.len(), 1, "one copy");
     assert_eq!(all[0].output, b"wiped\n");
+    assert_eq!(all[0].ending, Ending::Exit(0));
 }
 
 /// One round of [`a_reserved_root_copies_file_pages`].

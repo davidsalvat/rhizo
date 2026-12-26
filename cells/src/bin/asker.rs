@@ -817,15 +817,22 @@ fn secret(asks: bool) -> i32 {
             0,
             false,
             false,
-            false,
+            true,
         );
         send(k, SPAWN, p.get(), &[]);
-        let (got, buf, _, _) = reply_frame(k);
+        let (got, buf, fds, _) = reply_frame(k);
         if got <= 0 {
             break; // the copy
         }
         line(b"asked", errno_of(&buf));
-        rhizo_cells::sleep_ns(20_000_000);
+        if n < 3 {
+            rhizo_cells::sleep_ns(20_000_000);
+            continue;
+        }
+        // This cell's end would end its copy: until the copy's channel ends.
+        let mut byte = 0u8;
+        let end = [fds[0] as usize, &raw mut byte as usize, 1, 0, 0, 0];
+        check(syscall(nr::READ, end) == 0, "the copy's end");
     }
     let all = |byte: u8| page.iter().all(|&b| core::hint::black_box(b) == byte);
     print(match (all(1), all(0)) {
