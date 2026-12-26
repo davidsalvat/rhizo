@@ -767,6 +767,96 @@ fn a_cut_while_a_volume_is_made_or_removed() {
     }
 }
 
+/// The host shows a table it has not on disk: a volume used by it must not
+/// go with it.
+#[test]
+fn a_table_whose_flush_failed_is_durable_before_it_is_used() {
+    let (disk, _) = made(SMALL);
+    let one = disk.table().unwrap().unwrap();
+    let (two, ops) = one.create(b"new", [2; 16], SMALL, BLOCKS, CRC).unwrap();
+    let mut after = [0, 0];
+    for failed in (0..ops.len()).filter(|&i| matches!(ops[i], Op::Flush)) {
+        for seed in 0..64 {
+            let mut d = disk.clone();
+            d.run(&ops[..failed], usize::MAX);
+            d.fail(coin(seed));
+            // The same kernel, or one started since.
+            let blocks = [0, 1, 2, 3].map(|at| d.read(at));
+            let opened = Table::open(blocks.each_ref(), BLOCKS, CRC).unwrap();
+            let (shown, again) = opened.expect("a store");
+            assert!(shown == one || shown == two);
+            for steps in 1..=again.len() {
+                let mut d = d.clone();
+                d.run(&again, steps);
+                d.cut(coin(seed));
+                let t = d.table().unwrap().unwrap();
+                assert!(t == one || t == two, "cut while it is written");
+            }
+            d.run(&again, usize::MAX);
+            after[usize::from(shown == two)] += 1;
+            let mut m = Machine::new(d, shown.volumes.last().unwrap());
+            let fd = m.open("/v/f", CREATE).unwrap();
+            m.write(fd, 0, b"kept").unwrap();
+            m.sync();
+            m.disk.cut(|| false);
+            assert_eq!(m.disk.table(), Ok(Some(shown.clone())));
+            let dump = Machine::new(m.disk, shown.volumes.last().unwrap()).dump();
+            assert_eq!(dump["/v/f"], Some(b"kept".to_vec()));
+        }
+    }
+    assert!(after[0] > 0 && after[1] > 0, "{after:?}");
+}
+
+/// A volume with room to grow: its parts are where its room says, it takes
+/// no more than its size, and attaching it reads no more of its log.
+#[test]
+fn a_volume_with_room_keeps_to_its_size() {
+    let room = Shape {
+        blocks: 4000,
+        files: 1000,
+        ..SMALL
+    };
+    let (mut disk, _) = made(room);
+    let mut t = disk.table().unwrap().unwrap();
+    t.generation += 1;
+    t.volumes[0].shape = SMALL;
+    disk.run(&t.write(CRC), usize::MAX);
+    assert_eq!(disk.table(), Ok(Some(t.clone())));
+    let entry = &t.volumes[0];
+    // The next volume goes after its room.
+    let (two, _) = t.create(b"b", [2; 16], SMALL, BLOCKS, CRC).unwrap();
+    assert_eq!(two.volumes[1].start, entry.start + room.region());
+
+    let mut m = Machine::new(disk, entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    let full = pattern(5, SMALL.blocks as usize * BLOCK);
+    for _ in 0..40 {
+        m.write(fd, 0, &full).unwrap();
+        m.sync();
+    }
+    let more = m.write(fd, full.len() as u64, b"x");
+    assert_eq!(more, Err(Error::NoSpace));
+    let used = [
+        (0, 2),
+        (room.log_at(0), SMALL.log()),
+        (room.log_at(1), SMALL.log()),
+        (room.data_at(), u64::from(SMALL.data())),
+    ];
+    for &at in m.disk.kept.keys().filter(|&&at| at >= entry.start) {
+        let at = at - entry.start;
+        let inside = used.iter().any(|&(from, n)| (from..from + n).contains(&at));
+        assert!(inside, "block {at}");
+    }
+    let mut a = Attach::new(entry.clone(), None, CRC);
+    let mut read = 0;
+    while let Some((at, blocks)) = a.next() {
+        read += blocks as u64;
+        a.done(|i, b| *b = m.disk.read(at + i as u64)).unwrap();
+    }
+    assert!(read < 4 * SMALL.log(), "{read} blocks");
+    assert_eq!(Machine::new(m.disk, entry).dump()["/v/f"], Some(full));
+}
+
 #[test]
 fn volumes_get_holes_and_never_what_was_there() {
     let shape = SMALL;
@@ -835,8 +925,8 @@ fn names(disk: &Disk, entry: &Entry) -> Vec<String> {
 fn a_damaged_last_commit_is_dropped_and_reported() {
     let (good, entry) = three_commits();
     assert_eq!(attach(&good, &entry).unwrap().1, None);
-    let log = entry.start + entry.shape.log_at(1);
-    let data = entry.start + entry.shape.data_at();
+    let log = entry.start + entry.room.log_at(1);
+    let data = entry.start + entry.room.data_at();
     // Its record, then its data.
     for at in [log + 3, data + 2] {
         let mut d = good.clone();
@@ -856,7 +946,7 @@ fn a_damaged_last_commit_is_dropped_and_reported() {
 #[test]
 fn damage_before_the_last_commit_refuses_the_volume() {
     let (good, entry) = three_commits();
-    let log = entry.start + entry.shape.log_at(1);
+    let log = entry.start + entry.room.log_at(1);
     for at in [entry.start, entry.start + 1, log, log + 1, log + 2] {
         let mut d = good.clone();
         d.kept.get_mut(&at).unwrap()[17] ^= 1;
@@ -1340,8 +1430,8 @@ fn a_commit_never_acknowledged_may_go_when_writing_it_again_fails() {
 #[test]
 fn a_last_commit_that_changes_fails_the_volume_unwritten() {
     let (good, entry) = three_commits();
-    let log = entry.start + entry.shape.log_at(1);
-    let data = entry.start + entry.shape.data_at();
+    let log = entry.start + entry.room.log_at(1);
+    let data = entry.start + entry.room.data_at();
     // Its record, then its data.
     for at in [log + 3, data + 2] {
         let mut m = Machine::new(good.clone(), &entry);

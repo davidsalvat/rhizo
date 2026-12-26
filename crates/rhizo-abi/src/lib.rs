@@ -9,11 +9,13 @@
 
 extern crate alloc;
 
+mod devices;
 mod exec;
 mod files;
 mod packets;
 mod pages;
 mod poll;
+mod proc;
 mod signals;
 mod sockets;
 mod streams;
@@ -150,6 +152,8 @@ enum Sys {
     Rename,
     Getcwd,
     Chdir,
+    Fchdir,
+    Utimensat,
     Ftruncate,
     Fsync,
     Dup,
@@ -295,6 +299,8 @@ impl Arch {
             (Arch::X86_64, 82) => Rename,
             (Arch::Aarch64, 17) | (Arch::X86_64, 79) => Getcwd,
             (Arch::Aarch64, 49) | (Arch::X86_64, 80) => Chdir,
+            (Arch::Aarch64, 50) | (Arch::X86_64, 81) => Fchdir,
+            (Arch::Aarch64, 88) | (Arch::X86_64, 280) => Utimensat,
             (Arch::Aarch64, 46) | (Arch::X86_64, 77) => Ftruncate,
             // fsync, fdatasync
             (Arch::Aarch64, 82 | 83) | (Arch::X86_64, 74 | 75) => Fsync,
@@ -784,11 +790,14 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// Counts `counted` against the cell's memory and holds the memory of a
     /// copy of `bytes`, until `release`. What a cell with a memory limit
     /// counts is set aside for it already, and so is the room its limit
-    /// leaves, which a longer block `list` of its own file may take: only
-    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    /// leaves, which `list` of them may take: only the rest is asked of the
+    /// kernel (design D2 of `bound-file-copies`).
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
-            Some(left) => ((counted + list.min(left)).min(bytes), 0),
+            Some(left) => (
+                (counted + list.min(left.saturating_sub(counted))).min(bytes),
+                0,
+            ),
             None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
@@ -878,8 +887,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     }
 
     /// Runs `op` on the cell's files. If it would copy what other cells
-    /// share, the memory is asked for and held, and `op` runs once more;
-    /// without it, `NoMemory`, and nothing changed.
+    /// share, the memory is asked for and held, and `op` runs once more,
+    /// or twice: a volume's tables come first, then what is in them. Without
+    /// it, `NoMemory`, and nothing changed.
     #[inline(always)]
     fn copying<R>(
         &mut self,
@@ -891,7 +901,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         loop {
             match op(self) {
                 Ok(done) if !given => return Ok(done),
-                Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
+                Err(rhizo_fs::Error::NoMemory) if self.next_copies(&mut given) => {}
                 done => {
                     if given {
                         self.end_copies();
@@ -900,6 +910,18 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
                 }
             }
         }
+    }
+
+    /// Ends what is `given`, which was not enough, and gives what the last
+    /// operation would copy. Returns whether it is given.
+    #[cold]
+    #[inline(never)]
+    fn next_copies(&mut self, given: &mut bool) -> bool {
+        if *given {
+            self.end_copies();
+        }
+        *given = self.give_copies();
+        *given
     }
 
     /// What [`give_copies`](Self::give_copies) held and gave is over.
@@ -983,6 +1005,14 @@ const BLOCK: i64 = i64::MIN;
 const VOLUME: i64 = BLOCK + 1;
 /// As [`BLOCK`], with the thread's [`Wait::Commit`] already set.
 const COMMIT: i64 = BLOCK + 2;
+/// As [`BLOCK`], of a call that moves bytes and gives up the CPU between two
+/// pieces, its count in [`Thread::done`] ([`Outcome::Yield`]).
+const PIECE: i64 = BLOCK + 3;
+/// As [`PIECE`], at the descriptor's own offset: the other threads of the
+/// cell wait for the end of the call (design D4 of `bound-long-calls`).
+const OWN_PIECE: i64 = BLOCK + 4;
+/// As [`BLOCK`]: a read of a device, which [`Abi::read_device`] makes.
+const DEVICE: i64 = BLOCK + 5;
 /// Bytes copied per step when moving data between a cell and the kernel.
 const CHUNK: usize = 256;
 const MAP_PRIVATE: u64 = 0x02;
@@ -1116,11 +1146,19 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
-            if let Wait::Closed = cell.threads.current().wait {
+            let tid = cell.threads.current().tid;
+            if cell.threads.waits_for_open(tid) {
+                // Made again, runnable, once the memory call of another
+                // thread ended (design D4 of `bound-long-calls`).
+                cell.regs_mut().pc -= self.arch.syscall_len();
+                return Outcome::Block;
+            }
+            let wait = cell.threads.current().wait;
+            if let Wait::Closed = wait {
                 return Self::end_closed(cell);
             }
             cell.threads.looked();
-            Some(cx.fs.changes())
+            Some((cx.fs.changes(), wait == Wait::Cut))
         } else {
             None
         };
@@ -1148,6 +1186,7 @@ impl Abi {
                 | Sys::Renameat2
                 | Sys::Rename
                 | Sys::Chdir
+                | Sys::Fchdir
                 | Sys::Ftruncate
                 | Sys::Dup
                 | Sys::Dup2
@@ -1278,9 +1317,9 @@ impl Abi {
             Some(Sys::Shutdown) => sockets::shutdown(cx, a[0], a[1]),
             Some(Sys::Setsockopt) => sockets::setsockopt(cx, a),
             Some(Sys::Getsockopt) => sockets::getsockopt(cx, a),
-            Some(Sys::Brk) => brk(cell, cx, a[0]),
-            Some(Sys::Mmap) => mmap(cell, cx, a),
-            Some(Sys::Munmap) => munmap(cx, a[0], a[1]),
+            Some(Sys::Brk) => return memory_call(cell, cx, self.arch, a, brk),
+            Some(Sys::Mmap) => return memory_call(cell, cx, self.arch, a, mmap),
+            Some(Sys::Munmap) => return memory_call(cell, cx, self.arch, a, munmap),
             Some(Sys::Getpid) => cell.pid as i64,
             Some(Sys::Gettid) => cell.threads.current().tid as i64,
             Some(Sys::SetTidAddress) => {
@@ -1299,7 +1338,7 @@ impl Abi {
             Some(Sys::SchedGetscheduler) => sched_policy(cell, cx, a[0], None),
             // Declined on purpose, as `rseq`: libuv falls back to `epoll`.
             Some(Sys::IoUringSetup) => -ENOSYS,
-            Some(Sys::Getrandom) => return self.getrandom(cell, cx, a[0], a[1]),
+            Some(Sys::Getrandom) => return self.fill_all(cell, cx, true, a[0], a[1]),
             Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
             Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
@@ -1318,7 +1357,7 @@ impl Abi {
             Some(Sys::RtSigtimedwait) => return signals::rt_sigtimedwait(cell, cx, a),
             Some(Sys::Ioctl) => files::ioctl(cx, a[0], a[1], a[2]),
             Some(Sys::ArchPrctl) => arch_prctl(cell, cx, a[0], a[1]),
-            Some(Sys::Mprotect) => mprotect(cell, cx, a[0], a[1], a[2]),
+            Some(Sys::Mprotect) => return memory_call(cell, cx, self.arch, a, mprotect),
             Some(Sys::Sysinfo) => sysinfo(cell, cx, a[0]),
             Some(Sys::Statx) => files::statx(cx, a),
             // One CPU: what a cell's threads may count on running at once.
@@ -1377,12 +1416,15 @@ impl Abi {
                 self.replaced(cell, cx, a[0]);
                 files::close(cx, a[0])
             }
-            Some(Sys::Read) => files::read(cx, cell.threads.current_mut(), a[0], a[1], a[2], None),
+            Some(Sys::Read) => {
+                let thread = cell.threads.current_mut();
+                files::read(cx, thread, cell.id, a[0], a[1], a[2], None)
+            }
             Some(Sys::Pread) => match a[3] as i64 {
                 at if at < 0 => -EINVAL,
                 at => {
                     let thread = cell.threads.current_mut();
-                    files::read(cx, thread, a[0], a[1], a[2], Some(at as u64))
+                    files::read(cx, thread, cell.id, a[0], a[1], a[2], Some(at as u64))
                 }
             },
             Some(Sys::Pwrite) => match a[3] as i64 {
@@ -1404,6 +1446,8 @@ impl Abi {
             Some(Sys::Rename) => files::renameat(cx, [AT_FDCWD, a[0], AT_FDCWD, a[1], 0, 0], 0),
             Some(Sys::Getcwd) => files::getcwd(cx, a[0], a[1]),
             Some(Sys::Chdir) => files::chdir(cx, a[0]),
+            Some(Sys::Fchdir) => (cx.fs.fchdir(a[0] as u32)).map_or_else(files::err, |()| 0),
+            Some(Sys::Utimensat) => files::utimensat(cx, a),
             Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
             Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
@@ -1488,12 +1532,17 @@ impl Abi {
         // Another thread of the cell may wait for what changed in its pipes,
         // event counters or `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
-        if let Some(seen) = fs_seen {
+        let mut was_cut = false;
+        if let Some((seen, cut)) = fs_seen {
             wake_on_fs_change(cell, cx.fs.changes() != seen);
+            was_cut = cut;
         }
         // One comparison with a number the instruction holds: no Linux result
         // is that low.
         if result <= -4096 {
+            if result == DEVICE {
+                return self.read_device(cell, cx, a);
+            }
             if result != BLOCK {
                 let outcome = self.wait_for_disk(cell, result);
                 cx.services.disk_wanted(cx.fs);
@@ -1503,16 +1552,27 @@ impl Abi {
             cell.threads.block(Wait::Io { until: cx.deadline });
             return Outcome::Block;
         }
+        // A signal that came between two pieces waited for this.
+        if was_cut && cell.signals.is_some() {
+            cell.regs_mut().gpr[0] = result as u64;
+            return Outcome::Signal;
+        }
         // The result goes in x0 / rax, which is gpr[0] on both.
         cell.regs_mut().gpr[0] = result as u64;
         Outcome::Resume
     }
 
     /// The calling thread waits for the disk, as `result` says ([`VOLUME`]
-    /// or [`COMMIT`]).
+    /// or [`COMMIT`]), or can run and stopped between two pieces ([`PIECE`]
+    /// or [`OWN_PIECE`]).
     #[cold]
     #[inline(never)]
     fn wait_for_disk(&self, cell: &mut Cell, result: i64) -> Outcome {
+        if matches!(result, PIECE | OWN_PIECE) {
+            cell.threads.cut(result == OWN_PIECE);
+            cell.regs_mut().pc -= self.arch.syscall_len();
+            return Outcome::Yield;
+        }
         debug_assert!(matches!(result, VOLUME | COMMIT), "no such wait: {result}");
         let thread = cell.threads.current_mut();
         if result == VOLUME {
@@ -1559,11 +1619,23 @@ impl Abi {
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
             let (nr, a) = self.arch.call_in(&t.regs);
-            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, gone)) {
+            let Some(sys) = self.arch.decode(nr).filter(|sys| sys.uses(a, gone)) else {
                 continue;
-            }
+            };
             match &mut t.wait {
-                Wait::Again | Wait::Answered | Wait::Io { .. } | Wait::Volume => {
+                // Between two pieces of a read of a device: it gave these, or in a
+                // copy, which starts again, none ([`own_cuts`](Self::own_cuts)).
+                Wait::Ready
+                    if t.done & Thread::CUT != 0 && matches!(sys, Sys::Read | Sys::Pread) =>
+                {
+                    t.done = if self.cut {
+                        devices::given(t.done) as u32
+                    } else {
+                        0
+                    };
+                    t.wait = Wait::Closed;
+                }
+                Wait::Again | Wait::Answered | Wait::Cut | Wait::Io { .. } | Wait::Volume => {
                     t.wait = Wait::Closed;
                 }
                 Wait::Commit { result, .. } if t.done != 0 => {
@@ -1575,59 +1647,65 @@ impl Abi {
         }
     }
 
-    /// `getrandom(buf, len, flags)`: fills all of it, giving up the CPU
-    /// between two pieces when it is wanted. The other threads of the cell go
-    /// on meanwhile (design D4 of `bound-long-calls`).
-    #[inline(never)]
-    fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-        &mut self,
-        cell: &mut Cell,
-        cx: &mut Context<'_, F, M, T, A, S>,
-        addr: u64,
-        len: u64,
-    ) -> Outcome {
-        const PIECE: u64 = 16 * 1024;
-        let was_cut = cell.threads.current().done & Thread::CUT != 0;
-        if was_cut {
-            self.own_cuts(cell);
-        }
-        let before = core::mem::take(&mut cell.threads.current_mut().done);
-        let mut done = match before & Thread::CUT {
-            0 => 0,
-            _ => u64::from(before & !Thread::CUT) * PIECE,
-        };
-        let result = 'call: loop {
-            let end = len.min(done + PIECE);
-            while done < end {
-                let n = (end - done).min(CHUNK as u64) as usize;
-                let mut buf = [0u8; CHUNK];
-                cx.services.random(&mut buf[..n]);
-                if cx.write(addr.wrapping_add(done), &buf[..n]).is_err() {
-                    break 'call if done == 0 { -EFAULT } else { done as i64 };
-                }
-                done += n as u64;
-            }
-            if done >= len {
-                break done as i64;
-            }
-            if cx.services.wanted(cell.id) {
-                self.own_cuts(cell);
-                let t = cell.threads.current_mut();
-                t.done = Thread::CUT | (done / PIECE) as u32;
-                t.regs.pc -= self.arch.syscall_len();
-                return Outcome::Yield;
-            }
-        };
-        cell.regs_mut().gpr[0] = result as u64;
-        // A signal that came between two pieces waited for the end.
-        match cell.signals {
-            Some(_) if was_cut => Outcome::Signal,
-            _ => Outcome::Resume,
+    /// Readies `cell`, one of whose threads was cut in the middle of a call,
+    /// for the next [`handle`](Self::handle), which goes on with it, without
+    /// the thread making the call again.
+    pub fn go_on(&self, cell: &mut Cell) {
+        cell.threads.make_current(cell.threads.open);
+        cell.regs_mut().pc += self.arch.syscall_len();
+        // A memory call sees to it itself.
+        if cell.threads.current().done & Thread::CUT == 0 {
+            cell.threads.open = 0;
         }
     }
 
+    /// Called before `cell` is suspended or becomes a template: its memory
+    /// call cut half way, if any, is made again from its start, and what the
+    /// call mapped where that start would meet it goes (design D2 of
+    /// `bound-long-calls`). `false` when memory for a table of its own ran
+    /// out: the call then goes on, to fail for the same. A call that moves
+    /// bytes keeps its count, and goes on in the copy or after the load.
+    pub fn undo_cut<F: EntryFormat>(
+        &self,
+        cell: &mut Cell,
+        mem: &mut impl PhysicalMemory,
+        tlb: &mut impl Tlb,
+        frames: &mut impl Frames,
+    ) -> bool {
+        let pt = PageTable::<F>::from_root(cell.root);
+        let Some(t) = cell.threads.get(cell.threads.open) else {
+            return true;
+        };
+        if t.done & Thread::CUT == 0 {
+            return true;
+        }
+        let (nr, a) = self.arch.call_in(&t.regs);
+        let mapped = match self.arch.decode(nr) {
+            Some(Sys::Brk) if a[0] > cell.brk => {
+                let old_end = align_up(cell.brk, FRAME_SIZE);
+                Some((old_end, align_up(a[0], FRAME_SIZE) - old_end))
+            }
+            Some(Sys::Mmap) if a[3] & MAP_FIXED == 0 => {
+                let len = align_up(a[1], FRAME_SIZE);
+                Some((next_free(cell, len, a[3] & MAP_ANONYMOUS != 0), len))
+            }
+            _ => None,
+        };
+        let undone =
+            mapped.is_none_or(|(at, len)| space::unmap(&pt, mem, tlb, frames, at, len).is_ok());
+        let open = cell.threads.open;
+        if let Some(t) = cell.threads.get_mut(open) {
+            t.done = if undone { 0 } else { Thread::CUT | BACK as u32 };
+        }
+        if undone {
+            cell.threads.open = 0;
+        }
+        undone
+    }
+
     /// The first time a `getrandom` is cut in this cell, or goes on: any
-    /// progress its threads have is that of the cell it is a copy of. Asked
+    /// progress its threads have is that of the cell it is a copy of, and of
+    /// a `getrandom`, as a cut memory call ends before any other. Asked
     /// here so that a copy, made far more often, pays nothing.
     fn own_cuts(&mut self, cell: &mut Cell) {
         if !core::mem::replace(&mut self.cut, true) {
@@ -1736,8 +1814,8 @@ impl Abi {
     }
 }
 
-/// `writev`, or `readv` with `read`; made again after a wait, it skips the
-/// bytes `thread` already moved.
+/// `writev`, or `readv` with `read`; made again after a wait or between two
+/// pieces, it skips the bytes `thread` already moved.
 fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
@@ -1755,7 +1833,16 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     }
     let mut skip = u64::from(core::mem::take(&mut thread.done));
     let mut total = skip as i64;
+    let before = skip;
+    let mut look = skip + files::SMALL_LOOK;
     for i in 0..count {
+        if total as u64 >= look {
+            if let Some(result) = files::stops(cx, cell, fd, total as u64 - before) {
+                thread.done = total as u32; // at most `MAX_COUNT`
+                return result;
+            }
+            look = total as u64 + files::SMALL_LOOK;
+        }
         let mut entry = [0u8; 16];
         if cx.read(iov.wrapping_add(i * 16), &mut entry).is_err() {
             return if total == 0 { -EFAULT } else { total };
@@ -1772,12 +1859,18 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         let base = base.wrapping_add(skipped);
         let len = (len - skipped).min(files::MAX_COUNT.saturating_sub(total as u64));
         let n = if read {
-            files::read(cx, thread, fd, base, len, None)
+            match files::read(cx, thread, cell, fd, base, len, None) {
+                // Ends short, never to be gone on with: a copy would share
+                // the random bytes given.
+                DEVICE if total >= devices::PIECE as i64 && cx.services.wanted(cell) => break,
+                DEVICE => devices::read_some(cx, cell, fd, base, len),
+                n => n,
+            }
         } else {
             files::write_entry(cx, thread, cell, fd, base, len)
         };
         if n < 0 {
-            if n == VOLUME {
+            if matches!(n, VOLUME | PIECE | OWN_PIECE) {
                 thread.done += total as u32;
                 return n;
             }
@@ -1814,32 +1907,32 @@ fn user_rw() -> PageFlags {
 fn brk<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
-    want: u64,
-) -> i64 {
+    [want, ..]: [u64; 6],
+    before: Option<u64>,
+) -> Turn {
     if want < cell.brk_start || want > MMAP_BASE {
-        return cell.brk as i64;
+        return Turn::Done(cell.brk as i64);
     }
     let (old_end, new_end) = (align_up(cell.brk, FRAME_SIZE), align_up(want, FRAME_SIZE));
-    // Memory that cannot be had is refused before any of it is zeroed.
     let ok = if new_end > old_end {
-        cx.can_map(new_end - old_end)
-            && space::map_anonymous(
-                &cx.pt,
-                cx.mem,
-                cx.tlb,
-                cx.frames,
-                old_end,
-                new_end - old_end,
-                user_rw(),
-            )
-            .is_ok()
+        // Memory that cannot be had is refused before any of it is zeroed.
+        let room = before.is_some() || cx.can_map(new_end - old_end);
+        let range = old_end..new_end;
+        match room.then(|| map_parts(cell, cx, range, false, user_rw(), None, before)) {
+            Some(Ok(Some(parts))) => return Turn::Cut(parts),
+            mapped => mapped == Some(Ok(None)),
+        }
     } else {
-        new_end == old_end || munmap(cx, new_end, old_end - new_end) == 0
+        new_end == old_end
+            || match take_away(cell, cx, new_end, old_end, true, before) {
+                Turn::Done(result) => result == 0,
+                cut => return cut,
+            }
     };
     if ok {
         cell.brk = want;
     }
-    cell.brk as i64
+    Turn::Done(cell.brk as i64)
 }
 
 /// Whether `prot` asks for writable and executable memory.
@@ -1928,41 +2021,49 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
-) -> i64 {
+    before: Option<u64>,
+) -> Turn {
     const MAP_SHARED: u64 = 0x01;
     let (hint, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4], a[5]);
-    let anonymous = flags & MAP_ANONYMOUS != 0;
+    // A private mapping of `/dev/zero` is anonymous memory.
+    let anonymous = flags & MAP_ANONYMOUS != 0
+        || flags & MAP_SHARED == 0
+            && cx.fs.kind(fd as u32) == Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero))
+            && cx.fs.status_flags(fd as u32).is_ok_and(|f| f & 3 != 1);
     if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE == 0 && !anonymous {
-        return -ENODEV; // shared file mappings are not supported
+        return Turn::Done(-ENODEV); // shared file mappings are not supported
     }
     if len == 0 || flags & (MAP_SHARED | MAP_PRIVATE) != MAP_PRIVATE {
-        return -EINVAL;
+        return Turn::Done(-EINVAL);
     }
     if is_wx(prot) && !anonymous {
-        return -EACCES; // writable and executable: anonymous memory only
+        return Turn::Done(-EACCES); // writable and executable: anonymous memory only
     }
     let Some(len) = len
         .checked_add(FRAME_SIZE - 1)
         .map(|l| l & !(FRAME_SIZE - 1))
     else {
-        return -ENOMEM;
+        return Turn::Done(-ENOMEM);
     };
     // The file and its first page, checked before anything changes.
     let file = if anonymous {
         None
     } else {
         if !offset.is_multiple_of(FRAME_SIZE) {
-            return -EINVAL;
+            return Turn::Done(-EINVAL);
         }
         match (cx.fs.kind(fd as u32), cx.fs.status_flags(fd as u32)) {
-            (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return -EBADF,
+            (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return Turn::Done(-EBADF),
             (Ok(rhizo_fs::Kind::File), Ok(f)) if f & 3 != 1 => {}
-            (Ok(rhizo_fs::Kind::File), _) => return -EACCES, // write-only
-            _ => return -ENODEV,
+            (Ok(rhizo_fs::Kind::File), _)
+            | (Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero)), _) => {
+                return Turn::Done(-EACCES); // write-only
+            }
+            _ => return Turn::Done(-ENODEV),
         }
         match cx.fs.file(fd as u32) {
             Ok((ino, _)) => Some((ino, offset / FRAME_SIZE)),
-            Err(e) => return -e.errno(),
+            Err(e) => return Turn::Done(-e.errno()),
         }
     };
     let fixed = flags & MAP_FIXED != 0;
@@ -1974,79 +2075,221 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
                 .checked_add(len)
                 .is_none_or(|e| e > USER_END || rhizo_cell::reaches_kv(hint, e))
         {
-            return -EINVAL;
+            return Turn::Done(-EINVAL);
         }
         if hint < USER_START {
-            return -EPERM;
+            return Turn::Done(-EPERM);
         }
         hint
     } else {
-        let align = if len >= LARGE_PAGE_SIZE && anonymous {
-            LARGE_PAGE_SIZE
-        } else {
-            FRAME_SIZE
-        };
-        let addr = align_up(cell.mmap_next, align);
+        let addr = next_free(cell, len, anonymous);
         if addr
             .checked_add(len)
             .is_none_or(|end| end > rhizo_cell::KV_BASE)
         {
-            return -ENOMEM;
+            return Turn::Done(-ENOMEM);
         }
         addr
     };
-    let wx = is_wx(prot);
-    if prot != 0 && !wx && anonymous && !cx.can_map(len) {
-        return -ENOMEM; // refused before any of it is zeroed
-    }
-    let Ok(ranges) = wx_after(cx.pager.wx(), addr, addr + len, wx, fixed) else {
-        return -ENOMEM;
-    };
-    if fixed {
-        if ranges.is_some() && keep_split(cx, addr, addr + len).is_err() {
-            return -ENOMEM;
+    let (end, wx) = (addr + len, is_wx(prot));
+    if before.is_none() {
+        if prot != 0 && !wx && anonymous && !cx.can_map(len) {
+            return Turn::Done(-ENOMEM); // refused before any of it is zeroed
         }
-        // What was mapped there goes, as on Linux.
-        if unmap(cx, addr, len).is_err() {
-            return -ENOMEM;
+        let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, wx, fixed) else {
+            return Turn::Done(-ENOMEM);
+        };
+        if fixed
+            && (ranges.is_some() && keep_split(cx, addr, end).is_err()
+                || can_unmap(cx, addr, len).is_err())
+        {
+            return Turn::Done(-ENOMEM);
         }
+        set_wx(cx.pager, ranges);
     }
-    set_wx(cx.pager, ranges);
-    let pf = page_flags(prot);
-    let mapped = match file {
+    // What was mapped there goes, as on Linux.
+    let mapped = if prot != 0 && !wx {
+        map_parts(cell, cx, addr..end, fixed, page_flags(prot), file, before)
+    } else if fixed {
         // Reserved (spec `linux-abi`), or a write-or-execute range.
-        _ if prot == 0 || wx => Ok(()),
-        None => space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len, pf),
-        Some((ino, first)) => {
-            let (fs, pages) = (&*cx.fs, &mut *cx.pages);
-            space::map_frames(
-                &cx.pt,
-                cx.mem,
-                cx.tlb,
-                cx.frames,
-                addr,
-                len,
-                pf,
-                &mut |i, mem, frames| {
-                    let page = fs.page(ino, first + i).ok()?;
-                    pages.frame(&page, mem, frames)
-                },
-            )
-        }
+        unmap_parts(cell.id, cx, addr, end, before.or(Some(0))).map_err(|_| ())
+    } else {
+        Ok(None)
     };
-    if mapped.is_err() {
-        return -ENOMEM;
+    match mapped {
+        Ok(None) => {}
+        Ok(Some(parts)) => return Turn::Cut(parts),
+        Err(()) => return Turn::Done(-ENOMEM),
     }
-    if !fixed || (addr + len > cell.mmap_next && addr + len <= rhizo_cell::KV_BASE) {
-        cell.mmap_next = addr + len;
+    if !fixed || (end > cell.mmap_next && end <= rhizo_cell::KV_BASE) {
+        cell.mmap_next = end;
     }
-    addr as i64
+    Turn::Done(addr as i64)
 }
 
-/// [`space::unmap`] for a cell that may be lazily resumed: its pages still
-/// in the snapshot go too. One that `addr..addr + len` would split is
-/// brought in first, to be refused as any other, or for lack of memory.
-fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+/// Where a `mmap` of `len` bytes without `MAP_FIXED` goes. Nothing is ever
+/// mapped from `mmap_next` on.
+fn next_free(cell: &Cell, len: u64, anonymous: bool) -> u64 {
+    let large = len >= LARGE_PAGE_SIZE && anonymous;
+    align_up(
+        cell.mmap_next,
+        if large { LARGE_PAGE_SIZE } else { FRAME_SIZE },
+    )
+}
+
+/// How a turn of a memory call ends (design D3 of `bound-long-calls`).
+enum Turn {
+    /// The call is over, with this result.
+    Done(i64),
+    /// It gave up the CPU, and goes on from this progress: the 2 MiB parts
+    /// done, by [`parts_from`], and [`SECOND`] or [`BACK`].
+    Cut(u64),
+}
+
+/// In the progress of a memory call that goes over its range twice: the
+/// parts are of the second time (`mprotect` changes after it checked).
+const SECOND: u64 = 1 << 30;
+/// Memory ran out, and the call takes its range away again: the parts are
+/// those already gone.
+const BACK: u64 = 1 << 29;
+
+/// Where a call on the range from `addr` on goes on after `progress`.
+fn part_start(addr: u64, progress: u64) -> u64 {
+    match progress & !(SECOND | BACK) {
+        0 => addr,
+        parts => (addr / LARGE_PAGE_SIZE + parts) * LARGE_PAGE_SIZE,
+    }
+}
+
+/// The parts of a range from `addr` on that are done at `at`, a 2 MiB
+/// boundary.
+fn parts_from(addr: u64, at: u64) -> u64 {
+    at / LARGE_PAGE_SIZE - addr / LARGE_PAGE_SIZE
+}
+
+/// Where the part of `at..end` that starts at `at` ends.
+fn part_end(at: u64, end: u64) -> u64 {
+    end.min((at | (LARGE_PAGE_SIZE - 1)) + 1)
+}
+
+/// Makes the memory call `call` with arguments `a`, or goes on with it. While
+/// it is cut, the other threads of the cell wait for its end (design D4 of
+/// `bound-long-calls`). Only then has it progress: what a thread cut in a
+/// `getrandom` has, whose code another changed, is none of this call's. A
+/// `getrandom` never meets that of a memory call, which the kernel itself
+/// goes on with ([`Abi::go_on`]).
+fn memory_call<'c, F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cell: &mut Cell,
+    cx: &mut Context<'c, F, M, T, A, S>,
+    arch: Arch,
+    a: [u64; 6],
+    call: impl FnOnce(&mut Cell, &mut Context<'c, F, M, T, A, S>, [u64; 6], Option<u64>) -> Turn,
+) -> Outcome {
+    let open = core::mem::take(&mut cell.threads.open);
+    let left = parts_done(cell);
+    let before = left.filter(|_| open == cell.threads.current().tid);
+    match call(cell, cx, a, before) {
+        Turn::Done(result) => end_call(cell, result, left.is_some()),
+        Turn::Cut(parts) => {
+            cell.threads.open = cell.threads.current().tid;
+            cut(cell, arch, parts)
+        }
+    }
+}
+
+/// Takes `start..end` away, within one part: also what is still in the
+/// snapshot, which counts against the cell's memory.
+fn take_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    start: u64,
+    end: u64,
+) -> Result<(), space::UnmapError> {
+    let mut at = start;
+    while at < end {
+        at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
+    }
+    cx.pager.discard(start, end - start);
+    Ok(())
+}
+
+/// One part of [`map_parts`], of a range from `start` on. Inlined, as
+/// the others a `mmap` or `munmap` of one page goes through: most are short.
+#[inline(always)]
+fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    start: u64,
+    part: core::ops::Range<u64>,
+    flags: PageFlags,
+    file: Option<(u32, u64)>,
+) -> Result<(), MapError> {
+    let (at, len) = (part.start, part.end - part.start);
+    let Some((ino, first)) = file else {
+        return space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, at, len, flags);
+    };
+    let (fs, pages) = (&*cx.fs, &mut *cx.pages);
+    let first = first + (at - start) / FRAME_SIZE;
+    space::map_frames(
+        &cx.pt,
+        cx.mem,
+        cx.tlb,
+        cx.frames,
+        at,
+        len,
+        flags,
+        &mut |i, mem, frames| {
+            let page = fs.page(ino, first + i).ok()?;
+            pages.frame(&page, mem, frames)
+        },
+    )
+}
+
+/// Maps `range` with `flags`: fresh zeroed memory, or the pages of a file,
+/// given by its inode and first page. What is there goes with `replace`, each
+/// part as its new pages come, so that no thread meets a hole between two
+/// turns; else nothing is. `Ok(None)`: done; `Ok(Some(progress))`: cut, to be
+/// called again with it; `Err`: memory ran out, and nothing stays mapped.
+#[inline(always)]
+fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cell: &Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    core::ops::Range { start, end }: core::ops::Range<u64>,
+    replace: bool,
+    flags: PageFlags,
+    file: Option<(u32, u64)>,
+    before: Option<u64>,
+) -> Result<Option<u64>, ()> {
+    let before = before.unwrap_or(0);
+    let mut at = part_start(start, before);
+    let mut back = before & BACK != 0;
+    while !back {
+        let to = part_end(at, end);
+        if replace && take_part(cx, at, to).is_err()
+            || map_part(cx, start, at..to, flags, file).is_err()
+        {
+            back = true;
+            continue;
+        }
+        at = to;
+        if at == end {
+            return Ok(None);
+        }
+        if cx.services.wanted(cell.id) {
+            return Ok(Some(parts_from(start, at)));
+        }
+    }
+    // The way back, over all of it.
+    let gone = if before & BACK == 0 { 0 } else { before };
+    match unmap_parts(cell.id, cx, start, end, Some(gone)) {
+        Ok(Some(parts)) => Ok(Some(BACK | parts)),
+        _ => Err(()),
+    }
+}
+
+/// [`space::can_unmap`]: a page still in the snapshot that `addr..addr +
+/// len` would split is brought in first, to be refused as any other, or for
+/// lack of memory.
+#[inline(always)]
+fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -2063,40 +2306,86 @@ fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A
             }
         }
     }
-    space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)?;
-    cx.pager.discard(addr, len);
-    Ok(())
+    space::can_unmap(&cx.pt, cx.mem, addr, len)
+}
+
+/// Takes `addr..end` away, also what is still in a lazily resumed cell's
+/// snapshot. `Ok(None)`: done; `Ok(Some(progress))`: cut, to be called again
+/// with it.
+#[inline(always)]
+fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cell: u32,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    addr: u64,
+    end: u64,
+    before: Option<u64>,
+) -> Result<Option<u64>, space::UnmapError> {
+    if before.is_none() {
+        can_unmap(cx, addr, end - addr)?;
+    }
+    let from = part_start(addr, before.unwrap_or(0));
+    let mut at = from;
+    while at < end {
+        at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
+        if at < end && cx.services.wanted(cell) {
+            // Now: a copy of the cell brings in every page left there.
+            cx.pager.discard(from, at - from);
+            return Ok(Some(parts_from(addr, at)));
+        }
+    }
+    cx.pager.discard(from, end.saturating_sub(from));
+    Ok(None)
 }
 
 fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
-    addr: u64,
-    len: u64,
-) -> i64 {
+    [addr, len, ..]: [u64; 6],
+    before: Option<u64>,
+) -> Turn {
     let end = align_up(addr.saturating_add(len), FRAME_SIZE);
     if len == 0 || !addr.is_multiple_of(FRAME_SIZE) || end > STACK_TOP {
-        return -EINVAL;
+        return Turn::Done(-EINVAL);
     }
-    let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, false, true) else {
-        return -ENOMEM; // as Linux, when a split needs one area too many
+    take_away(cell, cx, addr, end, true, before)
+}
+
+/// The call that takes away `addr..end`, checked to be the cell's own
+/// addresses: `munmap`, whose range also leaves the wipe ranges, or, without
+/// `gone`, `mprotect` with no permission. Done with 0 once all of it went.
+#[inline(always)]
+fn take_away<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cell: &Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    addr: u64,
+    end: u64,
+    gone: bool,
+    before: Option<u64>,
+) -> Turn {
+    let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, false, gone) else {
+        return Turn::Done(-ENOMEM); // as Linux, when a split needs one area too many
     };
-    if ranges.is_some() && keep_split(cx, addr, end).is_err() {
-        return -ENOMEM;
+    if before.is_none() && gone && ranges.is_some() && keep_split(cx, addr, end).is_err() {
+        return Turn::Done(-ENOMEM);
     }
-    match unmap(cx, addr, end - addr) {
-        Ok(()) => {
+    match unmap_parts(cell.id, cx, addr, end, before) {
+        Ok(None) => {
             set_wx(cx.pager, ranges);
-            0
+            Turn::Done(0)
         }
-        Err(space::UnmapError::OutOfMemory) => -ENOMEM,
-        Err(_) => -EINVAL,
+        Ok(Some(parts)) => Turn::Cut(parts),
+        Err(space::UnmapError::OutOfMemory) => Turn::Done(-ENOMEM),
+        Err(_) if gone => Turn::Done(-EINVAL),
+        Err(_) => Turn::Done(-ENOMEM),
     }
 }
 
 /// `madvise`: advice is taken and ignored, except `MADV_WIPEONFORK` and
 /// `MADV_KEEPONFORK` (design D22 of `add-cell-hierarchy`), which add the
 /// cell's memory in `addr..addr + len` to its wipe ranges, which read as
-/// zero in every copy of the cell, or take it out. As on Linux, the range
+/// zero in every copy of the cell, or take it out. Below a cell's first
+/// address nothing is ever mapped: `ENOMEM`, by which Bun knows (design D2 of
+/// `add-bun-workload`). For those two, as on Linux, the range
 /// must be mapped (`ENOMEM`); here no 2 MiB page may lie partly outside it
 /// (`EINVAL`).
 fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
@@ -2108,7 +2397,11 @@ fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M,
     const MADV_WIPEONFORK: u64 = 18;
     const MADV_KEEPONFORK: u64 = 19;
     if advice != MADV_WIPEONFORK && advice != MADV_KEEPONFORK {
-        return 0;
+        return if addr < USER_START && len != 0 {
+            -ENOMEM
+        } else {
+            0
+        };
     }
     let Some(end) = addr
         .checked_add(len)
@@ -2332,6 +2625,32 @@ fn sched_policy<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     }
 }
 
+/// The parts the call the current thread makes again has done, if it gave
+/// up the CPU between two (design D2 of `bound-long-calls`).
+fn parts_done(cell: &mut Cell) -> Option<u64> {
+    let done = core::mem::take(&mut cell.threads.current_mut().done);
+    (done & Thread::CUT != 0).then_some(u64::from(done & !Thread::CUT))
+}
+
+/// Gives up the CPU in the middle of the current thread's call, which goes
+/// on after `parts` when the thread runs again.
+fn cut(cell: &mut Cell, arch: Arch, parts: u64) -> Outcome {
+    let t = cell.threads.current_mut();
+    t.done = Thread::CUT | parts as u32;
+    t.regs.pc -= arch.syscall_len();
+    Outcome::Yield
+}
+
+/// Ends the current thread's call with `result`. A signal that came between
+/// two parts of it, if it `was_cut`, waited for this.
+fn end_call(cell: &mut Cell, result: i64, was_cut: bool) -> Outcome {
+    cell.regs_mut().gpr[0] = result as u64;
+    match cell.signals {
+        Some(_) if was_cut => Outcome::Signal,
+        _ => Outcome::Resume,
+    }
+}
+
 /// Monotonic deadline of a sleep on `clock` for the `timespec` at `addr`
 /// (relative, or absolute with `TIMER_ABSTIME` in `flags`).
 fn sleep_until<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
@@ -2401,15 +2720,14 @@ fn select_sleep<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 }
 
 fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
-    cell: &Cell,
+    cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
-    addr: u64,
-    len: u64,
-    prot: u64,
-) -> i64 {
+    [addr, len, prot, ..]: [u64; 6],
+    before: Option<u64>,
+) -> Turn {
     const PROT_READ: u64 = 1;
     if !addr.is_multiple_of(FRAME_SIZE) || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
-        return -EINVAL;
+        return Turn::Done(-EINVAL);
     }
     // Only the cell's own addresses (spec `isolation`): on x86_64 its table
     // also holds the kernel half, whose pages must never become the cell's.
@@ -2418,87 +2736,99 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
         .map(|e| align_up(e, FRAME_SIZE))
         .filter(|&e| e <= USER_END)
     else {
-        return -ENOMEM;
+        return Turn::Done(-ENOMEM);
     };
-    // Write-or-execute ranges lose what this call covers, or take it all
-    // (design D5 of `node-jit`); checked before anything changes.
-    let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, is_wx(prot), false) else {
-        return -ENOMEM;
-    };
-    if is_wx(prot) {
-        return match protect_wx(cell, cx, addr, end) {
-            Ok(()) => {
-                set_wx(cx.pager, Some(ranges.unwrap_or_default()));
-                0
-            }
-            Err(e) => e,
-        };
-    }
     if prot == 0 {
         // Inaccessible pages hold nothing: their memory goes, and in the
         // mapping area their addresses stay reserved (design D4 of
         // `add-dynamic-linking`).
-        return match unmap(cx, addr, end - addr) {
-            Ok(()) => {
-                set_wx(cx.pager, ranges);
-                0
+        return take_away(cell, cx, addr, end, false, before);
+    }
+    // Write-or-execute ranges lose what this call covers, or take it all
+    // (design D5 of `node-jit`); checked before anything changes.
+    let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, is_wx(prot), false) else {
+        return Turn::Done(-ENOMEM);
+    };
+    if is_wx(prot) {
+        return match protect_wx(cell, cx, addr, end, before) {
+            Ok(None) => {
+                set_wx(cx.pager, Some(ranges.unwrap_or_default()));
+                Turn::Done(0)
             }
-            Err(_) => -ENOMEM,
+            Ok(Some(parts)) => Turn::Cut(parts),
+            Err(e) => Turn::Done(e),
         };
     }
     set_wx(cx.pager, ranges);
-    let flags = page_flags(prot);
-    // Pages not in memory yet (lazy resume) are brought in first; holes
-    // below the mapping cursor are reserved (`PROT_NONE`) addresses, backed
-    // now (spec `linux-abi`, reserved mappings; design D6 of `add-threads`).
-    // Any other missing page is the answer (`ENOMEM`). Each step is a page
-    // the cell has, or one more frame it gets (in batches, until memory runs
-    // out): a huge range of nothing costs one step (spec `isolation`).
-    // Batches end on a 2 MiB boundary, so large pages are used where they fit.
-    const BATCH: u64 = 64 * LARGE_PAGE_SIZE;
-    let reserved = MMAP_BASE..cell.mmap_next;
-    let present = |cx: &mut Context<'_, F, M, T, A, S>, at: u64| {
-        if cx.pt.translate(cx.mem, at).is_some() {
-            return Ok(true);
+    if before.is_none() && part_end(addr, end) < end {
+        // Part of a 2 MiB page at either end: refused before any part.
+        match can_unmap(cx, addr, end - addr) {
+            Ok(()) => {}
+            Err(space::UnmapError::OutOfMemory) => return Turn::Done(-ENOMEM),
+            Err(_) => return Turn::Done(-EINVAL),
+        }
+    }
+    let mut at = part_start(addr, before.unwrap_or(0));
+    while at < end {
+        let to = part_end(at, end);
+        if let Err(e) = protect_part(cell.mmap_next, cx, at, to, page_flags(prot)) {
+            return Turn::Done(e);
+        }
+        at = to;
+        if at < end && cx.services.wanted(cell.id) {
+            return Turn::Cut(parts_from(addr, at));
+        }
+    }
+    Turn::Done(0)
+}
+
+/// `mprotect` of `addr..end`, within one 2 MiB part. Pages not in memory yet
+/// (lazy resume) are brought in first; holes below `mmap_next` are reserved
+/// (`PROT_NONE`) addresses, backed now (spec `linux-abi`, reserved mappings;
+/// design D6 of `add-threads`). Any other missing page is the answer
+/// (`ENOMEM`), so a huge range of nothing costs one step (spec `isolation`).
+fn protect_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    mmap_next: u64,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    addr: u64,
+    end: u64,
+    flags: PageFlags,
+) -> Result<(), i64> {
+    // Where the page at `at` ends, `None` for a hole.
+    let page_end = |cx: &mut Context<'_, F, M, T, A, S>, at: u64| {
+        if let Some(t) = cx.pt.translate(cx.mem, at) {
+            return Ok(Some((at | (t.size.bytes() - 1)) + 1));
         }
         match cx.pager.page_in(&cx.pt, cx.mem, at, false) {
-            Paged::Done => Ok(true),
-            Paged::Nothing => Ok(false),
-            Paged::NoMemory(_) => Err(()),
+            Paged::Done => Ok(Some(at + FRAME_SIZE)),
+            Paged::Nothing => Ok(None),
+            Paged::NoMemory(_) => Err(-ENOMEM),
         }
     };
     let mut at = addr;
     while at < end {
-        match present(cx, at) {
-            Ok(true) => {
-                at += FRAME_SIZE;
-                continue;
-            }
-            Ok(false) => {}
-            Err(()) => return -ENOMEM,
+        if let Some(next) = page_end(cx, at)? {
+            at = next;
+            continue;
         }
-        if !reserved.contains(&at) {
-            return -ENOMEM;
+        if !(MMAP_BASE..mmap_next).contains(&at) {
+            return Err(-ENOMEM);
         }
         let hole = at;
-        let batch_end =
-            (hole.saturating_add(BATCH) & !(LARGE_PAGE_SIZE - 1)).max(hole + FRAME_SIZE);
-        // And where a wipe range starts or ends: no 2 MiB page lies partly
+        // Up to where a wipe range starts or ends: no 2 MiB page lies partly
         // in one.
         let edge = cx.pager.wx().map_or(u64::MAX, |wx| wx.wiped_until(hole));
-        let limit = end.min(cell.mmap_next).min(batch_end).min(edge);
-        while at < limit && present(cx, at) == Ok(false) {
+        let limit = end.min(mmap_next).min(edge);
+        while at < limit && page_end(cx, at) == Ok(None) {
             at += FRAME_SIZE;
         }
-        if space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, hole, at - hole, flags).is_err()
-        {
-            return -ENOMEM;
-        }
+        space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, hole, at - hole, flags)
+            .map_err(|_| -ENOMEM)?;
     }
     match space::protect(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr, flags) {
-        Ok(()) => 0,
-        Err(space::ProtectError::PartialLargePage(_)) => -EINVAL,
-        Err(_) => -ENOMEM,
+        Ok(()) => Ok(()),
+        Err(space::ProtectError::PartialLargePage(_)) => Err(-EINVAL),
+        Err(_) => Err(-ENOMEM),
     }
 }
 
@@ -2508,65 +2838,82 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
 /// must be reserved addresses, which take no memory (the caller adds them
 /// to the write-or-execute ranges). Every page is checked before one
 /// changes; a hole costs one step per empty table entry unless pages are
-/// still pending (spec `isolation`).
+/// still pending (spec `isolation`). `Ok(Some(progress))`: cut, to be called
+/// again with it.
 fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     end: u64,
-) -> Result<(), i64> {
+    before: Option<u64>,
+) -> Result<Option<u64>, i64> {
     let reserved = MMAP_BASE..cell.mmap_next;
     let pending = cx.pager.has_pending();
-    let mut at = addr;
-    while at < end {
-        let found = match cx.pt.translate(cx.mem, at) {
-            Some(_) => Paged::Done,
-            None => cx.pager.page_in(&cx.pt, cx.mem, at, false),
-        };
-        if let Paged::NoMemory(_) = found {
-            return Err(-ENOMEM);
-        }
-        if found == Paged::Nothing {
-            let hole_end = match pending {
-                true => at + FRAME_SIZE,
-                false => cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE),
+    let before = before.unwrap_or(0);
+    let mut at = part_start(addr, before);
+    while before & SECOND == 0 && at < end {
+        let to = part_end(at, end);
+        while at < to {
+            let found = match cx.pt.translate(cx.mem, at) {
+                Some(_) => Paged::Done,
+                None => cx.pager.page_in(&cx.pt, cx.mem, at, false),
             };
-            if at < reserved.start || hole_end.min(end) > reserved.end {
+            if let Paged::NoMemory(_) = found {
                 return Err(-ENOMEM);
             }
-            at = hole_end;
-            continue;
+            if found == Paged::Nothing {
+                let hole_end = match pending {
+                    true => at + FRAME_SIZE,
+                    false => cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE),
+                };
+                if at < reserved.start || hole_end.min(end) > reserved.end {
+                    return Err(-ENOMEM);
+                }
+                at = hole_end;
+                continue;
+            }
+            let size = cx
+                .pt
+                .translate(cx.mem, at)
+                .map_or(FRAME_SIZE, |t| t.size.bytes());
+            let base = at & !(size - 1);
+            if base < addr || base + size > end {
+                return Err(-EINVAL); // part of a 2 MiB page
+            }
+            at = base + size;
         }
-        let size = cx
-            .pt
-            .translate(cx.mem, at)
-            .map_or(FRAME_SIZE, |t| t.size.bytes());
-        let base = at & !(size - 1);
-        if base < addr || base + size > end {
-            return Err(-EINVAL); // part of a 2 MiB page
+        if at < end && cx.services.wanted(cell.id) {
+            return Ok(Some(parts_from(addr, at)));
         }
-        at = base + size;
     }
-    let mut at = addr;
+    if before & SECOND == 0 {
+        at = addr;
+    }
     while at < end {
-        let Some(t) = cx.pt.translate(cx.mem, at) else {
-            at = cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE);
-            continue;
-        };
-        let size = t.size.bytes();
-        space::protect(
-            &cx.pt,
-            cx.mem,
-            cx.tlb,
-            cx.frames,
-            at,
-            size,
-            space::WX_WRITING,
-        )
-        .map_err(|_| -ENOMEM)?;
-        at += size;
+        let to = part_end(at, end);
+        while at < to {
+            let Some(t) = cx.pt.translate(cx.mem, at) else {
+                at = cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE);
+                continue;
+            };
+            let size = t.size.bytes();
+            space::protect(
+                &cx.pt,
+                cx.mem,
+                cx.tlb,
+                cx.frames,
+                at,
+                size,
+                space::WX_WRITING,
+            )
+            .map_err(|_| -ENOMEM)?;
+            at += size;
+        }
+        if at < end && cx.services.wanted(cell.id) {
+            return Ok(Some(SECOND | parts_from(addr, at)));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Makes the current call wait (design D3 of `add-sockets-and-poll`) for at
@@ -2643,6 +2990,8 @@ fn arch_prctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 mod chan_tests;
 #[cfg(test)]
 mod copies_tests;
+#[cfg(test)]
+mod cut_tests;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]

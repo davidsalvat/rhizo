@@ -212,10 +212,12 @@ enum Goal {
 enum Work {
     /// Reading the store's table.
     Open(Goal),
-    /// Writing `ops`, after which `table` is the store's.
+    /// Writing `ops`, after which `table` is the store's, and then what
+    /// `then` asks for.
     Write {
         ops: alloc::vec::IntoIter<Op>,
         table: Table,
+        then: Option<Goal>,
     },
     Attach {
         name: Vec<u8>,
@@ -315,8 +317,8 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
                 .create(&name, id(), shape, disk, crc)
                 .map_err(VolumeError::Table)?;
             ops.extend(more);
-            let ops = ops.into_iter();
-            Ok(Some(Work::Write { ops, table }))
+            let (ops, then) = (ops.into_iter(), None);
+            Ok(Some(Work::Write { ops, table, then }))
         }
         #[cfg(feature = "control")]
         Goal::Remove { name } => {
@@ -326,8 +328,8 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
                 .ok_or(not_found)?
                 .remove(&name, crc)
                 .map_err(VolumeError::Table)?;
-            let ops = ops.into_iter();
-            Ok(Some(Work::Write { ops, table }))
+            let (ops, then) = (ops.into_iter(), None);
+            Ok(Some(Work::Write { ops, table, then }))
         }
         #[cfg(feature = "control")]
         Goal::List => Ok(None),
@@ -358,22 +360,22 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
 /// Takes `data`, the answer to what `work` asked for (`None`: it asked for
 /// nothing yet), and gives what it asks for next, or `None` once it is over.
 fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, VolumeError> {
-    let mut blocks = data.map_or(&[][..], |d| d.as_chunks::<BLOCK>().0);
+    let blocks = data.map_or(&[][..], |d| d.as_chunks::<BLOCK>().0);
     let work = match (work, data) {
         (Work::Open(goal), Some(_)) => {
             let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
             let table = core::array::from_fn(|i| &blocks[i]);
-            let table = Table::decode(table, disk, crate::arch::mem::crc32c)
-                .map_err(VolumeError::Refused)?;
-            let work = plan(goal, table.as_ref(), disk)?;
-            STORE.with(|s| s.table = table);
-            NEWS.store(true, Ordering::Relaxed); // for who waits to list it
-            match work {
-                Some(work) => {
-                    blocks = &[]; // the table's: `work` asked for nothing yet
-                    work
+            let table =
+                Table::open(table, disk, crate::arch::mem::crc32c).map_err(VolumeError::Refused)?;
+            match table {
+                Some((table, ops)) => {
+                    let (ops, then) = (ops.into_iter(), Some(goal));
+                    Work::Write { ops, table, then }
                 }
-                None => return Ok(None),
+                None => match plan(goal, None, disk)? {
+                    Some(work) => work,
+                    None => return Ok(None),
+                },
             }
         }
         (work, _) => work,
@@ -381,15 +383,25 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
     let read = |(at, blocks)| Op::Read { at, blocks };
     match work {
         Work::Open(goal) => Ok(Some((Work::Open(goal), read((0, TABLE))))),
-        Work::Write { mut ops, table } => {
+        Work::Write {
+            mut ops,
+            table,
+            then,
+        } => {
             // Until all of it is written, the disk may hold either table:
             // the store is read again if this fails.
             STORE.with(|s| s.table = None);
             if let Some(op) = ops.next() {
-                return Ok(Some((Work::Write { ops, table }, op)));
+                return Ok(Some((Work::Write { ops, table, then }, op)));
             }
+            let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
+            let next = then.map(|goal| plan(goal, Some(&table), disk));
             STORE.with(|s| s.table = Some(table));
-            Ok(None)
+            NEWS.store(true, Ordering::Relaxed); // for who waits to list it
+            match next.transpose()?.flatten() {
+                Some(work) => advance(work, None),
+                None => Ok(None),
+            }
         }
         Work::Attach {
             name,
@@ -1374,16 +1386,17 @@ impl Host {
         let mut woken = false;
         for id in holders {
             let looked = self.locked(|s| {
-                if let Some(live) = s.sched.find_mut(id) {
-                    return !live.cell.threads.is_runnable() & live.disk_answered();
-                }
+                // Not looked for while it runs: that walks every queue and
+                // sleeper.
                 if running_on(s, id) != 0 {
                     // Under the host's lock: before the cell is filed.
                     ANSWERED.with(|cells| cells.insert(id));
                     ANY_ANSWERED.store(true, Ordering::Relaxed);
                     s.nudged.insert(id);
+                    return false;
                 }
-                false
+                let live = s.sched.find_mut(id);
+                live.is_some_and(|l| !l.cell.threads.is_runnable() & l.disk_answered())
             });
             if looked {
                 self.rouse(id);

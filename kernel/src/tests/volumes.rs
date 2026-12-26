@@ -432,12 +432,15 @@ fn volumes_wait_for_the_disk_in_order() {
 /// of the probe's, so it is at work all along.
 fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     create(name, FEW).expect("a new volume");
+    // While no other host is alive: making it takes one.
+    if let Some(theirs) = theirs {
+        have(theirs, FEW);
+    }
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let probe = spawn(&mut host, "volume", &[b"probe"]);
     grant(&mut host, name, probe, true).expect("granted");
     let flood = theirs.map(|theirs| {
-        have(theirs, FEW);
         let flood = spawn(&mut host, "volume", &[b"flood"]);
         grant(&mut host, theirs, flood, true).expect("granted");
         assert_ne!(host.domain(flood), host.domain(probe));
@@ -549,7 +552,7 @@ fn volume_forged() {
             writer.push(c, &mut push);
         }
         writer.finish(&mut push);
-        overwrite(forged.start + forged.shape.log_at(1), &out);
+        overwrite(forged.start + forged.room.log_at(1), &out);
     };
     let make = |ino, dir| Change::Make { ino, dir, made: 1 };
     let name = |dir, ino, name| Change::Name { dir, ino, name };
