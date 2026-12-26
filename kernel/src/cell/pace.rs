@@ -35,7 +35,12 @@ pub fn read_frames(
             return spent;
         }
         if inside && spent + (last - from) >= most {
-            return spent + (last - from);
+            // Given no time, it read the head alone and moved nothing.
+            return if most == 0 {
+                spent
+            } else {
+                spent + (last - from)
+            };
         }
         let (mut came, mut found) = (false, None);
         link(&mut |byte| {
