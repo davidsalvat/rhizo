@@ -492,6 +492,10 @@ fn resumes() {
         });
         assert_eq!(host.output(id), Some(said), "of cell {id}");
         assert_eq!(modules(host, id), 1, "a module of its own");
+        // While its child runs, which it does not wait for, the child's
+        // 16 MiB stay set aside: a third agent of 48 MiB would not fit.
+        host.run(|h| h.tree().children(id).count() == 1);
+        assert_eq!(host.tree().children(id).count(), 1, "its child ended");
     };
     // Wakes `id` once it sleeps: before, its next sleep would end too.
     let wake = |host: &mut Host, id| {
@@ -515,8 +519,8 @@ fn resumes() {
     wake(&mut host, copy);
     adds(&mut host, copy, own);
     assert!(host.freeze(copy));
+    // Not woken: a template's copy starts with its sleep over.
     let second = host.spawn_from_template(copy, true, true).expect("a copy");
-    wake(&mut host, second);
     adds(&mut host, second, own);
     assert!(host.kill(second) && host.drop_template(copy));
     assert_eq!(modules(&host, agent), 1, "none went to their source");

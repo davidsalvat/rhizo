@@ -560,7 +560,6 @@ impl Host {
             random: None,
             demand: OnDemand::default(),
             frames,
-            cpu_ticks: 0,
             fs,
             deadlines: Vec::new(),
             io_woken: false,
