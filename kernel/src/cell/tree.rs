@@ -759,6 +759,9 @@ impl Host {
     /// promoted take their new domain and numbers. The CPU time those that
     /// ended used does not go back to the parent with their reservation.
     pub(super) fn settle(&mut self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let p = &super::PROBE;
+        let clk = super::budgets::clock;
         if self.settling || self.ends.is_empty() {
             return;
         }
@@ -772,6 +775,7 @@ impl Host {
             let Ok(ended) = self.tree_mut(|t| t.end(id, now, &mut fresh_domain)) else {
                 continue;
             };
+            p[0].fetch_add(clk() - now, Relaxed);
             for &gone in &ended.gone {
                 forget_network(gone);
                 self.cell_left(gone, Ending::Killed);
@@ -815,14 +819,18 @@ impl Host {
             // promotions share (D10 of `park-idle-cells`), ends, as a
             // promotion asked for is refused.
             let mut refused = ended.refused;
+            let t = clk();
             self.handles_admit_promoted(&ended.promoted, &mut refused);
+            p[1].fetch_add(clk() - t, Relaxed);
             if refused.len() > 1 {
                 refused.sort_unstable();
             }
             for &root in &ended.promoted {
+                let t = clk();
                 self.pause_if_stopped(root);
                 self.adds_moved(root);
                 let sub = self.tree.get().subtree(root).unwrap_or_default();
+                p[2].fetch_add(clk() - t, Relaxed);
                 // Under an ancestor with a CPU cap or an exclusive set it
                 // stays in its domain (design D3 of `bound-promotion`).
                 let to = self.tree.get().get(root).map_or(HOST, |n| n.parent());
@@ -834,13 +842,19 @@ impl Host {
                 }
                 let admitted = refused.binary_search(&root).is_err();
                 for cell in sub {
+                    let t = clk();
                     let more = self.sync(cell);
                     memory::RESERVE.add(more);
+                    p[3].fetch_add(clk() - t, Relaxed);
+                    p[9].fetch_add(1, Relaxed);
                     // It left its domain (design D21): a cell that cannot
                     // take private copies of what it shared there ends,
                     // suspended or not.
                     if !admitted || (to == HOST && !self.unshare(cell)) {
+                        let t = clk();
                         self.end_node(cell);
+                        p[8].fetch_add(clk() - t, Relaxed);
+                        p[10].fetch_add(1, Relaxed);
                     }
                 }
             }

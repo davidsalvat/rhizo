@@ -158,7 +158,11 @@ impl Host {
     /// changing nothing, if its memory quota or the machine cannot hold
     /// them. A suspended cell's snapshot moves when it is resumed.
     pub(super) fn unshare(&mut self, id: u32) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (p, clk) = (&super::PROBE, super::budgets::clock);
+        let t = clk();
         let mut public = self.public_frames();
+        p[4].fetch_add(clk() - t, Relaxed);
         if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             let old = PageTable::<Format>::from_root(cell.root);
             if !shares_private(&old, true, &mut public) {
@@ -175,11 +179,18 @@ impl Host {
             destroy_shared(old);
             return true;
         }
+        let t = clk();
         let Some((mut live, wake)) = self.take_cell(id) else {
             return true; // suspended, or gone
         };
+        let t1 = clk();
         let done = unshare_live(&mut live, &mut public);
+        let t2 = clk();
         self.requeue(live, wake);
+        let t3 = clk();
+        p[5].fetch_add(t1 - t, Relaxed);
+        p[6].fetch_add(t2 - t1, Relaxed);
+        p[7].fetch_add(t3 - t2, Relaxed);
         done
     }
 
