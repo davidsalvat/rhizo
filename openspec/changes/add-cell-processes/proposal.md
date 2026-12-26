@@ -87,6 +87,7 @@ None: processes extend `linux-abi`, `cells` and `cell-hierarchy`.
 - `crates/rhizo-cap`: the flag `procs`, mode `crew`, the party of a cell.
 - `crates/rhizo-snapshot`, `crates/rhizo-control`: the new versions.
 - `kernel/src/cell`: `asks.rs`, `children.rs`, `frames.rs`, `fault.rs`,
-  `sockets.rs`, and `snapshot.rs` for whole crews. Not `host.rs` nor `sched.rs`.
+  `sockets.rs`, one arm in `slice.rs`, and `snapshot.rs` for whole crews. Not
+  `host.rs` nor `sched.rs`.
 - `cli/`, `xtask`, and the text for `docs/security.md`.
 - No new dependency.

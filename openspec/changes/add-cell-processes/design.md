@@ -159,8 +159,16 @@ where one look may take 5 ms.
 the host wants the cell or its slice is over, and if so returns
 `Outcome::Yield` and goes on at its next turn. The space being built, the
 strings and the place reached are kept in the cell's `Abi`, in no snapshot. A
-suspend or a copy in the middle drops them, and the call is made again from its
-start: the old program is whole, so nothing is lost.
+suspended cell drops them, and once resumed makes the call again from its start;
+so does a copy, while its source goes on. The old program is whole, so nothing
+is lost but time.
+
+*There is no bound on how often a load starts again*, and none is needed. It
+takes a suspend before each 12 to 14 ms of the cell's own CPU time (`python3`)
+to keep one from ending. Only the host or a cell that controls this one can do
+that, and either can stop it for good by leaving it suspended. The kernel's own
+parking takes cells that wait, and this one runs. Each turn costs the cell its
+own CPU time, and a CPU limit counts it.
 
 **The old program stays runnable until the new one is whole.**
 
@@ -170,17 +178,67 @@ start: the old program is whole, so nothing is lost.
 2. Read `#!` as Linux does: the interpreter, at most one argument, one level
    (deeper: `ENOEXEC`).
 3. Build the new space: segments, interpreter, stack. Everything that can fail
-   is done here, and every failure returns its errno (`ENOENT`, `EACCES`,
-   `ENOEXEC`, `ENOMEM`, `E2BIG`) with the partial space given back.
+   is done here, and every failure returns its errno (`ENOENT`, `EACCES` for
+   what is no regular file, `ENOEXEC`, `ENOMEM`, `E2BIG`) with the partial space
+   given back. Files have fixed modes, so no execute bit is looked at. Last, the
+   call asks for what closing the descriptors needs (below).
 4. **The change**, which cannot fail and asks for no memory: the cell gets the
    new page table and registers, close-on-exec descriptors close, handlers go
-   back to default, the alternate stack and wipe-on-fork ranges go. The call
-   returns `Outcome::Yield`: the next slice reads the page table afresh.
-5. Give back the old space, in pieces of 512 references, before the first
-   instruction of the new program.
+   back to default, the alternate stack goes, and so does what described the old
+   space (write-or-execute and wipe-on-fork ranges, what a lazy resume had still
+   to bring in, the deadlines of waits).
+5. **The kernel lets go of the old space** and frees it as it does an ending
+   cell's: today in one go, and in steps of 512 references once
+   `free-in-pieces` 2.1 is in. The new program has not run yet.
 
-Kept: number, parent, crew, budget, group and session, the other descriptors,
-the signal mask, pending and ignored signals, the timer. A `vfork` parent is let
+**The change of address space.** The cell keeps its tag (PCID or ASID), so old
+entries under it must go. The slice does it, in an arm of its own for a new
+`Outcome::Replaced`, in this order:
+
+1. `release_user`: the CPU leaves the old tables before they are freed. Without
+   KPTI an x86_64 kernel runs on them. On AArch64 this also drops the ASID's
+   entries on every CPU.
+2. The old space is freed.
+3. `live.clean = 0`: no CPU is clean, so each one flushes the tag as it next
+   enters the cell. That is the path a new holder of a tag takes today, and it
+   works with KPTI, where the kernel cannot flush the cell's PCID itself: of the
+   two tables only the cell's changes, and it is loaded with the flush.
+
+The value the slice sets after other calls that shrink a space
+(`flushed_by_kernel_on`) would be wrong here: it says this CPU is clean, which is
+true only where the kernel flushed page by page.
+
+**The CPU's state.** The registers are those `start_at` makes for a fresh cell:
+general registers, flags and TLS base zero, vector and x87 state initial. But the
+CPU still holds the old program's vector registers, and at the end of a slice
+they are saved into the thread. On one CPU that save asks nobody whether they are
+still its own, so the new program would read the old one's values at its first
+vector instruction. The same arm therefore gives them up first (`FP_STALE`) and
+saves nothing.
+
+So **`slice.rs` does change**: one arm. The first writing of this design said it
+did not.
+
+**What closing takes.** At most 1,024 descriptors, closed in one walk:
+
+| What closes | Asks for memory today | Takes long today | Here |
+|---|---|---|---|
+| Any, in a cell that shares its tables with a copy | A copy of the tables | No | Asked in step 3: the cell makes the tables its own, if a descriptor is to close |
+| A pipe's last end, a descriptor in an `epoll` list, when the object is shared with a copy | A copy of the object | Each close walks every `epoll` list | Asked in step 3; one walk of the lists for all the descriptors |
+| The last reference to a removed file | No | Its blocks, some 180 instructions each (`free-in-pieces` D1) | Its record leaves the table in step 4; the blocks are freed in step 5 |
+| A file in a view | No | As above, under its volume's lock | As `close` does today |
+| A socket | No | No: a listener's queue is at most 4,096 long | Released after the files, as after any call |
+| A channel, a cell handle | No | No | The grant is dropped at the end of the call, as today |
+
+The lists that note what was closed can grow by a few words of the kernel's heap,
+as with any `close` and at the end of a cell, which cannot fail either; those of
+the cell's own files are given their room in step 3.
+
+Kept: number, domain, parent, crew, budget and CPU time used, group and session,
+the other descriptors, the signal mask, pending and ignored signals, the timer,
+the CPU profile, the copy generation, and `exposed`, the mark of a cell that may
+hold a secret. `execve` changes the fields of the cell it runs in. It never puts a
+fresh `Cell` in its place, which would clear that mark. A `vfork` parent is let
 go at step 4.
 
 **Memory.** Until step 5 the old and the new program are both charged, so a
@@ -203,6 +261,17 @@ until step 4, which first takes them off their CPUs and ends them.
 Every cell may call it, with `procs` or without: it takes nothing but the cell's
 own memory and time. So an image whose entrypoint ends in `exec` runs before
 there are crews.
+
+**Modules.** What is signed and approved is a module's contents by digest, its
+entry, limits, egress and delegated policy (`cell-modules`). That says what the
+cell starts as and what it may reach, not which of its bytes run later: code in
+it can already map any of its files executable, and can write any bytes to
+anonymous memory and run them there (`node-jit`), a program loaded by hand
+included. `execve` reads the same files, asks no permission `mmap` does not, and
+changes none of what was approved: the cell keeps its number, label, handles,
+limits, egress, policy and `exposed`. So it gives a module nothing new. The
+difference is that the kernel does the loading, with the checks every program
+gets.
 
 Alternatives:
 
@@ -237,8 +306,17 @@ keeps the numbers of the processes that wait on it, and a change hands them to
 the sockets' list of woken cells (`Net::drain_woken`), which the scheduler reads
 already.
 
-**The lock** is one spinlock for the shared part, taken after the cell's own
-lock and before a volume's and the sockets'. Its rules:
+**The lock** is one spinlock for the shared part. It is not the one of the process
+records (D7): there are two, and no path holds both. The order of all of them:
+
+> cell or host → `SHARING` → process records → sockets → files' shared half →
+> views' table, disk and its store → a volume → frames
+
+Files come after the sockets because a call that has used a socket keeps the
+sockets' lock until it ends and may then change its files (`accept`, a handle
+received). So nothing may take the sockets' lock while it holds the files': sockets
+whose last descriptor closed, and processes to wake, are handed on after it is let
+go. The rules of this one:
 
 - **Nothing is allocated or charged while it is held**, neither a frame nor heap
   memory, so nobody waits in it for what a limit set aside (#399). An operation
@@ -388,8 +466,9 @@ reaped, as on Linux. `fork` is refused with `EAGAIN` when there is no place.
 3. Its parent gets the exit signal, normally `SIGCHLD`, and its threads in
    `wait4` wake. The lead gets one for each ended orphan.
 
-All of it is one step under the crew's lock, so no `wait4` sees a child with a
-parent that is gone. It walks at most 1,024 records.
+All of it is one step under the records' lock, so no `wait4` sees a child with a
+parent that is gone. It walks at most 1,024 records. The signals and wake-ups are
+sent after the lock is let go.
 
 **The lead cannot be too full for an orphan.** Every process was counted when it
 was made, and a change of parent changes no count. A property test holds this:
@@ -467,7 +546,7 @@ text of S-D8's two requirements to name crews.
   handle closed) is allowed by the rule at the top.
 - A crew holds no more than its lead's limits. A fork bomb stops at the descendant
   limit with `EAGAIN`, or at the memory limit.
-- The crew's lock is held for at most 5 ms and never while something is allocated
+- The files' lock is held for at most 5 ms and never while something is allocated
   (D5). Only the crew's own processes wait for it, and the host when it suspends
   or lists the crew.
 - `execve` of a hostile file goes through the checks every program does.
@@ -497,6 +576,8 @@ Hostile tests, in `kernel/src/tests/procs.rs`:
 **`rhizo run --procs`** sets the flag. A cell with children needs its memory,
 sockets and descendants bounded, so what is not given gets a value:
 
+The values are chosen, not measured.
+
 | Limit | Default | Why |
 |---|---|---|
 | Memory | half of what the kernel could promise at that moment, at least 32 MiB, else refused | It fits any VM, where a constant would not: in one of 256 MiB (the default) about 100 MiB, room for `gcc`. A second crew still starts |
@@ -521,8 +602,20 @@ half a crew is no state its programs could be in.
 - *`rhizo fork` of a crew with processes*: programs keep pids in their memory
   (`$!`, a pid file), so the copy must have the same numbers, and therefore a
   domain of its own. Cells of two domains share no private page, so it is a save
-  and a load in the kernel's memory, and costs what they cost. A lead without
-  processes is forked in its domain as today, but with pages of its own (D5).
+  and a load in the kernel's memory, and costs what they cost. The copy's lead is
+  a root, with the host as parent, whoever the original's parent is. Its limits are
+  the original lead's, reserved from the host's memory as for any new root, not
+  from the original's parent; if they do not fit, the fork is refused. No grant
+  comes along: handles become what they are in a file loaded with no grants. A cell
+  cannot ask for such a copy. This comes with step 8; until then it is `EBUSY`.
+- *`rhizo fork` of a lead without processes*: in its domain as today, but with pages
+  of its own (D5).
+
+  **Known limit.** That fork is no longer cheap: a copy of a lead of 50 MiB copies
+  50 MiB, where a cell without `--procs` shares them. It is a real loss, as agents
+  that run `bash` are the ones people will want to fork. Task 9.1 measures it, time
+  and memory, with and without `--procs`, and task 9.8 settles it with
+  `count-inherited-memory`. `--procs` cannot become a default before that.
 - *Templates, and `spawn` from a cell's own copy*: a lead without processes only,
   else `EBUSY`. Copies share a template's pages, as today: one gives them back at
   no credit it was not charged for (D5).
@@ -569,9 +662,8 @@ Each line is one small pull request. New files: `crates/rhizo-cell/src/procs.rs`
 | 9 | Benchmarks, documents, workloads | 6 and 7 |
 
 Hotspots: `host.rs` and `sched.rs` do not change. `snapshot.rs` changes in step 8
-only. By reading, `slice.rs` does not change in step 1 either: it reads the page
-table at the start of each slice, and the call ends the slice (D4, step 4). If the
-code says otherwise, the coordinator hears first, as others work there.
+only. `slice.rs` gets one arm in step 1 (D4), after `charge-slices-whole`, which is
+open there.
 
 ## D14. Performance
 
@@ -582,6 +674,8 @@ code says otherwise, the coordinator hears first, as others work there.
   - `proc.fork_us`: a process of 50 MiB forks, the child ends, `wait4` returns.
   - `proc.spawn_us`: `posix_spawn` of a static program that ends at once, to
     `wait4`.
+  - `rhizo fork` of a lead of 50 MiB, time and memory, beside the same cell without
+    `--procs` (D11).
   - `proc.shell_us`: `bash -c 'true | true'` from a warm shell, where `bash` is
     packed.
 - `execve` alone, before there is a `fork`, is timed by `proc.exec_us`: a static

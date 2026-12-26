@@ -21,7 +21,8 @@ answer and `rhizo ps` show: half the memory that could be promised then
 ### Requirement: Crews under the host
 Suspend, resume, save, load and fork of a crew's lead SHALL cover the
 whole crew, and a forked crew SHALL keep its processes' numbers in a
-domain of its own. The same requests for one process, and templates of a
+domain of its own, with the host as parent, limits reserved as a new
+root's and no grant. The same requests for one process, and templates of a
 crew that has processes, SHALL be refused with `EBUSY` and change nothing.
 The host SHALL be able to signal and kill a single process.
 

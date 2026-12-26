@@ -18,6 +18,20 @@ pending and ignored signals and timer; handlers SHALL return to default.
 - **WHEN** one of the four threads of a cell calls `execve` with success
 - **THEN** the other three end and the new program runs with one thread
 
+### Requirement: Nothing of the old program is left
+A program started by `execve` SHALL find its registers, vector and x87 state,
+flags and thread pointer as in a new cell, and no address SHALL read what the
+old program had there. The cell SHALL keep its handles, limits, egress and the
+mark that it may hold a secret.
+
+#### Scenario: Registers
+- **WHEN** a program fills every register it can set and starts another that prints them first thing
+- **THEN** the second prints what it prints as the first program of a cell
+
+#### Scenario: Same address, other bytes
+- **WHEN** a program reads an address and starts another whose file has other bytes there
+- **THEN** the second reads its own bytes, on every CPU it runs on
+
 ### Requirement: A failed start changes nothing
 An `execve` that fails SHALL return its error with the old program whole
 and going on, all its threads and descriptors included.
