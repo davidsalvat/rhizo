@@ -63,6 +63,7 @@ fn decode(bytes: &[u8]) -> (String, Vec<Message>) {
 fn cell_handles() {
     message_through_the_inbox();
     observe_and_input();
+    input_reaches_a_busy_cell();
     revoked_handles_refuse();
     control_handles();
     promotion_keeps_exposure();
@@ -143,6 +144,22 @@ fn observe_and_input() {
         "then how it ended: {messages:?}"
     );
     assert!(host.tree().is_empty());
+}
+
+/// A cell that never waits gets its input too, also when it runs as the
+/// input is sent.
+fn input_reaches_a_busy_cell() {
+    let mut host = Host::new();
+    let mut files = no_files();
+    files.host_input().expect("standard input");
+    let agent = handles(&mut host, files, &[b"busy"]);
+    host.run(|h| h.output(agent).is_some_and(|o| o == b"busy\n"));
+    let writer = handles(&mut host, no_files(), &[b"input", b"agent", b"hello"]);
+    host.grant(Actor::Host, writer, agent, Rights::INPUT, b"agent")
+        .expect("input right");
+    host.run(|_| false);
+    assert_eq!(output(&host, writer), "sent\n");
+    assert_eq!(output(&host, agent), "busy\necho hello\n", "input arrived");
 }
 
 /// Spec `cell-hierarchy`, revocation: what was opened through a revoked
@@ -492,6 +509,7 @@ fn handles_across_suspend_and_fork() {
     cell_handles_across_suspend_and_load();
     channel_to_a_tool_cell();
     a_copy_without_room_for_a_channel();
+    a_copy_without_memory_for_a_message();
     a_bundle_keeps_its_channels();
     a_bundle_without_room_for_its_messages();
     an_edited_file_names_no_endpoint();
@@ -697,6 +715,56 @@ fn a_copy_without_room_for_a_channel() {
         output(&host, agent),
         "first re:ping\nready\nold re:again\ninner queued\n"
     );
+    assert!(host.tree().is_empty());
+}
+
+/// The kernel refuses the memory of the second of three messages queued on
+/// a cell's own channel as the cell is forked, then as it is loaded from a
+/// bundle: the new cell has no such channel, and reads no conversation with
+/// a message missing. A copy with the memory reads all three.
+fn a_copy_without_memory_for_a_message() {
+    use crate::cell::REFUSED_IN;
+    use core::sync::atomic::Ordering::Relaxed;
+    const ALL: &str = "inner one\ninner two\ninner three\ninner eof\n";
+    let refused = |f: &mut dyn FnMut()| {
+        REFUSED_IN.store(2, Relaxed);
+        f();
+        assert!(REFUSED_IN.swap(0, Relaxed) <= 0, "a refusal");
+    };
+    let mut host = Host::new();
+    let cell = handles_in(&mut host, &[b"queued"]);
+    host.grant(Actor::Host, cell, cell, Rights::MESSAGE, b"self")
+        .expect("a handle on itself");
+    until_printed(&mut host, cell, "ready\n");
+    let ends = |host: &mut Host, id, expected: &str| {
+        go(host, id);
+        host.run(|h| h.finished(id).is_some());
+        assert_eq!(output(host, id), expected);
+    };
+    let open = crate::cell::open_sockets();
+    let aside = memory::RESERVE.frames();
+    let mut without = 0;
+    refused(&mut || without = host.fork(cell, 1).expect("forked")[0]);
+    let with = host.fork(cell, 1).expect("forked")[0];
+    assert_eq!(memory::RESERVE.frames(), aside, "all of it given back");
+    ends(&mut host, without, "inner eof\n");
+    ends(&mut host, with, ALL);
+    assert_eq!(crate::cell::open_sockets(), open, "nothing left of them");
+
+    let mut members = host.suspend_tree(cell, Actor::Host).expect("suspended");
+    let bytes = host.bundle(&mut members).expect("a bundle");
+    for (_, snapshot) in &members {
+        crate::cell::close_parked(snapshot);
+        host.drop_snapshot(snapshot);
+    }
+    let load = |host: &mut Host| {
+        host.load_bundle(&bytes, &mut Binds::default())
+            .expect("loaded")[0]
+    };
+    refused(&mut || without = load(&mut host));
+    let with = load(&mut host);
+    ends(&mut host, without, "inner eof\n");
+    ends(&mut host, with, ALL);
     assert!(host.tree().is_empty());
 }
 
