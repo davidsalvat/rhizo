@@ -13,9 +13,12 @@
 // With an argument, one part alone: `raise`, `altstack`, `default`
 // (SIGUSR1 raised without a handler: the program ends by it), or `timer`
 // (which also prints how long `pause` and the busy loop waited, in ms),
-// or `timer-threads`, `timer-storm` and `sleep-storm` (below).
+// or `timer-threads`, `timer-storm`, `sleep-storm` and `first-read` (below), or the
+// benchmarks `bench-raise` (SIGUSR2 starts 1000 raises of SIGUSR1, each
+// with its handler; the host times them), `rally` and `bench-alarm`.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -27,6 +30,10 @@
 #include <time.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
 
 static volatile sig_atomic_t hits, order;
 static volatile int seen_signo, seen_code, seen_pid, blocked_ok;
@@ -146,6 +153,63 @@ static void first(int sig) {
     order = order * 10 + 1;
     raise(SIGUSR2);
     order = order * 10 + 3;
+}
+
+// A handler whose first instruction reads `si_signo` into `first_seen`,
+// before anything is written to its stack.
+static volatile int first_seen;
+void first_read(int, siginfo_t *, void *);
+#if defined(__x86_64__)
+__asm__(".text\nfirst_read:\n"
+        "  movl (%rsi), %eax\n"
+        "  movl %eax, first_seen(%rip)\n"
+        "  lock addq $0, (%rsp)\n"
+        "  ret\n");
+#else
+__asm__(".text\nfirst_read:\n"
+        "  ldr w2, [x1]\n"
+        "  adrp x3, first_seen\n"
+        "  str w2, [x3, :lo12:first_seen]\n"
+        "  ret\n");
+#endif
+
+static void *spins(void *arg) {
+    (void)arg;
+    for (;;)
+        ;
+    return NULL;
+}
+
+// Reads every page of its alternate stack, prints a dot, sleeps 1 ms, and
+// again, until a SIGUSR1 comes; its handler must read what the kernel wrote
+// there. Then clears the stack and prints `!`. `threads`: beside a thread
+// that spins.
+static void part_first_read(int threads) {
+    static volatile char stack[65536] __attribute__((aligned(4096)));
+    stack_t alt = {.ss_sp = (void *)stack, .ss_size = sizeof stack};
+    struct sigaction sa = {.sa_sigaction = first_read,
+                           .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    struct timespec ms = {.tv_nsec = 1000000};
+    pthread_t other;
+    if (sigaltstack(&alt, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0)
+        fail("sigaltstack");
+    if (threads && pthread_create(&other, NULL, spins, NULL) != 0)
+        fail("pthread_create");
+    for (;;) {
+        first_seen = -1;
+        while (first_seen == -1) {
+            for (size_t i = 0; i < sizeof stack; i += 4096)
+                (void)stack[i];
+            printf(".");
+            nanosleep(&ms, NULL);
+        }
+        if (first_seen != SIGUSR1) {
+            printf("read %d", first_seen);
+            exit(1);
+        }
+        memset((void *)stack, 0, sizeof stack);
+        printf("!");
+    }
 }
 
 static void part_nested(void) {
@@ -413,8 +477,92 @@ static void part_storm(int timer, int threads) {
     sleeps(timer ? &t : NULL);
 }
 
+static void part_bench_raise(void) {
+    on(SIGUSR1, count, 0, 0);
+    on(SIGUSR2, count, 0, 0);
+    hits = 0;
+    pause();
+    for (int i = 0; i < 1000; i++)
+        raise(SIGUSR1);
+    if (hits != 1001)
+        fail("bench-raise");
+}
+
+// Blocks `sig`; `before` is the mask without it.
+static void block(int sig, sigset_t *before) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    sigprocmask(SIG_BLOCK, &set, before);
+}
+
+static struct timespec rang;
+
+static void note(int sig) {
+    (void)sig;
+    clock_gettime(CLOCK_MONOTONIC, &rang);
+}
+
+static int by_size(const void *a, const void *b) {
+    long x = *(const long *)a, y = *(const long *)b;
+    return (x > y) - (x < y);
+}
+
+// `bench-alarm`: how long after a timer of 1 ms is due its handler runs,
+// the median of 100, in ns. Blocked but in `sigsuspend`, which a timer due
+// before it is reached still ends.
+static void part_bench_alarm(void) {
+    long late[100];
+    sigset_t waiting;
+    block(SIGALRM, &waiting);
+    on(SIGALRM, note, 0, 0);
+    for (int i = 0; i < 100; i++) {
+        struct itimerval it = {{0, 0}, {0, 1000}};
+        struct timespec set;
+        clock_gettime(CLOCK_MONOTONIC, &set);
+        setitimer(ITIMER_REAL, &it, NULL);
+        sigsuspend(&waiting);
+        late[i] = (rang.tv_sec - set.tv_sec) * 1000000000L + rang.tv_nsec - set.tv_nsec - 1000000;
+    }
+    qsort(late, 100, sizeof late[0], by_size);
+    printf("late_ns=%ld\n", late[50]);
+}
+
+static int peer;
+
+static void send_back(int sig) {
+    hits++;
+    // The last of a rally finds the other cell gone.
+    syscall(SYS_pidfd_send_signal, peer, sig, NULL, 0);
+}
+
+// `rally ENTRY`: the handler of SIGUSR1 sends it back through the cell
+// handle ENTRY; ends after 200 of them.
+static void part_rally(const char *entry) {
+    sigset_t waiting;
+    block(SIGUSR1, &waiting);
+    on(SIGUSR1, send_back, 0, 0);
+    peer = open(entry, O_PATH);
+    if (peer < 0)
+        fail("open");
+    while (hits < 200)
+        sigsuspend(&waiting);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "bench-raise") == 0) {
+        part_bench_raise();
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "rally") == 0) {
+        part_rally(argv[2]);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "bench-alarm") == 0) {
+        part_bench_alarm();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "raise") == 0) {
         part_raise();
         return 0;
@@ -437,6 +585,8 @@ int main(int argc, char **argv) {
         part_storm(1, argc > 2 ? atoi(argv[2]) : 1);
     if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
         part_storm(0, 1);
+    if (argc > 1 && strcmp(argv[1], "first-read") == 0)
+        part_first_read(argc > 2);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);

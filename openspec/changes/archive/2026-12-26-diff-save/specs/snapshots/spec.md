@@ -1,8 +1,9 @@
 ## ADDED Requirements
 
 ### Requirement: Tracked pages
-After a save with tracking, every private page of the suspended cell
-SHALL be marked clean. A resumed cell SHALL find its clean pages
+After a save with tracking, every private writable page of the
+suspended cell that is not a write-or-execute page SHALL be marked
+clean. A resumed cell SHALL find its clean pages
 readable and writable as before; its first write to a clean page SHALL
 clear the mark without copying the page, and a copy-on-write copy SHALL
 never be clean. The marks SHALL pass through any number of suspends and

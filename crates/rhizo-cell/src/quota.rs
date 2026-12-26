@@ -782,6 +782,12 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     fn credit(&mut self, bytes: u64) {
         self.meter.credit(bytes);
     }
+
+    fn copied(&mut self, frames: u64) -> u64 {
+        let copied = self.meter.copied() + frames;
+        self.meter.set_copied(copied);
+        copied
+    }
 }
 
 #[cfg(test)]

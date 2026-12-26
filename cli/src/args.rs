@@ -38,6 +38,11 @@ Commands:
                              5 times slower on the AMD CPUs measured (about
                              0.2 us more), a CPython program 7 to 12%.
                              Without effect on other CPUs
+      --unlimited            Let a cell without a memory limit take all the
+                             memory. By default it is refused more once it
+                             holds 75% of what was free for it, so that other
+                             cells still start; `run --mem` gives a cell
+                             memory of its own
 
       The deny floor no egress policy reaches holds the host's own addresses,
       private networks (10/8, 172.16/12, 192.168/16, 100.64/10), loopback,
@@ -386,6 +391,9 @@ pub struct Up {
     /// Clear the CPU's buffers although it does not show that it can
     /// (design D5 of `contain-speculation`).
     pub clear_buffers: bool,
+    /// No rule for cells without a memory limit (change
+    /// `finite-default-limits`).
+    pub unlimited: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -1615,6 +1623,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         pin: false,
         production: false,
         clear_buffers: false,
+        unlimited: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1630,6 +1639,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         }
         if flag == "--clear-buffers" {
             up.clear_buffers = true;
+            continue;
+        }
+        if flag == "--unlimited" {
+            up.unlimited = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1874,7 +1887,11 @@ mod tests {
         let Command::Up(clears) = command("up --clear-buffers --cpus 2") else {
             panic!("not up");
         };
-        assert!(clears.clear_buffers && clears.cpus == 2);
+        assert!(clears.clear_buffers && clears.cpus == 2 && !clears.unlimited);
+        let Command::Up(all) = command("up --unlimited --cpus 2") else {
+            panic!("not up");
+        };
+        assert!(all.unlimited && all.cpus == 2);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };

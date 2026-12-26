@@ -787,7 +787,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
             Some(left) => ((counted + list.min(left)).min(bytes), 0),
-            None => (0, self.holds() + counted.div_ceil(FRAME_SIZE)),
+            None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
             self.services.make_room();
@@ -798,13 +798,50 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         let charged = self.frames.charge(counted);
         if !charged {
             self.services.release();
+        } else if !self.reserved() {
+            self.frames.copied(bytes / FRAME_SIZE);
         }
         charged
     }
 
-    /// [`files_hold`] of the cell's files.
+    /// [`files_hold`] of the cell's files, and without a memory limit what
+    /// they gave back that others hold: it freed nothing, so it is not
+    /// credited (design D3 of `finite-default-limits`). The volumes the cell
+    /// owns count too, and no call takes one from it: only the host does,
+    /// between calls.
     fn held(&self) -> u64 {
+        // Most cells have none: looked at before the limit.
         files_hold(self.fs)
+            + match self.fs.kept() {
+                0 => 0,
+                _ if self.reserved() => 0,
+                kept => kept,
+            }
+    }
+
+    /// What a cell without a memory limit is asked by for `bytes` it copies
+    /// of what its files share: what it copied and those (a source that
+    /// holds much goes on), half as much again. So it is refused at twice
+    /// what is left free and not at three times, as a page: a refusal here
+    /// is an error the cell sees, and it still can write its pages, where a
+    /// refusal ends it (design D3 of `finite-default-limits`).
+    fn copied_with(&mut self, bytes: u64) -> u64 {
+        let copied = self.frames.copied(0) + bytes.div_ceil(FRAME_SIZE);
+        copied + copied / 2
+    }
+
+    /// Before a cell without a memory limit copies a file block that others
+    /// hold: whether it may, by all it copied, and counts it (design D3 of
+    /// `finite-default-limits`).
+    #[cold]
+    #[inline(never)]
+    fn copy_block(&mut self) -> bool {
+        let copied = self.copied_with(files::FILE_BLOCK);
+        let given = self.services.can_store(files::FILE_BLOCK, copied);
+        if given {
+            self.frames.copied(files::FILE_BLOCK / FRAME_SIZE);
+        }
+        given
     }
 
     /// Makes the tables of the cell's files its own, which a copy of the cell
@@ -1077,11 +1114,10 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
-            let t = cell.threads.current_mut();
-            if let Wait::Closed = t.wait {
+            if let Wait::Closed = cell.threads.current().wait {
                 return Self::end_closed(cell);
             }
-            t.wait = Wait::Ready;
+            cell.threads.looked();
             Some(cx.fs.changes())
         } else {
             None
@@ -1296,7 +1332,8 @@ impl Abi {
                 Err(e) => -e.errno(),
             },
             // Robust futex lists are never walked (no thread dies holding a
-            // lock without its cell ending too: there are no signals).
+            // lock without its cell ending too: a signal that ends a
+            // thread ends the cell).
             Some(Sys::SetRobustList) => 0,
             // Declined on purpose (as on Linux built without it): libc falls
             // back, so it is not reported as missing.
@@ -1506,7 +1543,9 @@ impl Abi {
                 continue;
             }
             match &mut t.wait {
-                Wait::Again | Wait::Io { .. } | Wait::Volume => t.wait = Wait::Closed,
+                Wait::Again | Wait::Answered | Wait::Io { .. } | Wait::Volume => {
+                    t.wait = Wait::Closed;
+                }
                 Wait::Commit { result, .. } if t.done != 0 => {
                     *result = core::mem::take(&mut t.done).into();
                     t.regs.pc += self.arch.syscall_len();
@@ -1607,14 +1646,14 @@ impl Abi {
         let mut woken = false;
         for t in cell.threads.iter_mut() {
             match t.wait {
-                Wait::Volume => t.wait = Wait::Again,
+                Wait::Volume => t.wait = Wait::Answered,
                 Wait::Commit {
                     result,
                     mount,
                     number,
                 } => match fs.is_durable(mount, number) {
                     Ok(false) => continue,
-                    Ok(true) if t.done != 0 => t.wait = Wait::Again,
+                    Ok(true) if t.done != 0 => t.wait = Wait::Answered,
                     Ok(true) => {
                         t.regs.gpr[0] = result as u64;
                         t.wait = Wait::Ready;

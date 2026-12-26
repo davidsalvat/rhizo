@@ -49,11 +49,16 @@ A call waiting when a handled signal is delivered SHALL end as on Linux:
 a call on descriptors SHALL be made again after the handler with
 `SA_RESTART` where Linux restarts it, and return `EINTR` otherwise;
 `nanosleep` and `clock_nanosleep` SHALL return `EINTR` with the
-remaining time; futex waits SHALL return `EINTR`.
+remaining time; futex waits SHALL return `EINTR`. A thread woken to make
+its call on descriptors again SHALL be taken to wait in it until it does.
 
 #### Scenario: Read restarted
 - **WHEN** a thread blocks reading an empty pipe, another thread sends it `SIGUSR1` with a `SA_RESTART` handler, and then writes to the pipe
 - **THEN** the handler runs once and the read returns the written bytes
+
+#### Scenario: A signal after a wake-up in vain
+- **WHEN** a thread waits in `pause` or `poll`, input it does not wait for wakes it, and a handled signal comes before its turn
+- **THEN** the handler runs and the call returns `EINTR`
 
 #### Scenario: Sleep interrupted
 - **WHEN** a thread sleeps 10 s with `nanosleep` and receives a handled signal after 100 ms

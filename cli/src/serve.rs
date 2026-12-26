@@ -68,6 +68,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
             .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
         pin: up.pin,
         clear_buffers: up.clear_buffers,
+        leave_free: !up.unlimited,
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())
@@ -120,6 +121,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         unseen,
         pinned: up.pin,
         production: up.production,
+        leave_free: !up.unlimited,
     }
     .write(dir)?;
     own.extend(xtask::hostnet::host_address(vmm).parse::<std::net::Ipv4Addr>());

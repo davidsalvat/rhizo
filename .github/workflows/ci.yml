@@ -3,15 +3,17 @@ name: CI
 # What a change runs depends on the paths it touches (change `faster-ci`,
 # spec `developer-feedback`): `changes` classifies the diff as docs,
 # host-tools or code; docs run only the `docs` job, host-tools add the quick
-# checks and the control plane, code runs everything. Pushes to main run
-# everything. Timing benchmarks run in bench.yml (main and nightly); pull
-# requests are gated on instruction counts only. `ci-ok` is the one job
-# branch protection should require. Every job starts right after `changes`;
-# a failing `quick` cancels the run (change `faster-ci-2`).
+# checks and the control plane, code runs everything. A code pull request
+# that is a draft runs the quick checks only: reviewed ones are joined in a
+# `train-*` branch and run everything once (change `join-before-testing`).
+# Main runs everything every night. Timing benchmarks run in bench.yml (main
+# and nightly); pull requests are gated on instruction counts only. `ci-ok`
+# is the one job branch protection should require. Every job starts right
+# after `changes`; a failing `quick` cancels the run (change `faster-ci-2`).
 on:
-  push:
-    branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -43,16 +45,18 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          BEFORE: ${{ github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BRANCH: ${{ github.head_ref }}
         run: |
           case "$EVENT" in
             pull_request) git diff --name-only "$BASE...$HEAD" > changed.txt ;;
-            push) git diff --name-only "$BEFORE" HEAD > changed.txt 2>/dev/null || : > changed.txt ;;
             *) : > changed.txt ;;
           esac
           class=$(.github/scripts/classify.sh < changed.txt)
-          # Pushes to main and manual runs run everything.
+          # Nightly and manual runs run everything.
           [ "$EVENT" = pull_request ] || class=code
+          # A draft waits for its `train-*` branch.
+          if [ "$class" = code ] && [ "$DRAFT" = true ] && [[ "$BRANCH" != train-* ]]; then class=draft; fi
           changes=$(sed -n 's|^openspec/changes/\([^/]*\)/.*|\1|p' changed.txt | grep -vx archive | sort -u | tr '\n' ' ' || true)
           images=false
           if grep -qE '\.svg$|^docs/img/' changed.txt; then images=true; fi
@@ -164,11 +168,15 @@ jobs:
         run: cargo xtask --arch x86_64 test --only control
 
   ci:
-    name: x86_64 tests (host and QEMU)
+    name: x86_64 tests, part ${{ matrix.part }} of 2 (host and QEMU)
     needs: changes
     if: needs.changes.outputs.class == 'code'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     env:
       # Downloads and packs the pinned Node.js build (xtask/src/tools.rs)
       # and runs its tests and benchmarks (change `add-node-workload`).
@@ -181,7 +189,7 @@ jobs:
           qemu: qemu-system-x86
           sources: "true"
       - name: Run all checks
-        run: cargo xtask --arch x86_64 ci 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
+        run: cargo xtask --arch x86_64 ci --part ${{ matrix.part }}/2 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
       - name: Save the CPython build
         # Also when a later check failed: the build itself is done once its
         # recipe stamp exists.
@@ -198,11 +206,15 @@ jobs:
           echo "::error title=ci-log::$(tail -c 3000 "$log" | tr -d '\r' | sed -e 's/%/%25/g' | tr '\n' '|')"
 
   vmm:
-    name: x86_64 tests on Firecracker and Cloud Hypervisor (KVM)
+    name: x86_64 tests on ${{ matrix.vmm }} (KVM)
     needs: changes
     if: needs.changes.outputs.class == 'code'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        vmm: [firecracker, cloud-hypervisor]
     env:
       RHIZO_NODE: "1"
     steps:
@@ -214,25 +226,21 @@ jobs:
           sources: "true"
       - name: Check KVM
         run: ls -l /dev/kvm
-      - name: Boot on Firecracker
-        run: cargo xtask --arch x86_64 run --release --vmm firecracker
-      - name: Boot on Cloud Hypervisor
-        run: cargo xtask --arch x86_64 run --release --vmm cloud-hypervisor
-      - name: In-kernel tests on Firecracker
+      - name: Boot
+        run: cargo xtask --arch x86_64 run --release --vmm ${{ matrix.vmm }}
+      - name: In-kernel tests
+        if: matrix.vmm == 'firecracker'
         run: cargo xtask --arch x86_64 test --only ktest --vmm firecracker
-      - name: In-kernel tests on 4 CPUs on Firecracker
-        run: cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker
-      - name: In-kernel tests on 4 CPUs on Cloud Hypervisor
-        run: cargo xtask --arch x86_64 test --only ktest-smp --vmm cloud-hypervisor
-      - name: Node.js tests on Firecracker
+      - name: In-kernel tests on 4 CPUs
+        run: cargo xtask --arch x86_64 test --only ktest-smp --vmm ${{ matrix.vmm }}
+      - name: Node.js tests
+        if: matrix.vmm == 'firecracker'
         run: cargo xtask --arch x86_64 test --only ktest-node --vmm firecracker
       # The control plane over vsock, strangers included (change
       # `authenticate-control-channel`): the step fails if it fell back to
       # the serial line.
-      - name: Control plane on Firecracker (vsock)
-        run: cargo xtask --arch x86_64 test --only control --vmm firecracker
-      - name: Control plane on Cloud Hypervisor (vsock)
-        run: cargo xtask --arch x86_64 test --only control --vmm cloud-hypervisor
+      - name: Control plane (vsock)
+        run: cargo xtask --arch x86_64 test --only control --vmm ${{ matrix.vmm }}
       - name: Save the CPython build
         if: always() && steps.setup.outputs.cpython-hit != 'true' && hashFiles('target/cpython/*/recipe') != ''
         uses: actions/cache/save@v4
@@ -241,11 +249,9 @@ jobs:
           key: cpython-${{ runner.arch }}-${{ hashFiles('xtask/src/cpython.rs', 'xtask/src/packages.rs') }}
 
   icount-x86_64:
-    # Pull requests only: on main, bench.yml measures these counts with
-    # every other metric and gates them in the same `ci` environment.
     name: x86_64 instruction counts and gate (QEMU -icount)
     needs: changes
-    if: needs.changes.outputs.class == 'code' && github.event_name == 'pull_request'
+    if: needs.changes.outputs.class == 'code'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -414,10 +420,11 @@ jobs:
   ci-ok:
     # The one required check: every job above succeeded or was skipped on
     # purpose by its class. A job skipped because a job it needs failed
-    # leaves that failure in this list, so it cannot pass unnoticed.
+    # leaves that failure in this list, so it cannot pass unnoticed. A draft
+    # has no result: it was not tested in full.
     name: ci-ok
     needs: [changes, docs, quick, policy, control-plane, ci, vmm, icount-x86_64, ci-arm64, icount-aarch64, miri]
-    if: always()
+    if: always() && needs.changes.outputs.class != 'draft'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
