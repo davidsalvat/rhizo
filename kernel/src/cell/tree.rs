@@ -671,7 +671,7 @@ impl Host {
     pub(super) fn settle(&mut self) {
         use core::sync::atomic::Ordering::Relaxed;
         let p = &super::PROBE;
-        let clk = super::budgets::clock;
+        let clk = super::now_ns;
         if self.settling || self.ends.is_empty() {
             return;
         }
@@ -750,6 +750,9 @@ impl Host {
                     crate::audit::caused(Kind::Moved, root, 0, detail.as_bytes());
                 }
                 let admitted = refused.binary_search(&root).is_err();
+                if !admitted {
+                    p[11].fetch_add(sub.len() as u64, Relaxed);
+                }
                 for cell in sub {
                     let t = clk();
                     let more = self.sync(cell);
