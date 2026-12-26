@@ -36,7 +36,7 @@ mod tree;
 
 use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
-use crate::cell::{self, Ending, Host, Resume, now_ns};
+use crate::cell::{self, Captured, Ending, Host, Resume, now_ns};
 use crate::memory;
 use alloc::boxed::Box;
 use alloc::format;
@@ -121,6 +121,10 @@ struct Entry {
     /// what its parent's row says. A cell promoted keeps it.
     root: u32,
     out: Vec<u8>,
+    /// Bytes it printed before `out` and after it that nobody will have, and
+    /// that no watcher was told of (change `say-lost-output`).
+    cut: u64,
+    lost: u64,
     /// Requests streaming its output.
     watchers: Vec<u32>,
     /// What a loaded cell takes when it is resumed.
@@ -318,7 +322,7 @@ pub fn serve() {
                 Place::Ended(_) => left = true,
                 _ => {}
             }
-            left |= !e.out.is_empty();
+            left |= e.waits();
         }
         let flush_at = now + OUTPUT_EVERY_NS;
         let Server {
@@ -748,7 +752,7 @@ impl Server {
             Request::Freeze(target) => {
                 let cell = self.live(target)?;
                 let out = self.host.take_output(cell).unwrap_or_default();
-                keep(&mut self.entry(target)?.out, &out);
+                self.entry(target)?.keep(&out);
                 if !self.host.freeze(cell) {
                     // It ended meanwhile, or memory is short.
                     self.reap();
@@ -1404,6 +1408,8 @@ impl Server {
             cell,
             root: root.unwrap_or(id),
             out: Vec::new(),
+            cut: 0,
+            lost: 0,
             watchers: Vec::new(),
             pending,
             tracked: 0,
@@ -1660,6 +1666,8 @@ impl Server {
             cell,
             root: root.unwrap_or(id),
             out: Vec::new(),
+            cut: 0,
+            lost: 0,
             watchers: Vec::new(),
             pending: None,
             tracked: 0,
@@ -1700,7 +1708,10 @@ impl Server {
             let Some(entry) = self.cells.iter_mut().find(|e| e.cell == finished.id) else {
                 continue;
             };
-            keep(&mut entry.out, &finished.output);
+            entry.keep(&Captured {
+                bytes: finished.output,
+                lost: finished.lost,
+            });
             if finished.ending != Ending::Suspended {
                 // A suspended cell ends when its parent's end cascades.
                 if let Place::Suspended(snapshot) = &entry.place {
@@ -1815,7 +1826,7 @@ impl Server {
         // A row whose watchers do not know its end yet only loses its output.
         gone.retain(|&id| match self.entry(id as u32) {
             Ok(e) if !e.watchers.is_empty() => {
-                e.out = Vec::new();
+                e.cut += core::mem::take(&mut e.out).len() as u64;
                 self.news.1 = true;
                 false
             }
@@ -1848,39 +1859,45 @@ impl Server {
             }
             // What waits here goes first; the rest waits in the cell's own
             // capture, which is bounded.
-            if entry.out.is_empty()
+            if !entry.waits()
                 && let Place::Live(cell) = entry.place
                 && let Some(new) = self.host.take_output(cell)
             {
-                entry.out = new;
+                (entry.out, entry.lost) = (new.bytes, new.lost);
             }
-            let n = entry.out.len().min(part - FRAMES).min(MAX_OUTPUT);
+            let data = entry.next((part - FRAMES).min(MAX_OUTPUT));
+            let n = data.len();
             if n > 0 || matches!(entry.place, Place::Ended(_)) {
                 room -= (n + FRAMES) * entry.watchers.len();
             }
             if n > 0 {
-                let rest = entry.out.split_off(n);
                 let message = Message::Output {
                     cell: entry.id,
-                    data: core::mem::replace(&mut entry.out, rest),
+                    data,
                 };
                 for &w in &entry.watchers {
                     send(w, &message);
                 }
             }
-            if entry.out.is_empty() {
+            if !entry.waits() {
                 let id = entry.id;
                 self.tell_end(id);
             }
         }
     }
 
-    /// Tells the watchers of host cell `id` how it ended, if it did.
+    /// Tells the watchers of host cell `id` how it ended, if it did, and how
+    /// much of its output they do not get.
     fn tell_end(&mut self, id: u32) {
         if let Ok(entry) = self.entry(id)
             && let Place::Ended(state) = entry.place
         {
+            let left = entry.cut + entry.out.len() as u64 + entry.lost;
             for w in entry.watchers.drain(..) {
+                if left > 0 {
+                    let (cell, data) = (entry.id, lost(left));
+                    send(w, &Message::Output { cell, data });
+                }
                 send(
                     w,
                     &Message::Ended {
@@ -2204,11 +2221,41 @@ fn describe(e: FormatError) -> String {
     }
 }
 
-/// Appends `new` to `out`, keeping at most [`KEPT_OUTPUT`] bytes (the
-/// newest).
-fn keep(out: &mut Vec<u8>, new: &[u8]) {
-    out.extend_from_slice(new);
-    if out.len() > KEPT_OUTPUT {
-        out.drain(..out.len() - KEPT_OUTPUT);
+/// What takes the place of `n` bytes in a cell's output.
+fn lost(n: u64) -> Vec<u8> {
+    format!("\n[rhizo: {n} bytes of output lost, as the kernel had no room for them]\n")
+        .into_bytes()
+}
+
+impl Entry {
+    /// Appends `new` to its output, keeping at most [`KEPT_OUTPUT`] bytes
+    /// (the newest).
+    fn keep(&mut self, new: &Captured) {
+        if self.lost > 0 && !new.bytes.is_empty() {
+            self.out.extend(lost(core::mem::take(&mut self.lost)));
+        }
+        self.lost += new.lost;
+        self.out.extend_from_slice(&new.bytes);
+        let over = self.out.len().saturating_sub(KEPT_OUTPUT);
+        self.out.drain(..over);
+        self.cut += over as u64;
+    }
+
+    /// Whether output, or how much of it was lost, waits for its watchers.
+    fn waits(&self) -> bool {
+        self.cut > 0 || !self.out.is_empty() || self.lost > 0
+    }
+
+    /// The next bytes for its watchers, `most` at most or a notice of what
+    /// was lost there; none if nothing waits.
+    fn next(&mut self, most: usize) -> Vec<u8> {
+        if self.cut > 0 {
+            return lost(core::mem::take(&mut self.cut));
+        }
+        if self.out.is_empty() && self.lost > 0 {
+            return lost(core::mem::take(&mut self.lost));
+        }
+        let rest = self.out.split_off(self.out.len().min(most));
+        core::mem::replace(&mut self.out, rest)
     }
 }
