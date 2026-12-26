@@ -23,7 +23,7 @@ the-server` (#686) is merged: both change `serve.rs`.
 
 ## 3. Figures and documents
 
-- [ ] 3.1 The metrics of D9, reported and not gated until there are ten runs. Verify with a `bench` run
+- [x] 3.1 The metrics of D9, reported and not gated until there are ten runs. Verify with a `bench` run. (Run 51955011013: Firecracker and Cloud Hypervisor on five machines)
 - [x] 3.2 What an upload takes from another cell on one CPU (D6), in the pull request; the reader takes slices if it is more than an equal part (it was: probe runs 51943248893 and 51948858084)
-- [ ] 3.3 README, and the text for `docs/security.md` in the pull request: the port as a way out of the cell, the browser, what is left
+- [x] 3.3 README, and the text for `docs/security.md` in the pull request: the port as a way out of the cell, the browser, what is left. (The command of the README ran as it stands in run 51956472585)
 - [ ] 3.4 Charge the time of a pass to the cells whose bytes it moves (D6), after `show-cell-usage` settles what the kernel's time counts for. Verify with an in-kernel test: a cell with a CPU limit that sends without end gets less, one beside it that computes does not
