@@ -1366,7 +1366,7 @@ fn endless_requests_do_not_hold_the_host() {
         }
         h.finished(one).is_some()
     });
-    assert!(answers > 1, "asked and answered among them");
+    assert_eq!(answers, 7, "each of its requests answered among them");
     assert_eq!(
         host.finished(one).map(|f| f.ending),
         Some(Ending::Exit(0)),
