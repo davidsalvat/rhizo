@@ -36,7 +36,6 @@ use rhizo_hal::PhysicalMemory;
 use rhizo_net::{Addr, Error as NetError, Family, SessionEnd, Type};
 
 const EACCES: u32 = 13;
-const EAGAIN: u32 = 11;
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
 const ENOENT: u32 = 2;
@@ -174,6 +173,8 @@ struct Link {
     /// Bytes of token ids the cells of ended sessions counted, by cell, to
     /// give back to the cells still live.
     credits: Vec<(u32, u64)>,
+    /// The broker replied since the sessions were last looked at.
+    replied: bool,
 }
 
 /// A session's `Export` in flight, and the blocks come back.
@@ -198,32 +199,16 @@ struct Saved {
 }
 
 /// The messages waiting on session `s`, for its snapshot (format version
-/// 17, decided by the coordinator): the turns the kernel took but has not
-/// sent, then those still queued at its end; the answers queued at the
-/// cell's end, then a failure for the turn in flight, whose answer a copy
-/// loaded elsewhere never gets. Within a queue's bounds: a turn past them
-/// is answered with a failure instead, while the answers have room.
+/// 17, decided by the coordinator): the turns queued at its end; the
+/// answers queued at the cell's end, then a failure for the turn in flight,
+/// whose answer a copy loaded elsewhere never gets, in the room kept for
+/// that answer.
 fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    use rhizo_cap::limits::{QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX};
-    let fits = |q: &[Vec<u8>], m: &[u8]| {
-        q.len() < QUEUE_MESSAGES_MAX as usize
-            && q.iter().map(Vec::len).sum::<usize>() + m.len() <= QUEUE_BYTES_MAX as usize
-    };
     let mut answers = net.channels().messages(s.end.number ^ 1);
-    let failed = Answer::Failed(EIO).encode();
-    if s.busy && s.restoring.is_none() && fits(&answers, &failed) {
-        answers.push(failed.clone());
+    if s.busy && s.restoring.is_none() {
+        answers.push(Answer::Failed(EIO).encode());
     }
-    let mut turns = Vec::new();
-    let taken = s.turns.iter().map(Turn::encode);
-    for t in taken.chain(net.channels().messages(s.end.number)) {
-        if fits(&turns, &t) {
-            turns.push(t);
-        } else if fits(&answers, &failed) {
-            answers.push(failed.clone());
-        }
-    }
-    (turns, answers)
+    (net.channels().messages(s.end.number), answers)
 }
 
 /// One session, from its first turn.
@@ -242,7 +227,16 @@ struct Session {
     opening: bool,
     /// A turn the broker is answering.
     busy: bool,
-    turns: VecDeque<Turn>,
+    /// Turns are queued at its end, where they stay until they are sent
+    /// (design D1 of `one-answer-per-turn`).
+    more: bool,
+    /// So many of them, the oldest, fail with this error number as their
+    /// answers fit; `usize::MAX`: every one, as no session was opened.
+    failing: Option<(u32, usize)>,
+    /// The bytes of the longest answer to the turn in flight, for which
+    /// the cell's queue has room, and the tokens of it that came.
+    room: usize,
+    said: Vec<u32>,
     /// Device memory the broker last said it holds.
     held: u64,
     /// The handle that opened it.
@@ -293,7 +287,10 @@ impl Session {
             broker: None,
             opening: false,
             busy: false,
-            turns: VecDeque::new(),
+            more: false,
+            failing: None,
+            room: 0,
+            said: Vec::new(),
             held: 0,
             grant,
             fork: None,
@@ -310,15 +307,6 @@ impl Session {
             imported: 0,
             restoring: None,
         }
-    }
-
-    /// Whether a turn of `len` more bytes is past what a queue holds: the
-    /// kernel keeps no more turns than a snapshot does ([`queues`]).
-    fn full(&self, len: usize) -> bool {
-        use rhizo_cap::limits::{QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX};
-        // A turn's message: `max`, then its tokens.
-        let bytes: usize = self.turns.iter().map(|t| 4 + 4 * t.tokens.len()).sum();
-        self.turns.len() >= QUEUE_MESSAGES_MAX as usize || bytes + len > QUEUE_BYTES_MAX as usize
     }
 
     /// Adds `tokens` to the ids of its context, if it keeps them.
@@ -342,12 +330,78 @@ impl Session {
         (self.refill, self.eager) = (true, false);
     }
 
-    /// Answers each of its queued turns with `errno`.
+    /// The turns queued now fail with `errno`, each once its answer fits.
     fn fail_turns(&mut self, net: &mut Net, errno: u32) {
-        for _ in self.turns.drain(..) {
-            let _ = net.answer_turn(self.end, &Answer::Failed(errno).encode());
+        if !matches!(self.failing, Some((_, usize::MAX))) {
+            self.failing = Some((errno, net.turns(self.end)));
+        }
+        self.fail(net);
+    }
+
+    /// Answers the turns that are [`failing`](Self::failing), as many as fit.
+    fn fail(&mut self, net: &mut Net) {
+        while let Some((errno, left)) = self.failing {
+            let failed = Answer::Failed(errno).encode();
+            if left == 0 {
+                self.failing = None;
+            } else if self.take(net, |_| failed.len()).is_none() {
+                return;
+            } else {
+                let _ = net.answer_turn(self.end, &failed);
+                if left < usize::MAX {
+                    self.failing = Some((errno, left - 1));
+                }
+            }
         }
     }
+
+    /// Takes its oldest queued turn, once an answer of `longest` fits.
+    fn take(&mut self, net: &mut Net, longest: impl Fn(u32) -> usize) -> Option<Vec<u8>> {
+        let (bytes, more) = net.take_turn(self.end, &mut self.near, longest).ok()?;
+        self.more = more;
+        Some(bytes)
+    }
+
+    /// The request that sends `turn` to the broker's `session`.
+    fn turn(&self, session: u32, turn: Turn) -> (Sent, u32, SessionEnd, Request) {
+        let Turn { max, tokens } = turn;
+        let (sent, request) = match max {
+            0 => (Sent::Append, Request::Append { session, tokens }),
+            _ => {
+                let params = Params {
+                    max,
+                    temperature: 0,
+                    seed: 0,
+                };
+                let generate = Request::Generate {
+                    session,
+                    tokens,
+                    params,
+                };
+                (Sent::Turn, generate)
+            }
+        };
+        (sent, self.domain, self.end, request)
+    }
+
+    /// Whether a queued turn waits for the broker.
+    fn waits(&self) -> bool {
+        self.more && self.failing.is_none()
+    }
+}
+
+/// The bytes of the longest answer to a turn of `max`: a failure for one
+/// that asks for more than an answer carries.
+fn longest(max: u32) -> usize {
+    match max <= ANSWER_MAX {
+        true => answer_len(max as usize),
+        false => answer_len(0),
+    }
+}
+
+/// The bytes of an answer of `tokens` tokens, or of a failure for none.
+const fn answer_len(tokens: usize) -> usize {
+    4 + 4 * tokens
 }
 
 /// The tokens of the KV block `bytes` (checked by
@@ -392,6 +446,7 @@ static LINK: Global<Link> = Global::new(Link {
     #[cfg(feature = "ktest")]
     polls: 0,
     credits: Vec::new(),
+    replied: false,
 });
 
 /// Whether some session is open: the card is then polled for the broker.
@@ -419,6 +474,10 @@ static FORKS_REFUSED: AtomicBool = AtomicBool::new(false);
 /// the broker refuses (tests).
 #[cfg(feature = "ktest")]
 static PART_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// The next turn sent has room for one token less than it asks for (tests).
+#[cfg(feature = "ktest")]
+static ROOM_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// The link does nothing when the card is polled (tests).
 #[cfg(feature = "ktest")]
@@ -477,16 +536,18 @@ impl Link {
 
     /// The session at `from` forked as the session of a copy at `to`:
     /// forked at the broker once open there (after what `from` sent
-    /// before), with `from`'s unsent turns, and its turn in flight
-    /// answered at `to` too. A session whose context is not at the broker
-    /// has its copy open one of its own. `false` if no frame was queued.
+    /// before), and its turn in flight answered at `to` too. A session
+    /// whose context is not at the broker has its copy open one of its own. `false` if no frame was queued.
     fn fork(&mut self, from: SessionEnd, to: SessionEnd) -> bool {
         let Some(s) = self.sessions.iter().find(|s| s.end == from) else {
             return false; // no turn taken yet: the copy's first opens one
         };
         let mut copy = Session {
             mem: s.mem,
-            turns: s.turns.clone(),
+            more: s.more,
+            failing: s.failing,
+            room: s.room,
+            said: s.said.clone(),
             held: s.held,
             // The copy waits for its source's turn in flight.
             append: s.append,
@@ -535,10 +596,15 @@ impl Link {
             if s.refill && s.tokens.is_none() {
                 // No ids to put its context back from: no turn goes without.
                 s.fail_turns(net, EIO);
-            } else if s.refill && s.broker.is_some() && s.restore.is_empty() {
+                continue;
+            }
+            if s.refill && s.broker.is_some() && s.restore.is_empty() {
                 s.refill = s.tokens.as_ref().is_some_and(|t| t.len() > s.imported);
             }
-            if s.turns.is_empty() && !(s.refill && s.eager) {
+            if s.more && s.failing.is_some() {
+                s.fail(net);
+            }
+            if !s.waits() && !(s.refill && s.eager) {
                 continue;
             }
             match s.broker {
@@ -587,35 +653,30 @@ impl Link {
                     sends.push((sent, s.domain, s.end, request));
                 }
                 Some(session) => {
-                    let turn = s.turns.pop_front().expect("a turn waits");
-                    if turn.max == 0 && turn.tokens.is_empty() {
-                        let _ = net.answer_turn(s.end, &Answer::Tokens(Vec::new()).encode());
-                        continue;
-                    }
-                    if turn.max > ANSWER_MAX {
-                        let _ = net.answer_turn(s.end, &Answer::Failed(EINVAL).encode());
-                        continue;
-                    }
-                    s.busy = true;
-                    s.before = s.tokens.as_ref().map(Vec::len);
-                    s.keep(&turn.tokens);
-                    let tokens = turn.tokens;
-                    let (sent, request) = if turn.max == 0 {
-                        (Sent::Append, Request::Append { session, tokens })
-                    } else {
-                        let params = Params {
-                            max: turn.max,
-                            temperature: 0,
-                            seed: 0,
+                    // Until one is sent: those answered here go first.
+                    while let Some(bytes) = s.take(net, longest) {
+                        let answer = match Turn::decode(&bytes) {
+                            Some(t) if t.max > ANSWER_MAX => Answer::Failed(EINVAL),
+                            Some(t) if t.max == 0 && t.tokens.is_empty() => {
+                                Answer::Tokens(Vec::new())
+                            }
+                            Some(turn) => {
+                                s.busy = true;
+                                s.room = longest(turn.max);
+                                #[cfg(feature = "ktest")]
+                                if ROOM_SHORT.swap(false, Ordering::Relaxed) {
+                                    s.room -= 4;
+                                }
+                                s.said.clear();
+                                s.before = s.tokens.as_ref().map(Vec::len);
+                                s.keep(&turn.tokens);
+                                sends.push(s.turn(session, turn));
+                                break;
+                            }
+                            None => Answer::Failed(EINVAL),
                         };
-                        let generate = Request::Generate {
-                            session,
-                            tokens,
-                            params,
-                        };
-                        (Sent::Turn, generate)
-                    };
-                    sends.push((sent, s.domain, s.end, request));
+                        let _ = net.answer_turn(s.end, &answer.encode());
+                    }
                 }
             }
         }
@@ -653,8 +714,6 @@ impl Link {
         self.out.clear();
         self.waiting.clear();
         for s in &mut self.sessions {
-            // An opening session's turn is still queued, and so is one that
-            // waits for its context.
             if s.busy && s.restoring.is_none() {
                 s.undo();
                 let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
@@ -669,8 +728,9 @@ impl Link {
         }
     }
 
-    /// One reply from the broker, to each session its request was for.
-    fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) {
+    /// One reply from the broker, to each session its request was for;
+    /// `false` if it is no answer to that request.
+    fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) -> bool {
         let id = header.id;
         #[cfg(feature = "ktest")]
         if let Reply::Forked { session, .. } = *reply
@@ -705,15 +765,15 @@ impl Link {
             // Made for a session that ended meanwhile.
             self.send(header.domain, NOBODY, &Request::Close { session });
         }
-        for end in ends {
-            self.answer(net, id, end, reply);
-        }
+        self.replied = true;
+        ends.into_iter().all(|end| self.answer(net, id, end, reply))
     }
 
-    /// Reply `reply` to request `id` of the session at `end`.
-    fn answer(&mut self, net: &mut Net, id: u32, end: SessionEnd, reply: &Reply) {
+    /// Reply `reply` to request `id` of the session at `end`; `false` if it
+    /// holds more tokens than its turn asked for.
+    fn answer(&mut self, net: &mut Net, id: u32, end: SessionEnd, reply: &Reply) -> bool {
         let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
-            return; // it ended meanwhile, or the reply is a close's
+            return true; // it ended meanwhile, or the reply is a close's
         };
         match *reply {
             Reply::Opened { session } => (s.broker, s.opening) = (Some(session), false),
@@ -725,9 +785,14 @@ impl Link {
             Reply::Tokens {
                 ref tokens, done, ..
             } => {
+                if answer_len(s.said.len() + tokens.len()) > s.room {
+                    return false;
+                }
                 s.keep(tokens);
-                let _ = net.answer_turn(end, &Answer::Tokens(tokens.clone()).encode());
+                s.said.extend_from_slice(tokens);
                 if done {
+                    let said = Answer::Tokens(core::mem::take(&mut s.said));
+                    let _ = net.answer_turn(end, &said.encode());
                     (s.busy, s.before) = (false, None);
                 }
             }
@@ -789,6 +854,7 @@ impl Link {
                 }
             }
         }
+        true
     }
 
     /// Moves bytes to and from the broker; `false` once the link is lost.
@@ -797,7 +863,7 @@ impl Link {
         if !self.proved && no_address(net) {
             self.hang_up(net);
             // Sessions without a turn to answer wait for nothing.
-            if self.sessions.iter().all(|s| s.turns.is_empty()) {
+            if !self.sessions.iter().any(Session::waits) {
                 self.unaddressed = None;
                 return true;
             }
@@ -892,9 +958,12 @@ impl Link {
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
                     self.inbound.drain(..used);
-                    if self.proved {
-                        self.reply(net, header, &reply);
-                    } else if !self.challenged(&reply) {
+                    // More than it was asked for is garbage too.
+                    let right = match self.proved {
+                        true => self.reply(net, header, &reply),
+                        false => self.challenged(&reply),
+                    };
+                    if !right {
                         return false;
                     }
                 }
@@ -1157,7 +1226,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, Object::Accel(id), ask)
         })?;
         let place = rhizo_fs::Place::Accel(label.as_bytes());
-        let put = self.with_live(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
+        let put = self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
         let refused = match put {
             Some(Ok(())) => return Ok(g),
             Some(Err(rhizo_fs::Error::Exists)) => CapError::Exists,
@@ -1293,10 +1362,7 @@ impl Host {
     #[cfg(any(feature = "ktest", feature = "bench-cell"))]
     pub fn accel_settled() -> bool {
         let quiet = LINK.with(|l| {
-            l.waiting.is_empty()
-                && l.sessions
-                    .iter()
-                    .all(|s| s.turns.is_empty() && !s.busy && !s.opening)
+            l.waiting.is_empty() && l.sessions.iter().all(|s| !s.more && !s.busy && !s.opening)
         });
         quiet && !with_net(|net| net.has_turns())
     }
@@ -1352,6 +1418,12 @@ impl Host {
         PART_REFUSED.swap(refuse, Ordering::Relaxed)
     }
 
+    /// The broker's answer to the next turn is a token too long (tests).
+    #[cfg(feature = "ktest")]
+    pub fn shorten_accel_room() {
+        ROOM_SHORT.store(true, Ordering::Relaxed);
+    }
+
     /// The connection to the broker breaks (tests).
     #[cfg(feature = "ktest")]
     pub fn cut_accel_link() {
@@ -1378,64 +1450,58 @@ impl Host {
         self.with_handles(|net, _, _| net.sessions_of(grant).count() as u32)
     }
 
-    /// Takes the turns waiting on accelerator sessions (from
+    /// Looks at the accelerator sessions with new turns (from
     /// [`serve_requests`](Self::serve_requests)), for the card's next poll
-    /// to send.
+    /// to take and send ([`Link::pump`]).
     #[cold]
     #[inline(never)]
     pub(super) fn serve_turns(&mut self) {
-        let Some(mut next) = self.with_handles(|net, _, _| net.take_turn()) else {
-            return;
-        };
         // Read once, at the first turn: the command line is not parsed on
         // every request.
         let at = LINK.with(|l| *l.at.get_or_insert_with(|| crate::wire::options().accel));
-        let mut served = 0;
-        loop {
-            let (end, bytes, first) = next;
-            // No broker: every turn fails.
-            let refused = match at {
-                None => Some(EIO),
-                Some(_) => self.take_turn(end, &bytes, first).err(),
+        for served in 1.. {
+            let Some(end) = self.with_handles(|net, _, _| net.next_session()) else {
+                break;
             };
-            if let Some(e) = refused {
-                let failed = Answer::Failed(e).encode();
-                self.with_handles(|net, _, _| net.answer_turn(end, &failed).ok());
-            }
-            served += 1;
+            self.turns_wait(end, at.is_some());
             if served == super::asks::SERVED_MAX {
                 super::asks::asked();
                 break;
             }
-            match self.with_handles(|net, _, _| net.take_turn()) {
-                Some(n) => next = n,
-                None => break,
-            }
         }
-        if at.is_some() {
-            // The card's next poll sends them ([`poll_accel`](Self::poll_accel)).
-            ACTIVE.store(true, Ordering::Relaxed);
-            self.wire_due = 0;
-        }
+        // The card's next poll sends them ([`poll_accel`](Self::poll_accel)).
+        ACTIVE.store(true, Ordering::Relaxed);
+        self.wire_due = 0;
     }
 
-    /// Files turn `bytes` of the session at `end`, opening the session at
-    /// its `first` turn; the error number that refuses it.
-    fn take_turn(&mut self, end: SessionEnd, bytes: &[u8], first: bool) -> Result<(), u32> {
-        let turn = Turn::decode(bytes).ok_or(EINVAL)?;
-        let (cell, grant) = self.with_handles(|net, _, _| net.session(end)).ok_or(EIO)?;
-        if !first {
-            LINK.with(|l| {
-                let s = l.sessions.iter_mut().find(|s| s.end == end).ok_or(EIO)?;
-                if s.full(bytes.len()) {
-                    return Err(EAGAIN);
-                }
-                s.turns.push_back(turn);
-                Ok::<(), u32>(())
-            })?;
-            self.count_tokens(end, cell);
-            return Ok(());
+    /// Turns wait on the session at `end`, made in the link at its first.
+    /// Every turn of one that cannot be fails: without a `broker`, too.
+    fn turns_wait(&mut self, end: SessionEnd, broker: bool) {
+        let Some((cell, grant)) = self.with_handles(|net, _, _| net.session(end)) else {
+            return;
+        };
+        let known = LINK.with(|l| {
+            let s = l.sessions.iter_mut().find(|s| s.end == end);
+            s.map(|s| s.more = true).is_some()
+        });
+        if known {
+            return self.count_tokens(end, cell);
         }
+        let made = match broker {
+            true => self.new_session(end, cell, grant),
+            false => Err(EIO),
+        };
+        let made = made.unwrap_or_else(|errno| Session {
+            failing: Some((errno, usize::MAX)),
+            tokens: None,
+            ..Session::new(end, cell, 0, Fingerprint::default(), grant)
+        });
+        LINK.with(|l| l.sessions.push(Session { more: true, ..made }));
+    }
+
+    /// The session cell `cell` opened at `end` through its handle `grant`;
+    /// the error number that refuses it.
+    fn new_session(&mut self, end: SessionEnd, cell: u32, grant: u32) -> Result<Session, u32> {
         let domain = self.domain(cell).ok_or(EIO)?;
         let (accel, terms) = self
             .with_handles(|_, _, grants| {
@@ -1459,12 +1525,10 @@ impl Host {
                 .filter(|s| s.grant == grant)
                 .map(|s| s.held)
                 .sum();
-            l.sessions.push(Session {
+            Ok(Session {
                 mem: terms.budget.mem.saturating_sub(others),
-                turns: VecDeque::from([turn]),
                 ..Session::new(end, cell, domain, model, grant)
-            });
-            Ok(())
+            })
         })
     }
 
@@ -1532,9 +1596,7 @@ impl Host {
         if LINK_HELD.load(Ordering::Relaxed) {
             return;
         }
-        let Some(at) = LINK.with(|l| l.at.flatten()) else {
-            return;
-        };
+        let at = LINK.with(|l| l.at.flatten());
         for (cell, bytes) in LINK.with(|l| core::mem::take(&mut l.credits)) {
             self.credit(cell, bytes);
         }
@@ -1546,8 +1608,18 @@ impl Host {
                 }
                 l.sweep(net);
                 l.pump(net);
-                if !l.io(net, at) {
-                    l.lost(net, EIO);
+                if let Some(at) = at {
+                    l.replied = false;
+                    let mut up = l.io(net, at);
+                    if up && l.replied {
+                        // The turns behind those just answered go now, not
+                        // at the next poll.
+                        l.pump(net);
+                        up = l.out.is_empty() || l.io(net, at);
+                    }
+                    if !up {
+                        l.lost(net, EIO);
+                    }
                 }
                 if l.sessions.is_empty() && l.waiting.is_empty() && l.out.is_empty() {
                     // Nothing open, nothing owed: the connection closes, and
@@ -2161,7 +2233,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, object, ask)
         })?;
         let place = rhizo_fs::Place::Accel(label.as_bytes());
-        let refused = match live.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)) {
+        let refused = match change(live, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g))) {
             Ok(()) => return Ok(g),
             Err(rhizo_fs::Error::Exists) => CapError::Exists,
             Err(_) => CapError::NoMemory,

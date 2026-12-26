@@ -303,7 +303,7 @@ static int nap(void) {
     return 0;
 }
 
-static volatile sig_atomic_t usr1, rt, alarms, own, on_alt;
+static volatile sig_atomic_t usr1, rt, alarms, own, now, on_alt;
 static char alt[32768];
 static pid_t sender; // the cell itself: a resume may give it another number
 
@@ -315,6 +315,7 @@ static void on_state(int sig, siginfo_t *info, void *context) {
         return;
     }
     own += info->si_pid == sender && info->si_code == SI_USER;
+    now += info->si_pid == getpid() && info->si_code == SI_USER;
     if (sig == SIGUSR1) {
         usr1++;
         on_alt = &here >= alt && &here < alt + sizeof alt;
@@ -347,8 +348,8 @@ static int state(int ms) {
     fflush(stdout);
     int r = pause(), error = errno, early = usr1 + rt;
     sigprocmask(SIG_UNBLOCK, &held, NULL);
-    printf("pause %d errno %d early %d alarms %d usr1 %d rt %d own %d alt %d\n", r, error,
-           early, (int)alarms, (int)usr1, (int)rt, (int)own, (int)on_alt);
+    printf("pause %d errno %d early %d alarms %d usr1 %d rt %d own %d now %d alt %d\n", r,
+           error, early, (int)alarms, (int)usr1, (int)rt, (int)own, (int)now, (int)on_alt);
     return 0;
 }
 

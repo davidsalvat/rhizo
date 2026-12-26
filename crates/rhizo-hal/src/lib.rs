@@ -148,6 +148,17 @@ pub trait Tlb {
             self.flush_page(virt + i * 4096);
         }
     }
+    /// [`flush_page`](Self::flush_page) of the 4 KiB pages from `virt`
+    /// whose bits are set in `parts` (bit `i`: `virt + i * 4 KiB`), for an
+    /// implementation to do in one go: the parts of one group of a split
+    /// 2 MiB page, not in a row (design D6 of `cow-groups`).
+    fn flush_some(&mut self, virt: u64, parts: u8) {
+        for i in 0..8 {
+            if parts & (1 << i) != 0 {
+                self.flush_page(virt + i * 4096);
+            }
+        }
+    }
 }
 
 /// The registers of a memory-mapped device: little endian, at byte offsets
@@ -668,6 +679,16 @@ mod tests {
     };
     use super::*;
     use core::fmt::Write;
+
+    #[test]
+    fn flush_some_flushes_exactly_the_parts_given() {
+        let mut tlb = RecordingTlb::default();
+        tlb.flush_some(0x40_0000, 0b1010_0101);
+        assert_eq!(tlb.flushed, [0x40_0000, 0x40_2000, 0x40_5000, 0x40_7000]);
+        tlb.flush_some(0x40_8000, 0);
+        tlb.flush_some(0x40_8000, 0x80);
+        assert_eq!(tlb.flushed[4..], [0x40_f000]);
+    }
 
     #[test]
     fn byte_copies_work_at_any_alignment() {

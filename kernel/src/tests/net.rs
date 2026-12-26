@@ -10,6 +10,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(separate_loopback_networks),
     ktest_case!(a_waiting_cell_uses_no_cpu),
     ktest_case!(only_the_cells_waiting_on_a_socket_wake),
+    ktest_case!(a_cell_taken_before_it_was_queued_counts),
     ktest_case!(latencies_count_from_the_first_idle_moment),
     ktest_case!(sockets_across_suspend_and_resume),
     ktest_case!(loaded_copies_take_no_connection),
@@ -434,6 +435,21 @@ fn only_the_cells_waiting_on_a_socket_wake() {
     assert_eq!(host.waiting(), 1, "the idle server was never woken");
     assert!(host.kill(idle));
     assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// A cell another CPU queued counts though this CPU's clock read is some
+/// nanoseconds before the other's, as happens on some machines: it waited no
+/// time. A deadline still to come does not count.
+fn a_cell_taken_before_it_was_queued_counts() {
+    use crate::prof::{self, Count, Ready};
+    prof::start();
+    let queued = crate::cell::now_ns();
+    Ready::queued(queued).ran(queued - 100);
+    Ready::event(queued + 1_000_000_000).ran(queued);
+    let report = prof::stop();
+    assert_eq!(report.count(Count::Requeued), 1);
+    assert_eq!(report.sched.count(), 1, "the cell queued");
+    assert_eq!(report.wake.count(), 0, "no deadline passed");
 }
 
 /// After `prof::settle`, latencies count from the first moment no cell runs

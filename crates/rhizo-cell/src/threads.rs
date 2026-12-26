@@ -50,9 +50,13 @@ pub enum Wait {
     Ready,
     /// Nothing: woken, it can run, and is back at its system-call
     /// instruction to make its call again (design D6 of
-    /// `bound-long-calls`). Left when the thread enters the kernel, if the
-    /// cell has other threads: only they ask.
+    /// `bound-long-calls`). A signal it takes first ends that call. Left
+    /// when the thread enters the kernel, if the cell has other threads or
+    /// signal state: only they ask.
     Again,
+    /// As [`Again`](Self::Again), the disk having answered: no signal ends
+    /// such a call.
+    Answered,
     /// Nothing: it can run, and the call it makes again is over, as another
     /// thread closed or replaced its descriptor.
     Closed,
@@ -62,12 +66,20 @@ impl Wait {
     /// Whether the thread can run.
     #[inline(always)]
     pub fn is_ready(self) -> bool {
-        matches!(self, Wait::Ready | Wait::Again | Wait::Closed)
+        matches!(
+            self,
+            Wait::Ready | Wait::Again | Wait::Answered | Wait::Closed
+        )
     }
 
     fn deadline(self) -> Option<u64> {
         match self {
-            Wait::Ready | Wait::Again | Wait::Closed | Wait::Volume | Wait::Commit { .. } => None,
+            Wait::Ready
+            | Wait::Again
+            | Wait::Answered
+            | Wait::Closed
+            | Wait::Volume
+            | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
@@ -278,7 +290,13 @@ impl Threads {
         self.look
     }
 
-    /// The current thread takes its [`Wait::Closed`] into account.
+    /// The current thread enters its code: a call it makes again is made
+    /// when it next enters the kernel, which has to see that.
+    pub fn look_again(&mut self) {
+        self.look |= matches!(self.current.wait, Wait::Again);
+    }
+
+    /// The current thread entered the kernel to make its call.
     pub fn looked(&mut self) {
         self.look = !self.others.is_empty();
         self.current.wait = Wait::Ready;

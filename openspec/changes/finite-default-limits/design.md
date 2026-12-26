@@ -166,12 +166,30 @@ host's alone:
 | The cell asks for a copy of itself | kept: the kernel makes the copy before the tree refuses it, so the reset is not in what both share |
 | The host sets a memory limit | zero, as it is under the limit instead |
 
-**Files are not covered yet.** A copy also shares its source's file data,
-which the kernel keeps in blocks. Measured the same way, a copy that
-truncates a shared file of half the memory, to write another, leaves 1.5 %,
-and one that writes the shared file again leaves nothing. Both end in
-`ENOSPC`, not in the cell's end. The fix is in the file system and is task
-1.4, before `rhizo up` turns the rule on.
+**Files.** A copy also shares its source's file data, which the kernel keeps
+in blocks. Measured the same way, a copy that truncated a shared file of half
+the memory, to write another, left 1.5 %, and one that wrote the shared file
+again left nothing (task 1.4). Now both follow the rules above:
+
+- A write to a block that others hold asks by the same count of what the cell
+  copied, and adds to it. It is refused, with `ENOSPC`, once that count would
+  pass twice what is left, not three times: with the same bound for both, a
+  copy that wrote a shared file until refused was ended at its next write to
+  its stack. So do the copies of its file tables, each to the whole page below: what is under
+  one page is not counted, at most 4,096 times, once for each file or
+  directory.
+- The cell's files count the blocks they dropped that others still held:
+  another cell's files, or a view. A cell without a limit is not credited for
+  them. Of a file whose whole record is shared, as when a copy opens an
+  inherited one with `O_TRUNC`, that is all of them, without looking at each.
+  A mapping, or a page the page cache keeps, holds a frame and not the block
+  (`drop-old-file-blocks`), so data mapped and dropped comes back in full.
+  This count depends on it: whatever holds a block besides a file or a view
+  makes it look shared, so a page cache that held blocks again would refuse
+  honest cells. `data_mapped_and_dropped_comes_back` fails then.
+
+The count of dropped blocks is of the files, not of the memory limit, so that
+`count-inherited-memory` can use it for every cell. It is not saved.
 
 A cell has no request to suspend, resume, load or fork another; what it may
 ask for (children, modules, moves in the tree) makes no cell without a limit.

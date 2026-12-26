@@ -160,10 +160,9 @@ impl Host {
                         && r.label == label
                         && r.park == Some((boot, key(net, g, origin, rights)))
                 });
-                let put = named
-                    && fs
-                        .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g))
-                        .is_ok();
+                // Its files were just decoded, with room for a copy of them.
+                let place = Place::Cell(label.as_bytes());
+                let put = named && fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g))).is_ok();
                 if !put && grants.unlink(id, g).is_ok() {
                     net.forget_grant(g);
                 }
@@ -200,7 +199,8 @@ impl Host {
     /// a new channel of the copy's with the messages of the source's, held
     /// as a session under the same handle and forked at the broker; past
     /// the handle's `accel.sessions` it stays reset in the copy. Called
-    /// only once cells have handles, off the path of copies without them.
+    /// only once cells have handles, off the path of copies without them,
+    /// with the memory for the copies' own tables held ([`hold_for_copies`]).
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
@@ -252,12 +252,13 @@ impl Host {
                 // Its copy of the kernel endpoint reads as reset; a new
                 // one takes its place below.
                 if kernel != 0
-                    && let Ok(Kept::Socket(s)) = copy.fs.rhizo_take(Place::Kernel)
+                    && let Ok(Kept::Socket(s)) = copy.fs.unasked(|t| t.rhizo_take(Place::Kernel))
                 {
                     net.release(s);
                 }
                 for label in &held {
-                    let _ = copy.fs.rhizo_take(Place::Cell(label.as_bytes()));
+                    let place = Place::Cell(label.as_bytes());
+                    let _ = copy.fs.unasked(|t| t.rhizo_take(place));
                 }
                 for &(_, _, g) in made.iter().filter(|m| m.1 == id) {
                     // Views are its files' mounts already, no entry.
@@ -268,12 +269,12 @@ impl Host {
                         continue;
                     };
                     let label = x.label().clone();
-                    let _ = copy
-                        .fs
-                        .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g));
+                    let place = Place::Cell(label.as_bytes());
+                    let _ = copy.fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g)));
                 }
                 if viewless {
-                    copy.fs = private_files(&copy.fs);
+                    // Not asked for (task 2.6 of `bound-file-copies`).
+                    copy.fs = private_files(&copy.fs, |_| true).expect("never refused");
                 }
                 let mut replaced = Vec::new();
                 for &c in &inner {
@@ -382,7 +383,8 @@ impl Host {
             let Ok((g, s)) = self.kernel_end(copy.cell.id, kernel) else {
                 continue;
             };
-            if copy.fs.rhizo_put(Place::Kernel, Kept::Socket(s)).is_err() {
+            let put = |t: &mut rhizo_fs::Tables| t.rhizo_put(Place::Kernel, Kept::Socket(s));
+            if copy.fs.unasked(put).is_err() {
                 self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &[(g, s)]));
             }
         }
@@ -568,7 +570,8 @@ impl Host {
                 return Err(refused);
             }
         }
-        binds.members = members.iter().map(|m| m.1.tree().pid).collect();
+        binds.bundle = true;
+        let had: Vec<u32> = members.iter().map(|m| m.1.tree().pid).collect();
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
         let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
             for (_, _, live) in lives.into_iter().rev() {
@@ -608,6 +611,9 @@ impl Host {
         for (_, _, live) in lives {
             self.admit(|s| file(s, None, live));
         }
+        // Their signals name each other by the numbers they had until each
+        // has its own here (none runs before: the assertion above).
+        self.bundling = true;
         for (k, (parent, spec)) in placed.into_iter().enumerate() {
             let Some(p) = parent else { continue };
             let under = ids[p as usize];
@@ -632,12 +638,24 @@ impl Host {
                 ..spec
             };
             if self.place_used(ids[k], under, at, 0).is_err() {
+                self.bundling = false;
                 // Members not yet placed are roots of their own: each ends.
                 for &id in ids.iter().rev() {
                     self.kill_tree(id, Actor::Host).ok();
                 }
                 return Err(refused);
             }
+        }
+        self.bundling = false;
+        let number = |id: &u32| self.tree.get().get(*id).map_or(0, |n| n.pid());
+        let numbers: Vec<(u32, u32)> = had.into_iter().zip(ids.iter().map(number)).collect();
+        for &id in &ids {
+            let found = self.with_live(id, |live| {
+                if let Some(s) = live.cell.signals.as_deref_mut() {
+                    signals::moved(s, &numbers);
+                }
+            });
+            assert!(found.is_some(), "a member just placed is live");
         }
         Ok(ids)
     }

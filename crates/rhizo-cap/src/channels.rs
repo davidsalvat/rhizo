@@ -47,6 +47,14 @@ struct Queue {
     handles: VecDeque<u32>,
 }
 
+impl Queue {
+    /// Whether it takes a message of `len` bytes.
+    fn fits(&self, len: usize) -> bool {
+        self.messages.len() < QUEUE_MESSAGES_MAX as usize
+            && self.bytes.len() + len <= QUEUE_BYTES_MAX as usize
+    }
+}
+
 /// Room in `q` for `n` more items, growing it by doubling but never past
 /// `max` items, or [`Error::NoMemory`] with `q` unchanged.
 fn grow<T>(q: &mut VecDeque<T>, n: usize, max: usize) -> Result<(), Error> {
@@ -206,9 +214,7 @@ impl Channels {
             return Err(Error::Pipe);
         }
         let q = &mut c.queues[side ^ 1];
-        if q.messages.len() >= QUEUE_MESSAGES_MAX as usize
-            || q.bytes.len() + bytes.len() > QUEUE_BYTES_MAX as usize
-        {
+        if !q.fits(bytes.len()) {
             return Err(Error::Full);
         }
         grow(&mut q.bytes, bytes.len(), QUEUE_BYTES_MAX as usize)?;
@@ -291,6 +297,24 @@ impl Channels {
     pub fn has_room(&self, end: u32) -> bool {
         self.queued(end)
             .is_some_and(|(m, b)| m < QUEUE_MESSAGES_MAX as usize && b < QUEUE_BYTES_MAX as usize)
+    }
+
+    /// Whether the queue of endpoint `end` takes a message of `len` bytes.
+    pub fn fits(&self, end: u32, len: usize) -> bool {
+        self.get(end >> 1)
+            .is_some_and(|c| c.queues[(end & 1) as usize].fits(len))
+    }
+
+    /// The first word, little endian, of the oldest message queued on
+    /// endpoint `end`: 0 for what a shorter one lacks.
+    pub fn first_word(&self, end: u32) -> Option<u32> {
+        let q = &self.get(end >> 1)?.queues[(end & 1) as usize];
+        let mut word = [0; 4];
+        let len = q.messages.front()?.len as usize;
+        for (w, b) in word.iter_mut().zip(q.bytes.iter().take(len)) {
+            *w = *b;
+        }
+        Some(u32::from_le_bytes(word))
     }
 
     /// The length of the oldest message queued on endpoint `end`, if any.

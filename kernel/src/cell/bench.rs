@@ -88,13 +88,15 @@ pub fn bench(console: &mut impl Console) {
         let timer_error = timer_error();
         let (stall, stall_stopped) = host_op_stall();
         let sets = parallel_sets();
+        let due = due_together();
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
             "rhizo-smp cpus={} serial_ns={serial} parallel_ns={parallel} ipi_wake_ns={wake} \
              threads1_ns={one} threads4_ns={four} shootdown_ns={shootdown} \
              timer_error_ns={timer_error} syscalls_serial_ns={calls_serial} \
              syscalls_parallel_ns={calls_parallel} host_op_stall_ns={stall} \
-             host_op_stall_stopped_ns={stall_stopped} parallel_sets_ns={sets}",
+             host_op_stall_stopped_ns={stall_stopped} parallel_sets_ns={sets} \
+             due_together_ns={due}",
             crate::smp::count()
         );
         // A timing channel between two domains (design D12 of
@@ -328,9 +330,9 @@ fn benchmarks(console: &mut impl Console) {
     // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
     // AArch64 runner.
     let _ = match volumes() {
-        Some([poll, revoke, suspend]) => writeln!(
+        Some([poll, revoke, suspend, remove]) => writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend} remove_open_ns={remove}"
         ),
         None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
     };
@@ -386,6 +388,20 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-files write_read_ns={write_read} fork_ns={fork_files}"
     );
+    // After the figures the instruction counts gate, which they could move.
+    let [raise, rtt] = signals();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
+    );
+    // By the cell's own clock, so in timed runs only.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-alarm late_ns={}",
+            alarm_late()
+        );
+    }
     match wire_rtts() {
         Ok((rtt, rules, budget)) => {
             let _ = writeln!(

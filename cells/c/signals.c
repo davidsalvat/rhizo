@@ -13,9 +13,12 @@
 // With an argument, one part alone: `raise`, `altstack`, `default`
 // (SIGUSR1 raised without a handler: the program ends by it), or `timer`
 // (which also prints how long `pause` and the busy loop waited, in ms),
-// or `timer-threads`, `timer-storm` and `sleep-storm` (below).
+// or `timer-threads`, `timer-storm` and `sleep-storm` (below), or the
+// benchmarks `bench-raise` (SIGUSR2 starts 1000 raises of SIGUSR1, each
+// with its handler; the host times them), `rally` and `bench-alarm`.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -27,6 +30,10 @@
 #include <time.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
 
 static volatile sig_atomic_t hits, order;
 static volatile int seen_signo, seen_code, seen_pid, blocked_ok;
@@ -383,9 +390,9 @@ static void part_timer_threads(int blocked) {
     exit(0);
 }
 
-// `timer-storm`: `SIGALRM` ignored, a timer every microsecond, and both
-// threads in `pause` for ever. `sleep-storm`: both threads sleep 1 ns at
-// a time for ever, what the first should cost at most.
+// `timer-storm [N]`: `SIGALRM` ignored, a timer every microsecond, and both
+// threads (N besides the first) in `pause` for ever. `sleep-storm`: both
+// threads sleep 1 ns at a time for ever, what the first should cost at most.
 static void *sleeps(void *arg) {
     struct timespec ns = {0, 1};
     if (arg)
@@ -396,21 +403,109 @@ static void *sleeps(void *arg) {
     return NULL;
 }
 
-static void part_storm(int timer) {
+static void part_storm(int timer, int threads) {
     pthread_t t;
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 131072);
+    for (int i = 0; i < threads; i++)
+        if (pthread_create(&t, &small, sleeps, timer ? &t : NULL) != 0)
+            fail("start");
     if (timer) {
         struct itimerval it = {{0, 1}, {0, 1}};
         signal(SIGALRM, SIG_IGN);
         setitimer(ITIMER_REAL, &it, NULL);
     }
-    if (pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
-        fail("start");
     printf("storming\n");
     sleeps(timer ? &t : NULL);
 }
 
+static void part_bench_raise(void) {
+    on(SIGUSR1, count, 0, 0);
+    on(SIGUSR2, count, 0, 0);
+    hits = 0;
+    pause();
+    for (int i = 0; i < 1000; i++)
+        raise(SIGUSR1);
+    if (hits != 1001)
+        fail("bench-raise");
+}
+
+// Blocks `sig`; `before` is the mask without it.
+static void block(int sig, sigset_t *before) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    sigprocmask(SIG_BLOCK, &set, before);
+}
+
+static struct timespec rang;
+
+static void note(int sig) {
+    (void)sig;
+    clock_gettime(CLOCK_MONOTONIC, &rang);
+}
+
+static int by_size(const void *a, const void *b) {
+    long x = *(const long *)a, y = *(const long *)b;
+    return (x > y) - (x < y);
+}
+
+// `bench-alarm`: how long after a timer of 1 ms is due its handler runs,
+// the median of 100, in ns. Blocked but in `sigsuspend`, which a timer due
+// before it is reached still ends.
+static void part_bench_alarm(void) {
+    long late[100];
+    sigset_t waiting;
+    block(SIGALRM, &waiting);
+    on(SIGALRM, note, 0, 0);
+    for (int i = 0; i < 100; i++) {
+        struct itimerval it = {{0, 0}, {0, 1000}};
+        struct timespec set;
+        clock_gettime(CLOCK_MONOTONIC, &set);
+        setitimer(ITIMER_REAL, &it, NULL);
+        sigsuspend(&waiting);
+        late[i] = (rang.tv_sec - set.tv_sec) * 1000000000L + rang.tv_nsec - set.tv_nsec - 1000000;
+    }
+    qsort(late, 100, sizeof late[0], by_size);
+    printf("late_ns=%ld\n", late[50]);
+}
+
+static int peer;
+
+static void send_back(int sig) {
+    hits++;
+    // The last of a rally finds the other cell gone.
+    syscall(SYS_pidfd_send_signal, peer, sig, NULL, 0);
+}
+
+// `rally ENTRY`: the handler of SIGUSR1 sends it back through the cell
+// handle ENTRY; ends after 200 of them.
+static void part_rally(const char *entry) {
+    sigset_t waiting;
+    block(SIGUSR1, &waiting);
+    on(SIGUSR1, send_back, 0, 0);
+    peer = open(entry, O_PATH);
+    if (peer < 0)
+        fail("open");
+    while (hits < 200)
+        sigsuspend(&waiting);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "bench-raise") == 0) {
+        part_bench_raise();
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "rally") == 0) {
+        part_rally(argv[2]);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "bench-alarm") == 0) {
+        part_bench_alarm();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "raise") == 0) {
         part_raise();
         return 0;
@@ -430,9 +525,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "timer-threads") == 0)
         part_timer_threads(argc > 2);
     if (argc > 1 && strcmp(argv[1], "timer-storm") == 0)
-        part_storm(1);
+        part_storm(1, argc > 2 ? atoi(argv[2]) : 1);
     if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
-        part_storm(0);
+        part_storm(0, 1);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);
