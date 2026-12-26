@@ -189,7 +189,9 @@ fn a_cell_run_to_its_pause_is_charged_once() {
     let elapsed = now_ns() - t0;
     let (used, before) = (charged(&mut host, held), charged(&mut host, other));
     assert!(used >= 2 * SLICE_NS, "it ran for {used} ns: several slices");
-    assert!(used <= elapsed, "charged {used} ns in {elapsed} ns");
+    // Both cells': the other had whole slices before the first printed.
+    let all = used + before;
+    assert!(all <= elapsed, "charged {all} ns in {elapsed} ns");
     host.step();
     assert!(charged(&mut host, other) > before, "the other cell runs");
     for id in [held, other] {
