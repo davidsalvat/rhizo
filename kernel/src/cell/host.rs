@@ -718,7 +718,12 @@ impl Host {
         loop {
             self.poll_wire(now_ns());
             match take(&self.shared, 0, false) {
-                Take::Run(live, now) => run_slice(&self.shared, 0, live, now, cpus > 1),
+                Take::Run(live, now) => {
+                    let id = live.cell.id as usize % 64;
+                    run_slice(&self.shared, 0, live, now, cpus > 1);
+                    SLICES[id].fetch_add(1, Ordering::Relaxed);
+                    SLICE_US[id].fetch_add((now_ns() - now) / 1000, Ordering::Relaxed);
+                }
                 Take::Join(gang, nudged) => join_gang(&self.shared, 0, gang, nudged),
                 Take::Wait(wake) => {
                     self.wait_or_poll(wake, false);
@@ -852,3 +857,7 @@ impl Drop for Host {
         self.drop_held();
     }
 }
+
+/// Probe: slices each cell had, and their time.
+pub static SLICES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+pub static SLICE_US: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];

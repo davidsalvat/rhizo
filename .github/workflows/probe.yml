@@ -1,0 +1,31 @@
+name: Probe
+on:
+  push:
+    branches: [probe-one-connection]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4]
+        arm: [false]
+        include:
+          - run: 5
+            arm: true
+          - run: 6
+            arm: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: ${{ matrix.arm && 'qemu-system-arm' || 'qemu-system-x86' }}
+          sources: "true"
+      - run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      - if: ${{ !matrix.arm }}
+        run: for vmm in cloud-hypervisor firecracker; do cargo xtask --arch x86_64 test --only control --vmm $vmm; done
+      - if: ${{ matrix.arm }}
+        run: cargo xtask --arch aarch64 test --only control

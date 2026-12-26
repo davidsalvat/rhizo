@@ -200,6 +200,7 @@ struct Server {
     /// What waits in the queue to the host of their bytes.
     ahead: Ahead,
     /// When cells' bytes may move again.
+    probe: Vec<(u32, [u64; 9])>,
     pace: Pace,
 }
 
@@ -279,6 +280,7 @@ pub fn serve() {
         stuck: false,
         inbound: cell::Inbound::new(),
         ahead: Ahead::default(),
+        probe: Vec::new(),
         pace: Pace::new(),
     };
     // Cells may talk to the host's network as soon as they start, as their
@@ -712,6 +714,24 @@ impl Server {
                 (crate::cell::set_floor(&deny, &carved) && crate::cell::set_index(&index))
                     .then_some(Body::None)
                     .ok_or_else(|| (Error::Invalid, String::from("the floor does not fit")))
+            }
+            Request::Kill(u32::MAX) => {
+                let mut s = format!("t {} us, pace due {};", now_ns() / 1000, self.pace.is_due());
+                for (cell, p) in core::mem::take(&mut self.probe) {
+                    let own = cell::probed(cell);
+                    s += &format!(
+                        " cell {cell} [passes {} bytes {} window {} ready {} ready-no-room {} untaken-KiB mean {} max {} longest-not-ready {}, slices and their us {own:?}]",
+                        p[0],
+                        p[1],
+                        p[2],
+                        p[3],
+                        p[4],
+                        p[5] / p[0].max(1),
+                        p[6],
+                        p[7]
+                    );
+                }
+                Err((Error::Failed, s))
             }
             Request::Kill(target) => {
                 let entry = self.entry(target)?;
@@ -1877,8 +1897,33 @@ impl Server {
     /// watcher and for all such connections of a cell together (design D6 of
     /// `publish-ports`). Tells watchers when their cell ended. With too
     /// little room or time for all, cells take turns.
+    #[allow(clippy::arithmetic_side_effects)]
     fn flush(&mut self) {
         let start = now_ns();
+        for cell in self.inbound.cells() {
+            let n = self.inbound.probe(cell);
+            let i = match self.probe.iter().position(|p| p.0 == cell) {
+                Some(i) => i,
+                None => {
+                    self.probe.push((cell, [0; 9]));
+                    self.probe.len() - 1
+                }
+            };
+            let p = &mut self.probe[i].1;
+            p[0] += 1;
+            p[1] += u64::from(n[1] > 0);
+            p[2] += u64::from(n[2] > 0);
+            p[3] += u64::from(n[3] > 0);
+            p[4] += u64::from(n[3] > 0 && publish::ports_room(&mut self.ahead) == 0);
+            p[5] += n[4] >> 10;
+            p[6] = p[6].max(n[4] >> 10);
+            if n[3] > 0 {
+                p[8] = 0;
+            } else {
+                p[8] += 1;
+                p[7] = p[7].max(p[8]);
+            }
+        }
         self.pass(start + PASS_NS);
         self.pace.moved(now_ns() - start);
     }

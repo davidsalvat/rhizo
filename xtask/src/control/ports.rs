@@ -248,6 +248,14 @@ impl<'a> Link<'a> {
         }
     }
 
+    fn traced(&mut self) -> Result<String> {
+        let id = self.vm.submit(&Request::Kill(u32::MAX))?;
+        match self.reply(id, "a trace")? {
+            Message::Failed { message, .. } => Ok(String::from_utf8_lossy(&message).into_owned()),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
     /// Scenario "Sixty-four loud connections".
     fn shares(&mut self) -> Result<String> {
         let (loud, single) = (self.server("flood")?, self.server("flood")?);
@@ -283,6 +291,7 @@ impl<'a> Link<'a> {
             other => return Err(format!("a repeated number: {other:?}")),
         }
 
+        self.traced()?;
         let before = [self.got(loud), self.got(single)];
         let t0 = Instant::now();
         let quiet = self.start(&["hello"])?.1;
@@ -307,9 +316,18 @@ impl<'a> Link<'a> {
             l.vm.audit.iter().any(|r| r.kind == Kind::Scope)
         })?;
         let over = t0 + Duration::from_secs(2);
+        let mut at = Vec::new();
         while Instant::now() < over {
             self.step(over)?;
+            if t0.elapsed().as_millis() / 100 > at.len() as u128 {
+                at.push((
+                    (self.got(loud) - before[0]) >> 10,
+                    (self.got(single) - before[1]) >> 10,
+                ));
+            }
         }
+        println!("PROBE KiB each 100 ms (loud, single): {at:?}");
+        println!("PROBE {}", self.traced()?);
         let [many, one] = [self.got(loud) - before[0], self.got(single) - before[1]];
         let least = numbers
             .iter()

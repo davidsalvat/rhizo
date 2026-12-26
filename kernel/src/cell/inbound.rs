@@ -174,6 +174,23 @@ impl Inbound {
         looking(|net| self.open.iter().any(|c| ready(c, net)))
     }
 
+    /// Probe: connections of `cell`, those with bytes, those with a window,
+    /// those ready, and bytes the host has not taken.
+    pub fn probe(&self, cell: u32) -> [u64; 5] {
+        looking(|net| {
+            let mut n = [0; 5];
+            for c in self.open.iter().filter(|c| c.cell == cell) {
+                let data = c.socket.is_some_and(|h| net.poll(h) & events::IN != 0);
+                n[0] += 1;
+                n[1] += u64::from(data);
+                n[2] += u64::from(c.window() > 0);
+                n[3] += u64::from(c.is_ready(net));
+                n[4] += u64::from(c.sent.wrapping_sub(c.taken));
+            }
+            n
+        })
+    }
+
     fn cells_where(&self, f: impl Fn(&Connection) -> bool) -> Vec<u32> {
         let mut cells: Vec<u32> = self.open.iter().filter(|c| f(c)).map(|c| c.cell).collect();
         cells.sort_unstable();

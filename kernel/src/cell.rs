@@ -357,3 +357,11 @@ pub fn run(image: &'static [u8], argv: &[&[u8]]) -> Result<(Ending, Vec<u8>), El
 }
 
 include!(concat!(env!("OUT_DIR"), "/cells.rs"));
+
+/// Probe: a cell's slices and their time since last asked.
+#[cfg(feature = "control")]
+pub fn probed(cell: u32) -> (u64, u64) {
+    let i = cell as usize % 64;
+    let take = |c: &core::sync::atomic::AtomicU64| c.swap(0, core::sync::atomic::Ordering::Relaxed);
+    (take(&host::SLICES[i]), take(&host::SLICE_US[i]))
+}
