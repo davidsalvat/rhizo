@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        n: [1, 2, 3, 4]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -54,11 +54,11 @@ jobs:
           cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
           run() { RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $1 --vmm qemu-q35 > log.txt 2>&1; r=$?
             echo "RESULT $1: exit $r"; grep -a 'PANIC\|^error\|test result\|PROBE' log.txt | sed "s/^/RESULT $1: /"; }
-          for k in 1 2 1 2 1 2; do
-            git checkout -q HEAD -- kernel crates cells xtask Cargo.toml
-            python3 probe-side.py "$PWD" $k; run ktest-smp | sed "s/^/arm $k /"
+          for t in a_cell_beside_long_calls a_cell_beside_long_prints; do
+            git checkout -q HEAD -- kernel/src/tests.rs
+            python3 probe-pick.py "$PWD" smp:$t; for k in 1 2 3; do run ktest; grep -a 'turns beside' log.txt | sed 's/^/RESULT /'; done
           done | tee side.txt
-          { echo "CPU:$cpu"; grep -h PROBE side.txt | sort | uniq -c; } | tee -a "$GITHUB_STEP_SUMMARY" | sed 's/^/RESULT /'
+          echo "RESULT CPU:$cpu"
         shell: bash {0}
   report:
     # The only job with write access, and only to issues: it runs no code
