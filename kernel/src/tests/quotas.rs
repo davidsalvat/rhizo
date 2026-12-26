@@ -28,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_given_back_do_not_count),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
+    ktest_case!(groups_stop_at_the_low_mark),
 ];
 
 /// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
@@ -39,6 +40,16 @@ fn the_meter_counts_split_pages() {
     crate::cell::meter_balances_through_splits();
     let before = memory::free_bytes();
     crate::cell::meter_balances_through_splits();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// Design D4 of `cow-groups`: a group copies its parts only above the
+/// low mark and within the cell's limit, the written part always; run
+/// twice, the second round gives every frame back.
+fn groups_stop_at_the_low_mark() {
+    crate::cell::groups_stop_at_the_low_mark();
+    let before = memory::free_bytes();
+    crate::cell::groups_stop_at_the_low_mark();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
 }
 

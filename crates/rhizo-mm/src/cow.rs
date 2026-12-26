@@ -1169,7 +1169,7 @@ const PROMOTE: u64 = 6;
 /// The parts of a split page a write makes its own together, aligned: 32
 /// KiB (design D2 of `cow-groups`). At most 8: [`Tlb::flush_some`] takes
 /// a bit per part.
-const GROUP: u64 = 8;
+pub const GROUP: u64 = 8;
 const _: () = assert!(GROUP <= 8 && ENTRIES.is_multiple_of(GROUP));
 
 fn copies_in(entry: u64) -> u64 {
