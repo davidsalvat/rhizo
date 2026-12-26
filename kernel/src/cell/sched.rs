@@ -516,7 +516,8 @@ pub(super) fn count_slice(cpu: usize) -> u64 {
 /// its cell is taken, unless a quota counted this one.
 #[inline(always)]
 fn unshared(cpu: usize) {
-    if ENDED[cpu].load(Ordering::Relaxed) <= TAKEN[cpu].load(Ordering::Relaxed) {
+    let ended = ENDED[cpu].load(Ordering::Relaxed);
+    if ended != NOT_COUNTED && ended <= TAKEN[cpu].load(Ordering::Relaxed) {
         ENDED[cpu].store(NOT_COUNTED, Ordering::Relaxed);
     }
 }
