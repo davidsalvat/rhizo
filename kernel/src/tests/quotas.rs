@@ -29,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_given_back_do_not_count),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
+    ktest_case!(groups_stop_at_the_low_mark),
 ];
 
 /// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
@@ -40,6 +41,16 @@ fn the_meter_counts_split_pages() {
     crate::cell::meter_balances_through_splits();
     let before = memory::free_bytes();
     crate::cell::meter_balances_through_splits();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// Design D4 of `cow-groups`: a group copies its parts only above the
+/// low mark and within the cell's limit, the written part always; run
+/// twice, the second round gives every frame back.
+fn groups_stop_at_the_low_mark() {
+    crate::cell::groups_stop_at_the_low_mark();
+    let before = memory::free_bytes();
+    crate::cell::groups_stop_at_the_low_mark();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
 }
 
@@ -86,26 +97,29 @@ fn pipes_count() {
 }
 
 /// A cell with an 8 MiB memory quota maps new contents of a file of its
-/// own 1024 times, keeping every mapping, with room for 64 pages kept
-/// for its domain: the pages it maps beyond them count in its quota.
+/// own 1024 times, keeping every mapping, with room for 64 or 1024 pages
+/// kept for its domain: the pages it maps beyond them count in its quota,
+/// and a page kept takes its frame only, not the file's old block too
+/// (issue #731).
 fn kept_file_pages_count() {
     const QUOTA: u64 = 8 << 20;
-    const KEPT: usize = 64;
     let before = memory_balance();
-    crate::cell::limit_kept_pages(Some(KEPT));
-    let mut host = Host::new();
-    let free = memory::free_bytes();
-    let hog = spawn(&mut host, "hog", &[b"cache"]);
-    let quota = Quota {
-        memory: QUOTA,
-        ..Quota::NONE
-    };
-    assert!(host.set_quota(hog, quota));
-    let most = QUOTA + KEPT as u64 * FRAME_SIZE + SLACK;
-    exhausted_within(&mut host, hog, free, most);
-    crate::cell::limit_kept_pages(None);
-    drop(host);
-    assert_eq!(memory_balance(), before, "every frame came back");
+    for kept in [64, 1024] {
+        crate::cell::limit_kept_pages(Some(kept));
+        let mut host = Host::new();
+        let free = memory::free_bytes();
+        let hog = spawn(&mut host, "hog", &[b"cache"]);
+        let quota = Quota {
+            memory: QUOTA,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(hog, quota));
+        let most = QUOTA + kept as u64 * FRAME_SIZE + SLACK;
+        exhausted_within(&mut host, hog, free, most);
+        crate::cell::limit_kept_pages(None);
+        drop(host);
+        assert_eq!(memory_balance(), before, "every frame came back");
+    }
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and

@@ -360,12 +360,12 @@ impl Host {
                 space::destroy(pt, &mut DirectMap, &mut KernelFrames);
                 return Err(lazy.into_snapshot());
             }
-            if let Some(state) = &mut signals {
-                let own = lazy.snapshot().tree().pid;
-                let members = binds.as_deref().map_or(&[][..], |b| &b.members);
-                state
-                    .signals
-                    .forget_senders(|pid| pid == own || members.contains(&pid));
+            // A bundle's members get theirs once each has its number.
+            if let Some(state) = &mut signals
+                && !binds.as_deref().is_some_and(|b| b.bundle)
+            {
+                let own = (lazy.snapshot().tree().pid, cell.pid);
+                signals::moved(&mut state.signals, &[own]);
             }
         }
         let mut heap = 0;
