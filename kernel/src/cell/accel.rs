@@ -1157,7 +1157,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, Object::Accel(id), ask)
         })?;
         let place = rhizo_fs::Place::Accel(label.as_bytes());
-        let put = self.with_live(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
+        let put = self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
         let refused = match put {
             Some(Ok(())) => return Ok(g),
             Some(Err(rhizo_fs::Error::Exists)) => CapError::Exists,
@@ -2161,7 +2161,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, object, ask)
         })?;
         let place = rhizo_fs::Place::Accel(label.as_bytes());
-        let refused = match live.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)) {
+        let refused = match change(live, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g))) {
             Ok(()) => return Ok(g),
             Err(rhizo_fs::Error::Exists) => CapError::Exists,
             Err(_) => CapError::NoMemory,

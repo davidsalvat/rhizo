@@ -13,6 +13,14 @@ host SHALL be refused in the same way.
 - **WHEN** a cell with 4,095 directories of the longest names is forked 200 times and each copy removes one
 - **THEN** each removal works or fails with `ENOMEM`, the kernel keeps running, and every frame comes back
 
+#### Scenario: The host changes many copies
+- **WHEN** the host gives a handle to each of 100 copies of a cell with thousands of names, with memory left for some
+- **THEN** those that do not fit are refused and hold nothing new, the kernel's reserve is not spent, and the same grant works with memory free again
+
+#### Scenario: Copies with handles
+- **WHEN** a cell that holds a handle is forked 100 times and there is no memory for the files of all copies
+- **THEN** the fork is refused, no copy is left, and every frame comes back
+
 #### Scenario: Several CPUs at once
 - **WHEN** copies of a cell change a large directory on 4 CPUs at once with little memory left
 - **THEN** the kernel's reserve is not spent on their copies

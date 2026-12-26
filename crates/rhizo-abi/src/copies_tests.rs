@@ -61,7 +61,8 @@ fn encoded(fs: &rhizo_fs::Fs) -> Vec<u8> {
 }
 
 /// No call, whatever its number, copies the tables a cell shares with a
-/// copy of it when the kernel has no memory: those that would are refused.
+/// copy of it when the kernel has no memory for them: those that would are
+/// refused. It has some for anything else, which a call may ask for first.
 #[test]
 fn no_call_copies_shared_tables_without_memory() {
     for arch in [Arch::Aarch64, Arch::X86_64] {
@@ -91,7 +92,7 @@ fn no_call_copies_shared_tables_without_memory() {
             for args in on_fds.chain(others) {
                 let mut w = world(arch);
                 let source = w.fs.clone();
-                w.services.room = Some(0);
+                w.services.no_copies = true;
                 let (got, _) = w.call(nr, &args);
                 assert!(
                     w.fs.shares_with(&source),
