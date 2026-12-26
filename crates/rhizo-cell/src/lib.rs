@@ -466,6 +466,8 @@ pub mod testing {
         /// Most references one page may have (sharing past it panics, as
         /// the kernel's counts would).
         pub max_refs: u32,
+        /// What [`Frames::copied`] counted.
+        pub copied: u64,
         /// What [`Frames::metered`] answers.
         pub metered: Option<(u64, u64)>,
         /// Kernel memory counted by [`Frames::charge`], and its limit.
@@ -534,6 +536,7 @@ pub mod testing {
                 live: BTreeMap::new(),
                 limit: usize::MAX,
                 max_refs: u32::MAX,
+                copied: 0,
                 metered: None,
                 kernel: 0,
                 kernel_limit: u64::MAX,
@@ -647,6 +650,11 @@ pub mod testing {
 
         fn credit(&mut self, bytes: u64) {
             self.kernel = self.kernel.saturating_sub(bytes);
+        }
+
+        fn copied(&mut self, frames: u64) -> u64 {
+            self.copied += frames;
+            self.copied
         }
     }
 }

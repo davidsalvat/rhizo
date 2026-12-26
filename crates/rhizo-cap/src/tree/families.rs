@@ -9,9 +9,9 @@ use crate::{Error, reserve};
 const SHARE: u32 = 16;
 
 /// The count of a family: identifiers taken for what its cells asked. It is
-/// made at the family's first request or its
-/// second domain; until then its count is 0 and its one domain gives it its
-/// identifier. It goes with its last domain.
+/// made at the family's first request or its second domain; until then its
+/// count is 0 and its one domain gives it its identifier. It goes with its
+/// last domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Family {
     id: u32,

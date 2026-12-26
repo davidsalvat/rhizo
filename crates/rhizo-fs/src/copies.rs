@@ -338,7 +338,7 @@ impl Tables {
         }
     }
 
-    fn record(&self, ino: Ino) -> &Arc<Inode> {
+    pub(crate) fn record(&self, ino: Ino) -> &Arc<Inode> {
         self.inodes[ino as usize]
             .as_ref()
             .expect("inode numbers in use are valid")

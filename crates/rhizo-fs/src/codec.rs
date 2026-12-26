@@ -909,6 +909,7 @@ impl Tables {
             cwd,
             used,
             holes,
+            kept: 0,
             names,
             socket_descs,
             pipes,
