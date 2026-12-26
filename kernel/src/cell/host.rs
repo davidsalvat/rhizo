@@ -163,8 +163,9 @@ pub struct Host {
     /// cell table (design D4 of `add-cell-hierarchy`), counted in
     /// [`RESERVED_SOCKETS`] and [`RESERVED_CELLS`].
     pub(super) reserved: rhizo_cap::Limits,
-    /// The memory of suspended cells with a limit on it, whose unused part
-    /// stays set aside (design D4).
+    /// The meters of cells with a memory limit that do not run (suspended,
+    /// children frozen into templates, copies being restored): what their
+    /// limits leave stays set aside (design D4).
     pub(super) held_aside: Vec<(u32, Meter)>,
     /// Standard signals sent to suspended cells, bounded per cell (design
     /// D8 of `add-signals`), posted at their resume.

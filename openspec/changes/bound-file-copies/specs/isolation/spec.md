@@ -21,6 +21,14 @@ host SHALL be refused in the same way.
 - **WHEN** a cell that holds a handle is forked 100 times and there is no memory for the files of all copies
 - **THEN** the fork is refused, no copy is left, and every frame comes back
 
+#### Scenario: Copies that inherit no view
+- **WHEN** a cell whose files take 8 MiB, half of them in a view it owns, is forked 8 times past the longest chain of grants with 6 MiB left
+- **THEN** each copy has all the files as they were, sees nothing the others write, and holds no grant
+
+#### Scenario: Copies of a view's owner
+- **WHEN** a cell that owned a view with a thousand names lost it, and 200 copies of the cell each add a file there with little memory left
+- **THEN** those that do not fit are refused and change nothing, reading the files needs no memory, and neither does the end of a copy
+
 #### Scenario: Several CPUs at once
 - **WHEN** copies of a cell change a large directory on 4 CPUs at once with little memory left
 - **THEN** the kernel's reserve is not spent on their copies
@@ -45,6 +53,14 @@ NOT be refused them, whatever other cells took.
 #### Scenario: Tables counted once after a resume
 - **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
 - **THEN** what it counts does not grow from one resume to the next
+
+### Requirement: Block lists count
+What a cell's memory counts for a file SHALL cover the list of its blocks,
+written or not, and so SHALL what a volume's limit counts.
+
+#### Scenario: Files written, cut and removed
+- **WHEN** a cell writes, truncates, renames and removes files at random
+- **THEN** what counts for it covers the memory its files' block lists take, and is what a restored copy of its files counts
 
 ### Requirement: Closing without memory
 Unlike on Linux, a `close` refused because there is no memory for a copy
@@ -73,3 +89,17 @@ however often the cells fork.
 #### Scenario: The source changes first
 - **WHEN** a cell forks, changes a directory, and its copy then changes the same directory
 - **THEN** the names of the directory are counted for both
+
+### Requirement: Views end without memory
+Taking a view from a cell SHALL succeed whether or not there is memory for
+it. A cell or template that shares its files' tables with a copy, and for
+which there is no memory for tables of its own, SHALL end, and the audit log
+SHALL say why. The kernel's reserve SHALL NOT be spent on it.
+
+#### Scenario: A view revoked with little memory left
+- **WHEN** the grant of a cell with thousands of names on a view is revoked, and so those of its 200 copies, with memory left for the tables of some
+- **THEN** the revocation succeeds, the others end with a record that memory lacked, and those that go on read the mount point as empty and have their own files
+
+#### Scenario: A template loses a view with no memory left
+- **WHEN** the same happens to a template that shares its files with a copy
+- **THEN** the template is dropped with a record, and a cell asked of it is refused

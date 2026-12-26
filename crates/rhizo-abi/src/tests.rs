@@ -1669,7 +1669,7 @@ fn file_writes_stop_when_the_kernel_refuses_memory() {
     let mut w = World::new(Arch::Aarch64);
     let p = name(&mut w, "/f");
     let fd = w.call(OPENAT, &[AT_FDCWD, p, 0x42]).0 as u64;
-    w.services.room = Some(4096);
+    w.services.room = Some(4096 + rhizo_fs::SLOT_COST);
     w.poke(DATA, &[1; 4000]);
     assert_eq!(w.call(WRITE, &[fd, DATA, 4000]).0, 4000);
     assert_eq!(w.call(WRITE, &[fd, DATA, 4000]).0, -28, "ENOSPC");
@@ -1696,10 +1696,11 @@ fn files_sockets_and_threads_are_metered() {
     assert_eq!(w.frames.kernel, named, "only the name is counted");
     w.poke(DATA, &[1; 4000]);
     assert_eq!(w.call(WRITE, &[fd, DATA, 4000]).0, 4000);
-    assert_eq!(w.frames.kernel, named + block);
+    let held = named + block + rhizo_fs::SLOT_COST;
+    assert_eq!(w.frames.kernel, held);
     assert_eq!(w.call(WRITE, &[fd, DATA, 96]).0, 96, "same block");
     assert_eq!(w.call(WRITE, &[fd, DATA, 4000]).0, -28, "ENOSPC");
-    assert_eq!(w.frames.kernel, named + block, "a refusal counts nothing");
+    assert_eq!(w.frames.kernel, held, "a refusal counts nothing");
     assert_eq!(w.call(CLOSE, &[fd]).0, 0);
     let p = name(&mut w, "/f");
     assert_eq!(w.call(35 /* unlinkat */, &[AT_FDCWD, p, 0]).0, 0);
