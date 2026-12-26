@@ -50,15 +50,20 @@ jobs:
       - name: Measure
         run: |
           grep -m1 "model name" /proc/cpuinfo | sed "s/^/OUT /"
-          # Both kernels at four offsets of the whole text, in turns.
+          # Both kernels with 0, 16 and 32 unused bytes of stack in
+          # `run_slice` (#751), in turns.
           for k in main:6e3835201b6ae45b8b33ad55baaa7bc374fdccd7 fix:140f795e3db9c6225c5adc7c322b8e475c8c6f39; do
             git worktree add -q "$RUNNER_TEMP/${k%%:*}" "${k##*:}"
-            cp "$RUNNER_TEMP/${k%%:*}/kernel/linker.ld" "$RUNNER_TEMP/${k%%:*}.ld"
+            cp "$RUNNER_TEMP/${k%%:*}/kernel/src/cell/slice.rs" "$RUNNER_TEMP/${k%%:*}.rs"
           done
-          for round in 1 2; do for off in 0 16 32 48; do for k in main fix; do
+          for round in 1 2; do for pad in 0 2 4; do for k in main fix; do
             cd "$RUNNER_TEMP/$k"
-            sed "s/^        \*(\.text \.text\.\*)/        . += $off;\n&/" "../$k.ld" > kernel/linker.ld
-            grep -q "+= $off;" kernel/linker.ld
+            cp "../$k.rs" kernel/src/cell/slice.rs
+            if [ $pad != 0 ]; then
+              sed -i "0,/^    barrier::before(cpu, live.cell.domain);/s//    core::hint::black_box(\&mut [0u64; $pad]);\n&/" kernel/src/cell/slice.rs
+              grep -q "0u64; $pad" kernel/src/cell/slice.rs
+            fi
+            rm -f r.json
             timeout 1200 cargo xtask --arch x86_64 bench --env ci --runs 3 --vmm ch,q35,microvm --no-reference --no-icount --output r.json > b.log 2>&1 || tail -5 b.log
-            jq -r '.metrics[] | select(.name | test("cell.(switch|syscall)")) | "OUT \(.name) \(.vmm) \(.median)"' r.json | sed "s/^OUT/OUT $k+$off $round/"
+            jq -r '.metrics[] | select(.name | test("cell.(switch|syscall)")) | "OUT \(.name) \(.vmm) \(.median)"' r.json | sed "s/^OUT/OUT $k+$((pad * 8)) $round/"
           done; done; done
