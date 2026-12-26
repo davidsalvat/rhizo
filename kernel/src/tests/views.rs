@@ -286,7 +286,7 @@ fn a_killed_holder_frees_its_lock() {
     for kind in [b"flock", b"range"] {
         let mut host = Host::new();
         let (owner, view) = number(&mut host);
-        let holder = locker(&mut host, view, &[b"keep", kind]);
+        let holder = locker(&mut host, view, &[b"stay", kind]);
         until_printed(&mut host, holder, "holding\n");
         let waits = locker(&mut host, view, &[b"take", kind]);
         let revoked = locker(&mut host, view, &[b"take", kind]);

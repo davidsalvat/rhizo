@@ -132,9 +132,13 @@ impl Volume {
     /// [`with`](Self::with) for what may free file locks: then wakes the
     /// cells that waited for them.
     pub(crate) fn with_locks<R>(&self, f: impl FnOnce(&mut Tables) -> R) -> R {
-        let (out, woken) = self.with(|t| (f(t), t.take_woken()));
-        for cell in woken {
-            self.0.tree.freed(cell);
+        let (out, mut woken) = self.with(|t| (f(t), t.take_woken()));
+        // A few at a time: nobody needs memory to free a lock.
+        while woken[0] != 0 {
+            for cell in woken.into_iter().take_while(|&c| c != 0) {
+                self.0.tree.freed(cell);
+            }
+            woken = self.with(Tables::take_woken);
         }
         out
     }
@@ -406,7 +410,7 @@ impl Clone for ViewFd {
     fn clone(&self) -> Self {
         let fd = self.with(|t, fd| {
             let &Desc { target, flags, .. } = t.desc(fd)?;
-            let desc = t.new_desc(target, flags);
+            let desc = t.new_desc(target, flags & !locks::FLOCK);
             t.new_fd(desc, 0, false)
         });
         Self {
@@ -512,12 +516,6 @@ impl Views {
 
     pub(crate) fn file(&self, slot: u32) -> Option<&ViewFd> {
         self.open[slot as usize].as_ref()
-    }
-
-    /// The slots open through mount `m`, and their files.
-    pub(crate) fn files_of(&self, m: u32) -> impl Iterator<Item = (u32, &ViewFd)> {
-        let open = (0..).zip(&self.open);
-        open.filter_map(move |(i, f)| Some((i, f.as_ref().filter(|f| f.mount == m)?)))
     }
 }
 
@@ -1659,19 +1657,20 @@ impl Tables {
         }
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
-        let gone: Vec<u32> = views.files_of(m).map(|f| f.0).collect();
-        self.revoke(&gone);
+        self.revoke(|_, f| f.mount == m);
         Ok(())
     }
 
-    /// Closes live-view slots `slots`; what was open through them fails with
-    /// `Io` from now on.
-    pub(crate) fn revoke(&mut self, slots: &[u32]) {
+    /// Closes the live-view files `lost` says, by slot; what was open through
+    /// them fails with `Io` from now on.
+    pub(crate) fn revoke(&mut self, lost: impl Fn(u32, &ViewFd) -> bool) {
         let Some(views) = self.views.as_mut() else {
             return;
         };
-        let take = |&s: &u32| views.open[s as usize].take();
-        let gone: Vec<Option<ViewFd>> = slots.iter().map(take).collect();
+        for (slot, file) in (0..).zip(&mut views.open) {
+            // Dropped, it closes the volume's descriptor.
+            file.take_if(|f| lost(slot, f));
+        }
         if views.cwd.is_some_and(|c| views.open[c as usize].is_none()) {
             views.cwd = None;
         }
@@ -1682,7 +1681,6 @@ impl Tables {
                 desc.target = Target::Revoked;
             }
         }
-        drop(gone); // closes the volume's descriptors
     }
 
     /// Empties snapshot view root `root`: what is under it goes, and

@@ -490,9 +490,10 @@ struct Opened {
     free_fds: Vec<Fd>,
     free_descs: Vec<u32>,
     on: Vec<u32>,
-    /// The cells that wait for a lock on an inode (module `locks`), and
-    /// those to wake as soon as the volume's lock is let go.
-    waiting: Vec<(Ino, u32)>,
+    /// The cells that wait for a lock on an inode, or on any (module
+    /// `locks`), and those to wake as soon as the volume's lock is let go,
+    /// which has places for all that wait.
+    waiting: Vec<(Option<Ino>, u32)>,
     woken: Vec<u32>,
 }
 

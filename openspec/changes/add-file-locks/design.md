@@ -43,45 +43,12 @@ Signals and `SA_RESTART` then work as for those calls.
 
 - **In one cell**, a freed lock adds one to `Tables::changes`, which wakes the
   cell's threads that wait, as a pipe does.
-- **Between cells**, the refused call leaves `(inode, cell)`
-  in the volume, under the volume's lock. Whoever frees a lock on that inode
-  takes those entries out and hands the cells, once the volume's lock is let
-  go, to the kernel (`Lock::freed`, a new method of the trait). The kernel
-  puts them in a list and sets `WOKEN`, the flag the scheduler looks at
-  already before it files a cell to wait. So:
-  - no wake-up is lost: the entry is there before the volume's lock is let
-    go, and a cell not filed yet is nudged;
-  - the path of a system call and of a switch gets no new look;
-  - a cell killed while it holds a lock wakes the others too.
-
-  `Lock::freed` runs with the cell's files held, so it takes only the list's
-  own lock, never the host's nor the sockets'.
-
-**A cell that takes and frees a lock without pause** wakes all that wait for
-that inode each time. It costs each of them one look, in its own CPU time:
-the call made again and one pass through the volume's locks (D3). The cell
-that frees pays for the list of those it wakes. A thread waits on one inode at
-a time, and an entry stands for a cell and an inode however many of its
-threads wait. One that a signal ended leaves its entry until a lock on that
-inode is freed; past 256 entries a cell is woken and starts anew.
-
-**Deadlocks.** Linux answers `EDEADLK` to an `F_SETLKW` that would close a
-circle of processes. Within a cell there is none to close: `F_SETLK` locks of
-one process never exclude each other. Between cells it is not told: both wait
-until one ends, frees its lock or gets a signal. A cell that waits can always
-be killed and suspended, as one that waits for a pipe.
-
-**A known difference.** Linux fixes the range of an `F_SETLKW` at the call. Here
-each look reads `struct flock` again and, for `SEEK_CUR` and `SEEK_END`, takes
-the offset or the size of that moment. It shows only if another thread of the
-cell moves the offset, or somebody changes the size or that memory, while the
-call waits. SQLite asks with `SEEK_SET`, as does Python's `lockf` by default. Fixing it takes a place
-in the saved state of a thread.
-
-All that wait for the inode try again, and the first one wins. There is no
-queue, so a cell can be overtaken. Alternative: grant the lock to the first
-that waits at the moment it is freed. Rejected: that cell may have a signal
-to take, or be suspended, and would hold a lock it does not know of.
+- **Between cells**, the refused call leaves the cell and the inode in the
+  volume, before it returns and with the volume's lock held, so no wake-up is
+  lost. Whoever frees a lock on that inode takes the entry out and, the lock
+  let go, has the scheduler wake the cell as a socket does. A cell has one
+  entry: if it waits for two inodes, or did for one until a signal ended it, a
+  lock freed on any wakes it, and it looks for nothing at worst.
 
 An entry goes with the cell's mount, so a cell that ends while it waits leaves
 nothing. A copy of a cell that waits makes the call again at once, for an
@@ -100,14 +67,20 @@ entry of its own.
   for each inode would not help: all of them may be on one file. Cells that use
   up the bound keep the others from locking, which they could do before by
   locking the files.
+- At most **1,024** cells wait in a volume at once; a call that would wait past
+  that gets `ENOLCK`, as nobody would wake it. What a cell takes away at once,
+  as it ends, is suspended or copied, is found in one pass over the locks and
+  one over the waits: with 4,096 locks, 256 of them the cell's on 256 files,
+  1,024 waits and 1,024 descriptors, the volume's lock is held for up to 40 us.
+- Freeing a lock takes no memory: the place to wake a cell from is there from
+  when it waits.
 - **The holder pays.** Locks on own files count as names do
   (`Tables::charged`), 48 bytes for each place in their list, which grows and
   shrinks by 16. A lock with no memory for that gives `ENOLCK` and changes
   nothing. An unlock needs none, unless it cuts a lock in two.
   In a volume, the owner must not pay for what others lock: a cell's first
-  lock there adds the room of all its 256 locks and of the 256 files it may
-  wait for (16 KiB) to the cell's own memory, until the view goes or the cell
-  is suspended. A single amount needs no count that follows what others free.
+  lock there adds the room of all its 256 locks and of its wait (12 KiB) to the
+  cell's own memory, until the view goes or the cell is suspended. A single amount needs no count that follows what others free.
 
 ## D4. Between cells
 

@@ -15,7 +15,8 @@ use core::sync::atomic::Ordering;
 
 /// Set in a description's flags while it holds a `flock` lock: a shared one
 /// or an exclusive one, never both. Above every `open` flag, and in what a
-/// snapshot holds of a description.
+/// snapshot holds of a description. In a volume, one of them says that the
+/// list may have locks of the description.
 const SHARED: u32 = 1 << 28;
 const EXCLUSIVE: u32 = 1 << 29;
 pub(crate) const FLOCK: u32 = SHARED | EXCLUSIVE;
@@ -26,9 +27,8 @@ pub const VOLUME_LOCKS_MAX: usize = 256;
 /// Locks of all cells in one volume, through which each call looks with the
 /// volume's lock held. Who may write there may lock its files anyway.
 const VOLUME_ALL_MAX: usize = 4096;
-/// Files of a volume a cell waits for a lock on at once. Past them it is
-/// woken, and those of its threads that still wait say so again.
-const WAITS_MAX: usize = 256;
+/// Cells that wait for a lock in one volume at once.
+const WAITS_MAX: usize = 1024;
 /// Bytes a place in the list of locked ranges counts against the cell's
 /// memory.
 const LOCK_COST: u64 = 48;
@@ -37,9 +37,10 @@ const STEP: usize = 16;
 /// Bytes one more lock counts, with one it cuts in two.
 const LOCK_ROOM: u64 = STEP as u64 * LOCK_COST;
 /// Bytes a cell that asked for a lock in a volume counts for it, whatever
-/// it holds, until its view goes: all it can lock there, and its waits.
-const VOLUME_ROOM: u64 =
-    VOLUME_LOCKS_MAX as u64 * LOCK_COST + (WAITS_MAX * 2 * size_of::<(Ino, u32)>()) as u64;
+/// it holds, until its view goes: all it can lock there, and its wait, with
+/// room for as many again in lists that grew.
+const VOLUME_ROOM: u64 = VOLUME_LOCKS_MAX as u64 * LOCK_COST
+    + 2 * (size_of::<(Option<Ino>, u32)>() + size_of::<u32>()) as u64;
 /// The last byte a range can hold, as on Linux (`OFFSET_MAX`).
 pub const LAST: u64 = i64::MAX as u64;
 
@@ -102,8 +103,7 @@ pub struct Held {
 }
 
 /// Cell `cell` asked for locks on files of `volume`. Dropped with the mount
-/// it is in, it takes the ranges the cell's process holds there away, and
-/// its waits; a description's locks go as it closes.
+/// it is in, it takes the cell's locks there and its wait away.
 #[derive(Debug)]
 pub(crate) struct Locker {
     volume: Volume,
@@ -116,7 +116,55 @@ impl Drop for Locker {
             if let Some(o) = &mut t.opened {
                 o.waiting.retain(|w| w.1 != self.cell);
             }
-            t.leave_ranges(|l| l.by.cell == self.cell && l.by.desc.is_none());
+            t.leave_ranges(|l| l.by.cell == self.cell);
+        });
+    }
+}
+
+/// What a cell holds locks by in a volume, in order: descriptions (`true`)
+/// and, by its process, inodes.
+struct Holds {
+    held: [(bool, u32); VOLUME_LOCKS_MAX],
+    len: usize,
+}
+
+impl Holds {
+    fn of(cell: u32, volume: &Volume) -> Self {
+        let mut held = [(false, 0); VOLUME_LOCKS_MAX];
+        let len = volume.with(|t| {
+            let own = t.locks.iter().filter(|l| l.by.cell == cell);
+            let by = own.map(|l| l.by.desc.map_or((false, l.ino), |d| (true, d)));
+            held.iter_mut().zip(by).map(|(to, by)| *to = by).count()
+        });
+        held[..len].sort_unstable();
+        Self { held, len }
+    }
+
+    /// Whether one of them is on the file open as `file`: of a description
+    /// its own, of the process any on that inode.
+    fn has(&self, file: &ViewFd) -> bool {
+        let held = &self.held[..self.len];
+        self.len > 0
+            && file.with(|t, fd| {
+                t.lockable(fd).is_ok_and(|(d, ino)| {
+                    held.binary_search(&(true, d)).is_ok()
+                        || held.binary_search(&(false, ino)).is_ok()
+                })
+            })
+    }
+}
+
+impl Opened {
+    /// The cells that wait for a lock on one of the inodes `freed` are to be
+    /// woken. Takes no memory: `woken` had places for them as they came.
+    fn wake(&mut self, freed: impl Fn(Ino) -> bool) {
+        let woken = &mut self.woken;
+        self.waiting.retain(|&(on, cell)| {
+            let wakes = on.is_none_or(&freed);
+            if wakes {
+                woken.push(cell);
+            }
+            !wakes
         });
     }
 }
@@ -374,17 +422,18 @@ impl Tables {
         let Some(o) = &mut self.opened else {
             return done;
         };
-        if o.waiting.contains(&(ino, cell)) {
+        if let Some(w) = o.waiting.iter_mut().find(|w| w.1 == cell) {
+            // It waits for two, or did for one until a signal: any will do.
+            w.0 = w.0.filter(|&i| i == ino);
             return done;
         }
-        if o.waiting.iter().filter(|w| w.1 == cell).count() >= WAITS_MAX {
-            o.waiting.retain(|w| w.1 != cell);
-            o.woken.push(cell);
-        }
-        if o.waiting.try_reserve(1).is_err() {
+        if o.waiting.len() >= WAITS_MAX
+            || o.waiting.try_reserve(1).is_err()
+            || o.woken.try_reserve(o.waiting.len() + 1).is_err()
+        {
             return Err(Error::NoLocks);
         }
-        o.waiting.push((ino, cell));
+        o.waiting.push((Some(ino), cell));
         done
     }
 
@@ -460,6 +509,9 @@ impl Tables {
                 false
             }
         });
+        if let (true, Some(d), Some(_)) = (take, by.desc, &self.opened) {
+            self.set_flock(d, SHARED);
+        }
         let taken = take.then_some(whole);
         for range in [rest, taken].into_iter().flatten() {
             self.locks.push(Lock { ino, by, range });
@@ -484,12 +536,18 @@ impl Tables {
             Target::View(slot) => return self.leave_view_locks(slot),
             _ => return,
         };
+        if self.opened.is_some() {
+            // What the process holds goes as the cell closes its own.
+            if last && flags & FLOCK != 0 {
+                self.leave_ranges(|l| l.by.desc == Some(d));
+            }
+            return;
+        }
         if last && flags & FLOCK != 0 {
             self.freed(ino);
         }
         self.leave_ranges(|l| match l.by.desc {
-            // In a volume: by the cell whose descriptor it was.
-            None => l.by.cell == 0 && l.ino == ino,
+            None => l.ino == ino,
             Some(by) => last && by == d,
         });
     }
@@ -510,13 +568,32 @@ impl Tables {
         }
     }
 
-    /// Lets go the ranges `gone` says.
+    /// Lets go the ranges `gone` says, all that one description holds or
+    /// none of it.
     fn leave_ranges(&mut self, gone: impl Fn(&Lock) -> bool) {
-        while let Some(at) = self.locks.iter().position(&gone) {
-            let ino = self.locks[at].ino;
-            self.locks.retain(|l| l.ino != ino || !gone(l));
-            self.freed(ino);
+        // Those that stay first, the others by inode.
+        let mut stay = 0;
+        for at in 0..self.locks.len() {
+            if !gone(&self.locks[at]) {
+                self.locks.swap(stay, at);
+                stay += 1;
+            }
         }
+        let left = &mut self.locks[stay..];
+        if left.is_empty() {
+            return;
+        }
+        left.sort_unstable_by_key(|l| l.ino);
+        self.changes += 1;
+        if let Some(o) = &mut self.opened {
+            for l in &*left {
+                if let Some(desc) = l.by.desc.and_then(|d| self.descs[d as usize].as_mut()) {
+                    desc.flags &= !FLOCK;
+                }
+            }
+            o.wake(|ino| left.binary_search_by_key(&ino, |l| l.ino).is_ok());
+        }
+        self.locks.truncate(stay);
         self.shorten();
     }
 
@@ -526,16 +603,21 @@ impl Tables {
     fn freed(&mut self, ino: Ino) {
         self.changes += 1;
         if let Some(o) = &mut self.opened {
-            let woken = o.waiting.extract_if(.., |w| w.0 == ino);
-            o.woken.extend(woken.map(|w| w.1));
+            o.wake(|i| i == ino);
         }
     }
 
-    /// The cells woken since it was last asked, in a volume.
-    pub(crate) fn take_woken(&mut self) -> Vec<u32> {
-        self.opened
-            .as_mut()
-            .map_or(Vec::new(), |o| core::mem::take(&mut o.woken))
+    /// Some of the cells to wake in a volume, 0 after the last: it is asked
+    /// until there is none.
+    pub(crate) fn take_woken(&mut self) -> [u32; 32] {
+        let mut some = [0; 32];
+        if let Some(o) = &mut self.opened {
+            let first = o.woken.len().min(some.len());
+            some.iter_mut()
+                .zip(o.woken.drain(..first))
+                .for_each(|(to, cell)| *to = cell);
+        }
+        some
     }
 
     /// Places the list has for `len` ranges: in a volume, where each cell
@@ -545,10 +627,12 @@ impl Tables {
         (len + spare).next_multiple_of(STEP)
     }
 
-    /// Gives back places the list has too many.
+    /// Gives back places the list has too many: in a volume, where nobody
+    /// counts them, once half are, as it is copied under the volume's lock.
     fn shorten(&mut self) {
         let places = self.places(self.locks.len());
-        if self.locks.capacity() > places {
+        let kept = places << u32::from(self.opened.is_some());
+        if self.locks.capacity() > kept {
             // Without memory for a shorter list, this one stays.
             let mut shorter = Vec::new();
             if shorter.try_reserve_exact(places).is_ok() {
@@ -586,49 +670,37 @@ impl Tables {
         self.lockers().next().is_some()
     }
 
-    /// The live-view slots of the files the cell holds a lock on (design
-    /// D5), through mount `volume` or any: of a description's lock its own,
-    /// of the process's all of that file.
-    pub(crate) fn holding(&self, volume: Option<u32>) -> Vec<u32> {
-        let mut slots = Vec::new();
-        let asked = |m: &(u32, u32)| volume.is_none_or(|v| v == m.0);
-        for (m, cell) in self.lockers().filter(asked) {
-            for (slot, file) in self.views().into_iter().flat_map(|v| v.files_of(m)) {
-                let holds = file.with(|t, fd| {
-                    let Ok((d, ino)) = t.lockable(fd) else {
-                        return false;
-                    };
-                    t.locks.iter().any(|l| match l.by.desc {
-                        Some(by) => by == d,
-                        None => l.by.cell == cell && l.ino == ino,
-                    })
-                });
-                if holds {
-                    slots.push(slot);
-                }
+    /// The cell lets go of its locks in the volume of live mount `volume`,
+    /// or in all: what held one (design D5) fails with `Io` from now on, so
+    /// that no program goes on as if it had it still.
+    pub fn lose_locks(&mut self, volume: Option<u32>) {
+        for m in 0..self.views().map_or(0, |v| v.mounts.len()) as u32 {
+            let mounts = self.views.as_mut().map(|v| &mut v.mounts[m as usize]);
+            let live = mounts.and_then(|x| x.as_mut()?.live.as_mut());
+            let asked = volume.is_none_or(|v| v == m);
+            if let Some(locker) = live.filter(|_| asked).and_then(|l| l.locker.take()) {
+                let holds = Holds::of(locker.cell, &locker.volume);
+                drop(locker);
+                self.revoke(|_, f| f.mount() == m && holds.has(f));
             }
         }
-        slots
     }
 
-    /// The cell lets go of its locks in the volume of live mount `volume`,
-    /// or in all: what held one fails with `Io` from now on, so that no
-    /// program goes on as if it had it still.
-    pub fn lose_locks(&mut self, volume: Option<u32>) {
-        let held = self.holding(volume);
-        let mounts: Vec<u32> = self.lockers().map(|l| l.0).collect();
-        for m in mounts
-            .into_iter()
-            .filter(|m| volume.is_none_or(|v| v == *m))
-        {
-            self.live_mut(m).locker = None;
+    /// In a copy of `source`: what holds a lock there fails with `Io`.
+    pub(crate) fn revoke_locked(&mut self, source: &Tables) {
+        for (m, cell) in source.lockers() {
+            let holds = Holds::of(cell, &source.live(m).volume);
+            let file = |slot| source.views().and_then(|v| v.file(slot));
+            self.revoke(|slot, f| f.mount() == m && file(slot).is_some_and(|f| holds.has(f)));
         }
-        self.revoke(&held);
     }
 
     /// In a copy of a volume's tables: no lock is there, nor a wait.
     pub(crate) fn forget_locks(&mut self) {
         self.locks = Vec::new();
+        for desc in self.descs.iter_mut().flatten() {
+            desc.flags &= !FLOCK;
+        }
         if let Some(o) = &mut self.opened {
             (o.waiting, o.woken) = (Vec::new(), Vec::new());
         }

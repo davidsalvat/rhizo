@@ -5,7 +5,7 @@
 //
 // With the argument `hold`, it takes a lock of each kind, says so, sleeps and
 // says which it still has, for the test that suspends and forks the cell
-// meanwhile. `count`, `keep` and `take` are for cells that share a file.
+// meanwhile. `count`, `keep`, `stay` and `take` are for cells that share a file.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -112,10 +112,12 @@ static int shared(const char *what, int range) {
     } else if (!strcmp(what, "take")) {
         printf("taken %s", number_lock(fd, range, F_WRLCK));
         printf(", added %s\n", add(fd));
-    } else { // keep
+    } else { // keep, or stay for the holder that is killed
         number_lock(fd, range, F_WRLCK);
         printf("holding\n");
         fflush(stdout);
+        while (!strcmp(what, "stay"))
+            nap(900);
         nap(200);
         printf("added %s", add(fd));
         fd = open("/w/n", O_RDWR);

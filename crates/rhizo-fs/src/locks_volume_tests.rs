@@ -181,12 +181,14 @@ fn a_copy_has_none_of_the_locks() {
     let (mut cells, _, _) = cells(1);
     let (mut a, fa) = cells.pop().unwrap();
     let mut early = a.clone();
+    let before = a.charged();
     a.flock(fa, Some(true), (1, false)).unwrap();
     assert_eq!(early.flock(fa, Some(true), (2, false)), Err(Error::Again));
     assert_eq!(early.write(fa, b"x", None), Ok(1), "locks are advice");
 
     let idle = a.open(None, b"/v/f", RW, 2).unwrap();
     let mut late = a.clone();
+    assert!(late.charged() < before + VOLUME_LOCKS_MAX as u64 * 48);
     assert_eq!(late.write(fa, b"x", None), Err(Error::Io));
     assert_eq!(late.write(idle, b"x", None), Ok(1));
     assert_eq!(a.write(fa, b"x", None), Ok(1));
@@ -240,6 +242,49 @@ fn a_reader_gets_no_locks() {
         assert_eq!(reader.lock_on(f, holder, read, 2), Err(Error::NoLocks));
         assert_eq!(reader.unlock(f, holder, read, true, 2), Err(Error::NoLocks));
     }
+}
+
+/// A cell that waits for locks on two files is woken by either, once.
+#[test]
+fn a_cell_that_waits_for_two_is_woken_by_either() {
+    for freed in 0..2 {
+        let (mut cells, _, woken) = cells(3);
+        let [(a, fa), (b, fb), (c, fc)] = &mut cells[..] else {
+            unreachable!()
+        };
+        let open = |fs: &mut Fs| fs.open(None, b"/v/g", CREATE, 2).unwrap();
+        let held = [*fa, open(a)];
+        for fd in held {
+            a.flock(fd, Some(true), (1, false)).unwrap();
+        }
+        for fd in [*fb, open(b)] {
+            assert_eq!(b.flock(fd, Some(true), (2, true)), Err(Error::Again));
+        }
+        assert_eq!(c.flock(*fc, Some(true), (3, true)), Err(Error::Again));
+        a.flock(held[freed], None, (1, false)).unwrap();
+        assert_eq!(take(&woken), [&[2, 3][..], &[2]][freed]);
+        a.flock(held[1 - freed], None, (1, false)).unwrap();
+        assert_eq!(take(&woken), [&[][..], &[3]][freed]);
+    }
+}
+
+/// As many cells as may wait do, and the next is refused, which no freed
+/// lock would wake; all are woken by one lock.
+#[test]
+fn the_waits_have_a_bound() {
+    let (mut cells, _, woken) = cells(1026);
+    let mut wait = |at: usize| {
+        let (fs, fd) = &mut cells[at];
+        fs.flock(*fd, Some(true), (at as u32 + 1, at > 0))
+    };
+    wait(0).unwrap();
+    for at in 1..=1024 {
+        assert_eq!(wait(at), Err(Error::Again));
+    }
+    assert_eq!(wait(1025), Err(Error::NoLocks));
+    assert_eq!(wait(9), Err(Error::Again), "it waits already");
+    drop(cells.remove(0));
+    assert!(take(&woken).into_iter().eq(2..=1025));
 }
 
 /// The locks of all cells in a volume are bounded too, `flock` ones among

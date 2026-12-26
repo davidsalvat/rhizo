@@ -109,7 +109,8 @@ pub(super) static WOKEN: AtomicBool = AtomicBool::new(false);
 
 /// Cells that wait for a file lock on a volume that may be free now (design
 /// D2 of `add-file-locks`), until the scheduler wakes them as it does those
-/// a socket woke. Its lock is taken last, with no other inside.
+/// a socket woke. Its lock is taken last, with no other inside. A cell is in
+/// it once, in memory of the kernel's reserve, as `nudged` is.
 static FREED: Global<BTreeSet<u32>> = Global::new(BTreeSet::new());
 
 /// Cell `cell` is one of them ([`rhizo_fs::Lock::freed`]).

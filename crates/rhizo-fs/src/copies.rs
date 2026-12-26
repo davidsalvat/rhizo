@@ -62,7 +62,7 @@ impl Clone for Fs {
             false => self.tables.clone(),
             true => {
                 let mut tables = Tables::clone(&self.tables);
-                tables.revoke(&self.tables.holding(None));
+                tables.revoke_locked(&self.tables);
                 Arc::new(tables)
             }
         };

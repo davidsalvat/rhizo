@@ -735,7 +735,8 @@ impl Host {
             self.requeue(live, wake);
             return false;
         }
-        // A template never lets a lock go, and none wakes its copies.
+        // A template never lets a lock go, and none wakes its copies. What
+        // they counted goes with its meter, below.
         if live.fs.locks_volumes() {
             live.fs.lose_locks(None);
             live.cell.threads.wake_io();
