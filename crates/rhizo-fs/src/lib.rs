@@ -65,11 +65,10 @@ pub const INODES_MAX: usize = 4096;
 /// cell's memory ([`Tables::charged`]): its directory entry, and the inode
 /// it most often is the only name of (an estimate, on the high side).
 pub const NAME_COST: u64 = 256;
-/// Kernel memory a hole of a file takes, counted against the cell's memory
-/// ([`Tables::charged`]): its slot in the file's block list, twice, as a
-/// list that grew may have room for as many again. A block's slot is left
-/// out, small beside its bytes.
-pub const HOLE_COST: u64 = 16;
+/// Kernel memory the slot of a block, or of a hole, takes in its file's
+/// block list, counted against the cell's memory ([`Tables::charged`]):
+/// twice, as a list that grew may have room for as many again.
+pub const SLOT_COST: u64 = 16;
 /// Kernel memory that keeping a description's place in a directory takes
 /// besides the name, counted against the cell's memory
 /// ([`Tables::charged`]): its entry in a list with room to grow.
@@ -503,7 +502,7 @@ pub struct Tables {
     cwd: Ino,
     /// File blocks held (shared ones included), at most `DATA_MAX / BLOCK`.
     used: u64,
-    /// Holes in the files' block lists, [`HOLE_COST`] each.
+    /// Holes in the files' block lists, [`SLOT_COST`] each.
     holes: u64,
     /// File blocks dropped so far that other files held ([`Tables::kept`]).
     kept: u64,
@@ -795,7 +794,7 @@ impl Tables {
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, the holes between them, its names, its `epoll`
+    /// ones included, their files' block lists, its names, its `epoll`
     /// interests, and its places in the directories it reads. A fork starts
     /// with its parent's. The volumes of its live views it owns count too
     /// (design D11), and views of others' files do not.
@@ -810,7 +809,7 @@ impl Tables {
     /// [`charged`](Self::charged) without its volumes', which takes no lock.
     pub fn charged_apart(&self) -> u64 {
         self.used * BLOCK as u64
-            + self.holes * HOLE_COST
+            + (self.used + self.holes) * SLOT_COST
             + self.names
             + self.interests * INTEREST_COST
             + self.place_bytes
@@ -1340,7 +1339,7 @@ impl Tables {
 
     /// The most a write at byte `at` of file `fd`, within one block, adds
     /// to what the files hold ([`charged`](Self::charged)): nothing in a
-    /// block it has, else a block and the holes before it. And whether
+    /// block it has, else a block and the slots its list grows by. And whether
     /// others hold the block, which the write then copies.
     pub fn write_cost(&self, fd: Fd, at: u64) -> (u64, bool) {
         if self.views.is_some()
@@ -1358,7 +1357,7 @@ impl Tables {
             Ok((ino, file, _)) => match index::get(&file.blocks, b) {
                 Some(Some(block)) => return (0, self.others_hold(ino, block)),
                 Some(None) => BLOCK as u64,
-                None => BLOCK as u64 + (b - file.blocks.len()) as u64 * HOLE_COST,
+                None => BLOCK as u64 + (b + 1 - file.blocks.len()) as u64 * SLOT_COST,
             },
             Err(_) => BLOCK as u64,
         };
@@ -2110,17 +2109,19 @@ impl Tables {
                 }
             }
         }
-        let (mut held, mut holes, mut alone) = (0, 0, 0);
+        let (block, blocks) = (BLOCK as u64, len.div_ceil(BLOCK) as u64);
+        let (mut held, mut freed) = (0, 0);
         if let Some(ino) = old
             && let Node::File(file) = &self.inode(ino).node
         {
-            (held, holes) = file.held();
+            let (kept, holes) = file.held();
             let own = |b: &&Shared| !self.others_hold(ino, b);
-            alone = file.blocks.iter().flatten().filter(own).count() as u64;
+            let alone = file.blocks.iter().flatten().filter(own).count() as u64;
+            let slots = (kept + holes) * SLOT_COST;
+            (held, freed) = (kept * block + slots, alone * block + slots);
         }
-        let blocks = len.div_ceil(BLOCK) as u64;
-        let more = |less: u64| names + blocks.saturating_sub(less) * BLOCK as u64;
-        (more(alone), more(held).saturating_sub(holes * HOLE_COST))
+        let new = names + blocks * (block + SLOT_COST);
+        (new.saturating_sub(freed), new.saturating_sub(held))
     }
 
     fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {

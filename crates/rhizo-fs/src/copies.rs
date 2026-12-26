@@ -255,8 +255,9 @@ impl Tables {
     /// its names counted, or there is room for the copies.
     #[inline]
     pub(crate) fn may_change(&mut self, inos: &[Ino]) -> Result<()> {
-        // Given room, it asked for all of them: the cell is locked in between.
-        let own = self.room > 0
+        // Room given is looked at too: others may have let go of a volume's
+        // tables since they were asked for, and not of what is in them.
+        let own = self.room == u64::MAX
             || self.owed == 0 && inos.iter().all(|&i| Arc::strong_count(self.record(i)) == 1);
         match own {
             true => Ok(()),

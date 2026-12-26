@@ -128,6 +128,9 @@ inherits is not counted for it today.
   has: 1.1 KB at most beyond its names, as asked for. In a cell with a
   memory limit that comes out of the room its limit leaves, held during the
   call and not counted after it, so its neighbours cannot have it refused.
+  So a cell that changes every directory it inherited, 4096 at most, ends
+  with up to 4.5 MB (1.1 KB each) that were promised to it and count for
+  nobody. Task 2.2 counts them.
 - Block lists, pipes and `epoll` lists are asked for and not counted, as
   today.
 - A file that is the cell's own needs a longer block list as it grows. In a
@@ -135,12 +138,12 @@ inherits is not counted for it today.
   during the call and not counted after it. Only what does not fit is asked
   of the kernel. The copy of a list that others share is always asked of the kernel:
   a copy after each fork would otherwise take memory without end.
-- What stays uncounted is the slot of each block, 16 bytes at most with the
-  room a grown list has to spare (a hole is counted at those 16): 1/256 of
-  the file data the cell counts, 1 MiB for the 256 MiB a cell's files may
-  hold, however many they are. All cells together: 1/256 of the memory full
-  of files, which passes the kernel's reserve of 8 MiB on a machine with
-  more than 2 GiB of them. It was so before this change; task 2.4 counts it.
+- The slot of each block counts as a hole's does, 16 bytes with the room a
+  grown list has to spare: 1/256 of the file data, 1 MiB for the 256 MiB a
+  cell's files may hold. Uncounted, all cells together passed the kernel's
+  reserve of 8 MiB on a machine with more than 2 GiB of file data. A limit,
+  of a cell or of a volume, holds that much less data. What a file or its
+  copies gave back while others hold it keeps counting without its slot.
 
 **Known gap** (accepted by the coordinator until then). Until file data goes
 through the family's pot (D7 of `count-inherited-memory`), the source's copy
@@ -160,8 +163,8 @@ its source has removed them.
   as it is refused today when it fails. It counts for the cell what the
   cell's own call would.
 - **A file the host writes** says before what it adds
-  (`Tables::write_file_cost`): the names it makes and its blocks, less those
-  of a file it writes over. That is asked for and counted together with what
+  (`Tables::write_file_cost`): the names it makes and its blocks with
+  their slots, less those of a file it writes over. That is asked for and counted together with what
   the write copies, and set right by what the files hold after it. A block
   others hold gives no memory back, so it is asked for although a cell with a
   limit counts no more. Through a view, where the volume counts, the ask may
