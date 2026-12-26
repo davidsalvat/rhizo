@@ -12,7 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         vmm: [qemu-q35, qemu-microvm]
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3, 4, 5]
+        exclude:
+          - { vmm: qemu-microvm, n: 3 }
+          - { vmm: qemu-microvm, n: 4 }
+          - { vmm: qemu-microvm, n: 5 }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -20,10 +24,12 @@ jobs:
           qemu: qemu-system-x86
       - run: |
           ok=0
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
+          ls -l /dev/kvm
           end=$((SECONDS + 1200))
           while [ $SECONDS -lt $end ]; do
-            cargo xtask --arch x86_64 test --vmm ${{ matrix.vmm }} --only ktest > log 2>&1 || { tail -c 20000 log; echo "after $ok runs"; exit 1; }
+            cargo xtask --arch x86_64 test --vmm ${{ matrix.vmm }} --only ktest > log 2>&1 || { tail -c 20000 log; echo "after $ok boots on $cpu"; exit 1; }
             ok=$((ok + 1))
           done
           grep "test result\|/dev/kvm\|KVM" log | tail -5
-          echo "runs $ok"
+          echo "all $ok boots on $cpu"
