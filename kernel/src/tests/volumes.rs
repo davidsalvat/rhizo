@@ -448,6 +448,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
     });
     // Neither ends before it is told to: what it printed says why.
     let live = |h: &Host, cell| {
+        crate::cell::check_kept_images("beside");
         if h.finished(cell).is_some() {
             panic!("{:?}", ended(h, cell));
         }
@@ -470,6 +471,7 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         let shown = said(&mut host, probe);
         assert!(host.write_file(probe, go, b""));
         run_until(&mut host, |h| {
+            crate::cell::check_kept_images("at work");
             h.finished(probe).is_some() || said(h, probe) > shown
         });
     }
