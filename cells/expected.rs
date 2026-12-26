@@ -411,6 +411,11 @@ pub const DYNAMIC: &[(&str, &[&str], &str)] = &[
         &["hello", "wait"],
         "ready\nhello from a dynamically linked cell: 2 argument(s), interpreter found\n",
     ),
+    (
+        "usr/bin/self",
+        &["self"],
+        "executable found, stack known\n",
+    ),
     ("usr/bin/ls", &["ls", "data"], "fruit\nnumbers\n"),
     (
         "usr/bin/sort",
