@@ -847,24 +847,37 @@ fn a_scope_bounds_its_clients() {
         .map(|_| (connect(), server.accept().unwrap().0))
         .collect();
     let mut refused = connect();
+    // What it asked meanwhile, unread, does not take the reply from it.
+    let _ = refused.write_all(&Request::List.encode(9));
     let reply = Message::decode(&read_frame(&mut refused)).unwrap();
     assert!(failed(&reply).contains("64 clients"), "{reply:?}");
-    assert_eq!(refused.read(&mut [0]).unwrap(), 0, "it was not closed");
+    let end = refused.read(&mut [0]);
+    let reset = |e: &std::io::Error| e.kind() == std::io::ErrorKind::ConnectionReset;
+    assert!(
+        end.as_ref().is_ok_and(|&n| n == 0) || end.as_ref().is_err_and(reset),
+        "it was not closed: {end:?}"
+    );
     for (client, vm) in &mut served {
         goes_on(client, vm);
     }
     drop(served.pop());
+    // Its place may come back a moment later: until then it is refused.
     let deadline = Instant::now() + SOON;
     server.set_nonblocking(true).unwrap();
-    let (mut client, mut vm) = loop {
+    let mut client = connect();
+    let mut vm = loop {
         assert!(Instant::now() < deadline, "no new client is served");
-        let client = connect();
-        thread::sleep(Duration::from_millis(20));
         if let Ok((vm, _)) = server.accept() {
             vm.set_nonblocking(false).unwrap();
-            break (client, vm);
+            break vm;
         }
+        client.set_nonblocking(true).unwrap();
+        if client.read(&mut [0]).is_ok() {
+            client = connect();
+        }
+        thread::sleep(Duration::from_millis(1));
     };
+    client.set_nonblocking(false).unwrap();
     goes_on(&mut client, &mut vm);
     let _ = std::fs::remove_dir_all(&dir);
 }
