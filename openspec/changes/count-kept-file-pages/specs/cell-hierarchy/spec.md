@@ -29,9 +29,17 @@ public objects' pages excepted, or the move SHALL fail with `ENOMEM`.
 
 ### Requirement: Published pages give way to cells
 Short of memory, the published pages no cell maps SHALL give way, as
-executables kept loaded do. A cell that maps one later SHALL get a copy
-of its own, never one filled for every cell on demand.
+executables kept loaded do. While its publication lasts, the next cell
+that maps one SHALL have it filled again for every cell, on no cell's
+account, if the kernel has memory it would give a cell without a limit:
+never from its reserve or what is set aside. Without it, that mapping SHALL
+get a copy of the cell's own. A page not published any more SHALL not come
+back.
 
 #### Scenario: Short of memory
 - **WHEN** a cell needs frames that only published pages no cell maps hold
 - **THEN** those pages give way and the cell gets its frames, while the published pages a cell maps stay
+
+#### Scenario: Back after a shortage
+- **WHEN** the published pages of a program gave way, and later two cells with a memory limit below the program's size start it
+- **THEN** both run, share its frames, and each counts what it would have counted before the shortage

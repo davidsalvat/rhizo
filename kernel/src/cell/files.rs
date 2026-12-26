@@ -100,8 +100,8 @@ pub fn dynamic_files() -> Option<Fs> {
 /// `python3`, their interpreter, libraries and data), decoded for each
 /// caller; packed natively only, and embedded in test kernels only. A test
 /// fixture, not a set the host ships: not published (design D21 of
-/// `add-cell-hierarchy`), so its pages are kept per domain and go once
-/// unmapped, and not kept decoded either: each pins about 16 MiB.
+/// `add-cell-hierarchy`), so each cell copies the pages it maps, and
+/// not kept decoded either: that pins about 16 MiB.
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "used by in-kernel tests")
