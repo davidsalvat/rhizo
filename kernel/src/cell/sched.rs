@@ -15,7 +15,6 @@ pub(super) struct Shared {
     /// tree needs it, and within exclusive CPU sets once a domain has one
     /// ([`Host::reshare`]).
     pub(super) sched: Scheduler<Box<Live>, Option<Fair>>,
-    pub(super) tags: TagPool,
     /// Cells that ended since the host last looked ([`Host::collect`]).
     pub(super) ended: Vec<Finished>,
     /// Cells taken out of `sched`, running on a CPU.
@@ -480,9 +479,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         s.running -= 1;
         s.on_cpu[cpu] = 0;
         if let Some((finished, tag)) = ended {
-            if tag != 0 {
-                s.tags.free(tag);
-            }
+            free_tag(tag);
             s.ended.push(finished);
         }
         let others = s.idle & !(1 << cpu);
@@ -705,6 +702,45 @@ pub(super) fn flushed_on(cpu: usize) -> u32 {
     } else {
         1 << cpu
     }
+}
+
+/// In-kernel tests: the cell last flushed for in each TLB (one stands for
+/// all when flushes are broadcast), by tag. Kept apart from the cells' own
+/// marks, to check them.
+#[cfg(feature = "ktest")]
+static HOLDERS: [[AtomicU32; user::TAGS]; TLBS] =
+    [const { [const { AtomicU32::new(0) }; user::TAGS] }; TLBS];
+#[cfg(feature = "ktest")]
+const TLBS: usize = if user::TLB_FLUSH_IS_BROADCAST {
+    1
+} else {
+    MAX_CPUS
+};
+
+/// In-kernel tests: the TLB of `cpu` in [`HOLDERS`].
+#[cfg(feature = "ktest")]
+fn tlb_of(cpu: usize) -> usize {
+    if user::TLB_FLUSH_IS_BROADCAST { 0 } else { cpu }
+}
+
+/// In-kernel tests: `cpu` flushed `tag` for cell `id`.
+#[cfg(feature = "ktest")]
+pub(super) fn held_by(cpu: usize, tag: u16, id: u32) {
+    HOLDERS[tlb_of(cpu)][tag as usize].store(id, Ordering::SeqCst);
+}
+
+/// In-kernel tests: `cpu` enters cell `id`. Without a flush, the tag must
+/// have been flushed there for no other cell since (change `one-tag-pool`).
+#[cfg(feature = "ktest")]
+pub(super) fn check_holder(cpu: usize, tag: u16, id: u32, flush: bool) {
+    if flush {
+        return held_by(cpu, tag, id);
+    }
+    let last = HOLDERS[tlb_of(cpu)][tag as usize].load(Ordering::SeqCst);
+    assert!(
+        tag == 0 || last == id,
+        "CPU {cpu} enters cell {id} unflushed: cell {last} had tag {tag} last"
+    );
 }
 
 /// The CPUs whose TLB holds nothing stale for a cell once the kernel,

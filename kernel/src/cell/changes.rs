@@ -9,13 +9,21 @@ use rhizo_fs::{Error, Result};
 const TRIES: usize = 4;
 
 /// Counts `counted` bytes against the cell's memory and has `aside` set
-/// memory aside for a copy of `bytes`, as a cell's call does (`rhizo_abi`'s
-/// `take_copy`).
-fn take(live: &Live, (bytes, counted): (u64, u64), aside: impl Fn(u64, u64, u64) -> bool) -> bool {
-    let limited = live.frames.limit() < Quota::NONE.frames();
-    let (own, holds) = match limited {
-        true => (counted.min(bytes), 0),
-        false => (0, live.frames.used() + counted.div_ceil(FRAME_SIZE)),
+/// memory aside for a copy of `bytes`, `list` of them out of the room a
+/// memory limit leaves, as a cell's call does (`rhizo_abi`'s `take_copy`).
+fn take(
+    live: &Live,
+    (bytes, counted, list): (u64, u64, u64),
+    aside: impl Fn(u64, u64, u64) -> bool,
+) -> bool {
+    let (used, limit) = (live.frames.used(), live.frames.limit());
+    let (own, holds) = match limit < Quota::NONE.frames() {
+        true => {
+            let left = limit.saturating_sub(used).saturating_mul(FRAME_SIZE);
+            let spare = list.min(left.saturating_sub(counted));
+            ((counted + spare).min(bytes), 0)
+        }
+        false => (0, used + counted.div_ceil(FRAME_SIZE)),
     };
     let held = bytes == 0 || aside(bytes - own, own, holds);
     let taken = held && live.frames.charge(counted);
@@ -34,24 +42,25 @@ fn change_with<R>(
     mut op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
-        if !take(live, live.fs.own_cost(), &aside) {
+        let (bytes, counted) = live.fs.own_cost();
+        if !take(live, (bytes, counted, 0), &aside) {
             return Err(Error::NoMemory);
         }
         live.fs.own();
         memory::release_aside();
     }
-    match op(live) {
-        Err(Error::NoMemory) => {}
-        done => return done,
+    let mut done = op(live);
+    // A volume's tables come first, then what is in them.
+    while matches!(done, Err(Error::NoMemory)) {
+        let c = live.fs.copies();
+        if !take(live, (c.bytes, c.names, c.list), &aside) {
+            break;
+        }
+        live.fs.grant();
+        done = op(live);
+        live.fs.end_grant();
+        memory::release_aside();
     }
-    let c = live.fs.copies();
-    if !take(live, (c.bytes, c.names), &aside) {
-        return Err(Error::NoMemory);
-    }
-    live.fs.grant();
-    let done = op(live);
-    live.fs.end_grant();
-    memory::release_aside();
     done
 }
 
