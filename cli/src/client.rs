@@ -92,7 +92,7 @@ pub fn upgrade(found: u8) -> String {
 }
 
 /// Whether this `rhizo` speaks `protocol`.
-fn spoken(protocol: u8) -> bool {
+pub fn spoken(protocol: u8) -> bool {
     protocol == VERSION || protocol == PREVIOUS
 }
 

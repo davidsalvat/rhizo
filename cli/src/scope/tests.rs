@@ -1,4 +1,5 @@
 use super::*;
+use rhizo_control::PREVIOUS;
 use std::fs::File;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
@@ -356,8 +357,7 @@ fn an_older_record_of_the_same_port_does_not_count() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A scope says to the kernel whether its clients may save, and does not
-/// start without that right on a kernel that cannot refuse saves.
+/// A scope says to the kernel whether its clients may save.
 #[test]
 fn a_scope_holds_its_clients_to_the_save_right() {
     for save in [false, true] {
@@ -371,12 +371,31 @@ fn a_scope_holds_its_clients_to_the_save_right() {
         rig.client.write_all(&Request::List.encode(1)).unwrap();
         let on = Request::decode(&read_frame(&mut rig.server));
         assert!(matches!(on, Ok(Request::Scoped { save: s, .. }) if s == save));
-        assert_eq!(holds(VERSION, save), Ok(()));
-        assert!(holds(PREVIOUS - 1, save).is_err());
     }
-    assert_eq!(holds(PREVIOUS, true), Ok(()));
-    let refused = holds(PREVIOUS, false).unwrap_err();
-    assert!(refused.contains("could save the cells") && refused.contains("--save"));
+}
+
+/// A scope does not start on a kernel of a protocol before the save right:
+/// it could not refuse a save.
+#[test]
+fn a_scope_needs_a_kernel_that_refuses_saves() {
+    let dir = Dir(temp("old-kernel"));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let info = format!(
+        "pid={}\nvmm_pid=1\nvmm=qemu-microvm\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n\
+         protocol=13\n",
+        std::process::id()
+    );
+    crate::state::Info::decode(&info)
+        .unwrap()
+        .write(&dir)
+        .unwrap();
+    let socket = dir.0.join("scope.sock");
+    for save in [false, true] {
+        let why = serve(&dir, 3, save, &socket).unwrap_err();
+        assert!(why.contains("speaks control protocol 13"), "{why}");
+        assert!(!socket.exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir.0);
 }
 
 /// A load takes its announced bytes from the descriptor, whether a file

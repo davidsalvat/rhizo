@@ -1,7 +1,7 @@
 # Tasks
 
 Order: 1 and 2 are a pull request each. 2.1 takes control protocol version
-17 (reserved), after version 16 (`publish-ports`) is in.
+17 (reserved), after version 16 (`add-volumes`) is in.
 
 ## 1. The count
 
