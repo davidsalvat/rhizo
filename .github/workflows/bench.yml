@@ -3,7 +3,7 @@
 name: bench
 on:
   push:
-    branches: [probe-exec-flush]
+    branches: [probe-exec-cost]
 permissions:
   contents: read
 jobs:
