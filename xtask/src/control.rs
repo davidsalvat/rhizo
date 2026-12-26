@@ -7555,7 +7555,9 @@ fn scoped_promotions(
         watch: false,
         placement: placement.clone(),
     };
-    let (from, _into) = std::io::pipe().map_err(|e| e.to_string())?;
+    // The kernel is asked once the relay has the bytes.
+    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
+    into.write_all(&[0; 4096]).map_err(|e| e.to_string())?;
     let load = Request::Load {
         size: 4096,
         template: false,

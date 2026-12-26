@@ -9,7 +9,9 @@ kernel nor the protocol.
 - **`load`:** the transfer's thread copies the announced bytes from the
   client's descriptor to the file. Then it opens the listener, sends the
   request to the kernel, and gives it the file. A descriptor that ends early
-  fails the request, and the kernel is not asked.
+  fails the request, and the kernel is not asked. What the kernel refuses,
+  such as a parent without room, it so refuses after the client gave its
+  bytes to the relay, no longer before.
 - **`save`:** the request goes to the kernel at once, and the thread takes
   its bytes to the file as fast as they come. The kernel's reply waits in the
   relay: the thread gives the client the bytes and then the reply, so a
