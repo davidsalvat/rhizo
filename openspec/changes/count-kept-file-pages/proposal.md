@@ -17,10 +17,11 @@ page. This change is about the other half, the frame that is mapped.
   fills nor finds the file pages its domain keeps: it maps copies of its own,
   which count like any page of its memory (D1). Public pages, those of files
   the host published, are shared as today.
-- A cell that gets its first limit, or is placed or moved where one holds,
-  takes copies of its own of the kept pages it maps, once (D2).
-- The program a cell starts as its child is loaded with copies when the child
-  has a limit, and with the pages kept for its real domain when it has none (D2).
+- A cell that already maps kept pages when it gets a limit counts them at once
+  and takes copies of its own, in parts, before it runs again (D2). It is
+  the case of every child that a cell without a limit makes as its own copy.
+- The program a cell starts as its child is loaded for the right domain, or for
+  none when the child has a limit (D2).
 - A cell without a limit keeps what it has today, but filling the cache asks
   for a frame as the cell itself would have to (D3).
 - A gated instruction count of one start of a dynamically linked program whose

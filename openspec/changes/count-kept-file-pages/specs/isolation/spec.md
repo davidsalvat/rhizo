@@ -42,12 +42,31 @@ holds the bytes it was filled from, the kernel keeps no other copy of them.
 ## ADDED Requirements
 
 ### Requirement: A cell's first limit counts what it maps
-When the memory of a live cell becomes limited, by a limit set on it, by its
-placement or by a move, the file pages it maps that were kept for a domain
-SHALL become copies of its own and count against the limit. If the machine
-has no memory for them, the limit, placement or move SHALL be refused and
-change nothing.
+When the memory of a cell becomes limited, by a limit set on it, by its
+making as a child or by a move, the file pages it maps that were kept for a
+domain SHALL count against the limit at once and become copies of its own
+before it runs again. If the machine has no memory for them, the limit,
+child or move SHALL be refused and change nothing. Without such pages this
+SHALL cost no walk of its memory.
 
 #### Scenario: A limit on a running program
 - **WHEN** the host sets a memory limit on a cell that maps private file pages kept for its domain
 - **THEN** the cell reads the same bytes, counts those pages, and the frames no other cell maps come back
+
+#### Scenario: A copy as a child of a cell without a limit
+- **WHEN** a cell without a memory limit that maps private files makes a copy of itself as its child
+- **THEN** the child counts those pages and maps copies of its own, and its parent keeps its mappings
+
+#### Scenario: Only published files
+- **WHEN** a cell that maps only published files makes a copy of itself as its child
+- **THEN** no page is copied and the child is made in as many instructions as before
+
+### Requirement: Copies for a limit are made in parts
+The copies a cell takes for its first limit SHALL be made in parts of at
+most 512 pages, as its own CPU time, and between two parts the host SHALL be
+served. A cell ended between two parts SHALL give back everything set aside
+for it.
+
+#### Scenario: Ended half way
+- **WHEN** a cell that maps 65,536 kept pages gets a limit and is ended after a few parts
+- **THEN** the host waits at most 5 ms for it, and every frame comes back

@@ -49,58 +49,100 @@ Rejected:
   is this change. It can be added when a workload needs it: many cells of one
   limited root, started apart, on private files.
 
-## D2. The first limit of a live cell
+## D2. Which cells need copies, and when
 
-A cell may already map kept pages when its memory gets limited: the host sets
-a limit, places a copy or a new cell under a limited one, or moves one there.
+**`run` needs none.** It loads the program before it sets the limits, but the
+program is a static executable of the host's and the file sets it can be given
+are published, so a new cell maps no page kept for a domain. What it maps later
+it maps with its limit.
 
-**`run` pays nothing.** It loads the program before it sets the limits, but
-the program is a static executable of the host's and the file sets it can be
-given are published, so a new cell maps no page kept for a domain. What it maps
-later it maps with its limit. No limit set before the load is needed.
+**A program a cell starts as its child** is loaded from its parent's files and
+gets its place and limit after. So the loader is told for whom it loads: no
+domain for a child that will have a limit, as in D1, and nothing is copied
+twice; its parent's domain for any other, whose pages its siblings then find.
+Today it uses the child's own number as the domain, which is right only for a
+root.
 
-**A program a cell starts as its child** (`spawn` on its kernel endpoint) is
-loaded from the parent's files, private ones too, and gets its place and limit
-after. The loader keeps those pages for a domain with the child's own number,
-which is not the domain it is then placed in: no sibling finds them, and each
-child brings a part of its own, of up to 65,536 pages, that nobody counts. (Read
-in the code, not measured.) The loader is told instead: no domain for a child
-that will have a limit, as in D1, so nothing is copied twice; its parent's
-domain for another, so its siblings find the pages.
+**A copy under a cell without a limit** is the case that comes back. A child
+always has a limit, its parent maps the domain's kept pages, and a fork shares
+them. So each such child takes copies of all of them, at every spawn and not
+once: about 1.2 ms for what `python3` maps (2,480 pages), 6 ms for numpy and
+14 ms for Node.js, if all of it is private. Under a limited parent there is
+nothing to copy, as it never maps a kept page.
 
-**A cell that already ran** takes copies of its own of the kept private pages it
-maps, before the limit holds. It is what a cell that changes domain already
-does with everything it shares (`unshare`), for fewer pages:
+**A live cell that gets its first limit**, from the host or by a move, does
+the same, once.
 
-- a walk over the cell's page tables, not over the cache, with the cell out of
-  the scheduler and so running on no CPU;
-- a frame and a copy for each page found; a page table shared with a copy of
-  the cell is made its own first, as a write to it would;
-- the frames are all taken before the first mapping changes. If the machine has
-  not that many, those taken go back, the limit is refused and the cell stays
-  as it was;
-- its old translations go before the old frames do: a flush on the CPU that does
-  it, and a mark that makes any other CPU where its threads ran flush before it
-  runs them again, as `unshare` does. No shootdown is needed, because no CPU
-  runs the cell meanwhile; a cell whose threads run on several CPUs is first
-  taken off all of them.
+**A template takes its copies when it is frozen**, once. They are then the
+template's pages like the rest of it, and its copies share them: a copy of a
+template stays as cheap as today, whatever files it maps.
 
-They count from then on. The pages a cell holds already may be more than its
-limit, as today: it gets no more.
+A move into another domain needs nothing new: `unshare` covers it.
 
-So no page of a limited cell is outside its limit, at any time, and nothing has
-to follow each unmap. The price is the copies, once: what the cell would have
-paid had it started with the limit, and nothing with published files. By the
-figures of D4 that is about 0.5 us a page with KVM: 1 ms for what `python3` maps,
-6 ms for numpy and 14 ms for Node.js, if every one of its files is private.
+### Nothing to copy costs one test
 
-A move into another domain needs nothing new: `unshare` covers it. A move
-inside a domain, and a limit for a suspended cell or a template, are looked at
-in the tasks, each with its test.
+Each live cell has a mark, "may map a kept private page". The page source sets
+it when it hands out such a page, so never for a public page nor for a copy of
+the cell's own. A copy of the cell inherits it, as does a snapshot the kernel
+holds in memory; an exported snapshot stands alone and has none, so its format
+does not change. Without the mark there is no walk: a parent on published files
+pays one test at each spawn. `cell.child_spawn_insns` and the counts of forks
+and templates must stay level.
 
-Rejected: *leave those pages uncounted until unmapped.* Admission would have to
-count them, a copy of the cell would hold them longer, and the spec would need
-an exception with a bound. One walk is less.
+The mark can stay after the last such page is unmapped. The next walk then
+finds none and clears it, in the parent as well.
+
+### Counted at once, copied in parts
+
+At 65,536 pages the copies are about 33 ms. A cell can cause them through a
+child it asks for, so they are not made in one hold of the kernel:
+
+1. **Count.** With the cell out of the scheduler, a walk over its page tables
+   counts the kept private pages. It copies nothing. Its longest time is to be
+   measured (task 5); past 1 ms it goes in parts too, as the cell does not run
+   meanwhile.
+2. **Admit.** That many frames are asked for in one step, as for any memory.
+   If they are not there, or if a child asked for does not have them within
+   its limit, the limit, placement or spawn is refused, and nothing was
+   changed. Otherwise the pages count for the cell from now on, and the frames
+   it has yet to take are set aside in `RESERVE`. So the limit holds at once,
+   and a copy never fails for lack of memory.
+3. **Copy.** The cell is runnable, but the CPU that picks it copies before it
+   enters it: up to the next 2 MiB boundary at a time, 512 pages and about
+   0.3 ms, then the look of `bound-long-calls` (does the host want the cell, is
+   its slice over). It is the cell's CPU time and counts against its cap. No
+   thread of it runs until the last page is done.
+
+Each part takes a table shared with another cell for its own first, copies the
+pages, changes the entries, and gives the old frames back after the old
+translations are gone: a flush on this CPU, and a mark that makes any other CPU
+where its threads ran flush before it runs them. No CPU runs the cell
+meanwhile, so no shootdown is needed.
+
+**Between two parts** the cell is whole: each entry leads to the old frame or
+to its copy, with the same bytes.
+
+- *It is ended, by itself never, by the host or its parent:* its tables are
+  freed as always, and what was set aside for the rest is given back.
+- *Its limit changes, or it moves inside its domain:* as for any cell, since
+  its pages are counted already.
+- *It is suspended, copied or frozen:* that waits until the copies are done. A
+  cell that asks gets `EAGAIN`, as for a subtree that is closing; a request of
+  the host stays in the control kernel's loop and is tried again at each turn.
+- *It moves into another domain:* `unshare` copies everything it shares, and
+  what was set aside goes back.
+
+The pages a cell holds already may be more than a limit the host sets, as
+today: it gets no more.
+
+Rejected:
+
+- *Leave those pages uncounted until unmapped.* Admission would have to count
+  them, a copy of the cell would hold them longer, and the spec would need an
+  exception with a bound.
+- *All in one hold*, with 33 ms as the bound: more than six times the 5 ms that
+  `bound-long-calls` allows.
+- *A limit or loader argument for `run`:* no page would ever take that path.
 
 ## D3. A cell without a limit
 
@@ -166,17 +208,17 @@ alone goes from 28.6 to 67.5.
 
 So a cell started alone, or first in its domain, gets faster than today, as it
 no longer fills the cache. Slower is a cell with a limit that maps private files
-another cell of its domain has mapped, unless it was forked from it:
+another cell of its domain has mapped:
 
-- children started as programs from their parent's files, when those are
-  private. Today they find the libraries their siblings mapped, but not the
-  program and its interpreter (D2), so they are slower by less than the table
-  says, which has both found;
+- a program a cell starts as its child, from private files of its own;
+- a copy a cell without a limit makes of itself as its child, at each spawn
+  (D2): 1.2, 6 and 14 ms of the child's own time for `python3`, numpy and
+  Node.js, before its first instruction;
 - copies of an agent that each load a package it installed before they were
   made.
 
-`rhizo run` is not: its file sets are published. Nor are children that are copies
-of their parent or of a template: they share pages by fork.
+What `rhizo run` starts is not, as its file sets are published; nor is a copy
+of a template or a child of a limited cell, which find nothing to copy.
 
 ### Before and after `drop-old-file-blocks`
 
