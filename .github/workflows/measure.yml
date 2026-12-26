@@ -19,7 +19,7 @@ jobs:
       - name: Run
         run: |
           mkdir -p k
-          for v in head files bench-only main; do
+          for v in files main; do
             git checkout -q HEAD -- kernel xtask
             F="kernel/src/cell/handles.rs kernel/src/cell/sched.rs kernel/src/cell/volumes.rs"
             [ $v = files ] && git checkout -q 3ec85fc -- $F
@@ -27,11 +27,12 @@ jobs:
             [ $v = main ] && git checkout -q 3ec85fc -- kernel xtask
             cargo xtask --arch aarch64 bench --icount-only > log.txt 2>&1 || tail -20 log.txt
             grep "icount " log.txt | awk '{print $1,$2}' | sort -u > k/$v.counts
-            grep "channel_rtt\|loopback_rtt\|crowded_kill\|crowded_resume\|handle_pass" k/$v.counts | sed "s/^/COUNT $v /"
+            grep "channel_rtt\|loopback_rtt\|crowded_kill" k/$v.counts | sed "s/^/COUNT $v /"
+            RHIZO_CELLS_DIR=$PWD/target/cells/aarch64-unknown-none-softfloat/release cargo build -q --release -p rhizo-kernel --target aarch64-unknown-none-softfloat --features bench-cell
             ls -la target/aarch64-unknown-none-softfloat/release/rhizo-kernel*
             cp target/aarch64-unknown-none-softfloat/release/rhizo-kernel k/$v
           done
-          for v in head files bench-only; do echo "== main against $v"; python3 measure/sym.py k/main k/$v | grep -v "assert_failed\|OUTLINED\|cell::bench" | sed "s/^/SYM /"; done
+          for v in files; do echo "== main against $v"; python3 measure/sym.py k/main k/$v | grep -v "assert_failed\|OUTLINED\|cell::bench" | sed "s/^/SYM /"; done
       - uses: actions/upload-artifact@v4
         with:
           name: kernels
