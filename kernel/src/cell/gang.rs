@@ -192,7 +192,7 @@ impl GangCell {
         self.live.cpus |= 1 << cpu;
         self.live.cell.ran = true;
         if self.live.cell.threads.open == tid {
-            // As in `run_slice`: the kernel goes on with its cut memory call.
+            // As in `run_slice`: the kernel goes on with its cut call.
             let live = &mut *self.live;
             live.abi.go_on(&mut live.cell);
             *regs = *live.cell.regs();
