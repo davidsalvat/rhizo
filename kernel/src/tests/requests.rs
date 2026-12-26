@@ -2,7 +2,7 @@
 //! `requests-leave-the-cpu`, design D2 and D3).
 
 use super::*;
-use crate::cell::{now_ns, read_frames};
+use crate::cell::{Stream, now_ns, read_frames};
 use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{Decoder, Item, Request};
@@ -16,6 +16,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_whose_sleep_ends_among_requests_runs),
     ktest_case!(requests_go_on_while_nothing_is_ready),
     ktest_case!(requests_are_read_one_by_one),
+    ktest_case!(a_transfer_moves_beside_a_cell_on_another_cpu),
+    ktest_case!(a_transfer_leaves_cells_their_slices),
 ];
 
 /// A request takes this long here.
@@ -188,4 +190,69 @@ fn requests_are_read_one_by_one() {
             .collect();
         assert_eq!(got, ids);
     }
+}
+
+/// Runs the cells for `ns` with a transfer always waiting for more bytes,
+/// moved from the stop condition as the control kernel does, and, if `asked`,
+/// requests that take all the time they get. Returns how long it moved, and
+/// how many turns requests had. `None` without a card.
+fn move_beside(host: &mut Host, ns: u64, asked: bool) -> Option<(u64, u64)> {
+    let (ip, port) = crate::wire::options().echo?;
+    host.wire_address(10_000_000_000)?;
+    // The host sends the eight bytes of the token back, and no more.
+    let mut stream = Stream::fetching(ip, port, 1, 1 << 20, Vec::new()).expect("a socket");
+    let (mut turn, mut moved, mut asks) = (Turn::new(), 0, 0);
+    host.look_every(Some(50_000));
+    let start = now_ns();
+    host.run_paced(&mut Pace::new(), &mut turn, |h, _, turn| {
+        if asked && turn.is_due() {
+            asks += 1;
+            turn.moved(ASKS_NS);
+        }
+        let from = now_ns();
+        assert_eq!(h.part_meanwhile(&mut stream, turn), None);
+        moved += now_ns() - from;
+        now_ns() - start >= ns
+    });
+    stream.cut();
+    Some((moved, asks))
+}
+
+/// Spec `control-plane`, "A transfer beside a cell on another CPU": the only cell
+/// computes, the transfer and the cell both have most of the time, and
+/// requests have their turns.
+fn a_transfer_moves_beside_a_cell_on_another_cpu() {
+    const NS: u64 = 300_000_000;
+    if crate::smp::count() < 2 {
+        return;
+    }
+    let mut host = Host::new();
+    let spin = spawn(&mut host, "spin", &[]);
+    let quota = Quota {
+        cpu_ns: u64::MAX - 1,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(spin, quota));
+    if let Some((moved, asks)) = move_beside(&mut host, NS, true) {
+        let ran = host.cpu_ns(spin).expect("live");
+        assert!(
+            moved > NS / 2 && ran > NS / 2,
+            "in {NS} ns: moved {moved}, ran {ran}"
+        );
+        assert!(asks >= NS / SLICE_NS / 4, "{asks} turns of requests");
+    }
+    assert!(host.kill(spin));
+}
+
+/// The same with more cells than CPUs: the boot CPU's have their slices, and
+/// with one CPU nothing moves inside a run.
+fn a_transfer_leaves_cells_their_slices() {
+    const NS: u64 = 300_000_000;
+    let mut host = Host::new();
+    let cells = spinners(&mut host);
+    if let Some((moved, _)) = move_beside(&mut host, NS, false) {
+        assert!(moved < NS / 2, "{moved} ns of {NS}");
+        assert!(crate::smp::count() == 1 || moved > 0);
+    }
+    assert!(cells.iter().all(|&id| host.kill(id)));
 }

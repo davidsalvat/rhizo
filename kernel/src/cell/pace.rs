@@ -3,7 +3,7 @@
 
 use super::*;
 use rhizo_control::{Decoder, Item};
-use rhizo_sched::{Pace, Turn};
+use rhizo_sched::{ASKS_NS, Pace, Turn};
 
 /// Longest gap between two bytes of a frame the host began.
 const FRAME_GAP_NS: u64 = 1_000_000_000;
@@ -97,12 +97,13 @@ impl Host {
     /// [`run`](Self::run), telling `pace` and `turn` what the cells had of
     /// this CPU. `stop` is also told, after each slice, whether bytes may
     /// move again: the cells had their time since the last pass, or none is
-    /// ready for this CPU; and is given `turn`.
+    /// ready for this CPU; and is given `turn`, for what it does itself
+    /// ([`part_meanwhile`](Self::part_meanwhile)).
     pub fn run_paced(
         &mut self,
         pace: &mut Pace,
         turn: &mut Turn,
-        mut stop: impl FnMut(&mut Self, bool, &Turn) -> bool,
+        mut stop: impl FnMut(&mut Self, bool, &mut Turn) -> bool,
     ) {
         let mut since = now_ns();
         self.run(|h| {
@@ -113,5 +114,43 @@ impl Host {
             since = now_ns();
             stops
         });
+    }
+
+    /// Whether a transfer moves between two runs: no cell is ready, or there
+    /// is no other CPU to run it, and it has its time. Else it moves in a run
+    /// ([`part_meanwhile`](Self::part_meanwhile)), as between two no CPU runs
+    /// a cell.
+    pub fn moves_alone(&self, turn: &Turn) -> bool {
+        !self.any_ready() || crate::smp::count() == 1 && turn.is_due()
+    }
+
+    /// From the stop condition of a run: moves `stream` for [`ASKS_NS`] while
+    /// the other CPUs run cells, this one's too if one of them idles. If a
+    /// cell still wants this CPU, only for what is left of the requests'
+    /// time. Else the cells ran meanwhile, which counts for `turn`. Returns
+    /// the end of `stream`, if it came.
+    pub fn part_meanwhile(
+        &mut self,
+        stream: &mut Stream,
+        turn: &mut Turn,
+    ) -> Option<Result<(), Transfer>> {
+        if !self.others {
+            return None;
+        }
+        self.admit(|_| ());
+        let wanted = self.wants_cpu();
+        let ns = if wanted { turn.left_ns() } else { ASKS_NS };
+        if ns == 0 {
+            return None;
+        }
+        let from = now_ns();
+        let end = self.part(stream, from + ns);
+        let took = now_ns() - from;
+        if wanted {
+            turn.moved(took);
+        } else {
+            turn.ran(took);
+        }
+        end
     }
 }

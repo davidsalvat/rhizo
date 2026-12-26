@@ -111,6 +111,15 @@ cells.
   next part. While no cell wants the CPU, parts go on without a limit.
   Beside busy cells the transfer therefore gets about a sixth of the
   time, and its rate drops accordingly.
+- **Other CPUs go on.** They run cells only while the boot CPU is in the
+  scheduler's run: parts moved between two runs stop them all, and one
+  computing cell cost a VM of 2 CPUs as much as one of 1. So while a cell is
+  ready and there is a second CPU, the parts move in the run's stop
+  condition, where operations on cells already happen
+  (`host-ops-per-cell` D1). The boot CPU first gives the cells it left to a
+  CPU that idles. If none still wants the boot CPU, the part takes its 2 ms
+  and counts as time the cells ran, so requests get their turn; if one does,
+  the rule above holds.
 - **A waiting transfer holds nothing.** A save or load asked while
   another moves waits in a queue. Its checks, export, memory reservation
   and record all happen when it starts. So a save's file is the cell as
