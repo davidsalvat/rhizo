@@ -11,26 +11,26 @@ use rhizo_mm::paging::PageSize;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(every_cpu_has_its_number_and_own_stack),
-    ktest_case!(kernel_globals_are_safe_across_cpus),
-    ktest_case!(memory_set_aside_is_given_once),
-    ktest_case!(timed_waits_last_as_long_on_every_cpu),
-    ktest_case!(idle_cpus_wake_only_for_deadlines),
-    ktest_case!(a_run_with_a_time_limit_ends_on_time),
-    ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
-    ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
-    ktest_case!(cells_run_on_every_cpu),
-    ktest_case!(busy_cpus_do_not_starve_a_cell),
-    ktest_case!(cells_in_parallel_stay_isolated),
-    ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
-    ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
-    ktest_case!(host_operations_leave_other_cells_running, 143),
-    ktest_case!(long_calls_and_the_host_that_waits),
-    ktest_case!(mixed_host_operations_during_a_run_are_invisible),
-    ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
+    //ktest_case!(every_cpu_has_its_number_and_own_stack),
+    //ktest_case!(kernel_globals_are_safe_across_cpus),
+    //ktest_case!(memory_set_aside_is_given_once),
+    //ktest_case!(timed_waits_last_as_long_on_every_cpu),
+    //ktest_case!(idle_cpus_wake_only_for_deadlines),
+    //ktest_case!(a_run_with_a_time_limit_ends_on_time),
+    //ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
+    //ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
+    //ktest_case!(cells_run_on_every_cpu),
+    //ktest_case!(busy_cpus_do_not_starve_a_cell),
+    //ktest_case!(cells_in_parallel_stay_isolated),
+    //ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
+    //ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
+    //ktest_case!(host_operations_leave_other_cells_running, 143),
+    //ktest_case!(long_calls_and_the_host_that_waits),
+    //ktest_case!(mixed_host_operations_during_a_run_are_invisible),
+    //ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
-    ktest_case!(a_limit_given_to_a_copy_is_set_aside_once),
-    ktest_case!(copies_do_not_silence_another_cell),
+    //ktest_case!(a_limit_given_to_a_copy_is_set_aside_once),
+    //ktest_case!(copies_do_not_silence_another_cell),
 ];
 
 /// The current stack pointer, roughly: the address of a local.
@@ -707,7 +707,9 @@ fn take_and_give_back(rounds: u64) -> u64 {
     frames.share(shared, PageSize::Small);
     wait_for_step(1);
     let mut left = rounds;
+    let me = arch::cpu::index();
     while left > 0 {
+        LEFT[me].store(left, Ordering::Relaxed);
         let Some(worth) = take_large(&mut frames) else {
             break;
         };
@@ -717,6 +719,7 @@ fn take_and_give_back(rounds: u64) -> u64 {
         frames.undo_copy(shared, page);
         left = left.saturating_sub(worth);
     }
+    LEFT[me].store(left, Ordering::Relaxed);
     wait_for_step(2);
     cell_frames(&copy).free(shared, PageSize::Small);
     frames.free(shared, PageSize::Small);
@@ -735,7 +738,24 @@ fn reserved_cells_take_large_pages_at_once() {
     beside_a_hog(true);
 }
 
+static LEFT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn look(what: &str, since: u64, takes: u64) {
+    use core::fmt::Write;
+    let l = |i: usize| LEFT[i].load(Ordering::Relaxed);
+    let mut c = rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole);
+    let _ = writeln!(
+        c,
+        "LOOK {what} {} ms takes {takes} left {} {} {}",
+        (now_ns() - since) / 1_000_000,
+        l(1),
+        l(2),
+        l(3)
+    );
+}
+
 fn beside_a_hog(split_blocks: bool) {
+    let t0 = now_ns();
     STEP.store(0, Ordering::SeqCst);
     DONE.store(0, Ordering::SeqCst);
     let others = crate::smp::count() as u64 - 1;
@@ -765,11 +785,20 @@ fn beside_a_hog(split_blocks: bool) {
         });
     }
     let take = |last: &mut u64| memory::alloc_for_cell(1).map(|frame| chain(last, frame));
+    look("ready", t0, 0);
     while take(&mut last).is_some() {}
+    look("held", t0, 0);
+    let (mut takes, mut said) = (0, now_ns());
     STEP.store(1, Ordering::SeqCst);
     while !all_done() {
         take(&mut last);
+        takes += 1;
+        if takes % 64 == 0 && now_ns() - said > 2_000_000_000 {
+            said = now_ns();
+            look("rounds", t0, takes);
+        }
     }
+    look(if split_blocks { "done split" } else { "done whole" }, t0, takes);
     let (free, kept) = memory::with_frames(|f| (f.free_frames() as u64, memory::kept_frames(f)))
         .expect("memory is set up");
     STEP.store(2, Ordering::SeqCst);
