@@ -60,7 +60,9 @@ fn forked_cells_see_only_their_own_writes() {
 fn copied_in_getrandom<R>(host: &mut Host, copy: impl Fn(&mut Host, u32) -> R) -> (u32, R) {
     const LEN: u64 = 16 << 20;
     host.look_every(Some(1_000_000));
-    let id = spawn(host, "longcall", &[b"copied"]);
+    let image = crate::cell::test_image("longcall");
+    let id = host.spawn(image, &[b"longcall", b"copied"], true, false);
+    let id = id.expect("spawn");
     let mut words = None;
     let mut copies = None;
     host.run(|h| {
@@ -95,14 +97,9 @@ fn copies_made_in_the_middle_of_getrandom_share_no_bytes() {
         for &id in ids {
             let (ending, output) = ended(host, id);
             assert_eq!(ending, Ending::Exit(0), "{output}");
-            let line = output.lines().last().expect("its words");
-            let words = line.split_ascii_whitespace();
-            let (mut n, mut seen) = (0, 0);
-            for word in words {
-                n += 1;
-                seen += u32::from(!pieces.insert(word.parse::<u64>().expect("a word")));
-            }
-            assert_eq!((n, seen), (1024, 0), "pieces of cell {id}, seen before");
+            let words = output.split_ascii_whitespace().rev().take(1024);
+            let new = words.filter(|word| pieces.insert(word.parse::<u64>().expect("a word")));
+            assert_eq!(new.count(), 1024, "a piece of cell {id} is not its own");
         }
     };
     let mut host = Host::new();

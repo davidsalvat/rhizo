@@ -2,8 +2,8 @@
 //! `bound-long-calls`; `getrandom`: 32 MiB, `writev`: 1,024 entries). Makes
 //! it three times, each on memory or a file made in short calls, and prints
 //! `<kind> <first> <shortest>`, in nanoseconds.
-//! `under-a-slice` makes 100 shorter calls instead; `copied` one, to be
-//! copied in the middle.
+//! `fill <bytes> <n>` makes `n` calls of `getrandom` instead and prints how
+//! long the shortest took; `copied` one, to be copied in the middle.
 #![no_std]
 #![no_main]
 
@@ -240,21 +240,21 @@ fn number(mut n: u64) {
     print(&digits[i..]);
 }
 
-/// 100 calls one after another, each long but under a time slice.
-fn under_a_slice() {
-    let at = map(0, 2 * LEN, READ_WRITE, 0);
-    let fill = |len| timed(nr::GETRANDOM, [at, len, 0, 0, 0, 0]).1;
-    let mut len = 16 << 10;
-    while len < 2 * LEN && fill(len) < 4_000_000 {
-        len *= 2;
-    }
-    for _ in 0..100 {
-        fill(len);
-    }
+/// The number in argument `i`.
+fn count(i: usize) -> usize {
+    let digits = arg(i).unwrap_or_default().iter();
+    digits.fold(0, |n, d| n * 10 + usize::from(d - b'0'))
+}
+
+/// Calls one after another, and nothing between them.
+fn fill(len: usize, n: usize) {
+    let at = map(0, len, READ_WRITE, 0);
+    let calls = (0..n).map(|_| timed(nr::GETRANDOM, [at, len, 0, 0, 0, 0]).1);
+    number(calls.min().unwrap_or(0));
 }
 
 /// Prints where its buffer of 16 MiB is, fills it with one call, and prints
-/// the first word of each 16 KiB.
+/// the first word of each 16 KiB, a line each.
 fn copied() {
     const PIECE: usize = 16 << 10;
     let at = map(0, 2 * LEN, READ_WRITE, 0);
@@ -265,6 +265,7 @@ fn copied() {
     for i in (0..2 * LEN).step_by(PIECE) {
         // SAFETY: an aligned word of the buffer, mapped above for good.
         number(unsafe { ((at + i) as *const u64).read_volatile() });
+        print(b"\n");
     }
 }
 
@@ -274,8 +275,8 @@ fn main() -> i32 {
         copied();
         return 0;
     }
-    if kind == b"under-a-slice" {
-        under_a_slice();
+    if kind == b"fill" {
+        fill(count(2), count(3));
         return 0;
     }
     let first = once(kind);

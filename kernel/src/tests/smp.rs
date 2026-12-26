@@ -26,7 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
-    ktest_case!(calls_under_a_slice_do_not_add_up),
+    ktest_case!(a_cell_beside_long_calls_gets_its_turns),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
@@ -572,22 +572,54 @@ fn long_calls_and_the_host_that_waits() {
     }
 }
 
-/// Calls that each end within a time slice do not add up: past the end of
-/// the slice each gives up the CPU after a piece. A cell beside them on the
-/// same CPU gets its turns (spec `scheduling`, "Other cells on one CPU").
-fn calls_under_a_slice_do_not_add_up() {
-    let mut host = Host::new();
-    let (other, watched) = watched_progress(&mut host);
-    let id = spawn(&mut host, "longcall", &[b"under-a-slice"]);
-    let (mut seen, mut turns) = (0, 0);
+/// Runs `longcall fill` with `n` calls of `len` bytes, and returns how long
+/// the shortest call took and the turns `beside` got meanwhile: how often
+/// its count moved again after it stood still.
+fn fill(host: &mut Host, len: u64, n: u64, beside: Option<&crate::cell::Watched>) -> (u64, u64) {
+    let args = [len, n].map(|n| alloc::format!("{n}"));
+    let id = spawn(
+        host,
+        "longcall",
+        &[b"fill", args[0].as_bytes(), args[1].as_bytes()],
+    );
+    let (mut seen, mut moved, mut turns) = (0, false, 0);
     host.run(|h| {
-        let rounds = watched.word(0).load(Ordering::Relaxed);
-        turns += u64::from(rounds != core::mem::replace(&mut seen, rounds));
+        if let Some(watched) = beside {
+            let rounds = watched.word(0).load(Ordering::Relaxed);
+            let before = core::mem::replace(&mut moved, rounds != seen);
+            turns += u64::from(moved && !before);
+            seen = rounds;
+        }
         h.finished(id).is_some()
     });
-    let (ending, output) = ended(&host, id);
+    let (ending, output) = ended(host, id);
     assert_eq!(ending, Ending::Exit(0), "{output}");
-    assert!(turns > 5, "{turns} turns beside 100 calls");
+    (output.trim().parse().expect("nanoseconds"), turns)
+}
+
+/// A cell that computes gets its turns beside one that makes calls of six
+/// time slices, one after another, and no fewer beside one that makes the
+/// same work in calls under a slice: those do not add up (spec
+/// `scheduling`, "Other cells on one CPU"). The calls are sized by what one
+/// takes on this machine, alone. With several CPUs each has its own.
+fn a_cell_beside_long_calls_gets_its_turns() {
+    const PROBE: u64 = 2 << 20;
+    const CALLS: u64 = 8;
+    if crate::smp::count() > 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let (ns, _) = fill(&mut host, PROBE, 5, None);
+    let len = (PROBE * 60_000_000 / ns).clamp(256 << 10, 32 << 20) & !0xffff;
+    let (other, watched) = watched_progress(&mut host);
+    let (_, long) = fill(&mut host, len, CALLS, Some(&watched));
+    let (_, short) = fill(&mut host, len / 16, CALLS * 16, Some(&watched));
+    let turns = alloc::format!("{long} turns beside long calls, {short} beside short ones");
+    arch::console::BootConsole
+        .write_bytes(alloc::format!("{turns}: {len} bytes, {ns} ns for 2 MiB\n").as_bytes());
+    // Uncut, one turn for each call.
+    assert!(long > 2 * CALLS, "{turns}");
+    assert!(3 * short >= 2 * long, "{turns}");
     assert!(host.kill(other));
 }
 
