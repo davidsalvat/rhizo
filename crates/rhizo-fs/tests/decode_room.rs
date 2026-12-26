@@ -221,7 +221,7 @@ fn a_kept_volume_is_asked_for() {
         ..Default::default()
     };
     type Change<'a> = &'a dyn Fn(&mut Fs) -> Result<()>;
-    let changes: [(&str, Change<'_>); 6] = [
+    let changes: [(&str, Change<'_>); 7] = [
         ("open", &|fs| fs.open(None, &path, read, 0).map(drop)),
         ("create", &|fs| {
             fs.open(None, b"/work/new", new, 1).map(drop)
@@ -230,6 +230,7 @@ fn a_kept_volume_is_asked_for() {
         ("unlink", &|fs| fs.unlink(None, &path, false)),
         ("rename", &|fs| fs.rename(None, &path, None, b"/work/moved")),
         ("chdir", &|fs| fs.chdir(b"/work")),
+        ("host's write", &|fs| fs.write_file(b"/work/new", b"new")),
     ];
     for ((what, change), fs) in changes.iter().zip(&mut copies) {
         let mut asked = 0;

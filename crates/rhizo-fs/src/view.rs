@@ -177,11 +177,12 @@ impl Volume {
     }
 
     /// Runs `f`, a cell's change of it, with `room` for what it copies of
-    /// what other volumes share (module `copies`); without enough, what it
-    /// needs, and nothing changed.
+    /// what other volumes share (module `copies`), less what its tables take
+    /// of it from then on; without enough, what it needs, and nothing
+    /// changed.
     fn change<R>(
         &self,
-        room: u64,
+        room: &mut u64,
         f: impl FnOnce(&mut Tables) -> Result<R>,
     ) -> core::result::Result<Result<R>, Copies> {
         let mut f = Some(f);
@@ -197,13 +198,16 @@ impl Volume {
         };
         let mut needs = None;
         let tree = self.0.tree.tree(&mut |t| match t.cost() {
-            bytes if bytes > room => {
+            bytes if bytes > *room => {
                 needs = Some(Copies {
                     bytes,
                     ..Copies::default()
                 })
             }
-            bytes => run(t.tables(), room - bytes),
+            bytes => {
+                *room -= if *room == u64::MAX { 0 } else { bytes };
+                run(t.tables(), *room)
+            }
         });
         if !tree {
             self.0.tree.with(&mut |t| run(t, u64::MAX));
@@ -422,7 +426,7 @@ impl ViewFd {
         room: u64,
         f: impl FnOnce(&mut Tables, Fd) -> Result<R>,
     ) -> core::result::Result<Result<R>, Copies> {
-        self.volume.change(room, |t| f(t, self.fd))
+        self.volume.change(&mut { room }, |t| f(t, self.fd))
     }
 }
 
@@ -792,7 +796,8 @@ impl Tables {
             return Err(Error::ReadOnly);
         }
         let limit = &live.volume.0.limit;
-        let done = live.volume.change(self.room, |t| {
+        let mut room = self.room;
+        let done = live.volume.change(&mut room, |t| {
             t.disk_works()?;
             if change {
                 t.admit_change()?;
@@ -802,6 +807,7 @@ impl Tables {
             }
             f(t)
         });
+        self.room = room;
         self.changed(done)
     }
 

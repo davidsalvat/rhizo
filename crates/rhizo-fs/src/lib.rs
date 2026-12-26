@@ -1926,7 +1926,7 @@ impl Tables {
             }
         }
         self.may_change(&changed)?;
-        self.put_file(path, data)
+        self.put_file_in(path, data)
     }
 
     fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
