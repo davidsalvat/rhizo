@@ -707,7 +707,6 @@ pub(super) fn probe_uploads(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
                     let t0 = Instant::now();
                     let id = l.vm.submit(&Request::List)?;
                     while !l.replies.contains_key(&id) {
-                        l.upload(&numbers)?;
                         l.step(Instant::now() + Duration::from_millis(1))?;
                     }
                     lists.push(format!("{:.1}", t0.elapsed().as_secs_f64() * 1e3));
