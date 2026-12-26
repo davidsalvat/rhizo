@@ -163,6 +163,11 @@ impl Host {
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
+        // Nobody waits for a lock of a cell that may never come back: the
+        // descriptors that held one were captured as failed.
+        if live.fs.locks_volumes() {
+            without_locks(&mut live, |fs| fs.lose_locks(None));
+        }
         if on_disk {
             volumes::park(id, &mut live.fs);
         }
@@ -579,7 +584,7 @@ impl Host {
             if aside.is_none() || !may_copy(&parent.cell) {
                 break;
             }
-            let Some(child) = self.child_of(
+            let Some(mut child) = self.child_of(
                 parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
@@ -588,6 +593,11 @@ impl Host {
             ) else {
                 break;
             };
+            if parent.fs.locks_volumes() {
+                // A lock its threads wait for wakes the source only: each
+                // asks for itself.
+                child.cell.threads.wake_io();
+            }
             children.push(child);
         }
         if siblings {
@@ -724,6 +734,12 @@ impl Host {
         if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);
             return false;
+        }
+        // A template never lets a lock go, and none wakes its copies. What
+        // they counted goes with its meter, below.
+        if live.fs.locks_volumes() {
+            live.fs.lose_locks(None);
+            live.cell.threads.wake_io();
         }
         sync_fp(&mut live, true);
         user::release_user(live.cell.root, live.tag);

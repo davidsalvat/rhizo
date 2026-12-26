@@ -437,21 +437,25 @@ fn wake_woken(s: &mut Shared, cpu: usize, now: impl FnOnce() -> u64) {
 /// and giving back a cell carry none of it.
 #[inline(never)]
 fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
+    let wake = |s: &mut Shared, id| {
+        let waited = s.sched.wake(cpu, id, |live| {
+            live.cell.threads.wake_io();
+            live.ready = live.ready.net_change(now);
+            live.io_woken = prof::on();
+        });
+        if !waited {
+            s.nudged.insert(id);
+        }
+    };
     // Lock order: the host's, then the sockets.
     NET.with(|net| {
         // Input sent to a cell wakes it: it is in its standard input first.
         deliver_waiting(s, net);
-        net.drain_woken(|id| {
-            let waited = s.sched.wake(cpu, id, |live| {
-                live.cell.threads.wake_io();
-                live.ready = live.ready.net_change(now);
-                live.io_woken = prof::on();
-            });
-            if !waited {
-                s.nudged.insert(id);
-            }
-        })
+        net.drain_woken(|id| wake(s, id))
     });
+    for id in take_freed() {
+        wake(s, id);
+    }
 }
 
 /// Lets the threads of `live` waiting on descriptors look again if a

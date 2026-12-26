@@ -1461,8 +1461,8 @@ impl Abi {
                 }
                 files::dup3(cx, a[0], a[1], a[2])
             }
-            Some(Sys::Fcntl) => files::fcntl(cx, cell.pid, a[0], a[1], a[2]),
-            Some(Sys::Flock) => locks::flock(cx, a[0], a[1]),
+            Some(Sys::Fcntl) => files::fcntl(cx, (cell.pid, cell.id), a[0], a[1], a[2]),
+            Some(Sys::Flock) => locks::flock(cx, cell.id, a[0], a[1]),
             Some(Sys::Faccessat) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Faccessat2) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Access) => files::faccessat(cx, AT_FDCWD, a[0], a[1]),

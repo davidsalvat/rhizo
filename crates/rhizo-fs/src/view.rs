@@ -42,7 +42,7 @@
 //! socket names cannot be made in one (`EPERM`).
 
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The lock a [`Volume`]'s tree is behind, given by the kernel (a spinlock
 /// across CPUs) or by host tests: `with` runs `f` once on the tree, alone.
@@ -56,6 +56,11 @@ pub trait Lock: Send + Sync {
     fn copy(&self) -> Option<Box<dyn Lock>> {
         None
     }
+
+    /// Cell `cell` waits for a file lock on this tree that may be free now:
+    /// its threads that wait are to make their calls again, those not filed
+    /// as waiting yet too. Called with a cell's files held, not the tree.
+    fn freed(&self, _cell: u32) {}
 }
 
 /// The tree of a view in memory, for its [`Lock`] to hold: tables in place,
@@ -100,12 +105,14 @@ impl Tree {
 /// The tree of a live view, shared by its owner and its receivers: only
 /// the subtree that was shared, behind its own lock.
 #[derive(Clone)]
-pub struct Volume(Arc<Shared>);
+pub struct Volume(pub(crate) Arc<Shared>);
 
-struct Shared {
+pub(crate) struct Shared {
     tree: Box<dyn Lock>,
     /// Bytes the volume may hold (data blocks and names).
     limit: AtomicU64,
+    /// Whether a cell ever asked for a file lock there (module `locks`).
+    pub(crate) locked: AtomicBool,
 }
 
 impl core::fmt::Debug for Volume {
@@ -122,14 +129,37 @@ impl Volume {
         out.expect("a volume's lock runs the closure")
     }
 
-    /// A volume of its own with what this one holds ([`Lock::copy`]), its
-    /// descriptors under the same numbers; what it may grow by is for the
-    /// memory of the cell that holds it to say.
-    fn copy(&self) -> Option<Self> {
-        Some(Volume(Arc::new(Shared {
-            tree: self.0.tree.copy()?,
+    /// [`with`](Self::with) for what may free file locks: then wakes the
+    /// cells that waited for them.
+    pub(crate) fn with_locks<R>(&self, f: impl FnOnce(&mut Tables) -> R) -> R {
+        let (out, mut woken) = self.with(|t| (f(t), t.take_woken()));
+        // A few at a time: nobody needs memory to free a lock.
+        while woken[0] != 0 {
+            for cell in woken.into_iter().take_while(|&c| c != 0) {
+                self.0.tree.freed(cell);
+            }
+            woken = self.with(Tables::take_woken);
+        }
+        out
+    }
+
+    fn of(tree: Box<dyn Lock>) -> Self {
+        Volume(Arc::new(Shared {
+            tree,
             limit: AtomicU64::new(u64::MAX),
-        })))
+            locked: AtomicBool::new(false),
+        }))
+    }
+
+    /// A volume of its own with what this one holds ([`Lock::copy`]), its
+    /// descriptors under the same numbers and no file locks; what it may
+    /// grow by is for the memory of the cell that holds it to say.
+    fn copy(&self) -> Option<Self> {
+        let copy = Self::of(self.0.tree.copy()?);
+        if self.0.locked.load(Ordering::Relaxed) {
+            copy.with(Tables::forget_locks);
+        }
+        Some(copy)
     }
 
     /// Sets the bytes the volume may hold, data blocks and names (what the
@@ -165,10 +195,7 @@ impl Volume {
 
     /// Volume `t` on disk, as [`store::attach`] read it, behind `lock`.
     pub(crate) fn on_disk(t: Tables, lock: impl FnOnce(Tables) -> Box<dyn Lock>) -> Self {
-        Volume(Arc::new(Shared {
-            tree: lock(t),
-            limit: AtomicU64::new(u64::MAX),
-        }))
+        Self::of(lock(t))
     }
 
     /// For a volume on disk, its identity and the commit that holds every
@@ -272,7 +299,7 @@ pub(crate) struct Mount {
     pub(crate) live: Option<Live>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Live {
     pub(crate) volume: Volume,
     pub(crate) write: bool,
@@ -281,6 +308,19 @@ pub(crate) struct Live {
     /// Whether the volume is this cell's alone, no view any more
     /// ([`Fs::keep_own`]): a copy of the cell's files gets its own.
     pub(crate) alone: bool,
+    /// Once the cell asked for a file lock there. A copy has none: the
+    /// locks are not its own.
+    pub(crate) locker: Option<locks::Locker>,
+}
+
+impl Clone for Live {
+    fn clone(&self) -> Self {
+        Self {
+            volume: self.volume.clone(),
+            locker: None,
+            ..*self
+        }
+    }
 }
 
 /// One of a volume's descriptors, held by a description opened through a
@@ -299,6 +339,12 @@ impl ViewFd {
 }
 
 impl ViewFd {
+    /// [`with`](Self::with) for what may free file locks
+    /// ([`Volume::with_locks`]).
+    pub(crate) fn locks<R>(&self, f: impl FnOnce(&mut Tables, Fd) -> R) -> R {
+        self.volume.with_locks(|t| f(t, self.fd))
+    }
+
     /// The mount it is open through.
     pub(crate) fn mount(&self) -> u32 {
         self.mount
@@ -359,8 +405,14 @@ impl Parked {
 }
 
 impl Clone for ViewFd {
+    /// Of a description of its own: a file lock of one is not the other's.
+    /// The offset is in the cell's own tables.
     fn clone(&self) -> Self {
-        let fd = self.with(|t, fd| t.dup(fd, 0, false, false));
+        let fd = self.with(|t, fd| {
+            let &Desc { target, flags, .. } = t.desc(fd)?;
+            let desc = t.new_desc(target, flags & !locks::FLOCK);
+            t.new_fd(desc, 0, false)
+        });
         Self {
             mount: self.mount,
             volume: self.volume.clone(),
@@ -371,7 +423,7 @@ impl Clone for ViewFd {
 
 impl Drop for ViewFd {
     fn drop(&mut self) {
-        let _ = self.with(|t, fd| t.close(fd));
+        let _ = self.locks(|t, fd| t.close(fd));
     }
 }
 
@@ -656,9 +708,15 @@ impl Tables {
         })
     }
 
-    fn live(&self, m: u32) -> &Live {
+    pub(crate) fn live(&self, m: u32) -> &Live {
         let views = self.views().expect("routed to a live view");
         views.mount(m).live.as_ref().expect("a live mount")
+    }
+
+    pub(crate) fn live_mut(&mut self, m: u32) -> &mut Live {
+        let views = self.views.as_mut().expect("routed to a live view");
+        let mount = views.mounts[m as usize].as_mut();
+        mount.and_then(|m| m.live.as_mut()).expect("a live mount")
     }
 
     pub(crate) fn drop_view_slot(&mut self, slot: u32) {
@@ -1273,10 +1331,7 @@ impl Tables {
             entries.clear();
             self.names -= names + inner_names;
         }
-        let volume = Volume(Arc::new(Shared {
-            tree: lock(tree),
-            limit: AtomicU64::new(u64::MAX),
-        }));
+        let volume = Volume::of(lock(tree));
         let m = self.add_mount(Mount {
             at: root,
             live: Some(Live {
@@ -1284,6 +1339,7 @@ impl Tables {
                 write: true,
                 owner: true,
                 alone: false,
+                locker: None,
             }),
         });
         let views = self.views.as_mut().expect("just mounted");
@@ -1306,20 +1362,25 @@ impl Tables {
 
     /// [`Fs::keep_own`] of these tables.
     fn keep_own(&mut self, volume: &Volume) -> Result<Parked> {
-        let views = self.views.as_mut().ok_or(Error::Invalid)?;
-        let mut mounts = views.mounts.iter_mut().enumerate();
-        let (m, live) = mounts
+        let views = self.views().ok_or(Error::Invalid)?;
+        let mut mounts = views.mounts.iter().enumerate();
+        let m = mounts
             .find_map(|(m, x)| {
-                let live = x.as_mut()?.live.as_mut()?;
-                (live.owner && live.volume.same(volume)).then_some((m as u32, live))
+                let live = x.as_ref()?.live.as_ref()?;
+                (live.owner && live.volume.same(volume)).then_some(m as u32)
             })
             .ok_or(Error::Invalid)?;
-        live.volume = volume.copy().ok_or(Error::Invalid)?;
+        let own = volume.copy().ok_or(Error::Invalid)?;
+        self.lose_locks(Some(m)); // against the others, who are gone
+        let live = self.live_mut(m);
+        live.volume = own;
         live.alone = true;
+        let volume = live.volume.clone();
+        let views = self.views.as_mut().expect("just seen");
         let mut old = Vec::new();
         for file in views.open.iter_mut().flatten().filter(|f| f.mount == m) {
             let own = ViewFd {
-                volume: live.volume.clone(),
+                volume: volume.clone(),
                 ..*file
             };
             old.push(Some(core::mem::replace(file, own)));
@@ -1351,6 +1412,7 @@ impl Tables {
                 write,
                 owner: false,
                 alone: false,
+                locker: None,
             }),
         });
         Ok(())
@@ -1483,6 +1545,7 @@ impl Tables {
                 write: write && wrote,
                 owner,
                 alone: false,
+                locker: None,
             }),
         });
         if cwd_here || self.cwd == at {
@@ -1594,11 +1657,19 @@ impl Tables {
         }
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
-        let mut gone = Vec::new();
-        for file in views.open.iter_mut() {
-            if file.as_ref().is_some_and(|f| f.mount == m) {
-                gone.push(file.take());
-            }
+        self.revoke(|_, f| f.mount == m);
+        Ok(())
+    }
+
+    /// Closes the live-view files `lost` says, by slot; what was open through
+    /// them fails with `Io` from now on.
+    pub(crate) fn revoke(&mut self, lost: impl Fn(u32, &ViewFd) -> bool) {
+        let Some(views) = self.views.as_mut() else {
+            return;
+        };
+        for (slot, file) in (0..).zip(&mut views.open) {
+            // Dropped, it closes the volume's descriptor.
+            file.take_if(|f| lost(slot, f));
         }
         if views.cwd.is_some_and(|c| views.open[c as usize].is_none()) {
             views.cwd = None;
@@ -1610,8 +1681,6 @@ impl Tables {
                 desc.target = Target::Revoked;
             }
         }
-        drop(gone); // closes the volume's descriptors
-        Ok(())
     }
 
     /// Empties snapshot view root `root`: what is under it goes, and

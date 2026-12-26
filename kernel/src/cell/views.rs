@@ -45,6 +45,10 @@ impl Lock for Spin {
         let tree = self.0.with(Tree::copy);
         Some(Box::new(Spin(Global::new(tree))))
     }
+
+    fn freed(&self, cell: u32) {
+        lock_freed(cell);
+    }
 }
 
 fn spin(tree: Tables) -> Box<dyn Lock> {
@@ -176,6 +180,16 @@ pub(super) fn private_files(fs: &Fs, may_take: impl Fn(u64) -> bool) -> Option<F
     let (files, sockets) = fs.limits();
     out.set_limits(files, sockets);
     Some(out)
+}
+
+/// Runs `op`, which takes locks of `live` in volumes away with their views,
+/// on its files: its memory no longer counts them.
+pub(super) fn without_locks<R>(live: &mut Live, op: impl FnOnce(&mut Fs) -> R) -> R {
+    let before = live.fs.volume_locks_charged();
+    let done = op(&mut live.fs);
+    let after = live.fs.volume_locks_charged();
+    live.frames.credit(before - after);
+    done
 }
 
 impl Host {
@@ -387,7 +401,15 @@ impl Host {
         last: &mut Option<(Fs, Fs)>,
     ) -> Option<rhizo_fs::Parked> {
         let mut own = |fs: &mut Fs| fs.keep_own(volume, last).ok();
-        if let Some(open) = self.with_live(holder, |l| own(&mut l.fs)) {
+        let live = self.with_live(holder, |l| {
+            let open = without_locks(l, &mut own);
+            // What waits for a file lock there looks for it in its own.
+            (open, l.cell.threads.wake_io())
+        });
+        if let Some((open, woken)) = live {
+            if woken {
+                self.rouse(holder);
+            }
             return open;
         }
         let mut templates = self.templates.iter_mut();
@@ -398,7 +420,8 @@ impl Host {
     /// that wait for the volume's disk end, or are made again.
     fn unmount(&mut self, holder: u32, volume: &Volume) {
         let woken = self.with_live(holder, |l| {
-            l.fs.unmount_live(volume).is_ok() && l.disk_answered()
+            let gone = without_locks(l, |fs| fs.unmount_live(volume)).is_ok();
+            gone && l.cell.threads.wake_io() | l.disk_answered()
         });
         if woken.is_none() {
             volumes::take_answered(holder); // it ended, or is suspended

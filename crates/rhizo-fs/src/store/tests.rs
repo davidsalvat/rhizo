@@ -1484,6 +1484,32 @@ fn files_open_on_a_volume_come_back_with_it() {
     assert_eq!(m.fs.fstat(fd).unwrap().unwrap().ino, ino, "its number");
 }
 
+/// Spec `snapshots`, "Locks across suspend and copies": of what a suspended
+/// cell had open on its volume, only what held a lock fails once it is back.
+#[test]
+fn a_file_locked_on_a_volume_does_not_come_back() {
+    let (mut m, _, [f, gone]) = with_open_files();
+    m.fs.flock(f, Some(true), (1, false)).unwrap();
+    let bytes = encoded(&m.fs.clone()); // as the kernel saves a cell's files
+    m.fs.lose_locks(None);
+    let parked = m.fs.park();
+    let mut other = Fs::new();
+    other.mount_live(b"/w", &m.volume, true).unwrap();
+    let theirs = other.open(None, b"/w/d/f", CREATE, 2).unwrap();
+    other.flock(theirs, Some(true), (2, false)).unwrap();
+
+    m.fs = Fs::decode(&bytes).unwrap();
+    m.fs.attach(0, &m.volume, true).unwrap();
+    m.fs.forget_detached();
+    drop(parked);
+    assert_eq!(rest(&mut m, f), Err(Error::Io));
+    assert_eq!(m.read(gone), b"still");
+    let again = m.open("/v/d/f", CREATE).unwrap();
+    assert_eq!(m.read(again), b"halfrest");
+    let taken = m.fs.flock(again, Some(true), (3, false));
+    assert_eq!(taken, Err(Error::Again));
+}
+
 /// A node is known by the commit that made it too: a number used again is
 /// another file, and the descriptor on the one that went fails.
 #[test]

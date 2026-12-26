@@ -5,7 +5,7 @@
 //
 // With the argument `hold`, it takes a lock of each kind, says so, sleeps and
 // says which it still has, for the test that suspends and forks the cell
-// meanwhile.
+// meanwhile. `count`, `keep`, `stay` and `take` are for cells that share a file.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -84,7 +84,52 @@ static void *interrupter(void *arg) {
     return NULL;
 }
 
+// `/w/n` holds a number, for which cells take a lock of kind `range` or not.
+static const char *number_lock(int fd, int range, int type) {
+    if (range)
+        return set(fd, F_SETLKW, type, SEEK_SET, 0, 0);
+    return result(flock(fd, type == F_UNLCK ? LOCK_UN : LOCK_EX));
+}
+
+static const char *add(int fd) {
+    long n;
+    if (pread(fd, &n, sizeof n, 0) != sizeof n)
+        return result(-1);
+    n++;
+    return result(pwrite(fd, &n, sizeof n, 0) == sizeof n ? 0 : -1);
+}
+
+static int shared(const char *what, int range) {
+    int fd = open("/w/n", O_RDWR);
+    if (!strcmp(what, "count")) {
+        for (int i = 0; i < 1000; i++) {
+            const char *l = number_lock(fd, range, F_WRLCK), *a = add(fd);
+            const char *u = number_lock(fd, range, F_UNLCK);
+            if (strcmp(l, "ok") || strcmp(a, "ok") || strcmp(u, "ok"))
+                return printf("%d: %s %s %s\n", i, l, a, u), 1;
+        }
+        printf("counted\n");
+    } else if (!strcmp(what, "take")) {
+        printf("taken %s", number_lock(fd, range, F_WRLCK));
+        printf(", added %s\n", add(fd));
+    } else { // keep, or stay for the holder that is killed
+        number_lock(fd, range, F_WRLCK);
+        printf("holding\n");
+        fflush(stdout);
+        while (!strcmp(what, "stay"))
+            nap(900);
+        nap(200);
+        printf("added %s", add(fd));
+        fd = open("/w/n", O_RDWR);
+        printf(", taken %s", number_lock(fd, range, F_WRLCK));
+        printf(", added %s\n", add(fd));
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 2)
+        return shared(argv[1], !strcmp(argv[2], "range"));
     int a = open("db", O_RDWR | O_CREAT, 0644), b = open("db", O_RDWR);
     int ro = open("db", O_RDONLY);
     pthread_t t, me = pthread_self();
