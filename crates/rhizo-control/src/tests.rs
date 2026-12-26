@@ -3310,3 +3310,29 @@ fn a_long_floor_is_audited_whole() {
         [200, 200, 1]
     );
 }
+
+/// Only `bytes` with data may wait, from its header to its last byte.
+#[test]
+fn only_bytes_with_data_may_wait() {
+    let waits = |request: &Request| {
+        let mut d = Decoder::new();
+        let frame = request.encode(1);
+        let inside = |&b: &u8| {
+            d.push(b);
+            d.in_bytes()
+        };
+        frame.iter().map(inside).filter(|&w| w).count()
+    };
+    let bytes = |n: usize| Request::Bytes {
+        connection: 1,
+        piece: Piece {
+            taken: 7,
+            end: End::Shut,
+            data: vec![1; n],
+        },
+    };
+    assert_eq!(waits(&bytes(0)), 0);
+    assert_eq!(waits(&bytes(1)), Request::EMPTY_BYTES + 1);
+    assert_eq!(waits(&Request::List), 0);
+    assert_eq!(waits(&Request::Kill(1)), 0);
+}

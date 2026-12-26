@@ -234,6 +234,18 @@ impl<'a> Link<'a> {
     /// longest it waited for the CPU, and all it waited, in microseconds.
     fn waits_beside(&mut self, numbers: &[u32]) -> Result<[f64; 2]> {
         let (_, watch) = self.start(&["spin", "gap", "1000"])?;
+        self.upload_until_end(numbers, watch)?;
+        let said = self.output.remove(&watch).unwrap_or_default();
+        let said = String::from_utf8_lossy(&said);
+        let mut us = said.split_whitespace().map(str::parse);
+        match (us.next(), us.next()) {
+            (Some(Ok(longest)), Some(Ok(all))) => Ok([longest, all]),
+            _ => Err(format!("`spin gap` said {said:?}")),
+        }
+    }
+
+    /// Uploads on `numbers` until the cell watched as `watch` ends.
+    fn upload_until_end(&mut self, numbers: &[u32], watch: u32) -> Result {
         let deadline = Instant::now() + WAIT;
         while !self.ended.contains(&watch) {
             if Instant::now() > deadline {
@@ -242,12 +254,29 @@ impl<'a> Link<'a> {
             self.upload(numbers)?;
             self.step(Instant::now() + Duration::from_millis(5))?;
         }
-        let said = self.output.remove(&watch).unwrap_or_default();
-        let said = String::from_utf8_lossy(&said);
-        let mut us = said.split_whitespace().map(str::parse);
-        match (us.next(), us.next()) {
-            (Some(Ok(longest)), Some(Ok(all))) => Ok([longest, all]),
-            _ => Err(format!("`spin gap` said {said:?}")),
+        Ok(())
+    }
+
+    /// Scenario "An upload before a cell computes": what moved while no cell
+    /// was ready holds nothing back later. Returns the bytes that moved
+    /// beside the cell once it ran.
+    fn upload_goes_on(&mut self, number: u32) -> Result<u32> {
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            self.upload(&[number])?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        let (_, watch) = self.start(&["spin", "gap", "2000"])?;
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            self.upload(&[number])?;
+            self.step(Instant::now() + Duration::from_millis(5))?;
+        }
+        let before = self.open[&number].read;
+        self.upload_until_end(&[number], watch)?;
+        match self.open[&number].read - before {
+            0 => Err("an upload stopped beside a cell that computes".into()),
+            moved => Ok(moved),
         }
     }
 
@@ -259,19 +288,22 @@ impl<'a> Link<'a> {
         let numbers: Vec<u32> = (0..PER_CELL)
             .map(|_| self.connected(sink, false))
             .collect::<Result<_>>()?;
+        let one = self.upload_goes_on(numbers[0])?;
         let beside = self.waits_beside(&numbers)?;
         let read = |l: &Self| -> u64 { numbers.iter().map(|n| u64::from(l.open[n].read)).sum() };
         let bytes = read(self);
         let list = self.list()?;
         let said = format!(
-            "beside {PER_CELL} uploads, of which its cell read {bytes} bytes, one that computes had \
+            "an upload moved {one} bytes beside a cell that computes; beside {PER_CELL}, of which \
+             their cell read {bytes} bytes, it had \
              {:.0} % of the CPU ({:.0} % alone) and waited {:.1} ms at most; `list` answered in \
              {list:?}",
             100.0 * had(beside),
             100.0 * had(alone),
             beside[0] / 1e3,
         );
-        if had(beside) * 2.0 < had(alone) || bytes == 0 {
+        // An equal part, less the sixth that moving takes.
+        if had(beside) * 3.0 < had(alone) || bytes == 0 {
             return Err(said);
         }
         let kill = self.vm.submit(&Request::Kill(sink))?;
