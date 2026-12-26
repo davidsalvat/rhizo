@@ -685,9 +685,42 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
 | `volume.remove_open_insns` | A removal on a volume with 1,000 files open |
 
-`volume.write_mib_s` with more than 64 MiB of cache needs a VM larger than
-the 256 MiB of these benchmarks, where volumes may take a quarter: it is
-measured in the VM of the 1 GiB dataset (task 5.4).
+### The dataset of 1 GiB (task 5.4)
+
+A workload of its own, `bench=dataset`, in a VM of 512 MiB, where volumes
+may take 128 MiB. The figures above stay in their VM, and no counted figure
+moves.
+
+1. A cell writes 1 GiB into a volume of the default files and cache (8 MiB),
+   each block with words that say where it is, calls `fsync` and ends.
+2. A cell with the volume read-only opens the file, reads its first block,
+   closes it and sleeps: the template. A second template is the same program
+   without a volume.
+3. 100 copies of each, all alive, one of each kind in turn. Copy `i` reads
+   the `i`th hundredth of the file, checks every word and sleeps, so that
+   together they read all of it once. Those without a volume only sleep.
+
+| Metric | What |
+|---|---|
+| `volume.dataset_copy_bytes` | Memory a copy takes more than one without the volume: frames taken with its 100 asleep after reading, less those of the other 100, by 100 |
+| `volume.dataset_copy_us` | The time of a copy with the volume, median of 100 |
+| `volume.dataset_plain_copy_us` | The same without it, in the same boot |
+| `volume.dataset_read_mib_s` | The 100 copies' reading, all together |
+| `volume.write_cached_mib_s` | 256 MiB written in order with an `fsync` at the end, 96 MiB of cache; beside it, the same volume shape with 8 MiB |
+
+- **What must hold** is checked in the run, not only reported: what is set
+  aside for volumes is the same before the first copy and after the last
+  read, and `volume.dataset_copy_bytes` stays under 4 KiB, one block of the
+  10 MiB that a copy read. A copy that kept its own data would show.
+- **One hundredth each, not all**: 100 readings of 1 GiB measure the disk
+  100 times over and say nothing more of memory, as the cache holds 8 MiB
+  of 1 GiB either way.
+- **The host** needs 2 GiB free for the disk, whose blocks are written this
+  time: without them the workload is skipped, with the reason.
+- **Where**: with the timed benchmarks, on both architectures. The memory
+  figure does not depend on the machine and can have a key in the baseline;
+  the times get theirs with the others (task 5.2). How long the workload
+  takes with KVM is not known; if it is over 60 s a boot, it runs weekly.
 
 ## D11. Hostile inputs
 
