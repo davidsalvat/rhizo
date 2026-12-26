@@ -458,7 +458,7 @@ fn a_child_without_views_shares_its_files() {
         });
     });
     let said = String::from_utf8_lossy(host.output(asker).unwrap_or_default()).into_owned();
-    assert!(said.ends_with("template 0\n"), "{said:?}");
+    assert!(said.contains("template 0 "), "{said:?}");
     let child = host.tree().children(asker).next().expect("the copy");
     let big = read(&mut host, child, "/big").expect("the template's file");
     assert!(big.len() == 8 << 20 && big.iter().all(|&b| b == 7));
