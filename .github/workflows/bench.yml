@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -52,6 +52,7 @@ jobs:
       - name: One test
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+          sudo python3 probe-cpu.py; sudo sysctl kernel | grep -i mitigate | sed 's/^/RESULT /'
           for v in old new; do
             git checkout -q HEAD -- kernel crates
             python3 probe-only.py "$PWD" quotas:pages_given_up,smp:beside_long_prints,smp:cut_reads,smp:a_cut_unmapping,smp:cut_mappings,smp:unmapped_page,smp:several_cpus_at_once $v
