@@ -14,6 +14,7 @@ const READ: u64 = 63;
 const WRITE: u64 = 64;
 const READV: u64 = 65;
 const CLOSE: u64 = 57;
+const CLOSE_RANGE: u64 = 436;
 const FCNTL: u64 = 25;
 const NEWFSTATAT: u64 = 79;
 const PSELECT6: u64 = 72;
@@ -915,20 +916,37 @@ const CASES: [(bool, bool); 4] = [(false, false), (false, true), (true, false), 
 #[derive(Debug, Clone, Copy)]
 enum Swap {
     CloseAndOpen,
+    CloseRangeAndOpen,
     Dup3,
 }
+
+const SWAPS: [Swap; 3] = [Swap::CloseAndOpen, Swap::CloseRangeAndOpen, Swap::Dup3];
 
 impl Two {
     /// The number `fd` names an end of another socket pair from now on;
     /// returns the pair's other end.
     fn swap(&mut self, fd: u64, how: Swap) -> u64 {
-        if let Swap::CloseAndOpen = how {
-            assert_eq!(self.w.call(CLOSE, &[fd]).0, 0);
+        match how {
+            Swap::CloseAndOpen => assert_eq!(self.w.call(CLOSE, &[fd]).0, 0),
+            Swap::CloseRangeAndOpen => {
+                // Refused, or only marking it, it leaves the waiting call be.
+                assert_eq!(self.w.call(CLOSE_RANGE, &[fd, fd, 8]).0, -22);
+                assert_eq!(self.w.call(CLOSE_RANGE, &[fd, fd, 4]).0, 0);
+                // Nor does a table of its own for one of several threads.
+                assert_eq!(self.w.call(CLOSE_RANGE, &[fd, fd, 2]).0, -22);
+                let ends = |t: &Self| t.w.cell.threads.iter().any(|t| t.wait == Wait::Closed);
+                assert!(!ends(self));
+                assert_eq!(self.w.call(CLOSE_RANGE, &[fd, fd, 0]).0, 0);
+                assert!(ends(self));
+            }
+            Swap::Dup3 => {}
         }
         assert_eq!(self.w.call(SOCKETPAIR, &[1, 1, 0, OUT]).0, 0);
         let (a, b) = self.w.fds_at(OUT);
         match how {
-            Swap::CloseAndOpen => assert_eq!(a, fd, "the lowest number free"),
+            Swap::CloseAndOpen | Swap::CloseRangeAndOpen => {
+                assert_eq!(a, fd, "the lowest number free")
+            }
             Swap::Dup3 => assert_eq!(self.w.call(DUP3, &[a, fd, 0]).0, fd as i64),
         }
         b
@@ -939,7 +957,7 @@ impl Two {
 /// another file: the call never takes that file's bytes.
 #[test]
 fn a_waiting_read_never_takes_another_files_bytes() {
-    for how in [Swap::CloseAndOpen, Swap::Dup3] {
+    for how in SWAPS {
         for (woken, stream) in CASES {
             let mut t = Two::new();
             let (fd, _) = match stream {
@@ -959,7 +977,7 @@ fn a_waiting_read_never_takes_another_files_bytes() {
 /// The same for a write: not a byte of it reaches the other file.
 #[test]
 fn a_waiting_write_never_reaches_another_file() {
-    for how in [Swap::CloseAndOpen, Swap::Dup3] {
+    for how in SWAPS {
         for (woken, stream) in CASES {
             let mut t = Two::new();
             let (fd, _) = match stream {

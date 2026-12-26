@@ -134,6 +134,7 @@ enum Sys {
     Openat,
     Open,
     Close,
+    CloseRange,
     Read,
     Pread,
     Pwrite,
@@ -300,6 +301,7 @@ impl Arch {
             (Arch::Aarch64, 23) | (Arch::X86_64, 32) => Dup,
             (Arch::X86_64, 33) => Dup2,
             (Arch::Aarch64, 24) | (Arch::X86_64, 292) => Dup3,
+            (Arch::Aarch64, 436) | (Arch::X86_64, 436) => CloseRange,
             (Arch::Aarch64, 25) | (Arch::X86_64, 72) => Fcntl,
             (Arch::Aarch64, 48) | (Arch::X86_64, 269) => Faccessat,
             (Arch::Aarch64, 439) | (Arch::X86_64, 439) => Faccessat2,
@@ -424,12 +426,12 @@ impl Arch {
 
 impl Sys {
     /// Whether this call, which can wait and is made again then, takes
-    /// descriptor `fd` among its arguments `a`. `poll` and `select` are not
+    /// a descriptor that is `gone` among its arguments `a`. `poll` and `select` are not
     /// here: they move no bytes and take no event, and their answer is true
     /// of the file the number names when they give it.
-    fn uses(self, a: [u64; 6], fd: u32) -> bool {
+    fn uses(self, a: [u64; 6], gone: impl Fn(u32) -> bool) -> bool {
         use Sys::*;
-        let named = |i: usize| a[i] as u32 == fd;
+        let named = |i: usize| gone(a[i] as u32);
         match self {
             Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
             | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64
@@ -1134,6 +1136,7 @@ impl Abi {
                 sys @ (Sys::Openat
                 | Sys::Open
                 | Sys::Close
+                | Sys::CloseRange
                 | Sys::Lseek
                 | Sys::Getdents64
                 | Sys::Mkdirat
@@ -1403,6 +1406,23 @@ impl Abi {
             Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
             Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
+            Some(Sys::CloseRange) => {
+                let (first, last) = (a[0] as u32, a[1] as u32);
+                let alone = cell.threads.len() == 1;
+                match files::close_range_flags(first, last, a[2] as u32, alone) {
+                    None => -EINVAL,
+                    Some(true) => {
+                        cx.fs.mark_cloexec(first, last);
+                        0
+                    }
+                    Some(false) => {
+                        if !alone {
+                            self.end_calls_on(cell, cx, first, last);
+                        }
+                        files::close_range(cx, first, last)
+                    }
+                }
+            }
             Some(Sys::Dup2) => match cx.fs.kind(a[0] as u32) {
                 Ok(_) if a[0] as u32 == a[1] as u32 => (a[1] as u32).into(),
                 Ok(_) => {
@@ -1514,11 +1534,12 @@ impl Abi {
         fd: u64,
     ) {
         if cell.threads.len() > 1 {
-            self.end_calls_on(cell, cx, fd as u32);
+            self.end_calls_on(cell, cx, fd as u32, fd as u32);
         }
     }
 
-    /// [`replaced`](Self::replaced) in a cell with other threads. One that
+    /// [`replaced`](Self::replaced) in a cell with other threads, for the
+    /// descriptors open from `first` to `last`. One that
     /// was woken may run on another CPU already, its registers there: each
     /// is told, and ends its call itself ([`end_closed`](Self::end_closed)).
     /// One waiting for the commit of the bytes it moved sleeps on: its call
@@ -1530,15 +1551,14 @@ impl Abi {
         &self,
         cell: &mut Cell,
         cx: &mut Context<'_, F, M, T, A, S>,
-        fd: u32,
+        first: u32,
+        last: u32,
     ) {
-        if cx.fs.kind(fd).is_err() {
-            return;
-        }
+        let gone = |fd| (first..=last).contains(&fd) && cx.fs.kind(fd).is_ok();
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
             let (nr, a) = self.arch.call_in(&t.regs);
-            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
+            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, gone)) {
                 continue;
             }
             match &mut t.wait {

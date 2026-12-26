@@ -1099,11 +1099,31 @@ impl Tables {
     pub fn close(&mut self, fd: Fd) -> Result<()> {
         let d = self.description(fd)?;
         self.may_close(fd, d)?;
-        *index::get_mut(&mut self.fds, fd as usize).ok_or(Error::BadFd)? = None;
+        self.forget_interests(|listed| listed == fd);
+        self.drop_fd(fd, d);
+        Ok(())
+    }
+
+    /// `close_range`: closes the descriptors open from `first` to `last`,
+    /// all of them or, without memory for what that copies, none.
+    pub fn close_range(&mut self, first: Fd, last: Fd) -> Result<()> {
+        let gone = |fd: Fd| (first..=last).contains(&fd);
+        self.may_close_all(gone)?;
+        self.forget_interests(gone);
+        for fd in first..last.saturating_add(1).min(self.fds.len() as Fd) {
+            if let Ok(d) = self.description(fd) {
+                self.drop_fd(fd, d);
+            }
+        }
+        Ok(())
+    }
+
+    /// Descriptor `fd`, of description `d` and in no `epoll` list, is no more.
+    fn drop_fd(&mut self, fd: Fd, d: u32) {
+        self.fds[fd as usize] = None;
         if let Some(opened) = &mut self.opened {
             opened.free_fds.push(fd);
         }
-        self.forget_interest(fd);
         let desc = self.descs[d as usize]
             .as_mut()
             .expect("descriptions in use");
@@ -1120,7 +1140,6 @@ impl Tables {
                 }
             }
         }
-        Ok(())
     }
 
     /// `dup` (`F_DUPFD` from `min`) and `dup2`/`dup3` (`exact`).
@@ -1175,6 +1194,15 @@ impl Tables {
             slot.1 = v;
         }
         Ok(slot.1)
+    }
+
+    /// `close_range` with `CLOSE_RANGE_CLOEXEC`: marks the descriptors open
+    /// from `first` to `last` close-on-exec.
+    pub fn mark_cloexec(&mut self, first: Fd, last: Fd) {
+        let all = self.fds.iter_mut().take((last as usize).saturating_add(1));
+        for slot in all.skip(first as usize).flatten() {
+            slot.1 = true;
+        }
     }
 
     fn file_of(&self, fd: Fd) -> Result<(Ino, &File, &Desc)> {
