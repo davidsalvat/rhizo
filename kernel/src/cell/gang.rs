@@ -597,7 +597,7 @@ fn run_gang(
         };
     }
     // Every CPU's time in the cell counts (design D2 of `add-cell-quotas`).
-    let (used, _) = slice(cpu);
+    let used = count_slice(cpu);
     gang.locked(shared, ptr, |cell| cell.charge_cpu(gang, cpu, used));
     leave_gang(shared, cpu, ptr);
 }

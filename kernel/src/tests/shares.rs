@@ -166,6 +166,8 @@ pub(super) fn root_weights_share_a_cpu() {
 /// its pause, before its turn, is charged each slice from its own start
 /// (design D23), and the others still get their turns.
 fn a_cell_run_to_its_pause_is_charged_once() {
+    // Before the spawns: its first slice counts up to `GAP_NS` before it.
+    let t0 = now_ns();
     let mut host = Host::new();
     let mut root = |args: &[&[u8]]| {
         let id = spawn(&mut host, "spin", args);
@@ -179,7 +181,6 @@ fn a_cell_run_to_its_pause_is_charged_once() {
     };
     let (held, other) = (root(&[b"ms", b"60"]), root(&[]));
     let charged = |host: &mut Host, id| host.charged_ns(id).expect("shared by weight");
-    let t0 = now_ns();
     host.run_to_pause(held, b"spinning", Pause::Waits)
         .expect("asleep after 60 ms");
     let elapsed = now_ns() - t0;

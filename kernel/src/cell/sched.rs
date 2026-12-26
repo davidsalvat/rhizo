@@ -55,30 +55,20 @@ pub(super) struct Shared {
 /// serves every host.
 pub(super) static CLAIM: AtomicU32 = AtomicU32::new(0);
 
-/// When each CPU took the cell it runs ([`started`]): the start of its
-/// slice, charged to the cell while cells share by weight and against its
-/// CPU quota, and past which the cell's long calls give up the CPU (design
-/// D1 of `bound-long-calls`). Only CPU `n` writes and reads entry `n` (those
-/// that run a gang each have their own), so relaxed accesses are enough.
+/// When each CPU took the cell it runs: the start of its slice, charged to
+/// the cell while cells share by weight and against its CPU quota, and past
+/// which the cell's long calls give up the CPU (design D1 of
+/// `bound-long-calls`). Only CPU `n` writes and reads entry `n` (those that
+/// run a gang each have their own), so relaxed accesses are enough.
 pub(super) static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// When the count of each CPU's last slice ended, until its next take; 0:
-/// not counted. Accessed as [`TAKEN`].
-static ENDED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// When each CPU's last slice ended: the next counts from there, so that
+/// putting a cell back and taking one count too (change
+/// `charge-slices-whole`). [`NOT_COUNTED`] after a slice nothing counted, or
+/// with no cell to run since. Accessed as [`TAKEN`].
+static ENDED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NOT_COUNTED) }; MAX_CPUS];
 
-/// `cpu` takes a cell at `now`: its slice starts where the last one counted
-/// there ended, so that putting a cell back and taking one count too (change
-/// `charge-slices-whole`).
-#[inline(always)]
-pub(super) fn started(cpu: usize, now: u64) -> u64 {
-    match ENDED[cpu].load(Ordering::Relaxed) {
-        0 => now,
-        ended => {
-            ENDED[cpu].store(0, Ordering::Relaxed);
-            rhizo_sched::slice_start(ended, now)
-        }
-    }
-}
+const NOT_COUNTED: u64 = u64::MAX;
 
 /// Whether a host operation waits for cell `id`.
 pub(super) fn claimed(id: u32) -> bool {
@@ -183,7 +173,6 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             return Take::Stop;
         }
         let now = now_ns();
-        let start = started(cpu, now);
         wake_woken(s, cpu, || now);
         if prof::on() {
             // When each due cell joins a queue, for its latency.
@@ -205,7 +194,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
-            TAKEN[cpu].store(start, Ordering::Relaxed);
+            TAKEN[cpu].store(now, Ordering::Relaxed);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now);
@@ -214,7 +203,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         }
         if !oldest && let Some(gang) = join(s, cpu, now) {
             s.on_cpu[cpu] = gang.1;
-            TAKEN[cpu].store(start, Ordering::Relaxed); // the last CPU to leave gives the cell back
+            TAKEN[cpu].store(now, Ordering::Relaxed); // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu, now);
@@ -443,6 +432,9 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                     file(s, Some(cpu), live);
                 }
             } else {
+                if s.sched.shares().is_none() {
+                    unshared(cpu);
+                }
                 s.sched.requeue_charged(cpu, live, || slice(cpu));
             }
         }
@@ -485,23 +477,56 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
     wake | if over { others & 1 } else { 0 }
 }
 
-/// The length and end of the slice `cpu` ran, ending now, or when this was
-/// first asked: a quota and the shares count the same.
-pub(super) fn slice(cpu: usize) -> (u64, u64) {
-    let mut end = ENDED[cpu].load(Ordering::Relaxed);
-    if end == 0 {
-        end = now_ns();
-        ENDED[cpu].store(end, Ordering::Relaxed);
-    }
+/// The length and end of the slice `cpu` ran, ending now, from the end of
+/// the one before it. Asked once ([`count_slice`] for a quota).
+#[inline(always)]
+fn slice(cpu: usize) -> (u64, u64) {
     let taken = TAKEN[cpu].load(Ordering::Relaxed);
-    (end.saturating_sub(taken), end)
+    let ended = ENDED[cpu].load(Ordering::Relaxed);
+    if taken.wrapping_sub(ended) > GAP_NS {
+        return slice_apart(cpu, taken, ended);
+    }
+    let end = now_ns();
+    ENDED[cpu].store(end, Ordering::Relaxed);
+    (end.saturating_sub(ended), end)
+}
+
+/// [`slice`] when the last one did not end just before: long before, or not
+/// counted; or when a quota counted this one, up to the same end.
+#[cold]
+#[inline(never)]
+fn slice_apart(cpu: usize, taken: u64, ended: u64) -> (u64, u64) {
+    if ended > taken && ended != NOT_COUNTED {
+        return (ended - taken, ended);
+    }
+    let end = now_ns();
+    ENDED[cpu].store(end, Ordering::Relaxed);
+    (end.saturating_sub(slice_start(ended, taken)), end)
+}
+
+/// The length of the slice `cpu` ran, for a quota: the shares, asking after
+/// it, count the same.
+pub(super) fn count_slice(cpu: usize) -> u64 {
+    let (ns, end) = slice(cpu);
+    TAKEN[cpu].store(end - ns, Ordering::Relaxed);
+    ns
+}
+
+/// The slice `cpu` ran is over and no share counts it: the next starts when
+/// its cell is taken, unless a quota counted this one.
+#[inline(always)]
+fn unshared(cpu: usize) {
+    if ENDED[cpu].load(Ordering::Relaxed) <= TAKEN[cpu].load(Ordering::Relaxed) {
+        ENDED[cpu].store(NOT_COUNTED, Ordering::Relaxed);
+    }
 }
 
 /// [`charge`], only while cells share by weight.
 #[inline(always)]
 pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
-    if s.sched.shares().is_some() {
-        charge(s, cpu, id);
+    match s.sched.shares() {
+        Some(_) => charge(s, cpu, id),
+        None => unshared(cpu),
     }
 }
 
