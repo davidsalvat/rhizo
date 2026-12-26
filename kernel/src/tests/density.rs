@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_late_worker_keeps_its_schedule, 22),
     ktest_case!(a_wait_on_descriptors_keeps_no_time),
     ktest_case!(a_suspended_wait_on_descriptors_keeps_its_time_left, 40),
+    ktest_case!(a_forked_wait_on_descriptors_keeps_its_deadline, 40),
     ktest_case!(a_template_travels_as_bytes),
     ktest_case!(only_waiting_cells_are_parked),
     ktest_case!(a_parked_cell_wakes_on_its_deadline),
@@ -370,6 +371,32 @@ fn a_suspended_wait_on_descriptors_keeps_its_time_left() {
     let took = crate::cell::now_ns() - t0;
     assert_eq!(ended(&host, id), (Ending::Exit(0), "timed out\n".into()));
     assert!(took < BEFORE_NS, "timed out {took} ns after the resume");
+}
+
+/// A cell forked 1.5 s into a 2 s wait in `epoll_pwait`: its copy's call,
+/// made again, times out when the source's does, not 2 s after the fork.
+fn a_forked_wait_on_descriptors_keeps_its_deadline() {
+    const WAIT_NS: u64 = 2_000_000_000;
+    const BEFORE_NS: u64 = 1_500_000_000;
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"2000", b"epoll"]);
+    while !(host.output(id) == Some(b"ready\n") && host.waits(id)) {
+        host.step();
+    }
+    let waited = crate::cell::now_ns();
+    while crate::cell::now_ns() - waited < BEFORE_NS {
+        crate::cell::timed_wait(BEFORE_NS / 10);
+    }
+    let copy = host.fork(id, 1).expect("forked")[0];
+    host.run(|h| h.finished(copy).is_some());
+    let took = crate::cell::now_ns() - waited;
+    assert_eq!(ended(&host, copy), (Ending::Exit(0), "timed out\n".into()));
+    assert!(took < WAIT_NS + BEFORE_NS / 2, "timed out after {took} ns");
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(
+        ended(&host, id),
+        (Ending::Exit(0), "ready\ntimed out\n".into())
+    );
 }
 
 /// A template saved as bytes and loaded back (design D3 of
