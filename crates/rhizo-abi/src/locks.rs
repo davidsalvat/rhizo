@@ -79,8 +79,11 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     arg: u64,
 ) -> i64 {
     let mut lock = [0u8; 32];
-    if let Err(e) = cx.fs.status_flags(fd) {
-        return files::err(e);
+    // No lock through an `O_PATH` descriptor, whatever is at `arg`.
+    match cx.fs.status_flags(fd) {
+        Ok(flags) if flags & rhizo_fs::O_PATH_FLAG == 0 => {}
+        Ok(_) => return files::err(Error::BadFd),
+        Err(e) => return files::err(e),
     }
     if cx.read(arg, &mut lock).is_err() {
         return -EFAULT;
