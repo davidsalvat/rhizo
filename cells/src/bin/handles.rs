@@ -37,6 +37,8 @@
 //!   channel to `tool`; then reads its own channel's message and prints
 //!   `inner M`;
 //! - `sockets N`: opens `N` sockets, prints `open` and waits;
+//! - `queued`: queues three messages on a channel to itself, prints `ready`,
+//!   waits, then prints `inner M` of each and `inner eof`;
 //! - `tool`: accepts a channel, answers one message `M` with `re:M`,
 //!   accepts a second, answers one on it, then one more on the first, and
 //!   prints `served`;
@@ -483,6 +485,20 @@ fn agent() {
         show(new as usize, b"new ", &mut buf);
     }
     show(inner, b"inner ", &mut buf);
+}
+
+/// Its own channel, three messages on it, read after a line.
+fn queued() {
+    let me = connect(b"self");
+    check(me >= 0, "connect itself");
+    let inner = accept();
+    for m in [&b"one"[..], b"two", b"three"] {
+        check(write(me as usize, m) == m.len() as isize, "queue");
+    }
+    print(b"ready\n");
+    wait();
+    syscall(nr::CLOSE, [me as usize, 0, 0, 0, 0, 0]);
+    while show(inner, b"inner ", &mut [0u8; 64]) != 0 {}
 }
 
 fn tool() {
@@ -975,6 +991,7 @@ fn run(at: usize) -> i32 {
         ),
         Some(b"fills") => fills(label, number(arg(at + 2).unwrap_or(b"")) as usize),
         Some(b"agent") => agent(),
+        Some(b"queued") => queued(),
         Some(b"tool") => tool(),
         Some(b"sockets") => {
             for _ in 0..number(label) {
