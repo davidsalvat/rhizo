@@ -65,6 +65,14 @@ fn told(e: TreeError, at: u32) {
 #[cfg(feature = "ktest")]
 static MOST_FREE: AtomicU64 = AtomicU64::new(0);
 
+/// The CPU time counted for cell `id` ([`Host::each_count`]).
+struct Count {
+    id: u32,
+    ns: u64,
+    /// Whether this pass found its count.
+    found: bool,
+}
+
 impl Host {
     /// Runs `f`, which takes the identifiers of what cell `by` asked for, and
     /// counts those it took, whether it then failed or not: what fails
@@ -1320,11 +1328,11 @@ impl Host {
         // (design D9 of `park-idle-cells`): the tree keeps its contents
         // until the move is made.
         let used = self.usage(to);
-        let counts = self.counts(id)?;
-        let usage = |c| match counts.binary_search_by_key(&c, |c| c.0) {
+        let mut counts = self.counts(id)?;
+        let usage = |c| match counts.binary_search_by_key(&c, |c| c.id) {
             _ if c == to => used,
             Ok(at) => Limits {
-                cpu_ns: counts[at].1,
+                cpu_ns: counts[at].ns,
                 ..Limits::ZERO
             },
             Err(_) => Limits::ZERO,
@@ -1404,9 +1412,9 @@ impl Host {
         if !sub.is_empty() {
             // Before the quotas, which fall by as much: a cell that runs
             // meanwhile is never over its own.
-            for &(cell, ns) in &counts {
-                self.count(cell, ns);
-            }
+            self.each_count(&mut counts, |counted, paid| {
+                *counted = counted.saturating_sub(*paid);
+            });
         }
         self.reshare(ready);
         self.handles_moved(id);
@@ -1430,38 +1438,54 @@ impl Host {
 
     /// The cells of `id`'s subtree that used CPU time, in order, with how
     /// much (design D7 of `spend-module-cpu-time`).
-    fn counts(&mut self, id: u32) -> Result<Vec<(u32, u64)>, TreeError> {
+    fn counts(&mut self, id: u32) -> Result<Vec<Count>, TreeError> {
+        let sub = self.tree.get().subtree(id)?;
         let mut counts = Vec::new();
-        for cell in self.tree.get().subtree(id)? {
-            let ns = self.count(cell, 0);
-            if ns != 0 {
-                counts.try_reserve(1).map_err(|_| TreeError::NoMemory)?;
-                counts.push((cell, ns));
-            }
-        }
-        counts.sort_unstable();
+        (counts.try_reserve_exact(sub.len())).map_err(|_| TreeError::NoMemory)?;
+        counts.extend(sub.iter().map(|&id| Count {
+            id,
+            ns: 0,
+            found: false,
+        }));
+        counts.sort_unstable_by_key(|c| c.id);
+        self.each_count(&mut counts, |counted, ns| *ns = *counted);
+        counts.retain(|c| c.ns != 0);
         Ok(counts)
     }
 
-    /// Takes `paid` off the CPU time counted for cell `id`, wherever its
-    /// count is until its end is applied to the tree, and returns the rest.
-    fn count(&mut self, id: u32, paid: u64) -> u64 {
-        let less = |ns: &mut u64| {
-            *ns = ns.saturating_sub(paid);
-            *ns
+    /// Calls `f` with the CPU time counted for each cell of `cells`, wherever
+    /// its count is until its end is applied to the tree, and with its `ns`.
+    /// One pass over those suspended, the templates and the ends, however
+    /// many `cells` are.
+    fn each_count(&mut self, cells: &mut [Count], f: impl Fn(&mut u64, &mut u64)) {
+        cells.iter_mut().for_each(|c| c.found = false);
+        let visit = |cells: &mut [Count], id: u32, counted: &mut u64| {
+            if let Ok(at) = cells.binary_search_by_key(&id, |c| c.id) {
+                f(counted, &mut cells[at].ns);
+                cells[at].found = true;
+            }
         };
-        if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
-            return less(&mut s.cpu_ns);
+        for s in &mut self.suspended {
+            visit(cells, s.id, &mut s.cpu_ns);
         }
-        if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
-            return less(&mut cell.cpu_ns);
+        for (cell, ..) in &mut self.templates {
+            visit(cells, cell.id, &mut cell.cpu_ns);
         }
-        if let Some(ns) = self.with_live(id, |live| less(&mut live.cell.cpu_ns)) {
-            return ns;
+        for c in cells.iter_mut().filter(|c| !c.found) {
+            let live = self.with_live(c.id, |live| f(&mut live.cell.cpu_ns, &mut c.ns));
+            c.found = live.is_some();
         }
-        self.gather(); // it may have ended on another CPU
-        let end = self.ends.iter_mut().find(|e| e.id == id);
-        end.map_or(0, |e| less(&mut e.cpu_ns))
+        if cells.iter().all(|c| c.found) {
+            return;
+        }
+        self.gather(); // the rest ended, maybe on another CPU
+        for e in &mut self.ends {
+            if let Ok(at) = cells.binary_search_by_key(&e.id, |c| c.id)
+                && !cells[at].found
+            {
+                f(&mut e.cpu_ns, &mut cells[at].ns);
+            }
+        }
     }
 
     /// The limits of `at` and its ancestors that a cell below them no

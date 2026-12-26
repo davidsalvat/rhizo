@@ -488,11 +488,14 @@ impl Host {
             let Some(f) = s.sched.shares() else {
                 return;
             };
-            for (id, domain, root, share, capped, cap) in shares {
-                if let Some(weight) = root {
-                    f.set_domain(domain, weight);
+            for (id, domain, root, share, capped, _) in &mut shares {
+                if let Some(weight) = *root {
+                    f.set_domain(*domain, weight);
                 }
-                f.set_cell(id, domain, share, capped);
+                f.set_cell(*id, *domain, *share, core::mem::take(capped));
+            }
+            // After the cells: those that left a stop note the end it had.
+            for (id, .., cap) in shares {
                 f.set_cap(id, cap, now);
             }
             // Last, so that the domains made ready for new cells stay.

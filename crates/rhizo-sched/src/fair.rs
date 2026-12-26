@@ -416,6 +416,13 @@ impl Cap {
     }
 }
 
+/// Notes in `sooner` that a stop until `until` ends sooner, once.
+fn ends_sooner(sooner: &mut Vec<u64>, until: u64) {
+    if !sooner.contains(&until) {
+        sooner.push(until);
+    }
+}
+
 /// One CPU's queue as the scheduler shares it by weight, and the virtual
 /// time of the CPU: how far a domain that always had work on it would
 /// have gone.
@@ -644,7 +651,10 @@ pub struct Fair {
     /// The lanes of domains to come ([`Fair::room`]).
     spare: Vec<Vec<Lane>>,
     spent: Vec<u32>,
-    /// Old ends of stops that end sooner ([`Share::sooner`]).
+    /// Old ends of stops that end sooner ([`Share::sooner`]), each once
+    /// ([`ends_sooner`]). At most one a cap, which [`Fair::room`] took the
+    /// memory for: a change sets the cells first ([`Fair::set_cell`]), then
+    /// the caps, so both note the end a cap had before.
     sooner: Vec<u64>,
     stamp: u32,
     /// Queued cells [`Share::dequeued`] walked past since the queues were
@@ -969,9 +979,8 @@ impl Fair {
         for &node in &self.cells[at].capped {
             if !capped.contains(&node)
                 && let Some(until) = stop(node)
-                && !self.sooner.contains(&until)
             {
-                self.sooner.push(until);
+                ends_sooner(&mut self.sooner, until);
             }
         }
         let member = &mut self.cells[at];
@@ -1017,11 +1026,8 @@ impl Fair {
         let sooner = &mut self.sooner;
         self.caps.retain(|c| {
             let kept = keep(c.node);
-            if !kept
-                && let Some(until) = c.until
-                && !sooner.contains(&until)
-            {
-                sooner.push(until);
+            if !kept && let Some(until) = c.until {
+                ends_sooner(sooner, until);
             }
             kept
         });
@@ -1051,7 +1057,7 @@ impl Fair {
                 if let Some(until) = cap.until {
                     cap.stop();
                     if cap.until.is_none_or(|u| u < until) {
-                        self.sooner.push(until);
+                        ends_sooner(&mut self.sooner, until);
                     }
                 }
             }
@@ -1067,8 +1073,9 @@ impl Fair {
                 },
             ),
             (None, Ok(at)) => {
-                let cap = self.caps.remove(at);
-                self.sooner.extend(cap.until);
+                if let Some(until) = self.caps.remove(at).until {
+                    ends_sooner(&mut self.sooner, until);
+                }
             }
             (None, Err(_)) => {}
         }
@@ -1146,8 +1153,9 @@ impl Fair {
     ///
     /// [`Scheduler::unhold`]: crate::Scheduler::unhold
     pub fn uncap(&mut self) {
-        self.sooner
-            .extend(self.caps.drain(..).filter_map(|c| c.until));
+        for until in self.caps.drain(..).filter_map(|c| c.until) {
+            ends_sooner(&mut self.sooner, until);
+        }
     }
 
     /// [`pick`](Share::pick) from `cpu`'s own queue or one other queue
@@ -1711,6 +1719,43 @@ mod fair_shares {
         assert_eq!(s.next_wake(), Some(u64::MAX));
         let s = owing(u64::MAX, century, century);
         assert_eq!(s.runnable(), 1, "never stopped");
+    }
+
+    /// Every cap stopped, left by its cells and changed at once: the ends
+    /// that come sooner are at most one a cap, so what `room` took for them
+    /// is enough (they are noted with the scheduler's lock held).
+    #[test]
+    fn a_change_of_every_cap_notes_one_end_each() {
+        const CAPS: u32 = 8;
+        for change in [Some(PERIOD_NS / 4), None] {
+            let mut s = Scheduler::<u32, Fair>::fair(1);
+            for node in 0..CAPS {
+                s.shares().set_domain(node, 100);
+                s.shares().set_cap(node, Some(PERIOD_NS / 100), 0);
+                for key in [100 + node, 200 + node] {
+                    s.shares().set_cell(key, node, WHOLE, alloc::vec![node]);
+                }
+                // Each owes a different number of periods.
+                let used = (u64::from(node) + 2) * PERIOD_NS / 50;
+                s.charge(0, 100 + node, used, used);
+            }
+            let f = s.shares();
+            let ends: Vec<u64> = f.caps.iter().filter_map(|c| c.until).collect();
+            assert_eq!(ends.len(), CAPS as usize);
+            f.sooner = Vec::with_capacity(ends.len());
+            let room = f.sooner.capacity();
+            for node in 0..CAPS {
+                for key in [100 + node, 200 + node] {
+                    f.set_cell(key, node, WHOLE, Vec::new());
+                }
+            }
+            for node in 0..CAPS {
+                f.set_cap(node, change, PERIOD_NS / 2);
+            }
+            f.retain(|_| false);
+            f.uncap();
+            assert_eq!((&f.sooner, f.sooner.capacity()), (&ends, room));
+        }
     }
 
     /// Design D3 of `owe-cap-overrun`: what is owed outlives a new value of
