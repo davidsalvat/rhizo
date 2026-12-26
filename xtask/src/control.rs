@@ -4722,7 +4722,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             let mut stream = scope.connect()?;
             scoped_transfers(
                 rhizo,
-                &state,
+                (&state, vmm),
                 &mut stream,
                 [id(&agent), id(&search), id(&other)],
                 &free_mib,
@@ -4766,6 +4766,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &format!("scoped to {agent}: kill {tools}, kill {other}, a rule /33: {replies:?}"),
             "the first done, the second refused as outside, the third with `prefix 33`",
         )?;
+        let big = ok(&[
+            "run", "scoped", "--detach", "--mem", "64M", "--cells", "1", "--", "hold", "16",
+        ])
+        .map(started)?;
+        attach_until(&big, "ready")?;
+        slow_clients(rhizo, &state, &ok, id(&big))
+            .map_err(|e| fail(&e, "a scoped client's pace holds up nobody"))?;
         // Both refusals are in the audit log, which `rhizo audit tail`
         // shows, and its chain holds (design D18 of `add-cell-hierarchy`).
         // The kernel sends records unasked, right after the reply.
@@ -7601,11 +7608,11 @@ fn scoped_promotions(
 /// `child` is saved to a file the client passes, while the address it names
 /// gets no connection; loaded back under `root`, where it can be listed and
 /// killed before it resumes, but not by a client scoped to `other`; and a
-/// load given one byte a second ends as stalled, and leaves the kernel's
-/// memory as it was.
+/// load of the operator's given one byte a second ends as stalled, and
+/// leaves the kernel's memory as it was.
 fn scoped_transfers(
     rhizo: &Path,
-    state: &Path,
+    (state, vmm): (&Path, Vmm),
     stream: &mut UnixStream,
     [root, child, other]: [u32; 3],
     free_mib: &dyn Fn() -> Result<f64>,
@@ -7748,15 +7755,23 @@ fn scoped_transfers(
         }
     }
 
-    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
-    let fed = thread::spawn(move || {
+    // Over the operator's own socket: a scope has the bytes before the
+    // kernel is asked for them.
+    let slow = Transfer::new(vmm)?;
+    let mut request = load(1 << 20, 8 << 20);
+    if let Request::Load { host, .. } = &mut request {
+        *host = slow.host;
+    }
+    let fed = thread::spawn(move || -> Result {
+        let mut into = slow.accept()?;
         while into.write_all(&[0]).is_ok() {
             thread::sleep(Duration::from_secs(1));
         }
+        Ok(())
     });
     let (before, t0) = (free_mib()?, Instant::now());
-    let slow = call(stream, &load(1 << 20, 8 << 20), Some(from.as_raw_fd()))?;
-    drop(from);
+    let mut operator = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+    let slow = ask(&mut operator, 1, &request, None)?;
     let _ = fed.join();
     let took = t0.elapsed();
     if !matches!(&slow, Err(why) if why.contains("stalled")) || took > Duration::from_secs(20) {
@@ -7770,6 +7785,84 @@ fn scoped_transfers(
         return fail("a stalled load keeps memory", format!("{kept:.1} MiB"));
     }
     Ok(())
+}
+
+/// Spec `control-plane`, "The relay takes a transfer's bytes first" (change
+/// `take-transfers-first`): a client scoped to `cell`, which holds more than
+/// the sockets and the pipe on the way do, saves it into a pipe it does not
+/// read, then loads from one that gives a byte; the operator is answered
+/// meanwhile, and the save is whole once it is read.
+fn slow_clients(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    cell: u32,
+) -> Result {
+    use std::os::fd::AsRawFd;
+    let io = |e: std::io::Error| e.to_string();
+    let answered = |during: &str| {
+        let t0 = Instant::now();
+        ok(&["stats"])?;
+        match t0.elapsed() {
+            took if took < Duration::from_secs(5) => Ok(()),
+            took => Err(format!("`rhizo stats` took {took:?} during {during}")),
+        }
+    };
+    let scope = Scope::start(rhizo, state, cell)?;
+    let mut client = scope.connect()?;
+    ask(&mut client, 1, &Request::Suspend(cell), None)??;
+    let host = rhizo_control::Host {
+        ip: [0; 4],
+        port: 0,
+        token: 0,
+    };
+    let save = Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    };
+    let (mut from, into) = std::io::pipe().map_err(io)?;
+    send_with(&client, &save.encode(2), into.as_raw_fd())?;
+    drop(into);
+    let mut got = vec![0];
+    from.read_exact(&mut got).map_err(io)?;
+    answered("a save nobody reads")?;
+    from.read_to_end(&mut got).map_err(io)?;
+    match read_reply(&mut client, 2)? {
+        Message::Done {
+            body: Body::Bytes(n),
+            ..
+        } if n == got.len() as u64 && n >= 16 << 20 => {}
+        reply => return Err(format!("a save of {} bytes: {reply:?}", got.len())),
+    }
+
+    let load = Request::Load {
+        size: 1 << 20,
+        template: false,
+        host,
+        placement: Placement {
+            parent: cell,
+            limits: rhizo_control::Limits {
+                memory: 8 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: 0,
+            },
+            ..Placement::root()
+        },
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
+    let (from, mut into) = std::io::pipe().map_err(io)?;
+    into.write_all(&got[..1]).map_err(io)?;
+    send_with(&client, &load.encode(3), from.as_raw_fd())?;
+    drop(from);
+    // Time to reach the kernel, if it were asked.
+    thread::sleep(Duration::from_secs(1));
+    answered("a load that gives nothing")?;
+    drop(client);
+    ok(&["kill", &cell.to_string()]).map(drop)
 }
 
 #[cfg(test)]
