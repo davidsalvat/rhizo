@@ -279,12 +279,12 @@ cell's snapshot: a resumed or forked cell makes its waiting calls again.
 - **THEN** the waiter is woken, and a waiter on a loopback socket is not
 
 ### Requirement: Connections to the outside wait for silent peers
-A TCP connection through the card SHALL give up on its peer (and report
-`ECONNRESET`) only while it is being opened or while bytes it sent wait
-for their acknowledgment, after 20 s without an answer. An open
-connection with nothing outstanding SHALL stay open however long its peer
-stays silent. A connection the cells closed SHALL be aborted only if its
-peer has not finished closing after 60 s.
+A TCP connection through the card SHALL give up on its peer only after 20 s
+without an answer, while it is being opened (it then reports `ETIMEDOUT`)
+or while bytes it sent wait for their acknowledgment (`ECONNRESET`). An
+open connection with nothing outstanding SHALL stay open however long its
+peer stays silent. A connection the cells closed SHALL be aborted only if
+its peer has not finished closing after 60 s.
 
 #### Scenario: A model that thinks for 45 s
 - **WHEN** a cell sends a request over a connection to the outside, the peer acknowledges it and answers 45 s later
@@ -301,6 +301,10 @@ peer has not finished closing after 60 s.
 #### Scenario: Reconnecting
 - **WHEN** a connection to the outside is reset by its peer, or its peer closes it between two requests, and the cell opens a new one
 - **THEN** the new connection is open and carries an echo within a second
+
+#### Scenario: Nobody answers
+- **WHEN** a cell connects to an outside address whose machine never answers, or that no machine has
+- **THEN** the connection reports `ETIMEDOUT` after 20 s, also if the cell was suspended and resumed or forked before it was told, and the socket can connect again
 
 ### Requirement: Frames from the network are hostile input
 The kernel SHALL treat every frame the card delivers as written by anyone
@@ -576,3 +580,26 @@ budget from its first use.
 #### Scenario: Edited socket type
 - **WHEN** the file of a suspended cell holding a channel endpoint is changed so that the endpoint's record says it is a stream and no handle is recorded, and is loaded and resumed
 - **THEN** the loaded cell reads no message of the channel and sends none, and the original, resumed after it, reads the message sent to it meanwhile
+
+### Requirement: Closed connections follow the policy
+When a cell's egress policy or the host's deny floor changes, the kernel
+SHALL abort the connections cells have closed that still have bytes to
+send, or wait for their peer, and that the change denies; it SHALL send
+nothing more of them but the reset. Connections of a cell that ended SHALL
+be held to the deny floor alone.
+
+#### Scenario: Policy narrowed after a close
+- **WHEN** a cell writes 5,000 bytes to a peer that reads slowly and closes the connection, and the host then sets its egress to `none`
+- **THEN** the peer receives a reset and no further bytes
+
+#### Scenario: Cell that ended
+- **WHEN** a cell writes 5,000 bytes and ends, and the host then changes the deny floor
+- **THEN** the peer receives all of them if the floor does not hold it, and no further bytes if it does
+
+### Requirement: A changed lease moves the floor
+When the card's lease changes its gateway or name servers, the kernel SHALL
+reset the cells' connections to the hosts the floor then holds.
+
+#### Scenario: Gateway moves to a connected host
+- **WHEN** a cell with egress `full` is connected to a host and a renewed lease names that host as the gateway
+- **THEN** the cell's next call on the connection fails with `ECONNRESET`, and connecting again with `EACCES`

@@ -123,13 +123,26 @@ modes can be added by a later change.
 A root with a memory limit SHALL have it reserved: the kernel SHALL refuse
 a reserved root whose limits, added to those of the other reserved roots,
 exceed what cells can take, and SHALL NOT let an unlimited root or the
-kernel's caches take memory a reserved root has not used. Socket and
-descendant limits SHALL be admitted the same way against the kernel's
-pools.
+kernel's caches take memory a reserved root has not used, its module budget
+and its children's limits included. A limit that changes SHALL be admitted
+for what it grows by. Socket and descendant limits SHALL be admitted the
+same way against the kernel's pools.
 
 #### Scenario: Unlimited neighbour
 - **WHEN** an unlimited root takes memory until refused next to a reserved root of 32 MiB
 - **THEN** the reserved root can still take all of its 32 MiB
+
+#### Scenario: Budget not used yet
+- **WHEN** an unlimited root takes memory until refused next to a reserved root of 48 MiB with a module budget of 16 MiB it has not used, and the reserved root then adds a module of 4 MiB
+- **THEN** the module is made and runs
+
+#### Scenario: Memory promised to modules
+- **WHEN** nothing is free but what is set aside for that reserved root, and a root of 8 MiB is asked for
+- **THEN** it is refused
+
+#### Scenario: Limits that change
+- **WHEN** nothing else is free and the limit of a reserved root is raised, or lowered by no more than it has unused
+- **THEN** raising it is refused and lowering it is not
 
 ### Requirement: Everything a cell takes is charged
 The memory a cell's actions take SHALL count against its memory limit:
@@ -555,3 +568,20 @@ cell, as any fault that finds none.
 #### Scenario: Limited before its pages are back
 - **WHEN** a cell without a memory limit is resumed lazily and gets a limit before it runs
 - **THEN** what it counts includes the pages still in its snapshot at once
+
+### Requirement: An entry names only its own handle
+An entry of `/run/rhizo` whose handle was revoked or ended SHALL reach no
+other handle, whatever the kernel gave its number to since: opening it or
+naming it in a request SHALL fail, and removing it SHALL drop no handle.
+
+#### Scenario: A number given again
+- **WHEN** a cell's handle is revoked, another handle takes its number, and the cell opens, connects to and removes its old entry
+- **THEN** each open and connect is refused, the removal succeeds, and the other handle still works
+
+### Requirement: No limit is taken off a cell that gave part of it away
+The kernel SHALL refuse to leave a cell that has children or a module budget
+without a memory, socket or descendant limit, and SHALL say why.
+
+#### Scenario: No limits with a module budget
+- **WHEN** the operator asks for no memory limit (`rhizo policy`) for a cell with a module budget
+- **THEN** it is refused, saying that its limits hold the budget and to give it others, and its limits stay
