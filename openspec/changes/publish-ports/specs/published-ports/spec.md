@@ -182,7 +182,8 @@ without that limit, and what moved then SHALL hold nothing back later.
 ### Requirement: Cells pay for moving their bytes
 The time moving a live cell's bytes takes SHALL count as CPU time of that
 cell, against its share, its CPU cap and its limit, and in what it is shown
-to use.
+to use. A cell that waits for a CPU meanwhile SHALL keep its place among the
+cells of its domain until it runs, and its domain's place changes at once.
 
 #### Scenario: A capped cell that sends without end
 - **WHEN** a cell with a CPU cap sends without pause to a client that takes everything, and another cell computes
