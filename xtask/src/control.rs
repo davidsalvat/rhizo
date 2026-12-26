@@ -4898,6 +4898,19 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         ok(&["kill", &other])?;
         waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        let idle = || -> Result<u32> {
+            let limits = ["--mem", "32M", "--cells", "20", "--sockets", "0"];
+            cell_in(&ok(&[&["run", "idle", "--detach"], &limits[..]].concat())?)
+        };
+        let roots = [idle()?, idle()?, idle()?];
+        let longest = busy::loads_hold_few_places(vmm, &state, roots)
+            .map_err(|e| fail(&e, "loads that do not move hold up no other scope"))?;
+        report::text(&format!(
+            "  longest wait for a scoped `list` beside two scopes' loads: {longest:?}"
+        ));
+        for root in roots {
+            ok(&["kill", &root.to_string()])?;
+        }
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
