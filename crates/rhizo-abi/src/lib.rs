@@ -1077,11 +1077,10 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
-            let t = cell.threads.current_mut();
-            if let Wait::Closed = t.wait {
+            if let Wait::Closed = cell.threads.current().wait {
                 return Self::end_closed(cell);
             }
-            t.wait = Wait::Ready;
+            cell.threads.looked();
             Some(cx.fs.changes())
         } else {
             None
@@ -1507,7 +1506,9 @@ impl Abi {
                 continue;
             }
             match &mut t.wait {
-                Wait::Again | Wait::Io { .. } | Wait::Volume => t.wait = Wait::Closed,
+                Wait::Again | Wait::Answered | Wait::Io { .. } | Wait::Volume => {
+                    t.wait = Wait::Closed;
+                }
                 Wait::Commit { result, .. } if t.done != 0 => {
                     *result = core::mem::take(&mut t.done).into();
                     t.regs.pc += self.arch.syscall_len();
@@ -1608,14 +1609,14 @@ impl Abi {
         let mut woken = false;
         for t in cell.threads.iter_mut() {
             match t.wait {
-                Wait::Volume => t.wait = Wait::Again,
+                Wait::Volume => t.wait = Wait::Answered,
                 Wait::Commit {
                     result,
                     mount,
                     number,
                 } => match fs.is_durable(mount, number) {
                     Ok(false) => continue,
-                    Ok(true) if t.done != 0 => t.wait = Wait::Again,
+                    Ok(true) if t.done != 0 => t.wait = Wait::Answered,
                     Ok(true) => {
                         t.regs.gpr[0] = result as u64;
                         t.wait = Wait::Ready;
