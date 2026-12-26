@@ -47,7 +47,7 @@ fn ballast(vm: &mut Vm, parent: u32) -> Result<u32> {
 }
 
 /// [`ballast`] of `mib` MiB.
-fn ballast_of(vm: &mut Vm, parent: u32, mib: &str) -> Result<u32> {
+pub(super) fn ballast_of(vm: &mut Vm, parent: u32, mib: &str) -> Result<u32> {
     let request = Request::Run(Run {
         image: b"ballast".to_vec(),
         argv: [&b"ballast"[..], b"await", mib.as_bytes()]

@@ -239,7 +239,10 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
             Box::leak(PathBuf::from(disk).into_boxed_path())
         };
         let slow = on(throttled("iops-total=2"));
-        slow_disk(&mut Vm::start(vmm, kernel, slow, Stdio::null())?, vmm)?;
+        let mut vm = Vm::start(vmm, kernel, slow, Stdio::null())?;
+        load_loses_its_volume(&mut vm, vmm, &tree)?;
+        slow_disk(&mut vm, vmm)?;
+        drop(vm);
         let silent = on(throttled("bps-total=1"));
         silent_disk(&mut Vm::start(vmm, kernel, silent, Stdio::null())?)?;
     }
@@ -403,6 +406,58 @@ fn connection_ends(mut vm: Vm, (vmm, accel): (Vmm, Accel), file: &[u8]) -> Resul
         Body::Stats(after) if after.memory_free == before.memory_free => Ok(()),
         other => Err(format!("{before:?} before the load, {other:?} after")),
     }
+}
+
+/// On a disk that answers two requests a second: a load of `tree` that has
+/// its volume waits for a save that moves, and loses it to another request
+/// while the store makes a volume: all are answered.
+fn load_loses_its_volume(vm: &mut Vm, vmm: Vmm, tree: &[u8]) -> Result {
+    let big = super::parts::ballast_of(vm, 0, "2")?;
+    done(vm, &Request::Suspend(big))?;
+    let (cell, _) = run(vm, "missing", None)?;
+    let (to, from) = (Transfer::new(vmm)?, Transfer::new(vmm)?);
+    // The load waits for the attach, so the save goes first.
+    let load = vm.submit(&load_with("data", tree.len(), from.host))?;
+    let save = vm.submit(&Request::Save {
+        cell: big,
+        host: to.host,
+        track: false,
+        since: None,
+    })?;
+    let stream = to.accept()?;
+    let make = vm.submit(&create("more", SHAPE))?;
+    let blind = vm.submit(&grant(cell, "data", "blind", rights::WRITE))?;
+    match &replies(vm, &[make, blind])?[..] {
+        [
+            (id, Message::Failed { .. }, _),
+            (_, Message::Done { .. }, _),
+        ] if *id == blind => {}
+        other => return Err(format!("a volume made beside a refusal: {other:?}")),
+    }
+    // Room for the cell to load.
+    done(vm, &Request::Kill(cell))?;
+    let got = thread::spawn(move || super::receive(&stream, 1 << 30, WAIT));
+    let sent = from.send(tree.to_vec());
+    let loaded = match &replies(vm, &[save, load])?[..] {
+        [
+            (id, Message::Done { .. }, _),
+            (
+                _,
+                Message::Done {
+                    body: Body::Newer { cells, .. },
+                    ..
+                },
+                _,
+            ),
+        ] if *id == save && cells.len() == 1 => cells[0],
+        other => return Err(format!("a load that lost its volume: {other:?}")),
+    };
+    got.join().map_err(|_| "the transfer panicked")??;
+    sent.join().map_err(|_| "the transfer panicked")??;
+    for cell in [big, loaded] {
+        done(vm, &Request::Kill(cell))?;
+    }
+    Ok(())
 }
 
 /// On a disk that answers two requests a second: one save of a scope waits

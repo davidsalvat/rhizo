@@ -931,6 +931,8 @@ impl Host {
             if s.work.is_some() || s.sent.is_some() {
                 return Err(VolumeError::Busy);
             }
+            #[cfg(feature = "control")]
+            debug_assert!(s.result.is_none(), "a result nobody took");
             (s.result, s.receiver) = (None, None);
             Ok(s.table.clone())
         })?;

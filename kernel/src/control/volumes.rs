@@ -192,7 +192,9 @@ impl Server {
         }
         let (mut i, mut first) = (0, true);
         while let Some(mut w) = self.stored.remove(i) {
-            let request = match self.ready(&mut w, first) {
+            // One at a time asks the store: another would lose the result.
+            let turn = first && !self.stored.iter().any(|o| o.asked);
+            let request = match self.ready(&mut w, turn) {
                 Ok(true) if self.moving.is_none() || !transfer(&w) => Ok(w.request),
                 Ok(ready) => {
                     first &= ready;
@@ -259,7 +261,8 @@ impl Server {
     }
 
     /// Whether `w` can be executed now; else does the next step towards it,
-    /// if it is its turn (`first`): one of the store's at a time.
+    /// if it is its turn (`first`): one of the store's at a time, whose
+    /// result only the request that asked takes.
     fn ready(&mut self, w: &mut Waiting, first: bool) -> Result<bool, (Error, String)> {
         // What a scoped client may ask that waits is a save; the rest is
         // refused, or is the host's to have prepared, as it is executed.
@@ -288,7 +291,7 @@ impl Server {
                 .map(|e| e.cell)
         };
         let name = match request {
-            Request::Volumes if cell::volumes_known() => return Ok(true),
+            Request::Volumes if !w.asked && cell::volumes_known() => return Ok(true),
             Request::Volumes => &[][..],
             Request::VolumeCreate { name, .. } | Request::VolumeRemove(name) => name,
             Request::Save { cell, .. } | Request::SaveViews { cell, .. } => {
@@ -306,14 +309,14 @@ impl Server {
                 return self.attached(&names, &mut w.asked, first);
             }
         };
-        if !first {
-            return Ok(false);
-        }
         if w.asked {
             return match cell::volume_result() {
                 Some(over) => over.map(|_| true).map_err(|e| volume_error(name, e)),
                 None => Ok(false),
             };
+        }
+        if !first {
+            return Ok(false);
         }
         let started = match request {
             Request::VolumeCreate { shape: s, .. } => {
