@@ -418,8 +418,7 @@ impl GangCell {
     /// cell, and returns `false`, if that used up its quota (design D2 of
     /// `add-cell-quotas`).
     fn charge_cpu(&mut self, gang: &Gang, cpu: usize, ns: u64) -> bool {
-        // With what its filing took since it last counted.
-        let within = self.live.count_cpu() & self.live.cell.charge_cpu(ns);
+        let within = self.live.cell.charge_cpu(ns);
         if !within && self.ending.is_none() {
             out_of_cpu(&mut self.live);
             self.end(gang, cpu, Ending::OutOfCpu);
@@ -477,14 +476,8 @@ impl GangCell {
 
 /// Turns `live`, taken by `cpu`, into a gang that other CPUs may join, and
 /// runs its threads; `keep` keeps its current thread on this CPU (it just
-/// made another). The CPU came to the cell at `start`.
-pub(super) fn start_gang(
-    shared: &Global<Shared>,
-    cpu: usize,
-    live: Box<Live>,
-    start: u64,
-    keep: bool,
-) {
+/// made another).
+pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, keep: bool) {
     let gang = Box::new(Gang {
         id: live.cell.id,
         domain: live.cell.domain,
@@ -511,7 +504,7 @@ pub(super) fn start_gang(
     let mut regs = Registers::default();
     let first = gang.locked(shared, ptr, |cell| {
         if !keep {
-            return cell.choose(gang, cpu, start, &mut regs);
+            return cell.choose(gang, cpu, now_ns(), &mut regs);
         }
         let current = cell.live.cell.threads.current();
         let tid = current.tid;
@@ -521,7 +514,7 @@ pub(super) fn start_gang(
         cell.count_busy();
         Some(tid)
     });
-    run_gang(shared, cpu, ptr, start, first, regs);
+    run_gang(shared, cpu, ptr, first, regs);
 }
 
 /// Runs a thread of `ptr`, which `cpu` just joined (design D5): the one it
@@ -530,7 +523,6 @@ pub(super) fn start_gang(
 /// While some CPU always runs the cell, it is never filed, and this is where
 /// its waiting threads look again.
 pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr, nudged: bool) {
-    let start = now_ns();
     // SAFETY: `cpu` is counted in `Shared::gangs` for this gang (it just
     // joined), so the gang stays alive until it leaves.
     let gang = unsafe { ptr.0.as_ref() };
@@ -547,22 +539,19 @@ pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr, nudge
             cell.live.cell.threads.wake_io();
             disk_looked(&mut cell.live);
         }
-        cell.choose(gang, cpu, start, &mut regs)
+        cell.choose(gang, cpu, now_ns(), &mut regs)
     });
-    run_gang(shared, cpu, ptr, start, first, regs);
+    run_gang(shared, cpu, ptr, first, regs);
 }
 
 /// Runs threads of the gang `ptr` on `cpu`, `first` (whose registers are
 /// `regs`) first, until this CPU leaves the cell: its thread blocks and no
 /// other is left for it, yields, or its slice ends, or the cell ends
-/// (design D1 of `add-parallel-threads`). Its time counts from `start`, as
-/// it came to the cell: choosing `first` may fire the cell's timer, and no
-/// thread may run for it.
+/// (design D1 of `add-parallel-threads`).
 fn run_gang(
     shared: &Global<Shared>,
     cpu: usize,
     ptr: GangPtr,
-    start: u64,
     first: Option<u32>,
     mut regs: Registers,
 ) {
@@ -571,6 +560,7 @@ fn run_gang(
     let gang = unsafe { ptr.0.as_ref() };
     // As in `run_slice`: the first tick may predate the slice.
     let mut ticks = 0;
+    let taken = taken(cpu);
     let mut next = first;
     user::cpu_view(|| gang.hides);
     while let Some(tid) = next.take() {
@@ -607,7 +597,7 @@ fn run_gang(
                         cost::sample(gang.id, regs.pc);
                     }
                     ticks += 1;
-                    if (ticks >= cost::ticks_per_slice() || volumes::cuts_slice(cpu, start))
+                    if (ticks >= cost::ticks_per_slice() || volumes::cuts_slice(cpu, taken))
                         && !gang.ending.load(Ordering::Acquire)
                     {
                         // The end of this CPU's slice: it looks at the run
@@ -646,7 +636,7 @@ fn run_gang(
     // included (design D2 of `add-cell-quotas`): only against a quota.
     if gang.counted {
         gang.cell.with(|cell| {
-            let used = now_ns().saturating_sub(start);
+            let used = slice(cpu).0;
             if !cell.charge_cpu(gang, cpu, used) {
                 cell.offer(shared, ptr); // nothing any more
             }
