@@ -159,7 +159,7 @@ impl Host {
     /// them. A suspended cell's snapshot moves when it is resumed.
     pub(super) fn unshare(&mut self, id: u32) -> bool {
         use core::sync::atomic::Ordering::Relaxed;
-        let (p, clk) = (&super::PROBE, super::budgets::clock);
+        let (p, clk) = (&super::PROBE, super::now_ns);
         let t = clk();
         let mut public = self.public_frames();
         p[4].fetch_add(clk() - t, Relaxed);
@@ -191,6 +191,7 @@ impl Host {
         p[5].fetch_add(t1 - t, Relaxed);
         p[6].fetch_add(t2 - t1, Relaxed);
         p[7].fetch_add(t3 - t2, Relaxed);
+        p[12].fetch_add(u64::from(!done), Relaxed);
         done
     }
 

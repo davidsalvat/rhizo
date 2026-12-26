@@ -1416,8 +1416,17 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     };
     // One child, promoted, with `mids * (leaves + 1)` below: settle's
     // parts, summed over the cells (profile asked by the coordinator).
-    for (mids, leaves) in [(8u32, 124u32), (MIDS, LEAVES), (8, 124)] {
+    for (mids, leaves, publish) in [
+        (8u32, 124u32, false),
+        (MIDS, LEAVES, false),
+        (8, 124, true),
+        (MIDS, LEAVES, true),
+    ] {
         let n = mids * (leaves + 1);
+        if publish && !host.is_published(template) {
+            let ok = host.publish(template, true).is_ok();
+            let _ = writeln!(out, "rhizo-probe-tree published={ok}");
+        }
         let Some(parent) = root(&mut host, out) else {
             continue;
         };
@@ -1441,9 +1450,9 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 .collect();
             let _ = writeln!(
                 out,
-                "rhizo-probe-tree promote n={n} end_ns={} kept={kept} live={live} cells={} ended={} \
+                "rhizo-probe-tree promote n={n} published={publish} end_ns={} kept={kept} live={live} cells={} ended={} \
                  tree_end_ns={} admit_ns={} subtree_ns={} sync_ns={} public_ns={} take_ns={} \
-                 unshare_live_ns={} requeue_ns={} end_node_ns={}",
+                 unshare_live_ns={} requeue_ns={} end_node_ns={} refused={} unshare_failed={}",
                 ns(t0, t1),
                 v[9],
                 v[10],
@@ -1455,7 +1464,9 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
                 v[5],
                 v[6],
                 v[7],
-                v[8]
+                v[8],
+                v[11],
+                v[12]
             );
         } else {
             let _ = writeln!(out, "rhizo-probe-tree promote n={n} refused");

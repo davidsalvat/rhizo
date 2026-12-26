@@ -102,8 +102,8 @@ use fault::*;
 #[cfg(feature = "ktest")]
 pub use fault::{groups_stop_at_the_low_mark, meter_balances_through_splits};
 /// Probe only: settle's promotion, by part (ns), and counts.
-pub static PROBE: [core::sync::atomic::AtomicU64; 11] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 11];
+pub static PROBE: [core::sync::atomic::AtomicU64; 13] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 13];
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]
