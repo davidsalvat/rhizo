@@ -139,9 +139,11 @@ The feedback loop, fastest first:
   docs only (`docs/`, `openspec/`, `.agents/`, `*.md`, images) runs the
   `docs` job (specs, changed changes, Markdown links, images when they
   change); `cli/` alone adds the quick checks and the control plane;
-  anything else runs everything at once, the AArch64 tests on two
-  runners (`ci --part`); a failing quick job (`cargo xtask check`)
-  cancels the run. Pull requests are gated on instruction
+  anything else runs everything at once, the tests of each
+  architecture on two runners (`ci --part`); a failing quick job (`cargo xtask check`)
+  cancels the run. A draft code pull request runs only the quick checks; a
+  `train-*` branch, which joins reviewed ones, runs everything, as main does
+  every night. Pull requests are gated on instruction
   counts (`-icount`) only; timing benchmarks run on main and nightly
   (`bench.yml`) and open an issue when their gate fails. `ci-ok` is the
   check that sums up a run. A job that fails and then passes on a re-run
@@ -161,8 +163,27 @@ Several agents work at once; these rules keep merges cheap.
   `docs/security.md`. Check open pull requests before starting on one.
   `kernel/src/cell/` and `kernel/src/tests/` hold one concern or test area
   per file: a new in-kernel test touches only its area's file.
-- **Small stacked pull requests**, each a reviewable step, rather than one
-  large one.
+- **One lane, one agent.** Open tasks are grouped by the files they touch
+  (scheduler, memory, processes, control plane...), not by change; an agent
+  does the tasks of its lane in order. Tasks that touch the same files go in
+  one pull request when it stays reviewable (some 600 changed lines without
+  tests); a design with no open question goes with its first code.
+- **Finish before starting.** At most six code pull requests are open. An
+  agent whose work cannot merge yet stops, with its work committed. A
+  finding that is no security hole nor a way to stop the kernel becomes an
+  issue, not work.
+- **Push once.** A pull request stays a draft and is pushed when it is
+  finished and checked locally (`cargo xtask check`, the in-kernel tests it
+  touches, its counts). A draft runs the quick checks only.
+- **Tested joined.** The coordinator joins the reviewed pull requests on
+  main in a branch `train-<name>` with a draft pull request of its own, which
+  runs every job once, and merges each when it is green and main then has
+  exactly the tree that was tested. A train that fails drops the pull
+  request at fault and runs again. A risky kernel change goes in a train of
+  its own.
+- **Measured weekly.** The share of runner minutes in cancelled and failed
+  runs stays under 20% (45% on 26 December 2026); above it, the cause is
+  fixed before new work starts.
 - **Merge main only when GitHub reports a conflict**, not to keep a branch
   fresh: every merge restarts CI.
 - **The coordinator merges in order** and re-runs CI only for pull requests
