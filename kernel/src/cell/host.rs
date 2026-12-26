@@ -335,7 +335,10 @@ impl Host {
     /// in each stop condition that operates on one: it is no idle CPU to
     /// wake for others meanwhile, and an idle CPU takes over the earliest
     /// deadline, whose timer it may hold or which its last slice left (spec
-    /// `multi-core`, "Host operations do not pause other cells").
+    /// `multi-core`, "Host operations do not pause other cells"). Cells it
+    /// left runnable stay for its next look, as a condition mostly reads one
+    /// and is done: given away here, they would change CPU at every pass, and
+    /// the next pass would take them back from there.
     #[cold]
     #[inline(never)]
     fn hand_over(&mut self) {
@@ -343,7 +346,7 @@ impl Host {
         let wake = self.shared.with(|s| {
             s.idle &= !1;
             s.timer.leave(0);
-            left_by_host(s)
+            cover_sleepers(s)
         });
         wake_cpus(wake);
     }

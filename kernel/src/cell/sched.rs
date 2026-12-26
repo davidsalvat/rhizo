@@ -113,16 +113,21 @@ pub(super) enum Back {
 
 /// The idle CPUs to wake (bit `n` for CPU `n`; 0 for none, as between runs)
 /// for what the boot CPU, working for the host, leaves to them: the lowest
-/// if a cell is runnable, and one to cover the earliest deadline if no
-/// CPU's timer does.
+/// if a cell is runnable, and one to cover the earliest deadline
+/// ([`cover_sleepers`]).
 pub(super) fn left_by_host(s: &mut Shared) -> u32 {
-    let mut wake = idle_for_runnable(s);
+    idle_for_runnable(s) | cover_sleepers(s)
+}
+
+/// The idle secondary CPU to wake (bit `n` for CPU `n`; 0 for none) so that
+/// it holds a timer for the earliest deadline, if no CPU does.
+pub(super) fn cover_sleepers(s: &mut Shared) -> u32 {
     let others = s.idle & !1;
-    if others != 0 {
-        let next = next_wake(s, 0, now_ns());
-        wake |= s.timer.cover(next, others).map_or(0, |cpu| 1 << cpu);
+    if others == 0 {
+        return 0;
     }
-    wake
+    let next = next_wake(s, 0, now_ns());
+    s.timer.cover(next, others).map_or(0, |cpu| 1 << cpu)
 }
 
 /// The lowest idle secondary CPU if a cell is runnable (bit `n` for CPU
