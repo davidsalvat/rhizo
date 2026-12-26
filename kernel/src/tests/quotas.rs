@@ -85,26 +85,29 @@ fn pipes_count() {
 }
 
 /// A cell with an 8 MiB memory quota maps new contents of a file of its
-/// own 1024 times, keeping every mapping, with room for 64 pages kept
-/// for its domain: the pages it maps beyond them count in its quota.
+/// own 1024 times, keeping every mapping, with room for 64 or 1024 pages
+/// kept for its domain: the pages it maps beyond them count in its quota,
+/// and a page kept takes its frame only, not the file's old block too
+/// (issue #731).
 fn kept_file_pages_count() {
     const QUOTA: u64 = 8 << 20;
-    const KEPT: usize = 64;
     let before = memory_balance();
-    crate::cell::limit_kept_pages(Some(KEPT));
-    let mut host = Host::new();
-    let free = memory::free_bytes();
-    let hog = spawn(&mut host, "hog", &[b"cache"]);
-    let quota = Quota {
-        memory: QUOTA,
-        ..Quota::NONE
-    };
-    assert!(host.set_quota(hog, quota));
-    let most = QUOTA + KEPT as u64 * FRAME_SIZE + SLACK;
-    exhausted_within(&mut host, hog, free, most);
-    crate::cell::limit_kept_pages(None);
-    drop(host);
-    assert_eq!(memory_balance(), before, "every frame came back");
+    for kept in [64, 1024] {
+        crate::cell::limit_kept_pages(Some(kept));
+        let mut host = Host::new();
+        let free = memory::free_bytes();
+        let hog = spawn(&mut host, "hog", &[b"cache"]);
+        let quota = Quota {
+            memory: QUOTA,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(hog, quota));
+        let most = QUOTA + kept as u64 * FRAME_SIZE + SLACK;
+        exhausted_within(&mut host, hog, free, most);
+        crate::cell::limit_kept_pages(None);
+        drop(host);
+        assert_eq!(memory_balance(), before, "every frame came back");
+    }
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and
