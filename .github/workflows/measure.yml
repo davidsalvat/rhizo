@@ -7,7 +7,7 @@ permissions:
 jobs:
   kvm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
@@ -32,10 +32,10 @@ jobs:
           mkdir -p ../base/target ../head/target
           cp -r target/cpython ../base/target/ 2>/dev/null || true
           cp -r target/cpython ../head/target/ 2>/dev/null || true
-          for r in 1; do
+          for r in 1 2 3 4 5; do
             for v in base head head base; do
               d=../$v
-              (cd $d && cargo xtask --arch x86_64 bench --vmm fc --runs 3 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 $d/log.txt
+              (cd $d && cargo xtask --arch x86_64 bench --vmm fc --runs 1 --no-reference --no-icount --output out.json > log.txt 2>&1) || tail -5 $d/log.txt
               grep -a "^ZZW" $d/log.txt | sed "s/^/$v /"
               jq -r --arg v $v '.metrics[] | select(.name|test("chat|parallel|wake|cell.switch_ns|pipe_rtt|loopback_rtt|channel_rtt|thread_scaling")) | "ZZ \($v) \(.name) \(.median)"' $d/out.json || true
               rm -f $d/out.json

@@ -29,3 +29,12 @@ s=s.replace(a,'''    if arg(2) == Some(b"gain") {
     }
 '''+a)
 open(p,'w').write(s)
+open('kernel/src/smp.rs','a').write("""
+/// Measurement only: takes whose look made several cells runnable.
+pub static TOGETHER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+""")
+p='kernel/src/cell/sched.rs'; s=open(p).read()
+a='        for _ in 1..due.min('
+if a in s:
+    s=s.replace(a,'        crate::smp::TOGETHER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n'+a)
+    open(p,'w').write(s)

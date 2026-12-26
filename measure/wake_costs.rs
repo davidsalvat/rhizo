@@ -7,12 +7,14 @@ pub(super) fn wake_costs(console: &mut dyn rhizo_hal::Console) {
     let mut say = |name: &str, n: u64, f: &mut dyn FnMut() -> u64| {
         for _ in 0..7 {
             let (w0, l0) = (prof::get(Count::IdleWakeups), prof::get(Count::IdleLooks));
+            let t0 = crate::smp::TOGETHER.load(core::sync::atomic::Ordering::Relaxed);
             let ns = f();
+            let t = crate::smp::TOGETHER.load(core::sync::atomic::Ordering::Relaxed) - t0;
             let w = prof::get(Count::IdleWakeups) - w0;
             let l = prof::get(Count::IdleLooks) - l0;
             let _ = writeln!(
                 rhizo_hal::ConsoleWriter(console),
-                "ZZW {name} cpus {cpus} ns_each {} wakes_per_s {} looks_per_s {}",
+                "ZZW {name} cpus {cpus} ns_each {} wakes_per_s {} looks_per_s {} together {t}",
                 ns / n,
                 w * 1_000_000_000 / ns.max(1),
                 l * 1_000_000_000 / ns.max(1)
