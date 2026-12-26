@@ -392,6 +392,7 @@ fn what_a_cell_lends_is_bounded() {
     let mut fs = Fs::new();
     fs.put_file(b"/f", b"x").unwrap();
     let mut copies = Vec::new();
+    let mut lent = 0;
     let refused = loop {
         copies.push(fs.clone());
         let asked = fs.own_copies();
@@ -399,13 +400,12 @@ fn what_a_cell_lends_is_bounded() {
             break asked;
         }
         fs.own_lent(asked.lent);
+        lent += usize::from(asked.lent > 0);
     };
-    assert_eq!(copies.len(), 4 * INODES_MAX + 1);
+    assert_eq!(lent, 4 * INODES_MAX);
     assert!(refused.lent > 0 && fs.may_have_back(false));
-    let start = std::time::Instant::now();
     assert_eq!(fs.lent_back(), 0);
-    println!("a look at all: {:?}", start.elapsed());
-    drop(copies.remove(0));
+    drop(copies.remove(1));
     assert_eq!(fs.lent_back(), refused.lent);
     assert!(fs.may_lend(&refused));
 }

@@ -24,11 +24,17 @@ pub struct Fs {
     /// What the cell counts for others that hold what it copied
     /// ([`lend`](Self::lend)); its forks count their own.
     lent: Option<Box<Lent>>,
+    /// The program's file while the tables may be shared, as [`LIMITS`]:
+    /// a cell started from files many share copies none of them. [`ROOT`]:
+    /// none waits, and [`NO_PROGRAM`]: the cell has none, whatever the one
+    /// it is a copy of has.
+    pub(crate) program: Ino,
 }
 
 /// Something of the cell's files that other cells may hold too.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Held {
+    Tables,
     Inode(Ino),
     Object(u32),
 }
@@ -38,11 +44,11 @@ pub(crate) enum Held {
 /// one of them is counted as part of the cell's files.
 #[derive(Debug, Default)]
 struct Lent {
-    /// Of the operation that has room: what it may copy, and the bytes
-    /// counted for it.
-    asked: Vec<(Held, Weak<dyn Any + Send + Sync>, u64)>,
-    /// The old ones, while others hold them.
-    held: Vec<(Weak<dyn Any + Send + Sync>, u64)>,
+    /// The old ones, while others hold them, and the bytes counted for each.
+    held: Vec<(Held, Weak<dyn Any + Send + Sync>, u64)>,
+    /// How many of `held` are certain: the rest is what the operation that
+    /// has room may copy.
+    sure: usize,
     /// How many `held` may be before those let go of are looked for.
     most: usize,
 }
@@ -69,6 +75,9 @@ impl Lent {
         self.held.len() >= Self::MAX
     }
 }
+
+/// See [`Fs::program`].
+pub(crate) const NO_PROGRAM: Ino = Ino::MAX;
 
 /// Its tables are its own.
 const OWN: u64 = 0;
@@ -123,6 +132,7 @@ impl Clone for Fs {
             tables: self.tables.clone(),
             shared: Cell::new(self.shared.get() | COPY),
             lent: None,
+            program: self.program,
         }
     }
 }
@@ -138,6 +148,7 @@ impl Fs {
             tables: tables.clone(),
             shared: Cell::new(COPY),
             lent: None,
+            program: ROOT,
         }
     }
 
@@ -146,6 +157,7 @@ impl Fs {
             tables: Arc::new(tables),
             shared: Cell::new(OWN),
             lent: None,
+            program: ROOT,
         }
     }
 
@@ -259,6 +271,12 @@ impl Fs {
         if let Some((files, sockets)) = waiting(was) {
             t.set_limits(files, sockets);
         }
+        if self.program != ROOT {
+            // One its source held, with no name any more, stays counted for
+            // this cell until it ends.
+            t.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
+            self.program = ROOT;
+        }
     }
 
     /// What [`own`](Self::own) needs.
@@ -295,7 +313,9 @@ impl Fs {
         let old = (paid > 0).then(|| Arc::downgrade(&self.tables));
         self.own();
         if let Some(old) = old {
-            self.lent.get_or_insert_default().held.push((old, paid));
+            let lent = self.lent.get_or_insert_default();
+            lent.held.push((Held::Tables, old, paid));
+            lent.sure = lent.held.len();
         }
     }
 
@@ -316,7 +336,7 @@ impl Fs {
                 break; // no room was left
             }
             paid -= bytes;
-            lent.asked.push((at, old, bytes));
+            lent.held.push((at, old, bytes));
         }
     }
 
@@ -328,14 +348,18 @@ impl Fs {
             return 0;
         };
         let mut back = 0;
-        for (at, old, bytes) in lent.asked.drain(..) {
-            let now = self.tables.weak(at);
+        let mut at = lent.sure;
+        while let Some((held, old, bytes)) = lent.held.get(at) {
+            let now = self.tables.weak(*held);
             let copied = now.is_none_or(|now| now.as_ptr().cast::<()>() != old.as_ptr().cast());
-            match copied && old.strong_count() > 0 {
-                true => lent.held.push((old, bytes)),
-                false => back += bytes,
+            if copied && old.strong_count() > 0 {
+                at += 1;
+            } else {
+                back += bytes;
+                lent.held.swap_remove(at);
             }
         }
+        lent.sure = at;
         back
     }
 
@@ -347,14 +371,15 @@ impl Fs {
             return 0;
         };
         let mut back = 0;
-        lent.held.retain(|(old, bytes)| {
+        lent.held.retain(|(_, old, bytes)| {
             let held = old.strong_count() > 0;
             back += if held { 0 } else { *bytes };
             held
         });
         let held = lent.held.len();
         lent.most = held + held.min(Lent::MAX.saturating_sub(held) / 2);
-        if lent.held.is_empty() && lent.asked.is_empty() {
+        lent.sure = held;
+        if held == 0 {
             self.lent = None;
         }
         back
@@ -373,7 +398,7 @@ impl Fs {
     /// [`lent_back`](Self::lent_back) last looked.
     pub fn lent(&self) -> u64 {
         let held = self.lent.iter().flat_map(|l| &l.held);
-        held.map(|(_, bytes)| bytes).sum()
+        held.map(|(_, _, bytes)| bytes).sum()
     }
 }
 
@@ -443,6 +468,7 @@ impl Tables {
     /// The inode or object at `at`, if there is one.
     fn weak(&self, at: Held) -> Option<Weak<dyn Any + Send + Sync>> {
         Some(match at {
+            Held::Tables => return None,
             Held::Inode(i) => Arc::<Inode>::downgrade(self.inodes.get(i as usize)?.as_ref()?),
             Held::Object(i) => {
                 Arc::<io::Object>::downgrade(self.objects.get(i as usize)?.as_ref()?)
@@ -505,7 +531,7 @@ impl Tables {
             list: RECORD,
             ..Copies::default()
         };
-        self.ask(record, &[])
+        self.ask(record, Vec::new())
     }
 
     /// As [`may_change`](Self::may_change), for file `ino`, about to have
@@ -537,16 +563,15 @@ impl Tables {
             true => 0,
             false => Lent::counts(RECORD + list(copied)),
         };
-        let sharing = [(Held::Inode(ino), lent)];
-        self.ask(
-            Copies {
-                bytes: lent + moved + list(grown),
-                names: 0,
-                list: moved + list(grown),
-                lent,
-            },
-            &sharing,
-        )
+        let copies = Copies {
+            bytes: lent + moved + list(grown),
+            names: 0,
+            list: moved + list(grown),
+            lent,
+        };
+        let mut sharing = self.no_sharing();
+        sharing.push((Held::Inode(ino), lent));
+        self.ask(copies, sharing)
     }
 
     /// Whether descriptor `fd`, of description `d`, can be closed: the pipe
@@ -611,7 +636,7 @@ impl Tables {
 
     fn ask_objects(&mut self, objects: &[u32]) -> Result<()> {
         let mut c = Copies::default();
-        let mut sharing = Vec::new();
+        let mut sharing = self.no_sharing();
         for &i in objects {
             let Some(o) = &self.objects[i as usize] else {
                 continue;
@@ -625,7 +650,7 @@ impl Tables {
                 _ => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
             }
         }
-        self.ask(c, &sharing)
+        self.ask(c, sharing)
     }
 
     /// As [`may_change`](Self::may_change), for object `i`.
@@ -646,8 +671,25 @@ impl Tables {
     #[cold]
     #[inline(never)]
     fn ask_inodes(&mut self, inos: &[Ino]) -> Result<()> {
+        if self.room > 0 {
+            // Asked before, and its names counted: they are not walked again.
+            let copied = |(at, &ino): (usize, &Ino)| {
+                let held = self.record(ino);
+                match (holders(held), &held.node) {
+                    (Holders::Us, _) => 0,
+                    _ if inos[..at].contains(&ino) => 0,
+                    (Holders::Lender, _) => RECORD,
+                    (_, Node::Dir { entries, .. }) => view::copy_of(entries),
+                    (_, Node::File(f)) => RECORD + list(f.blocks.len()),
+                    _ => 0,
+                }
+            };
+            if inos.iter().enumerate().map(copied).sum::<u64>() <= self.room {
+                return Ok(());
+            }
+        }
         let mut c = Copies::default();
-        let mut sharing = Vec::new();
+        let mut sharing = self.no_sharing();
         for (at, &ino) in inos.iter().enumerate() {
             if inos[..at].contains(&ino) {
                 continue;
@@ -674,18 +716,25 @@ impl Tables {
                 }
             }
         }
-        self.ask(c, &sharing)
+        self.ask(c, sharing)
+    }
+
+    /// The list of what the last operation asked for, empty, to fill again.
+    fn no_sharing(&mut self) -> Vec<(Held, u64)> {
+        let mut sharing = core::mem::take(&mut self.sharing);
+        sharing.clear();
+        sharing
     }
 
     /// Whether the operation may copy `c`; if not, `c` is kept for the
     /// caller to ask for, and what of it is `sharing`.
-    fn ask(&mut self, c: Copies, sharing: &[(Held, u64)]) -> Result<()> {
+    fn ask(&mut self, c: Copies, sharing: Vec<(Held, u64)>) -> Result<()> {
         // With room given, its names were counted too.
         if c == Copies::default() || self.room > 0 && c.bytes <= self.room {
             return Ok(());
         }
         self.copies = c;
-        self.sharing = sharing.to_vec();
+        self.sharing = sharing;
         Err(Error::NoMemory)
     }
 

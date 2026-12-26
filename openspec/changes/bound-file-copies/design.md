@@ -135,6 +135,25 @@ inherits is not counted for it today.
   looked through. Nothing is lent twice, a fork starts with none, and a
   resumed cell too, as all it has is its own. An operation that then fails
   or copies nothing gives its bytes back at once.
+- **What a weak reference moves.** The other holder of a lent record, once
+  the only one, changes it in place no more: `Arc::make_mut` moves it to a
+  new allocation, as the lender still points to the old one. So it asks for
+  that too: 128 bytes for a record, the size of the struct for the tables. A
+  limit's room pays for it without counting it, as the lender counts the old
+  place. Unasked it came out of the kernel's reserve, 512 KB for the 4,096
+  records a copy can hold. A new record for a file emptied by `O_TRUNC` is
+  asked for in the same way.
+- **At most 16,384 things are lent by a cell** (four times the files a cell
+  may hold), 64 bytes each in the list, which are counted. A cell at its limit
+  looks through all of them at each call that wants memory. A change that
+  would lend one more is refused with `ENOMEM`, changing and counting
+  nothing, even with memory free, until a holder lets go. One living copy
+  holds at most 4,096 files and directories, its tables and what it has open,
+  so it takes about four generations of copies that all live, with a cell
+  that changed everything it has after each fork. The list is the cell's
+  own: no other cell fills it. One entry for all the rest would not refuse,
+  but nothing says when the last holder of the rest lets go: copies, views
+  and restored cells share records without a common count (task 2.9).
 - This holds for the copy as for the source: a directory costs 1 KB however
   few names it has, and what its names do not pay for is lent.
 - A cell without a memory limit lends nothing: the kernel is asked, as

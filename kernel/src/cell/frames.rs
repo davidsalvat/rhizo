@@ -287,6 +287,10 @@ impl Frames for KernelFrames {
         ImageFrames.alloc_large()
     }
 
+    fn over_limit(&mut self) {
+        memory::refuse(memory::Refused::Limit);
+    }
+
     /// What the kernel keeps for itself only once nothing else is left.
     fn alloc_set_aside(&mut self, size: PageSize, aside: &AtomicU64) -> Option<u64> {
         let _p = cost::scope(Part::Frames);

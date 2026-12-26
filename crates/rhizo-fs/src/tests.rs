@@ -2,7 +2,7 @@ use super::*;
 use proptest::prelude::*;
 use std::collections::BTreeMap as Map;
 
-const RW: OpenFlags = OpenFlags {
+pub(crate) const RW: OpenFlags = OpenFlags {
     read: true,
     write: true,
     create: true,
@@ -11,7 +11,7 @@ const RW: OpenFlags = OpenFlags {
     append: false,
     directory: false,
 };
-const RDONLY: OpenFlags = OpenFlags {
+pub(crate) const RDONLY: OpenFlags = OpenFlags {
     read: true,
     write: false,
     create: false,
@@ -21,7 +21,7 @@ const RDONLY: OpenFlags = OpenFlags {
     directory: false,
 };
 
-fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
     let fd = fs.open(None, path, RDONLY, 0)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 1000];
@@ -36,7 +36,7 @@ fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
     let dir = OpenFlags {
         directory: true,
         ..RDONLY
@@ -332,7 +332,7 @@ fn unnamed_data_reads_back_and_goes_on_close() {
     assert_eq!(buf[..8], 7u64.to_le_bytes());
     assert_eq!(fs.read(fd, &mut buf, None), Ok(0));
     assert_eq!(fs.write(fd, b"x", Some(0)), Err(Error::BadFd));
-    assert_eq!(names(&mut fs, b"/"), [b".".to_vec(), b"..".to_vec()]);
+    assert_eq!(names(&mut fs, b"/"), [&b"."[..], b"..", b"dev"]);
     fs.close(fd).unwrap();
     assert_eq!(fs.data_bytes(), 0);
 }
@@ -462,7 +462,7 @@ fn rename_replaces_and_refuses_cycles() {
     fs.rename(None, b"/d/e", None, b"/e").unwrap();
     fs.chdir(b"/e").unwrap();
     assert_eq!(fs.getcwd(), b"/e");
-    assert_eq!(fs.stat(None, b"..").unwrap().links, 4);
+    assert_eq!(fs.stat(None, b"..").unwrap().links, 5);
 }
 
 #[test]
