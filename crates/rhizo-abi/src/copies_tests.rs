@@ -380,6 +380,8 @@ fn a_copy_of_tables_asks_what_the_cell_copied() {
 #[test]
 fn shared_file_data_counts_when_copied_and_not_when_dropped() {
     const BLOCK: u64 = files::FILE_BLOCK;
+    // The file's list, which copies do not share.
+    const LIST: u64 = 5 * rhizo_fs::SLOT_COST;
     for limit in [Quota::NONE.frames(), 1 << 20] {
         let free = limit == Quota::NONE.frames();
         let world = || {
@@ -408,7 +410,7 @@ fn shared_file_data_counts_when_copied_and_not_when_dropped() {
         w.frames.kernel = 100 * BLOCK;
         assert_eq!(w.call(46, &[FILE, 0]).0, 0, "ftruncate");
         let left = if free { 98 } else { 95 };
-        assert_eq!(w.frames.kernel, left * BLOCK, "{limit}");
+        assert_eq!(w.frames.kernel, left * BLOCK - LIST, "{limit}");
         drop(source);
 
         // A whole record shared: opened with `O_TRUNC`, or its last name and
@@ -428,7 +430,7 @@ fn shared_file_data_counts_when_copied_and_not_when_dropped() {
                 assert!(w.call(56, &[AT_FDCWD, DATA, 0o1001, 0]).0 > 0);
                 100 * BLOCK
             };
-            let back = if free && !alone { 0 } else { 5 * BLOCK };
+            let back = LIST + if free && !alone { 0 } else { 5 * BLOCK };
             assert_eq!(w.frames.kernel, left - back, "{limit} {alone} {unlink}");
         }
     }
