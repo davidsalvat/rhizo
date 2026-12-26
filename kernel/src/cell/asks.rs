@@ -256,7 +256,8 @@ impl Host {
     /// cell's creator grants it (design D10). Returns the grant of the
     /// cell's end. Refused, leaving nothing behind: `Invalid` for no
     /// rights or unknown ones, `NotFound` if the cell is not live, `Exists`
-    /// if it has one, and as the grant table refuses an endpoint.
+    /// if it has one, and as the grant table refuses an endpoint. The entry
+    /// of a cell loaded from bytes, whose endpoint closed, is replaced.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
         allow(
@@ -270,7 +271,14 @@ impl Host {
         }
         match self.with_live(id, |l| l.fs.rhizo_entry(None, &path(Place::Kernel)).is_ok()) {
             None => return Err(CapError::NotFound),
-            Some(true) => return Err(CapError::Exists),
+            Some(true) if with_net(|net| net.kernel_rights(id)) != 0 => {
+                return Err(CapError::Exists);
+            }
+            Some(true) => match self.change_files(id, |l| l.fs.rhizo_take(Place::Kernel)) {
+                Some(Ok(Kept::Socket(old))) => with_net(|net| net.release(old)),
+                Some(Err(rhizo_fs::Error::NoMemory)) => return Err(CapError::NoMemory),
+                _ => {}
+            },
             Some(false) => {}
         }
         let (g, s) = self.kernel_end(id, rights)?;

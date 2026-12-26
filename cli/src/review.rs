@@ -110,7 +110,8 @@ pub fn contents(fs: &mut Fs) -> Result<Files, String> {
     while let Some(dir) = dirs.pop() {
         for (name, kind) in entries(fs, if dir.is_empty() { b"/" } else { &dir })? {
             let path = [&dir, &b"/"[..], &name].concat();
-            if path == KEPT {
+            // What the kernel keeps: `/dev` has no contents, and no end.
+            if path == KEPT || matches!(kind, Kind::Device(_)) {
                 continue;
             }
             if kind == Kind::Dir {
