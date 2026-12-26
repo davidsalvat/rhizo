@@ -1101,6 +1101,13 @@ pub struct TagPool {
 }
 
 impl TagPool {
+    /// No tags: every cell gets 0.
+    pub const NONE: Self = Self {
+        used: Vec::new(),
+        max: 0,
+        next: 1,
+    };
+
     /// Tags `1..=max` (`max` = 0: no tags, every cell gets 0).
     pub fn new(max: u16) -> Self {
         Self {
@@ -1952,7 +1959,8 @@ mod tests {
             Some(3),
             "next fit: the search goes on after the last tag handed out"
         );
-        assert_eq!(TagPool::new(0).alloc(), None, "no tags at all");
+        let mut none = TagPool::NONE;
+        assert_eq!(none.alloc(), None, "no tags at all");
     }
 
     #[test]
