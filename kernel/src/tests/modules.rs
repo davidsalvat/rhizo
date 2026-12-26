@@ -449,17 +449,20 @@ fn adds() {
 /// each ends. What each used is gone from the module budget and from the
 /// agent's limit, what the agent may use itself stays, and the add that no
 /// longer fits is refused (`EDQUOT`), also when each has the least CPU
-/// time there is and ends past its limit.
+/// time there is and ends past its limit. An agent saved or resumed on the
+/// way has what is left.
 fn modules_spend_their_cpu_time() {
-    let rounds = add_until_refused(2_000_000_000, 400_000_000);
+    let rounds = add_until_refused(2_000_000_000, 400_000_000, false);
     assert!(rounds >= 5, "{rounds} modules for two seconds of CPU time");
-    let rounds = add_until_refused(50_000_000, 1);
+    let rounds = add_until_refused(50_000_000, 1, false);
     assert!(rounds >= 1, "none fits");
+    add_until_refused(2_000_000_000, 400_000_000, true);
 }
 
 /// One agent with `budget` ns of CPU time for modules of `each` ns, as in
-/// [`modules_spend_their_cpu_time`]: how many it added.
-fn add_until_refused(budget: u64, each: u64) -> usize {
+/// [`modules_spend_their_cpu_time`]: how many it added. To `save`: saved,
+/// resumed and ended after two.
+fn add_until_refused(budget: u64, each: u64, save: bool) -> usize {
     use rhizo_control::cell::kernel;
     const SPIN: u64 = 20_000_000;
     let mut host = Host::new();
@@ -492,7 +495,7 @@ fn add_until_refused(budget: u64, each: u64) -> usize {
     assert!(host.freeze(spin));
     host.load_module(spin, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
-    let left = |host: &Host| {
+    let left = |host: &Host, agent| {
         let tree = host.tree();
         (
             tree.modules_left(agent).expect("agent").cpu_ns,
@@ -500,19 +503,19 @@ fn add_until_refused(budget: u64, each: u64) -> usize {
             tree.get(agent).expect("agent").limits().cpu_ns,
         )
     };
-    let (_, own, _) = left(&host);
-    let mut rounds = 0;
+    let lines = |h: &mut Host, agent| {
+        h.output(agent)
+            .map_or(0, |o| o.iter().filter(|&&b| b == b'\n').count())
+    };
+    let (_, own, _) = left(&host, agent);
+    let (mut rounds, mut told) = (0, 0);
     loop {
-        let before = left(&host);
-        let lines = |h: &mut Host| {
-            h.output(agent)
-                .map_or(0, |o| o.iter().filter(|&&b| b == b'\n').count())
-        };
+        let before = left(&host, agent);
         // One with little CPU time may be over before the agent tells of it.
         let mut module = None;
         host.run(|h| {
             module = module.or(h.tree().children(agent).next());
-            lines(h) > rounds || h.finished(agent).is_some()
+            lines(h, agent) > told || h.finished(agent).is_some()
         });
         if !host.output(agent).is_some_and(|o| o.ends_with(b"add 0\n")) {
             break;
@@ -561,13 +564,28 @@ fn add_until_refused(budget: u64, each: u64) -> usize {
         }
         let paid = used.min(before.0);
         assert_eq!(
-            left(&host),
+            left(&host, agent),
             (before.0 - paid, own, before.2 - paid),
             "round {rounds}: {used} ns used"
         );
         let shown = host.modules_shown(agent).expect("a policy");
         assert_eq!(shown.cpu_ns, before.0 - paid, "what `ps` says");
         rounds += 1;
+        if save && rounds == 2 {
+            // The file, and the agent resumed, have what is left.
+            let snapshot = host.suspend(agent).expect("suspended");
+            let bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
+            let file = Snapshot::from_bytes(bytes, arch::user::MACHINE, arch::mem::crc32c)
+                .expect("a snapshot");
+            assert_eq!(file.tree().spec.modules.budget().cpu_ns, before.0 - paid);
+            let agent = host
+                .resume(snapshot, Resume::Eager, false, false)
+                .unwrap_or_else(|_| panic!("not resumed"));
+            assert_eq!(left(&host, agent), (before.0 - paid, own, before.2 - paid));
+            assert!(host.kill(agent) && host.drop_template(spin));
+            return rounds;
+        }
+        told = lines(&mut host, agent);
         assert!(host.wake(agent), "it waits for the next");
     }
     host.run(|h| h.finished(agent).is_some());
