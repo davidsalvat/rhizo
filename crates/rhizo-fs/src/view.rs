@@ -646,9 +646,7 @@ impl Fs {
     /// one of them shares, before and after: forks that changed nothing yet
     /// go on sharing theirs.
     pub fn keep_own(&mut self, volume: &Volume, last: &mut Option<(Fs, Fs)>) -> Result<Parked> {
-        if let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) {
-            // Its names stay counted, or to count, as they were.
-            self.tables = after.tables.clone();
+        if self.keep_shared(last) {
             return Ok(Parked(Vec::new()));
         }
         let before = (Arc::strong_count(&self.tables) > 1).then(|| self.clone());
@@ -657,6 +655,18 @@ impl Fs {
             *last = Some((before, self.clone()));
         }
         Ok(open)
+    }
+
+    /// [`keep_own`](Self::keep_own) for files that share the tables `last`
+    /// carries: it copies nothing and leaves nothing to close. Returns
+    /// whether they do.
+    pub fn keep_shared(&mut self, last: &Option<(Fs, Fs)>) -> bool {
+        let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) else {
+            return false;
+        };
+        // Its names stay counted, or to count, as they were.
+        self.tables = after.tables.clone();
+        true
     }
 
     /// The files of a copy that holds none of its source's grants on views:

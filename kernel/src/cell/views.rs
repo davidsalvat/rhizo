@@ -169,6 +169,15 @@ pub(super) fn view_key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
     net.seal(&[u64::from(g), u64::from(holder), u64::from(rights.bits())])
 }
 
+/// Whether a change to `fs` may copy its tables: they are its own, or the
+/// memory for them is `held`; `Err` with what they take.
+fn tables_held(fs: &Fs, held: bool) -> Result<(), u64> {
+    match fs.own_cost().0 {
+        bytes if bytes > 0 && !held => Err(bytes),
+        _ => Ok(()),
+    }
+}
+
 impl Host {
     /// Grants live cell `receiver` a snapshot view of live cell `owner`'s
     /// directory `path`, mounted read-only at `at` (spec `files`, snapshot
@@ -369,26 +378,21 @@ impl Host {
     }
 
     /// Runs `op`, which takes a view from its files, on live cell or template
-    /// `holder`, with the memory for the tables it copies if others share
-    /// them (`cost`): kept images are dropped if that is what it takes, and
-    /// without it `holder` is to end, its files as they were. `None` then,
-    /// and if it is neither.
+    /// `holder`. While the memory for the tables it copies is not there
+    /// (`false`), `op` changes nothing and says how much that is: kept images
+    /// are dropped if that is what it takes, and without it `holder` is to
+    /// end, its files as they were. `None` then, and if it is neither.
     fn take_view<R>(
         &mut self,
         holder: u32,
-        cost: impl Fn(&Fs) -> u64,
-        mut op: impl FnMut(&mut Fs) -> R,
+        mut op: impl FnMut(&mut Fs, bool) -> Result<R, u64>,
     ) -> Option<R> {
-        let mut take = |held: bool, fs: &mut Fs| match cost(fs) {
-            bytes if bytes > 0 && !held => Err(bytes),
-            _ => Ok(op(fs)),
-        };
         let mut on_files = |host: &mut Self, held| {
-            if let Some(done) = host.with_live(holder, |l| take(held, &mut l.fs)) {
+            if let Some(done) = host.with_live(holder, |l| op(&mut l.fs, held)) {
                 return Some(done);
             }
             let template = host.templates.iter_mut().find(|t| t.0.id == holder)?;
-            Some(take(held, &mut template.1))
+            Some(op(&mut template.1, held))
         };
         let bytes = match on_files(self, false)? {
             Ok(done) => return Some(done),
@@ -442,24 +446,25 @@ impl Host {
         volume: &Volume,
         last: &mut Option<(Fs, Fs)>,
     ) -> Option<rhizo_fs::Parked> {
-        let last = core::cell::RefCell::new(last);
-        let cost = |fs: &Fs| match &**last.borrow() {
-            Some((before, _)) if fs.shares_with(before) => 0,
-            _ => fs.own_cost().0,
-        };
-        self.take_view(holder, cost, |fs| {
-            fs.keep_own(volume, &mut last.borrow_mut()).ok()
+        self.take_view(holder, |fs, held| {
+            if fs.keep_shared(last) {
+                return Ok(None);
+            }
+            tables_held(fs, held)?;
+            Ok(fs.keep_own(volume, last).ok())
         })?
     }
 
     /// Live cell or template `holder` loses its mount of `volume`; calls of its threads
     /// that wait for the volume's disk end, or are made again.
     fn unmount(&mut self, holder: u32, volume: &Volume) {
-        let cost = |fs: &Fs| fs.own_cost().0;
-        let gone = self.take_view(holder, cost, |fs| fs.unmount_live(volume).is_ok());
-        let woken = self.with_live(holder, |l| gone == Some(true) && l.disk_answered());
+        let gone = self.take_view(holder, |fs, held| {
+            tables_held(fs, held)?;
+            Ok(fs.unmount_live(volume).is_ok())
+        });
+        let woken = gone.and_then(|gone| self.with_live(holder, |l| gone && l.disk_answered()));
         if woken.is_none() {
-            // It ended, is suspended, or is a template.
+            // It ended, is to end, is suspended, or is a template.
             volumes::take_answered(holder);
             volumes::close_parked(holder, volume);
         }
