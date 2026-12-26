@@ -1729,6 +1729,30 @@ mod tests {
         assert_eq!(piece(&mut w).0, LONG as i64);
     }
 
+    /// A `munmap` cut half way: a signal for its thread waits for its end,
+    /// also when the kernel goes on with it and not the thread.
+    #[test]
+    fn signals_and_a_cut_unmapping() {
+        const RANGE: u64 = 0x4000_0000;
+        let unmap = |w: &mut World| {
+            w.cell.regs_mut().pc += 4;
+            w.call(215, &[RANGE, 6 << 20])
+        };
+        let (mut w, me, _) = long_call(SIGUSR1);
+        w.map(RANGE, 6 << 20, PageFlags::USER | PageFlags::NO_EXECUTE);
+        assert_eq!(unmap(&mut w).1, Outcome::Yield);
+        assert_eq!(w.cell.threads.open, me);
+        // Not from a thread of the cell, which would wait: from the host.
+        let signals = w.cell.signals.as_deref_mut().unwrap();
+        assert!(signals.post(SIGUSR1, me, Info::default()).is_ok());
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        w.abi.go_on(&mut w.cell);
+        assert_eq!(w.call(215, &[RANGE, 6 << 20]).1, Outcome::Yield);
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        assert_eq!(unmap(&mut w), (0, Outcome::Signal));
+        assert_eq!(w.deliver(), Delivered::Handler);
+    }
+
     /// A count that no call left, as a forged snapshot has it, moves no
     /// part of a call that counts none.
     #[test]

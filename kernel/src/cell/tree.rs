@@ -840,8 +840,11 @@ impl Host {
                         ending: Ending::Killed,
                         output: Vec::new(),
                         lost: 0,
+                        short: None,
                         cpu_ns: 0,
+                        #[cfg(feature = "ktest")]
                         cpus: 0,
+                        #[cfg(feature = "ktest")]
                         peak: 0,
                         aside: 0,
                     });
@@ -1500,8 +1503,11 @@ impl Host {
                 ending: Ending::Killed,
                 output: Vec::new(),
                 lost: 0,
+                short: None,
                 cpu_ns: 0,
+                #[cfg(feature = "ktest")]
                 cpus: 0,
+                #[cfg(feature = "ktest")]
                 peak: 0,
                 aside: 0,
             });

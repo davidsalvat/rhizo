@@ -5,6 +5,8 @@ use crate::arch::cpu::{self, CpuTlb};
 use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
+#[cfg(feature = "cells")]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "cells")]
 use rhizo_core::smp::MAX_CPUS;
@@ -365,9 +367,46 @@ fn leaves_plenty(f: &FrameAllocator<'_>, count: u64) -> bool {
 #[cold]
 #[inline(never)]
 fn leaves_enough(f: &FrameAllocator<'_>, count: u64, holds: u64) -> bool {
-    (f.free_frames() as u64)
-        .checked_sub(kept_frames(f) + count)
-        .is_some_and(|left| left >= PLENTY.load(Ordering::Relaxed) || holds <= 3 * left)
+    let left = (f.free_frames() as u64).checked_sub(kept_frames(f) + count);
+    if left.is_some_and(|left| left >= PLENTY.load(Ordering::Relaxed) || holds <= 3 * left) {
+        return true;
+    }
+    let by = left.map_or(Refused::Full, |_| Refused::Rule);
+    refuse(by);
+    false
+}
+
+/// Who refused a cell memory (change `finite-default-limits`, design D6).
+#[cfg(feature = "cells")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The rule for cells without a memory limit.
+    Rule = 1,
+    /// Nothing is left for cells.
+    Full = 2,
+    /// The cell's own memory limit.
+    Limit = 3,
+}
+
+/// The last [`Refused`] on each CPU, 0 for none.
+#[cfg(feature = "cells")]
+static REFUSED: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+
+/// Notes that a cell was refused memory on this CPU.
+#[cfg(feature = "cells")]
+pub fn refuse(by: Refused) {
+    REFUSED[cpu::index()].store(by as u8, Ordering::Relaxed);
+}
+
+/// Who last refused a cell memory on this CPU since the last call.
+#[cfg(feature = "cells")]
+pub fn refused() -> Option<Refused> {
+    match REFUSED[cpu::index()].swap(0, Ordering::Relaxed) {
+        0 => None,
+        1 => Some(Refused::Rule),
+        2 => Some(Refused::Full),
+        _ => Some(Refused::Limit),
+    }
 }
 
 /// [`leaves_enough`] for an allocation, which notes in [`LOW`] that little
@@ -422,6 +461,35 @@ pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
 #[cfg(feature = "cells")]
 pub fn release_aside() {
     RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+}
+
+/// What each CPU held in [`ASIDE`] when a queue asked for its own
+/// ([`set_aside_within`]).
+#[cfg(feature = "cells")]
+static OUTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// [`set_aside`] of what `ask` asks for, beside what this CPU may hold
+/// already: a copy holds memory for its tables while the queues of its
+/// channels grow. What it held stays set aside, and is the CPU's again after
+/// [`release_within`], or at once if `ask` is refused.
+#[cfg(feature = "cells")]
+pub fn set_aside_within(ask: impl FnOnce() -> bool) -> bool {
+    let (aside, outer) = (&ASIDE[cpu::index()], &OUTER[cpu::index()]);
+    let held = aside.swap(0, Ordering::Relaxed);
+    let given = ask();
+    match given {
+        true => outer.store(held, Ordering::Relaxed),
+        false => aside.store(held, Ordering::Relaxed),
+    }
+    given
+}
+
+/// [`release_aside`] of what [`set_aside_within`] gave.
+#[cfg(feature = "cells")]
+pub fn release_within() {
+    release_aside();
+    let held = OUTER[cpu::index()].swap(0, Ordering::Relaxed);
+    ASIDE[cpu::index()].store(held, Ordering::Relaxed);
 }
 
 /// The kernel heap took `count` frames: those set aside for the copy this

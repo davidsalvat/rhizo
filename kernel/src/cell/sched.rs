@@ -296,12 +296,17 @@ fn may_join(sched: &Scheduler<Box<Live>, Option<Fair>>, cpu: usize, g: GangPtr) 
 impl Host {
     /// Whether a cell is ready for this CPU, the boot one: queued, or run by
     /// other CPUs with threads left for more. One that a change of its
-    /// sockets woke counts, whoever made it: it joins the queue here.
+    /// sockets woke counts, whoever made it: it joins the queue here. So
+    /// does one whose sleep ended, for any CPU: this one's next look for a
+    /// cell queues it.
     pub fn wants_cpu(&self) -> bool {
         self.shared.with(|s| {
-            wake_woken(s, 0, now_ns);
+            let now = now_ns();
+            wake_woken(s, 0, || now);
             let gang = |g| may_join(&s.sched, 0, g);
-            s.sched.is_wanted(0) || s.gangs.offering(now_ns()).any(gang)
+            s.sched.is_wanted(0)
+                || s.sched.next_wake().is_some_and(|at| at <= now)
+                || s.gangs.offering(now).any(gang)
         })
     }
 }
@@ -376,7 +381,7 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
     // Lock order: the host's, then the sockets.
     NET.with(|net| {
         // Input sent to a cell wakes it: it is in its standard input first.
-        deliver_waiting(&mut s.sched, net);
+        deliver_waiting(s, net);
         net.drain_woken(|id| {
             let waited = s.sched.wake(cpu, id, |live| {
                 live.cell.threads.wake_io();
@@ -444,6 +449,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                 // Its last slice, without its teardown (design D3 of
                 // `charge-gangs`).
                 charge_if_shared(s, cpu, live.cell.id);
+                s.sched.uncount(live.cell.id);
             });
             (Some(end(live, ending)), None)
         }
@@ -514,17 +520,18 @@ fn slice(cpu: usize) -> (u64, u64) {
     (now.saturating_sub(taken), now)
 }
 
-/// [`charge`], only while cells share by weight.
+/// [`charge`], only while cells share by weight or their time is counted.
 #[inline(always)]
 pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
-    if s.sched.shares().is_some() {
+    if s.sched.takes_slices() {
         charge(s, cpu, id);
     }
 }
 
 /// Charges cell `id` the slice it just ran on `cpu`, before it is put back
 /// (design D23 of `add-cell-hierarchy`): a subtree past its CPU cap leaves
-/// the run queues until its period ends. Only while cells share by weight.
+/// the run queues until its period ends, and its count grows if it has one
+/// (design D2 of `show-cell-usage`). Only while either is on.
 #[inline(never)]
 fn charge(s: &mut Shared, cpu: usize, id: u32) {
     let (ns, now) = slice(cpu);
@@ -642,8 +649,11 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             ending,
             output,
             lost,
+            short: live.short,
             cpu_ns: live.cell.cpu_ns,
+            #[cfg(feature = "ktest")]
             cpus: live.cpus,
+            #[cfg(feature = "ktest")]
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };

@@ -154,31 +154,41 @@ result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
 - a thread that faults between two pieces (its code page is gone) enters its
-  handler with the call not made: it is made from its start after it;
+  handler with the call not made: it is made from its start after it. A
+  memory call can take that page away itself, or put other code there. So the
+  kernel goes on with a memory call itself, and the thread runs none of its
+  code before the end;
 - any other leaves a thread that is *runnable* with progress to go on. When
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
 
-**Snapshots: no new format version.** Bits 30 and 31 never leave memory.
+**Snapshots: no new format version.** Bits 29 to 31 never leave memory.
 When a cell is suspended between two pieces:
 
 | Call | In the snapshot | Why it is right |
 |---|---|---|
 | `read`, `write` and the like | the count | A runnable thread with a count goes on from it, as after a volume's wait |
 | `getrandom` | nothing: made again from its start | the bytes are random either way |
-| `munmap`, `mprotect` | the same | What is done is a hole, or has its new permission. Doing it again changes nothing, and other threads map in between only after a load, which is the order "their call, then this one" |
-| `mmap` with `MAP_FIXED` | the same | it unmaps its range first, as it does today |
-| `mmap` elsewhere, `brk` that grows | the same, after the suspend unmapped its part | see below |
+| memory calls | nothing: made again from its start | see below |
 
-The last row is the hard one: made again, the call would find its own pages
-where it wants to map. The suspend unmaps the part first. Nobody was told
-its address, and its pages are zero, so nothing is lost. That costs almost
-nothing with 2 MiB pages. If memory is so split that the call got 4 KiB
-pages only, it is about 32 ms at 1 GiB, in one hold of the host: rare, and
-known (#628).
+A memory call made again takes effect as a whole then, after whatever the
+other threads did since the load, as if it had come later: what it took away
+goes again, what it mapped is mapped anew. Three things need care:
 
-**Copies of a live cell, or of a template.** A memory call keeps its
-progress in a copy, which has the same tables: none of the above is needed.
+- **`mmap` with `MAP_FIXED`** never leaves a hole between two turns (D3), as
+  another thread may use that memory all the time.
+- **`mmap` elsewhere, and a heap that grows,** would meet their own pages. The
+  suspend takes these back first, at most what one call mapped, and then need
+  not look at them itself. If a copy of the cell shares the tables and there
+  is no memory for one of its own, the suspend is refused as one that does
+  not fit, and the call goes on and fails with `ENOMEM`.
+- **Code that maps other code over itself** is made again from what is there
+  by then. Only a program that replaces the instruction it is at can tell.
+
+The suspend does not go on with the call instead: 1 GiB to zero takes far
+longer than a suspend, and the host would wait for it.
+
+**Copies of a live cell.** A memory call keeps its progress in a copy, which has the same tables: none of the above is needed.
 `getrandom` does not: each copy makes it again from its first byte, and the
 cell copied goes on. Kept, the bytes given before the copy would be the same
 in the cell and in all its copies, in a call that returns after it. A
@@ -213,12 +223,23 @@ These return no count, so a program must not see that they were cut.
   today to refuse part of a 2 MiB page. Only the pages at its two ends can
   lie partly outside, so two translations do. `mprotect` with
   `PROT_WRITE | PROT_EXEC` checks every page: its check is cut like its
-  work, with a second mark, bit 30, for "still checking".
+  work, and a second mark, bit 30, says that the work has begun. Any other
+  `mprotect` finds a missing page where it comes to it, as on Linux.
+- **`mmap` with `MAP_FIXED` replaces its range part by part**: what a part
+  held goes in the same turn as its new pages come. Today all goes first.
+  Another thread that reads the range meanwhile without a lock can see new
+  memory in one part and old memory in a later one.
+  And a part has no use of the memory that later parts give back: near the
+  cell's limit, a file mapped over a range that is empty at its start and
+  full at its end can find no memory where today it does.
 - **A part done is not done again** while the cell stays in memory.
-- **Ranges change at the end**, as now: write-or-execute and wipe ranges
-  are set by the last piece, computed again by it.
-- **A failure in the middle.** `mmap` undoes what it mapped, also in
-  pieces: bit 30 marks the way back. `munmap` and `mprotect` leave what is
+- **Ranges change** at the end of `munmap` and of an `mprotect` that makes
+  write-or-execute pages, and at the start of `mmap` and of any other
+  `mprotect`.
+- **Pages still in the snapshot** go with the part they are in: a copy of the
+  cell brings in every one that is left.
+- **A failure in the middle.** `mmap` leaves its range empty, as today, also
+  in pieces: bit 29 marks the way back. `munmap` and `mprotect` leave what is
   done, as Linux's `mprotect` does.
 - **Memory is asked for once**, by the first piece, as `can_map` does now.
   Another cell can still take it before the last, and then the call fails
@@ -241,8 +262,8 @@ given so far.
 
 **Others wait:**
 
-- *memory calls*, or a thread could map inside another's `munmap`, or meet
-  the hole that `MAP_FIXED` opens for a moment, which would end the cell;
+- *memory calls*, or a thread could map inside another's `munmap`, and lose
+  part of it;
 - *`read` and `write` at the descriptor's own offset*. The offset has moved
   by the part done, and the call finds its start from it. A sibling that
   reads on the same descriptor meanwhile would shift the rest. Linux makes
@@ -255,10 +276,15 @@ While such a call is cut:
   instruction, runnable, and its CPU takes the open call instead;
 - a **page fault** of a sibling does the same: the thread goes back to the
   instruction that faulted, and faults again, or not, once the call ended.
-  It is not looked into first, as the hole it met may be the call's.
+  It is not looked into first, as the hole it met may be the call's;
+- a **signal** for a sibling waits: its frame could be written in the range.
 
-This is looked at only where a cell has several threads and takes its lock
-already. A cell with one thread pays nothing. It comes with the memory calls
+The mark is the thread's identifier, in the cell's threads. A copy has it
+too, as its tables are as far. In a snapshot it is gone with the progress
+(D2).
+
+This is looked at where a cell has several threads and takes its lock
+already, and at each turn of a cell. It comes with the memory calls
 (task 2.1), the first to need it.
 
 ## D5. What is not cut by a piece of the range
@@ -269,9 +295,9 @@ already. A cell with one thread pays nothing. It comes with the memory calls
   and counts against its memory until it is freed. A suspend frees it
   first: 4 ms at most.
 - **Pages still in the snapshot.** `munmap` looks at every one of them on
-  each call, whatever its length. It is made to look only at those of its
-  range, if they are sorted by address. If not, the pass is cut as above;
-  task 2.2 finds out.
+  each call, whatever its length. They are sorted by address, so it looks
+  only at those of its range (task 2.1). In a cell with a memory limit it
+  still counts all that are left, to know what they will take: task 2.2.
 
 ## D6. A descriptor closed or replaced under a call
 

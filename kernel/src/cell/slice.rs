@@ -84,6 +84,18 @@ pub(super) fn syscall(
     (outcome, tlb.shrank || pager_tlb.shrank)
 }
 
+/// Goes on with the memory call of `live` cut half way, in place of its
+/// thread (design D4 of `bound-long-calls`).
+#[cold]
+#[inline(never)]
+fn go_on(live: &mut Live) -> Outcome {
+    live.abi.go_on(&mut live.cell);
+    let pt = PageTable::<Format>::from_root(live.cell.root);
+    let (outcome, _) = syscall(live, pt, false, None);
+    live.clean = 0; // the cell's tables may not be loaded here
+    outcome
+}
+
 /// Whether calls of `live`'s threads woke threads of their own cell waiting
 /// on descriptors (two threads talking over loopback, design D5 of
 /// `add-cell-hierarchy`): then they are woken here, to run in this slice,
@@ -136,6 +148,7 @@ pub(super) fn run_slice(
         match park::unpark(&mut live) {
             // Its tables do not fit: it ends as a fault on memory would.
             park::Unparked::Refused => {
+                live.short = short(&live.frames);
                 give_back(shared, cpu, live, Back::End(Ending::Fault));
                 return;
             }
@@ -187,6 +200,17 @@ pub(super) fn run_slice(
     user::cpu_view(|| live.cell.cpu.hides());
     // Each thread that runs in the slice (design D2 of `add-threads`).
     let back = 'thread: loop {
+        // Its thread is the current one, and runs none of its code before
+        // the end of its call (design D4 of `bound-long-calls`).
+        if live.cell.threads.open != 0 {
+            match go_on(&mut live) {
+                Outcome::Yield => {
+                    key = fp_key(live.cell.id, live.cell.threads.current().tid);
+                    break 'thread Back::Requeue;
+                }
+                _ => continue 'thread,
+            }
+        }
         key = fp_key(live.cell.id, live.cell.threads.current().tid);
         // Signals the thread can take, before its code runs (design D4 of
         // `add-signals`): at its turn, after a call that made one
@@ -343,6 +367,10 @@ pub(super) fn run_slice(
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
                         continue 'thread;
+                    }
+                    if last_try(&mut live, &pt, None, &fault) {
+                        live.clean = flushed_by_kernel_on(cpu);
+                        continue;
                     }
                     let mut services = KernelServices {
                         capture: live.output.as_mut(),
