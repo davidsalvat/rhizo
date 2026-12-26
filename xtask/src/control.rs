@@ -697,6 +697,22 @@ pub fn measure(
     skipped: &mut Vec<(String, String)>,
 ) -> Result {
     let kernel = build_kernel(Profile::Release, &["control"])?;
+    if let Ok(to) = std::env::var("PROBE_KEEP") {
+        std::fs::copy(&kernel, to).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if std::env::var("PROBE_RUN").is_ok() {
+        for round in 0..4 {
+            for vmm in [Vmm::Firecracker, Vmm::CloudHypervisor] {
+                for which in ["old", "new"] {
+                    if let Err(e) = probe(vmm, Path::new(which), accel, round) {
+                        println!("PROBE failed {} {which}: {e}", vmm.id());
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     for &vmm in vmms {
         if vmm.unavailable_reason(accel).is_some() {
             continue; // already reported by the boot benchmark
@@ -8309,4 +8325,107 @@ mod tests {
         // A host's time below the agent's (clocks apart) is no time.
         assert_eq!(turn.split(50), [0, 0, 300]);
     }
+}
+
+/// Probe: requests beside nothing, beside a cell that computes, and 64 at a
+/// time beside one.
+fn probe(vmm: Vmm, kernel: &Path, accel: Accel, round: usize) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
+    let us = |d: Duration| d.as_secs_f64() * 1e6;
+    let say = |what: &str, mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        println!(
+            "PROBE {} {} {round} {what} median {:.1} worst {:.1}",
+            vmm.id(),
+            kernel.display(),
+            v[v.len() / 2],
+            v[v.len() - 1]
+        );
+    };
+    let run = |argv: &[&str]| {
+        Request::Run(Run {
+            image: argv[0].into(),
+            argv: argv.iter().map(|w| Vec::from(*w)).collect(),
+            ..Run::default()
+        })
+    };
+    let Body::Cell(idle) = done(&mut vm, &run(&["idle"]))?.0 else {
+        return Err("no cell".into());
+    };
+    thread::sleep(Duration::from_millis(300));
+    for beside in ["nothing", "spin"] {
+        let mut spin = None;
+        if beside == "spin" {
+            if let Body::Cell(c) = done(&mut vm, &run(&["spin"]))?.0 {
+                spin = Some(c);
+            }
+        }
+        let mut lists = Vec::new();
+        for _ in 0..500 {
+            lists.push(us(done(&mut vm, &Request::List)?.1));
+        }
+        say(&format!("list beside {beside}"), lists);
+        let mut spaced = Vec::new();
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(5));
+            spaced.push(us(done(&mut vm, &Request::List)?.1));
+        }
+        say(&format!("spaced list beside {beside}"), spaced);
+        let mut forks = Vec::new();
+        for _ in 0..50 {
+            let (Body::Cells(kids), took) = done(&mut vm, &Request::fork(idle, 1))? else {
+                return Err("no fork".into());
+            };
+            forks.push(us(took));
+            for k in kids {
+                done(&mut vm, &Request::Kill(k))?;
+                done(&mut vm, &Request::Kill(k))?;
+            }
+        }
+        say(&format!("fork beside {beside}"), forks);
+        if let Some(c) = spin {
+            done(&mut vm, &Request::Kill(c))?;
+            done(&mut vm, &Request::Kill(c))?;
+        }
+    }
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        waits.push(busy_host_wait(&mut vm)?);
+    }
+    say("cell beside 64 requests", waits);
+    // The replies to 64 at once, beside a cell that computes.
+    let Body::Cell(c) = done(&mut vm, &run(&["spin"]))?.0 else {
+        return Err("no cell".into());
+    };
+    let mut sent = std::collections::HashMap::new();
+    for _ in 0..64 {
+        let t = Instant::now();
+        sent.insert(vm.submit(&Request::List)?, t);
+    }
+    let (mut took, t0) = (Vec::new(), Instant::now());
+    while !sent.is_empty() {
+        match vm.next(Duration::from_secs(30)) {
+            Some(Event::Frame(f)) => {
+                if let Some(t) = sent.remove(&f.id) {
+                    took.push(us(t.elapsed()));
+                    if t0.elapsed() < Duration::from_secs(2) {
+                        let t = Instant::now();
+                        sent.insert(vm.submit(&Request::List)?, t);
+                    }
+                }
+            }
+            Some(Event::Exited) | None => return Err("no answer".into()),
+            Some(_) => {}
+        }
+    }
+    println!(
+        "PROBE {} {} {round} answered in 2 s: {}",
+        vmm.id(),
+        kernel.display(),
+        took.len()
+    );
+    say("one of 64 requests beside spin", took);
+    done(&mut vm, &Request::Kill(c))?;
+    Ok(())
 }
