@@ -471,12 +471,15 @@ const EBADF: u64 = -9i64 as u64;
 /// which may replace the descriptor meanwhile, or signal state, as a signal
 /// may end the call, waits on descriptors in the format: whoever restores
 /// it has it make the call again (design D6 of `bound-long-calls`). A call a
-/// sibling ended already is over in it.
+/// sibling ended already is over in it. One cut between two pieces waits the
+/// same way, but for one at its descriptor's own offset, for whose end its
+/// siblings wait (`open`): it is saved as one that computes, with its count.
 fn thread_words<'t>(
     t: &'t Thread,
     machine: Machine,
     alone: bool,
     signaled: bool,
+    open: u32,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
@@ -492,7 +495,10 @@ fn thread_words<'t>(
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
         Wait::Again if !alone || signaled => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Answered if !alone => (3, 0, 0, NO_DEADLINE),
-        Wait::Ready | Wait::Again | Wait::Answered => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Cut if !alone && t.tid != open => (3, 0, 0, NO_DEADLINE),
+        Wait::Ready | Wait::Again | Wait::Answered | Wait::Cut => {
+            (0, 0, 0, kept.map_or(NO_DEADLINE, left))
+        }
         Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
@@ -709,10 +715,11 @@ impl Snapshot {
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
         let alone = cell.threads.len() == 1;
         let signaled = cell.signals.is_some();
+        let open = cell.threads.open;
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, machine, alone, signaled, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, signaled, open, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -1524,8 +1531,11 @@ impl Snapshot {
         };
         let next_tid = u64_at(&self.bytes, HEADER + 24) as u32;
         // Validated by `from_bytes` or written by `capture`: never empty.
-        Threads::from_parts((0..self.thread_count()).map(thread).collect(), next_tid)
-            .unwrap_or_else(|| Threads::new(Thread::new(1, Registers::default())))
+        let mut threads =
+            Threads::from_parts((0..self.thread_count()).map(thread).collect(), next_tid)
+                .unwrap_or_else(|| Threads::new(Thread::new(1, Registers::default())));
+        threads.reopen();
+        threads
     }
 
     /// The deadlines of the calls on descriptors the threads make again

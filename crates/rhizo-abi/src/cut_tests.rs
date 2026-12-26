@@ -1,7 +1,7 @@
-//! Memory calls that give up the CPU between two parts (designs D3 and D4
-//! of `bound-long-calls`).
+//! Memory calls that give up the CPU between two parts, and calls that move
+//! bytes between two pieces (designs D2 to D4 of `bound-long-calls`).
 
-use super::tests::World;
+use super::tests::{DATA, World};
 use super::*;
 use proptest::prelude::*;
 use rhizo_cell::threads::Wait;
@@ -60,7 +60,13 @@ fn whole_saved(w: &mut World, nr: u64, a: &[u64], saves: u32) -> (i64, u32) {
     let pc = w.cell.regs().pc;
     let mut cuts = 0;
     loop {
-        match call(w, nr, a) {
+        let turn = if w.cell.threads.open == 0 {
+            call(w, nr, a)
+        } else {
+            w.abi.go_on(&mut w.cell);
+            w.call(nr, a)
+        };
+        match turn {
             (_, Outcome::Yield) => {
                 assert_eq!(w.cell.regs().pc, pc, "back at its call");
                 cuts += 1;
@@ -361,4 +367,252 @@ fn the_way_back_is_cut_too() {
     assert_eq!(result, -ENOMEM);
     assert_eq!(pages(&w, end + 9 * LARGE), [BASE]);
     assert!(cuts > 8 + 2, "{cuts}");
+}
+
+const CLOSE: u64 = 57;
+const READ: u64 = 63;
+const WRITE: u64 = 64;
+const READV: u64 = 65;
+const WRITEV: u64 = 66;
+const PREAD: u64 = 67;
+const PWRITE: u64 = 68;
+/// Bytes a call on a file moves before it looks, and on the console.
+const PIECE: u64 = 64 << 10;
+const CONSOLE_PIECE: u64 = 4 << 10;
+/// What the long calls below move: four pieces and a bit.
+const LONG: u64 = 4 * PIECE + 5000;
+/// Where the lists of buffers are.
+const LIST: u64 = DATA + 0x800;
+
+fn byte(i: u64) -> u8 {
+    (i % 251) as u8
+}
+
+/// A cell with `LONG` bytes at `BASE + 1`, each telling its place if
+/// `filled`, a file of as many such bytes after ten others, its descriptor
+/// at the tenth, and a thread that waits for nothing. Its CPU is wanted all
+/// the time.
+fn long_file(filled: bool) -> (World, u64, u32) {
+    let (mut w, _) = mapped(&[(0, LONG / FRAME_SIZE + 2)]);
+    let bytes: Vec<u8> = (0..LONG).map(byte).collect();
+    let how = rhizo_fs::OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    let fd = w.fs.open(None, b"/f", how, 2).unwrap();
+    w.fs.write(fd, &[255; 10], None).unwrap();
+    for part in bytes.chunks(4096) {
+        w.fs.write(fd, part, None).unwrap();
+    }
+    w.fs.set_offset(fd, 10).unwrap();
+    w.poke(
+        BASE + 1,
+        &if filled {
+            bytes
+        } else {
+            vec![0; LONG as usize]
+        },
+    );
+    w.services.wanted = true;
+    let other = w.cell.threads.spawn(*w.cell.regs(), 0).unwrap();
+    (w, fd.into(), other)
+}
+
+fn in_file(w: &mut World, fd: u64, at: u64, len: u64) -> Vec<u8> {
+    let mut out = vec![0; len as usize];
+    let mut done = 0;
+    while done < out.len() {
+        let at = Some(at + done as u64);
+        match w.fs.read(fd as u32, &mut out[done..], at).unwrap() {
+            0 => break,
+            n => done += n,
+        }
+    }
+    out.truncate(done);
+    out
+}
+
+/// A list of `parts` buffers, one after another from `BASE + 1`, over `LONG`
+/// bytes.
+fn list(w: &mut World, parts: u64) -> [u64; 2] {
+    let each = LONG / parts;
+    for i in 0..parts {
+        let len = if i == parts - 1 {
+            LONG - i * each
+        } else {
+            each
+        };
+        w.poke(LIST + i * 16, &(BASE + 1 + i * each).to_le_bytes());
+        w.poke(LIST + i * 16 + 8, &len.to_le_bytes());
+    }
+    [LIST, parts]
+}
+
+/// Each call moves all its bytes, once and to their places, and gives up the
+/// CPU after every piece, or the end of the buffer after one.
+#[test]
+fn cut_reads_and_writes_are_whole() {
+    let all: Vec<u8> = (0..LONG).map(byte).collect();
+    for parts in [0, 1, 3, 100] {
+        for own in [true, false] {
+            if parts > 0 && !own {
+                continue;
+            }
+            let args = |w: &mut World, fd: u64, at: u64| match parts {
+                0 => vec![fd, BASE + 1, LONG, at],
+                n => [vec![fd], list(w, n).to_vec()].concat(),
+            };
+            let (mut w, fd, _) = long_file(false);
+            let a = args(&mut w, fd, 10);
+            let nr = if parts > 0 {
+                READV
+            } else {
+                [PREAD, READ][usize::from(own)]
+            };
+            let (n, cuts) = whole(&mut w, nr, &a);
+            assert_eq!(n, LONG as i64);
+            assert!((3..=5).contains(&cuts), "{nr}, {parts}: {cuts}");
+            assert!(w.peek(BASE + 1, LONG as usize) == all, "{nr}, {parts}");
+            let after = w.fs.read_position(fd as u32, None).unwrap();
+            assert_eq!(after, if own { 10 + LONG } else { 10 });
+
+            let (mut w, fd, _) = long_file(true);
+            w.fs.set_offset(fd as u32, 77).unwrap();
+            let a = args(&mut w, fd, 77);
+            let nr = if parts > 0 {
+                WRITEV
+            } else {
+                [PWRITE, WRITE][usize::from(own)]
+            };
+            let (n, cuts) = whole(&mut w, nr, &a);
+            assert_eq!(n, LONG as i64);
+            assert!((3..=5).contains(&cuts), "{nr}, {parts}: {cuts}");
+            assert!(in_file(&mut w, fd, 77, LONG + 1) == all, "{nr}, {parts}");
+            let after = w.fs.read_position(fd as u32, None).unwrap();
+            assert_eq!(after, if own { 77 + LONG } else { 77 });
+        }
+    }
+}
+
+/// The console too, however its bytes are split.
+#[test]
+fn a_cut_console_write_is_whole() {
+    for parts in [0, 1, 100] {
+        let (mut w, _, other) = long_file(true);
+        let (nr, a) = match parts {
+            0 => (WRITE, [1, BASE + 1, LONG]),
+            n => {
+                let [at, n] = list(&mut w, n);
+                (WRITEV, [1, at, n])
+            }
+        };
+        let me = w.cell.threads.current().tid;
+        assert_eq!(call(&mut w, nr, &a).1, Outcome::Yield);
+        // Others go on meanwhile.
+        assert!(w.cell.threads.make_current(other));
+        assert_eq!(call(&mut w, WRITE, &[1, DATA, 0]).1, Outcome::Resume);
+        assert!(w.cell.threads.make_current(me));
+        let (n, cuts) = whole(&mut w, nr, &a);
+        assert_eq!(n, LONG as i64);
+        // At most a buffer more than a piece.
+        assert!(u64::from(cuts) >= LONG / (2 * CONSOLE_PIECE), "{cuts}");
+        let all: Vec<u8> = (0..LONG).map(byte).collect();
+        assert!(w.services.console.bytes() == all, "{parts}");
+    }
+}
+
+/// While a `read` at the descriptor's own offset is cut, another thread that
+/// reads there waits for its end; one cut at an offset of its own keeps
+/// nobody, and ends with its count when its descriptor is closed.
+#[test]
+fn threads_beside_a_cut_read() {
+    let (mut w, fd, other) = long_file(false);
+    let me = w.cell.threads.current().tid;
+    let read = [fd, BASE + 1, LONG];
+    assert_eq!(call(&mut w, READ, &read).1, Outcome::Yield);
+    assert_eq!(w.cell.threads.open, me);
+    assert!(w.cell.threads.make_current(other));
+    let pc = w.cell.regs().pc;
+    assert_eq!(call(&mut w, READ, &[fd, DATA, 8]).1, Outcome::Block);
+    assert_eq!(w.cell.regs().pc, pc, "at its call again");
+    // The kernel goes on with the call itself.
+    let mut outcome = Outcome::Yield;
+    while outcome == Outcome::Yield {
+        w.abi.go_on(&mut w.cell);
+        assert_eq!(w.cell.threads.current().tid, me);
+        outcome = w.call(READ, &read).1;
+    }
+    assert_eq!((outcome, w.cell.threads.open), (Outcome::Resume, 0));
+    let all: Vec<u8> = (0..LONG).map(byte).collect();
+    assert!(w.peek(BASE + 1, LONG as usize) == all);
+    assert!(w.cell.threads.make_current(other));
+    assert_eq!(call(&mut w, READ, &[fd, DATA, 8]).0, 0, "at the end");
+
+    let pread = [fd, BASE + 1, LONG, 10];
+    assert!(w.cell.threads.make_current(me));
+    assert_eq!(call(&mut w, PREAD, &pread).1, Outcome::Yield);
+    let moved = w.cell.threads.current().done.into();
+    assert!((PIECE as i64..2 * PIECE as i64).contains(&moved), "{moved}");
+    assert!(w.cell.threads.make_current(other));
+    assert_eq!(call(&mut w, PREAD, &[fd, DATA, 8, 0]).0, 8);
+    assert_eq!(call(&mut w, CLOSE, &[fd]).0, 0);
+    let how = rhizo_fs::OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    assert_eq!(w.fs.open(None, b"/g", how, 2), Ok(fd as u32));
+    assert!(w.cell.threads.make_current(me));
+    assert_eq!(call(&mut w, PREAD, &pread), (moved, Outcome::Resume));
+}
+
+/// Another thread changes the list between two pieces: the call passes over
+/// what it moved in the list as it is now, and ends with its count if it
+/// holds no more.
+#[test]
+fn a_list_that_changes_between_two_pieces() {
+    // One buffer; after the first piece it is `now` bytes long, and followed
+    // by one of 100 bytes elsewhere.
+    for (now, moved) in [
+        (LONG / 2, LONG / 2 + 100),
+        (PIECE, PIECE + 100),
+        (PIECE - 50, PIECE + 50),
+        (10, PIECE),
+        (0, PIECE),
+    ] {
+        let (mut w, fd, _) = long_file(true);
+        w.fs.set_offset(fd as u32, 0).unwrap();
+        list(&mut w, 1);
+        w.poke(LIST + 16, &(BASE + 1).to_le_bytes());
+        w.poke(LIST + 24, &100u64.to_le_bytes());
+        let before = in_file(&mut w, fd, moved, 100);
+        let a = [fd, LIST, 2];
+        assert_eq!(call(&mut w, WRITEV, &a).1, Outcome::Yield);
+        w.poke(LIST + 8, &now.to_le_bytes());
+        assert_eq!(whole(&mut w, WRITEV, &a).0, moved as i64, "{now}");
+        assert_eq!(w.fs.read_position(fd as u32, None), Ok(moved));
+        assert_eq!(in_file(&mut w, fd, moved, 100), before, "none past it");
+        let first = in_file(&mut w, fd, 0, PIECE);
+        assert!((0..PIECE).all(|i| first[i as usize] == byte(i)));
+    }
+}
+
+/// A count a forged file gives a thread skips bytes of its own buffer.
+#[test]
+fn a_forged_count_skips_its_own_bytes() {
+    for (nr, own) in [(READ, true), (PREAD, false), (WRITE, true), (PWRITE, false)] {
+        for done in [1, LONG as u32, 0x7fff_f000] {
+            let (mut w, fd, _) = long_file(true);
+            w.cell.threads.current_mut().done = done;
+            let (n, _) = whole(&mut w, nr, &[fd, BASE + 1, LONG, 10]);
+            assert!(
+                n <= i64::from(done).max(LONG as i64),
+                "{nr} {own} {done}: {n}"
+            );
+            assert_eq!(w.cell.threads.current().done, 0);
+        }
+    }
 }

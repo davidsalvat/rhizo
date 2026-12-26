@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2]
+        n: [1, 2, 3, 4, 5, 6]
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
@@ -52,11 +52,14 @@ jobs:
       - name: One test
         run: |
           echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
-          for ref in ed7686b84d6608422c2eb8a42d21f6d5c330e344 80509ea9ccc6d0f213617adc32a5d3a3d57103a9; do git fetch -q --depth 1 origin $ref; git worktree add -q ../t-$ref FETCH_HEAD; done
-          for k in 1 2 3 4; do for ref in ed7686b84d6608422c2eb8a42d21f6d5c330e344 80509ea9ccc6d0f213617adc32a5d3a3d57103a9; do
-            (cd ../t-$ref && timeout 1500 cargo xtask --arch x86_64 bench --runs 3 --vmm qemu-q35 --no-reference --no-icount > ../log.txt 2>&1); r=$?
-            echo "RESULT $ref $k: exit $r"; grep -a 'cell.switch_ns\|cell.syscall_ns\|switch_domain\|thread_switch\|^error' ../log.txt | sed "s/^/RESULT $ref $k /"
-          done; done
+          for v in old new; do
+            git checkout -q HEAD -- kernel crates
+            python3 probe-only.py "$PWD" quotas:pages_given_up,smp:beside_long_prints,smp:cut_reads,smp:a_cut_unmapping,smp:cut_mappings,smp:unmapped_page,smp:several_cpus_at_once $v
+            for n in ktest ktest-smp; do for k in 1 2; do
+              RHIZO_JOBS=1 timeout 900 cargo xtask --arch x86_64 test --only $n --vmm qemu-q35 > log.txt 2>&1; r=$?
+              echo "RESULT $v $n $k: exit $r"; grep -a 'PANIC\|COUNTS\|MiB pend\|turns bes\|actual\|^error\|test result' log.txt | sed "s/^/RESULT $v $n $k: /"
+            done; done
+          done
         shell: bash {0}
   report:
     # The only job with write access, and only to issues: it runs no code
