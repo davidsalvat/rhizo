@@ -22,6 +22,11 @@ the kernel writes `DR6` back after each `#DB` of a cell.
 - A cell that steps itself over a bus lock gets one `#DB` for both. It is
   its own step: the cell gets the signal, as before.
 - `int1` and a step alone do what they did.
+- None is left pending into a `SYSCALL`. A load of SS holds a `#DB` back over
+  the next instruction, but only one that the load itself raises, and it locks
+  no more than the descriptor whose accessed bit it sets. Those a cell can name
+  are the 8-byte entries of our `GDT`, aligned to 8, so none crosses a line;
+  there is no local table.
 - A `#DB` in kernel code never comes here: it goes on being the kernel's
   own error. The CPU reports no bus lock at CPL 0.
 
