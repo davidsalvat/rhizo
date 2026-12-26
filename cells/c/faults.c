@@ -18,7 +18,8 @@
 // and, on x86_64, `step_entry K` (it steps the instruction K of `entry`
 // without a handler: the program ends by it), `bus_locks N` (N atomic
 // additions across two cache lines in each of two threads, with a system
-// call after each) and `step_bus_lock` (it steps one).
+// call after each), `few_bus_locks N` (it computes, with N of them on the
+// way) and `step_bus_lock` (it steps one).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -279,6 +280,17 @@ static void bus_locks(long n) {
     printf("bus locks ok\n");
 }
 
+static void few_bus_locks(int n) {
+    volatile unsigned long sum = 0;
+    for (int part = 0; part < 32; part++) {
+        for (unsigned long i = 0; i < 1000000; i++)
+            sum += i;
+        if (part < n)
+            __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
+    }
+    printf("bus locks ok\n");
+}
+
 static int steps_of(char *at) {
     steps = 0;
     __asm__ volatile(SET_TF "lock addq $1, (%0)\n nop\n" CLEAR_TF ::"r"(at) : "cc", "memory");
@@ -420,6 +432,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(part, "bus_locks") == 0 && argc > 2) {
         bus_locks(atol(argv[2]));
+        return 0;
+    }
+    if (strcmp(part, "few_bus_locks") == 0 && argc > 2) {
+        few_bus_locks(atoi(argv[2]));
         return 0;
     }
     if (strcmp(part, "step_bus_lock") == 0) {

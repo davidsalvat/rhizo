@@ -12,6 +12,7 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(no_cpu_has_a_local_descriptor_table),
     ktest_case!(every_cpu_runs_on_the_kernel_s_state),
     ktest_case!(bus_locks_of_cells_are_trapped),
+    ktest_case!(a_few_bus_locks_cost_a_cell_little),
     ktest_case!(a_cell_reads_the_counter),
     ktest_case!(the_timer_is_never_periodic_with_a_short_count),
     ktest_case!(the_clock_runs_at_the_apic_timer_s_rate),
@@ -71,6 +72,34 @@ fn bus_locks_of_cells_are_trapped() {
     host.run(|_| false);
     assert_eq!(host.finished(id).expect("ended").ending, Ending::OutOfCpu);
     assert_eq!(host.finished(other).expect("ended").ending, Ending::Exit(0));
+}
+
+/// A cell that computes and locks the bus 8 times on the way ends in about
+/// the time it takes without, beside a cell that never stops too: a slice
+/// that ends with the lock charges it no more than it used (design D3 of
+/// `trap-bus-locks`).
+fn a_few_bus_locks_cost_a_cell_little() {
+    use crate::cell::{Ending, Host, now_ns, test_image};
+    let time = |locks: &[u8]| {
+        let mut host = Host::new();
+        let spin = host.spawn(test_image("spin"), &[b"spin"], false, false);
+        let spin = spin.expect("spawn");
+        let start = now_ns();
+        let args: [&[u8]; 3] = [b"faults", b"few_bus_locks", locks];
+        let id = host.spawn(test_image("faults"), &args, true, true);
+        let id = id.expect("spawn");
+        host.run(|h| h.finished(id).is_some());
+        let took = now_ns() - start;
+        assert_eq!(host.finished(id).expect("ended").ending, Ending::Exit(0));
+        assert!(host.kill(spin));
+        took
+    };
+    let (mut none, mut few) = (u64::MAX, u64::MAX);
+    for _ in 0..3 {
+        none = none.min(time(b"0"));
+        few = few.min(time(b"8"));
+    }
+    assert!(few <= 2 * none, "{few} ns with 8 bus locks, {none} without");
 }
 
 /// With the clearing forced, every return to a cell clears the CPU's

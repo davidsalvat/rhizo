@@ -362,6 +362,9 @@ pub(super) fn run_slice(
                         )
                     } =>
                 {
+                    if fault.ends_slice() {
+                        break 'thread Back::Requeue;
+                    }
                     continue;
                 }
                 Trap::Fault(fault) => {

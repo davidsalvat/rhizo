@@ -629,7 +629,14 @@ fn run_gang(
                             || seen(cell.live.cell.cpu),
                             |pc| instruction(&pt, pc),
                         )
-                    }) => {}
+                    }) =>
+                {
+                    if fault.ends_slice() && !gang.ending.load(Ordering::Acquire) {
+                        // As at the end of this CPU's slice.
+                        gang.locked(shared, ptr, |cell| cell.put_back(cpu, tid, Some(&regs)));
+                        break None;
+                    }
+                }
                 Trap::Fault(fault) => {
                     match gang.locked(shared, ptr, |cell| {
                         cell.fault(gang, cpu, tid, &fault, &mut regs)

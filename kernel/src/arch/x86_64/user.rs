@@ -98,6 +98,13 @@ impl UserFault {
             .flatten()
     }
 
+    /// Whether the slice of the thread ends with this fault, which the kernel
+    /// answered ([`emulate`](Self::emulate)): a bus lock's does (design D3 of
+    /// `trap-bus-locks`).
+    pub fn ends_slice(&self) -> bool {
+        self.0.vector == DEBUG
+    }
+
     /// Whether the kernel answered the fault. By emulating the instruction:
     /// a `CPUID` (`0F A2`) of a cell whose profile hides features, which
     /// runs with CPUID faulting and so raises `#GP(0)` (design D3 of
@@ -107,8 +114,7 @@ impl UserFault {
     /// such a fault; `insn` reads the instruction at an address of the
     /// cell.
     ///
-    /// Or a bus lock, whose instruction is done: the time of the trap, the
-    /// cell's own, is what it pays for it (change `trap-bus-locks`).
+    /// Or a bus lock, whose instruction is done (change `trap-bus-locks`).
     pub fn emulate(
         &self,
         regs: &mut Registers,
