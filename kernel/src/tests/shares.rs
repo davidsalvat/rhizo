@@ -11,6 +11,7 @@ use rhizo_sched::SLICE_NS;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
+    ktest_case!(slices_whole),
     ktest_case!(domains_share_by_weight, 45),
     ktest_case!(root_weights_share_a_cpu, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
@@ -1337,4 +1338,98 @@ fn a_parent_ends_beside_a_full_machine() {
     assert!(!others || cpus & 0b10 != 0, "it ran on CPU 1: {cpus:b}");
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);
+}
+
+fn slices_whole() {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    let cpus = crate::smp::count();
+    let kinds: [(&str, &str, &[&[u8]]); 4] = [
+        ("spin", "spin", &[]),
+        ("timer", "signals", &[b"timer-storm", b"1"]),
+        ("nap", "signals", &[b"sleep-storm", b"1"]),
+        ("idle", "idle", &[]),
+    ];
+    let sets: [(&[usize], bool); 9] = [
+        (&[0], false),
+        (&[1], false),
+        (&[2], false),
+        (&[0, 0], false),
+        (&[0, 1], false),
+        (&[0, 2], false),
+        (&[0, 3], false),
+        (&[0, 1], true),
+        (&[0, 2], true),
+    ];
+    for (set, weight) in sets {
+        let mut host = Host::new();
+        let mut ids = Vec::new();
+        if weight {
+            let root = spawn(&mut host, "idle", &[]);
+            let quota = Quota {
+                memory: 4 * MIB,
+                cpu_ns: 1 << 50,
+                ..Quota::DEFAULT
+            };
+            assert!(host.set_limits(root, quota, 1));
+            let c = spawn(&mut host, "idle", &[]);
+            host.adopt(c, root, child(1, 1 << 40, 0, u32::MAX), Actor::Host)
+                .expect("placed");
+            assert!(host.shares_by_weight());
+        }
+        for _ in 0..cpus {
+            for &k in set {
+                let id = spawn(&mut host, kinds[k].1, kinds[k].2);
+                assert!(host.set_quota(
+                    id,
+                    Quota {
+                        cpu_ns: 1 << 50,
+                        ..Quota::DEFAULT
+                    }
+                ));
+                ids.push((id, kinds[k].0));
+            }
+        }
+        host.run_until(now_ns() + 200_000_000, |_| false);
+        for a in &crate::smp::ACC {
+            for b in a {
+                b.store(0, Relaxed);
+            }
+        }
+        let used: Vec<u64> = ids
+            .iter()
+            .map(|&(id, _)| host.cpu_ns(id).unwrap_or(0))
+            .collect();
+        let t = now_ns();
+        host.run_until(t + 1_000_000_000, |_| false);
+        let wall = now_ns() - t;
+        for (&(id, name), u) in ids.iter().zip(used).take(set.len()) {
+            let a: Vec<u64> = crate::smp::ACC[id as usize % 64]
+                .iter()
+                .map(|v| v.load(Relaxed))
+                .collect();
+            let quota = host.cpu_ns(id).unwrap_or(0) - u;
+            let n = a[0].max(1);
+            let g = a[4].max(1);
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+                "ZZ cpus {cpus} set {set:?} weight {weight} {name}: wall_us {} slices {} sched_us {} quota_us {} | per slice ns: slice {} before {} after {} | gaps {} filing_before {} loop {} taking {} filing_after {}",
+                wall / 1000,
+                a[0],
+                a[1] / 1000,
+                quota / 1000,
+                a[1] / n,
+                a[2] / n,
+                a[3] / n,
+                a[4],
+                a[5] / g,
+                a[6] / g,
+                a[7] / g,
+                a[8] / g
+            );
+        }
+        for (id, _) in ids {
+            host.kill(id);
+        }
+    }
 }

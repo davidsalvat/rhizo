@@ -1,0 +1,28 @@
+name: measure
+on:
+  push:
+    branches: [measure-slices]
+permissions:
+  contents: read
+jobs:
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - name: Run
+        env:
+          RHIZO_JOBS: 1
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          for step in ktest ktest ktest-smp ktest-smp; do
+            cargo xtask --arch x86_64 test --only $step --vmm firecracker > log.txt 2>&1 || true
+            grep -a "ZZ\|PANIC\|FAILED\|test result\|^error" log.txt || tail -20 log.txt
+          done

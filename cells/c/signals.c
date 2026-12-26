@@ -396,14 +396,14 @@ static void *sleeps(void *arg) {
     return NULL;
 }
 
-static void part_storm(int timer) {
+static void part_storm(int timer, int alone) {
     pthread_t t;
     if (timer) {
         struct itimerval it = {{0, 1}, {0, 1}};
         signal(SIGALRM, SIG_IGN);
         setitimer(ITIMER_REAL, &it, NULL);
     }
-    if (pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
+    if (!alone && pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
         fail("start");
     printf("storming\n");
     sleeps(timer ? &t : NULL);
@@ -430,9 +430,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "timer-threads") == 0)
         part_timer_threads(argc > 2);
     if (argc > 1 && strcmp(argv[1], "timer-storm") == 0)
-        part_storm(1);
+        part_storm(1, argc > 2);
     if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
-        part_storm(0);
+        part_storm(0, argc > 2);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);

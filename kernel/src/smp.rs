@@ -230,3 +230,25 @@ pub fn join(cpu: usize) -> u64 {
     }
     mail.result.load(Ordering::Relaxed)
 }
+
+/// Probe: what happens between slices, by CPU: end of the last slice (0:
+/// idled or none), its cell, the return of `give_back`, the entry of `take`.
+pub static AT: [[AtomicU64; 4]; 8] = [const { [const { AtomicU64::new(0) }; 4] }; 8];
+/// Probe, by cell: slices, their time as the scheduler counts it, the part
+/// before the quota starts, the part after it ends, then gaps before its
+/// slices (count, filing, loop, taking) and the filing after them.
+pub static ACC: [[AtomicU64; 9]; 64] = [const { [const { AtomicU64::new(0) }; 9] }; 64];
+/// Probe: adds.
+pub fn acc(id: u32, k: usize, v: u64) {
+    ACC[id as usize % 64][k].fetch_add(v, Ordering::Relaxed);
+}
+/// Probe: reads.
+pub fn at(cpu: usize, k: usize) -> u64 {
+    AT[cpu][k].load(Ordering::Relaxed)
+}
+/// Probe: writes.
+pub fn set_at(cpu: usize, k: usize, v: u64) {
+    AT[cpu][k].store(v, Ordering::Relaxed);
+}
+/// Probe: when the quota stopped counting, by CPU.
+pub static QUOTA_END: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];

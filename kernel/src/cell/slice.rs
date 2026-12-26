@@ -159,6 +159,7 @@ pub(super) fn run_slice(
     // the slice (design D2 of `add-cell-quotas`).
     if live.cell.quota.cpu_ns != u64::MAX {
         live.cpu_ticks = live.cpu_ticks.wrapping_sub(Counter.cycles());
+        crate::smp::set_at(cpu, 3, now_ns());
     }
     let pt = PageTable::<Format>::from_root(live.cell.root);
     // Ticks seen in this slice: the first may have been pending since
@@ -347,7 +348,9 @@ pub(super) fn run_slice(
     let back = if live.cell.quota.cpu_ns == u64::MAX {
         back
     } else {
-        check_cpu_quota(&mut live, back)
+        let back = check_cpu_quota(&mut live, back);
+        crate::smp::QUOTA_END[cpu].store(now_ns(), Ordering::Relaxed);
+        back
     };
     if let Back::Share = back {
         // Every thread's FP/SIMD state goes to memory: another CPU may run

@@ -159,6 +159,9 @@ pub(super) fn running_on(s: &Shared, id: u32) -> u32 {
 pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
     let _p = cost::scope(Part::Sched);
     let _timed = prof::Timed::new(Count::SchedCycles);
+    let entry = now_ns();
+    let last = crate::smp::at(cpu, 0);
+    crate::smp::set_at(cpu, 0, 0);
     shared.with(|s| {
         if s.stopping {
             s.idle &= !(1 << cpu);
@@ -183,6 +186,15 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         if let Some(mut live) = next {
             nudge(s, &mut live);
             live.ready.ran(now);
+            if last != 0 {
+                use crate::smp::{acc, at};
+                let (id, prev, back) = (live.cell.id, at(cpu, 1) as u32, at(cpu, 2));
+                acc(id, 4, 1);
+                acc(id, 5, back.saturating_sub(last));
+                acc(id, 6, entry.saturating_sub(back));
+                acc(id, 7, now.saturating_sub(entry));
+                acc(prev, 8, back.saturating_sub(last));
+            }
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
@@ -409,12 +421,32 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         Back::File | Back::Share => (None, Some((live, true))),
     };
     let was_end = ended.is_some();
+    let ran = if ended.is_some() {
+        0
+    } else {
+        back.as_ref().map_or(0, |b| b.0.cell.id)
+    };
     // One critical section puts the cell back and does the bookkeeping.
     let wake = shared.with(|s| {
         if let Some((live, filed)) = back {
             // A requeued cell's woken cells and nudge wait for the next take.
             if filed {
                 wake_woken(s, cpu, now_ns);
+            }
+            {
+                use crate::smp::{acc, at, set_at};
+                let (ns, end) = slice(cpu);
+                let taken = end - ns;
+                acc(ran, 0, 1);
+                acc(ran, 1, end - taken);
+                acc(ran, 2, at(cpu, 3).saturating_sub(taken));
+                acc(
+                    ran,
+                    3,
+                    end.saturating_sub(crate::smp::QUOTA_END[cpu].load(Ordering::Relaxed)),
+                );
+                set_at(cpu, 0, end);
+                set_at(cpu, 1, u64::from(ran));
             }
             if claimed(live.cell.id) || filed {
                 charge_if_shared(s, cpu, live.cell.id);
@@ -451,6 +483,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
     });
     wake_cpus(wake);
+    crate::smp::set_at(cpu, 2, now_ns());
 }
 
 /// [`give_back`]'s CPUs to wake with exclusive CPU sets (design D17 of
