@@ -155,6 +155,24 @@ fn cache() -> usize {
     static mut CHUNK: [u8; LEN] = [0; LEN];
     let fd = one_byte_file();
     let mut maps = 0;
+    if arg(2) == Some(b"twice") {
+        for part in 0..128 {
+            // SAFETY: the cell has one thread, and nothing else borrows it.
+            let chunk = unsafe { &mut *core::ptr::addr_of_mut!(CHUNK) };
+            for (i, b) in chunk.iter_mut().enumerate().step_by(512) {
+                *b = (part + i) as u8 ^ 1;
+            }
+            let at = part * LEN;
+            let n = syscall(nr::PWRITE64, [fd, chunk.as_ptr() as usize, LEN, at, 0, 0]);
+            check(n == LEN as isize, "a part written");
+        }
+        while maps < arg(3).map_or(0, number) {
+            let p = syscall(nr::MMAP, [0, 128 * LEN, 1, 0x02, fd, 0]);
+            check(p > 0, "mapped");
+            maps += 1;
+        }
+        return maps;
+    }
     while maps < 1024 {
         // SAFETY: the cell has one thread, and nothing else borrows it.
         let chunk = unsafe { &mut *core::ptr::addr_of_mut!(CHUNK) };

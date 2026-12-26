@@ -269,6 +269,31 @@ mod expected {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cells/expected.rs"));
 }
 
+/// Throwaway: one cell maps its own 8 MiB file 0, 1 and 2 times.
+pub(super) fn probe_twice() {
+    use crate::cell::now_ns;
+    use core::fmt::Write;
+    let mut console = rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole);
+    for (how, keep) in [("found ", None), ("copies", Some(0)), ("found ", None), ("copies", Some(0))] {
+        crate::cell::limit_kept_pages(keep);
+        for times in [&b"0"[..], b"1", b"2", b"8"] {
+            memory_balance();
+            let mut host = Host::new();
+            let free = memory::free_bytes();
+            let t0 = now_ns();
+            let id = spawn(&mut host, "hog", &[b"cache", b"twice", times]);
+            while !host.output(id).is_some_and(|o| o.ends_with(b"exhausted\n")) {
+                assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
+                host.step();
+            }
+            let _ = writeln!(console, "\nSTART twice {how} x{}: {} us, memory {} KiB, kept {}", times.escape_ascii(),
+                (now_ns() - t0) / 1000, (free - memory::free_bytes()) >> 10, crate::cell::kept_pages());
+        }
+    }
+    crate::cell::limit_kept_pages(None);
+    memory_balance();
+}
+
 /// Throwaway: three starts of a program with files of its own, in one
 /// domain, with the pages found (kept) and with own copies.
 pub(super) fn probe_starts(set: &str, argv: &[&str], times: usize) {
@@ -299,8 +324,8 @@ pub(super) fn probe_starts(set: &str, argv: &[&str], times: usize) {
             });
             let all = now_ns() - t0;
             if start < 3 || start + 1 == times {
-                let _ = writeln!(console, "\nSTART {set} {how} #{}: load {} us, to its end {} us, memory {} KiB, kept {}, {:?}",
-                    start + 1, loaded / 1000, all / 1000, (free - least) >> 10,
+                let _ = writeln!(console, "\nSTART {set} {how} #{}: load {} ns, to its end {} ns, memory {} KiB, kept {}, {:?}",
+                    start + 1, loaded, all, (free - least) >> 10,
                     crate::cell::kept_pages_of(0x7fff_0000), host.finished(id).map(|f| f.ending));
             }
         }

@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         arch: [aarch64, x86_64]
-        what: [ktest, ktest-node, ktest-packages]
+        what: [ktest]
+        names: [before, after]
     env:
       RHIZO_NODE: "1"
       RHIZO_JOBS: "1"
@@ -24,6 +25,7 @@ jobs:
           sources: "true"
       - name: Run
         run: |
+          if [ ${{ matrix.names }} = after ]; then git apply names.patch; fi
           cargo xtask --arch ${{ matrix.arch }} test --only ${{ matrix.what }} > log.txt 2>&1 || true
           grep -a "START\|^FAILED\|PANIC\|^error\|  actual" log.txt | sed "s/^/ZZ /" || true
           tail -n 25 log.txt | sed "s/^/ZT /"

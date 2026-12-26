@@ -91,6 +91,7 @@ fn a_dynamically_linked_cell_suspends_resumes_and_forks() {
 
 /// Throwaway.
 fn probe_private_starts() {
+    super::probe_twice();
     super::probe_starts("dynamic-files", &["hello"], 100);
     super::probe_starts("distro-files", &["/usr/bin/python3", "-S", "app/demo.py"], 3);
 }
