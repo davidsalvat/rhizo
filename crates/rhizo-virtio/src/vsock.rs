@@ -235,6 +235,11 @@ impl Stream {
         !self.control.is_empty() || (self.peer.is_some() && !self.tx.is_empty())
     }
 
+    /// Bytes written that wait to be sent, [`TX_MAX`] at most.
+    pub fn queued(&self) -> usize {
+        self.tx.len()
+    }
+
     /// Whether bytes received wait to be read.
     pub fn has_input(&self) -> bool {
         !self.rx.is_empty()
@@ -386,6 +391,8 @@ pub struct Gate {
     proof: [u8; SECRET_LEN],
     have: usize,
     refused: u32,
+    /// Whether a connection was ever admitted.
+    served: bool,
 }
 
 impl Gate {
@@ -399,6 +406,7 @@ impl Gate {
             proof: [0; SECRET_LEN],
             have: 0,
             refused: 0,
+            served: false,
         }
     }
 
@@ -454,6 +462,7 @@ impl Gate {
         }
         if same(&self.proof, &self.secret) {
             (self.admitted, self.proving) = (Some(c), None);
+            self.served = true;
         } else {
             self.refuse();
         }
@@ -513,6 +522,23 @@ impl Gate {
     /// As [`Stream::next_packet`].
     pub fn next_packet(&mut self, max: usize, out: &mut Vec<u8>) -> Option<Header> {
         self.stream.next_packet(max, out)
+    }
+
+    /// Bytes written that wait to be sent; `None` once an admitted
+    /// connection ended, until there is another.
+    pub fn queued(&self) -> Option<usize> {
+        match self.connection() {
+            Some(_) => Some(self.stream.queued()),
+            None => (!self.served).then_some(0),
+        }
+    }
+
+    /// Queues `bytes` as [`write`](Self::write), or drops them if a
+    /// connection was ever admitted: from then on nothing goes another way.
+    /// `false`: none was yet, and `bytes` are still the caller's to send.
+    pub fn write_or_drop(&mut self, bytes: &[u8]) -> bool {
+        self.write(bytes);
+        self.served
     }
 
     /// As [`Stream::sending`].
