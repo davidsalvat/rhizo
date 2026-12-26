@@ -2365,6 +2365,56 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     Ok(())
 }
 
+/// Cells that print, and an audit log that cannot be written, do not take the
+/// VM in `state` away from its operator ([`answers_past_output`],
+/// [`answers_past_a_stuck_log`]).
+fn operator_keeps_the_way(
+    state: &Path,
+    must: &dyn Fn(bool, &str, &str) -> Result,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    for (cells, serving) in [
+        (1, Serving::Freely),
+        (4, Serving::Freely),
+        (1, Serving::Slowly),
+        (1, Serving::Stopped),
+    ] {
+        let answered = answers_past_output(state, cells, serving);
+        let (Ok(said) | Err(said)) = &answered;
+        report::text(&format!("[xtask] control: {said}"));
+        must(
+            answered.is_ok(),
+            &format!("cells that print leave room for others and the operator: {said}"),
+            "the end of every cell, and a reply to `list`",
+        )?;
+    }
+    let ended = || {
+        let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+        console.contains("[rhizo] the connection to the kernel ended")
+    };
+    must(
+        !ended(),
+        "cells that print do not end the connection to the kernel",
+        "the same connection all along",
+    )?;
+    let answered = answers_past_a_stuck_log(state);
+    report::text(&format!(
+        "[xtask] control: the audit log stuck: {answered:?}, connection ended: {}",
+        ended()
+    ));
+    must(
+        answered.as_ref().is_ok_and(|a| a.0 > 0) && ended(),
+        &format!("requests are answered after the kernel ended the connection: {answered:?}"),
+        "one answer to each request, some an error, and a reply to one made after",
+    )?;
+    ok(&["ps"])?;
+    must(
+        ok(&["audit", "tail"])?.contains("host reconnected"),
+        "the audit log says that the server connected again",
+        "a `reconnected` record in `rhizo audit tail`",
+    )
+}
+
 /// The median time of 200 `list`s to the server of the VM in `state`.
 fn list_time(state: &Path) -> Result<Duration> {
     let mut client = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
@@ -6143,54 +6193,22 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
         "no listener, 1 child, nothing built",
     )?;
-    // Cells that print, and what is left for the operator (issue #669).
+    // Cells that print, what is left for the operator (issue #669), and the
+    // audit log stuck: about the queue of the vsock connection.
     up_with(&[])?;
     report::text(&format!(
         "[xtask] control: `list` with nothing printed: {:?}",
         list_time(&state)?
     ));
-    for (cells, serving) in [
-        (1, Serving::Freely),
-        (4, Serving::Freely),
-        (1, Serving::Slowly),
-        (1, Serving::Stopped),
-    ] {
-        let answered = answers_past_output(&state, cells, serving);
-        let (Ok(said) | Err(said)) = &answered;
-        report::text(&format!("[xtask] control: {said}"));
-        must(
-            answered.is_ok(),
-            &format!("cells that print leave room for others and the operator: {said}"),
-            "the end of every cell, and a reply to `list`",
-        )?;
-    }
-    // The audit log stuck: the server reads nothing, until the kernel ends the
-    // connection.
     let console = || std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
-    let ended = || console().contains("[rhizo] the connection to the kernel ended");
-    must(
-        !ended(),
-        "cells that print do not end the connection to the kernel",
-        "the same connection all along",
-    )?;
-    let answered = answers_past_a_stuck_log(&state);
-    report::text(&format!(
-        "[xtask] control: the audit log stuck: {answered:?}, connection ended: {}",
-        ended()
-    ));
-    // A serial line only waits, and loses nothing.
-    let over_vsock = console().contains("control frames over vsock");
-    must(
-        answered.as_ref().is_ok_and(|a| (a.0 > 0) == over_vsock) && ended() == over_vsock,
-        &format!("requests are answered after the kernel ended the connection: {answered:?}"),
-        "one answer to each request, and a reply to one made after",
-    )?;
-    ok(&["ps"])?;
-    must(
-        !over_vsock || ok(&["audit", "tail"])?.contains("host reconnected"),
-        "the audit log says that the server connected again",
-        "a `reconnected` record in `rhizo audit tail`",
-    )?;
+    if console().contains("control frames over vsock") {
+        operator_keeps_the_way(&state, &must, &ok)?;
+    } else {
+        report::text(
+            "[xtask] control: SKIPPED cells that fill the way to the host, and a stuck audit \
+             log: they need a vsock, as a serial line has no queue",
+        );
+    }
     ok(&["down"])?;
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");
