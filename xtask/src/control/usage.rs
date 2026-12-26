@@ -85,6 +85,7 @@ pub(super) fn cells_use(
         let child = cell_in(&ok(&child)?)?.to_string();
         tree.push(child);
     }
+    ok(&["stats"])?; // their time is counted from now on
     thread::sleep(Duration::from_secs(1));
     let time = |id: &String| {
         let row = alone(ok, id)?;
