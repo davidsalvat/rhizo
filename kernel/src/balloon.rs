@@ -24,6 +24,11 @@ static DEVICE: Global<Option<Device>> = Global::new(None);
 /// Whether [`DEVICE`] holds a device: read without its lock where frames
 /// are freed.
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// When the last reports ended and their first block, and how many there were.
+#[cfg(feature = "ktest")]
+pub static LAST: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
+#[cfg(feature = "ktest")]
+pub static REPORTS: AtomicUsize = AtomicUsize::new(0);
 /// Whether a CPU is reporting: another skips its report rather than wait.
 static REPORTING: AtomicBool = AtomicBool::new(false);
 /// Set while an in-kernel test arranges free blocks that no report of the
@@ -296,6 +301,13 @@ fn send(aged: bool) -> Option<(usize, usize)> {
         return None;
     }
     let again = give_back(&blocks[..n], true);
+    #[cfg(feature = "ktest")]
+    {
+        let n = REPORTS.fetch_add(1, Ordering::Relaxed);
+        let t = crate::cell::now_ns();
+        LAST[n % LAST.len()].each_ref()[0].store(t, Ordering::Relaxed);
+        LAST[n % LAST.len()].each_ref()[1].store(blocks[0], Ordering::Relaxed);
+    }
     REPORTED.fetch_add(n, Ordering::Relaxed);
     AGAIN.fetch_add(again, Ordering::Relaxed);
     Some((n, room))

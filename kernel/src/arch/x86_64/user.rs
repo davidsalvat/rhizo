@@ -290,9 +290,21 @@ pub fn init_tags() -> u16 {
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
         return 0;
     }
+    // Every other boot or so without tags, so that both run on one machine.
+    // SAFETY: reading the time stamp counter has no side effects.
+    let turn = unsafe { core::arch::x86_64::_rdtsc() } >> 4 & 1;
+    if option_env!("RHIZO_TAGS_BY_TURNS").is_some() && turn == 1 {
+        return 0;
+    }
     enable_pcid();
     PCID.store(true, Ordering::Relaxed);
     4095
+}
+
+/// Whether this boot tags translations.
+#[cfg(feature = "ktest")]
+pub fn tags_on() -> bool {
+    PCID.load(Ordering::Relaxed)
 }
 
 /// Sets up a secondary CPU like [`init_tags`] did the boot CPU: UMIP, SMEP
@@ -465,12 +477,35 @@ pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Tra
     }))
 }
 
+/// The last loads of a cell's tables: CR3, and in bit 62 whether it flushed.
+#[cfg(feature = "ktest")]
+pub static SWITCHES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// How many loads there were.
+#[cfg(feature = "ktest")]
+pub static SWITCHED: AtomicU64 = AtomicU64::new(0);
+/// The last two tables each of the first tags was flushed for.
+#[cfg(feature = "ktest")]
+pub static HELD_BY: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
+
+#[cfg(feature = "ktest")]
+fn switched(cr3: u64, tag: u16, flush: bool) {
+    let n = SWITCHED.fetch_add(1, Ordering::Relaxed);
+    SWITCHES[n as usize % 256].store(cr3 | (flush as u64) << 62, Ordering::Relaxed);
+    if let Some([now, before]) = HELD_BY.get(tag as usize)
+        && now.load(Ordering::Relaxed) != cr3
+    {
+        before.store(now.swap(cr3, Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
 /// Loads the cell's tables, without KPTI, and says whether `SYSRETQ` can
 /// return to it.
 #[inline(always)]
 fn load_cell(cpu: usize, cr3: u64, tag: u16, flush: bool, regs: &Registers) -> bool {
     let other = USER_CR3[cpu].swap(cr3, Ordering::Relaxed) != cr3 || flush;
     if other {
+        #[cfg(feature = "ktest")]
+        switched(cr3, tag, flush);
         // `set_kpti` puts every CPU on the kernel's tables: the first
         // entry after it comes here and points `SYSCALL` at the entry
         // without KPTI.

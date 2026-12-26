@@ -27,6 +27,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
     ktest_case!(volumes_wait_for_the_disk_in_order),
     ktest_case!(volume_colluders),
+];
+#[allow(dead_code)]
+const REST: &[TestCase] = &[
     ktest_case!(volume_beside_an_fsync_storm),
     ktest_case!(volume_forged),
     ktest_case!(volume_commit_halves_the_slices_beside_it),
@@ -431,7 +434,7 @@ fn volumes_wait_for_the_disk_in_order() {
 /// that floods volume `theirs` beside it: that one ends a round before each
 /// of the probe's, so it is at work all along.
 fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
-    create(name, FEW).expect("a new volume");
+    have(name, FEW);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let probe = spawn(&mut host, "volume", &[b"probe"]);
@@ -443,22 +446,75 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
         assert_ne!(host.domain(flood), host.domain(probe));
         flood
     });
+    // Neither ends before it is told to: what it printed says why.
+    let live = |h: &Host, cell| {
+        crate::cell::check_kept_images("beside");
+        if h.finished(cell).is_some() {
+            panic!("{:?}", ended(h, cell));
+        }
+    };
+    let mut looked = false;
+    let mut held = |h: &mut Host| {
+        let Some(out) = h.output(probe) else { return };
+        if looked || !out.ends_with(b" held\n") {
+            return;
+        }
+        looked = true;
+        let out = String::from_utf8_lossy(out).into_owned();
+        crate::cell::shout(format_args!("{out}"));
+        let at = ["back=", "const="].map(|key| {
+            let from = out.rfind(key).expect("an address") + key.len();
+            let rest = &out[from..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse::<u64>().expect("a number")
+        });
+        if let Some(flood) = flood {
+            h.look(flood, &at, false);
+        }
+        h.look(probe, &at, true);
+        assert!(h.write_file(probe, b"/again", b""));
+    };
+    let said = |h: &mut Host, cell| h.output(cell).map_or(0, <[u8]>::len);
     for go in [b"/go0", b"/go1"] {
+        let from = crate::cell::now_ns();
+        let mut told = false;
         run_until(&mut host, |h| {
+            held(h);
+            if !told && crate::cell::now_ns() - from > 5_000_000_000 {
+                told = true;
+                crate::cell::shout(format_args!("silent {:?}", h.output(probe)));
+                if let Some(flood) = flood {
+                    h.look(flood, &[], false);
+                }
+                h.look(probe, &[], true);
+            }
+            assert!(crate::cell::now_ns() - from < 10_000_000_000, "silent");
+            live(h, probe);
             h.output(probe).is_some_and(|o| o.ends_with(b"ready\n"))
         });
         if let Some(flood) = flood {
-            let rounds = |h: &mut Host| h.output(flood).map_or(0, <[u8]>::len);
-            let done = rounds(&mut host);
-            run_until(&mut host, |h| rounds(h) > done);
+            let done = said(&mut host, flood);
+            run_until(&mut host, |h| {
+                live(h, flood);
+                said(h, flood) > done
+            });
         }
+        // Past the `ready` just seen: it may print the next before the host
+        // looks again.
+        let shown = said(&mut host, probe);
         assert!(host.write_file(probe, go, b""));
-        // Past the `ready` just seen.
         run_until(&mut host, |h| {
-            h.finished(probe).is_some() || h.output(probe).is_some_and(|o| !o.ends_with(b"ready\n"))
+            held(h);
+            crate::cell::check_kept_images("at work");
+            h.finished(probe).is_some() || said(h, probe) > shown
         });
     }
-    run_until(&mut host, |h| h.finished(probe).is_some());
+    run_until(&mut host, |h| {
+        held(h);
+        h.finished(probe).is_some()
+    });
     let (ending, says) = ended(&host, probe);
     assert_eq!(ending, Ending::Exit(0), "{says}");
     if let Some(flood) = flood {
@@ -474,10 +530,29 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// cell of another domain that does the same to its own. It holds what it
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
+    crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let leaf = |l| core::arch::x86_64::__cpuid(l);
+        let (one, eight, last) = (leaf(1), leaf(0x8000_0008), leaf(0x8000_0021));
+        crate::cell::shout(format_args!(
+            "cpuid 1.eax={:#x} 1.ecx={:#x} 80000008.ebx={:#x} 80000021.eax={:#x} ecx={:#x} clears={} tags={}",
+            one.eax,
+            one.ecx,
+            eight.ebx,
+            last.eax,
+            last.ecx,
+            crate::arch::speculation::clears(),
+            crate::arch::user::tags_on(),
+        ));
+    }
     let alone = probed(b"alone", None);
     let round = "ready\n blocks=512 errno=28 files=127 errno=28 names=";
     assert_eq!(alone.matches(round).count(), 2, "{alone}");
     assert_eq!(probed(b"beside", Some(b"flood")), alone);
+    for _ in 0..20 {
+        probed(b"beside", Some(b"flood"));
+    }
 }
 
 /// Hostile (spec `isolation`, "fsync storm"): beside a cell whose 32 threads

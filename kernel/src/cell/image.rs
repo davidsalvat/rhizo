@@ -112,6 +112,142 @@ pub fn kept_images() -> Vec<rhizo_cell::images::Key> {
     IMAGES.with(|images| images.keys().collect())
 }
 
+#[cfg(feature = "ktest")]
+impl super::Host {
+    /// What memory holds at `at` of cell `id`, past the CPU's translations;
+    /// with `flush`, they are dropped before it runs again.
+    pub fn look(&mut self, id: u32, at: &[u64], flush: bool) {
+        let said = self.with_live(id, |live| {
+            let pt = PageTable::<Format>::from_root(live.cell.root);
+            let mut out = alloc::format!(
+                "look cell={id} root={:#x} tag={} clean={:#x}",
+                live.cell.root,
+                live.tag,
+                live.clean
+            );
+            out += &alloc::format!(
+                " now={} reports={} blocks={} last={:x?}",
+                super::now_ns(),
+                crate::balloon::REPORTS.load(core::sync::atomic::Ordering::Relaxed),
+                crate::balloon::reported(),
+                crate::balloon::LAST
+            );
+            for t in live.cell.threads.iter() {
+                out += &alloc::format!(
+                    " tid={} wait={:?} done={} pc={:#x} gpr={:x?}",
+                    t.tid,
+                    t.wait,
+                    t.done,
+                    t.regs.pc,
+                    t.regs.gpr
+                );
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                use core::sync::atomic::Ordering::Relaxed;
+                if let Some([now, before]) = user::HELD_BY.get(live.tag as usize) {
+                    out += &alloc::format!(
+                        " tag_held_by={:#x} before={:#x}",
+                        now.load(Relaxed),
+                        before.load(Relaxed)
+                    );
+                }
+                if flush {
+                    let n = user::SWITCHED.load(Relaxed);
+                    out += &alloc::format!(" switches={n}:");
+                    for i in n.saturating_sub(256)..n {
+                        let s = user::SWITCHES[i as usize % 256].load(Relaxed);
+                        let kind = if s >> 62 & 1 == 1 { 'F' } else { 'k' };
+                        out += &alloc::format!(" {:x}{kind}", s & !(1 << 62));
+                    }
+                }
+            }
+            for &at in at {
+                let mut wrong = 0;
+                let mut first = None;
+                for i in 0..512 {
+                    let virt = at + i * 8;
+                    let Some(t) = pt.translate(&DirectMap, virt) else {
+                        out += &alloc::format!(" unmapped {virt:#x}");
+                        break;
+                    };
+                    let mut word = [0; 8];
+                    rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, t.phys, &mut word);
+                    let word = u64::from_le_bytes(word);
+                    if i == 0 || virt % FRAME_SIZE == 0 {
+                        let used = memory::with_frames(|f| f.is_allocated(t.phys));
+                        out += &alloc::format!(
+                            " {virt:#x}->{:#x} {:?} used={used:?}",
+                            t.phys,
+                            t.flags
+                        );
+                    }
+                    if word != 0 {
+                        wrong += 1;
+                        first = first.or(Some((i * 8, word)));
+                    }
+                }
+                out += &alloc::format!(" words_not_zero={wrong} first={first:x?};");
+            }
+            if flush {
+                live.clean = 0;
+            }
+            out
+        });
+        crate::cell::shout(format_args!("{}", said.unwrap_or_default()));
+    }
+}
+
+/// Prints a line on the console.
+#[cfg(feature = "ktest")]
+pub fn shout(line: core::fmt::Arguments<'_>) {
+    use rhizo_hal::Console;
+    crate::arch::console::BootConsole.write_bytes(alloc::format!("{line}\n").as_bytes());
+}
+
+/// Panics if a read-only page of an executable kept loaded is not in use,
+/// or does not hold its file's bytes.
+#[cfg(feature = "ktest")]
+pub fn check_kept_images(when: &str) {
+    let mut wrong = None;
+    IMAGES.with(|images| {
+        for (key, root) in images.keys().zip(images.roots()) {
+            // SAFETY: a key is the address and length of a `'static` image.
+            let data = unsafe { core::slice::from_raw_parts(key.0 as *const u8, key.1 as usize) };
+            let Ok(image) = Image::parse(data, user::MACHINE) else {
+                continue;
+            };
+            let pt = PageTable::<Format>::from_root(root);
+            for s in image.segments().filter(|s| !s.flags.is_writable()) {
+                let mut at = 0;
+                while at < s.file_size {
+                    let virt = s.vaddr + at;
+                    let n = (FRAME_SIZE - virt % FRAME_SIZE).min(s.file_size - at);
+                    let file = &data[(s.file_offset + at) as usize..][..n as usize];
+                    let mut page = [0; FRAME_SIZE as usize];
+                    let page = &mut page[..n as usize];
+                    let t = pt.translate(&DirectMap, virt);
+                    let phys = t.map_or(0, |t| t.phys);
+                    if phys != 0 {
+                        rhizo_hal::PhysicalMemory::read_bytes(&DirectMap, phys, page);
+                    }
+                    let used = memory::with_frames(|f| f.is_allocated(phys)) == Some(true);
+                    if !used || page != file {
+                        let i = page.iter().zip(file).position(|(a, b)| a != b);
+                        wrong = wrong.or(Some((key, virt, phys, used, i)));
+                    }
+                    at += n;
+                }
+            }
+        }
+    });
+    if let Some((key, virt, phys, used, i)) = wrong {
+        panic!(
+            "{when}: image {key:x?} at {virt:#x}, frame {phys:#x}, in use {used}, wrong from {i:?}"
+        );
+    }
+}
+
 /// The read-only pages of the executables kept loaded, sorted: frames of
 /// public objects, which copies into other domains share (design D21 of
 /// `add-cell-hierarchy`). Gathered on demand, by the rare operations that

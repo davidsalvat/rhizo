@@ -383,6 +383,48 @@ fn remove_files(n: usize) {
     }
 }
 
+/// Prints ` key=n`, how many of `data` are not zero, and the first of them
+/// with its word.
+fn wrong(key: &[u8], data: &[u8; BLOCK]) {
+    field(key, data.iter().filter(|&&b| b != 0).count());
+    if let Some(first) = data.iter().position(|&b| b != 0) {
+        field(b"first", first);
+        let mut word = [0; 8];
+        word.copy_from_slice(&data[first & !7..][..8]);
+        field(b"word", u64::from_le_bytes(word) as usize);
+    }
+}
+
+/// Checks that the block of `fd` at `at` reads whole and as zeros. If not,
+/// prints what it read, twice (whether it was the read or the memory), and
+/// what it was compared with, a page every cell of this program maps. If all
+/// that is right, a register was not.
+fn zeros(fd: usize, back: &mut [u8; BLOCK], at: usize) {
+    static ZEROS: [u8; BLOCK] = [0; BLOCK];
+    let n = pread(fd, back, at);
+    if n == BLOCK as isize && *back == ZEROS {
+        return;
+    }
+    field(b"at", at);
+    for n in [Some(n), None] {
+        match n.unwrap_or_else(|| pread(fd, back, at)) {
+            n @ 0.. => field(b"read", n as usize),
+            n => field(b"errno", n.unsigned_abs()),
+        }
+        wrong(b"wrong", back);
+        wrong(b"zeros", &ZEROS);
+    }
+    field(b"back", back.as_ptr() as usize);
+    field(b"const", ZEROS.as_ptr() as usize);
+    print(b" held\n");
+    // The host compares, then has this cell's translations dropped.
+    wait_for(c"/again");
+    let back = core::hint::black_box(back);
+    wrong(b"wrong", back);
+    wrong(b"zeros", core::hint::black_box(&ZEROS));
+    check(false, "zeros");
+}
+
 fn probe() {
     let (mut data, mut back) = ([0; BLOCK], [0; BLOCK]);
     for go in [c"/go0", c"/go1"] {
@@ -391,8 +433,7 @@ fn probe() {
         let fd = made(c"/v/full");
         check(ftruncate(fd, 8 * BLOCK) == 0, "ftruncate");
         for i in 0..8 {
-            let n = pread(fd, &mut back, i * BLOCK);
-            check(n == BLOCK as isize && back == [0; BLOCK], "zeros");
+            zeros(fd, &mut back, i * BLOCK);
         }
         let (blocks, error) = fill_blocks(fd);
         field(b"blocks", blocks);
