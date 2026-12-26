@@ -157,7 +157,6 @@ pub(super) fn host_wait() -> u64 {
         host.grant_kernel(id, rhizo_control::cell::kernel::ALL)
             .expect("kernel endpoint");
     }
-    host.look_every(Some(1_000_000));
     let mut waits = Vec::new();
     let mut started = false;
     host.run(|h| {
@@ -165,8 +164,7 @@ pub(super) fn host_wait() -> u64 {
         if !core::mem::replace(&mut started, true) {
             return false;
         }
-        // Not all in one look: the askers go on only if they are answered.
-        for _ in 0..TAKES / 100 {
+        while waits.len() < TAKES {
             let next = now_ns() + 50_000;
             while now_ns() < next {
                 core::hint::spin_loop();
@@ -177,13 +175,13 @@ pub(super) fn host_wait() -> u64 {
                 waits.push(bench_ns(bench_clock() - t0).unwrap_or(0));
             }
         }
-        waits.len() >= TAKES
+        true
     });
     for id in askers.into_iter().chain([spinner]) {
         assert!(host.kill(id));
     }
     waits.sort_unstable();
-    waits[waits.len() * 99 / 100]
+    waits[TAKES * 99 / 100]
 }
 
 /// With several CPUs (design D9 of `add-parallel-threads`): `parsum` with 1
