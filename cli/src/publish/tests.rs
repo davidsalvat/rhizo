@@ -787,3 +787,50 @@ fn only_wsl_is_told_of_a_browser_on_windows() {
     let there = given("--publish 127.0.0.1:8080:80").unwrap();
     assert_eq!(there.windows_hint(wsl), None);
 }
+
+/// Lets a frame through each time it is told to.
+struct Slow(Link, Receiver<()>);
+
+impl Write for Slow {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = self.1.recv();
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Scenario "A request behind uploads": it waits for the one connection
+/// that sends, not for all that have something to.
+#[test]
+fn a_request_does_not_wait_for_every_upload() {
+    const UPLOADS: usize = 32;
+    let w = World::new("turn");
+    let at = w.published();
+    let clients: Vec<_> = (0..UPLOADS).map(|_| w.client(at)).collect();
+    let (go, slow) = channel();
+    let (tx, sent) = channel();
+    let link = Slow(Link(tx, Decoder::new()), slow);
+    w.kernel.replace(Writer::new(Box::new(link)));
+    for (client, _) in &clients {
+        (&*client).write_all(&[1; 100]).unwrap();
+    }
+    // Each has read its client's bytes and waits to send them.
+    thread::sleep(Duration::from_millis(200));
+    let kernel = w.kernel.clone();
+    let asks = thread::spawn(move || kernel.send(&Request::List.encode(7)));
+    thread::sleep(Duration::from_millis(200));
+    let mut before = 0;
+    loop {
+        go.send(()).unwrap();
+        let frame = sent.recv_timeout(SOON).unwrap();
+        if frame.id == 7 && Request::decode(&frame) == Ok(Request::List) {
+            break;
+        }
+        before += 1;
+    }
+    assert!(before < UPLOADS / 2, "{before} uploads went first");
+    drop(go);
+    asks.join().unwrap().unwrap();
+}
