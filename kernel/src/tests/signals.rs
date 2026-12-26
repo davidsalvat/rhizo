@@ -620,10 +620,13 @@ fn an_old_number_names_no_child() {
         let (mut id, _) = state(&mut host);
         let parent = spawn(&mut host, "idle", &[]);
         let room = Quota {
-            memory: 64 << 20,
+            memory: 32 << 20,
             ..Quota::DEFAULT
         };
-        assert!(host.set_limits(parent, room, 2), "a budget");
+        assert!(
+            host.set_limits(parent, room, 2),
+            "the first parent's budget"
+        );
         let number = |host: &Host, id| host.tree().get(id).expect("in the tree").pid();
         // It sent them as number 1: placed, they name it by its number too.
         host.place(id, parent, child_spec(1), 0).expect("placed");
@@ -639,7 +642,7 @@ fn an_old_number_names_no_child() {
                 .expect("a root");
         }
         assert_eq!(number(&host, id), 1);
-        assert!(host.set_limits(id, room, 1), "a budget");
+        assert!(host.set_limits(id, room, 1), "its own budget");
         let child = spawn(&mut host, "idle", &[]);
         host.place(child, id, child_spec(0), 0).expect("placed");
         assert_eq!(number(&host, child), 2, "the old number");
