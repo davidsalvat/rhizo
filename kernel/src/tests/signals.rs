@@ -1614,7 +1614,7 @@ fn a_timer_every_microsecond_holds_no_cpu() {
 
 /// A handler entered on a stack page the cell shares with a fork, and had
 /// read since, reads the frame the kernel wrote there (spec `multi-core`,
-/// TLB coherence across CPUs): alone beside a cell that spins, and in a cell
+/// TLB coherence across CPUs): beside a cell that spins, and in a cell
 /// whose other thread runs on, where there are CPUs for both. Several
 /// rounds: which CPU each one comes to is not chosen.
 fn a_handler_reads_its_own_frame() {
@@ -1622,8 +1622,8 @@ fn a_handler_reads_its_own_frame() {
         let mut host = Host::new();
         let id = spawn(&mut host, "signals", args);
         spawn(&mut host, "spin", &[]);
-        // Runs until it printed `n` more of `c`.
-        let more = |host: &mut Host, c: u8, n: usize| {
+        // Runs until cell `id` printed `n` more of `c`.
+        let more = |host: &mut Host, id: u32, c: u8, n: usize| {
             let printed = |o: &[u8]| o.iter().filter(|&&b| b == c).count();
             let until = host.output(id).map_or(0, printed) + n;
             host.run(|h| h.output(id).is_none_or(|o| printed(o) >= until));
@@ -1632,9 +1632,11 @@ fn a_handler_reads_its_own_frame() {
         for _ in 0..20 {
             let copy = host.fork(id, 1).expect("fork")[0];
             // The second dot follows a read of the whole stack.
-            more(&mut host, b'.', 2);
+            more(&mut host, id, b'.', 2);
+            // With one CPU, another cell's tables are loaded then.
+            more(&mut host, copy, b'.', 1);
             assert_eq!(host.signal(id, 10), Posted::Live);
-            more(&mut host, b'!', 1);
+            more(&mut host, id, b'!', 1);
             assert!(host.kill(copy));
         }
     }
