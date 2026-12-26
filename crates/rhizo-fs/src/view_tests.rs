@@ -1272,3 +1272,37 @@ proptest! {
         }
     }
 }
+
+/// Change `finite-default-limits`: of a file in a live view, a write and a
+/// cut inside a block tell that others hold it, and what is dropped then is
+/// kept, for the owner of the volume; until nobody else holds it.
+#[test]
+fn data_others_hold_is_told_through_a_live_view() {
+    const B: u64 = BLOCK as u64;
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    owner.put_file(b"/work/f", &[1; 3 * BLOCK]).unwrap();
+    let volume = owner.share(b"/work", lock).unwrap();
+    let rw = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let fd = owner.open(None, b"/work/f", rw, 2).unwrap();
+    assert_eq!(owner.write_cost(fd, 0), (0, false));
+    assert!(!owner.truncate_copies(fd, B + 1));
+
+    let held = volume.snapshot().unwrap();
+    assert_eq!(owner.write_cost(fd, 0), (0, true));
+    assert!(owner.truncate_copies(fd, B + 1));
+    assert!(!owner.truncate_copies(fd, B), "only drops blocks");
+    owner.write(fd, &[2; BLOCK], Some(0)).unwrap();
+    assert_eq!(owner.write_cost(fd, 0), (0, false), "its own now");
+    owner.truncate(fd, 0).unwrap();
+    assert_eq!(owner.kept(), 2 * B);
+
+    drop(held);
+    owner.write(fd, &[3; BLOCK], Some(0)).unwrap();
+    owner.truncate(fd, 0).unwrap();
+    assert_eq!(owner.kept(), 2 * B, "given back");
+}

@@ -806,9 +806,17 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
 
     /// [`files_hold`] of the cell's files, and without a memory limit what
     /// they gave back that others hold: it freed nothing, so it is not
-    /// credited (design D3 of `finite-default-limits`).
+    /// credited (design D3 of `finite-default-limits`). The volumes the cell
+    /// owns count too, and no call takes one from it: only the host does,
+    /// between calls.
     fn held(&self) -> u64 {
-        files_hold(self.fs) + if self.reserved() { 0 } else { self.fs.kept() }
+        // Most cells have none: looked at before the limit.
+        files_hold(self.fs)
+            + match self.fs.kept() {
+                0 => 0,
+                _ if self.reserved() => 0,
+                kept => kept,
+            }
     }
 
     /// What a cell without a memory limit is asked by for `bytes` it copies

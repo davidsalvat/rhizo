@@ -1284,6 +1284,11 @@ impl Tables {
     /// Whether [`truncate`](Self::truncate) of `fd` to `size` copies a block
     /// other files hold, to clear its end.
     pub fn truncate_copies(&self, fd: Fd, size: u64) -> bool {
+        if self.views.is_some()
+            && let Ok(Some(file)) = self.through(fd)
+        {
+            return file.with(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+        }
         let Ok((ino, file, _)) = self.file_of(fd) else {
             return false;
         };
