@@ -159,16 +159,23 @@ pub(super) fn view_key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
 
 /// Files `fs` with no live mount: each volume's files the cell owns become
 /// its own, as they are now, and the mount points of the views it receives
-/// empty directories (a copy that inherits no grant). They keep the limits
-/// of `fs`, which its encoding does not hold.
-pub(super) fn private_files(fs: &Fs) -> Fs {
-    let mut bytes = Vec::new();
+/// empty directories (a copy that inherits no grant). They have the limits
+/// of `fs`. Contents are copied: `None` if `may_take` refuses the memory.
+pub(super) fn private_files(fs: &Fs, may_take: impl Fn(u64) -> bool) -> Option<Fs> {
+    let len = fs.encoded_len();
+    if !may_take(len as u64) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len);
     fs.encode(&mut bytes);
+    if !may_take(Fs::decode_room(&bytes)) {
+        return None;
+    }
     let mut out = Fs::decode(&bytes).unwrap_or_default();
     out.forget_detached();
     let (files, sockets) = fs.limits();
     out.set_limits(files, sockets);
-    out
+    Some(out)
 }
 
 impl Host {
@@ -566,12 +573,15 @@ impl Host {
     )]
     pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Option<Vec<u8>> {
         let crc = crate::arch::mem::crc32c;
-        // A first export, and its files decoded from it.
+        // A first export, and what is decoded from it.
         let held = snapshot.held_bytes();
-        if !cells_may_take(2 * held) {
+        if !cells_may_take(held) {
             return None;
         }
         let bytes = snapshot.export(&DirectMap, crc);
+        if !cells_may_take(Snapshot::decode_room(&bytes)) {
+            return None;
+        }
         let mut out = Snapshot::from_bytes(bytes, user::MACHINE, crc).ok()?;
         let mut handles = out.handles();
         let mut fs = out.files();
@@ -623,8 +633,8 @@ impl Host {
                 h.socket = kept.binary_search(&at).ok().map(|at| at as u32);
             }
         }
-        out.set_files(&fs);
-        out.set_handles(&handles);
-        Some(out.export(&DirectMap, crc))
+        let set =
+            out.set_files(&fs) && out.set_handles(&handles) && cells_may_take(out.held_bytes());
+        set.then(|| out.export(&DirectMap, crc))
     }
 }

@@ -25,6 +25,7 @@ mod peer;
 mod pin;
 mod private;
 mod proxy;
+mod publish;
 mod review;
 mod scope;
 mod screen;
@@ -261,6 +262,7 @@ fn main() -> ExitCode {
                 place,
                 bind,
                 bind_accel,
+                publish,
             } => {
                 // A diff is made whole before anything is sent.
                 let (digest, bytes) = whole(&file, base.as_deref())?;
@@ -270,6 +272,7 @@ fn main() -> ExitCode {
                     template,
                     &place,
                     (bind, bind_accel),
+                    &publish,
                 )
             }
             Command::Grant {
@@ -419,6 +422,9 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     dir.clean();
     dir.create()?;
     check_host(dir, up, std::path::Path::new("/"))?;
+    if up.unlimited {
+        say_unlimited(dir)?;
+    }
     xtask::arch::select(up.arch);
     let vmm = serve::vmm_of(up)?;
     if let Some(reason) = vmm.unavailable_reason(up.accel) {
@@ -449,6 +455,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(up.pin.then_some("--pin"))
         .args(up.production.then_some("--production"))
         .args(up.clear_buffers.then_some("--clear-buffers"))
+        .args(up.unlimited.then_some("--unlimited"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -514,6 +521,17 @@ fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), St
     if hostcheck::refuses(&found, up.production) {
         return Err("this host is not fit for --production (see above); no VM was started".into());
     }
+    Ok(())
+}
+
+/// Records in the audit log that a VM starts with `up --unlimited`, and says
+/// what that means (change `finite-default-limits`, design D6).
+fn say_unlimited(dir: &Dir) -> Result<(), String> {
+    let record = serde_json::json!({ "kind": "unlimited" });
+    audit::append_host(&audit::dir(&dir.0), &record)?;
+    eprintln!(
+        "rhizo: warning: --unlimited: one cell without `--mem` can take all the memory of the VM"
+    );
     Ok(())
 }
 
@@ -829,12 +847,15 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         cpu_profile: run.cpu_profile,
         ..template(run)?
     };
+    run.publish.take(&mut client)?;
     let reply = client.call(&Request::Run(request))?;
     let &Body::Cell(id) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
+    let published = run.publish.name(&mut client, id)?;
     give_budgets(&mut client, id, &place, asked)?;
     screen::say(&format!("cell {id} started in {}", reply.timing()));
+    published.iter().for_each(|line| screen::say(line));
     if run.detach {
         return Ok(());
     }
@@ -1185,7 +1206,14 @@ fn load(
     template: bool,
     place: &tree::Place,
     (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
+    publish: &publish::Publish,
 ) -> Result<(), String> {
+    if !publish.ports.is_empty() && bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
+        return Err(format!(
+            "{} holds a subtree: --publish is for one cell",
+            file.display()
+        ));
+    }
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
     let (placement, asked) = held(placement, place);
     let recorded = match bind.is_empty() {
@@ -1204,8 +1232,13 @@ fn load(
         (Some(limit), false) => past_limit(&bytes, limit),
         _ => None,
     };
+    publish.take(client)?;
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let published = match reply.body {
+        Body::Cell(cell) => publish.name(client, cell)?,
+        _ => Vec::new(),
+    };
     let made: &[u32] = match &reply.body {
         Body::Cell(cell) => std::slice::from_ref(cell),
         Body::Cells(cells) => cells,
@@ -1241,6 +1274,7 @@ fn load(
         reply.timing(),
         rate(n, reply.round_trip)
     );
+    published.iter().for_each(|line| println!("{line}"));
     if let Some(over) = over {
         println!("{over}");
     }
@@ -1380,8 +1414,10 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     if let Some(missing) = reply.missing() {
         eprintln!("rhizo: {missing}");
     }
+    let listed = publish::listed(dir);
+    let ports = |cell| publish::shown(&listed, cell);
     if as_tree {
-        for row in tree::tree_rows(cells, |c| describe(c.state)) {
+        for row in tree::tree_rows(cells, client.info.leave_free, |c| describe(c.state), ports) {
             println!("{row}");
         }
         println!("({} cells, listed in {})", cells.len(), reply.timing());
@@ -1389,7 +1425,13 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     }
     println!("{:<6} {:<22} IMAGE", "ID", "STATE");
     for c in cells {
-        println!("{:<6} {:<22} {}", c.id, describe(c.state), shown(&c.image));
+        println!(
+            "{:<6} {:<22} {}{}",
+            c.id,
+            describe(c.state),
+            shown(&c.image),
+            ports(c.id)
+        );
     }
     println!("({} cells, listed in {})", cells.len(), reply.timing());
     Ok(())
@@ -1600,6 +1642,7 @@ mod tests {
                 unseen: None,
                 pinned: false,
                 production: false,
+                leave_free: true,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()
@@ -1641,6 +1684,24 @@ mod tests {
         let filter = audit::Filter::default();
         let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
         assert_eq!(lines.iter().filter(|l| l.contains("host-check")).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// `up --unlimited` leaves a record of it in the audit log (change
+    /// `finite-default-limits`).
+    #[test]
+    fn unlimited_is_recorded() {
+        use super::*;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-all-{}", std::process::id())));
+        dir.create().unwrap();
+        say_unlimited(&dir).unwrap();
+        let log = audit::dir(&dir.0);
+        let filter = audit::Filter::default();
+        let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("host unlimited")),
+            "{lines:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir.0);
     }
 

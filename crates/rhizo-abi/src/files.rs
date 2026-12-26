@@ -29,7 +29,7 @@ pub(crate) const ENOSPC: i64 = 28;
 /// count against memory like file data (spec `isolation`).
 const NAME_BYTES: u64 = 512;
 /// A file block: the most a write piece adds to what the files hold.
-const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
+pub(crate) const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
 /// Largest `getdents64` answer built at once (a caller asking for more gets
 /// fewer entries per call, as Linux allows).
 const DIRENTS_MAX: u64 = 64 << 10;
@@ -273,10 +273,11 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         // A piece takes at most one new block and the holes before it,
         // counted against the cell's memory (design D4 of
         // `add-cell-hierarchy`).
-        let most = cx.fs.write_cost(fd, start.wrapping_add(done));
+        let (most, copies) = cx.fs.write_cost(fd, start.wrapping_add(done));
         let before = cx.held();
-        let room = match most {
-            0 => cx.has_counted(n as u64),
+        let room = match (most, copies) {
+            (0, true) if !cx.reserved() => cx.copy_block(),
+            (0, _) => cx.has_counted(n as u64),
             _ => cx.store(most),
         };
         if !room {
@@ -541,6 +542,29 @@ pub(crate) fn close<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     }
 }
 
+/// Whether a `close_range` only marks its descriptors close-on-exec, or
+/// `None` if its arguments are not valid. With `CLOSE_RANGE_UNSHARE` the
+/// caller gets a table of descriptors of its own: the one it has if it is
+/// the cell's only thread (`alone`), and refused otherwise, as threads have
+/// one between them.
+pub(crate) fn close_range_flags(first: u32, last: u32, flags: u32, alone: bool) -> Option<bool> {
+    const UNSHARE: u32 = 2;
+    const CLOEXEC: u32 = 4;
+    let known = if alone { UNSHARE | CLOEXEC } else { CLOEXEC };
+    (first <= last && flags & !known == 0).then_some(flags & CLOEXEC != 0)
+}
+
+pub(crate) fn close_range<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    first: u32,
+    last: u32,
+) -> i64 {
+    let before = cx.held();
+    let closed = cx.copying(|cx| cx.fs.close_range(first, last));
+    cx.settle(0, before);
+    closed.map_or_else(err, |()| 0)
+}
+
 pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
@@ -580,6 +604,10 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     match cx.fs.kind(fd as u32) {
         Err(e) => err(e),
         Ok(Kind::File) if (len as i64) >= 0 => {
+            let copies = !cx.reserved() && cx.fs.truncate_copies(fd as u32, len);
+            if copies && !cx.copy_block() {
+                return -ENOSPC;
+            }
             let before = cx.held();
             let cut = cx.copying(|cx| cx.fs.truncate(fd as u32, len));
             cx.settle(0, before);

@@ -16,6 +16,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_set_aside_is_given_once),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
+    ktest_case!(cells_due_together_run_together, 2),
+    ktest_case!(a_placed_cell_wakes_an_idle_cpu),
+    ktest_case!(a_sleeping_cell_wakes_while_the_host_works),
+    ktest_case!(a_cell_read_at_each_pass_stays_on_its_cpu),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
     ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
@@ -111,6 +115,12 @@ fn ask(bytes: u64) -> u64 {
     memory::set_aside(bytes, 0, 0).into()
 }
 
+/// Lets go of what this CPU set aside, if anything.
+fn let_go(_: u64) -> u64 {
+    memory::release_aside();
+    0
+}
+
 /// CPUs that ask at once for more than half of what cells may take are not
 /// told yes for the same memory: one gets it, and the others once it is
 /// released (spec `isolation`, "Copies of shared files ask for memory").
@@ -125,7 +135,13 @@ fn memory_set_aside_is_given_once() {
         let given = ask(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
         assert_eq!(given, 1, "round {round}, {cpus} CPUs");
         assert_eq!(ask(bytes), 0, "round {round}: still set aside");
-        memory::RESERVE.release(bytes.div_ceil(FRAME_SIZE));
+        for cpu in 1..cpus {
+            crate::smp::post(cpu, let_go, 0);
+        }
+        let_go(0);
+        (1..cpus).for_each(|cpu| {
+            crate::smp::join(cpu);
+        });
         assert_eq!(memory::RESERVE.frames(), before);
     }
 }
@@ -176,6 +192,126 @@ fn idle_cpus_wake_only_for_deadlines() {
         "{cpus} CPUs left their waits {wakeups} times in 300 ms"
     );
     assert!(took < 400_000_000, "the 300 ms sleeper took {took} ns");
+}
+
+/// Spec `multi-core`, "Cells due together": three cells wake at the same
+/// moments while every CPU idles, and each then keeps its CPU for 8 ms, less
+/// than a slice. The CPU whose timer covers the deadline takes one and wakes
+/// a CPU for each of the others: they all start before any can
+/// have stopped, where the others waited for the first to stop. In one of
+/// the 20 moments at least, as a busy host may hold a CPU back in any.
+fn cells_due_together_run_together() {
+    if crate::smp::count() < 3 {
+        return; // each needs a CPU
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    let cells = [(); 3].map(|()| spawn(&mut host, "sleeper", &[b"8", b"together"]));
+    host.run(|h| cells.iter().all(|&c| h.finished(c).is_some()));
+    let late = cells.map(|c| {
+        let cell = host.finished(c).expect("it ended");
+        assert_eq!((cell.ending, cell.output.len()), (Ending::Exit(0), 20 * 8));
+        let ns = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        cell.output.chunks(8).map(ns).collect::<Vec<u64>>()
+    });
+    let soon = |at: usize| late.iter().all(|late| late[at] < 8_000_000);
+    assert!((0..20).any(soon), "one always waited, ns late: {late:?}");
+}
+
+/// A cell the host places in a running host while the other CPUs idle runs
+/// at once, though the boot CPU, busy with the host's own work (here the stop
+/// condition), takes no cell: placing it wakes one of them.
+fn a_placed_cell_wakes_an_idle_cpu() {
+    if crate::smp::count() == 1 {
+        return; // only the boot CPU could run it
+    }
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    let mut host = Host::new();
+    let asleep = spawn(&mut host, "sleeper", &[b"3600000"]); // the run goes on
+    let mut ran = false;
+    host.run(|h| {
+        if !h.others_idle() {
+            return false;
+        }
+        // They take over the sleeper's deadline first.
+        assert!(h.charged_frames(asleep).is_some());
+        // Past a tick that was on its way to one of them as it went idle.
+        let t0 = now();
+        while now() - t0 < 20_000_000 {}
+        let id = spawn(h, "spin", &[]);
+        // An idle CPU looks by itself no sooner than a second after it went
+        // idle (to report free memory).
+        let placed = now();
+        while !ran && now() - placed < 500_000_000 {
+            ran = !h.others_idle();
+        }
+        assert!(h.kill(id));
+        true
+    });
+    assert!(ran, "no CPU took the cell in 500 ms");
+    assert!(host.kill(asleep));
+}
+
+/// Spec `multi-core`, "A cell sleeping while the host works": the boot CPU
+/// works for the host in the stop condition, long after its first operation
+/// on a cell, and another CPU runs a cell whose sleep ends meanwhile, also
+/// when the boot CPU's own timer was to wake it, or when the cell went to
+/// sleep in the boot CPU's last slice, and no timer was.
+fn a_sleeping_cell_wakes_while_the_host_works() {
+    if crate::smp::count() == 1 {
+        return; // only the boot CPU could run it
+    }
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    // An idle CPU looks by itself within 2 s: some rounds start well before.
+    for round in 0..8 {
+        let own_timer = round % 2 == 0;
+        let mut host = Host::new();
+        // It looks for the file every millisecond.
+        let id = spawn(&mut host, "hog", &[b"wait", b"quit"]);
+        let mut seen = false;
+        host.run_until(now() + 30_000_000_000, |h| {
+            if !h.boot_leaves_sleeper(own_timer) {
+                return false;
+            }
+            seen = true;
+            assert!(h.write_file(id, b"/go", b""));
+            let t0 = now();
+            while !h.end_waits() && now() - t0 < 1_000_000_000 {}
+            assert!(h.end_waits(), "own timer {own_timer}: asleep for 1 s");
+            true
+        });
+        assert!(seen, "own timer {own_timer}: never left to the boot CPU");
+    }
+}
+
+/// A stop condition that reads a computing cell at each pass leaves it to
+/// the CPU that runs it (change `hand-over-while-host-works`): given to an
+/// idle CPU each time, it would be interrupted there by the next pass and
+/// hardly run. It may start on another CPU and be interrupted until the boot
+/// CPU has it: then a pass wakes nobody.
+fn a_cell_read_at_each_pass_stays_on_its_cpu() {
+    use crate::prof::{self, Count};
+    if crate::smp::count() == 1 {
+        return; // no other CPU to wake
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    host.look_every(Some(1_000_000));
+    let id = spawn(&mut host, "progress", &[]);
+    let mut woken = Vec::new();
+    while woken.len() < 10 && woken.last().is_none_or(|&n| n >= 25) {
+        let (before, mut passes) = (prof::get(Count::IdleWakeups), 0);
+        host.run(|h| {
+            assert!(h.output(id).is_some(), "it runs for ever");
+            passes += 1;
+            passes == 50
+        });
+        woken.push(prof::get(Count::IdleWakeups) - before);
+    }
+    assert!(
+        woken.last().is_some_and(|&n| n < 25),
+        "CPUs woken {woken:?} times in 50 passes each"
+    );
 }
 
 /// Cells that sleep an hour while every CPU idles: a run limited to 50 ms

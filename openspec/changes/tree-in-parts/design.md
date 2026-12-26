@@ -18,11 +18,50 @@ this happens in one hold.
 | one end | about 12.5 k instructions, 2.5 µs (`crowded_kill`, CI) |
 | one suspend | about 80 k instructions, 6 µs (`crowded_suspend`, CI) |
 | one move of a single cell | about 27 k instructions (`crowded_move`, CI) |
-| a cell with 65,000 cascading descendants exits | about 160 ms of ends, in one hold |
+| a cell with 65,000 cascading descendants exits | 185 to 194 ms of ends, in one hold (task 1.0) |
+| a cell with 1,024 single-cell `promote` children exits | 2.7 to 3.0 ms (task 1.0) |
+| a cell whose one `promote` child has 65,023 below exits, every promoted cell ended for want of memory to unshare (D21) | 4.9 to 5.5 s, in one hold (task 1.0) |
+| the same, every promoted cell kept | 49 to 54 ms at 8,129 cells, 5.3 to 6.3 ms at 1,000; about 0.45 s at 65,024, extrapolated (task 1.0) |
+| a cell with 64 `promote` children of 1,015 cells each exits, every promoted cell ended | 5.0 s, in one hold (task 1.0) |
 
-The figures for the cascade and for promotion are estimated from those
-per-cell costs. Task 1.0 measures them on main before any code is
-written.
+Task 1.0 measured these on main (run 51889348435: x86_64,
+`qemu-microvm` with `-m 8192M`, an EPYC 9V74 runner, two rounds; the
+probe's kernel is not merged). The tree is the largest one the bounds
+allow at that depth: 64 children of one cell, each with 1,015 leaves,
+65,024 cells in all (`CHILDREN_MAX` is 1,024). Building it takes about
+800 s, 12 ms a cell; that is the probe's own cost (each cell is forked
+and run into its sleep through the host), and it is not counted in any
+figure.
+
+**What the promotions measured.** The first figures (run 51889348435)
+were taken as the cost of keeping a promoted subtree, about 76 to 79 µs
+a cell. They were not: the probe's template was not published and its
+cells had 28 KiB each, so not one promoted cell could take private
+copies of what it shared (D21), and each one ended. Counted since (runs
+51904625788 and 51910917876 on a Xeon 6975P-C, 51921514029 on an EPYC
+9V74; the handles' check refused none, `unshare` refused all), the 5 s
+is the host held while it ended 65,025 promoted cells one by one, each
+in its own turn of `settle`'s loop:
+
+| Part of that end, 65,025 cells (EPYC 9V74) | Time | A cell, at 1,000 and at 65,025 |
+|---|---|---|
+| the promotion's own step: unshares tried, syncs, requeues | about 0.45 s | flat |
+| `Tree::end` of each ended cell | 1.5 s | 1.6 µs, 23 µs: each removal moves the node vector |
+| `sync_up` of its parent | 1.6 s | 1.8 µs, 24 µs: `Scheduler::find_mut` scans every sleeper on a miss (#532) |
+| the rest of that cell's turn | 1.3 s | grows; not placed yet |
+| `retain` of the pending ends | 0.6 ms | not the cause |
+
+Both cases are real, and both are bounded by D2 and D6: cells kept
+(published template, or room for the copies) and cells ended for want
+of memory. With room (256 KiB a cell) every cell is kept: 4.6 µs a cell
+to unshare, 0.3 µs to sync, 0.5 to 1.1 µs for `public_frames` (it grows
+with the published template, not with the tree), about 6 µs a cell in
+all. The one step that grows with the subtree is the tree's: one
+`Tree::end` promoting one child with 65,023 below takes 51 ms on the
+host (`rhizo-cap`, release), of which 18 ms is `subtree` of the
+promoted child, 9 ms the narrowing of its cells' policies and 22 ms
+their depth, domain and numbers; the cells that end with it take 2 ms.
+D2 takes all of that out of the step.
 
 There are three kinds of walk:
 
@@ -99,26 +138,76 @@ walk keeps only `cursor`, the next node to act on, and `top`.
 
 | `c` | kill | suspend | end |
 |---|---|---|---|
-| live cell | end it, remove its node | suspend it, keep its node | end it, remove its node |
-| dead node | remove it | apply its children's policies (below), then remove it | remove it |
+| live cell | end it, remove its node | suspend it, keep its node | end it, keep its node dead |
+| dead node | remove it | apply its children's policies (below), then remove it | the top: remove it (below); any other: pass |
 
-**Promotion in an end walk.** An end walk decides on the way down. A
-child with the policy `promote`, whose parent is ending, is promoted
-instead of descended into:
+An end walk does not go into a `promote` child, live or dead: its
+subtree is promoted whole.
 
-- The tree move is one step. It is rhizo-cap's `make`, linear in the
-  child's subtree: the same cost as today's promotion, and measured in
-  task 1.0.
-- The cells of the promoted subtree stay under the walk's mark: the
-  promoted child carries the mark until the walk has synced and
-  unshared each of its cells. The walk does that with a second cursor
-  over the promoted subtree, one cell per step, counted in the part like
-  any other cell.
-- Then it puts those cells back (D4) and clears the child's mark.
-- No subtree's promotion is therefore one hold any more.
-- Today, a parent with 65,000 single-cell `promote` children costs
-  65,000 moves in one hold: about 1.8 G instructions, about 0.5 s, from
-  `crowded_move`.
+**Promotion in an end walk (decided by the coordinator).** Promotion
+is not split by child. A promoted cell's weight is its part of every
+sibling's along its path (`Tree::part`), and caps, room and `unfit` are
+decided for all the children promoted together: a walk that removed
+cascade siblings first would give other shares. So an end walk ends its
+cascade cells and keeps their nodes dead, with their charges and what
+they set aside (`End::aside`), and its last act removes its top: one
+`Tree::end` over the same nodes, which gives today's tree and today's
+`Ended` by construction. That step:
+
+- **does at once only what needs every node or can refuse**: who goes,
+  who is promoted, weights, caps and what is unfit, each promoted top
+  unlinked and linked, its domain opened, its charges taken, and the
+  numbers of its subtree reserved (a first pid and a count, so that no
+  `join` can fail later). Nothing that can refuse or widen comes later.
+- **leaves to the promoted subtree's own walk** what is fixed by then
+  and per cell: the depth shift, the domain and the number of each cell,
+  and the narrowing of each one's policy. A pending record on the
+  promoted top holds them, so the step grows with the tops, not with
+  their subtrees. `subtree` of the promoted child (18 ms of the 51) is
+  not taken there either: the second walk goes over it.
+- **seals and marks each promoted top**: the top of the walk that goes
+  on over its subtree, one cell per step, counted in the part like any
+  other cell. That walk applies the pending record to each cell, syncs
+  and unshares it, and ends a cell that cannot take its copies, with
+  those under it, as `unshare` failing does today; the same for a cell
+  found unfit there. Each dead node that moved with the subtree (a cell
+  that died there under the seal) keeps its charges until that walk
+  comes to it and ends what is below it. Then it puts the cells back
+  (D4) and clears the mark.
+
+**What lags, and its one reader.** Until its walk passes, the depth,
+domain, number and policy of a cell under a pending top are read
+through one function that applies the record (at most 16 steps up). The
+raw fields are private to `rhizo-cap`, so a new reader cannot read them
+wrong. Every reader from outside the sealed subtree either goes through
+that function or is refused with `Closing`: `ps`, grants and the
+exposure check with a cell in it as target, signals and notices to it,
+the card's egress check and frames for its connections, the
+accelerator's domain, the charges of its suspended cells, audit
+records. For a policy, the stricter of old and new holds while it lags.
+An `end`, `promote` or `reparent` that meets a pending top is refused
+with `Closing`, as for an open walk, and never forgotten. The property
+test checks, at every part and for every cell, that the function's
+answer is what one `Tree::end` gives at once, and at the end the fields
+themselves.
+
+**How long promoted cells stand still.** They are stopped from their
+parent's walk's mark until their own walk passes them: the ends of the
+cascade below their parent first, then their turn. At 65,000 cells that
+is about 127 parts, about 0.33 s on CI (D5); they do not run meanwhile,
+so nothing is refused to them. An in-kernel test checks that a promoted
+child runs again after its parent's end and has lost no wake that came
+meanwhile.
+
+**What stays charged meanwhile.** The frames of the cells the walk ends
+are free at once. Their budgets go back to the parent only when the top
+is removed: for up to that third of a second, a sibling of the top, or
+its parent, may be refused a budget, with the same `EAGAIN` or `EDQUOT`
+as for a full budget today.
+
+**Ended or kept, the part's bound holds.** A part ends when its time is
+up whether its cells were kept or ended for want of memory, so the 5 s
+measured with every cell ended is bounded as well as the kept case.
 
 **Dead nodes in a suspend walk.** When the cursor comes to a dead node
 `d`, every cell under it is already suspended (post-order). Its
@@ -251,12 +340,11 @@ mark), with one rule on walks that meet:
   mark stopped them at once. Those inner walks are themselves bounded
   in parts.
 
-**The table.** Three arrays, reserved together, never grown:
+**The table.** Two arrays, reserved together, never grown
+(`rhizo_sched::Stopped`):
 
 - `cells`: `Option<Box<Live>>` by *place*, 8 bytes each, filled from
   the front.
-- `walk`: the number of the walk that stopped the cell there, 4 bytes
-  each. A suspend puts back only its own places.
 - `index`: `(key, place)` pairs, 8 bytes each, open addressing with
   linear probing. The slots number the first power of two at or above
   twice the room, so the load stays at one half or below.
@@ -268,8 +356,6 @@ Every operation is a constant:
     table: the pick writes `(key, place)` in the index and the cell at
     that place.
   - A known key whose place is empty gets that same place back.
-  - In both cases the place's `walk` becomes the innermost open walk
-    above the cell, the first closing top the pick's lookup met.
   - A known key whose place is full is a `debug_assert` (below).
 - **A walk** takes a cell by key: it probes the index, then calls
   `take()` on `cells[place]`. Nothing shifts. The index keeps the key,
@@ -278,14 +364,35 @@ Every operation is a constant:
   applied there, with the closure the scheduler would have used, so it is
   not lost when the cell is put back.
 
+**A place records no walk (decided by the coordinator).** An earlier
+version kept, for each place, the walk that stopped the cell there, so
+that a suspend would put back only its own places. That is never needed:
+- the only walk that can stop cells in another walk's table is a kill
+  inside a suspend (below);
+- the suspend ends only after the walks open inside it have ended (D5);
+- a kill ends every cell under it, so it takes every cell it stopped
+  out of the table before it ends.
+
+So at the suspend's end, every full place of its table holds a cell it
+stopped itself, and it puts back every full place. The host's model
+checks that each cell put back was stopped by that suspend, and fails
+when a suspend may end before a kill inside it.
+
+**A table is found until it is freed.** A suspend clears its mark
+before its last parts (D4), so that a cell put back is not stopped
+again, but its table still holds cells between those parts. Lookups
+for a wake, `take_cell` or a walk's take go on finding the table until
+its last part has put back its last cell and freed it. Only the pick
+stops looking once the mark is cleared.
+
 **Cells the host borrows (asked by the coordinator).** Some host paths
 borrow a live cell and give it back: input, a revoked handle,
 `rhizo_take`, a view that ends, new limits from above. They do it with
 `with_live`, or with `take_cell` then `requeue`.
 - `take_cell` also looks in the tables: when the scheduler does not hold
   the cell, it takes the cell from its place and says so.
-- `requeue` of a cell taken from a table puts it back at that place,
-  with its `walk` unchanged. It does not go to a run queue.
+- `requeue` of a cell taken from a table files it again: a known key,
+  so it gets its own place back. It does not go to a run queue.
 - Any other way a stopped cell might reach a run queue ends at the pick,
   which gives the known key its own place back.
 
@@ -298,9 +405,11 @@ cell's input more times than the table has room for.
   from the suspend's table, as it would from its own. "Only this walk
   takes it out" now reads: only a walk whose subtree holds the cell
   takes it out.
+- The kill also takes the cells under it that the suspend kept
+  (`Walk::kept`, D4): their suspend was refused, and they lie in the
+  suspend's list, not in its table.
 - The suspend's cursor moves past the killed subtree (D5). At its end,
-  it puts back only the full places whose `walk` is its own. The places
-  the kill emptied are skipped.
+  the places the kill emptied are skipped (above).
 - No live cell is promoted out of a table. A kill promotes nothing. The
   only end walk inside a suspend runs on a dead node the suspend has
   reached (D2). Everything under it is already suspended, so none of it
@@ -334,8 +443,12 @@ ended.
   the inner walks, without waiting) fails in all of 200 runs.
 - In the model a kill under a walk still counting is refused and tried
   again later, which is what waiting for the mark comes to.
-- Task 2.1 makes it a host property test, with `proptest` over the same
-  events.
+- Task 2.1a made it a host property test in `rhizo-sched`, with
+  `proptest` over the same events and the real table. It fails with any
+  one of these removed: a known key getting its own place back, the
+  wait for the walks inside before the count, keys kept after a take
+  (no tombstones), wakes applied in the table, and a suspend waiting for
+  the kill inside it before it ends.
 
 **Why not a plain list by place (asked by the coordinator).** No index
 and no probing would need the pick to learn a cell's place from its
@@ -386,7 +499,7 @@ slice and a counter would record it. It never panics.
 |---|---|---|
 | sleepers' list (before) | 24 bytes an entry, plus hints of 12 bytes a slot at two to four slots a sleeper: up to 72 | allocates: the hints grow with `vec!` in `number_again` |
 | a plain list by place (above) | 8 | needs the place: ruled out |
-| stopped table | 8 + 4 + 16 to 32 = 28 to 44 | allocates nothing |
+| stopped table | 8 + 16 to 32 = 24 to 40 | allocates nothing |
 | room to put cells back (D4) | 24 | |
 
 **Whose memory (asked by the coordinator).** The tables and the room in
@@ -395,12 +508,12 @@ the run queue are reserved as cells take memory: first checked with
 take from the kernel's reserve (8 MiB).
 - Rooms never overlap (above): each live cell is counted in the room of
   at most one table, whatever the number of walks. So the total is at
-  most 68 bytes a cell (44 for the table, 24 in the run queue). A count
+  most 64 bytes a cell (40 for the table, 24 in the run queue). A count
   can be high, by the cells that end after it, but never by more than
   the cells it saw.
 - The most cells that fit in the kernel's 4 GiB VM, at about 28.5 KiB a
   cell (`density.cell_bytes`), is about 147,000. So all tables together
-  come to at most about 9.5 MiB there.
+  come to at most about 9 MiB there.
 - Every walk's room is exact, so killing 600 cells in a domain of
   261,120 reserves for 600.
 
@@ -426,9 +539,9 @@ nodes, without acting: 512 for a kill or an end, 64 for a suspend.
   allocating nothing, and tries the reservation again after every 512
   ends, for what is left of its count.
   - Each end frees at least the cell's own memory, about 28.5 KiB
-    (`density.cell_bytes`), against at most 68 bytes a cell for the
-    table and the queue's room. So 512 ends free about 14 MiB, enough for the table of about
-    210,000 cells, unless that memory is taken elsewhere meanwhile.
+    (`density.cell_bytes`), against at most 64 bytes a cell for the
+    table and the queue's room. So 512 ends free about 14 MiB, enough
+    for the table of about 230,000 cells, unless that memory is taken elsewhere meanwhile.
   - At worst the kill or end finishes in that one turn, as it does today.
 
 **The unmarked turn (asked by the coordinator).** The parts above that
@@ -500,8 +613,8 @@ handle descriptor. Its last parts:
 
 1. clear the mark;
 2. put back the cells of `kept`;
-3. put back the cells of the full places of its table whose `walk` is
-   its own, in parts of 512, into the room reserved in the host CPU's
+3. put back the cells of the full places of its table (all its own,
+   D3), in parts of 512, into the room reserved in the host CPU's
    run queue, then free the table. Nothing is allocated, and the scheduler
    balances them out to the other CPUs as usual.
 
@@ -542,6 +655,21 @@ Anything else is refused as busy:
 A kill inside a kill or an end walk is answered when that walk ends,
 with every cell of its subtree ended. A kill is never refused.
 
+**An end over an open walk comes after it.** A cell that ends outside
+every walk, with a walk's top or a dead node below it, is refused with
+`Closing` (`EAGAIN`) by `Tree::end` (task 1.2): the walk inside goes
+first, and the end is asked again once it is done. Only an end under a
+walk's top leaves a dead node (D1). This is the end's form of the rule
+above (decided by the coordinator).
+
+**A kill at a suspend's own top** is a kill from above, not inside: it
+seals, waits for the suspend to end, then counts and marks with a table
+of its own. Inside, it would end the suspend's top while the suspend
+still walks under it, and its count would have to come from cells the
+suspend's table already holds. From above, the suspend ends first with
+its usual answer, then the kill finds those cells suspended or put back
+and ends them all (as a kill from above does, below).
+
 **How long a kill from above takes to stop its cells.** From its seal,
 its cells keep running while the walks open inside it end and while it
 counts; then its mark stops them. Once the seal is on, nothing below
@@ -554,7 +682,7 @@ seal lengthen the wait.
   At the bound of 261,120 cells, four times that.
 - **An inner kill of 65,000 cells** is 127 parts, about 165 ms of the
   boot CPU, 0.33 s in time.
-- **One 1 GiB cell's suspend** is about 1.3 ms (D6); it is one part.
+- **One 1 GiB cell's suspend** is about 0.3 ms (D6); it is one part.
 - So a kill from above stops its cells within about a second at 65,000
   cells, where it used to stop them at once. Cells inside cannot make
   it longer, since the seal refuses everything that would.
@@ -653,8 +781,13 @@ bound.
 It grows with its pages: a suspend moves its frames, without copying
 them, at about 5 ns a page (`cell.suspend_us`: 10 µs for the 8 MiB
 `ballast`, 2,048 pages, on CI). The largest cell we run fills a 1 GiB VM
-(the `ktest-node` and `ktest-packages` kernels); its suspend is about
-1.3 ms. Task 4.2 measures it, and that is the limit we write down.
+(the `ktest-node` and `ktest-packages` kernels). Task 1.0 measured a
+cell holding 900 MiB written (`ballast`, x86_64, `qemu-microvm` with
+`-m 8192M`, of which the kernel uses the 3.0 GiB below 4 GiB): its
+suspend takes 254 to 312 µs on GitHub's Xeon 6975P-C, 6973P-C and
+8573C runners, and 123 to 140 µs on an EPYC 9V74 (run 51889348435),
+well within a part's 5 ms. Task 4.2 measures it again,
+and that is the limit we write down.
 
 **The rest of the loop's turn.** It reads requests, reaps, expires
 (which only opens walks now), flushes output and audits. None of these

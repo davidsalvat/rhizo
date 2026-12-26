@@ -595,3 +595,30 @@ fn listening_deletes_nothing_but_a_socket() {
     assert_eq!(mode & 0o777, 0o600);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Requirement "The host alone opens connections" of `published-ports`: a
+/// scoped client opens no port of the host. The two requests that do are
+/// refused here, and the VM's server, which would take them, sees neither.
+#[test]
+fn a_scoped_client_publishes_no_port() {
+    use crate::publish::{Port, listen_request, name_request};
+    let mut rig = rig();
+    let port = Port {
+        host: "127.0.0.2:8080".parse().unwrap(),
+        cell: 80,
+    };
+    for bytes in [listen_request(1, &[port], true), name_request(2, 3)] {
+        rig.client.write_all(&bytes).unwrap();
+        let refused = Message::Failed {
+            ns: 0,
+            error: Error::UnknownKind,
+            message: Vec::new(),
+        };
+        assert_eq!(rig.answer(), refused);
+    }
+    rig.client.write_all(&Request::List.encode(9)).unwrap();
+    let first = read_frame(&mut rig.server);
+    assert_eq!(first.id, 9, "something went on before it");
+    let scoped = Request::decode(&first);
+    assert!(matches!(scoped, Ok(Request::Scoped { root: 3, .. })));
+}

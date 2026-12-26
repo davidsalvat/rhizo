@@ -28,6 +28,8 @@ pub(crate) struct FakeServices {
     pub(crate) return_page: Option<u64>,
     /// Bytes `set_aside` and not released.
     pub(crate) aside: Option<u64>,
+    /// Whether `set_aside` refuses every copy, whatever room there is.
+    pub(crate) no_copies: bool,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
     /// Random bytes given.
@@ -74,7 +76,7 @@ impl Services for FakeServices {
     }
     fn set_aside(&mut self, bytes: u64, _: u64, holds: u64) -> bool {
         assert_eq!(self.aside, None, "released before");
-        let ok = self.can_store(bytes, holds);
+        let ok = !(self.no_copies && bytes > 0) && self.can_store(bytes, holds);
         self.aside = ok.then_some(bytes);
         ok
     }
@@ -195,7 +197,7 @@ impl World {
             tree: rhizo_cap::Tree::new(),
             grants: rhizo_cap::Grants::new(),
             notices: rhizo_cell::signals::Notices::new(),
-            pages: PageCache::new(64),
+            pages: PageCache::new(),
             pager: Ranges::default(),
             deadline: None,
             io: None,
@@ -674,10 +676,10 @@ fn mmap_goes_on_after_a_fixed_mapping_across_its_first_address() {
 /// What a dynamic loader does with a library (spec `linux-abi`, file
 /// mappings): map it whole read-only, map its data over part of it with
 /// `MAP_FIXED`, its `.bss` anonymously, and make the gap inaccessible.
-/// File pages are shared by every mapping of the same bytes; writes stay
-/// private.
+/// The pages of a published file are shared by every mapping of the same
+/// bytes; writes stay private.
 #[test]
-fn files_map_privately_and_share_their_pages() {
+fn files_map_privately_and_share_published_pages() {
     let mut w = World::new(Arch::Aarch64);
     let mut lib = vec![b'A'; 4096];
     lib.extend([b'B'; 4096]);
@@ -690,6 +692,12 @@ fn files_map_privately_and_share_their_pages() {
     let fd = u64::from(w.fs.open(None, b"/lib/libx.so", read, 0).unwrap());
     let held = |w: &World| w.frames.outstanding() - w.pt().lower_half_tables(&w.mem);
     let before = held(&w);
+    w.fs.publish();
+    let (ino, _) = w.fs.file_at(b"/lib/libx.so").unwrap();
+    for i in 0..3 {
+        let page = w.fs.page(ino, i).unwrap();
+        w.pages.publish(&page, &mut w.mem, &mut w.frames).unwrap();
+    }
     let private = MAP_PRIVATE;
     let base = w.call(MMAP, &[0, 3 * 4096, 1, private, fd, 0]).0 as u64;
     assert_eq!(base, MMAP_BASE);
@@ -1144,6 +1152,44 @@ fn name(w: &mut World, path: &str) -> u64 {
     bytes.push(0);
     w.poke(DATA + 0x800, &bytes);
     DATA + 0x800
+}
+
+/// `close_range` closes a range, or marks it close-on-exec, however far it
+/// reaches past what is open, and changes nothing with arguments Linux
+/// refuses.
+#[test]
+fn close_range_closes_or_marks_a_range() {
+    const CLOSE_RANGE: u64 = 436;
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let mut w = World::new(arch);
+        for _ in 3..20 {
+            w.fs.dup(1, 0, false, false).unwrap();
+        }
+        let open =
+            |w: &World| -> Vec<u32> { (0..2000).filter(|&f| w.fs.kind(f).is_ok()).collect() };
+        let all: Vec<u32> = (0..20).collect();
+        for refused in [[9, 8, 0], [3, 5, 1], [3, 5, 8]] {
+            assert_eq!(w.call(CLOSE_RANGE, &refused).0, -EINVAL);
+        }
+        // Past what is open, and past what can be.
+        assert_eq!(w.call(CLOSE_RANGE, &[20, u32::MAX.into(), 0]).0, 0);
+        assert_eq!(
+            w.call(CLOSE_RANGE, &[u32::MAX.into(), u32::MAX.into(), 0])
+                .0,
+            0
+        );
+        assert_eq!(open(&w), all);
+        // The kernel takes the low halves only.
+        assert_eq!(w.call(CLOSE_RANGE, &[1 << 32 | 5, 1 << 32 | 6, 4]).0, 0);
+        let marked: Vec<u32> = (0..20)
+            .filter(|&f| w.fs.cloexec(f, None).unwrap())
+            .collect();
+        assert_eq!((marked, open(&w)), (vec![5, 6], all));
+        assert_eq!(w.call(CLOSE_RANGE, &[4, 9, 2]).0, 0);
+        assert_eq!(w.call(CLOSE_RANGE, &[12, u32::MAX.into(), 0]).0, 0);
+        assert_eq!(open(&w), [0, 1, 2, 3, 10, 11]);
+        assert_eq!(w.fs.dup(1, 0, false, false), Ok(4), "the lowest free");
+    }
 }
 
 #[test]

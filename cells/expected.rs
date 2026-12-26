@@ -145,6 +145,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          bus ok\n\
          trap ok\n\
          fpe ok\n\
+         step ok\n\
          thread segv ok\n\
          sigpipe ok\n",
         Ending::Exit(0),
@@ -158,6 +159,15 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          timedwait ok\n\
          requeue 4, left 0, woken 3\n\
          broadcast woke 3\n",
+        Ending::Exit(0),
+    ),
+    (
+        "exec",
+        "marked: 3 4 5* 6* 7* 8* 9 10 11 12\n\
+         closed: 3 8* 9 10 11 12\n\
+         end of the pipe: 0\n\
+         all:\n\
+         backwards: -1, errno 22\n",
         Ending::Exit(0),
     ),
     (

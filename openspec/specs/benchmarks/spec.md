@@ -434,8 +434,7 @@ listed as skipped with the reason.
 - **THEN** the results contain `control.roundtrip_us` and the five operation times for guest `rhizo` on `qemu-microvm`
 
 ### Requirement: AArch64 instruction gate in CI
-Every pull request that changes code, and every push to main, SHALL count
-the AArch64 kernel's benchmarks in retired instructions under QEMU with
+Every full CI run (spec `developer-feedback`) SHALL count the AArch64 kernel's benchmarks in retired instructions under QEMU with
 `-icount` (`cargo xtask bench --icount-only`) on a GitHub-hosted ARM64
 runner, and SHALL fail when a gated count is worse than its baseline in
 the `ci-arm` environment by more than the instructions threshold. The
@@ -660,9 +659,10 @@ and counted in instructions under QEMU `-icount`.
 - **THEN** the results contain `cell.snapshot_export_insns` and `cell.snapshot_import_insns`
 
 ### Requirement: Full benchmark gate on main
-Every push to main, and a nightly scheduled run, SHALL run every benchmark
+Pushes to main, and a nightly scheduled run, SHALL run every benchmark
 with the full gate in the `ci` environment: timings, and the metrics that
-have no instruction count.
+have no instruction count. A push SHALL NOT stop a run that started: it
+waits for its end, and the newest one waiting runs next.
 
 #### Scenario: Timing regression
 - **WHEN** a change merged into main makes a timing metric worse than its `ci` threshold

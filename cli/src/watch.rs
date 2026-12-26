@@ -116,6 +116,9 @@ pub struct Watches {
     ended: HashSet<u32>,
     /// The `unwatch`es sent, by identifier, and the route each ends.
     unwatches: HashMap<u32, u32>,
+    /// The numbers of the open connections to published ports, identifiers
+    /// of the relay's too (design D4 of `publish-ports`).
+    numbers: HashSet<u32>,
     next: u32,
     /// The clients connected: a request of any other is of one gone.
     clients: HashSet<Client>,
@@ -156,6 +159,7 @@ impl Watches {
             ticks: 0,
             ended: HashSet::new(),
             unwatches: HashMap::new(),
+            numbers: HashSet::new(),
             next: 1,
             clients: HashSet::new(),
         }
@@ -164,6 +168,23 @@ impl Watches {
     /// `client` connected.
     pub fn client(&mut self, client: Client) {
         self.clients.insert(client);
+    }
+
+    /// Whether `client` is connected.
+    pub fn has(&self, client: Client) -> bool {
+        self.clients.contains(&client)
+    }
+
+    /// A number for a connection to a published port, given to nothing else
+    /// until it is [freed](Self::free).
+    pub fn number(&mut self) -> u32 {
+        let number = self.id();
+        self.numbers.insert(number);
+        number
+    }
+
+    pub fn free(&mut self, number: u32) {
+        self.numbers.remove(&number);
     }
 
     /// A client's request: the frame to send to the kernel, under an
@@ -239,9 +260,9 @@ impl Watches {
             self.drop_route(route);
             return Vec::new();
         }
-        if !self.routes.contains_key(&frame.id)
-            && let Ok(Message::Output { .. }) = Message::decode(frame)
-        {
+        // Once: it copies what the frame carries.
+        let message = Message::decode(frame);
+        if !self.routes.contains_key(&frame.id) && matches!(message, Ok(Message::Output { .. })) {
             // Of a start whose reply was lost, which nobody watches now.
             let route = Route {
                 client: 0,
@@ -261,7 +282,7 @@ impl Watches {
         let to_client = |r: &Route| {
             (!r.gone).then(|| {
                 let bytes = encode_frame_as(frame.version, frame.kind, r.id, &frame.payload);
-                match Message::decode(frame) {
+                match message {
                     Ok(Message::Output { cell, .. }) => {
                         Out::Watch(r.client, Chunk::Copy(cell), bytes)
                     }
@@ -270,7 +291,7 @@ impl Watches {
             })
         };
         let mut out: Vec<Out> = to_client(route).into_iter().collect();
-        match (Message::decode(frame), route.ends) {
+        match (message, route.ends) {
             (Ok(Message::Done { .. }), None) => {
                 if let Some((cell, false)) = route.cell
                     && self.ended.remove(&cell)
@@ -475,10 +496,19 @@ impl Watches {
         }
     }
 
+    /// An identifier nothing open has: the count wraps, and a watch or a
+    /// connection may outlast it.
     fn id(&mut self) -> u32 {
-        let id = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
-        id
+        loop {
+            let id = self.next;
+            self.next = self.next.wrapping_add(1).max(1);
+            let used = self.routes.contains_key(&id)
+                || self.unwatches.contains_key(&id)
+                || self.numbers.contains(&id);
+            if !used {
+                return id;
+            }
+        }
     }
 
     /// The `unwatch` of route `id`.
