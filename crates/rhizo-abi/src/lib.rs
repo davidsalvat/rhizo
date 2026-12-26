@@ -789,11 +789,14 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// Counts `counted` against the cell's memory and holds the memory of a
     /// copy of `bytes`, until `release`. What a cell with a memory limit
     /// counts is set aside for it already, and so is the room its limit
-    /// leaves, which a longer block `list` of its own file may take: only
-    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    /// leaves, which `list` of them may take: only the rest is asked of the
+    /// kernel (design D2 of `bound-file-copies`).
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
-            Some(left) => ((counted + list.min(left)).min(bytes), 0),
+            Some(left) => (
+                (counted + list.min(left.saturating_sub(counted))).min(bytes),
+                0,
+            ),
             None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
@@ -883,8 +886,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     }
 
     /// Runs `op` on the cell's files. If it would copy what other cells
-    /// share, the memory is asked for and held, and `op` runs once more;
-    /// without it, `NoMemory`, and nothing changed.
+    /// share, the memory is asked for and held, and `op` runs once more,
+    /// or twice: a volume's tables come first, then what is in them. Without
+    /// it, `NoMemory`, and nothing changed.
     #[inline(always)]
     fn copying<R>(
         &mut self,
@@ -896,7 +900,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         loop {
             match op(self) {
                 Ok(done) if !given => return Ok(done),
-                Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
+                Err(rhizo_fs::Error::NoMemory) if self.next_copies(&mut given) => {}
                 done => {
                     if given {
                         self.end_copies();
@@ -905,6 +909,18 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
                 }
             }
         }
+    }
+
+    /// Ends what is `given`, which was not enough, and gives what the last
+    /// operation would copy. Returns whether it is given.
+    #[cold]
+    #[inline(never)]
+    fn next_copies(&mut self, given: &mut bool) -> bool {
+        if *given {
+            self.end_copies();
+        }
+        *given = self.give_copies();
+        *given
     }
 
     /// What [`give_copies`](Self::give_copies) held and gave is over.
