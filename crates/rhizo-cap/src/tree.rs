@@ -1408,14 +1408,8 @@ impl Tree {
     /// (design D1 of `add-cell-modules`): as [`add_child`](Self::add_child),
     /// but its limits are carved from what is left of the parent's module
     /// budget, its module policy is within the parent's, and a cell may not
-    /// move it elsewhere. One without CPU time is refused while the budget
-    /// has a bound on it (design D1 of `spend-module-cpu-time`): it would
-    /// run its first slice for nothing, again and again.
+    /// move it elsewhere.
     pub fn add_module(&mut self, id: u32, parent: u32, spec: Spec, by: Actor) -> Result<(), Error> {
-        let bound = |n: &Node| n.modules().budget().cpu_ns != u64::MAX;
-        if spec.limits.cpu_ns == 0 && self.get(parent).is_some_and(bound) {
-            return Err(Error::Budget);
-        }
         self.insert_child(
             id,
             parent,

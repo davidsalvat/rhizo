@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(module_budgets_are_set_aside),
     ktest_case!(a_module_runs_beside_a_greedy_neighbour),
     ktest_case!(limits_change_in_a_full_machine),
+    ktest_case!(modules_spend_their_cpu_time, 25),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(an_add_waits_for_no_former_parent),
@@ -441,6 +442,137 @@ fn adds() {
         "no template to load"
     );
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "Module CPU time is spent" and "No module time goes
+/// unpaid": an agent adds a spinning module over and over, whichever way
+/// each ends. What each used is gone from the module budget and from the
+/// agent's limit, what the agent may use itself stays, and the add that no
+/// longer fits is refused (`EDQUOT`), also when each has the least CPU
+/// time there is and ends past its limit.
+fn modules_spend_their_cpu_time() {
+    let rounds = add_until_refused(2_000_000_000, 400_000_000);
+    assert!(rounds >= 5, "{rounds} modules for two seconds of CPU time");
+    let rounds = add_until_refused(50_000_000, 1);
+    assert!(rounds >= 1, "none fits");
+}
+
+/// One agent with `budget` ns of CPU time for modules of `each` ns, as in
+/// [`modules_spend_their_cpu_time`]: how many it added.
+fn add_until_refused(budget: u64, each: u64) -> usize {
+    use rhizo_control::cell::kernel;
+    const SPIN: u64 = 20_000_000;
+    let mut host = Host::new();
+    let mut ns = [0u8; 20];
+    let mut at = ns.len();
+    let mut n = each;
+    while at == ns.len() || n != 0 {
+        at -= 1;
+        ns[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let agent = spawn(&mut host, "asker", &[b"again", &ns[at..]]);
+    let quota = Quota {
+        cpu_ns: 2 * budget,
+        ..limit(48)
+    };
+    assert!(host.set_limits(agent, quota, 4), "limits");
+    let policy = Budget {
+        children: 2,
+        memory: 16 * MIB,
+        cpu_ns: budget,
+        sockets: 8,
+    };
+    let entries = [entry(b"python", b"3", None)];
+    let policy = Policy::new(policy, Approver::Host, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("a policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let spin = spawn(&mut host, "spin", &[]);
+    assert!(host.freeze(spin));
+    host.load_module(spin, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
+        .expect("a module");
+    let left = |host: &Host| {
+        let tree = host.tree();
+        (
+            tree.modules_left(agent).expect("agent").cpu_ns,
+            tree.own(agent).expect("agent").cpu_ns,
+            tree.get(agent).expect("agent").limits().cpu_ns,
+        )
+    };
+    let (_, own, _) = left(&host);
+    let mut rounds = 0;
+    loop {
+        let before = left(&host);
+        let lines = |h: &mut Host| {
+            h.output(agent)
+                .map_or(0, |o| o.iter().filter(|&&b| b == b'\n').count())
+        };
+        // One with little CPU time may be over before the agent tells of it.
+        let mut module = None;
+        host.run(|h| {
+            module = module.or(h.tree().children(agent).next());
+            lines(h) > rounds || h.finished(agent).is_some()
+        });
+        if !host.output(agent).is_some_and(|o| o.ends_with(b"add 0\n")) {
+            break;
+        }
+        let module = module.expect("seen before it ended");
+        // One slice at a time, so nothing runs past what is read here.
+        let mut used = 0;
+        let until = |host: &mut Host, id, ns| {
+            while let Some(used) = host.cpu_ns(id) {
+                if used >= ns {
+                    return used;
+                }
+                host.step();
+            }
+            host.finished(id).expect("ended").cpu_ns
+        };
+        match rounds % 4 {
+            _ if each < SPIN => used += until(&mut host, module, u64::MAX),
+            0 => {
+                used += until(&mut host, module, SPIN);
+                assert!(host.kill(module));
+            }
+            1 => {
+                used += until(&mut host, module, SPIN);
+                let snapshot = host.suspend(module).expect("suspended");
+                host.drop_snapshot(&snapshot);
+            }
+            2 => used += until(&mut host, module, u64::MAX),
+            _ => {
+                let below = spawn(&mut host, "spin", &[]);
+                let spec = Spec {
+                    limits: Limits {
+                        memory: MIB,
+                        cpu_ns: each / 8,
+                        sockets: 0,
+                        cells: 0,
+                    },
+                    ..Spec::default()
+                };
+                host.adopt(below, module, spec, Actor::Host)
+                    .expect("placed");
+                used += until(&mut host, below, SPIN);
+                used += host.cpu_ns(module).unwrap_or(0);
+                assert!(host.kill(module));
+            }
+        }
+        let paid = used.min(before.0);
+        assert_eq!(
+            left(&host),
+            (before.0 - paid, own, before.2 - paid),
+            "round {rounds}: {used} ns used"
+        );
+        rounds += 1;
+        assert!(host.wake(agent), "it waits for the next");
+    }
+    host.run(|h| h.finished(agent).is_some());
+    let refused = host.finished(agent).expect("it ended").output.clone();
+    assert!(refused.ends_with(b"add 122\n"), "{refused:?}");
+    assert!(host.drop_template(spin));
+    rounds
 }
 
 /// The least limits of the test modules: 4 MiB and two sockets.

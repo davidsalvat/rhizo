@@ -453,6 +453,13 @@ impl Server {
             Place::Ended(_) => None,
             _ => self.host.tree().get(e.cell),
         };
+        // What is left of its module budget (design D5 of
+        // `spend-module-cpu-time`).
+        let left = |n: &cap::Node| {
+            let mut m = wire_modules(n.modules())?;
+            m.cpu_ns = self.host.tree().module_budget(n.id())?.cpu_ns;
+            Some(m)
+        };
         CellInfo {
             id: e.id,
             image: e.image.clone(),
@@ -464,7 +471,7 @@ impl Server {
                 limits: wire_limits(n.limits()),
                 egress: wire_egress(n.egress()),
                 module: n.is_module(),
-                modules: wire_modules(n.modules()),
+                modules: left(n),
             }),
         }
     }

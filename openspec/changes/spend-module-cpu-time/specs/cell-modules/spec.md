@@ -20,16 +20,11 @@ SHALL come back, and what each cell above may use itself SHALL not change.
 
 ### Requirement: No module time goes unpaid
 Time a module child used past its limit SHALL be spent too, as far as the
-module budget reaches. While the module budget has a bound on CPU time, an
-add that makes a cell with none SHALL be refused with `EDQUOT`.
+module budget reaches.
 
 #### Scenario: Always one slice too many
 - **WHEN** an agent adds a module with the least CPU time over and over, and each ends only at the end of a slice, past its limit
 - **THEN** each costs the module budget all it used, and the adds are refused once nothing is left
-
-#### Scenario: A module with no CPU time
-- **WHEN** an agent whose module budget holds a finite CPU time adds a module with a CPU time limit of zero
-- **THEN** the add is refused with `EDQUOT` and no cell is made
 
 ### Requirement: The module budget shown is what is left
 The module budget shown to the operator SHALL be the one in force, without

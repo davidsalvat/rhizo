@@ -653,8 +653,16 @@ fn forged_snapshot_authority() {
         let n = host.tree().get(cell).expect("in the tree");
         assert_eq!(n.parent(), under);
         assert_eq!(*n.egress(), Egress::None, "cell {cell}");
-        assert_eq!(n.spec().ceiling, Some(Egress::None), "cell {cell}");
-        assert_eq!(n.spec().cpus, 0, "cell {cell}");
+        assert_eq!(
+            host.tree().spec(cell).expect("there").ceiling,
+            Some(Egress::None),
+            "cell {cell}"
+        );
+        assert_eq!(
+            host.tree().spec(cell).expect("there").cpus,
+            0,
+            "cell {cell}"
+        );
         let most = if under == HOST { 8 * MIB } else { 4 * MIB };
         assert!(n.limits().memory <= most, "cell {cell}: {:?}", n.limits());
     }

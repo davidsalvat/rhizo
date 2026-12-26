@@ -186,14 +186,7 @@ fn run(steps: &[Step]) {
                             used.insert(t.iter().last().unwrap().id(), ns);
                         }
                     }
-                    Ok(()) => {
-                        for n in t.iter().filter(|n| was.get(n.id()).is_none()) {
-                            let p = t.get(n.parent());
-                            let bound = p.is_some_and(|p| p.modules().budget().cpu_ns != u64::MAX);
-                            let ran = matches!(op, Op::Module(..)) && n.limits().cpu_ns == 0;
-                            assert!(!(ran && bound), "a module without CPU time");
-                        }
-                    }
+                    Ok(()) => {}
                 }
             }
         }
@@ -239,8 +232,8 @@ fn module(t: &mut Tree, limit: u64, ns: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Spec `cell-modules`, "A module added over and over", "Always one slice
-/// too many" and "A module with no CPU time".
+/// Spec `cell-modules`, "A module added over and over" and "Always one
+/// slice too many".
 #[test]
 fn modules_spend_their_time() {
     let mut t = agent();
@@ -253,7 +246,6 @@ fn modules_spend_their_time() {
         );
     }
     assert_eq!(module(&mut t, 400, 0), Err(Error::Budget));
-    assert_eq!(module(&mut t, 0, 0), Err(Error::Budget), "for nothing");
     // Time past the limit costs what is left, and nothing of the agent's.
     module(&mut t, 1, 60).unwrap();
     module(&mut t, 1, 60).unwrap();
