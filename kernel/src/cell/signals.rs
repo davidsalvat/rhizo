@@ -295,20 +295,14 @@ fn seen_in(domain: u32, mut notice: Notice) -> Notice {
 }
 
 /// `live`, just made of another cell and in no scheduler, keeps what a copy
-/// keeps of its signal state, counted against its memory. `false` without
-/// memory for the marks of its calls: there is no such copy.
+/// keeps of its signal state, counted against its memory.
 #[cold]
 #[inline(never)]
-pub(super) fn copied(live: &mut Live) -> bool {
-    let Some(s) = live.cell.signals.as_deref_mut() else {
-        return true;
-    };
-    s.keep_for_copy();
-    if !s.calls_again(&live.cell.threads) {
-        return false;
+pub(super) fn copied(live: &mut Live) {
+    if let Some(s) = live.cell.signals.as_deref_mut() {
+        s.keep_for_copy();
+        live.frames.bring(s.bytes());
     }
-    live.frames.bring(s.bytes());
-    true
 }
 
 /// The signal state of `snapshot` for the cell restored from it at `now`,
@@ -317,29 +311,22 @@ pub(super) fn copied(live: &mut Live) -> bool {
 #[cold]
 #[inline(never)]
 pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<SignalState> {
-    cells_may_take(snapshot.signals_room())
-        .then(|| snapshot.signal_state(now))
-        .flatten()
+    cells_may_take(snapshot.signals_room()).then(|| snapshot.signal_state(now))
 }
 
 /// Gives `live`, just restored and in no scheduler, its signal state and
 /// its timer's deadline ([`recorded`]), and has its pending signals
 /// interrupt its threads: one held while the cell was suspended reached
 /// none yet. Its state counts whatever the limit (change
-/// `count-restored-cells`): all of it, or, for a cell that is `back` from its
-/// suspension with what it was counted for, what its marks added.
+/// `count-restored-cells`), unless the cell is `back` from its suspension
+/// with what it was counted for.
 #[cold]
 #[inline(never)]
 pub(super) fn restored(live: &mut Live, state: SignalState, back: bool) {
-    let SignalState {
-        signals,
-        alarm,
-        marks,
-    } = state;
-    live.frames.bring(match back {
-        true => marks,
-        false => signals.bytes(),
-    });
+    let SignalState { signals, alarm } = state;
+    if !back {
+        live.frames.bring(signals.bytes());
+    }
     live.cell.signals = Some(signals);
     live.cell.threads.alarm = alarm;
     let key = fp_key(live.cell.id, live.cell.threads.current().tid);

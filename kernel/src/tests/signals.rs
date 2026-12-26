@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sigsuspend_and_pending),
     ktest_case!(sigtimedwait),
     ktest_case!(waits_end_as_on_linux),
+    ktest_case!(a_signal_after_a_vain_wake_up_ends_the_wait),
     ktest_case!(signal_between_cells),
     ktest_case!(signal_to_suspended_cell),
     ktest_case!(signal_state_across_suspend),
@@ -222,6 +223,29 @@ fn sigtimedwait() {
 /// the output Linux gives (`cells/expected.rs`).
 fn waits_end_as_on_linux() {
     run_expected("waits");
+}
+
+/// Spec `linux-abi`, "A signal after a wake-up in vain": input wakes a thread
+/// in `pause` (on AArch64 a wait on descriptors) or `poll`, which wait for
+/// none, and before its turn comes the only signal it waits for. The call
+/// ends with `EINTR` all the same.
+fn a_signal_after_a_vain_wake_up_ends_the_wait() {
+    for call in [&b"pause"[..], b"poll"] {
+        let mut host = Host::new();
+        let mut files = rhizo_fs::Fs::new();
+        files.host_input().expect("standard input");
+        let image = crate::cell::test_image("waits");
+        let argv: &[&[u8]] = &[b"waits", call];
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        let id = id.expect("spawn");
+        host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
+        assert_eq!(host.input(id, Some(b"x")), Some(Ok(())));
+        assert!(call == b"pause" || !host.waits(id), "woken, not run yet");
+        assert_eq!(host.signal(id, 10), Posted::Live);
+        host.run_until(now_ns() + 5_000_000_000, |h| h.finished(id).is_some());
+        let out = "ready\n-1 errno 4 hits 1\n";
+        assert_eq!(ended(&host, id), (Ending::Exit(0), out.into()), "{call:?}");
+    }
 }
 
 /// A `peers target` cell placed under a `peers send 2` cell, once its
@@ -668,9 +692,8 @@ fn addresses_from_a_file_are_checked() {
 
 /// Spec `snapshots`, "A call its thread does not wait in": a file may say
 /// that a thread that runs, or waits on a futex, waits in another call.
-/// Signalled, its handler runs as without it, except that a running thread
-/// said to have a call to make again loses its place, and ends as its
-/// program then does; the kernel and another cell carry on.
+/// Signalled, its handler runs as without it; the kernel and another cell
+/// carry on.
 fn calls_a_file_makes_up_harm_only_its_cell() {
     let ours = alloc::boxed::Box::new(OURS);
     let at = ours.as_ptr() as u64;
@@ -681,13 +704,7 @@ fn calls_a_file_makes_up_harm_only_its_cell() {
         for (kind, words) in calls {
             let id = loaded_waiting(&mut host, how.as_bytes(), kind, words);
             assert_eq!(host.signal(id, 10), Posted::Live);
-            let until = now_ns() + 2_000_000_000;
-            let lost = how == "spin" && kind == 4;
-            host.run(|h| h.finished(id).is_some() || lost && now_ns() > until);
-            if lost {
-                host.kill(id); // if it still runs
-                continue;
-            }
+            host.run(|h| h.finished(id).is_some());
             let out = alloc::format!("{how} {r} handled 1\n");
             assert_eq!(ended(&host, id), (Ending::Exit(0), out), "call {kind}");
         }

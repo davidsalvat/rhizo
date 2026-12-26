@@ -12,8 +12,6 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use rhizo_hal::index;
 
-use crate::threads::{Thread, Threads, Wait};
-
 /// Number of signals.
 pub const NSIG: u8 = 64;
 /// Most real-time signals queued on a cell (design D8; `EAGAIN` past it).
@@ -164,9 +162,6 @@ pub enum Blocking {
     Suspend,
     /// `rt_sigtimedwait` for `set`, its `siginfo_t` at `info` (0: none).
     TimedWait { set: u64, info: u64 },
-    /// A call on descriptors that a restored cell's or a copy's thread has
-    /// not made again yet: a handler that runs first ends it.
-    Again,
 }
 
 /// One thread's signal entry.
@@ -288,47 +283,6 @@ impl Signals {
             } = t;
             *pending = 0;
         }
-    }
-
-    /// Marks those of `threads` that wait on descriptors, in a cell new to
-    /// the scheduler (restored, or a copy): it makes them runnable, to make
-    /// their calls again, and a signal that comes before they do must end
-    /// those calls all the same. `false`, marking none, without memory for
-    /// the marks ([`marks_room`](Self::marks_room)): the cell would wait for
-    /// a signal that already came, so the caller makes none.
-    #[must_use]
-    pub fn calls_again(&mut self, threads: &Threads) -> bool {
-        let waits = |t: &&Thread| matches!(t.wait, Wait::Io { .. });
-        let mut waiting = Vec::new();
-        let count = threads.iter().filter(waits).count();
-        if waiting.try_reserve_exact(count).is_err()
-            || self.threads.try_reserve_exact(count).is_err()
-        {
-            return false;
-        }
-        // Sorted, not each looked up in the other: that would be quadratic.
-        waiting.extend(threads.iter().filter(waits).map(|t| (t.tid, true)));
-        waiting.sort_unstable();
-        for t in &mut self.threads {
-            if let Ok(i) = waiting.binary_search_by_key(&t.tid, |w| w.0) {
-                t.blocking = Blocking::Again;
-                waiting[i].1 = false; // it has an entry
-            }
-        }
-        for &(tid, _) in waiting.iter().filter(|w| w.1) {
-            self.threads.push(ThreadSignals {
-                blocking: Blocking::Again,
-                ..ThreadSignals::new(tid)
-            });
-        }
-        true
-    }
-
-    /// The bytes [`calls_again`](Self::calls_again) asks for at most, in a
-    /// cell of `threads`: their entries, moved to where all fit, and a list
-    /// of them.
-    pub fn marks_room(threads: usize) -> u64 {
-        threads as u64 * (2 * Self::THREAD_BYTES + 8)
     }
 
     /// Forgets the senders `keeps` does not name, as those of another domain
