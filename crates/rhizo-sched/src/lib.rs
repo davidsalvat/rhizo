@@ -1007,6 +1007,13 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.arrivals
     }
 
+    /// Whether an entry is queued anywhere: [`runnable`](Self::runnable) is
+    /// not 0, found at the first queue that holds one.
+    #[inline]
+    pub fn has_runnable(&self) -> bool {
+        self.queues.iter().any(|q| !q.is_empty())
+    }
+
     /// Number of runnable entries, in every queue.
     pub fn runnable(&self) -> usize {
         self.queues.iter().map(VecDeque::len).sum()
@@ -1521,6 +1528,7 @@ mod tests {
                 match op {
                     Op::Take(c) if c < cpus && running[c].is_none() => {
                         let due = s.next_wake().is_some_and(|t| t <= now);
+                        prop_assert_eq!(s.has_runnable(), s.runnable() > 0);
                         let work = s.runnable() > 0 || due;
                         running[c] = s.next(c, now);
                         prop_assert_eq!(running[c].is_some(), work);
