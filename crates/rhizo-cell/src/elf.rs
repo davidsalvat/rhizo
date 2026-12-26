@@ -90,6 +90,40 @@ pub struct Segment {
     pub flags: PageFlags,
 }
 
+impl Segment {
+    /// The segment's pages: the first address and the end.
+    fn pages(&self) -> (u64, u64) {
+        (
+            align_down(self.vaddr, FRAME_SIZE),
+            align_up(self.vaddr + self.mem_size, FRAME_SIZE),
+        )
+    }
+
+    fn shares_page(&self, other: &Self) -> bool {
+        let ((a0, a1), (b0, b1)) = (self.pages(), other.pages());
+        a0 < b1 && b0 < a1
+    }
+}
+
+/// Keeps a segment past the first [`INLINE_SEGMENTS`], checked against
+/// those. Out of line: small programs, parsed at every static spawn, do not
+/// pay for it.
+#[cold]
+#[inline(never)]
+fn keep_more(more: &mut Vec<Segment>, segment: Segment) -> Result<(), ElfError> {
+    if more.iter().any(|s| s.shares_page(&segment)) {
+        return Err(ElfError::BadSegment {
+            vaddr: segment.vaddr,
+        });
+    }
+    if INLINE_SEGMENTS + more.len() == MAX_SEGMENTS {
+        return Err(ElfError::TooManySegments);
+    }
+    more.try_reserve(1).map_err(|_| ElfError::OutOfMemory)?;
+    more.push(segment);
+    Ok(())
+}
+
 /// A validated executable. Addresses are the file's own: a
 /// position-independent one ([`relocatable`](Self::relocatable)) is loaded
 /// at a bias added to each of them.
@@ -100,6 +134,7 @@ pub struct Image<'a> {
     data: &'a [u8],
     /// Entry point.
     pub entry: u64,
+    /// The first segments, the empty places last.
     segments: [Option<Segment>; INLINE_SEGMENTS],
     /// The segments after those, each checked before it is kept.
     more: Vec<Segment>,
@@ -175,7 +210,7 @@ impl<'a> Image<'a> {
             return Err(ElfError::Truncated);
         }
 
-        let mut segments = [None; INLINE_SEGMENTS];
+        let mut segments = [None::<Segment>; INLINE_SEGMENTS];
         let mut more = Vec::new();
         let mut count = 0;
         let mut phdr_addr = None;
@@ -253,29 +288,16 @@ impl<'a> Image<'a> {
                         flags,
                     };
                     // Segments must not share pages: permissions are per page.
-                    for s in segments.iter().flatten().chain(&more) {
-                        let s: &Segment = s;
-                        let (a0, a1) = (
-                            align_down(s.vaddr, FRAME_SIZE),
-                            align_up(s.vaddr + s.mem_size, FRAME_SIZE),
-                        );
-                        let (b0, b1) = (align_down(vaddr, FRAME_SIZE), align_up(end, FRAME_SIZE));
-                        if a0 < b1 && b0 < a1 {
-                            return Err(ElfError::BadSegment { vaddr });
-                        }
-                    }
-                    if count == MAX_SEGMENTS {
-                        return Err(ElfError::TooManySegments);
-                    }
-                    if file_offset == 0 {
-                        first_load = Some(vaddr);
+                    let mut kept = segments.iter().map_while(Option::as_ref);
+                    if kept.any(|s| s.shares_page(&segment)) {
+                        return Err(ElfError::BadSegment { vaddr });
                     }
                     match segments.get_mut(count) {
                         Some(slot) => *slot = Some(segment),
-                        None => {
-                            more.try_reserve(1).map_err(|_| ElfError::OutOfMemory)?;
-                            more.push(segment);
-                        }
+                        None => keep_more(&mut more, segment)?,
+                    }
+                    if file_offset == 0 {
+                        first_load = Some(vaddr);
                     }
                     count += 1;
                 }
@@ -309,7 +331,8 @@ impl<'a> Image<'a> {
 
     /// The loadable segments.
     pub fn segments(&self) -> impl Iterator<Item = &Segment> {
-        self.segments.iter().flatten().chain(&self.more)
+        let first = self.segments.iter().map_while(Option::as_ref);
+        first.chain(&self.more)
     }
 
     /// End of the highest segment, page aligned: where the heap starts.
