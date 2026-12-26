@@ -337,6 +337,8 @@ const MESSAGE: u64 = 64;
 #[derive(Debug)]
 struct Memory {
     of: HashMap<Owner, u64>,
+    /// What all of them hold.
+    held: u64,
     domain_max: u64,
     max: u64,
 }
@@ -345,6 +347,7 @@ impl Memory {
     fn new(domain_max: u64, max: u64) -> Self {
         Self {
             of: HashMap::new(),
+            held: 0,
             domain_max,
             max,
         }
@@ -352,18 +355,20 @@ impl Memory {
 
     fn fits(&self, owner: Owner, bytes: u64) -> bool {
         let of = self.of.get(&owner).copied().unwrap_or(0);
-        of + bytes <= self.domain_max && self.of.values().sum::<u64>() + bytes <= self.max
+        of + bytes <= self.domain_max && self.held + bytes <= self.max
     }
 
     fn take(&mut self, owner: Owner, bytes: u64) {
         if bytes > 0 {
             *self.of.entry(owner).or_default() += bytes;
+            self.held += bytes;
         }
     }
 
     fn give(&mut self, owner: Owner, bytes: u64) {
         if let Some(n) = self.of.get_mut(&owner) {
             *n -= bytes;
+            self.held -= bytes;
             if *n == 0 {
                 self.of.remove(&owner);
             }
