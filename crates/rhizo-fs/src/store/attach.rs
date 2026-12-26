@@ -361,6 +361,7 @@ impl Attach {
             let parent = node.parent.unwrap_or(ROOT);
             let node = match node.body {
                 Body::Dir(entries) => {
+                    let entries = entries.into_iter().map(|(n, i)| (n.into(), i)).collect();
                     t.names += view::names_of(&entries);
                     Node::Dir { entries, parent }
                 }

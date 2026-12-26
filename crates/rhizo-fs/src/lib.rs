@@ -302,10 +302,13 @@ impl File {
     }
 }
 
+/// A directory's names, which copies of it share.
+type Entries = BTreeMap<Arc<[u8]>, Ino>;
+
 #[derive(Debug, Clone)]
 enum Node {
     Dir {
-        entries: BTreeMap<Vec<u8>, Ino>,
+        entries: Entries,
         parent: Ino,
     },
     File(File),
@@ -669,7 +672,7 @@ impl Tables {
     /// Names `ino` `name` in directory `dir`.
     fn link(&mut self, dir: Ino, name: &[u8], ino: Ino) {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
-            entries.insert(name.to_vec(), ino);
+            entries.insert(name.into(), ino);
             self.names += NAME_COST + name.len() as u64;
             if let Some(disk) = self.disk_mut() {
                 disk.renamed(dir, name, None, Some(ino));

@@ -487,7 +487,7 @@ fn view_ino(m: u32, ino: u64) -> u64 {
 }
 
 /// Bytes the names of a directory's entries take.
-pub(crate) fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
+pub(crate) fn names_of(entries: &Entries) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
 }
 
@@ -960,7 +960,7 @@ impl Tables {
             let name = entries
                 .iter()
                 .find(|&(_, &i)| i == at)
-                .map(|(n, _)| n.clone());
+                .map(|(n, _)| n.to_vec());
             parts.push(name.unwrap_or_default());
             if parent == at {
                 break;
