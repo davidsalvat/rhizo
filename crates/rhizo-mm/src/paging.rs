@@ -192,12 +192,21 @@ fn marks(flags: PageFlags, wx: u64, clean: u64, kept: u64) -> u64 {
     e
 }
 
-/// `bit` of an entry if `flags` have [`PageFlags::FILE`]: without a branch,
-/// since every page mapped comes through here.
+/// The [`PageFlags::FILE`] of `flags` as the software bit `bit` of an entry:
+/// moved, not tested, since every page mapped comes through here.
 #[inline(always)]
-fn file_bit(flags: PageFlags, bit: u64) -> u64 {
-    u64::from(flags.contains(PageFlags::FILE)) * bit
+const fn file_bit(flags: PageFlags, bit: u64) -> u64 {
+    ((flags.0 & PageFlags::FILE.0) as u64) << (bit.trailing_zeros() - FILE_AT)
 }
+
+/// The way back of [`file_bit`].
+#[inline(always)]
+const fn file_flag(entry: u64, bit: u64) -> PageFlags {
+    PageFlags(((entry & bit) >> (bit.trailing_zeros() - FILE_AT)) as u16)
+}
+
+/// Where [`PageFlags::FILE`] is in the flags.
+const FILE_AT: u32 = PageFlags::FILE.0.trailing_zeros();
 
 /// The bits of an x86_64 leaf for its device flag and marks.
 #[cold]
@@ -310,10 +319,7 @@ impl EntryFormat for X86_64 {
         if entry & x86::WX != 0 {
             f = f | PageFlags::WRITE_OR_EXEC;
         }
-        if entry & x86::FILE != 0 {
-            f = f | PageFlags::FILE;
-        }
-        f
+        f | file_flag(entry, x86::FILE)
     }
 
     fn with_address(entry: u64, address: u64) -> u64 {
@@ -508,10 +514,7 @@ impl EntryFormat for Aarch64 {
         if entry & a64::WX != 0 {
             f = f | PageFlags::WRITE_OR_EXEC;
         }
-        if entry & a64::FILE != 0 {
-            f = f | PageFlags::FILE;
-        }
-        f
+        f | file_flag(entry, a64::FILE)
     }
 
     fn with_address(entry: u64, address: u64) -> u64 {
