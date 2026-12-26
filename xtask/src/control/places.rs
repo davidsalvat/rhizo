@@ -15,7 +15,13 @@ fn cell(m: Message) -> Result<u32> {
             body: Body::Cell(c),
             ..
         } => Ok(c),
-        o => Err(format!("no cell: {o:?}")),
+        o => {
+            let why = match &o {
+                Message::Failed { message, .. } => String::from_utf8_lossy(message).into_owned(),
+                _ => format!("{o:?}"),
+            };
+            Err(format!("no cell: {why}"))
+        }
     }
 }
 
@@ -79,12 +85,14 @@ pub(super) fn probe(rhizo: &Path, state: &Path, vmm: Vmm) -> Result {
             ..Run::default()
         })
     };
-    let root = cell(call(&run(&["idle"], 0, 3 << 30, 20_000))?.1)?;
+    let root =
+        cell(call(&run(&["idle"], 0, 2300 << 20, 20_000))?.1).map_err(|e| format!("root {e}"))?;
     let small = cell(call(&run(&["idle"], root, 1 << 20, 0))?.1)?;
     let mut parents = Vec::new();
     for _ in 0..16 {
-        let p = cell(call(&run(&["idle"], root, 170 << 20, 1010))?.1)?;
-        let c = cell(call(&run(&["idle"], p, 160 << 10, 0))?.1)?;
+        let p = cell(call(&run(&["idle"], root, 134 << 20, 1010))?.1)?;
+        let c =
+            cell(call(&run(&["idle"], p, 128 << 10, 0))?.1).map_err(|e| format!("source {e}"))?;
         parents.push((p, c));
     }
     let scope = Scope::start(rhizo, state, root)?;

@@ -13,8 +13,8 @@
 //! only, and its line never reaches the console text.
 
 mod busy;
-mod places;
 mod parts;
+mod places;
 mod ports;
 
 use crate::bench::{Metric, summarize};
@@ -3885,36 +3885,38 @@ fn modules_part(p: &ModulesPart) -> Result {
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     if std::env::var_os("RHIZO_PROBE_ALL").is_some() {
-    output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
-    let fail = |why: String| {
-        Failure::new("control", "the kernel records each save before it sends it")
-            .expected("one `saved` record a save, or none of its bytes sent")
+        output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
+        let fail = |why: String| {
+            Failure::new("control", "the kernel records each save before it sends it")
+                .expected("one `saved` record a save, or none of its bytes sent")
+                .actual(why)
+                .hint("`Server::send` in `kernel/src/control.rs`")
+                .reproduce(reproduce)
+                .into_error()
+        };
+        saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
+        no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+        parts::transfers_go_in_parts(vmm, accel, kernel).map_err(|why| {
+            Failure::new(
+                "control",
+                "saves and loads go in parts, with cells running between them",
+            )
+            .expected("the operator answered during each, loads refused once their parent ends")
             .actual(why)
-            .hint("`Server::send` in `kernel/src/control.rs`")
+            .hint("`Server::part` in `kernel/src/control.rs`")
             .reproduce(reproduce)
             .into_error()
-    };
-    saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
-    no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
-    parts::transfers_go_in_parts(vmm, accel, kernel).map_err(|why| {
-        Failure::new(
-            "control",
-            "saves and loads go in parts, with cells running between them",
-        )
-        .expected("the operator answered during each, loads refused once their parent ends")
-        .actual(why)
-        .hint("`Server::part` in `kernel/src/control.rs`")
-        .reproduce(reproduce)
-        .into_error()
-    })?;
-    ports::share_the_way(vmm, accel, kernel).map_err(|why| {
-        Failure::new("control", "connections to cells' ports share the channel")
-            .expected("every byte in its place, a third of a loud cell's for another, and replies")
-            .actual(why)
-            .hint("`Server::flush` in `kernel/src/control.rs` and `kernel/src/cell/inbound.rs`")
-            .reproduce(reproduce)
-            .into_error()
-    })?;
+        })?;
+        ports::share_the_way(vmm, accel, kernel).map_err(|why| {
+            Failure::new("control", "connections to cells' ports share the channel")
+                .expected(
+                    "every byte in its place, a third of a loud cell's for another, and replies",
+                )
+                .actual(why)
+                .hint("`Server::flush` in `kernel/src/control.rs` and `kernel/src/cell/inbound.rs`")
+                .reproduce(reproduce)
+                .into_error()
+        })?;
     }
     let state = target_dir()
         .join("xtask-test")
