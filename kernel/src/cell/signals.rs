@@ -415,7 +415,9 @@ fn handled(delivered: Delivered, key: u64) -> Delivered {
 }
 
 /// The context a system call of `live`'s current thread (key `key`) has,
-/// given to `f` with the cell's handler and the cell.
+/// given to `f` with the cell's handler and the cell. Once `f` dropped a
+/// translation, every CPU flushes the cell's tag on its next entry (spec
+/// `multi-core`, TLB coherence across CPUs).
 fn with_cell<R>(
     live: &mut Live,
     gang: Option<(&Gang, usize)>,
@@ -441,7 +443,7 @@ fn with_cell<R>(
         fp_in_cpu: fp_owner() == key,
     };
     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
-    sharing(live.shares, || {
+    let result = sharing(live.shares, || {
         let mut sockets = CallNet::default();
         let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt,
@@ -456,7 +458,19 @@ fn with_cell<R>(
             pages: &mut KernelPages,
         };
         f(&mut live.abi, &mut live.cell, &mut cx)
-    })
+    });
+    // Unlike after a system call, this CPU is not left out: the cell's
+    // tables may not be loaded here yet, and a flush per CPU then missed its
+    // tag. In a gang this comes after `Gang::hold_others`, which counted
+    // this CPU as flushed, and before the end of the section lets the others
+    // back in: none can set its bit in between.
+    if !user::TLB_FLUSH_IS_BROADCAST && (tlb.shrank || pager_tlb.shrank) {
+        match gang {
+            Some((gang, _)) => gang.clean.store(0, Ordering::SeqCst),
+            None => live.clean = 0,
+        }
+    }
+    result
 }
 
 /// The frame of the AArch64 return page (design D5): `mov x8, #139` (the
