@@ -14,6 +14,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+mod files;
+
 /// The agent's state sizes, in MiB (design D2).
 const SIZES: [u16; 2] = [16, 128];
 /// Copies of one saved agent (design D1).
@@ -88,6 +90,8 @@ type Samples = BTreeMap<(String, &'static str), Vec<f64>>;
 pub fn cmd(opts: &Options) -> Result {
     let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
     let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
+    // Rhizo through files on the host (design D17).
+    let control = build_kernel(Profile::Release, &["control"])?;
     let cells = crate::build_cells()?;
     let guest = Guest::Rhizo(kernel);
     let firecracker_missing = Vmm::Firecracker.unavailable_reason(opts.accel);
@@ -102,6 +106,20 @@ pub fn cmd(opts: &Options) -> Result {
                 None
             }
         };
+        let dir = crate::target_dir().join(format!("compare-files-{mib}"));
+        match files::measure(
+            opts.vmm,
+            opts.accel,
+            &control,
+            opts.runs,
+            mib,
+            digest.as_deref(),
+            &dir,
+        ) {
+            Ok(samples) => push(&mut metrics, mib, "rhizo", opts.vmm.id(), samples),
+            Err(why) => skipped.push((format!("{mib}mib/rhizo/{} files", opts.vmm.id()), why)),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         let what = format!("{mib}mib/linux/firecracker");
         if let Some(why) = &firecracker_missing {
             skipped.push((what, why.clone()));
@@ -349,13 +367,17 @@ fn firecracker(
             let t0 = Instant::now();
             vm.pause()?;
             vm.snapshot(&snap, "Full")?;
-            add(samples, "suspend_us", "us", micros(t0));
-            add(
-                samples,
-                "snapshot_bytes",
-                "bytes",
-                snapshot_bytes(&snap)? as f64,
-            );
+            let (took, bytes) = (micros(t0), snapshot_bytes(&snap)? as f64);
+            // Its snapshot is a file already: the same figures face
+            // Rhizo's file (design D17).
+            for (name, unit, value) in [
+                ("suspend_us", "us", took),
+                ("file_suspend_us", "us", took),
+                ("snapshot_bytes", "bytes", bytes),
+                ("file_snapshot_bytes", "bytes", bytes),
+            ] {
+                add(samples, name, unit, value);
+            }
             drop(vm);
             if boot == 0 {
                 rename_snapshot(&snap, &base)?;
@@ -386,10 +408,16 @@ fn firecracker(
                     // figures face Rhizo's diff save (task 4.2 of
                     // `diff-save`).
                     let bytes = snapshot_bytes(&diff)? as f64;
-                    add(samples, "suspend_diff_us", "us", elapsed);
-                    add(samples, "save_diff_us", "us", elapsed);
-                    add(samples, "diff_bytes", "bytes", bytes);
-                    add(samples, "save_diff_bytes", "bytes", bytes);
+                    for (name, unit, value) in [
+                        ("suspend_diff_us", "us", elapsed),
+                        ("save_diff_us", "us", elapsed),
+                        ("file_diff_us", "us", elapsed),
+                        ("diff_bytes", "bytes", bytes),
+                        ("save_diff_bytes", "bytes", bytes),
+                        ("file_diff_bytes", "bytes", bytes),
+                    ] {
+                        add(samples, name, unit, value);
+                    }
                     remove_snapshot(&diff);
                 }
                 Err(why) => {
@@ -405,7 +433,11 @@ fn firecracker(
             let mut vm = Fc::restore(&binary, &dir, &base, 200 + i)?;
             check(vm.request()?)?;
             if i > 0 {
-                add(samples, "resume_us", "us", micros(t0));
+                let took = micros(t0);
+                add(samples, "resume_us", "us", took);
+                // Restored from its file: the same figure faces Rhizo's
+                // load from a file (design D17).
+                add(samples, "file_resume_us", "us", took);
             }
         }
         // Copies: N restores of one snapshot, one after the other, all
@@ -641,6 +673,23 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
         ),
         ("save_diff_bytes".into(), "Diff file size".into()),
         ("resume_us".into(), "Resume until the answer".into()),
+        (
+            "file_suspend_us".into(),
+            "Suspend to a file on the host".into(),
+        ),
+        ("file_snapshot_bytes".into(), "Snapshot file size".into()),
+        (
+            "file_diff_us".into(),
+            "Diff to a file on the host after one request".into(),
+        ),
+        (
+            "file_diff_bytes".into(),
+            "Diff file size on the host".into(),
+        ),
+        (
+            "file_resume_us".into(),
+            "From a file on the host until the answer".into(),
+        ),
     ];
     for n in COPIES {
         rows.push((
@@ -842,6 +891,37 @@ mod tests {
             table.contains("| Diff file size | 20 KiB (p90 20 KiB, 1 runs) | 1.0 MiB (p90 1.0 MiB, 1 runs) | 51.2× |"),
             "{table}"
         );
+    }
+
+    /// Both sides through files on the host (design D17) share rows.
+    #[test]
+    fn versus_table_shows_rows_through_files() {
+        let (mut rhizo, mut linux) = (Samples::new(), Samples::new());
+        for (samples, us, bytes) in [(&mut rhizo, 20000.0, 2.0e6), (&mut linux, 2.0e6, 5.0e8)] {
+            add(samples, "file_suspend_us", "us", us);
+            add(samples, "file_snapshot_bytes", "bytes", bytes);
+            add(samples, "file_resume_us", "us", us / 4.0);
+        }
+        let mut metrics = Vec::new();
+        push(&mut metrics, 16, "rhizo", "firecracker", rhizo);
+        push(&mut metrics, 16, "linux", "firecracker", linux);
+        let results = Results {
+            environment: "compare".into(),
+            date: "2026-12-26".into(),
+            kvm: true,
+            metrics,
+            skipped: Vec::new(),
+            runner: None,
+        };
+        let table = table(&results, &[16]);
+        for row in [
+            "| Suspend to a file on the host | 20.0 ms (p90 20.0 ms, 1 runs) | 2000.0 ms (p90 2000.0 ms, 1 runs) | 100.0× |",
+            "| Snapshot file size | 1.9 MiB (p90 1.9 MiB, 1 runs) | 476.8 MiB (p90 476.8 MiB, 1 runs) | 250.0× |",
+            "| From a file on the host until the answer | 5.0 ms (p90 5.0 ms, 1 runs) | 500.0 ms (p90 500.0 ms, 1 runs) | 100.0× |",
+        ] {
+            assert!(table.contains(row), "{row}\n{table}");
+        }
+        assert!(!table.contains("Diff to a file"), "{table}");
     }
 
     #[test]
