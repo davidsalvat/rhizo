@@ -416,13 +416,11 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             if filed {
                 wake_woken(s, cpu, now_ns);
             }
-            if claimed(live.cell.id) || filed {
+            if claimed(live.cell.id) {
                 charge_if_shared(s, cpu, live.cell.id);
-                if claimed(live.cell.id) {
-                    s.claimed = Some(live);
-                } else {
-                    file(s, Some(cpu), live);
-                }
+                s.claimed = Some(live);
+            } else if filed {
+                file(s, Some(cpu), live);
             } else {
                 s.sched.requeue_charged(cpu, live, || slice(cpu));
             }
@@ -495,34 +493,69 @@ fn charge(s: &mut Shared, cpu: usize, id: u32) {
 /// scheduler), else asleep until its earliest deadline, or parked for good
 /// when none of its threads has one (design D2 of `add-threads`). A cell
 /// waiting on descriptors waits for a socket it looked at to change (design
-/// D2 of `add-socket-wait-queues`).
+/// D2 of `add-socket-wait-queues`). Back on `cpu`, its slice is charged.
+///
+/// Looking at each of several threads is the cell's CPU time too, and grows
+/// with them: it is counted, and the slice charged after it ([`looked`]). For
+/// one thread it is a fixed time, and the slice is charged before.
 pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
     let id = live.cell.id;
+    // When the looks began, in cycles; 0: not counted.
+    let mut looks = 0;
+    if let Some(cpu) = cpu {
+        if live.cell.threads.len() > 1 {
+            looks = Counter.cycles() | 1;
+        } else {
+            charge_if_shared(s, cpu, id);
+        }
+    }
     nudge(s, &mut live);
     if cpu.is_none() {
         // New to the scheduler (forked, resumed, woken by the host), it is
         // on no wait queue yet: its threads make their calls again.
         live.cell.threads.wake_io();
     }
-    let sched = &mut s.sched;
     if live.cell.threads.is_runnable() {
+        if looks != 0 {
+            looked(s, cpu, &mut live, looks);
+        }
         live.ready = ready_now();
         match cpu {
-            Some(cpu) => sched.requeue(cpu, live),
-            None => sched.place(live),
+            Some(cpu) => s.sched.requeue(cpu, live),
+            None => s.sched.place(live),
         };
     } else if live.cell.threads.waits_on_io() {
         // Woken by a socket change or its earliest deadline.
         let wake = live.cell.threads.wake_at();
+        if looks != 0 {
+            looked(s, cpu, &mut live, looks);
+        }
         live.ready = Ready::event(wake.unwrap_or(0));
-        sched.wait(live.cell.id, live, wake);
+        s.sched.wait(id, live, wake);
     } else {
         let wake = live.cell.threads.wake_at().unwrap_or(u64::MAX);
+        if looks != 0 {
+            looked(s, cpu, &mut live, looks);
+        }
         live.ready = Ready::event(if wake == u64::MAX { 0 } else { wake });
-        sched.sleep(live, wake);
+        s.sched.sleep(live, wake);
     }
     if memory::LOW.load(Ordering::Relaxed) {
         park::relieve(s, id);
+    }
+}
+
+/// After the looks of [`file`], begun at `looks` on `cpu`: against the quota
+/// of `live` they count with its next slice, and the scheduler is charged now.
+/// Out of line: a cell with one thread carries none of it.
+#[inline(never)]
+fn looked(s: &mut Shared, cpu: Option<usize>, live: &mut Live, looks: u64) {
+    if live.cell.quota.cpu_ns != u64::MAX {
+        let ticks = Counter.cycles().wrapping_sub(looks);
+        live.cpu_ticks = live.cpu_ticks.wrapping_add(ticks);
+    }
+    if let Some(cpu) = cpu {
+        charge_if_shared(s, cpu, live.cell.id);
     }
 }
 
