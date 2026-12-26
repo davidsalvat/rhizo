@@ -27,7 +27,7 @@ jobs:
   bench:
     name: Benchmarks and timing gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -49,13 +49,16 @@ jobs:
 
       - name: Measure
         run: |
-          # Both kernels in turns, so that all meet the same machine.
-          for v in main:6e3835201b6ae45b8b33ad55baaa7bc374fdccd7 fix:140f795e3db9c6225c5adc7c322b8e475c8c6f39; do
-            git worktree add -q "$RUNNER_TEMP/${v%%:*}" "${v##*:}"
-          done
-          for round in 1 2 3; do for v in main fix; do
-            cd "$RUNNER_TEMP/$v"
-            timeout 900 cargo xtask --arch x86_64 bench --env ci --runs 3 --no-reference --no-icount --output r.json > b.log 2>&1 || tail -5 b.log
-            jq -r '.metrics[] | select(.name | test("cell.(switch|syscall|fork_us|resume_us)")) | "OUT \(.name) \(.vmm) \(.median)"' r.json | sed "s/^OUT/OUT $v $round/"
-          done; done
           grep -m1 "model name" /proc/cpuinfo | sed "s/^/OUT /"
+          # Both kernels at four offsets of the whole text, in turns.
+          for k in main:6e3835201b6ae45b8b33ad55baaa7bc374fdccd7 fix:140f795e3db9c6225c5adc7c322b8e475c8c6f39; do
+            git worktree add -q "$RUNNER_TEMP/${k%%:*}" "${k##*:}"
+            cp "$RUNNER_TEMP/${k%%:*}/kernel/linker.ld" "$RUNNER_TEMP/${k%%:*}.ld"
+          done
+          for round in 1 2; do for off in 0 16 32 48; do for k in main fix; do
+            cd "$RUNNER_TEMP/$k"
+            sed "s/^        \*(\.text \.text\.\*)/        . += $off;\n&/" "../$k.ld" > kernel/linker.ld
+            grep -q "+= $off;" kernel/linker.ld
+            timeout 1200 cargo xtask --arch x86_64 bench --env ci --runs 3 --vmm ch,q35,microvm --no-reference --no-icount --output r.json > b.log 2>&1 || tail -5 b.log
+            jq -r '.metrics[] | select(.name | test("cell.(switch|syscall)")) | "OUT \(.name) \(.vmm) \(.median)"' r.json | sed "s/^OUT/OUT $k+$off $round/"
+          done; done; done
