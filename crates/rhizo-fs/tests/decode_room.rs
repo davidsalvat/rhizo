@@ -269,15 +269,17 @@ fn what_a_cell_lends_covers_what_it_took() {
         let copy = fs.clone();
         fs.own_lent(fs.own_copies().lent);
         for i in 0..=DIRS {
-            let change = |fs: &mut Fs| match i {
-                DIRS => fs.unlink(None, b"/long", false),
-                _ => fs.unlink(None, format!("/{i}/none").as_bytes(), false),
+            let dir = if i < DIRS {
+                format!("/{i}")
+            } else {
+                String::new()
             };
+            let change = |fs: &mut Fs| fs.unlink(None, format!("{dir}/none").as_bytes(), false);
             let add = |fs: &mut Fs| match i {
                 DIRS => fs.unlink(None, b"/long", false),
                 _ => fs.write_file(format!("/{i}/x").as_bytes(), b""),
             };
-            assert_eq!(change(&mut fs).is_ok(), false, "{i}");
+            assert!(change(&mut fs).is_err(), "{i}");
             assert_eq!(add(&mut fs), Err(Error::NoMemory), "{i}");
             let asked = fs.copies();
             assert_eq!(asked.names, 0, "a source's names count already");
