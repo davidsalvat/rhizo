@@ -569,6 +569,16 @@ pub(super) fn send(now: u64, held: Option<&Fs>) {
     }
 }
 
+/// Whether a tick in the slice `cpu` began at `start` ends it, though the
+/// slice is not over: while the disk has requests, the boot CPU, which takes
+/// its answers between slices, runs half slices, so that a commit beside a
+/// busy cell waits less for each of its requests. Not at a tick that was
+/// pending as the slice began: every slice makes progress.
+#[inline]
+pub(super) fn cuts_slice(cpu: usize, start: u64) -> bool {
+    cpu == 0 && disk::busy() && now_ns().saturating_sub(start) >= rhizo_sched::SLICE_NS / 2
+}
+
 /// The last grant on `volume` went: it is detached once what changed is
 /// durable, at once if nothing did.
 pub(super) fn leave(volume: &Volume) {

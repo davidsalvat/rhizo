@@ -820,6 +820,7 @@ fn measure_cells(
         pci_card: false,
         cpus: 1,
         pin: false,
+        clear_buffers: false,
         memory_mib: CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
@@ -885,6 +886,7 @@ fn measure_cells(
         let mut crowded: [Vec<f64>; 6] = Default::default();
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
+        let mut fsync_busy = Vec::new();
         let mut exposure_check = Vec::new();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
@@ -1092,6 +1094,9 @@ fn measure_cells(
                     if let Some(ns) = field("rhizo-child", "spawn_ns") {
                         child_spawn.push(ns as f64 / 1000.0);
                     }
+                    if let Some(ns) = field("rhizo-volume-busy", "fsync_ns") {
+                        fsync_busy.push(ns as f64 / 1000.0);
+                    }
                     if let Some(pct) = field("rhizo-share", "domain_share_pct") {
                         share_pct.push(pct as f64);
                     }
@@ -1244,6 +1249,7 @@ fn measure_cells(
             ("cell.view_end_us", "us", view_end),
             ("cell.own_read_us", "us", own_read),
             ("cell.child_spawn_us", "us", &mut child_spawn),
+            ("volume.fsync_busy_us", "us", &mut fsync_busy),
             ("cell.exposure_check_us", "us", &mut exposure_check),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
@@ -1507,6 +1513,7 @@ fn measure_runtime(
         pci_card: false,
         cpus: 1,
         pin: false,
+        clear_buffers: false,
         memory_mib: rt.memory_mib,
         bench: None,
         shard: None,
@@ -2126,6 +2133,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         pci_card: false,
         cpus: 1,
         pin: false,
+        clear_buffers: false,
         memory_mib: vmm::DEFAULT_MEMORY_MIB,
         bench: None,
         shard: None,

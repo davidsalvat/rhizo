@@ -214,7 +214,7 @@ impl World {
                 }
             }
         }
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -267,7 +267,7 @@ impl World {
     /// Delivers what the current thread can take, as the kernel does
     /// before the cell's code runs again.
     pub(crate) fn deliver(&mut self) -> Delivered {
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -290,7 +290,7 @@ impl World {
 
     /// Posts a signal from another cell (see [`Abi::notice`]).
     pub(crate) fn notice(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -318,7 +318,7 @@ impl World {
         info: rhizo_cell::signals::Info,
         esr: Option<u64>,
     ) -> Delivered {
-        let mut cx = Context {
+        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
             pt: self.pt(),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -413,6 +413,9 @@ impl Frames for Ranges {
     fn free(&mut self, _: u64, _: PageSize) {}
     fn share(&mut self, _: u64, _: PageSize) {}
     fn is_shared(&self, _: u64, _: PageSize) -> bool {
+        false
+    }
+    fn is_shared_run(&self, _: u64, _: u64) -> bool {
         false
     }
 }

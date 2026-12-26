@@ -469,8 +469,8 @@ can map, whether or not it has SMAP: its GDT, IDT and TSS SHALL be the
 kernel's, and it SHALL have no local descriptor table.
 
 #### Scenario: A segment of the cell's own
-- **WHEN** cells on every CPU, without SMAP and SMEP, map memory at 0x1000, write a segment descriptor there and load it in FS or GS through the local descriptor table
-- **THEN** every one of them ends as for any fault
+- **WHEN** cells on every CPU, without SMAP and SMEP, ask for memory at 0x1000 and load in FS or GS the segment described there through the local descriptor table
+- **THEN** the memory is refused, and every one of them ends as for any fault
 
 ### Requirement: Socket numbers are the cell's own
 The inode number a cell reads for a socket (`fstat`, `newfstatat`,
@@ -511,11 +511,27 @@ runs it from them.
 - **WHEN** cells run `SGDT`, `SIDT`, `SLDT`, `STR` and `SMSW` on a CPU with UMIP
 - **THEN** each of them ends as for any fault
 
+### Requirement: The lowest addresses hold nothing
+No cell SHALL have memory below 64 KiB: not through a system call, an
+executable, an interpreter or a snapshot.
+
+#### Scenario: Calls
+- **WHEN** a cell asks for anonymous memory, a file or a reservation below 64 KiB with `MAP_FIXED`, or changes the protection of addresses there
+- **THEN** nothing is mapped there
+
+#### Scenario: An executable linked there
+- **WHEN** a cell is started from an executable with a segment below 64 KiB
+- **THEN** it is not started
+
+#### Scenario: A snapshot whose next mapping would land there
+- **WHEN** a snapshot whose heap starts at address 0, or whose next mapping would, is loaded
+- **THEN** it is refused with a format error, and no cell exists
+
 ### Requirement: Captured output leaves the kernel memory
 The captured output of all cells together SHALL leave the kernel at least
 a quarter of the memory it keeps for itself, and what a cell prints past
 its first 4 KiB at least half of it. Output past these bounds is not
-captured; the cell's call succeeds as if it were. Memory that a report to
+captured but counted; the cell's call succeeds as if it were captured. Memory that a report to
 the balloon device holds SHALL be waited for, as for a cell's frame, before
 output is given up.
 
@@ -526,3 +542,26 @@ output is given up.
 #### Scenario: A cell prints while blocks are under report
 - **WHEN** a cell prints while a report of free blocks holds the memory its capture needs
 - **THEN** what it printed is captured once blocks are back
+
+#### Scenario: More than the kernel keeps
+- **WHEN** a cell prints 64 KiB more than the 1 MiB the kernel keeps of it, and its output is then taken
+- **THEN** what is taken says how many bytes are missing, and the next take says none
+
+### Requirement: Devices hand back only what they hold
+A virtio driver SHALL take a used entry only if it names the first
+descriptor of a buffer offered to that queue and not handed back since.
+Any other entry SHALL free no buffer, deliver no bytes and answer no
+request. The network card, control channel and balloon drivers SHALL pass
+over it; the disk driver SHALL give the device up.
+
+#### Scenario: Transmit buffer still in use
+- **WHEN** every transmit buffer is with the device and it writes used entries that name none of them
+- **THEN** no further frame is accepted, and none is written over one the device holds
+
+#### Scenario: Receive queue
+- **WHEN** a device writes used entries with numbers out of range, or in the middle of a chain, between two frames
+- **THEN** the driver hands on the two frames and nothing else
+
+#### Scenario: Free page report
+- **WHEN** a report is with the device and the device writes a used entry that names another descriptor
+- **THEN** the report counts as not answered, and its blocks are not handed out

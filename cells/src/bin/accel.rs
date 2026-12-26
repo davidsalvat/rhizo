@@ -25,10 +25,13 @@
 //! - `bytes LABEL`: as `resume`, but its context's tokens are bytes, which
 //!   a hosted model takes too;
 //! - `refused LABEL`: as `resume`, but first sends its turn twice with a
-//!   `max` past its handle's memory, and prints `failed E` for each (its
+//!   `max` ([`OVER`]) past its handle's memory, and prints `failed E` for each (its
 //!   answer's error number, 0 for none) before it waits;
 //! - `long LABEL`: as `resume`, but its context is two turns of 4,096
 //!   tokens (the session the accelerator benchmarks fork and restore);
+//! - `huge LABEL`: as `resume`, but its context is 65 such turns, more
+//!   token ids than one frame to the broker holds;
+//! - `parts LABEL`: as `again`, but its context is nine such turns;
 //! - `await LABEL`: as `resume`, but waits until `/run/rhizo/cell/go` is
 //!   there (looking every millisecond, at most a minute of its own time)
 //!   instead of a line: the host saves it, loads it into another VM and
@@ -46,6 +49,11 @@
 //!   turn (max 0, no tokens: the broker's `Open` alone) and closed, and [`TOKENS`] one-token turns (max 1; one token) on the
 //!   first; each figure the minimum over [`ROUNDS`] rounds of each
 //!   round's median;
+//! - `most LABEL`: sends at once a turn, two whose `max` no answer can
+//!   carry and another turn, and checks that the two are answered `EINVAL`
+//!   in their places and leave nothing, against a second session without
+//!   them; then a turn for as many tokens as an answer carries; prints
+//!   `most N`, the tokens it got;
 //! - `flood LABEL`: sends [`FLOOD`] turns before it reads any answer, then
 //!   reads answers while they are `EAGAIN`, up to those past the 64 the
 //!   kernel keeps, and prints `refused N`;
@@ -272,7 +280,7 @@ fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32, ids: u32)
         }
         Before::Refused => {
             for _ in 0..2 {
-                let e = turn(fd, 1 << 20, &[5], &mut out).err().unwrap_or(0);
+                let e = turn(fd, OVER, &[5], &mut out).err().unwrap_or(0);
                 print(b"failed ");
                 print_number(e as usize);
                 print(b"\n");
@@ -303,6 +311,42 @@ fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32, ids: u32)
     }
     check(n == Ok(8), "eight tokens");
     print_tokens(b"tokens", &out[..8]);
+}
+
+/// Most tokens an answer carries: a message of 64 KiB, its first word 0.
+const ANSWER_MAX: u32 = (64 << 10) / 4 - 1;
+/// A `max` past the memory of the handles whose tests need one, and that an
+/// answer carries.
+const OVER: u32 = 16_000;
+
+fn most(label: &[u8]) {
+    let [fd, other] = [0; 2].map(|_| open(label));
+    check(fd >= 0 && other >= 0, "open two sessions");
+    let (fd, other) = (fd as usize, other as usize);
+    let mut out = [[0u32; 1024]; 4];
+    send(fd, 8, &[1, 2, 3]);
+    send(fd, ANSWER_MAX + 1, &[4]);
+    send(fd, u32::MAX, &[4]);
+    send(fd, 8, &[5]);
+    check(answer(fd, &mut out[0]) == Ok(8), "the first turn");
+    for _ in 0..2 {
+        let refused = answer(fd, &mut out[1]);
+        check(refused == Err(22), "EINVAL past what an answer carries");
+    }
+    check(answer(fd, &mut out[1]) == Ok(8), "the turn after them");
+    check(turn(other, 8, &[1, 2, 3], &mut out[2]) == Ok(8), "alone");
+    check(turn(other, 8, &[5], &mut out[3]) == Ok(8), "alone");
+    check(out[..2] == out[2..], "they left something");
+    send(fd, ANSWER_MAX, &[]);
+    let mut all = [0u8; 64 << 10];
+    let n = syscall(
+        nr::READ,
+        [fd, all.as_mut_ptr() as usize, all.len(), 0, 0, 0],
+    );
+    check(n >= 4 && all[..4] == [0; 4], "the longest answer");
+    print(b"most ");
+    print_number(n as usize / 4 - 1);
+    print(b"\n");
 }
 
 /// Bytes of the prompt `hosted` sends before forks share it.
@@ -462,9 +506,12 @@ fn main() -> i32 {
         Some(b"refused") => context(label, 1, Wait::Line, Before::Refused),
         Some(b"await") => context(label, 1, Wait::Go, Before::Nothing),
         Some(b"append") => last(label, 0),
-        Some(b"over") => last(label, 1 << 20),
+        Some(b"over") => last(label, OVER),
+        Some(b"most") => most(label),
         Some(b"opened") => opened(label),
         Some(b"long") => context(label, 2, Wait::Line, Before::Nothing),
+        Some(b"huge") => context(label, 65, Wait::Line, Before::Nothing),
+        Some(b"parts") => context(label, 9, Wait::Line, Before::Again),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"flood") => flood(label),

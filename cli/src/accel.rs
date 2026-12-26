@@ -61,6 +61,11 @@ pub trait Engine: Send {
     fn model(&self) -> Fingerprint;
     /// Device bytes the keys and values of one token take.
     fn kv_bytes(&self) -> u64;
+    /// Whether it keeps its sessions' text in the host's memory, which
+    /// `accel.mem` then counts.
+    fn hosted(&self) -> bool {
+        false
+    }
     /// Opens an empty session for `owner`.
     fn open(&mut self, owner: Owner) -> Result<u32, Failure>;
     /// Appends `tokens` to a session's context; the device time it took,
@@ -234,6 +239,9 @@ impl Engine for Box<dyn Engine> {
     fn kv_bytes(&self) -> u64 {
         (**self).kv_bytes()
     }
+    fn hosted(&self) -> bool {
+        (**self).hosted()
+    }
     fn open(&mut self, owner: Owner) -> Result<u32, Failure> {
         (**self).open(owner)
     }
@@ -289,6 +297,8 @@ struct Session {
     budget: Budget,
     /// Tokens in its context.
     len: u64,
+    /// Host memory its transcript counts for.
+    kept: u64,
 }
 
 /// Whose a session is, as an engine sees it: a domain of one boot of one
@@ -313,8 +323,58 @@ const WAITING_MAX: usize = 1024;
 /// Bytes of the requests that may wait, for one session, for one domain
 /// and in all.
 const SESSION_BYTES_MAX: usize = 4 << 20;
-const DOMAIN_BYTES_MAX: usize = 16 << 20;
-const BYTES_MAX: usize = 64 << 20;
+const DOMAIN_BYTES_MAX: u64 = 16 << 20;
+const BYTES_MAX: u64 = 64 << 20;
+
+/// Host memory of the hosted sessions' transcripts and of the calls made
+/// with them, for one domain and in all (design D7).
+const DOMAIN_KEPT_MAX: u64 = 128 << 20;
+const KEPT_MAX: u64 = 512 << 20;
+/// What a message takes besides its text.
+const MESSAGE: u64 = 64;
+
+/// Bytes of the host's memory that domains hold, with their bounds.
+#[derive(Debug)]
+struct Memory {
+    of: HashMap<Owner, u64>,
+    /// What all of them hold.
+    held: u64,
+    domain_max: u64,
+    max: u64,
+}
+
+impl Memory {
+    fn new(domain_max: u64, max: u64) -> Self {
+        Self {
+            of: HashMap::new(),
+            held: 0,
+            domain_max,
+            max,
+        }
+    }
+
+    fn fits(&self, owner: Owner, bytes: u64) -> bool {
+        let of = self.of.get(&owner).copied().unwrap_or(0);
+        of + bytes <= self.domain_max && self.held + bytes <= self.max
+    }
+
+    fn take(&mut self, owner: Owner, bytes: u64) {
+        if bytes > 0 {
+            *self.of.entry(owner).or_default() += bytes;
+            self.held += bytes;
+        }
+    }
+
+    fn give(&mut self, owner: Owner, bytes: u64) {
+        if let Some(n) = self.of.get_mut(&owner) {
+            *n -= bytes;
+            self.held -= bytes;
+            if *n == 0 {
+                self.of.remove(&owner);
+            }
+        }
+    }
+}
 
 /// Calls in flight on hosted models, in all and for one domain (design D3
 /// of `broker-provider-calls`).
@@ -335,6 +395,8 @@ struct InFlight {
     lane: Lane,
     engine: usize,
     session: u32,
+    /// Host memory of its copy of the transcript, and of what it may add.
+    kept: u64,
 }
 
 /// Who sent a request, where its replies go (nowhere in the tests that
@@ -420,8 +482,12 @@ pub struct Broker<E> {
     /// Sessions whose first waiting request waits for a place, in order;
     /// first the lane that got one longest ago.
     places: VecDeque<(Lane, VecDeque<u32>)>,
-    /// Bytes of the requests waiting, for each domain that has any.
-    bytes: HashMap<Owner, usize>,
+    /// The requests waiting.
+    bytes: Memory,
+    /// The hosted sessions' transcripts, and the calls made with them.
+    kept: Memory,
+    /// The operator was told what `accel.mem` counts on a hosted model.
+    told: bool,
 }
 
 impl<E: Engine> Broker<E> {
@@ -440,7 +506,9 @@ impl<E: Engine> Broker<E> {
             calls: HashMap::new(),
             next_call: 0,
             places: VecDeque::new(),
-            bytes: HashMap::new(),
+            bytes: Memory::new(DOMAIN_BYTES_MAX, BYTES_MAX),
+            kept: Memory::new(DOMAIN_KEPT_MAX, KEPT_MAX),
+            told: false,
         }
     }
 
@@ -491,16 +559,14 @@ impl<E: Engine> Broker<E> {
                 return step;
             }
             Some(s) if busy.is_some() || self.no_place(&s, &request) => {
-                let bytes_of = self.bytes.get(&owner).copied().unwrap_or(0);
                 if busy.map_or(0, |b| b.waiting.len()) < WAITING_MAX
                     && busy.map_or(0, |b| b.bytes) + bytes <= SESSION_BYTES_MAX
-                    && bytes_of + bytes <= DOMAIN_BYTES_MAX
-                    && self.bytes.values().sum::<usize>() + bytes <= BYTES_MAX
+                    && self.bytes.fits(owner, bytes as u64)
                 {
                     if busy.is_none() {
                         self.wait_place(id);
                     }
-                    *self.bytes.entry(owner).or_default() += bytes;
+                    self.bytes.take(owner, bytes as u64);
                     let busy = self.busy.entry(id).or_default();
                     busy.bytes += bytes;
                     busy.waiting.push_back(Waiting {
@@ -579,7 +645,7 @@ impl<E: Engine> Broker<E> {
                 step.replies
                     .extend(replies.into_iter().map(|r| (asked.clone(), r)));
             }
-            Ok(Ran::Call(what, call)) => {
+            Ok(Ran::Call(what, call, kept)) => {
                 self.next_call += 1;
                 let number = self.next_call;
                 let s = &self.sessions[&id];
@@ -587,7 +653,9 @@ impl<E: Engine> Broker<E> {
                     lane: self.lane(s),
                     engine: s.engine,
                     session: id,
+                    kept,
                 };
+                self.kept.take(in_flight.lane.owner, kept);
                 self.calls.insert(number, in_flight);
                 self.busy.entry(id).or_default().call = Some((number, asked, what));
                 step.jobs.push(Job {
@@ -620,7 +688,7 @@ impl<E: Engine> Broker<E> {
                 .collect();
             for id in lost {
                 self.end(id, step);
-                self.sessions.remove(&id);
+                self.remove(id);
             }
         }
     }
@@ -648,18 +716,8 @@ impl<E: Engine> Broker<E> {
 
     fn drop_waiting(&mut self, id: u32, waiting: VecDeque<Waiting>, step: &mut Step) {
         for w in waiting {
-            self.leave(w.asked.owner(), w.bytes);
+            self.bytes.give(w.asked.owner(), w.bytes as u64);
             step.replies.push((w.asked, no_session(id)));
-        }
-    }
-
-    /// `bytes` of `owner` wait no more.
-    fn leave(&mut self, owner: Owner, bytes: usize) {
-        if let Some(n) = self.bytes.get_mut(&owner) {
-            *n -= bytes;
-            if *n == 0 {
-                self.bytes.remove(&owner);
-            }
         }
     }
 
@@ -686,9 +744,16 @@ impl<E: Engine> Broker<E> {
 
     /// Ends session `id` at its engine.
     fn forget(&mut self, id: u32) {
-        if let Some(s) = self.sessions.remove(&id) {
+        if let Some(s) = self.remove(id) {
             let _ = self.engines[s.engine].close(s.inner);
         }
+    }
+
+    /// Takes session `id` out, with the memory it counts for.
+    fn remove(&mut self, id: u32) -> Option<Session> {
+        let s = self.sessions.remove(&id)?;
+        self.kept.give(s.owner, s.kept);
+        Some(s)
     }
 
     /// Records the answer to call `number`, `None` if it could not be
@@ -698,6 +763,7 @@ impl<E: Engine> Broker<E> {
         let Some(call) = self.calls.remove(&number) else {
             return step;
         };
+        self.kept.give(call.lane.owner, call.kept);
         let (engine, id) = (call.engine, call.session);
         step.session = id;
         let of_call = |b: &&mut Busy| b.call.as_ref().is_some_and(|c| c.0 == number);
@@ -737,7 +803,7 @@ impl<E: Engine> Broker<E> {
             && let Some(w) = busy.waiting.pop_front()
         {
             busy.bytes -= w.bytes;
-            self.leave(w.asked.owner(), w.bytes);
+            self.bytes.give(w.asked.owner(), w.bytes as u64);
             self.execute(w.asked, w.request, step);
         }
     }
@@ -789,7 +855,7 @@ impl<E: Engine> Broker<E> {
 
     /// The replies to a turn of `asked` tokens that generated `out`.
     fn turn(&mut self, id: u32, asked: usize, out: Vec<u32>, time_us: u64) -> Vec<Reply> {
-        self.grow(id, asked + out.len());
+        self.grow(id, asked + out.len(), 2);
         let done = Reply::Tokens {
             session: id,
             done: true,
@@ -811,6 +877,7 @@ impl<E: Engine> Broker<E> {
     fn number(&mut self, s: Session) -> u32 {
         let id = self.next;
         self.next = self.next.wrapping_add(1).max(1);
+        self.kept.take(s.owner, s.kept);
         self.sessions.insert(id, s);
         id
     }
@@ -850,6 +917,7 @@ impl<E: Engine> Broker<E> {
                 rights,
                 budget,
                 len: 0,
+                kept: 0,
             });
             return Ok(Ran::Replies(vec![Reply::Opened { session }]));
         }
@@ -861,9 +929,23 @@ impl<E: Engine> Broker<E> {
         let on = |f| (f, Some(held.engine));
         let engine = &mut self.engines[held.engine];
         let kv_bytes = engine.kv_bytes();
-        let room = |more: u64| {
+        let hosted = engine.hosted();
+        // The host's memory for a transcript with `more` tokens in so many
+        // messages, on a hosted model.
+        let kept = |more: u64, messages: u64| match hosted {
+            true => more.saturating_add(messages * MESSAGE),
+            false => 0,
+        };
+        let mut room = |more: u64| {
             let mem = (held.len + more).saturating_mul(kv_bytes);
             if mem > held.budget.mem {
+                if hosted && !std::mem::replace(&mut self.told, true) {
+                    eprintln!(
+                        "broker: a session on a hosted model reached its handle's --accel-mem, \
+                         which counts a byte for each byte of its transcript: the turns past it \
+                         fail with EDQUOT (said once)"
+                    );
+                }
                 Err(on(Failure::OverBudget))
             } else {
                 Ok(())
@@ -875,16 +957,29 @@ impl<E: Engine> Broker<E> {
         let time_us = match request {
             Request::Append { tokens, .. } => {
                 room(tokens.len() as u64)?;
+                if !(self.kept).fits(held.owner, kept(tokens.len() as u64, 1)) {
+                    return Err(on(Failure::Unavailable));
+                }
                 let time = engine.append(held.inner, &tokens).map_err(on)?;
-                self.grow(id, tokens.len());
+                self.grow(id, tokens.len(), 1);
                 time
             }
             Request::Generate { tokens, params, .. } => {
-                room(tokens.len() as u64 + u64::from(params.max))?;
+                let more = tokens.len() as u64 + u64::from(params.max);
+                room(more)?;
+                // Its answer goes in one frame.
+                if params.max as usize > frame::TOKENS_MAX {
+                    return Err(on(Failure::Refused));
+                }
+                // The call's copy, which leaves as the transcript grows.
+                let copy = held.kept + kept(more, 2);
+                if !self.kept.fits(held.owner, copy) {
+                    return Err(on(Failure::Unavailable));
+                }
                 let turn = engine.generate(held.inner, &tokens, params).map_err(on)?;
                 return Ok(match turn {
                     Turn::Done(out, time) => Ran::Replies(self.turn(id, tokens.len(), out, time)),
-                    Turn::Call(call) => Ran::Call(Calling::Turn { tokens, params }, call),
+                    Turn::Call(call) => Ran::Call(Calling::Turn { tokens, params }, call, copy),
                 });
             }
             Request::Import { block, .. } => {
@@ -895,7 +990,7 @@ impl<E: Engine> Broker<E> {
                 }
                 room(block.tokens.len() as u64)?;
                 let time = engine.import(held.inner, &block).map_err(on)?;
-                self.grow(id, block.tokens.len());
+                self.grow(id, block.tokens.len(), 1);
                 time
             }
             Request::Export { .. } => {
@@ -919,9 +1014,15 @@ impl<E: Engine> Broker<E> {
             }
             Request::Fork { .. } => {
                 // The copy has the source's context, rights and budget.
+                if !self.kept.fits(held.owner, held.kept) {
+                    return Err(on(Failure::Unavailable));
+                }
                 let (inner, prefilled, call) = engine.fork(held.inner).map_err(on)?;
-                if let Some(call) = call {
-                    return Ok(Ran::Call(Calling::Fork(inner), call));
+                // The copy, and its call's. With no room for that, there is
+                // no warm-up, as when one fails.
+                let copies = 2 * held.kept + kept(1, 1);
+                if let Some(call) = call.filter(|_| self.kept.fits(held.owner, copies)) {
+                    return Ok(Ran::Call(Calling::Fork(inner), call, copies));
                 }
                 let session = self.number(Session { inner, ..held });
                 return Ok(Ran::Replies(vec![Reply::Forked { session, prefilled }]));
@@ -929,24 +1030,31 @@ impl<E: Engine> Broker<E> {
             Request::Hello { .. } | Request::Prove { .. } => return Err(on(Failure::Refused)),
             Request::Close { .. } | Request::Open { .. } => {
                 engine.close(held.inner).map_err(on)?;
-                self.sessions.remove(&id);
+                self.remove(id);
                 return Ok(Ran::Replies(vec![Reply::Closed { session: id }]));
             }
         };
         Ok(Ran::Replies(vec![self.charge(id, time_us)]))
     }
 
-    fn grow(&mut self, id: u32, tokens: usize) {
+    /// Session `id` has `tokens` more, in at most so many `messages`.
+    fn grow(&mut self, id: u32, tokens: usize, messages: u64) {
         if let Some(s) = self.sessions.get_mut(&id) {
             s.len += tokens as u64;
+            if self.engines[s.engine].hosted() {
+                let more = tokens as u64 + messages * MESSAGE;
+                s.kept += more;
+                self.kept.take(s.owner, more);
+            }
         }
     }
 }
 
-/// What a request came to: its replies, or a call to make first.
+/// What a request came to: its replies, or a call to make first, with the
+/// host's memory it takes.
 enum Ran {
     Replies(Vec<Reply>),
-    Call(Calling, Call),
+    Call(Calling, Call, u64),
 }
 
 /// The session a request names; 0 for none.

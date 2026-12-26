@@ -172,32 +172,22 @@ fn calls_on_a_volume_round_trip() {
 }
 
 /// A call a sibling ended, by closing its descriptor, is over in the
-/// snapshot: it gives its count, once durable if it was to be, or `EBADF`.
+/// snapshot: it gives its count, or `EBADF`.
 #[test]
 fn calls_ended_by_a_close_are_over() {
     let (fs, h, _) = holder(&on_disk());
-    let closed = |mount| Wait::Closed { mount };
-    let commit = Wait::Commit {
-        result: 8,
-        mount: fs.mount_point_of(0).unwrap(),
-        number: u64::MAX,
-    };
-    let cases = [
-        (0, closed(None), -9i64, Wait::Ready),
-        (8, closed(None), 8, Wait::Ready),
-        (8, closed(Some(0)), 8, commit),
-    ];
+    let cases = [(0, -9i64), (8, 8)];
     let mut tids = Vec::new();
     let bytes = exported_as(
         |cell| {
-            for (done, wait, ..) in cases {
+            for (done, _) in cases {
                 let regs = Registers {
                     pc: 0x1000,
                     ..Registers::default()
                 };
                 let tid = cell.threads.spawn(regs, 0).unwrap();
                 let t = cell.threads.get_mut(tid).unwrap();
-                (t.done, t.wait) = (done, wait);
+                (t.done, t.wait) = (done, Wait::Closed);
                 tids.push(tid);
             }
         },
@@ -205,9 +195,9 @@ fn calls_ended_by_a_close_are_over() {
         &h,
     );
     let mut threads = read(&bytes).unwrap().threads(0);
-    for (tid, (_, _, result, wait)) in tids.into_iter().zip(cases) {
+    for (tid, (_, result)) in tids.into_iter().zip(cases) {
         let t = threads.get_mut(tid).unwrap();
-        assert_eq!((t.done, t.wait), (0, wait), "thread {tid}");
+        assert_eq!((t.done, t.wait), (0, Wait::Ready), "thread {tid}");
         assert_eq!(t.regs.gpr[0] as i64, result, "thread {tid}");
         assert_eq!(t.regs.pc, 0x1004, "thread {tid}: past its call");
     }

@@ -30,12 +30,19 @@ Commands:
                              shared hyperthreads, merged pages, swap)
                              instead of warning, and exclusive CPU sets
                              without --pin
-                             The deny floor no egress policy reaches holds
-                             the host's own addresses, private networks
-                             (10/8, 172.16/12, 192.168/16, 100.64/10),
-                             loopback, link-local 169.254/16, 0/8 and
-                             240/4 (behind NAT, a host does not know its
-                             public address: add it with --deny):
+      --clear-buffers        Clear the CPU's internal buffers before every
+                             return to a cell, on a CPU that leaks them and
+                             whose clearing the hypervisor hides. For the
+                             whole VM. Nothing there can confirm that it has
+                             an effect, and it makes a bare system call 4 to
+                             5 times slower on the AMD CPUs measured (about
+                             0.2 us more), a CPython program 7 to 12%.
+                             Without effect on other CPUs
+
+      The deny floor no egress policy reaches holds the host's own addresses,
+      private networks (10/8, 172.16/12, 192.168/16, 100.64/10), loopback,
+      link-local 169.254/16, 0/8 and 240/4 (behind NAT, a host does not know
+      its public address: add it with --deny). These change it:
       --model <host:port>    The model endpoint, carved out of the floor:
                              every cell whose policy allows it gets there,
                              those with egress `full` too (and what
@@ -92,7 +99,9 @@ Commands:
       --accel <name>:<r,..>  On accelerator <name> with rights infer,
                              compute, stats, as /run/rhizo/accel/<label>
       --accel-label <name>   Its label (default chat)
-      --accel-mem <size>     Device memory it reserves (default 256M)
+      --accel-mem <size>     Device memory it reserves (default 256M); on a
+                             hosted model, the text its sessions may hold:
+                             a turn past it fails with EDQUOT
       --accel-time <pct>     Share of device time (default 100%)
       --accel-sessions <n>   Sessions open at once (default 4)
       --accel-kv <size>      Memory of the cell its sessions' KV may take
@@ -335,6 +344,7 @@ Commands:
       --lifetime <l>         short (default) or long: how long the provider
                              keeps cached prompts
 
+`rhizo <command> --help` prints that command's part of this text.
 Every command prints the time the kernel took and the round trip from the
 host. The state (VM, control socket, console log) lives in --state, or
 $RHIZO_STATE, or ~/.rhizo; after `down` only the last console log and the
@@ -356,6 +366,9 @@ pub struct Up {
     /// Refuse a host unfit for tenants that do not trust each other
     /// (design D2 of `contain-speculation`).
     pub production: bool,
+    /// Clear the CPU's buffers although it does not show that it can
+    /// (design D5 of `contain-speculation`).
+    pub clear_buffers: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -548,7 +561,8 @@ pub enum Command {
     /// `module load`, `list`, `check`, `unload`, `resign`, `build`,
     /// `review`, `approve` or `request`.
     Module(Module),
-    Help,
+    /// The text to print: all of it, or one command's.
+    Help(String),
 }
 
 /// The module table and catalogue (task 2.2 of `add-cell-modules`).
@@ -730,6 +744,46 @@ fn split(
     Ok((words, place, on))
 }
 
+/// What `USAGE` says of command `name`, when `args` ask for it with
+/// `--help` or `-h` before any `--` (what follows is the cell's). A second
+/// word that `USAGE` has too, as in `module load`, narrows it to that one.
+fn help_asked(name: &str, args: &[String]) -> Option<String> {
+    let mut own = args.iter().take_while(|a| *a != "--");
+    if !own.any(|a| a == "--help" || a == "-h") {
+        return None;
+    }
+    let (_, commands) = USAGE.split_once("\nCommands:\n")?;
+    // A command starts two spaces in; what it takes, further in.
+    let mut entries: Vec<Vec<&str>> = Vec::new();
+    for line in commands.lines() {
+        if line.starts_with("  ") && !line.starts_with("   ") {
+            entries.push(vec![line]);
+        } else if line.is_empty() || line.starts_with(' ') {
+            entries.last_mut()?.push(line);
+        } else {
+            break;
+        }
+    }
+    let of = |words: &[&str]| -> Vec<String> {
+        let named = |e: &&Vec<&str>| {
+            let mut has = e[0].split_whitespace();
+            words.iter().all(|w| has.next() == Some(w))
+        };
+        let text = |e: &Vec<&str>| e.join("\n").trim_end().to_string();
+        entries.iter().filter(named).map(text).collect()
+    };
+    let mut found = args.first().map_or(vec![], |sub| of(&[name, sub]));
+    if found.is_empty() {
+        found = of(&[name]);
+    }
+    (!found.is_empty()).then(|| {
+        format!(
+            "Usage: rhizo [--state DIR] <command> [options]\n\n{}\n",
+            found.join("\n")
+        )
+    })
+}
+
 /// Parses the arguments after the program's name.
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut state = None;
@@ -744,9 +798,15 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     let Some((name, args)) = rest.split_first() else {
         return Ok(Args {
             state,
-            command: Command::Help,
+            command: Command::Help(USAGE.into()),
         });
     };
+    if let Some(help) = help_asked(name, args) {
+        return Ok(Args {
+            state,
+            command: Command::Help(help),
+        });
+    }
     let command = match name.as_str() {
         "up" => Command::Up(parse_up(args)?),
         "__serve" => Command::Serve(parse_up(args)?),
@@ -984,7 +1044,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "keys" => Command::Keys(parse_keys(args)?),
         "module" => Command::Module(parse_module(args)?),
         "proxy" => parse_proxy(args)?,
-        "help" | "--help" | "-h" => Command::Help,
+        "help" | "--help" | "-h" => Command::Help(USAGE.into()),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
     Ok(Args { state, command })
@@ -1515,6 +1575,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         kernel: None,
         pin: false,
         production: false,
+        clear_buffers: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1526,6 +1587,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         }
         if flag == "--production" {
             up.production = true;
+            continue;
+        }
+        if flag == "--clear-buffers" {
+            up.clear_buffers = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1759,7 +1824,11 @@ mod tests {
         let Command::Up(strict) = command("up --production") else {
             panic!("not up");
         };
-        assert!(strict.production);
+        assert!(strict.production && !strict.clear_buffers);
+        let Command::Up(clears) = command("up --clear-buffers --cpus 2") else {
+            panic!("not up");
+        };
+        assert!(clears.clear_buffers && clears.cpus == 2);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };
@@ -1992,7 +2061,39 @@ mod tests {
         let args = parse_words("--state /tmp/r ps").unwrap();
         assert_eq!(args.state, Some(PathBuf::from("/tmp/r")));
         assert_eq!(args.command, Command::Ps);
-        assert_eq!(parse_words("").unwrap().command, Command::Help);
+        assert_eq!(command(""), Command::Help(USAGE.into()));
+    }
+
+    #[test]
+    fn a_command_prints_its_own_help() {
+        let help = |words: &str| match command(words) {
+            Command::Help(text) => text,
+            other => panic!("`{words}` is {other:?}"),
+        };
+        assert_eq!(help("--help"), USAGE);
+
+        let up = help("--state /tmp/r up --cpus 2 --help");
+        assert!(up.contains("\n  up [options] "), "{up}");
+        assert!(up.contains("--clear-buffers"), "{up}");
+        assert!(up.contains("--index <host:port>"), "past the blank line");
+        assert!(!up.contains("\n  run "), "{up}");
+
+        let module = help("module -h");
+        assert!(module.contains("\n  module load "), "{module}");
+        assert!(module.contains("\n  module build "), "{module}");
+        let load = help("module load --help");
+        assert!(load.contains("--unsigned"), "{load}");
+        assert!(!load.contains("module build"), "{load}");
+
+        let down = help("down --help");
+        assert!(down.ends_with("\n  down                       Power the VM off\n"));
+
+        // After `--` the words are the cell's.
+        let Command::Run(run) = command("run python -- --help") else {
+            panic!("a cell to run");
+        };
+        assert_eq!(run.args, ["--help"]);
+        assert!(parse_words("nothing --help").is_err());
     }
 
     #[test]

@@ -22,6 +22,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +36,15 @@ struct Relay {
     clients: Mutex<HashMap<Client, Arc<Peer>>>,
     next: AtomicU64,
     kernel: Writer,
+    /// The relay's own frames for the kernel, which a thread sends: who
+    /// reads what the kernel sends never waits for it to read (design D2 of
+    /// `reconnect-the-server`).
+    own: Sender<Vec<u8>>,
 }
+
+/// What a request that could not be sent whole gets: the kernel does nothing
+/// of a part of one.
+const NOT_SENT: &str = "there is no connection to the kernel now: nothing was done; ask again";
 
 /// The VMM `up` asks for on the selected architecture.
 pub fn vmm_of(up: &Up) -> Result<Vmm, String> {
@@ -56,6 +65,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
             .as_ref()
             .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
         pin: up.pin,
+        clear_buffers: up.clear_buffers,
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())
@@ -109,12 +119,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         production: up.production,
     }
     .write(dir)?;
-    let relay = Arc::new(Relay {
-        watches: Mutex::new(Watches::new()),
-        clients: Mutex::new(HashMap::new()),
-        next: AtomicU64::new(1),
-        kernel: vm.writer(),
-    });
+    let relay = Relay::new(vm.writer());
     {
         let relay = Arc::clone(&relay);
         thread::spawn(move || {
@@ -150,6 +155,18 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
                 let _ = writeln!(console, "[rhizo] unreadable frame {id}: {}", error.as_str());
                 relay.unreadable(id, error);
             }
+            Some(Event::Disconnected(events)) => {
+                let _ = writeln!(console, "[rhizo] the connection to the kernel ended");
+                relay.lost();
+                vm.reconnect(events);
+            }
+            Some(Event::Connected(link)) => {
+                let _ = writeln!(console, "[rhizo] connected to the kernel again");
+                if let Err(e) = audit.reconnected() {
+                    let _ = writeln!(console, "[rhizo] audit: {e}");
+                }
+                relay.back_on(link);
+            }
             Some(Event::Exited) => break,
             None => {}
         }
@@ -166,6 +183,39 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Relay {
+    fn new(kernel: Writer) -> Arc<Self> {
+        let (own, frames) = channel::<Vec<u8>>();
+        let to = kernel.clone();
+        thread::spawn(move || {
+            for bytes in frames {
+                // Without a connection: `Watches::back` gives them again.
+                let _ = to.send(&bytes);
+            }
+        });
+        Arc::new(Relay {
+            watches: Mutex::new(Watches::new()),
+            clients: Mutex::default(),
+            next: AtomicU64::new(1),
+            kernel,
+            own,
+        })
+    }
+
+    /// The connection to the kernel ended: the requests in flight get an
+    /// error, and later ones too until [`back_on`](Self::back_on).
+    fn lost(&self) {
+        self.kernel.close();
+        let out = lock(&self.watches).lost();
+        self.run(out);
+    }
+
+    /// Requests go to the kernel over `link` from now on.
+    fn back_on(&self, link: Writer) {
+        self.kernel.replace(link);
+        let out = lock(&self.watches).back();
+        self.run(out);
+    }
+
     /// Sends a kernel frame back to the client whose request it answers.
     fn back(&self, frame: &rhizo_control::Frame) {
         let out = lock(&self.watches).kernel(frame);
@@ -175,7 +225,7 @@ impl Relay {
     /// The kernel's reply to request `id` could not be read: its client gets
     /// the error, so that it does not wait for one.
     fn unreadable(&self, id: u32, error: Error) {
-        let out = lock(&self.watches).unreadable(id, error);
+        let out = lock(&self.watches).failed(id, error, "unreadable reply");
         self.run(out);
     }
 
@@ -185,7 +235,7 @@ impl Relay {
         for o in out {
             let (c, bytes, chunk) = match o {
                 Out::Kernel(bytes) => {
-                    let _ = self.kernel.send(&bytes);
+                    let _ = self.own.send(bytes);
                     continue;
                 }
                 Out::Client(c, bytes) => (c, bytes, None),
@@ -222,6 +272,22 @@ impl Relay {
         self.run(out);
     }
 
+    /// Sends client `c`'s request to the kernel. It is entered and sent with
+    /// the writer held: it goes over the connection it was entered for, or
+    /// over none.
+    fn request(&self, c: Client, frame: &rhizo_control::Frame) -> Vec<Out> {
+        self.kernel.with(|send| {
+            let request = lock(&self.watches).request(c, frame);
+            match request {
+                Ok((id, bytes)) => match send(&bytes) {
+                    Ok(()) => Vec::new(),
+                    Err(_) => lock(&self.watches).failed(id, Error::Failed, NOT_SENT),
+                },
+                Err(refusal) => vec![Out::Client(c, refusal)],
+            }
+        })
+    }
+
     /// Relays one client's requests to the kernel.
     fn client(&self, stream: UnixStream) {
         let Ok(writer) = stream.try_clone() else {
@@ -235,16 +301,13 @@ impl Relay {
         let mut decoder = Decoder::any_version();
         let mut buf = [0u8; 4096];
         // A client that shut down only its write side is gone too.
-        'read: while let Ok(n @ 1..) = reader.read(&mut buf) {
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
             for &byte in &buf[..n] {
                 let refusal = match decoder.push(byte) {
                     Some(Item::Frame(frame)) => {
-                        let request = lock(&self.watches).request(c, &frame);
-                        match request {
-                            Ok(bytes) if self.kernel.send(&bytes).is_err() => break 'read,
-                            Ok(_) => continue,
-                            Err(refusal) => refusal,
-                        }
+                        let out = self.request(c, &frame);
+                        self.run(out);
+                        continue;
                     }
                     Some(Item::Bad { id, error }) => Message::Failed {
                         ns: 0,
@@ -266,6 +329,7 @@ mod tests {
     use super::*;
     use crate::peer::{QUEUED, lost};
     use rhizo_control::{Body, Frame, HEADER_LEN, Request, State};
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
     /// Gives the requests a relay sends on, as frames.
@@ -290,13 +354,8 @@ mod tests {
 
     fn relay() -> (Arc<Relay>, Receiver<Frame>) {
         let (tx, requests) = channel();
-        let relay = Relay {
-            watches: Mutex::new(Watches::new()),
-            clients: Mutex::default(),
-            next: AtomicU64::new(1),
-            kernel: Writer::new(Box::new(Kernel(tx, Decoder::new()))),
-        };
-        (Arc::new(relay), requests)
+        let kernel = Writer::new(Box::new(Kernel(tx, Decoder::new())));
+        (Relay::new(kernel), requests)
     }
 
     /// A client that sent `request`, and the relay's identifier for it.
@@ -501,5 +560,78 @@ mod tests {
         };
         let sent = requests.recv_timeout(SOON).unwrap();
         assert_eq!(Request::decode(&sent), Ok(unwatch));
+    }
+
+    /// The connection to the kernel ends (spec `control-plane`, "The server
+    /// connects again"): the request in flight gets an error, and so does one
+    /// made before there is another connection; the client that asked is then
+    /// answered over the new one, which gets no request a second time.
+    #[test]
+    fn requests_are_answered_across_a_lost_connection() {
+        let (relay, requests) = relay();
+        let (mut client, _) = ask(&relay, &requests, &Request::List);
+        let failed = |client: &mut UnixStream, why: &str| match read(client) {
+            Message::Failed { message, .. } => assert_eq!(message, why.as_bytes()),
+            other => panic!("{other:?}"),
+        };
+        relay.lost();
+        failed(&mut client, crate::watch::LOST);
+        client.write_all(&Request::Stats.encode(2)).unwrap();
+        failed(&mut client, NOT_SENT);
+        assert!(requests.try_recv().is_err());
+
+        let (tx, again) = channel();
+        relay.back_on(Writer::new(Box::new(Kernel(tx, Decoder::new()))));
+        client.write_all(&Request::Stats.encode(3)).unwrap();
+        let sent = again.recv_timeout(SOON).unwrap();
+        assert_eq!(Request::decode(&sent), Ok(Request::Stats));
+        relay.back(&frame(&done(), sent.id));
+        assert_eq!(read(&mut client), done());
+        assert!(again.try_recv().is_err());
+    }
+
+    /// Who reads what the kernel sends does not wait for the kernel to read
+    /// (spec `control-plane`, "The server's queue is bounded"): a client's
+    /// request is stuck on its way, a watch ends, and replies still reach
+    /// other clients.
+    #[test]
+    fn a_kernel_that_reads_nothing_holds_up_no_reply() {
+        /// Takes frames; a write begun once the flag is up waits for the lock.
+        struct Stuck(Kernel, Arc<(AtomicBool, Mutex<()>)>);
+        impl Write for Stuck {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let stuck = self.1.0.load(Ordering::SeqCst);
+                let n = self.0.write(bytes);
+                if stuck {
+                    drop(lock(&self.1.1));
+                }
+                n
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, requests) = channel();
+        let gate = Arc::new((AtomicBool::new(false), Mutex::new(())));
+        let link = Stuck(Kernel(tx, Decoder::new()), Arc::clone(&gate));
+        let relay = Relay::new(Writer::new(Box::new(link)));
+        let (_watcher, watch) = attach(&relay, &requests);
+        let (mut waits, list) = ask(&relay, &requests, &Request::List);
+        let stop = lock(&gate.1);
+        gate.0.store(true, Ordering::SeqCst);
+        let (_stuck, _) = ask(&relay, &requests, &Request::Stats);
+        let reads = Arc::clone(&relay);
+        thread::spawn(move || {
+            // The watch ends, which the kernel is told.
+            reads.unreadable(watch, Error::TooLarge);
+            reads.back(&frame(&done(), list));
+        });
+        assert_eq!(read(&mut waits), done());
+        drop(stop);
+        let unwatch = requests.recv_timeout(SOON).unwrap();
+        assert!(matches!(
+            Request::decode(&unwatch),
+            Ok(Request::Unwatch { .. })
+        ));
     }
 }

@@ -76,6 +76,9 @@ pub enum Error {
     Invalid,
     /// Memory for the crate's own records ran out (`ENOMEM`).
     NoMemory,
+    /// The domain has not that many cell numbers left (`ENOMEM`): it gives
+    /// `i32::MAX` at most (change `bound-domain-numbers`).
+    NoNumber,
     /// More than [`limits::HANDLES_MAX`] handles or
     /// [`limits::CHANNELS_MAX`] channel endpoints held by one cell
     /// (`EMFILE`).

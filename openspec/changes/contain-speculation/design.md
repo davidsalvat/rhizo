@@ -238,9 +238,11 @@ per-CPU data, which KPTI maps, right before `SWAPGS`. It changes only `ZF`,
 and both returns load the flags after it. The two idle loops run it before
 `HLT`, under the same flag.
 
-**How it is chosen.** One word of flags is read where KPTI's is today. When
-it is 0 the path is today's, to the instruction. CPUs that need more have
-entries of their own.
+**How it is chosen.** One word of flags is read where KPTI's was. When it
+is 0 the way back to a cell is the one from before, to the instruction. CPUs
+that need more have entries of their own: KPTI, clearing, or both. An idle
+CPU tests the same word before it halts: the only instructions this costs a
+CPU that needs none.
 
 **Affected, but clearing hidden.** On every AMD runner the bit that says the
 microcode clears is not shown. The kernel says
@@ -248,7 +250,9 @@ so and does not clear. `rhizo up` repeats it as in D2, in plain words: which
 problem the CPU has, that the hypervisor does not show the clearing, that a
 cell could read what another cell or the kernel left in the CPU's buffers,
 and the option. `rhizo up --clear-buffers` forces it: the host's choice, at
-boot, for the whole VM, which no cell sees or changes. Its help says that
+boot (`clear-buffers` on the kernel's command line), for the whole VM, which
+no cell sees or changes. The kernel then says that it clears, not that the
+clearing is missing. Its help says that
 its effect cannot be confirmed there, and the cost per call below.
 
 **Cost** of a bare system call, ns, forced on under nested KVM:
@@ -259,12 +263,13 @@ its effect cannot be confirmed there, and the cost per call below.
 | Xeon 8573C | 89 | 98 |
 | EPYC 7763 | 61 | 280 |
 | EPYC 9V45 | 50 | 254 |
-| EPYC 9V74 | Per call not timed; `VERW` alone 494 ticks | |
+| EPYC 9V74 | 52 | 247 |
 | Xeon 8370C (not affected, below) | Per call not timed; `VERW` alone 450 to 464 ticks | |
 
-No Xeon here is affected as far as cells go, and none needs it. The 8370C's
-Linux reports MMIO stale data, but it shows `MDS_NO` and `TAA_NO`, and there
-Intel asks for `VERW` "only for MMIO-capable attackers"
+No affected Intel CPU is timed: no runner has been one, and `VERW` may cost
+more there. No Xeon here is affected as far as cells go, and none needs it.
+The 8370C's Linux reports MMIO stale data, but it shows `MDS_NO` and
+`TAA_NO`, and there Intel asks for `VERW` "only for MMIO-capable attackers"
 ([Processor MMIO Stale Data](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/processor-mmio-stale-data-vulnerabilities.html)),
 so the kernel does not report it. *This rests on a condition: no cell
 reaches device memory.* A cell given a device of its own breaks it (D10).
@@ -275,8 +280,12 @@ their microcode *probably* clears: an inference, not a statement of AMD's.
   postponed. A call off the list may still load another cell's data
   speculatively, so the list would be our argument against AMD's plain
   advice, and that takes a need somebody measured.
-- *Forcing it by default when hidden*: lost. Four to five times the bare
-  call, for an effect nobody can confirm.
+- *Forcing it by default when hidden*: lost. It costs four to five times the
+  bare call and, main against forced on three machines (one EPYC 9V74, two
+  9V45), 7 to 12% on CPython's warm run, 1 to 5% on MicroPython's and 13 to
+  25% on `agent_fork`, for an effect nothing in the VM can confirm. That is
+  the operator's choice, as long as `rhizo up` says in clear words what stays
+  open, names the option and says what it costs.
 
 CI cannot show that the instruction clears anything on real hardware. The
 tests force the word and count clearings on each kind of return.
@@ -369,6 +378,12 @@ The kernel's calls use one implementation of each, and most of the 273 look
 like theirs. A pull request of its own, with gated counts, image size and
 reachable branches before and after, once `rhizo-abi` is quiet. It makes
 fewer targets; it does **not** close the gap.
+*As built:* one trait, `Kernel`, names the types of the four things the
+kernel lends a call, so the signatures of the system calls keep their six
+parameters. Reached from a cell by direct calls only, in the release control
+kernel: 1,128 before and 981 after on x86_64 (of these, pointers in a
+register or in memory: 445 and 239), 452 and 70 on AArch64. The code grows
+by 8 KiB on each.
 
 **Lost, with what was measured** so that nobody has to again:
 
@@ -398,7 +413,10 @@ fewer targets; it does **not** close the gap.
   `call *f@GOTPCREL(%rip)` into a direct call only for the relocation
   `R_X86_64_GOTPCRELX`; stable `rustc` emits the older
   `R_X86_64_GOTPCREL`, and the switch, `-Z relax-elf-relocations`, is
-  nightly only. `-C relro-level=off` changes nothing under fat LTO, where
+  nightly only. LLVM's own switch, `-C llvm-args=-x86-relax-relocations`, is
+  accepted and changes nothing. The prebuilt `core`, `alloc` and
+  `compiler_builtins` carry only the older form too (749, 264 and 1,619
+  relocations). `-C relro-level=off` changes nothing under fat LTO, where
   the prebuilt `core` decides. Rewriting the linked binary works and was
   timed at no gain; lost, a patched kernel is not what the compiler checked.
 

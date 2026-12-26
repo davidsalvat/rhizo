@@ -5,39 +5,52 @@
 Instructions per unit were counted under `-icount` with a throwaway cell
 that makes each call on 32 MiB, on both architectures, with the code of
 `bound-file-copies` and of blocking writes. "Largest" is for a cell holding
-1 GiB. Times are **estimates**: 3 instructions per nanosecond, except for
-`getrandom`, where #619 saw a call of 32 MiB (847 M instructions) last at
-least 107 ms: at most 8 per ns, so its time here is a lower bound. Work bound by memory, such as zeroing, may take longer
-than its count says, and the first touch of guest memory costs the VMM a
-page fault more. Task 1.1 measures the times on KVM.
+1 GiB.
+
+Times are measured on KVM with the cell of task 1.1, which makes each call
+on 8 MiB (`getrandom` on 16), and scaled to the largest call: the range over
+three x86_64 machines of CI (EPYC 9V74 and 7763, Xeon 6973P-C), each the
+median of six boots of a release kernel. Where there are two, the first is
+of a first call, on frames the guest may never have touched, for which the
+VMM takes a page fault, and the second of the shortest of the next two.
+Times with "about" are estimates from the instructions, at 3 per nanosecond.
 
 | Call | Unit | x86_64 | AArch64 | Largest in one call | Time |
 |---|---|---|---|---|---|
-| `getrandom` | KiB | 25,852 | 26,728 | 1 GiB | 3.4 s or more |
-| `mmap`, `brk`, anonymous (2 MiB pages) | 4 KiB | 520 | 202 | 1 GiB | 45 ms |
-| `mprotect` over reserved addresses (maps and zeroes) | 4 KiB | 735 | 395 | 1 GiB | 64 ms |
-| `mprotect` of 2 MiB pages (steps of 4 KiB) | 4 KiB | 85 | 75 | 1 GiB | 7 ms |
-| `mprotect` of 4 KiB pages | page | 473 | 415 | 1 GiB | 41 ms |
-| `munmap`, `mmap` with `MAP_FIXED`, 4 KiB pages | page | 364 | 302 | 1 GiB | 32 ms |
-| `munmap` of 2 MiB pages | 4 KiB | 1.6 | 1.3 | 1 GiB | 0.1 ms |
+| `getrandom` | KiB | 25,852 | 26,728 | 1 GiB | 2.2 to 3.3 s |
+| `mmap`, `brk`, anonymous (2 MiB pages) | 4 KiB | 520 | 202 | 1 GiB | 48 to 80 ms, then 15 to 38 ms |
+| `mprotect` over reserved addresses (maps and zeroes) | 4 KiB | 735 | 395 | 1 GiB | 29 to 45 ms, then 16 to 41 ms |
+| `mprotect` of 2 MiB pages (steps of 4 KiB) | 4 KiB | 85 | 75 | 1 GiB | 1.0 to 2.3 ms |
+| `mprotect` of 4 KiB pages | page | 473 | 415 | 1 GiB | 20 to 44 ms |
+| `munmap`, `mmap` with `MAP_FIXED`, 4 KiB pages | page | 364 | 302 | 1 GiB | 15 to 36 ms |
+| `munmap` of 2 MiB pages | 4 KiB | 1.6 | 1.3 | 1 GiB | 0.1 to 0.3 ms |
 | `munmap` of nothing | GiB | 1.2 | 1.0 | 128 TiB | under 0.1 ms |
-| `munmap` in a cell with pages still in its snapshot | page of the snapshot | 82 | not counted | 1 GiB | 7 ms |
-| `write` of new blocks | 4 KiB | 2,444 | 2,488 | 256 MiB | 53 ms |
-| `write` over old blocks | 4 KiB | 1,142 | 1,203 | 256 MiB | 25 ms |
-| `read` | 4 KiB | 771 | 866 | 256 MiB | 17 ms |
-| `mmap` of a file, its first time | 4 KiB | 2,867 | 2,931 | 256 MiB | 63 ms |
-| the same again | 4 KiB | 758 | 696 | 256 MiB | 17 ms |
-| `ftruncate` to 0, blocks shared with the page cache | 4 KiB | 14 | 16 | 256 MiB | 0.3 ms |
-| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 4 ms |
-| `writev` of 1,024 entries, 1 byte each | call | 1.1 M | 1.0 M | as shown, plus its bytes | 0.4 ms |
-| `getdents64`, 64 KiB | call | 0.9 M | 0.9 M | as shown | 0.3 ms |
+| `munmap` in a cell with pages still in its snapshot | page of the snapshot | 82 | not counted | 1 GiB | about 7 ms |
+| `write` of new blocks | 4 KiB | 2,444 | 2,488 | 256 MiB | 35 to 75 ms, then 24 to 40 ms |
+| `write` over old blocks | 4 KiB | 1,142 | 1,203 | 256 MiB | 16 to 20 ms, then 13 to 19 ms |
+| `read` | 4 KiB | 771 | 866 | 256 MiB | 12 to 18 ms |
+| `mmap` of a file, its first time | 4 KiB | 2,867 | 2,931 | 256 MiB | 41 to 69 ms |
+| the same again | 4 KiB | 758 | 696 | 256 MiB | 4 to 6 ms |
+| `ftruncate` to 0, blocks shared with the page cache | 4 KiB | 14 | 16 | 256 MiB | about 0.3 ms |
+| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 0.9 to 1.8 ms |
+| `writev` of 1,024 entries, 1 byte each | call | 1.1 M | 1.0 M | as shown, plus its bytes | 0.12 to 0.16 ms |
+| `getdents64`, 64 KiB | call | 0.9 M | 0.9 M | as shown | about 0.3 ms |
+
+**The host's wait** (EPYC 7763, calls of `getrandom` of 52 ms, the cell held
+to one CPU):
+
+- **The cell on another CPU:** a request waits for the end of the call, 52 to
+  56 ms.
+- **The cell on the host's own CPU:** the host waited 105 ms, two calls in a
+  row. A cell gives up its CPU at the second tick of a slice, and a long call
+  hides all ticks but one, so the slice went on into the next call.
 
 Two long pieces of work are not calls, and this change does not cover them:
 
 | Host work | Unit | x86_64 | AArch64 | At 1 GiB | Time |
 |---|---|---|---|---|---|
-| the end of a cell with 4 KiB pages (from `munmap`; 2 MiB pages cost almost nothing) | page | 300 to 360 | 300 | 1 GiB | 26 to 32 ms |
-| the first copy of a cell loaded from a file and resumed lazily: every page still pending is copied in first | MiB | 132,000 | 165,000 | 1 GiB | 45 to 56 ms |
+| the end of a cell with 4 KiB pages (from `munmap`; 2 MiB pages cost almost nothing) | page | 300 to 360 | 300 | 1 GiB | about 26 to 32 ms |
+| the first copy of a cell loaded from a file and resumed lazily: every page still pending is copied in first | MiB | 132,000 | 165,000 | 1 GiB | about 45 to 56 ms |
 
 The second was counted with 64 MiB. Resumed from a snapshot kept in the
 kernel, the same copy costs 36,000 instructions in all, as it shares the
@@ -91,8 +104,8 @@ the host asks.
 | memory calls | up to the next 2 MiB boundary | 1.5 M (a file's first `mmap`) |
 | freeing a file's blocks (D5) | 512 blocks | 0.1 M |
 
-The bound: **1.5 M instructions between two looks, about 0.5 ms**, a tenth
-of the 5 ms that #549 and the parts of `tree-in-parts` take. Console steps
+The bound: **1.5 M instructions between two looks, 0.3 to 0.6 ms** on KVM,
+a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console steps
 also write to a device, whose time is the VMM's.
 
 **Nothing is added to a short call.** Both questions, the clock's included,
@@ -249,8 +262,12 @@ come first. Pending means waiting, or woken and not yet back in its call.
 - **The thread ends its call itself**, at its next entry to the kernel. The
   one that closes only marks it, before it closes: a woken thread may run on
   another CPU already, with its registers there. The cell lock puts the mark
-  and the call in an order. With `O_SYNC`, the call waits for the commit of
-  its bytes first.
+  and the call in an order.
+- **With `O_SYNC`**, a call that moved bytes waits for their commit before it
+  waits for room. If the close comes during that commit, the thread sleeps
+  on, and the call returns its count once the commit is durable. So no
+  count of bytes that a power loss would take back reaches the program, or
+  a handler. Every other pending call has durable bytes only.
 - **The mark outlives the other threads.** The one that closed may end
   before the marked one enters the kernel, and leave the cell with one
   thread: that thread looks at its mark all the same.
@@ -273,7 +290,7 @@ come first. Pending means waiting, or woken and not yet back in its call.
   to the scheduler makes all such calls again. A thread waiting for a disk
   is saved the same way: today it is saved as one that computes. So the rule
   holds after a load too, with no new format version. A call a close ended
-  is saved as over: its result set, or a wait for its commit.
+  is saved as over, its result set.
 - **`epoll_wait`** ends too when its own number is replaced: it could take
   events of another instance, and some events are given only once.
 - **`poll` and `select`** need nothing. They read their list again and may

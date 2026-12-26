@@ -225,14 +225,22 @@ pub fn finish(deadline: u64) -> bool {
     }
 }
 
-/// Sends `bytes` (a frame) to the host; `false` if it is not connected.
+/// Bytes of frames that wait for the host to read; `None` once its
+/// connection ended, until it makes another.
+pub fn queued() -> Option<usize> {
+    CHANNEL.with(|c| c.as_ref().map_or(Some(0), |c| c.stream.queued()))
+}
+
+/// Sends `bytes` (a frame) to the host, or drops them if its connection
+/// ended; `false` if it never made one.
 pub fn write(bytes: &[u8]) -> bool {
     CHANNEL.with(|c| {
         let Some(c) = c.as_mut() else {
             return false;
         };
-        let sent = c.stream.write(bytes);
+        // Before the pump, which may find the host's first connection.
+        let taken = c.stream.write_or_drop(bytes);
         pump(c);
-        sent
+        taken
     })
 }

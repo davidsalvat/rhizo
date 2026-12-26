@@ -633,36 +633,61 @@ impl Sockets for rhizo_net::Net {
     }
 }
 
+/// The kernel's side of a [`Context`] as types, so that calls to it are
+/// direct: an indirect branch is one a cell may train where the CPU offers
+/// no protection (design D8 of `contain-speculation`).
+pub trait Kernel<F: EntryFormat, M: PhysicalMemory, A> {
+    type Services: Services;
+    type Sockets: Sockets;
+    type Pager: Pager<F, M>;
+    type Pages: FilePages<M, A>;
+}
+
+impl<F: EntryFormat, M: PhysicalMemory, A, S, N, P, G> Kernel<F, M, A> for (S, N, P, G)
+where
+    S: Services,
+    N: Sockets,
+    P: Pager<F, M>,
+    G: FilePages<M, A>,
+{
+    type Services = S;
+    type Sockets = N;
+    type Pager = P;
+    type Pages = G;
+}
+
 /// Everything a call needs to reach the cell's memory and the kernel.
-pub struct Context<'a, F, M, T, A, S> {
+pub struct Context<'a, F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>> {
     pub pt: PageTable<F>,
     pub mem: &'a mut M,
     pub tlb: &'a mut T,
     pub frames: &'a mut A,
-    pub services: &'a mut S,
+    pub services: &'a mut S::Services,
     /// The cell's files and descriptors.
     pub fs: &'a mut rhizo_fs::Fs,
     /// The sockets of every cell (spec `networking`), reached only by the
     /// calls that use them.
-    pub net: &'a mut dyn Sockets,
+    pub net: &'a mut S::Sockets,
     /// On entry, the deadline of the blocked call the thread makes again,
     /// if any (it keeps its timeout); a call that blocks on descriptors sets
     /// the deadline it waits for ([`Wait::Io`]).
     pub deadline: Option<u64>,
     /// Brings in pages that are not mapped yet (lazy resume); [`NoPager`]
     /// otherwise.
-    pub pager: &'a mut dyn Pager<F, M>,
+    pub pager: &'a mut S::Pager,
     /// The frames of mapped file pages.
-    pub pages: &'a mut dyn FilePages<M, A>,
+    pub pages: &'a mut S::Pages,
 }
 
-impl<F, M, T, A, S> fmt::Debug for Context<'_, F, M, T, A, S> {
+impl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>> fmt::Debug
+    for Context<'_, F, M, T, A, S>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Context").finish_non_exhaustive()
     }
 }
 
-impl<F: EntryFormat, M: PhysicalMemory, T, A, S> Context<'_, F, M, T, A, S> {
+impl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>> Context<'_, F, M, T, A, S> {
     /// Copies cell memory at `addr` into `out`.
     fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), memory::Fault> {
         memory::read(&self.pt, self.mem, self.pager, addr, out)
@@ -677,7 +702,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A, S> Context<'_, F, M, T, A, S> {
 /// Kernel memory the cell's actions take besides its pages is counted
 /// against its memory quota (design D4 of `add-cell-hierarchy`): what its
 /// files hold, and its thread records.
-impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
+impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
+    Context<'_, F, M, T, A, S>
+{
     /// Counts `bytes` more against the cell's memory, then asks the kernel
     /// whether it has them: `false`, counting nothing, if either refuses.
     /// Counted first, a cell with a memory limit takes them out of what is
@@ -938,7 +965,7 @@ impl Abi {
         M: PhysicalMemory,
         T: Tlb,
         A: Frames,
-        S: Services,
+        S: Kernel<F, M, A>,
     {
         signals::deliver(cell, cx, self.arch)
     }
@@ -963,7 +990,7 @@ impl Abi {
         F: EntryFormat,
         M: PhysicalMemory,
         A: Frames,
-        S: Services,
+        S: Kernel<F, M, A>,
     {
         signals::notice(cell, cx, self.arch, notice)
     }
@@ -979,7 +1006,7 @@ impl Abi {
         F: EntryFormat,
         M: PhysicalMemory,
         A: Frames,
-        S: Services,
+        S: Kernel<F, M, A>,
     {
         signals::fire_timer(cell, cx, self.arch);
     }
@@ -991,7 +1018,7 @@ impl Abi {
         F: EntryFormat,
         M: PhysicalMemory,
         A: Frames,
-        S: Services,
+        S: Kernel<F, M, A>,
     {
         signals::wake_waiters(cell, cx, self.arch);
     }
@@ -1012,7 +1039,7 @@ impl Abi {
         M: PhysicalMemory,
         T: Tlb,
         A: Frames,
-        S: Services,
+        S: Kernel<F, M, A>,
     {
         signals::fault(cell, cx, self.arch, sig, info, esr)
     }
@@ -1032,7 +1059,7 @@ impl Abi {
         M: PhysicalMemory,
         T: Tlb,
         A: Frames,
-        S: Services,
+        S: Kernel<F, M, A>,
     {
         let (nr, a) = self.arch.call(cell);
         // Only another thread of the cell can wait for its pipes, event
@@ -1040,8 +1067,8 @@ impl Abi {
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
             let t = cell.threads.current_mut();
-            if let Wait::Closed { mount } = t.wait {
-                return Self::end_closed(cell, cx, mount);
+            if let Wait::Closed = t.wait {
+                return Self::end_closed(cell);
             }
             t.wait = Wait::Ready;
             Some(cx.fs.changes())
@@ -1433,7 +1460,7 @@ impl Abi {
     /// place: calls other threads make again on it are over, as those would
     /// look the number up again (design D6 of `bound-long-calls`).
     #[inline(always)]
-    fn replaced<F, M, T, A, S: Services>(
+    fn replaced<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         &self,
         cell: &mut Cell,
         cx: &mut Context<'_, F, M, T, A, S>,
@@ -1447,9 +1474,12 @@ impl Abi {
     /// [`replaced`](Self::replaced) in a cell with other threads. One that
     /// was woken may run on another CPU already, its registers there: each
     /// is told, and ends its call itself ([`end_closed`](Self::end_closed)).
+    /// One waiting for the commit of the bytes it moved sleeps on: its call
+    /// is over, and returns their count then. The bytes of the others are
+    /// durable if they are to be ([`files::written`]).
     #[cold]
     #[inline(never)]
-    fn end_calls_on<F, M, T, A, S: Services>(
+    fn end_calls_on<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         &self,
         cell: &mut Cell,
         cx: &mut Context<'_, F, M, T, A, S>,
@@ -1460,60 +1490,33 @@ impl Abi {
         }
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
-            let again = match t.wait {
-                Wait::Again | Wait::Io { .. } | Wait::Volume => true,
-                Wait::Commit { .. } => t.done != 0,
-                _ => false,
-            };
             let (nr, a) = self.arch.call_in(&t.regs);
-            if !again || !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
+            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
                 continue;
             }
-            // What it wrote with `O_SYNC` is durable when it returns.
-            let mount = match cx.fs.syncs(fd, files::O_DSYNC as u32) && t.done != 0 {
-                true => match cx.fs.sync(fd) {
-                    Ok(commit) => commit.map(|(mount, _)| mount),
-                    Err(_) => Some(u32::MAX), // none: `EIO`
-                },
-                false => None,
-            };
-            t.wait = Wait::Closed { mount };
+            match &mut t.wait {
+                Wait::Again | Wait::Io { .. } | Wait::Volume => t.wait = Wait::Closed,
+                Wait::Commit { result, .. } if t.done != 0 => {
+                    *result = core::mem::take(&mut t.done).into();
+                    t.regs.pc += self.arch.syscall_len();
+                }
+                _ => {}
+            }
         }
     }
 
     /// The calling thread makes a call again whose descriptor another thread
-    /// closed or replaced: it ends with the count of the bytes it moved,
-    /// durable on `mount` if one is given, or with `EBADF`.
+    /// closed or replaced: it ends with the count of the bytes it moved, or
+    /// with `EBADF`.
     #[cold]
     #[inline(never)]
-    fn end_closed<F, M, T, A, S: Services>(
-        cell: &mut Cell,
-        cx: &mut Context<'_, F, M, T, A, S>,
-        mount: Option<u32>,
-    ) -> Outcome {
+    fn end_closed(cell: &mut Cell) -> Outcome {
         cell.threads.looked();
         let t = cell.threads.current_mut();
-        let mut result = match core::mem::take(&mut t.done) {
+        let result = match core::mem::take(&mut t.done) {
             0 => -EBADF,
             moved => moved.into(),
         };
-        if let Some(mount) = mount {
-            match cx
-                .fs
-                .sync_again(cx.fs.mount_point_of(mount).unwrap_or(u32::MAX))
-            {
-                Ok((mount, number)) => {
-                    t.wait = Wait::Commit {
-                        result,
-                        mount,
-                        number,
-                    };
-                    cx.services.disk_wanted(cx.fs);
-                    return Outcome::Block;
-                }
-                Err(e) => result = files::err(e),
-            }
-        }
         t.regs.gpr[0] = result as u64;
         signals::waits::mask_back(cell, result);
         // One that came meanwhile waited for the call to end.
@@ -1564,7 +1567,7 @@ impl Abi {
     /// ephemeral port, with the cell's own network and ports entered into
     /// the sockets (design D2 of `close-cross-cell-leaks`, D5 of
     /// `add-cell-hierarchy`), and the count its thread keeps.
-    fn with_ports<'c, F, M, T, A: Frames, S: Services>(
+    fn with_ports<'c, F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         &mut self,
         cell: &mut Cell,
         cx: &mut Context<'c, F, M, T, A, S>,
@@ -1605,7 +1608,7 @@ impl Abi {
 
 /// `writev`, or `readv` with `read`; made again after a wait, it skips the
 /// bytes `thread` already moved.
-fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     cell: u32,
@@ -1660,7 +1663,7 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 
 /// [`writev`] to a pipe or a stream socket: one write of all the buffers.
 #[inline(never)]
-fn write_stream<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn write_stream<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u64,
@@ -1678,7 +1681,7 @@ fn user_rw() -> PageFlags {
     PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE
 }
 
-fn brk<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
+fn brk<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     want: u64,
@@ -1763,7 +1766,7 @@ fn wx_after(
 /// Called before the wipe ranges change at `addr` and at `end`: a 2 MiB
 /// page around either that is split stays so, as part of it may be in a
 /// range and part not (change `wiped-parts-stay-split`).
-fn keep_split<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+fn keep_split<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     end: u64,
@@ -1778,7 +1781,7 @@ fn keep_split<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 
 /// Makes `ranges` (from [`wx_after`]) the cell's write-or-execute ranges.
 fn set_wx<F: EntryFormat, M: PhysicalMemory>(
-    pager: &mut dyn Pager<F, M>,
+    pager: &mut impl Pager<F, M>,
     ranges: Option<WxRanges>,
 ) {
     if let (Some(ranges), Some(wx)) = (ranges, pager.wx()) {
@@ -1791,7 +1794,7 @@ fn set_wx<F: EntryFormat, M: PhysicalMemory>(
 /// with `MAP_FIXED`, in place of whatever was mapped at the address given.
 /// Anonymous memory both writable and executable becomes a write-or-execute
 /// range, backed on first touch (design D5 of `node-jit`).
-fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
+fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -1913,7 +1916,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
 /// [`space::unmap`] for a cell that may be lazily resumed: its pages still
 /// in the snapshot go too. One that `addr..addr + len` would split is
 /// brought in first, to be refused as any other, or for lack of memory.
-fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -1935,7 +1938,7 @@ fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     Ok(())
 }
 
-fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -1966,7 +1969,7 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 /// zero in every copy of the cell, or take it out. As on Linux, the range
 /// must be mapped (`ENOMEM`); here no 2 MiB page may lie partly outside it
 /// (`EINVAL`).
-fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -2018,7 +2021,7 @@ fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 /// `close-cross-cell-leaks`): uptime; its memory limit as the total and
 /// what it leaves as free; its threads as the processes; no swap, no load.
 /// Nothing in it depends on other cells.
-fn sysinfo<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn sysinfo<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -2037,7 +2040,7 @@ fn sysinfo<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     put(cx, addr, &info)
 }
 
-fn put<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn put<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     data: &[u8],
@@ -2048,7 +2051,7 @@ fn put<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     }
 }
 
-fn uname<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn uname<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     addr: u64,
@@ -2069,7 +2072,7 @@ fn uname<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     put(cx, addr, &buf)
 }
 
-fn clock_gettime<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn clock_gettime<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     clock: u64,
     addr: u64,
@@ -2087,7 +2090,7 @@ fn clock_gettime<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 
 /// `time` (x86_64): whole seconds since the epoch, also stored at `addr`
 /// unless it is null.
-fn time<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn time<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> i64 {
@@ -2100,7 +2103,7 @@ fn time<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 
 /// `gettimeofday`: the time since the epoch as a `timeval` at `tv`, and an
 /// empty `timezone` at `tz` (each unless null).
-fn gettimeofday<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn gettimeofday<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     tv: u64,
     tz: u64,
@@ -2118,7 +2121,7 @@ fn gettimeofday<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 }
 
 /// `clock_getres`: every clock `clock_gettime` reads counts nanoseconds.
-fn clock_getres<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn clock_getres<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     clock: u64,
     addr: u64,
@@ -2133,7 +2136,7 @@ fn clock_getres<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 /// `capget`: a cell holds no capabilities (nothing outside it to be
 /// privileged over). Versions 1 to 3 of the header are understood; another
 /// is answered with version 3, as Linux does.
-fn capget<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn capget<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     header: u64,
     data: u64,
@@ -2166,7 +2169,7 @@ fn capget<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 /// `prctl`: a thread may name itself (the name is not kept: nothing reads
 /// it back but `PR_GET_NAME`, which finds it empty); any other option is
 /// unknown (`EINVAL`).
-fn prctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn prctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     option: u64,
     arg: u64,
@@ -2183,7 +2186,7 @@ fn prctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 /// `sched_getparam` (with `param`) and `sched_getscheduler` of thread
 /// `pid` (0: the caller): every thread has the normal policy
 /// (`SCHED_OTHER`, 0) and priority 0.
-fn sched_policy<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn sched_policy<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     pid: u64,
@@ -2199,7 +2202,7 @@ fn sched_policy<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     }
 }
 
-fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -2219,7 +2222,7 @@ fn getrandom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 
 /// Monotonic deadline of a sleep on `clock` for the `timespec` at `addr`
 /// (relative, or absolute with `TIMER_ABSTIME` in `flags`).
-fn sleep_until<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn sleep_until<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     clock: u64,
     flags: u64,
@@ -2244,7 +2247,7 @@ fn sleep_until<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 
 /// The `timespec` at `addr` in nanoseconds: `-EFAULT` if unmapped,
 /// `-EINVAL` if negative or with nanoseconds out of range.
-fn timespec_ns<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn timespec_ns<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<u64, i64> {
@@ -2263,7 +2266,7 @@ fn timespec_ns<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 /// Deadline of a `select`/`pselect6` with no descriptors: its timeout is a
 /// `timeval` (microseconds, `select`) or a `timespec` (`pselect6`). A null
 /// timeout would wait forever for nothing, which no caller means.
-fn select_sleep<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn select_sleep<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     micros: bool,
@@ -2285,7 +2288,7 @@ fn select_sleep<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     Ok(cx.services.monotonic_ns().saturating_add(ns))
 }
 
-fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -2394,7 +2397,7 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 /// to the write-or-execute ranges). Every page is checked before one
 /// changes; a hole costs one step per empty table entry unless pages are
 /// still pending (spec `isolation`).
-fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cell: &Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -2457,7 +2460,7 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 /// Makes the current call wait (design D3 of `add-sockets-and-poll`) for at
 /// most `timeout` nanoseconds (`None`: no limit), keeping the deadline of a
 /// call made again. Returns [`BLOCK`], or `None` once the deadline passed.
-fn block<F, M, T, A, S: Services>(
+fn block<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     timeout: Option<u64>,
 ) -> Option<i64> {
@@ -2475,7 +2478,7 @@ fn block<F, M, T, A, S: Services>(
 /// `getrlimit`/`prlimit64` (no new limit is taken): an 8 MiB stack, and the
 /// cell's quotas (spec `isolation`) as CPU seconds, address space and
 /// files; everything else unlimited.
-fn rlimit<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn rlimit<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     quota: &Quota,
     resource: u64,
@@ -2503,7 +2506,7 @@ fn rlimit<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     put(cx, old, &out)
 }
 
-fn arch_prctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn arch_prctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     code: u64,

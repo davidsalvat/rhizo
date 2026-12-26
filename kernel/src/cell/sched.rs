@@ -563,10 +563,15 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
         signals::forget_kept(live.cell.id);
+        let Captured {
+            bytes: output,
+            lost,
+        } = live.output.unwrap_or_default();
         let finished = Finished {
             id: live.cell.id,
             ending,
-            output: live.output.unwrap_or_default(),
+            output,
+            lost,
             cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,

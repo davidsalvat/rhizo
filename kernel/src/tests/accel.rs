@@ -31,8 +31,12 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_session_the_broker_lost_goes_on),
     ktest_case!(a_turn_behind_a_lost_context_fails_once),
     ktest_case!(a_context_refused_is_put_back_again),
+    ktest_case!(a_context_past_one_frame_is_put_back),
+    ktest_case!(a_context_refused_half_way_goes_on_from_there),
     ktest_case!(copies_of_a_session_on_its_way_go_on),
     ktest_case!(a_copy_the_broker_refused_goes_on),
+    ktest_case!(answers_in_another_order_reach_their_sessions),
+    ktest_case!(a_close_answered_before_its_turn_owes_nothing),
     ktest_case!(a_context_on_its_way_holds_no_suspend),
     ktest_case!(a_context_not_kept_fails_every_turn),
     ktest_case!(a_request_of_nobody_waits_quietly),
@@ -43,6 +47,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(loaded_sessions_resume_without_prefill),
     ktest_case!(turns_queued_at_capture_come_back_after_a_load),
     ktest_case!(a_failed_turn_leaves_nothing),
+    ktest_case!(an_answer_no_message_carries_is_refused),
     ktest_case!(a_copy_of_a_failing_turn_goes_on),
     ktest_case!(loaded_sessions_need_a_binding),
     ktest_case!(a_late_answer_reaches_no_other_session),
@@ -697,7 +702,7 @@ fn save_and_load(
     let terms = AccelTerms {
         models: 1,
         budget: AccelBudget {
-            mem: 1 << 20,
+            mem: OVER_MEM,
             kv_host: 1 << 20,
             ..HANDLE
         },
@@ -841,6 +846,20 @@ fn a_failed_turn_leaves_nothing() {
     }
 }
 
+/// Spec `accelerators`, "More than an answer carries": such a turn fails
+/// in its place and leaves nothing, and the longest answer arrives whole.
+fn an_answer_no_message_carries_is_refused() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = roomy_host();
+    let id = mode_cell(&mut host, copied(terms), b"most");
+    // An answer that never comes is a failure, not a hang.
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    assert_eq!(last_line(&host, id), "most 16383");
+    assert!(host.tree().is_empty());
+}
+
 /// A cell forked while its turn is in flight, and the turn then fails:
 /// neither keeps its tokens, and the turn each sends next gives the
 /// tokens of a cell whose turn never failed.
@@ -853,6 +872,7 @@ fn a_copy_of_a_failing_turn_goes_on() {
     let terms = AccelTerms {
         budget: AccelBudget {
             sessions: 2,
+            mem: OVER_MEM,
             ..terms.budget
         },
         ..terms
@@ -1012,7 +1032,7 @@ fn late_replies_miss_a_session_not_used_yet() {
         return;
     }
     let (mut host, mut terms) = fake_host();
-    terms.budget.sessions = 2;
+    (terms.budget.sessions, terms.budget.mem) = (2, OVER_MEM);
     let expected = opened_alone(&mut host, terms);
     for mode in [b"resume".as_slice(), b"append", b"over"] {
         let second = opened_after_an_ended(&mut host, terms, mode);
@@ -1285,7 +1305,12 @@ fn with_context(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> u32 {
 
 /// The last line of a cell whose session was never lost.
 fn never_lost(host: &mut Host, terms: AccelTerms) -> String {
-    let id = with_context(host, terms, b"resume");
+    never_lost_as(host, terms, b"resume")
+}
+
+/// The same of a cell in `mode`.
+fn never_lost_as(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> String {
+    let id = with_context(host, terms, mode);
     go(host, id);
     host.run(|_| false);
     last_line(host, id)
@@ -1388,6 +1413,61 @@ fn a_context_refused_is_put_back_again() {
     assert!(host.tree().is_empty());
 }
 
+/// Room for a context of 4,096 of the fake's tokens and its turns, but not
+/// for the 16,000 more that the cell's `refused` and `over` ask for.
+const OVER_MEM: u64 = 256 << 10;
+
+/// [`fake_host`]'s, for contexts of some megabytes.
+fn roomy_host() -> (Host, AccelTerms) {
+    let (host, mut terms) = fake_host();
+    terms.budget.mem = 8 << 20;
+    (host, terms)
+}
+
+/// Spec `accelerators`, "A lost device's context", with more token ids than
+/// one frame holds: the link is lost, or the cell is suspended without its
+/// KV. The session goes on with its whole context.
+fn a_context_past_one_frame_is_put_back() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = roomy_host();
+    let expected = never_lost_as(&mut host, terms, b"huge");
+    let id = with_context(&mut host, terms, b"huge");
+    Host::cut_accel_link();
+    all_go_on(&mut host, &[id], &expected);
+
+    let id = with_context(&mut host, terms, b"huge");
+    let snapshot = host.suspend(id).expect("suspend");
+    let session = &snapshot.handles().sessions[0];
+    assert!(session.kv.is_empty(), "suspended with its KV");
+    assert!(4 * session.tokens.len() > rhizo_accel::frame::MAX_PAYLOAD);
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    all_go_on(&mut host, &[id], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// The broker refuses a later part of a context on its way back: the turn
+/// behind it fails, and the next one puts back what is missing, once.
+fn a_context_refused_half_way_goes_on_from_there() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = roomy_host();
+    let expected = never_lost_as(&mut host, terms, b"parts");
+    let id = with_context(&mut host, terms, b"parts");
+    Host::cut_accel_link();
+    Host::refuse_accel_part(true);
+    let before = Host::accel_reprefilled();
+    all_go_on(&mut host, &[id], &expected);
+    assert!(!Host::refuse_accel_part(false), "no part was refused");
+    let twice = Host::accel_reprefilled() - before;
+    assert_eq!(twice, 9 * 4096, "tokens the broker took again");
+    assert!(host.tree().is_empty());
+}
+
 /// A copy made before its source's context is back, and a copy of a copy
 /// made while a turn is in flight, answer as their source does.
 fn copies_of_a_session_on_its_way_go_on() {
@@ -1435,6 +1515,61 @@ fn a_copy_the_broker_refused_goes_on() {
     Host::refuse_accel_forks(false);
     assert_eq!(Host::accel_sessions_made(), made, "the copy was refused");
     all_go_on(&mut host, &[source, copy], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// Task 1.6 of `broker-provider-calls`: the turns of two domains are in
+/// flight and the broker answers the last one first. Each cell reads its
+/// own answer.
+fn answers_in_another_order_reach_their_sessions() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let modes: [&[u8]; 2] = [b"resume", b"bytes"];
+    let alone = modes.map(|mode| {
+        let id = with_context(&mut host, terms, mode);
+        go(&mut host, id);
+        host.run(|_| false);
+        last_line(&host, id)
+    });
+    assert_ne!(alone[0], alone[1]);
+    let cells = modes.map(|mode| with_context(&mut host, terms, mode));
+    Host::reverse_accel_replies(2);
+    for id in cells {
+        go(&mut host, id);
+    }
+    host.run_until(now_ns() + 30_000_000_000, |_| false);
+    assert!(Host::accel_replies_reversed(), "in their order");
+    assert_eq!(cells.map(|id| last_line(&host, id)), alone);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Closed while its provider thinks": a cell ends
+/// with its turn in flight and the close is answered first. The late answer
+/// reaches nobody, and neither side has anything left.
+fn a_close_answered_before_its_turn_owes_nothing() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    // It keeps the connection, whose sessions are counted.
+    let other = with_context(&mut host, terms, b"resume");
+    let made = Host::accel_sessions_made();
+    let id = with_context(&mut host, terms, b"resume");
+    assert_eq!(Host::accel_sessions_made(), made + 1);
+    // Its turn, then its close.
+    Host::reverse_accel_replies(2);
+    let sent = Host::accel_sent();
+    go(&mut host, id);
+    host.run(|_| Host::accel_sent() > sent);
+    assert!(host.kill(id));
+    host.run_until(now_ns() + 30_000_000_000, |_| Host::accel_settled());
+    assert!(Host::accel_replies_reversed(), "in their order");
+    assert!(Host::accel_settled(), "the broker is owed something");
+    assert_eq!(Host::accel_sessions_made(), made, "a session is left");
+    all_go_on(&mut host, &[other], &expected);
     assert!(host.tree().is_empty());
 }
 
