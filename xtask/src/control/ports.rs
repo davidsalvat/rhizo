@@ -325,8 +325,8 @@ impl Link<'_> {
 /// vsock, since a serial line has no published ports, which the kernel says.
 pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
-    let mut vm = Vm::boot(vmm, kernel, opts, Stdio::null())?;
-    let over_vsock = vm.vsock.is_some();
+    let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
+    let over_vsock = vm.over_vsock();
     let mut link = Link {
         vm: &mut vm,
         open: BTreeMap::new(),
@@ -340,7 +340,7 @@ pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         link.shares()?
     } else if vsock_required(vmm, accel) {
         return Err(format!(
-            "no vsock on a CI runner that has it: {}",
+            "the frames take no vsock on a CI runner that has it: {}",
             vm.channel
         ));
     } else {
