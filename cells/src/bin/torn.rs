@@ -188,8 +188,8 @@ const LAST: usize = PART + 7 * 4096;
 /// `stale`. The call has a long part, in which it is cut, and a last one of
 /// eight pages. Only the last of them is there before, and whichever CPU
 /// goes on with the call holds its translation: both threads do nothing but
-/// read it. Its frame, freed, is then that of a page before it, which hold
-/// a 3.
+/// read it. Mapped again alone, it has the lowest free frame, which the call
+/// frees and gives to a page before it: those hold a 3.
 fn stale(at: usize, stack: usize) -> i32 {
     let fd = file(c"/pages", &[]);
     for i in (PART..=LAST).step_by(4096) {
@@ -197,16 +197,21 @@ fn stale(at: usize, stack: usize) -> i32 {
         let n = syscall(nr::PWRITE64, [fd, byte.as_ptr() as usize, 1, i, 0, 0]);
         check(n == 1, "pwrite");
     }
-    for round in 0.. {
-        let r = syscall(nr::MMAP, [at, LAST + 1, 1, 0x12, fd, 0]);
-        check(r == at as isize, "mmap of the file");
+    let map_file = |from: usize| {
+        let args = [at + from, LAST + 1 - from, 1, 0x12, fd, from];
+        let r = syscall(nr::MMAP, args);
+        check(r == (at + from) as isize, "mmap of the file");
         last(at);
+    };
+    for round in 0.. {
+        map_file(0);
         if round == 0 {
             let other = spawn_thread(last_reader, at, stack, 0, &TID);
             check(other > 0, "clone");
         }
         let r = syscall(nr::MUNMAP, [at + PART, LAST - PART, 0, 0, 0, 0]);
         check(r == 0, "munmap");
+        map_file(LAST);
     }
     0
 }
