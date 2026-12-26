@@ -6,7 +6,7 @@
 
 use super::{Body, Entry, Error, Outcome, Place, Server, no_memory};
 use crate::audit::{self, Kind};
-use crate::cell::{wire_egress, wire_limits, wire_modules};
+use crate::cell::{wire_egress, wire_limits};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -62,6 +62,10 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         cap::Error::Exists => (Error::Failed, "the cell is in the tree already"),
         cap::Error::NoMemory => (Error::NoMemory, "the tree's records do not fit"),
         cap::Error::NoNumber => (Error::NoMemory, NO_NUMBER),
+        cap::Error::Closing => (
+            Error::Failed,
+            "closing: its subtree is being killed, suspended or ended; try again once it is done",
+        ),
         // Refusals of handles and channels, which tree requests never make.
         cap::Error::TooManyHandles
         | cap::Error::Full
@@ -210,6 +214,7 @@ pub(super) fn spec_of(p: &Placement) -> Result<cap::Spec, (Error, String)> {
         cpus: p.cpus,
         // Protocol version 4 gives no module policy.
         modules: cap::modules::Policy::EMPTY,
+        modules_spent: 0,
     })
 }
 
@@ -460,7 +465,7 @@ impl Server {
                 limits: wire_limits(n.limits()),
                 egress: wire_egress(n.egress()),
                 module: n.is_module(),
-                modules: wire_modules(n.modules()),
+                modules: self.host.modules_shown(n.id()),
             }),
         }
     }

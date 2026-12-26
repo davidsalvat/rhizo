@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod elf;
 pub mod images;
 pub mod memory;
+pub mod procs;
 pub mod quota;
 pub mod signals;
 pub mod space;
@@ -299,7 +300,7 @@ pub fn start<F: EntryFormat>(
         brk_start: image.end(),
         mmap_next: MMAP_BASE,
     };
-    start_at(
+    start_at::<F, true>(
         id, &layout, machine, pt, kernel, mem, frames, argv, envp, random,
     )
 }
@@ -388,9 +389,13 @@ pub struct Layout {
     pub mmap_next: u64,
 }
 
-/// [`start`] for any `layout` of images loaded into `pt`.
+/// [`start`] for any `layout` of images loaded into `pt`. `STATIC` changes
+/// nothing in it: it gives each of the two ways to start a cell its own copy
+/// of this function and what it calls, compiled into its only caller. Shared
+/// between them, it made a static start some 90 instructions slower
+/// (`cell.spawn_insns`).
 #[allow(clippy::too_many_arguments)]
-pub fn start_at<F: EntryFormat>(
+pub fn start_at<F: EntryFormat, const STATIC: bool>(
     id: u32,
     layout: &Layout,
     machine: elf::Machine,
@@ -466,6 +471,8 @@ pub mod testing {
         /// Most references one page may have (sharing past it panics, as
         /// the kernel's counts would).
         pub max_refs: u32,
+        /// What [`Frames::copied`] counted.
+        pub copied: u64,
         /// What [`Frames::metered`] answers.
         pub metered: Option<(u64, u64)>,
         /// Kernel memory counted by [`Frames::charge`], and its limit.
@@ -534,6 +541,7 @@ pub mod testing {
                 live: BTreeMap::new(),
                 limit: usize::MAX,
                 max_refs: u32::MAX,
+                copied: 0,
                 metered: None,
                 kernel: 0,
                 kernel_limit: u64::MAX,
@@ -647,6 +655,11 @@ pub mod testing {
 
         fn credit(&mut self, bytes: u64) {
             self.kernel = self.kernel.saturating_sub(bytes);
+        }
+
+        fn copied(&mut self, frames: u64) -> u64 {
+            self.copied += frames;
+            self.copied
         }
     }
 }
@@ -947,7 +960,7 @@ mod tests {
         assert!(pt.translate(&mem, MMAP_BASE + 0x4000).is_none());
 
         let kernel = PageTable::<X86_64>::new(&mut mem, &mut || frames.alloc()).unwrap();
-        let cell = start_at(
+        let cell = start_at::<X86_64, false>(
             9,
             &layout,
             elf::Machine::X86_64,

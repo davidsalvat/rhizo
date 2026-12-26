@@ -5,8 +5,9 @@
   pages found and with copies; a program that maps the same private file
   twice; a hundred starts of one program. Verify: the figures are in the design
   (D4).
-- [ ] 2. A gated count of a start that finds its pages (D6): the change
-  `count-dynamic-start`. Verify: it is in main, with its baseline key.
+- [x] 2. A gated count of a start that finds its pages (D6): the change
+  `count-dynamic-start`. Verify: it is in main, with its baseline key
+  (`workload.dynamic_run_insns`: 971,459 on x86_64, 534,880 on AArch64, #760).
 - [ ] 3. The page cache keeps published pages only (D1, D2). Verify: host tests
   of `rhizo-abi`: a private page is the caller's own in every mapping, before
   and after the file changes, and a published one is found by all; and in-kernel

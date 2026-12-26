@@ -123,28 +123,38 @@ runs.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/highlights-dark.svg">
-    <img src="docs/img/highlights.svg" alt="Six headline figures from one benchmark run. Node.js, ready to answer, forked from a warm template: 5.68 ms (warm fork 5.68 ms, cold start 44.08 ms); with its JIT, cold is 21% faster. numpy from PyPI wheels, forked after import numpy: 15.73 ms (Rhizo cell 15.73 ms, Linux process 16.62 ms); cold: cell 71.13, Linux 63.27 ms. 50 agents on a laptop, 45 of them suspended: 6.6 MB (shared snapshots 6.6 MB, full copies (before) 60 MB); snapshots point at shared pages. A template saved to a file, loaded into a fresh VM: 20.0× sooner (loaded template 1.29 ms, cold agent 25.83 ms); to its first answer (QEMU). Host operation on one cell, how long other cells stall: 17 µs (now 17 µs, every CPU stopped 119 µs); 7× shorter. 10,000 busy cells, 1 vCPU, 99th percentile wait to wake: 53–70 µs; 40k–46k operations/s." width="800">
+    <img src="docs/img/highlights.svg" alt="Six headline figures from one benchmark run. Node.js, ready to answer, forked from a warm template: 7.69 ms (warm fork 7.69 ms, cold start 60.04 ms); with its JIT, cold is 19% faster. numpy from PyPI wheels, forked after import numpy: 20.89 ms (Rhizo cell 20.89 ms, Linux process 21.47 ms); cold: cell 94.17, Linux 84.84 ms. 50 agents on a laptop, 45 of them suspended: 6.6 MB (shared snapshots 6.6 MB, full copies (before) 60 MB); snapshots point at shared pages. A template saved to a file, loaded into a fresh VM: 24.0× sooner (loaded template 1.51 ms, cold agent 36.29 ms); to its first answer (QEMU). Host operation on one cell, how long other cells stall: 22 µs (now 22 µs, every CPU stopped 125 µs); 6× shorter. 10,000 busy cells, 1 vCPU, 99th percentile wait to wake: 82–98 µs; 42k–46k operations/s." width="800">
   </picture>
 </p>
 
-- **Node.js** forked from a warm template answers in about **4 to 7 ms**,
-  against **30 to 46 ms** from a cold start; a Linux process cannot fork
+- **Node.js** forked from a warm template answers in about **4 to 8 ms**,
+  against **30 to 60 ms** from a cold start; a Linux process cannot fork
   Node.js at all. With its JIT (under write-or-execute pages), a cold start is
   about **16 to 24% faster** than with `--jitless`.
 - **numpy** runs **about as fast as in a Linux process** in the same kind of
-  VM: a fork after `import numpy` takes 9 to 18 ms in either, and cold
+  VM: a fork after `import numpy` takes 9 to 21 ms in either, and cold
   starts are within about 15% of each other.
 - **Suspend** moves a cell's frames into its snapshot instead of copying
   them: an 8 MiB cell suspends in about **10 µs** (90th percentile 10 to
   13 µs), against about **880 µs** when every page was copied, and
   resumes eagerly in about **3 µs**, against about **590 µs**. A second
   suspend after one request holds **6.5 KB** beside its frames.
+- **Against Firecracker, through files on the host** (the same work on
+  both sides, [comparison](docs/comparison.md)): a diff after one request
+  reaches a file in **1.1 to 1.2 ms**, 4 to 22 times faster than
+  Firecracker's diff snapshot, and is **38 to 40 KiB** against **1.0 to
+  1.3 MiB**; a whole save is 2.5 to 18 times faster (Firecracker writes
+  the VM's 512 MiB). **Loading a whole file loses**: 108 and 855 ms until
+  the answer at 16 and 128 MiB of state, 2.1 to 2.6 times slower than a
+  Firecracker restore, because its bytes cross TCP into the VM at about
+  80 to 160 MiB/s. Kept in the VM's memory with no file, a suspend takes
+  18 to 29 µs.
 - **On a laptop**, 50 agents of one template with 45 suspended take
   **6.6 MB** together, down from **60 MB** before snapshots referred to the
   pages they share.
 - **A template saved to a file** and loaded into a fresh VM answers about
-  **10 to 20 times sooner** than a cold agent (1.3 to 2.8 ms against 20 to
-  28 ms) since the control channel moved to vsock; 2.6 to 4.1 times before.
+  **10 to 24 times sooner** than a cold agent (1.3 to 2.8 ms against 20 to
+  36 ms) since the control channel moved to vsock; 2.6 to 4.1 times before.
 - **Host operations** on one cell stall the others about **5 to 7 times
   less**: 14 to 22 µs against 80 to 143 µs when every CPU stopped (4 to 5
   times less on Cloud Hypervisor).
@@ -154,8 +164,8 @@ runs.
   cells that leave no longer cost every other cell a pass over the tree, and
   is gated on main like every other timing.
 - For scale: a cell starts a program and runs it to its end in **6.5 to
-  7.2 µs**, 63 to 85 times faster than a Linux process in the same VM, and
-  forks while holding 50 MiB in **1 to 2 µs**.
+  8.1 µs**, 62 to 85 times faster than a Linux process in the same VM, and
+  forks while holding 50 MiB in **1 to 3 µs**.
 
 <details>
 <summary>Every measurement: charts, both architectures, boot time and the full tables</summary>
@@ -188,10 +198,10 @@ on the same machine with the same timing method.
 
 | VMM | Rhizo median (ms) | Rhizo p90 (ms) | Linux median (ms) | Linux p90 (ms) | Runs |
 |---|---:|---:|---:|---:|---:|
-| Firecracker | 5.8 | 6.4 | 172.3 | 176.3 | 20 |
-| Cloud Hypervisor | 8.4 | 11.4 | 95.7 | 108.6 | 20 |
-| QEMU microvm | 41.8 | 42.3 | — | — | 20 |
-| QEMU q35 | 53.5 | 56.2 | 162.9 | 169.1 | 20 |
+| Firecracker | 6.4 | 7.4 | 167.4 | 169.8 | 20 |
+| Cloud Hypervisor | 10.0 | 13.9 | 108.1 | 113.9 | 20 |
+| QEMU microvm | 45.4 | 46.0 | — | — | 20 |
+| QEMU q35 | 60.1 | 62.3 | 183.6 | 190.2 | 20 |
 
 ### A cell against a Linux process, in the same kind of VM
 
@@ -199,10 +209,10 @@ Same machine, same run. Rhizo runs inside Firecracker, and so does the Linux gue
 
 | Operation | Rhizo cell | Linux process, same VM | Linux process, host |
 |---|---:|---:|---:|
-| The `fork` call, holding 50 MiB written | 2.2 µs | 254.8 µs | 805.4 µs |
-| Fork, then the child writes all 50 MiB and exits | 3.58 ms | 30.85 ms | 29.37 ms |
-| Start a program and run it to its exit (`hello`) | 8.4 µs | 668.2 µs | 136.3 µs |
-| Resume a suspended 8 MiB program: lazy / eager (CRIU on the host) | 0.6 µs / 2.4 µs | — | 4.82 ms (CRIU) |
+| The `fork` call, holding 50 MiB written | 2.8 µs | 109.8 µs | 631.6 µs |
+| Fork, then the child writes all 50 MiB and exits | 9.57 ms | 34.46 ms | 34.43 ms |
+| Start a program and run it to its exit (`hello`) | 8.1 µs | 501.8 µs | 119.8 µs |
+| Resume a suspended 8 MiB program: lazy / eager (CRIU on the host) | 1.1 µs / 4.4 µs | — | 5.54 ms (CRIU) |
 
 ### Whole VMs and sandboxes, for scale
 
@@ -210,8 +220,8 @@ A microVM or a sandbox starts or restores a whole environment (a VM, or a sandbo
 
 | Operation | Rhizo cell | Firecracker microVM | gVisor sandbox |
 |---|---:|---:|---:|
-| Start a program and run it to its exit (`hello`) | 8.4 µs | 172.34 ms | 76.86 ms |
-| Resume a suspended environment until it runs (eager for the cell) | 2.4 µs | 5.55 ms | 105.69 ms |
+| Start a program and run it to its exit (`hello`) | 8.1 µs | 167.39 ms | 90.90 ms |
+| Resume a suspended environment until it runs (eager for the cell) | 4.4 µs | 3.56 ms | 119.82 ms |
 
 ### A real interpreter
 
@@ -219,29 +229,29 @@ CPython (static, 3.13.18) answering one agent tool call (`cells/python/agent_dem
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold, from its executable (interpreter start, imports, warm-up) | 17.35 ms | 21.58 ms |
-| Forked from an interpreter frozen (cell) or kept (process) after the warm-up | 3.35 ms (5.2× faster) | 6.04 ms |
+| Cold, from its executable (interpreter start, imports, warm-up) | 23.02 ms | 25.14 ms |
+| Forked from an interpreter frozen (cell) or kept (process) after the warm-up | 5.08 ms (4.5× faster) | 7.32 ms |
 
 MicroPython (static, v1.24.1) answering one request (`cells/python/rhizo_demo.py`, imported from the cell's own files), in a cell in Firecracker:
 
 | Started | Time |
 |---|---:|
-| Cold, from its executable (interpreter start, imports, warm-up) | 3.51 ms |
-| Forked from a template frozen after the warm-up | 448.9 µs (7.8× faster) |
+| Cold, from its executable (interpreter start, imports, warm-up) | 4.37 ms |
+| Forked from a template frozen after the warm-up | 719.5 µs (6.1× faster) |
 
 numpy and its OpenBLAS, installed from their PyPI wheels into a dynamically linked CPython, computing on arrays (`cells/python/numpy_demo.py`: a linear solve, a ufunc, a matrix product), in a cell and as a Linux process in the same Firecracker VM:
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold (interpreter start, `import numpy`, compute) | 66.10 ms | 72.68 ms |
-| Forked from an interpreter frozen (cell) or kept (process) after `import numpy` | 12.73 ms (5.2× faster) | 16.59 ms |
+| Cold (interpreter start, `import numpy`, compute) | 94.17 ms | 84.84 ms |
+| Forked from an interpreter frozen (cell) or kept (process) after `import numpy` | 20.89 ms (4.5× faster) | 21.47 ms |
 
 Node.js (the official build, dynamically linked, run unmodified with `--jitless`) answering one agent tool call (`cells/node/demo.js`), in a cell and as a Linux process in the same Firecracker VM (Node.js cannot fork itself, so the process has no warm row):
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold, from its executable (`ld.so`, V8 start-up, warm-up) | 39.72 ms | 48.79 ms |
-| Forked from Node.js frozen after its warm-up | 4.92 ms (8.1× faster) | — |
+| Cold, from its executable (`ld.so`, V8 start-up, warm-up) | 60.04 ms | 53.04 ms |
+| Forked from Node.js frozen after its warm-up | 7.69 ms (7.8× faster) | — |
 
 ### Both architectures, in instructions
 
@@ -249,20 +259,20 @@ Retired instructions per operation, counted under QEMU with `-icount` (the same 
 
 | Operation | x86_64 | AArch64 |
 |---|---:|---:|
-| One system call round trip (`getpid`) | 335 | 279 |
-| Switch between two cells | 872 | 743 |
-| Create the `hello` cell | 8,334 | 6,056 |
-| Run `hello` from start to exit | 59,085 | 72,530 |
-| Fork a cell holding 50 MiB | 3,056 | 3,008 |
-| Suspend an 8 MiB cell | 87,749 | 84,780 |
-| Resume it, lazily | 2,698 | 2,628 |
-| Resume it, eagerly | 13,598 | 12,344 |
-| Pipe round trip | 1,663 | 1,501 |
-| Loopback TCP round trip | 7,353 | 7,045 |
-| A static glibc program, cold | 35,255,675 | 36,534,000 |
-| The same, forked from a warm template | 66,895 | 65,952 |
+| One system call round trip (`getpid`) | 320 | 269 |
+| Switch between two cells | 843 | 746 |
+| Create the `hello` cell | 8,405 | 5,814 |
+| Run `hello` from start to exit | 58,887 | 71,732 |
+| Fork a cell holding 50 MiB | 3,073 | 2,992 |
+| Suspend an 8 MiB cell | 89,211 | 77,171 |
+| Resume it, lazily | 2,675 | 2,519 |
+| Resume it, eagerly | 13,721 | 11,874 |
+| Pipe round trip | 1,653 | 1,477 |
+| Loopback TCP round trip | 7,259 | 6,740 |
+| A static glibc program, cold | 35,178,241 | 36,308,831 |
+| The same, forked from a warm template | 55,708 | 52,899 |
 
-Environment: `ci`, KVM: yes, measured 2026-12-21. Regenerate with
+Environment: `ci`, KVM: yes, measured 2026-12-26. Regenerate with
 `cargo xtask bench --readme`.
 <!-- bench:end -->
 

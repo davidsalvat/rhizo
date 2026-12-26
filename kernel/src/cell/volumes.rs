@@ -1178,11 +1178,16 @@ pub fn hold_volume_sends(hold: bool) {
 /// Whether a commit of attached volume `name` is under way (tests).
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn volume_commits(name: &[u8]) -> bool {
-    let volume = STORE.with(|s| {
+    attached_volume(name).is_committing()
+}
+
+/// Attached volume `name` (tests and benchmarks).
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub(super) fn attached_volume(name: &[u8]) -> Volume {
+    STORE.with(|s| {
         let a = s.attached.iter().find(|a| a.name == name);
         a.expect("attached").volume.clone()
-    });
-    volume.is_committing()
+    })
 }
 
 /// The number of attached volume `name` (tests).

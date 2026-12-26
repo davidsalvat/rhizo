@@ -713,7 +713,7 @@ fn labels_and_weights_are_checked() {
         ..spec(limits(MIB, 0))
     };
     t.add_root(3, labelled.clone(), 0).unwrap();
-    let back = t.get(3).unwrap().spec();
+    let back = t.spec(3).unwrap();
     assert_eq!(
         back,
         Spec {
@@ -987,6 +987,11 @@ enum Op {
     SetNet(usize, Option<(u64, u32)>),
     /// A deadline for the cell, its clock running or not.
     SetDeadline(usize, Option<u64>, bool),
+    /// A walk's top: sealed, then marked or not (design D1 of
+    /// `tree-in-parts`).
+    Seal(usize, bool),
+    /// The cell's walk ends, if no dead node is left under no top.
+    Clear(usize),
 }
 
 fn arb_limits() -> impl Strategy<Value = Limits> {
@@ -1022,6 +1027,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => (i(), prop::option::of((0u64..64, 0u32..8))).prop_map(|(c, n)| Op::SetNet(c, n)),
         1 => (i(), prop::option::of(0u64..100), any::<bool>())
             .prop_map(|(c, d, live)| Op::SetDeadline(c, d, live)),
+        1 => (i(), any::<bool>()).prop_map(|(c, m)| Op::Seal(c, m)),
+        1 => i().prop_map(Op::Clear),
     ]
 }
 
@@ -1168,6 +1175,23 @@ fn apply(t: &mut Tree, op: &Op, next: &mut u32) -> Result<(), Error> {
         ),
         Op::SetDeadline(c, d, live) => {
             t.set_deadline(pick(*c), d.map(|ns| (ns, OnDeadline::Kill)), 0, *live)
+        }
+        Op::Seal(c, mark) => {
+            t.seal(pick(*c))?;
+            match mark {
+                true => t.mark(pick(*c)),
+                false => Ok(()),
+            }
+        }
+        Op::Clear(c) => {
+            // A walk clears its top once it removed the dead nodes.
+            let mut cleared = t.clone();
+            cleared.clear(pick(*c))?;
+            if cleared.check().is_err() {
+                return Err(Error::Invalid);
+            }
+            *t = cleared;
+            Ok(())
         }
     }
 }
@@ -1353,7 +1377,7 @@ fn spent_cpu_time_leaves_every_limit_above() {
     t.add_child(3, 2, spec(timed(MIB, 300, 0)), Actor::Host, &none)
         .unwrap();
     t.end(3, 0, &mut || unreachable!()).unwrap();
-    t.spend(2, 120);
+    t.spend(2, false, 120);
     let cpu = |t: &Tree, id| {
         (
             t.get(id).unwrap().limits().cpu_ns,
@@ -1361,7 +1385,7 @@ fn spent_cpu_time_leaves_every_limit_above() {
         )
     };
     assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((880, 500), (380, 380)));
-    t.spend(2, 400);
+    t.spend(2, false, 400);
     assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((500, 500), (0, 0)));
     assert_eq!(t.check(), Ok(()));
 }
@@ -1401,6 +1425,7 @@ mod budgets;
 mod channels;
 mod grants;
 mod modules;
+mod spending;
 mod waiting;
 
 /// A tree of random caps and policies: cell 1 a root, each other cell under
@@ -1664,4 +1689,131 @@ fn successors_of_a_root_share_all_of_its_weight() {
     }
     t.end(101, 0, &mut fresh).unwrap();
     assert_eq!(root_weights(&t), [(200, 25), (201, 75)]);
+}
+
+/// Under a walk's top, the top included, nothing is added, moved in or
+/// out, or given new limits, egress or CPU set (design D1 of
+/// `tree-in-parts`), whoever asks; outside it all goes on, and once the
+/// walk clears its top all is allowed again.
+#[test]
+fn closing_refuses_what_would_change_the_subtree() {
+    let mut t = Tree::new();
+    let mut f = fresh();
+    let child = |t: &mut Tree, id, parent, l| t.add_child(id, parent, spec(l), Actor::Host, &none);
+    t.add_root(1, spec(limits(64 * MIB, 16)), 0).unwrap();
+    child(&mut t, 2, 1, limits(16 * MIB, 4)).unwrap();
+    child(&mut t, 3, 2, limits(4 * MIB, 1)).unwrap();
+    child(&mut t, 4, 1, limits(4 * MIB, 1)).unwrap();
+    t.add_root(7, spec(limits(4 * MIB, 0)), 0).unwrap();
+    assert_eq!(t.closing_top(3), None);
+    t.seal(2).unwrap();
+    t.seal(7).unwrap();
+    assert_eq!(t.closing_top(3), Some(2));
+    assert_eq!((t.closing_top(1), t.closing_top(4)), (None, None));
+    let before = t.clone();
+    let small = || spec(limits(MIB, 0));
+    for (parent, by) in [(3, Actor::Cell(3)), (3, Actor::Host), (2, Actor::Cell(1))] {
+        assert_eq!(
+            t.add_child(10, parent, small(), by, &none),
+            Err(Error::Closing)
+        );
+        assert_eq!(t.add_module(10, parent, small(), by), Err(Error::Closing));
+    }
+    assert_eq!(
+        t.add_copies(3, &[11], &none, &mut |_, _, _| ()),
+        Err(Error::Closing)
+    );
+    for (id, to) in [(3, 4), (4, 3), (2, 4), (3, HOST), (4, 2)] {
+        assert_eq!(
+            t.reparent(id, to, Actor::Host, &none, 0, &mut f),
+            Err(Error::Closing),
+            "{id} to {to}"
+        );
+    }
+    assert_eq!(
+        t.set_limits(3, limits(2 * MIB, 0), Actor::Host, &none),
+        Err(Error::Closing)
+    );
+    assert_eq!(
+        t.set_egress(3, Egress::None, Egress::None, Actor::Cell(2)),
+        Err(Error::Closing)
+    );
+    assert_eq!(t.set_cpus(7, 0b10), Err(Error::Closing));
+    assert_eq!(t, before, "refusals change nothing");
+    // A walk inside keeps the outermost top.
+    t.seal(3).unwrap();
+    assert_eq!(t.closing_top(3), Some(2));
+    t.clear(3).unwrap();
+    // Outside the subtree, and above its top, all goes on.
+    child(&mut t, 12, 4, limits(MIB, 0)).unwrap();
+    child(&mut t, 13, 1, limits(MIB, 0)).unwrap();
+    t.check().unwrap();
+    // The mark needs the seal; `pending` is a seal of its own.
+    assert_eq!(t.mark(4), Err(Error::Invalid));
+    t.mark(2).unwrap();
+    assert!(t.get(2).unwrap().is_closing());
+    t.pend(4).unwrap();
+    assert_eq!(t.closing_top(12), Some(4));
+    assert_eq!(child(&mut t, 14, 4, limits(MIB, 0)), Err(Error::Closing));
+    t.check().unwrap();
+    for id in [2, 4, 7] {
+        t.clear(id).unwrap();
+    }
+    assert!(!t.get(2).unwrap().is_sealed() && !t.get(2).unwrap().is_closing());
+    child(&mut t, 10, 3, limits(MIB, 0)).unwrap();
+    t.reparent(12, 2, Actor::Host, &none, 0, &mut f).unwrap();
+    t.set_cpus(7, 0b10).unwrap();
+    t.check().unwrap();
+}
+
+/// A cell that ends under a walk's top leaves a dead node: its children
+/// stay under it and its charges on its parent, and its policy for its
+/// children waits for the walk, whose end of the node applies it (design
+/// D1 of `tree-in-parts`).
+#[test]
+fn closing_end_keeps_a_dead_node() {
+    let mut t = Tree::new();
+    let mut f = fresh();
+    let child = |t: &mut Tree, id, parent, l| t.add_child(id, parent, spec(l), Actor::Host, &none);
+    t.add_root(1, spec(limits(64 * MIB, 16)), 0).unwrap();
+    child(&mut t, 2, 1, limits(32 * MIB, 8)).unwrap();
+    child(&mut t, 3, 2, limits(16 * MIB, 4)).unwrap();
+    let keep = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits(4 * MIB, 0))
+    };
+    t.add_child(5, 3, keep, Actor::Host, &none).unwrap();
+    child(&mut t, 6, 3, limits(4 * MIB, 0)).unwrap();
+    t.seal(2).unwrap();
+    let before = t.clone();
+    assert_eq!(
+        t.end(1, 0, &mut f),
+        Err(Error::Closing),
+        "a walk below ends first"
+    );
+    assert_eq!(t, before);
+    let free = t.free_budget(2, Limits::ZERO);
+    assert_eq!(t.end(3, 0, &mut f), Ok(Ended::default()));
+    let n = t.get(3).unwrap();
+    assert!(n.is_dead() && n.parent() == 2);
+    assert_eq!(t.children(3).count(), 2, "its children stay under it");
+    assert_eq!(t.get(5).unwrap().parent(), 3, "not promoted yet");
+    assert_eq!(t.free_budget(2, Limits::ZERO), free, "its charges stay");
+    t.check().unwrap();
+    // A child ending under it is dead too; the top as well.
+    assert_eq!(t.end(6, 0, &mut f), Ok(Ended::default()));
+    assert_eq!(t.end(2, 0, &mut f), Ok(Ended::default()));
+    assert!(t.get(6).unwrap().is_dead() && t.get(2).unwrap().is_dead());
+    t.check().unwrap();
+    // The walk's end of a dead node applies its policies.
+    assert_eq!(t.end(6, 0, &mut f).unwrap(), Ended::default());
+    let ended = t.end(3, 0, &mut f).unwrap();
+    assert_eq!(ended.promoted, [5]);
+    assert!(t.get(3).is_none() && t.get(6).is_none());
+    t.check().unwrap();
+    // Its top's end removes it with the last seal.
+    t.end(2, 0, &mut f).unwrap();
+    assert!(t.get(2).is_none());
+    child(&mut t, 20, 1, limits(MIB, 0)).unwrap();
+    t.check().unwrap();
 }

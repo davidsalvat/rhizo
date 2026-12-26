@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(an_ended_cell_is_charged),
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
+    ktest_case!(a_moved_cell_pays_where_it_ran, 25),
     ktest_case!(exclusive_sets_hold, 25),
     ktest_case!(idle_cpus_outside_a_set_wait, 25),
     ktest_case!(deadlines_in_a_set_are_met, 25),
@@ -685,6 +686,140 @@ fn cpu_time_used_elsewhere_is_not_the_parents() {
         .unwrap_or_else(|_| panic!("not resumed"));
     runs_and_pays(&mut host, copy);
     assert!(host.drop_template(template) && host.kill(root));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "CPU time is paid where it is used": the time a
+/// cell and its child used leaves the limits where they used it when the
+/// cell moves, and their counts start anew, whether it is live, loaded from
+/// a file, suspended, a template or has nothing left. A refused move
+/// changes nothing.
+fn a_moved_cell_pays_where_it_ran() {
+    const SPIN: u64 = 20_000_000;
+    const LIMIT: u64 = 1_000_000_000;
+    const ALL: u64 = 4_000_000_000;
+    let mut host = Host::new();
+    let [a, b, small] = [ALL, ALL, SPIN].map(|cpu_ns| {
+        let id = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 20 * MIB,
+            cpu_ns,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(id, quota, 4));
+        id
+    });
+    let limit = |host: &Host, id| host.tree().get(id).expect("there").limits().cpu_ns;
+    let own = |host: &Host, id| host.tree().own(id).expect("there").cpu_ns;
+    let spec = |cells| child(4, LIMIT, cells, u32::MAX);
+    let crc = crate::arch::mem::crc32c;
+
+    // Live, with a child, from `a` to `b`; refused by `small` first.
+    let cell = spinner_under(&mut host, a, spec(1));
+    let below = spinner_under(&mut host, cell, child(1, LIMIT / 4, 0, u32::MAX));
+    spin_for(&mut host, cell, SPIN);
+    spin_for(&mut host, below, SPIN);
+    let used = [cell, below].map(|c| host.cpu_ns(c).expect("live"));
+    let refused = host.reparent(cell, small, Actor::Host);
+    assert_eq!(refused, Err(TreeError::Budget));
+    assert_eq!([cell, below].map(|c| host.cpu_ns(c).expect("live")), used);
+    assert_eq!((limit(&host, a), limit(&host, cell)), (ALL, LIMIT));
+    host.reparent(cell, b, Actor::Host).expect("moved");
+    let first = used[0] + used[1];
+    assert_eq!((limit(&host, a), own(&host, a)), (ALL - first, ALL - first));
+    assert_eq!(limit(&host, cell), LIMIT - first);
+    assert_eq!(limit(&host, below), LIMIT / 4 - used[1]);
+    assert_eq!([cell, below].map(|c| host.cpu_ns(c)), [Some(0); 2]);
+    spin_for(&mut host, below, SPIN);
+    let then = cpu_of(&mut host, &[cell, below]);
+    assert!(host.kill(cell));
+    assert_eq!(
+        (limit(&host, a), limit(&host, b)),
+        (ALL - first, ALL - then)
+    );
+    let left = ALL - then;
+
+    // Suspended, then resumed and ended, saved to a file on the way or not.
+    let (mut spent, mut file) = (first, None);
+    for save in [false, true] {
+        let cell = spinner_under(&mut host, a, spec(0));
+        let used = spin_for(&mut host, cell, SPIN);
+        let mut snapshot = host.suspend(cell).expect("suspended");
+        host.reparent(cell, b, Actor::Host).expect("moved");
+        spent += used;
+        assert_eq!(limit(&host, a), ALL - spent);
+        if save {
+            host.record_suspended(&mut snapshot, cell);
+            let bytes = snapshot.export(&DirectMap, crc);
+            let read = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("a snapshot");
+            let state = read.state();
+            assert_eq!((state.cpu_ns, state.quota.cpu_ns), (0, LIMIT - used));
+            file = Some((read, used));
+        }
+        let cell = host
+            .resume(snapshot, Resume::Eager, false, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        assert_eq!(
+            (host.cpu_ns(cell), limit(&host, cell)),
+            (Some(0), LIMIT - used)
+        );
+        assert!(host.kill(cell));
+        assert_eq!(limit(&host, b), left);
+    }
+    let (file, used) = file.expect("saved");
+
+    // Loaded as a root, where it used more, then moved.
+    let loaded = host
+        .resume(file, Resume::Eager, false, false)
+        .unwrap_or_else(|_| panic!("not loaded"));
+    let used = used + spin_for(&mut host, loaded, SPIN);
+    host.reparent(loaded, b, Actor::Host).expect("moved");
+    assert_eq!(
+        (host.cpu_ns(loaded), limit(&host, loaded)),
+        (Some(0), LIMIT - used)
+    );
+    assert_eq!(own(&host, b), left - (LIMIT - used), "only what was left");
+    let then = spin_for(&mut host, loaded, SPIN);
+    assert!(host.kill(loaded));
+    assert_eq!(limit(&host, b), left - then);
+
+    // A template: its copies get what it had left.
+    let template = spinner_under(&mut host, a, spec(0));
+    let used = spin_for(&mut host, template, SPIN);
+    assert!(host.freeze(template));
+    host.reparent(template, b, Actor::Host).expect("moved");
+    let copy = host
+        .spawn_from_template(template, false, false)
+        .expect("a copy");
+    assert_eq!(
+        (host.cpu_ns(copy), limit(&host, copy)),
+        (Some(0), LIMIT - used)
+    );
+    let before = limit(&host, b);
+    assert!(host.drop_template(template) && host.kill(copy));
+    assert_eq!(limit(&host, b), before, "neither ran here");
+
+    // Nothing left: zero, not no limit, and it ends at its next slice.
+    let cell = spinner_under(&mut host, a, spec(0));
+    let used = spin_for(&mut host, cell, SPIN);
+    let quota = Quota {
+        memory: 4 * MIB,
+        cpu_ns: used,
+        sockets: 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(cell, quota, 0));
+    host.reparent(cell, b, Actor::Host).expect("moved");
+    assert_eq!(limit(&host, cell), 0);
+    let mut slices = 0;
+    while host.finished(cell).is_none() {
+        host.step();
+        slices += 1;
+        assert!(slices < 20, "it goes on with nothing left");
+    }
+    for id in [a, b, small] {
+        assert!(host.kill(id));
+    }
     assert!(host.tree().is_empty());
 }
 

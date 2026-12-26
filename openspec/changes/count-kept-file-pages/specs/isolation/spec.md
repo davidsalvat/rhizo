@@ -53,6 +53,10 @@ fail with `-ENOMEM`.
 - **WHEN** a cell starts eight children with a memory limit from one program in its own files
 - **THEN** each child counts the pages it maps of it, and together they take no more than their limits
 
+#### Scenario: A child too small for its program
+- **WHEN** a cell asks for a child that runs a program of its own files with a memory limit below what the program takes to load
+- **THEN** it is refused with `ENOMEM`, no child stays and the parent has its budget back
+
 #### Scenario: Limited after it mapped
 - **WHEN** a cell without a memory quota maps a file of its own and then gets a quota
 - **THEN** the mapped pages count in it

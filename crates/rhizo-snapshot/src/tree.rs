@@ -192,7 +192,7 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
         out.extend_from_slice(&end.to_le_bytes());
     }
     if !m.is_empty() {
-        encode_modules(m, out);
+        encode_modules(m, s.modules_spent, out);
     }
     // No tracked save: only an export writes the ids ([`set_ids`]).
     out.extend_from_slice(&[0; IDS]);
@@ -268,13 +268,19 @@ pub(crate) fn set_cpu(bytes: &mut [u8], cpu: Seen) {
     }
 }
 
-fn encode_modules(m: &Policy, out: &mut Vec<u8>) {
+/// The policy `m` with what is left of its budget, `spent` of its CPU time
+/// being gone.
+fn encode_modules(m: &Policy, spent: u64, out: &mut Vec<u8>) {
     let entries = m.entries();
     let b = m.budget();
     out.extend_from_slice(&b.children.to_le_bytes());
     out.extend_from_slice(&b.sockets.to_le_bytes());
     out.extend_from_slice(&b.memory.to_le_bytes());
-    out.extend_from_slice(&b.cpu_ns.to_le_bytes());
+    let cpu_ns = match b.cpu_ns {
+        u64::MAX => u64::MAX,
+        ns => ns.saturating_sub(spent),
+    };
+    out.extend_from_slice(&cpu_ns.to_le_bytes());
     for e in entries {
         let (module, version) = (e.module.as_bytes(), e.version.as_bytes());
         out.extend_from_slice(&e.caps.memory.to_le_bytes());
@@ -476,6 +482,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
             cpu_max: u32_at(44),
             cpus: u64_at(32),
             modules,
+            modules_spent: 0,
         },
         pid: u32_at(40),
         generation: u64_at(24),

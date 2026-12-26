@@ -468,13 +468,15 @@ const EBADF: u64 = -9i64 as u64;
 /// mount is named by its mount point in `files`.
 ///
 /// One that makes its call again and has threads beside it (not `alone`),
-/// which may replace the descriptor meanwhile, waits on descriptors in the
-/// format: whoever restores it has it make the call again (design D6 of
-/// `bound-long-calls`). A call a sibling ended already is over in it.
+/// which may replace the descriptor meanwhile, or signal state, as a signal
+/// may end the call, waits on descriptors in the format: whoever restores
+/// it has it make the call again (design D6 of `bound-long-calls`). A call a
+/// sibling ended already is over in it.
 fn thread_words<'t>(
     t: &'t Thread,
     machine: Machine,
     alone: bool,
+    signaled: bool,
     files: &Fs,
     kept: Option<u64>,
     now: u64,
@@ -488,8 +490,9 @@ fn thread_words<'t>(
         // A thread waiting on descriptors is back at its system-call
         // instruction: it makes its call again with the time it had left
         // (design D3 of `add-sockets-and-poll`, D5 of `snapshots-on-disk`).
-        Wait::Again if !alone => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
-        Wait::Ready | Wait::Again => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Again if !alone || signaled => (3, 0, 0, kept.map_or(NO_DEADLINE, left)),
+        Wait::Answered if !alone => (3, 0, 0, NO_DEADLINE),
+        Wait::Ready | Wait::Again | Wait::Answered => (0, 0, 0, kept.map_or(NO_DEADLINE, left)),
         Wait::Closed => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
@@ -705,10 +708,11 @@ impl Snapshot {
         ];
         let kept = |tid| deadlines.iter().find(|d| d.0 == tid).map(|d| d.1);
         let alone = cell.threads.len() == 1;
+        let signaled = cell.signals.is_some();
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, machine, alone, files, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, machine, alone, signaled, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -1467,9 +1471,19 @@ impl Snapshot {
         }
     }
 
+    /// Sets the CPU time the cell used to `ns`: the host may have moved it
+    /// since, and paid for it.
+    pub fn set_cpu_used(&mut self, ns: u64) {
+        let at = HEADER + 6 * 8;
+        self.bytes[at..at + 8].copy_from_slice(&ns.to_le_bytes());
+    }
+
     /// The cell's threads, their deadlines taken as time left after
     /// monotonic time `now`. One waiting for a commit names, for its mount,
-    /// the mount point ([`Fs::sync_again`]).
+    /// the mount point ([`Fs::sync_again`]). Not inlined: a resume, which is
+    /// its only caller in the kernel, would then move them once more (about
+    /// 120 instructions).
+    #[inline(never)]
     pub fn threads(&self, now: u64) -> Threads {
         let thread = |index: usize| {
             let t = record::<THREAD>(&self.bytes, thread_at(index));
@@ -1594,38 +1608,25 @@ impl Snapshot {
     /// most, 0 without signal state.
     pub fn signals_room(&self) -> u64 {
         match self.has_signals() {
-            true => {
-                // The threads read to be marked, in a table that grew.
-                let table = 2 * self.thread_count() * size_of::<Thread>();
-                signals::decode_room(self.signals_bytes())
-                    + Signals::marks_room(self.thread_count())
-                    + table as u64
-            }
+            true => signals::decode_room(self.signals_bytes()),
             false => 0,
         }
     }
 
     /// The signal state recorded, for the cell [`cell`](Self::cell) makes at
-    /// `now`, the threads whose calls are made again marked
-    /// ([`Signals::calls_again`]). `None` without memory for the marks: the
-    /// cell is not to run. Apart from `cell`, out of the way of the cells
-    /// without any ([`has_signals`](Self::has_signals)).
+    /// `now`. Apart from `cell`, out of the way of the cells without any
+    /// ([`has_signals`](Self::has_signals)).
     #[cold]
     #[inline(never)]
-    pub fn signal_state(&self, now: u64) -> Option<SignalState> {
+    pub fn signal_state(&self, now: u64) -> SignalState {
         let (signals, left) = self.signals();
-        let mut signals = signals.unwrap_or_else(Signals::boxed);
-        let recorded = signals.bytes();
-        signals
-            .calls_again(&self.threads(now))
-            .then(|| SignalState {
-                marks: signals.bytes() - recorded,
-                signals,
-                alarm: match left {
-                    u64::MAX => u64::MAX,
-                    left => now.saturating_add(left).min(u64::MAX - 1),
-                },
-            })
+        SignalState {
+            signals: signals.unwrap_or_else(Signals::boxed),
+            alarm: match left {
+                u64::MAX => u64::MAX,
+                left => now.saturating_add(left).min(u64::MAX - 1),
+            },
+        }
     }
 
     /// The cell's signal state, and its timer's time left in ns (`u64::MAX`:
@@ -1701,37 +1702,59 @@ impl Snapshot {
     /// Records `h` in place of the handles [`capture`](Self::capture)
     /// wrote: a bundle adds the links of the channels between its members
     /// and their messages. The sections after it move; no page does.
-    pub fn set_handles(&mut self, h: &Handles) {
-        let after = self.tree - self.signals;
-        let rest = self.bytes.split_off(self.signals);
-        self.bytes.truncate(self.handles_at());
-        handles::encode(h, &mut self.bytes);
-        self.signals = self.bytes.len();
-        self.tree = self.signals + after;
-        self.bytes.extend_from_slice(&rest);
+    /// `false`, changing nothing, without memory for the bytes added, asked
+    /// for exactly: the snapshot may hold every page of the cell. A section
+    /// no longer than the old one asks for none.
+    #[must_use]
+    pub fn set_handles(&mut self, h: &Handles) -> bool {
+        let old = self.handles_at()..self.signals;
+        self.replace(old, handles::encoded_len(h), |b| handles::encode(h, b))
     }
 
     /// Records `fs` in place of the files [`capture`](Self::capture)
     /// wrote: a viewer's live mounts exported as snapshot views (`rhizo
     /// save --with-views`, design D11 of `add-cell-hierarchy`). The
-    /// sections after it move; no page does.
-    pub fn set_files(&mut self, fs: &Fs) {
-        let (at, sockets) = (self.files_at(), self.sockets_at());
-        let (signals, tree) = (self.signals - sockets, self.tree - sockets);
-        let rest = self.bytes.split_off(sockets);
-        self.bytes.truncate(at);
-        // Encoded in place, with the room it takes: growing by doubling
-        // would hold the files several times. The section's length is what
-        // was written, as in `capture`.
-        self.bytes.reserve_exact(8 + fs.encoded_len() + rest.len());
-        self.bytes.extend_from_slice(&[0; 8]);
-        fs.encode(&mut self.bytes);
-        let written = (self.bytes.len() - at - 8) as u64;
-        self.bytes[at..at + 8].copy_from_slice(&written.to_le_bytes());
-        self.signals = self.bytes.len() + signals;
-        self.tree = self.bytes.len() + tree;
-        self.bytes.extend_from_slice(&rest);
-        self.plain_files = false;
+    /// sections after it move; no page does. `false`, changing nothing,
+    /// without memory for the bytes added, as
+    /// [`set_handles`](Self::set_handles).
+    #[must_use]
+    pub fn set_files(&mut self, fs: &Fs) -> bool {
+        let old = self.files_at()..self.sockets_at();
+        let done = self.replace(old, 8 + fs.encoded_len(), |b| {
+            let at = b.len();
+            b.extend_from_slice(&[0; 8]);
+            fs.encode(b);
+            // What was written, as in `capture`.
+            let written = (b.len() - at - 8) as u64;
+            b[at..at + 8].copy_from_slice(&written.to_le_bytes());
+        });
+        self.plain_files &= !done;
+        done
+    }
+
+    /// Puts the `len` bytes `write` appends in place of `old`, a section
+    /// before the signals section. `false`, changing nothing, without memory
+    /// for the bytes added.
+    fn replace(
+        &mut self,
+        old: core::ops::Range<usize>,
+        len: usize,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> bool {
+        let more = len.saturating_sub(old.len());
+        if self.bytes.try_reserve_exact(more).is_err() {
+            return false;
+        }
+        let (at, end) = (old.start, self.bytes.len() - old.len());
+        let (signals, tree) = (self.signals - old.end, self.tree - old.end);
+        self.bytes.drain(old);
+        // Written last, where there is room, then moved to its place.
+        write(&mut self.bytes);
+        let written = self.bytes.len() - end;
+        self.bytes[at..].rotate_right(written);
+        self.signals = at + written + signals;
+        self.tree = at + written + tree;
+        true
     }
 
     /// Where the tree section starts (its length).
@@ -2164,8 +2187,6 @@ pub struct SignalState {
     pub signals: Box<Signals>,
     /// Its timer's deadline (`u64::MAX`: not armed).
     pub alarm: u64,
-    /// Bytes the marks added to those of the state recorded.
-    pub marks: u64,
 }
 
 /// A cell's tree limits from its quotas (no limit on descendants).

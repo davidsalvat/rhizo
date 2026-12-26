@@ -174,6 +174,12 @@ type Block = [u8; BLOCK];
 /// the kernel heap instead of spilling 16 bytes into a second one.
 type Shared = Arc<Box<Block>>;
 
+/// Whether a file of another cell, or a view of this one, holds `block` of a
+/// file too: a write to it copies it, and dropping it frees nothing.
+fn held_elsewhere(block: &Shared) -> bool {
+    Arc::strong_count(block) > 1
+}
+
 /// One page of a regular file as it is now, for mapping it into a cell
 /// (`mmap`, the loader): the file's block, held. While it is held, or its
 /// [`name`](Page::name), the block cannot change in place (a write to the
@@ -198,7 +204,9 @@ impl Page {
     /// What keeps the page's [`key`](Page::key) its own without its bytes;
     /// `None` like the key.
     pub fn name(&self) -> Option<PageName> {
-        self.block.as_ref().map(|b| PageName(Arc::downgrade(b)))
+        self.block.as_ref().map(|b| PageName {
+            _block: Arc::downgrade(b),
+        })
     }
 
     /// The file's bytes in this page (at most [`BLOCK`]); the rest of the
@@ -221,14 +229,8 @@ impl Page {
 /// weak reference keeps taken; a write to the block moves its data under a
 /// new count (`Arc::make_mut`), so to a new key.
 #[derive(Debug)]
-pub struct PageName(Weak<Box<Block>>);
-
-impl PageName {
-    /// Whether a file or a [`Page`] still holds the block. When none does,
-    /// no page can ever have the key again.
-    pub fn is_held(&self) -> bool {
-        self.0.strong_count() > 0
-    }
+pub struct PageName {
+    _block: Weak<Box<Block>>,
 }
 
 /// Contents of a regular file: blocks never written are holes (zeros).
@@ -284,13 +286,16 @@ impl File {
 
     /// Cuts the block list to at most `len` slots, ending at a block, and
     /// gives back the memory of the rest; returns how many blocks and holes
-    /// went.
-    fn cut(&mut self, len: usize) -> (u64, u64) {
-        let (mut blocks, mut holes) = (0, 0);
+    /// went, and how many of those blocks other files hold.
+    fn cut(&mut self, len: usize) -> (u64, u64, u64) {
+        let (mut blocks, mut holes, mut kept) = (0, 0, 0);
         while let Some(last) = self.blocks.last() {
             match last {
                 Some(_) if self.blocks.len() <= len => break,
-                Some(_) => blocks += 1,
+                Some(b) => {
+                    blocks += 1;
+                    kept += u64::from(held_elsewhere(b));
+                }
                 None => holes += 1,
             }
             self.blocks.pop();
@@ -298,14 +303,17 @@ impl File {
         if self.blocks.capacity() > 2 * self.blocks.len() + 8 {
             self.blocks.shrink_to_fit();
         }
-        (blocks, holes)
+        (blocks, holes, kept)
     }
 }
+
+/// A directory's names, which copies of it share.
+type Entries = BTreeMap<Arc<[u8]>, Ino>;
 
 #[derive(Debug, Clone)]
 enum Node {
     Dir {
-        entries: BTreeMap<Vec<u8>, Ino>,
+        entries: Entries,
         parent: Ino,
     },
     File(File),
@@ -423,12 +431,15 @@ pub const O_NONBLOCK_FLAG: u32 = 0x800;
 /// `O_PATH`, the same on both architectures.
 pub const O_PATH_FLAG: u32 = 0o10_000_000;
 
-/// Free slots, the last freed taken first, with room for all of them:
-/// closing allocates nothing.
+/// What a volume's tables keep of what is open, so that no call walks what
+/// all its cells have open: free slots, the last freed taken first, with
+/// room for all of them (closing allocates nothing), and how many
+/// descriptions are open on each inode number.
 #[derive(Debug, Clone, Default)]
-struct Free {
-    fds: Vec<Fd>,
-    descs: Vec<u32>,
+struct Opened {
+    free_fds: Vec<Fd>,
+    free_descs: Vec<u32>,
+    on: Vec<u32>,
 }
 
 /// A slot of `free`, or the one after the last of `len`.
@@ -455,6 +466,8 @@ pub struct Tables {
     used: u64,
     /// Holes in the files' block lists, [`HOLE_COST`] each.
     holes: u64,
+    /// File blocks dropped so far that other files held ([`Tables::kept`]).
+    kept: u64,
     /// Bytes the directory entries take: [`NAME_COST`] and the name each.
     names: u64,
     /// Open socket descriptions.
@@ -484,11 +497,11 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
-    /// In a volume's tables, the slots free in `fds` and `descs`. They hold
-    /// what every cell has open there, suspended copies too, so nothing may
-    /// search them (issue #621); no program sees their numbers. `None` in a
-    /// cell's, whose descriptors are the lowest free ones.
-    free: Option<Box<Free>>,
+    /// In a volume's tables, which hold what every cell has open there,
+    /// suspended copies too, what is to be known of `fds` and `descs`
+    /// without a search (issues #621, #650); no program sees their numbers.
+    /// `None` in a cell's, whose descriptors are the lowest free ones.
+    opened: Option<Box<Opened>>,
     /// Views mounted in the tree, once there is one (module `view`).
     views: Option<Box<view::Views>>,
 
@@ -537,6 +550,7 @@ impl Tables {
             cwd: ROOT,
             used: 0,
             holes: 0,
+            kept: 0,
             places: Vec::new(),
             place_bytes: 0,
             names: 0,
@@ -551,7 +565,7 @@ impl Tables {
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
-            free: None,
+            opened: None,
             views: None,
 
             changes: 0,
@@ -622,23 +636,36 @@ impl Tables {
 
     /// Whether a description is open on inode `ino`.
     fn is_open(&self, ino: Ino) -> bool {
-        self.descs
-            .iter()
-            .flatten()
-            .any(|d| d.target == Target::Inode(ino))
+        match &self.opened {
+            Some(opened) => opened.on.get(ino as usize).is_some_and(|&n| n > 0),
+            None => (self.descs.iter().flatten()).any(|d| d.target == Target::Inode(ino)),
+        }
     }
 
     /// Frees inode `ino`, which nothing names or has open.
     fn free_inode(&mut self, ino: Ino) {
-        if let Node::File(f) = &self.inode(ino).node {
-            let (held, holes) = f.held();
-            self.used -= held;
-            self.holes -= holes;
-        }
+        self.drop_blocks(ino);
         if self.disk().is_some() {
             self.free_stored(ino);
         }
         self.inodes[ino as usize] = None;
+    }
+
+    /// Counts the blocks of `ino`, whose record goes, as no longer held.
+    fn drop_blocks(&mut self, ino: Ino) {
+        let record = self.record(ino);
+        if let Node::File(f) = &record.node {
+            let (held, holes) = f.held();
+            let kept = match Arc::strong_count(record) {
+                1 => (f.blocks.iter().flatten())
+                    .filter(|b| held_elsewhere(b))
+                    .count() as u64,
+                _ => held,
+            };
+            self.used -= held;
+            self.holes -= holes;
+            self.kept += kept;
+        }
     }
 
     /// Whether the record of inode `ino` stays once its name is gone: it is
@@ -666,7 +693,7 @@ impl Tables {
     /// Names `ino` `name` in directory `dir`.
     fn link(&mut self, dir: Ino, name: &[u8], ino: Ino) {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
-            entries.insert(name.to_vec(), ino);
+            entries.insert(name.into(), ino);
             self.names += NAME_COST + name.len() as u64;
             if let Some(disk) = self.disk_mut() {
                 disk.renamed(dir, name, None, Some(ino));
@@ -713,10 +740,14 @@ impl Tables {
         if !self.places.is_empty() {
             self.set_place(d, None);
         }
-        if let Some(free) = &mut self.free {
-            free.descs.push(d);
+        let target = self.descs[d as usize].take().map(|d| d.target);
+        if let Some(opened) = &mut self.opened {
+            opened.free_descs.push(d);
+            if let Some(Target::Inode(ino)) = target {
+                opened.on[ino as usize] -= 1;
+            }
         }
-        match self.descs[d as usize].take().map(|d| d.target) {
+        match target {
             Some(Target::Socket(_)) => self.socket_descs -= 1,
             Some(Target::View(slot)) => self.drop_view_slot(slot),
             _ => {}
@@ -737,7 +768,18 @@ impl Tables {
             + self.place_bytes;
         match self.views {
             None => own,
-            Some(_) => own + self.owned_volumes(),
+            Some(_) => own + self.owned_volumes(Tables::charged),
+        }
+    }
+
+    /// Bytes of file data these tables dropped so far whose memory nobody
+    /// got back: other files, a fork's or a view's, held it (change
+    /// `finite-default-limits`), and its own volumes'. Only grows.
+    pub fn kept(&self) -> u64 {
+        let own = self.kept * BLOCK as u64;
+        match self.views {
+            None => own,
+            Some(_) => own + self.owned_volumes(Tables::kept),
         }
     }
 
@@ -875,8 +917,8 @@ impl Tables {
     }
 
     fn new_fd(&mut self, desc: u32, min: Fd, cloexec: bool) -> Result<Fd> {
-        let free = match &mut self.free {
-            Some(free) => Some(free_slot(&mut free.fds, self.fds.len())),
+        let free = match &mut self.opened {
+            Some(opened) => Some(free_slot(&mut opened.free_fds, self.fds.len())),
             None => {
                 (min as usize..self.fd_limit).find(|&i| self.fds.get(i).is_none_or(Option::is_none))
             }
@@ -899,8 +941,15 @@ impl Tables {
             flags,
             refs: 1,
         });
-        let at = match &mut self.free {
-            Some(free) => free_slot(&mut free.descs, self.descs.len()),
+        let at = match &mut self.opened {
+            Some(opened) => {
+                if let Target::Inode(ino) = target {
+                    let len = opened.on.len().max(ino as usize + 1);
+                    opened.on.resize(len, 0);
+                    opened.on[ino as usize] += 1;
+                }
+                free_slot(&mut opened.free_descs, self.descs.len())
+            }
             None => (self.descs.iter().position(Option::is_none)).unwrap_or(self.descs.len()),
         };
         match self.descs.get_mut(at) {
@@ -997,15 +1046,14 @@ impl Tables {
         if flags.truncate && flags.write {
             let Inode { links, node } = self.inode(ino);
             match node {
-                Node::File(f) => {
-                    let (held, holes) = f.held();
+                Node::File(_) => {
                     // A new record: one other cells share is not copied.
-                    self.inodes[ino as usize] = Some(Arc::new(Inode {
+                    let empty = Arc::new(Inode {
                         links: *links,
                         node: Node::File(File::default()),
-                    }));
-                    self.used -= held;
-                    self.holes -= holes;
+                    });
+                    self.drop_blocks(ino);
+                    self.inodes[ino as usize] = Some(empty);
                 }
                 Node::Stored(_) => self.empty_stored(ino),
                 _ => {}
@@ -1048,8 +1096,8 @@ impl Tables {
         let d = self.description(fd)?;
         self.may_close(fd, d)?;
         *index::get_mut(&mut self.fds, fd as usize).ok_or(Error::BadFd)? = None;
-        if let Some(free) = &mut self.free {
-            free.fds.push(fd);
+        if let Some(opened) = &mut self.opened {
+            opened.free_fds.push(fd);
         }
         self.forget_interest(fd);
         let desc = self.descs[d as usize]
@@ -1215,26 +1263,54 @@ impl Tables {
 
     /// The most a write at byte `at` of file `fd`, within one block, adds
     /// to what the files hold ([`charged`](Self::charged)): nothing in a
-    /// block it has, else a block and the holes before it.
-    pub fn write_cost(&self, fd: Fd, at: u64) -> u64 {
+    /// block it has, else a block and the holes before it. And whether
+    /// others hold the block, which the write then copies.
+    pub fn write_cost(&self, fd: Fd, at: u64) -> (u64, bool) {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
             // Data of a volume on disk takes no memory of the cell.
             return file.with(|t, fd| match t.disk() {
-                Some(_) => 0,
+                Some(_) => (0, false),
                 None => t.write_cost(fd, at),
             });
         }
         // Past the largest file the write fails.
         let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
-        match self.file_of(fd) {
-            Ok((_, file, _)) => match index::get(&file.blocks, b) {
-                Some(Some(_)) => 0,
+        let more = match self.file_of(fd) {
+            Ok((ino, file, _)) => match index::get(&file.blocks, b) {
+                Some(Some(block)) => return (0, self.others_hold(ino, block)),
                 Some(None) => BLOCK as u64,
                 None => BLOCK as u64 + (b - file.blocks.len()) as u64 * HOLE_COST,
             },
             Err(_) => BLOCK as u64,
+        };
+        (more, false)
+    }
+
+    /// Whether anything besides file `ino` holds its `block`.
+    #[inline]
+    fn others_hold(&self, ino: Ino, block: &Shared) -> bool {
+        Arc::strong_count(self.record(ino)) > 1 || held_elsewhere(block)
+    }
+
+    /// Whether [`truncate`](Self::truncate) of `fd` to `size` copies a block
+    /// other files hold, to clear its end.
+    pub fn truncate_copies(&self, fd: Fd, size: u64) -> bool {
+        if self.views.is_some()
+            && let Ok(Some(file)) = self.through(fd)
+        {
+            return file.with(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+        }
+        let Ok((ino, file, _)) = self.file_of(fd) else {
+            return false;
+        };
+        let (b, keep) = ((size / BLOCK as u64) as usize, size as usize % BLOCK);
+        match index::get(&file.blocks, b) {
+            Some(Some(block)) if keep != 0 => {
+                block[keep..].iter().any(|&b| b != 0) && self.others_hold(ino, block)
+            }
+            _ => false,
         }
     }
 
@@ -1402,7 +1478,7 @@ impl Tables {
             return Err(Error::IsDir);
         };
         let blocks = (size as usize).div_ceil(BLOCK);
-        let (dropped, holes) = file.cut(blocks);
+        let (dropped, holes, kept) = file.cut(blocks);
         // Bytes past the new end of its last block must read as zero later.
         let keep = size as usize % BLOCK;
         if keep != 0
@@ -1416,6 +1492,7 @@ impl Tables {
         file.public = false;
         self.used -= dropped;
         self.holes -= holes;
+        self.kept += kept;
         Ok(())
     }
 

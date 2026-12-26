@@ -348,7 +348,7 @@ impl Attach {
         };
         let mut t = Tables::new();
         t.fd_limit = usize::MAX;
-        t.free = Some(Box::default());
+        t.opened = Some(Box::default());
         t.inodes.clear();
         let (mut made, mut numbers) = (Vec::new(), Vec::new());
         for (ino, node) in tree.nodes.into_iter().enumerate() {
@@ -361,6 +361,7 @@ impl Attach {
             let parent = node.parent.unwrap_or(ROOT);
             let node = match node.body {
                 Body::Dir(entries) => {
+                    let entries = entries.into_iter().map(|(n, i)| (n.into(), i)).collect();
                     t.names += view::names_of(&entries);
                     Node::Dir { entries, parent }
                 }

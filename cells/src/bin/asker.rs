@@ -85,6 +85,10 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `programs [small]` (change `count-kept-file-pages`): with `small`,
+//!   prints `small E` for `/usr/bin/hello wait` of its files in a child with
+//!   4, 64 and 128 KiB; starts it in eight children with 4 MiB each,
+//!   printing `program E` for each, and sleeps until it is ended.
 //! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
 //!   E`), sleeps until the host wakes it, adds the same once more (`again
 //!   0 P`), prints `done` and sleeps until it is ended.
@@ -622,7 +626,6 @@ fn spawn() -> i32 {
     }
 }
 
-/// Asks with nothing left of its memory limit, each time the host says so.
 /// Takes all the memory the cell may.
 fn fill() {
     loop {
@@ -634,6 +637,31 @@ fn fill() {
         unsafe { (page as *mut u8).write_volatile(1) };
     }
     print(b"full\n");
+}
+
+/// Children that each run one program of its files.
+fn programs() -> i32 {
+    let k = kernel_now();
+    let program = |label: &[u8], limit: u64| {
+        let path = b"/usr/bin/hello";
+        let mut p = Payload::new();
+        p.u8(2).bytes(path).u32(2).bytes(path).bytes(b"wait");
+        let at = p.len + 4 + label.len();
+        child(&mut p, label, 4, 0, false, false, false);
+        p.bytes[at..at + 8].copy_from_slice(&limit.to_le_bytes());
+        ask(k, SPAWN, p.get(), &[]).0
+    };
+    if rhizo_cells::arg(2).is_some() {
+        for kib in [4, 64, 128] {
+            line(b"small", program(b"small", kib << 10));
+        }
+    }
+    for n in b'1'..=b'8' {
+        line(b"program", program(&[b'p', n], 4 << 20));
+    }
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
 }
 
 /// Full of memory, asks for a child each time it is woken.
@@ -649,6 +677,7 @@ fn retry() -> i32 {
     }
 }
 
+/// Asks with nothing left of its memory limit, each time the host says so.
 fn full() -> i32 {
     let k = open_kernel();
     done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
@@ -1044,6 +1073,25 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
         .u32(1)
         .u32(0);
     p
+}
+
+/// Adds `python` with `ns` of CPU time, and again each time the host wakes
+/// it, until refused; tells what each add gave.
+fn again(ns: u64) -> i32 {
+    let k = kernel_now();
+    for round in 0..100u8 {
+        let mut p = Payload::new();
+        p.bytes(b"python").bytes(b"3");
+        p.bytes(&[b'm', b'0' + round / 10, b'0' + round % 10]);
+        p.u64(1 << 20).u64(ns).u32(1).u32(1);
+        let e = ask(k, ADD, p.get(), &[]).0;
+        line(b"add", e);
+        if e != 0 {
+            break;
+        }
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+    0
 }
 
 /// The memory, the CPU time and the sockets of limits that start at `at`:
@@ -1701,10 +1749,12 @@ fn main() -> i32 {
             }
             modules()
         }
+        Some(b"again") => again(rhizo_cells::arg(2).map_or(0, rhizo_cells::number) as u64),
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),
         Some(b"once") => once(),
         Some(b"root") => root(),
+        Some(b"programs") => programs(),
         Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
         Some(b"files") => files(),

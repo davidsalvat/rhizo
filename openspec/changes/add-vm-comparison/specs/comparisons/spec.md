@@ -54,6 +54,21 @@ sparse memory file holds (`diff_bytes`).
 - **WHEN** Firecracker refuses the diff snapshot
 - **THEN** the diff figures are listed as skipped with Firecracker's answer, and the other figures are still reported
 
+### Requirement: Snapshots through files on the host
+`cargo xtask compare` SHALL also measure Rhizo's agent saved to a file on
+the host and loaded back from it until it answers, through a control
+kernel in the same VMM and shape (design D17), whole and as a diff after
+one more request, and SHALL report Firecracker's full snapshot, diff
+snapshot and restore under the same names.
+
+#### Scenario: Same work on both sides
+- **WHEN** `cargo xtask --arch x86_64 compare` runs on a host with KVM where the VM can have a network card
+- **THEN** `compare-results.json` has `file_suspend_us`, `file_diff_us`, `file_resume_us`, `file_snapshot_bytes` and `file_diff_bytes` for guest `rhizo` and guest `linux`, and the loaded agent answered with the digest of the agent saved
+
+#### Scenario: No network card
+- **WHEN** the control kernel's VM cannot have a network card
+- **THEN** these figures are listed as skipped with the reason, and the other figures are still reported
+
 ### Requirement: The comparison is not a gate
 The comparison SHALL run in its own workflow, weekly and on demand, on
 `ubuntu-24.04` with KVM, publish `compare-results.json` and its table as

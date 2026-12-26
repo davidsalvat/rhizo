@@ -1016,7 +1016,7 @@ mod hostile {
             assert!(t.regs.pc < USER_END && t.regs.tls < USER_END, "{t:?}");
         }
         if snap.has_signals() {
-            let state = snap.signal_state(1_000).expect("memory");
+            let state = snap.signal_state(1_000);
             super::signal_tests::contained(&state.signals);
         }
         pt.for_each_lower_leaf(&mem, &mut |virt, _, size, flags| {
@@ -1570,6 +1570,7 @@ fn busy_spec() -> rhizo_cap::Spec {
         cpu_max: 1500,
         cpus: 0b1100,
         modules: rhizo_cap::modules::Policy::EMPTY,
+        modules_spent: 0,
     }
 }
 

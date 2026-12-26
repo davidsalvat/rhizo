@@ -605,7 +605,7 @@ impl Host {
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
-    /// no trace (no [`Finished`]).
+    /// no trace (no [`Finished`]). What its limit set aside stays so.
     pub(super) fn discard(&mut self, live: &Live) {
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
@@ -615,7 +615,7 @@ impl Host {
             space::destroy(
                 PageTable::<Format>::from_root(live.cell.root),
                 &mut DirectMap,
-                &mut KernelFrames,
+                &mut cell_frames(&live.frames),
             )
         });
     }
@@ -649,9 +649,8 @@ impl Host {
         cell.generation += 1;
         let fs = fork_cell_files(fs, &mut cell);
         let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
-        if live.cell.signals.is_some() && !signals::copied(&mut live) {
-            self.discard(&live);
-            return None;
+        if live.cell.signals.is_some() {
+            signals::copied(&mut live);
         }
         live.shares = true;
         // One check for a cell without ranges, as most: `live` has none yet.
@@ -1034,6 +1033,6 @@ pub(super) fn may_copy(cell: &Cell) -> bool {
 #[inline(never)]
 fn room_for_threads(threads: usize) -> bool {
     let table = (threads * core::mem::size_of::<rhizo_cell::threads::Thread>()) as u64;
-    // Its signal entries, and room to mark each (`signals::copied`).
-    cells_may_take(table + 2 * rhizo_cell::signals::Signals::marks_room(threads))
+    // And their signal entries.
+    cells_may_take(table + threads as u64 * rhizo_cell::signals::Signals::THREAD_BYTES)
 }

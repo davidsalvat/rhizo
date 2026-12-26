@@ -338,7 +338,7 @@ impl Tables {
         }
     }
 
-    fn record(&self, ino: Ino) -> &Arc<Inode> {
+    pub(crate) fn record(&self, ino: Ino) -> &Arc<Inode> {
         self.inodes[ino as usize]
             .as_ref()
             .expect("inode numbers in use are valid")
@@ -387,8 +387,11 @@ impl Tables {
             + size_of_val(&self.inodes[..])
             + size_of_val(&self.descs[..])
             + size_of_val(&self.fds[..])
-            + (self.free.as_ref())
-                .map_or(0, |f| size_of_val(&f.fds[..]) + size_of_val(&f.descs[..]))
+            + self.opened.as_ref().map_or(0, |o| {
+                size_of_val(&o.free_fds[..])
+                    + size_of_val(&o.free_descs[..])
+                    + size_of_val(&o.on[..])
+            })
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
             + self.views().map_or(0, view::Views::size)

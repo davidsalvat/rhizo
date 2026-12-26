@@ -240,10 +240,16 @@ impl Host {
         let id = child.cell.id;
         let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
         let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
+        self.take_back(child, parent);
+        self.reshare_ended();
+    }
+
+    /// Gives `parent` back, in one step, what is set aside for `child`, which
+    /// the tree does not have.
+    pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
         let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0);
         let more = more + self.sync_up(parent);
         memory::RESERVE.add(more);
-        self.reshare_ended();
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets
@@ -436,10 +442,9 @@ impl Host {
     /// Records in `snapshot`, taken of cell `id`, its node's limits and
     /// policies (format version 11, spec `snapshots`, tree state).
     pub(super) fn record_tree(&self, snapshot: &mut Snapshot, id: u32) {
-        let Some(n) = self.tree.get().get(id) else {
-            return;
-        };
-        snapshot.set_tree(&n.spec());
+        if let Some(spec) = self.tree.get().spec(id) {
+            snapshot.set_tree(&spec);
+        }
     }
 
     /// Records in `snapshot`, of suspended cell `id`, its node and quotas
@@ -460,6 +465,9 @@ impl Host {
             sockets: own.sockets,
             ..snapshot.state().quota
         });
+        if let Some(s) = self.suspended.iter().find(|s| s.id == id) {
+            snapshot.set_cpu_used(s.cpu_ns);
+        }
     }
 
     /// Places a cell restored from `snapshot`, not yet run: under the
@@ -505,7 +513,8 @@ impl Host {
             })
         {
             (cell.pid, cell.domain) = n;
-            if self.suspended.last().is_some_and(|s| s.resized) {
+            if let Some(s) = self.suspended.last().filter(|s| s.resized) {
+                cell.cpu_ns = s.cpu_ns; // less, if it was moved
                 let q = &mut cell.quota;
                 (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
             }
@@ -766,8 +775,6 @@ impl Host {
         }
         self.settling = true;
         while let Some((id, mut used)) = self.ends.pop() {
-            // A module child's reservation goes back to a module budget,
-            // not to what its parent may use itself.
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
             let now = super::budgets::clock();
@@ -808,8 +815,8 @@ impl Host {
                     !gone
                 });
             }
-            if used > 0 && parent != HOST && !module {
-                self.tree_mut(|t| t.spend(parent, used));
+            if used > 0 && parent != HOST {
+                self.tree_mut(|t| t.spend(parent, module, used));
             }
             for &(cell, why) in &ended.unfit {
                 let detail = alloc::format!("not kept at its parent's end: {why}");
@@ -1053,7 +1060,8 @@ impl Host {
             // The control kernel audits the refusal as a tree denial.
             return Err(TreeError::Invalid);
         }
-        let (saved, old, old_pid) = (n.spec(), n.parent(), n.pid());
+        let (old, old_pid) = (n.parent(), n.pid());
+        let saved = self.tree.get().spec(id).ok_or(TreeError::NotFound)?;
         // Only a cell just made is placed, never a promoted one, whose
         // weight its end here would give back to its lender.
         debug_assert_eq!(self.tree.get().lender(id), HOST);
@@ -1167,6 +1175,18 @@ impl Host {
         Ok(())
     }
 
+    /// The module policy of cell `id` as `ps` shows it: with the CPU time
+    /// left of its budget (design D5 of `spend-module-cpu-time`).
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn modules_shown(&self, id: u32) -> Option<Box<rhizo_control::cell::Modules>> {
+        let mut m = super::asks::wire_modules(self.tree().get(id)?.modules())?;
+        m.cpu_ns = self.tree().module_budget(id)?.cpu_ns;
+        Some(m)
+    }
+
     /// Gives cell `id` module policy `policy` (design D3; only the host
     /// does once the cell is made): see `rhizo_cap::Tree::set_modules`.
     /// Its own budget loses the policy's.
@@ -1255,9 +1275,18 @@ impl Host {
         // (design D9 of `park-idle-cells`): the tree keeps its contents
         // until the move is made.
         let used = self.usage(to);
+        let counts = self.counts(id)?;
+        let usage = |c| match counts.binary_search_by_key(&c, |c| c.0) {
+            _ if c == to => used,
+            Ok(at) => Limits {
+                cpu_ns: counts[at].1,
+                ..Limits::ZERO
+            },
+            Err(_) => Limits::ZERO,
+        };
         let now = super::budgets::clock();
         let plan = |h: &mut Self| {
-            h.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain))
+            h.tree_room(|t| t.plan_reparent(id, to, by, &usage, now, &mut fresh_domain))
         };
         // A cell's move to a root is refused as its children are.
         let planned = match asked {
@@ -1327,6 +1356,13 @@ impl Host {
         })?;
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));
+        if !sub.is_empty() {
+            // Before the quotas, which fall by as much: a cell that runs
+            // meanwhile is never over its own.
+            for &(cell, ns) in &counts {
+                self.count(cell, ns);
+            }
+        }
         self.reshare(ready);
         self.handles_moved(id);
         self.pause_if_stopped(id);
@@ -1345,6 +1381,42 @@ impl Host {
         memory::RESERVE.add(more);
         self.refresh_reserved();
         Ok(())
+    }
+
+    /// The cells of `id`'s subtree that used CPU time, in order, with how
+    /// much (design D7 of `spend-module-cpu-time`).
+    fn counts(&mut self, id: u32) -> Result<Vec<(u32, u64)>, TreeError> {
+        let mut counts = Vec::new();
+        for cell in self.tree.get().subtree(id)? {
+            let ns = self.count(cell, 0);
+            if ns != 0 {
+                counts.try_reserve(1).map_err(|_| TreeError::NoMemory)?;
+                counts.push((cell, ns));
+            }
+        }
+        counts.sort_unstable();
+        Ok(counts)
+    }
+
+    /// Takes `paid` off the CPU time counted for cell `id`, wherever its
+    /// count is until its end is applied to the tree, and returns the rest.
+    fn count(&mut self, id: u32, paid: u64) -> u64 {
+        let less = |ns: &mut u64| {
+            *ns = ns.saturating_sub(paid);
+            *ns
+        };
+        if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+            return less(&mut s.cpu_ns);
+        }
+        if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
+            return less(&mut cell.cpu_ns);
+        }
+        if let Some(ns) = self.with_live(id, |live| less(&mut live.cell.cpu_ns)) {
+            return ns;
+        }
+        self.gather(); // it may have ended on another CPU
+        let end = self.ends.iter_mut().find(|e| e.0 == id);
+        end.map_or(0, |e| less(&mut e.1))
     }
 
     /// The limits of `at` and its ancestors that a cell below them no
