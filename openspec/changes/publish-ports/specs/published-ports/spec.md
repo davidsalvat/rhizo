@@ -155,18 +155,6 @@ piece each way at a time. A cell whose wait ended SHALL count as ready at
 once, also when moving bytes ended it. While none is ready, bytes SHALL move
 without that limit, and what moved then SHALL hold nothing back later.
 
-The time moving a live cell's bytes takes SHALL count as CPU time of that
-cell, against its share, its CPU cap and its limit, and in what it is shown
-to use.
-
-#### Scenario: A capped cell that sends without end
-- **WHEN** a cell with a CPU cap sends without pause to a client that takes everything, and another cell computes
-- **THEN** the first sends less than its cap's time alone would let it, and the other has no less CPU time than if moving were free
-
-#### Scenario: A limit reached by moving
-- **WHEN** moving a cell's bytes takes what is left of its CPU time limit
-- **THEN** the cell ends as one out of CPU time with its next slice
-
 #### Scenario: A cell that sends without end
 - **WHEN** a cell sends on a connection without pause to a client that takes everything at once, and another cell computes
 - **THEN** after each pass that moved bytes the cells have the boot CPU for five times as long as it took before more move
@@ -190,6 +178,19 @@ to use.
 #### Scenario: No cell is ready
 - **WHEN** bytes moved, and every cell waits for something or has another CPU
 - **THEN** more bytes move at once, and a cell that becomes ready has its time from the next look on
+
+### Requirement: Cells pay for moving their bytes
+The time moving a live cell's bytes takes SHALL count as CPU time of that
+cell, against its share, its CPU cap and its limit, and in what it is shown
+to use.
+
+#### Scenario: A capped cell that sends without end
+- **WHEN** a cell with a CPU cap sends without pause to a client that takes everything, and another cell computes
+- **THEN** the first sends less than its cap's time alone would let it, and the other has no less CPU time than if moving were free
+
+#### Scenario: A limit reached by moving
+- **WHEN** moving a cell's bytes takes what is left of its CPU time limit
+- **THEN** the cell ends as one out of CPU time with its next slice
 
 ### Requirement: Requests go on while bytes wait
 Requests from the host SHALL be answered between slices of the cells while
