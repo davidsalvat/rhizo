@@ -1294,15 +1294,20 @@ pub(super) fn crowd() -> [u64; 6] {
     })
 }
 
-/// Probe only, never merged (task 1.0 of `tree-in-parts`): at [`TREE_N`]
-/// `idle` cells, each run into its sleep, the time of one parent's end
-/// with every child cascading, with every child promoted, and with one
-/// child promoted that has all of them below; a `kill_tree` of that child;
-/// and the suspend of a cell holding [`TREE_BIG_MIB`] written. Each child
-/// gets the memory an idle fork takes, measured first, and a page more.
+/// Probe only, never merged (task 1.0 of `tree-in-parts`): `idle` cells,
+/// each run into its sleep, [`MIDS`] children of one parent with
+/// [`LEAVES`] each below (65,024 cells in all, as no node has more than
+/// 1,024 children): one parent's end with every cell cascading, with the
+/// 64 children promoted, with 1,024 single-cell children promoted, and with
+/// one child promoted that has all of them below, then a `kill_tree` of
+/// that child; and the suspend of a cell holding [`TREE_BIG_MIB`]
+/// written. Each cell gets the memory an idle fork takes, measured first,
+/// and a page more.
 pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
     use rhizo_cap::{Actor, Limits, OnParentEnd, Spec};
-    const TREE_N: u32 = 65_000;
+    const MIDS: u32 = 64;
+    const LEAVES: u32 = 1_015;
+    const TREE_N: u32 = MIDS * (LEAVES + 1);
     const TREE_BIG_MIB: u64 = 900;
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
@@ -1333,10 +1338,10 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         "rhizo-probe-tree n={TREE_N} per_cell={per} limit={each} free={}",
         memory::free_bytes()
     );
-    let spec = |policy, memory, cells| Spec {
+    let spec = |policy, cells: u32| Spec {
         limits: Limits {
-            memory,
-            cpu_ns: u64::MAX,
+            memory: each * u64::from(cells + 1),
+            cpu_ns: 1 << 40,
             sockets: 0,
             cells,
         },
@@ -1348,89 +1353,107 @@ pub(super) fn tree_probe(out: &mut impl core::fmt::Write) {
         cpu_ns: u64::MAX,
         ..Quota::DEFAULT
     };
-    let all = each * u64::from(TREE_N) + (64 << 20);
-    let crowd = |host: &mut Host, out: &mut dyn core::fmt::Write, under: u32, policy| {
-        for i in 0..TREE_N {
-            let Some(id) = host.spawn_from_template(template, false, false) else {
-                let _ = writeln!(out, "rhizo-probe-tree fork refused at {i}");
+    let all = each * u64::from(TREE_N + 2) + (64 << 20);
+    let fork = |host: &mut Host, under: u32, s: Spec| -> Option<u32> {
+        let id = host.spawn_from_template(template, false, false)?;
+        host.adopt(id, under, s, Actor::Host).ok()?;
+        Some(id)
+    };
+    // `MIDS` children of `under` with `policy`, `LEAVES` below each.
+    let crowd = |host: &mut Host, under: u32, policy| -> bool {
+        for _ in 0..MIDS {
+            let Some(mid) = fork(host, under, spec(policy, LEAVES)) else {
                 return false;
             };
-            if let Err(e) = host.adopt(id, under, spec(policy, each, 0), Actor::Host) {
-                let _ = writeln!(out, "rhizo-probe-tree adopt refused at {i}: {e:?}");
-                return false;
+            for _ in 0..LEAVES {
+                if fork(host, mid, spec(OnParentEnd::Cascade, 0)).is_none() {
+                    return false;
+                }
             }
         }
         for _ in 0..TREE_N {
-            host.step(); // each child runs into its sleep
+            host.step(); // each cell runs into its sleep
         }
         true
     };
-    for (name, policy) in [
-        ("cascade", OnParentEnd::Cascade),
-        ("promote", OnParentEnd::Promote),
-    ] {
+    let clear = |host: &mut Host| {
+        let roots: Vec<u32> = host
+            .tree()
+            .iter()
+            .filter(|n| n.is_root())
+            .map(|n| n.id())
+            .filter(|&id| id != template)
+            .collect();
+        for id in roots {
+            let _ = host.kill_tree(id, Actor::Host);
+        }
+    };
+    let root = |host: &mut Host, out: &mut dyn core::fmt::Write| {
         let parent = host
             .spawn_from_template(template, false, false)
             .expect("parent");
-        if !host.set_limits(parent, quota(u64::MAX), TREE_N + 1)
-            && !host.set_limits(parent, quota(all), TREE_N + 1)
-        {
-            let _ = writeln!(out, "rhizo-probe-tree {name} limits refused");
-            continue;
+        if !host.set_limits(parent, quota(all), TREE_N + 2) {
+            let _ = writeln!(out, "rhizo-probe-tree limits of {all} refused");
+            return None;
         }
-        if !crowd(&mut host, out, parent, policy) {
-            host.kill_tree(parent, Actor::Host).expect("ended");
+        Some(parent)
+    };
+    for (name, policy) in [
+        ("cascade", OnParentEnd::Cascade),
+        ("promote_mids", OnParentEnd::Promote),
+    ] {
+        let Some(parent) = root(&mut host, out) else {
+            continue;
+        };
+        if !crowd(&mut host, parent, policy) {
+            let _ = writeln!(out, "rhizo-probe-tree {name} crowd refused");
+            clear(&mut host);
             continue;
         }
         let t0 = bench_clock();
         assert!(host.kill(parent));
         let t1 = bench_clock();
         let _ = writeln!(out, "rhizo-probe-tree {name}_end_ns={}", ns(t0, t1));
-        if policy == OnParentEnd::Promote {
-            let roots: Vec<u32> = host
-                .tree()
-                .iter()
-                .map(|n| n.id())
-                .filter(|&id| id != template)
-                .collect();
-            for id in roots {
-                host.kill(id);
-            }
+        clear(&mut host);
+    }
+    // 1,024 single-cell children promoted.
+    if let Some(parent) = root(&mut host, out) {
+        let made =
+            (0..1024).all(|_| fork(&mut host, parent, spec(OnParentEnd::Promote, 0)).is_some());
+        for _ in 0..1024 {
+            host.step();
         }
+        if made {
+            let t0 = bench_clock();
+            assert!(host.kill(parent));
+            let t1 = bench_clock();
+            let _ = writeln!(out, "rhizo-probe-tree promote_1024_end_ns={}", ns(t0, t1));
+        } else {
+            let _ = writeln!(out, "rhizo-probe-tree promote_1024 refused");
+        }
+        clear(&mut host);
     }
     // One child, promoted, with all of them below.
-    let parent = host
-        .spawn_from_template(template, false, false)
-        .expect("parent");
-    let child = host
-        .spawn_from_template(template, false, false)
-        .expect("child");
-    if (host.set_limits(parent, quota(u64::MAX), TREE_N + 2)
-        || host.set_limits(parent, quota(all + (64 << 20)), TREE_N + 2))
-        && host
-            .adopt(
-                child,
-                parent,
-                spec(OnParentEnd::Promote, all, TREE_N),
-                Actor::Host,
-            )
-            .is_ok()
-        && crowd(&mut host, out, child, OnParentEnd::Cascade)
-    {
-        let t0 = bench_clock();
-        assert!(host.kill(parent));
-        let t1 = bench_clock();
-        host.kill_tree(child, Actor::Host).expect("ended");
-        let t2 = bench_clock();
-        let _ = writeln!(
-            out,
-            "rhizo-probe-tree promote_one_end_ns={} kill_tree_ns={}",
-            ns(t0, t1),
-            ns(t1, t2)
-        );
-    } else {
-        let _ = writeln!(out, "rhizo-probe-tree promote_one refused");
-        let _ = host.kill_tree(parent, Actor::Host);
+    if let Some(parent) = root(&mut host, out) {
+        let child = fork(&mut host, parent, spec(OnParentEnd::Promote, TREE_N));
+        if let Some(child) = child
+            && crowd(&mut host, child, OnParentEnd::Cascade)
+        {
+            let t0 = bench_clock();
+            assert!(host.kill(parent));
+            let t1 = bench_clock();
+            host.kill_tree(child, Actor::Host).expect("ended");
+            let t2 = bench_clock();
+            let _ = writeln!(
+                out,
+                "rhizo-probe-tree promote_one_end_ns={} kill_tree_ns={}",
+                ns(t0, t1),
+                ns(t1, t2)
+            );
+        } else {
+            let _ = writeln!(out, "rhizo-probe-tree promote_one refused");
+        }
+        clear(&mut host);
     }
     // The largest cell.
     let mib = [
