@@ -161,6 +161,11 @@ pub struct Channels {
     /// cell's channels cost their number, not the table's (change
     /// `index-grants-per-cell`).
     by_owner: Vec<(u32, u32)>,
+    /// How many channels each cell made that ended since it last asked
+    /// ([`take_ended`](Self::take_ended)), sorted by cell. It has room for
+    /// the creator of every live channel, so that one ends without asking
+    /// for memory.
+    ended: Vec<(u32, u32)>,
     memory: Memory,
 }
 
@@ -176,6 +181,7 @@ impl Channels {
             slots: Vec::new(),
             free: NIL,
             by_owner: Vec::new(),
+            ended: Vec::new(),
             memory: Memory {
                 take: |_, _| true,
                 done: || (),
@@ -245,8 +251,9 @@ impl Channels {
             queues: Default::default(),
             open: [true; 2],
         };
+        reserve(&mut self.by_owner, 1)?;
+        reserve(&mut self.ended, self.by_owner.len() + 1)?;
         let ch = if self.free != NIL {
-            reserve(&mut self.by_owner, 1)?;
             let ch = self.free;
             let Slot::Free(next) = self.slots[ch as usize] else {
                 unreachable!("the free list holds free slots");
@@ -259,7 +266,6 @@ impl Channels {
             if self.slots.len() >= (NIL >> 1) as usize {
                 return Err(Error::NoMemory);
             }
-            reserve(&mut self.by_owner, 1)?;
             reserve(&mut self.slots, 1)?;
             self.slots.push(Slot::Used(channel));
             (self.slots.len() - 1) as u32
@@ -466,6 +472,37 @@ impl Channels {
                 c.asks |= new == HOST;
             }
         }
+        let n = self.take_ended(old);
+        self.add_ended(new, n);
+    }
+
+    /// `n` channels of cell `cell` ended. The host takes nothing back.
+    fn add_ended(&mut self, cell: u32, n: u32) {
+        if cell == HOST || n == 0 {
+            return;
+        }
+        match self.ended.binary_search_by_key(&cell, |e| e.0) {
+            Ok(at) => self.ended[at].1 += n,
+            Err(_) => put(&mut self.ended, (cell, n)),
+        }
+    }
+
+    /// How many channels cell `cell` made have ended since the last call.
+    pub fn take_ended(&mut self, cell: u32) -> u32 {
+        match self.ended.binary_search_by_key(&cell, |e| e.0) {
+            Ok(at) => self.ended.remove(at).1,
+            Err(_) => 0,
+        }
+    }
+
+    /// Whether channels cell `cell` made have ended since it last asked.
+    pub fn has_ended(&self, cell: u32) -> bool {
+        !under(&self.ended, cell).is_empty()
+    }
+
+    /// Whether no cell has channels that ended to ask about.
+    pub fn none_ended(&self) -> bool {
+        self.ended.is_empty()
     }
 
     /// Closes endpoint `end` (its last holder let it go): the messages
@@ -490,6 +527,7 @@ impl Channels {
         self.slots[(end >> 1) as usize] = Slot::Free(self.free);
         self.free = end >> 1;
         take(&mut self.by_owner, (owner, end >> 1));
+        self.add_ended(owner, 1);
         Some(owner)
     }
 }

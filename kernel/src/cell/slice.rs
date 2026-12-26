@@ -57,7 +57,7 @@ pub(super) fn syscall(
             }
             // Handles: what the call received, gave back or left for
             // another cell (design D9, D10 and D22 of `add-cell-hierarchy`).
-            if net.take_after() {
+            if net.take_after(live.cell.id) {
                 after_handles(&mut live.cell, &live.frames, state);
             }
         }

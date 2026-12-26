@@ -166,7 +166,6 @@ impl Host {
         let volumes = all_volumes();
         let views = self.with_handles(|net, _, grants| {
             grants.rekey(origin, id);
-            net.channels_mut().rekey(origin, id);
             net.rekey_cell(origin, id);
             let held: Vec<(u32, Rights, Label)> = grants
                 .held_by(id)
