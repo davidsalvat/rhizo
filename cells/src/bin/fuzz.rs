@@ -5,8 +5,9 @@
 //! end it by their default action, and signal returns, which load
 //! registers from wherever its stack points), put it to sleep, make
 //! descriptors it could then wait on for ever (pipes, event counters,
-//! `epoll` instances, sockets) or take away its own stack are tamed. Prints
-//! `fuzz ok`. Never run on Linux.
+//! `epoll` instances, sockets), take away its own stack or close its
+//! standard output (a `close_range` over it, which stops just below) are
+//! tamed. Prints `fuzz ok`. Never run on Linux.
 //!
 //! With the argument `handlers` (task 2.5 of `add-signals`), it first
 //! installs a handler for every signal it may catch, and then also makes
@@ -115,6 +116,9 @@ const SIGUSR1: usize = 10;
 
 /// Where the program keeps standard output for its last line.
 const OUT: usize = 1023;
+/// `close_range` on both architectures, and its flag that still closes.
+const CLOSE_RANGE: usize = 436;
+const UNSHARE: u32 = 2;
 const SCRATCH_LEN: usize = 64 << 10;
 const CALLS: usize = 20_000;
 
@@ -195,6 +199,12 @@ fn main() -> i32 {
         if call::MEMORY.contains(&number) && a[0] < 0x0000_8000_0000_0000 {
             a[0] = scratch;
             a[1] = a[1].min(SCRATCH_LEN);
+        }
+        // A range that would close standard output stops just below it.
+        let [first, last, flags] = [a[0] as u32, a[1] as u32, a[2] as u32];
+        let closes = flags & !UNSHARE == 0; // others mark, or are refused
+        if number == CLOSE_RANGE && closes && (first..=last).contains(&(OUT as u32)) {
+            a[1] = OUT - 1;
         }
         // A signal that no handler takes becomes one that a handler does.
         if let Some(&(_, at)) = send.filter(|_| handlers) {

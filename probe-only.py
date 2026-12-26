@@ -21,3 +21,4 @@ s=open(r+m).read(); i=s.index("fn in_both_table_modes"); j=s.index("\n}\n",i)
 f=s[i:j].replace("    if cfg!","    let mut t = now_ns(); let mut say = |k: &str| { let n = now_ns(); arch::console::BootConsole.write_bytes(alloc::format!(\"\\nCOUNTS {k} {} ms\\n\", (n - t) / 1_000_000).as_bytes()); t = n; };\n    if cfg!",1).replace("        f();\n","        f(); say(\"off\");\n",1)
 k=f.rindex("    f();"); f=f[:k]+"    f(); say(\"on\");"
 open(r+m,'w').write(s[:i]+f+s[j:])
+sub('/xtask/src/lib.rs','const KTEST_MEMORY_MIB: u32 = 192;','const KTEST_MEMORY_MIB: u32 = 640;')

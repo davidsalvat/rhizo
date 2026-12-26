@@ -124,6 +124,21 @@ Commands:
                              host's features within a fixed baseline, so
                              its snapshots resume on other machines);
                              kept by its copies and snapshots (protocol 6)
+      --publish [<address>:]<port>:<cell port>
+                             A port of this host for a port of the cell
+                             (8080:80), until the cell ends (protocol 15;
+                             the VM needs a vsock). The address is 127.0.0.2
+                             if not given: http://127.0.0.2:8080, not
+                             localhost, whose cookies the cell's pages would
+                             read. Any program and any web page of this
+                             machine can connect to it, and what the cell
+                             answers leaves it whatever its egress policy.
+                             For a browser on Windows with rhizo in WSL:
+                             127.0.0.1:8080:80
+      --publish-beyond-this-host
+                             Lets --publish take an address other machines
+                             reach (0.0.0.0:8080:80): nothing encrypts or
+                             authenticates what they send
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -164,7 +179,8 @@ Commands:
                              <base>, a diff that names <base> and is
                              tracked in turn)
   load <file> [--template] [--bind <label>=<id>[:<r,..>]]...
-       [--bind-accel <label>=<accelerator>]... [options]
+       [--bind-accel <label>=<accelerator>]...
+       [--publish [<address>:]<port>:<cell port>]... [options]
                              Load a saved file as a suspended cell, or as a
                              template, into this VM, placed as `run`'s;
                              --bind gives the cell handle it recorded as
@@ -180,7 +196,8 @@ Commands:
                              and --accel-kv as `run` does; protocol 6),
                              their KV imported, or their tokens prefilled
                              again on another model; a subtree's file
-                             loads whole as running cells, its root a root
+                             loads whole as running cells, its root a root;
+                             --publish as `run`'s, for one cell
   grant cell <id> --to <holder> --rights <r,..> --label <name>
                              Give running cell <holder> a handle on cell
                              <id> as /run/rhizo/cell/<name>; rights:
@@ -437,6 +454,8 @@ pub struct Run {
     pub builder: bool,
     /// Its CPU profile (protocol 6, design D6 of `add-cpu-profile`).
     pub cpu_profile: rhizo_control::CpuProfile,
+    /// Ports of the host for ports of it (change `publish-ports`).
+    pub publish: crate::publish::Publish,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,6 +516,7 @@ pub enum Command {
         /// Accelerator handles its model sessions take under their labels
         /// (`--bind-accel`, protocol 6).
         bind_accel: Vec<rhizo_control::AccelGrant>,
+        publish: crate::publish::Publish,
     },
     /// Grants running cell `to` `object` with `rights` under `label`.
     Grant {
@@ -901,11 +921,15 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             let (args, base) = valued(args, "--base")?;
             let (args, bind) = binds(&args)?;
             let (args, bind_accel) = accel_binds(&args)?;
+            let (args, publish) = published(&args)?;
             let (words, place, on) = split(&args, &["--template"], "load")?;
             if on[0] && !(bind.is_empty() && bind_accel.is_empty()) {
                 return Err(
                     "a template holds no handle: --bind and --bind-accel are for a cell".into(),
                 );
+            }
+            if on[0] && !publish.ports.is_empty() {
+                return Err("a template never runs: --publish is for a cell".into());
             }
             match words.as_slice() {
                 [file] => Command::Load {
@@ -915,11 +939,13 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     place,
                     bind,
                     bind_accel,
+                    publish,
                 },
                 _ => {
                     return Err(
                         "usage: rhizo load <file> [--template] [--bind <label>=<id>[:<r,..>]]... \
-                         [--bind-accel <label>=<accelerator>]... [options]"
+                         [--bind-accel <label>=<accelerator>]... \
+                         [--publish [<address>:]<port>:<cell port>]... [options]"
                             .into(),
                     );
                 }
@@ -1104,6 +1130,19 @@ fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
         });
     }
     Ok((rest, bind))
+}
+
+/// `args` without its `--publish` options, and those.
+fn published(args: &[String]) -> Result<(Vec<String>, crate::publish::Publish), String> {
+    let (mut rest, mut publish) = (Vec::new(), crate::publish::Publish::default());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if !publish.option(arg, &mut it)? {
+            rest.push(arg.clone());
+        }
+    }
+    publish.check()?;
+    Ok((rest, publish))
 }
 
 /// `args` without its `--bind-accel <label>=<accelerator>` options and
@@ -1707,6 +1746,9 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
     let mut budget = default_accel_budget();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        if run.publish.option(arg, &mut it)? {
+            continue;
+        }
         let mut value = |flag: &str| {
             it.next()
                 .cloned()
@@ -1779,6 +1821,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
     if run.template.is_empty() {
         return Err("usage: rhizo run <template> [options] [-- args...]".into());
     }
+    run.publish.check()?;
     run.accel = accel.map(|(name, rights)| RunAccel {
         name,
         rights,
@@ -1795,6 +1838,9 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
         }
         if run.turns == 0 {
             return Err("--turns must be at least 1".into());
+        }
+        if !run.publish.ports.is_empty() {
+            return Err("python-agent serves nothing: --publish is for other templates".into());
         }
     } else if run.model.is_some() || run.transcript {
         return Err("--model and --transcript are for python-agent".into());
@@ -2213,6 +2259,7 @@ mod tests {
                     place: Place::default(),
                     bind: Vec::new(),
                     bind_accel: Vec::new(),
+                    publish: Default::default(),
                 }
             );
         }
@@ -2225,8 +2272,29 @@ mod tests {
                 place: Place::default(),
                 bind: Vec::new(),
                 bind_accel: Vec::new(),
+                publish: Default::default(),
             }
         );
+        let Command::Load { publish, place, .. } =
+            command("load agent.rhz --publish 8080:80 --label web --publish 9090:90")
+        else {
+            panic!("not a load");
+        };
+        assert_eq!(publish.ports.len(), 2);
+        assert_eq!(place.label.as_deref(), Some("web"));
+        for words in [
+            "load agent.rhz --template --publish 8080:80",
+            "load agent.rhz --publish-beyond-this-host",
+            "run hello --publish-beyond-this-host",
+            "run python-agent --llm http://h:1 --model m --publish 8080:80",
+        ] {
+            assert!(parse_words(words).is_err(), "{words}");
+        }
+        let Command::Run(run) = command("run server --publish 8080:80 -- 80 --publish 1:1") else {
+            panic!("not a run");
+        };
+        assert_eq!(run.publish.ports.len(), 1);
+        assert_eq!(run.args, ["80", "--publish", "1:1"], "the cell's own");
         // Accelerator handles for its model sessions (protocol 6), each
         // reserving what the `--accel-*` options say.
         let Command::Load {

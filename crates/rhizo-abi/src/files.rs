@@ -599,6 +599,29 @@ pub(crate) fn close<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     }
 }
 
+/// Whether a `close_range` only marks its descriptors close-on-exec, or
+/// `None` if its arguments are not valid. With `CLOSE_RANGE_UNSHARE` the
+/// caller gets a table of descriptors of its own: the one it has if it is
+/// the cell's only thread (`alone`), and refused otherwise, as threads have
+/// one between them.
+pub(crate) fn close_range_flags(first: u32, last: u32, flags: u32, alone: bool) -> Option<bool> {
+    const UNSHARE: u32 = 2;
+    const CLOEXEC: u32 = 4;
+    let known = if alone { UNSHARE | CLOEXEC } else { CLOEXEC };
+    (first <= last && flags & !known == 0).then_some(flags & CLOEXEC != 0)
+}
+
+pub(crate) fn close_range<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    first: u32,
+    last: u32,
+) -> i64 {
+    let before = cx.held();
+    let closed = cx.copying(|cx| cx.fs.close_range(first, last));
+    cx.settle(0, before);
+    closed.map_or_else(err, |()| 0)
+}
+
 pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,

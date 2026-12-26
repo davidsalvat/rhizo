@@ -290,6 +290,24 @@ impl Meter {
         RESERVE.add(large as i64);
     }
 
+    /// Ends the meter of a cell whose memory went back through it: its whole
+    /// limit and module budget stay set aside. Returns those frames, for the
+    /// caller to give back in the step in which its parent gets its limit
+    /// back, so that nobody takes in between what is promised to the parent.
+    /// The meter counts nothing and has no limit left.
+    #[inline]
+    pub fn end(&self) -> u64 {
+        let aside = held(0, self.limit()) + self.budget.get();
+        // Outside a family it gave back what others shared with it too, and
+        // may count less than its heap.
+        match self.pot {
+            None if aside == 0 => {}
+            None => RESERVE.add(aside as i64 + self.give_up(0)),
+            Some(_) => RESERVE.add(aside as i64 + self.leave()),
+        }
+        aside
+    }
+
     /// Leaves the family with a count of zero and no limit left. What was
     /// still counted is mapped by others, or the frames would have come
     /// back. Returns the change of the [`RESERVE`] this makes.
@@ -1095,6 +1113,28 @@ mod tests {
         RESERVE.hold(7);
         assert_eq!(RESERVE.frames(), 7);
         RESERVE.release(7);
+        assert_eq!(RESERVE.frames(), 0);
+    }
+
+    /// What a cell gave back and what it never took both stay set aside at
+    /// its end, for its parent.
+    #[test]
+    fn a_meter_that_ends_keeps_its_limit_set_aside() {
+        let _serial = serial();
+        let used = Meter::new(1, 4);
+        let mut m = Metered::<_> {
+            frames: CountingFrames::new(64),
+            meter: &used,
+        };
+        let page = m.alloc().expect("within quota");
+        assert!(m.charge(1));
+        RESERVE.add(used.move_budget(5));
+        assert_eq!(RESERVE.frames(), 1 + 5);
+        m.free(page, PageSize::Small);
+        assert_eq!(used.end(), 4 + 5);
+        assert_eq!(RESERVE.frames(), 4 + 5, "none of it free meanwhile");
+        RESERVE.release(4 + 5);
+        assert_eq!(Meter::new(5, Quota::NONE.frames()).end(), 0);
         assert_eq!(RESERVE.frames(), 0);
     }
 

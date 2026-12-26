@@ -696,16 +696,18 @@ impl Tables {
     }
 
     /// Drops `fd` from every interest list (it was closed).
-    pub(crate) fn forget_interest(&mut self, fd: Fd) {
+    pub(crate) fn forget_interests(&mut self, gone: impl Fn(Fd) -> bool) {
         for i in 0..self.objects.len() {
             let listed = matches!(
                 self.objects[i].as_deref(),
-                Some(Object::Epoll(list)) if list.iter().any(|e| e.fd == fd)
+                Some(Object::Epoll(list)) if list.iter().any(|e| gone(e.fd))
             );
             if listed && let Object::Epoll(list) = self.object_mut(i as u32) {
-                list.retain(|e| e.fd != fd);
+                let before = list.len();
+                list.retain(|e| !gone(e.fd));
+                let forgot = before - list.len();
                 trim(list);
-                self.interests -= 1; // a descriptor is listed once
+                self.interests -= forgot as u64;
             }
         }
     }

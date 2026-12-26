@@ -575,10 +575,12 @@ pub fn show_modules(m: &Modules, delegated: bool) -> String {
 /// under it, its module policy if it holds one on a row of its own below
 /// it, then the cells outside the tree (ended, or loaded and not yet
 /// resumed). `state` describes a cell's state.
+/// `ports` is what the row of a cell ends with.
 pub fn tree_rows(
     cells: &[CellInfo],
     leave_free: bool,
     state: impl Fn(&CellInfo) -> String,
+    ports: impl Fn(u32) -> String,
 ) -> Vec<String> {
     let known: HashMap<u32, &CellInfo> = cells.iter().map(|c| (c.id, c)).collect();
     let mut children: HashMap<u32, Vec<&CellInfo>> = HashMap::new();
@@ -610,7 +612,7 @@ pub fn tree_rows(
         let t = c.tree.as_ref().expect("in the tree");
         let id = format!("{}{}", "  ".repeat(depth), c.id);
         rows.push(format!(
-            "{id:<10} {:<22} {:<10} {:<10} {:<24} {}",
+            "{id:<10} {:<22} {:<10} {:<10} {:<24} {}{}",
             state(c),
             crate::shown(&c.image),
             crate::shown(&t.label),
@@ -618,7 +620,8 @@ pub fn tree_rows(
             match leave_free && t.limits.memory == u64::MAX {
                 true => default_memory(&t.limits),
                 false => show_limits(&t.limits),
-            }
+            },
+            ports(c.id)
         ));
         if let Some(m) = &t.modules {
             rows.push(format!(
@@ -633,10 +636,11 @@ pub fn tree_rows(
     }
     for c in cells.iter().filter(|c| c.tree.is_none()) {
         rows.push(format!(
-            "{:<10} {:<22} {}",
+            "{:<10} {:<22} {}{}",
             c.id,
             state(c),
-            crate::shown(&c.image)
+            crate::shown(&c.image),
+            ports(c.id)
         ));
     }
     rows
@@ -881,7 +885,7 @@ mod tests {
                 tree: None,
             },
         ];
-        let rows = tree_rows(&cells, false, |_| "running".into());
+        let rows = tree_rows(&cells, false, |_| "running".into(), |_| String::new());
         let ids: Vec<&str> = rows[1..]
             .iter()
             .map(|r| r.split("  ").next().unwrap())
@@ -907,7 +911,7 @@ mod tests {
         );
         assert_eq!(ids.len(), 5);
         // Under the rule for cells without a memory limit, theirs is shown.
-        let ruled = tree_rows(&cells, true, |_| "running".into());
+        let ruled = tree_rows(&cells, true, |_| "running".into(), |_| String::new());
         assert!(
             ruled[4].ends_with(" mem up to 75% of free (default)"),
             "{ruled:?}"
@@ -934,7 +938,7 @@ mod tests {
             }),
         };
         let cells = [cell(1, 0), cell(2, 3), cell(3, 2), cell(5, 99)];
-        let rows = tree_rows(&cells, false, |_| "running".into());
+        let rows = tree_rows(&cells, false, |_| "running".into(), |_| String::new());
         let first = |r: &String| r.split_whitespace().next().map(String::from);
         let ids: Vec<_> = rows[1..].iter().filter_map(first).collect();
         assert_eq!(ids, ["1", "5", "2", "3"], "{rows:?}");
@@ -957,7 +961,7 @@ mod tests {
                 modules: None,
             }),
         };
-        let rows = tree_rows(&[cell], false, |_| "running".into());
+        let rows = tree_rows(&[cell], false, |_| "running".into(), |_| String::new());
         assert!(
             rows[1].contains(r"a\u{d}\u{a}7 \u{1b}[8m\u{202e}"),
             "{rows:?}"
@@ -1010,7 +1014,7 @@ mod tests {
             cell(2, 1, "coder", true, Some(Box::new(coder))),
             cell(3, 2, "py", true, None),
         ];
-        let rows = tree_rows(&cells, false, |_| "running".into());
+        let rows = tree_rows(&cells, false, |_| "running".into(), |_| String::new());
         assert_eq!(
             rows[2],
             "  modules coder, requests (ask); 4 children, mem 32M, 4 sockets, approver parent",
