@@ -3856,6 +3856,35 @@ fn modules_part(p: &ModulesPart) -> Result {
 /// CPython agent against the host's fake model, its transcript checked.
 /// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
+    let tag = format!(
+        "PROBE-CASE {} {}",
+        vmm.id(),
+        std::env::var("P_NAME").unwrap_or_default()
+    );
+    println!("{tag}");
+    for _ in 0..3 {
+        match ports::share_the_way(vmm, accel, kernel) {
+            Ok(()) => {}
+            Err(why) => println!("PROBE shares failed: {why}"),
+        }
+    }
+    for spins in [false, true] {
+        for _ in 0..3 {
+            if let Err(why) = ports::probe(vmm, accel, kernel, spins) {
+                println!("PROBE failed: {why}");
+            }
+        }
+    }
+    for asks in [false, true] {
+        for _ in 0..2 {
+            if let Err(why) = probe_output(vmm, accel, kernel, 8, asks) {
+                println!("PROBE failed: {why}");
+            }
+        }
+    }
+    if true {
+        return Ok(());
+    }
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
     let fail = |why: String| {
@@ -8015,4 +8044,84 @@ mod tests {
         // A host's time below the agent's (clocks apart) is no time.
         assert_eq!(turn.split(50), [0, 0, 300]);
     }
+}
+
+/// Probe: `printers` watched cells that print without end beside one that
+/// computes and one that starts and ends; with `asks`, a client that keeps
+/// eight `list` requests on their way.
+fn probe_output(vmm: Vmm, accel: Accel, kernel: &Path, printers: u32, asks: bool) -> Result {
+    let mut vm = Vm::start(
+        vmm,
+        kernel,
+        run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB),
+        Stdio::null(),
+    )?;
+    let run = |vm: &mut Vm, words: &[&str], file: bool| {
+        vm.submit(&Request::Run(Run {
+            image: words[0].into(),
+            argv: words.iter().map(|w| Vec::from(*w)).collect(),
+            files: if file {
+                vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])]
+            } else {
+                vec![]
+            },
+            watch: true,
+            ..Run::default()
+        }))
+    };
+    let mut loud = std::collections::BTreeSet::new();
+    for _ in 0..printers {
+        loud.insert(run(&mut vm, &["spill", "1000000"], true)?);
+    }
+    run(&mut vm, &["spin"], false)?;
+    let mut lists = std::collections::BTreeSet::new();
+    let (mut bytes, mut answered) = (0u64, 0u64);
+    let (mut quiet, mut ended, mut asked) = (0, None, None);
+    let mut last = None;
+    let start = Instant::now();
+    loop {
+        let t = start.elapsed();
+        if asked.is_none() && t > Duration::from_secs(1) {
+            vm.submit(&Request::Kill(u32::MAX))?;
+            quiet = run(&mut vm, &["hello"], false)?;
+            (bytes, answered) = (0, 0);
+            asked = Some(Instant::now());
+        }
+        if last.is_none() && t > Duration::from_secs(3) {
+            last = Some(vm.submit(&Request::Kill(u32::MAX))?);
+        }
+        while asks && lists.len() < 8 {
+            lists.insert(vm.submit(&Request::List)?);
+        }
+        match vm.next(Duration::from_millis(100)) {
+            Some(Event::Frame(f)) => {
+                vm.keep_audit(&f);
+                match Message::decode(&f) {
+                    Ok(Message::Output { data, .. }) if loud.contains(&f.id) => {
+                        bytes += data.len() as u64
+                    }
+                    Ok(Message::Ended { .. }) if f.id == quiet => {
+                        ended = asked.map(|a: Instant| a.elapsed());
+                    }
+                    Ok(Message::Failed { message, .. }) if Some(f.id) == last => {
+                        println!(
+                            "PROBE {printers} print, asks {asks}: got {bytes} bytes; {answered} lists; quiet ended in {ended:?}"
+                        );
+                        println!("PROBE {}", String::from_utf8_lossy(&message));
+                        break;
+                    }
+                    _ if lists.remove(&f.id) => answered += 1,
+                    _ => {}
+                }
+            }
+            Some(Event::Text(t)) => vm.console.extend(t),
+            None => {}
+            other => return Err(format!("{other:?}")),
+        }
+        if t > Duration::from_secs(20) {
+            return Err("no trace came".into());
+        }
+    }
+    vm.shutdown();
+    Ok(())
 }

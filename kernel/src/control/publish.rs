@@ -36,7 +36,16 @@ impl Watched {
 /// Most bytes of cells' connections that wait in the queue to the host. All
 /// that waits there goes ahead of a connection's next bytes, and one whose
 /// client read all it had gets a window of 256 KiB per round trip.
-const PORTS_QUEUED: usize = 512 << 10;
+const PORTS_QUEUED: usize = match option_env!("P_PORTS") {
+    None => usize::MAX >> 1,
+    Some(n) => {
+        if n.len() == 6 {
+            512 << 10
+        } else {
+            256 << 10
+        }
+    }
+};
 /// Least room there for more of them.
 const PORTS_MIN: usize = 64 << 10;
 

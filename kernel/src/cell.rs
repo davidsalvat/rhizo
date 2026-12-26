@@ -121,6 +121,7 @@ pub use pages::*;
 pub use pause::*;
 pub use publish::*;
 use sched::*;
+pub use sched::{TRACE, trace};
 #[cfg(feature = "control")]
 pub use services::Captured;
 #[cfg(feature = "ktest")]

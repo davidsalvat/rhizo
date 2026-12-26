@@ -398,3 +398,52 @@ pub(super) fn share_the_way(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     vm.shutdown();
     Ok(())
 }
+
+/// Probe: one connection sent on without pause, alone or beside a cell that
+/// computes: its throughput, `list`, the cell's longest wait and the trace.
+pub(super) fn probe(vmm: Vmm, accel: Accel, kernel: &Path, spins: bool) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
+    let mut link = Link::new(&mut vm);
+    let loud = link.server("flood")?;
+    link.flooded(loud)?;
+    let watch = match spins {
+        true => link.start(&["spin", "gap", "2000"])?.1,
+        false => 0,
+    };
+    let kill = link.vm.submit(&Request::Kill(u32::MAX))?;
+    link.reply(kill, "a trace")?;
+    let (t0, from) = (Instant::now(), link.got(loud));
+    let mut lists = Vec::new();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        lists.push(link.list()?);
+        let over = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < over {
+            link.step(over)?;
+        }
+    }
+    let (took, got) = (t0.elapsed(), link.got(loud) - from);
+    let kill = link.vm.submit(&Request::Kill(u32::MAX))?;
+    let trace = match link.reply(kill, "a trace")? {
+        Message::Failed { message, .. } => message,
+        other => return Err(format!("{other:?}")),
+    };
+    let mut gap = String::from("none");
+    if spins {
+        link.until("the end of a cell that computes", |l| {
+            l.ended.contains(&watch)
+        })?;
+        gap = String::from_utf8_lossy(&link.output[&watch]).into_owned();
+    }
+    lists.sort();
+    println!(
+        "PROBE port spins {spins}: {:.1} MB/s; list median {:?} longest {:?}; the cell's longest wait {} us",
+        got as f64 / 1e6 / took.as_secs_f64(),
+        lists[lists.len() / 2],
+        lists[lists.len() - 1],
+        gap.trim(),
+    );
+    println!("PROBE {}", String::from_utf8_lossy(&trace));
+    vm.shutdown();
+    Ok(())
+}

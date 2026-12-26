@@ -13,7 +13,10 @@ impl Host {
         let mut since = now_ns();
         self.run(|h| {
             pace.ran(now_ns() - since);
-            let stops = stop(h, pace.is_due() || !h.wants_cpu());
+            let stops = stop(
+                h,
+                option_env!("P_PACE").is_none() || pace.is_due() || !h.wants_cpu(),
+            );
             since = now_ns();
             stops
         });

@@ -149,10 +149,31 @@ pub(super) fn running_on(s: &Shared, id: u32) -> u32 {
         .fold(0, |mask, cpu| mask | 1 << cpu)
 }
 
+/// Probe: what happened when, while there is room.
+pub static TRACE: Global<Vec<(u64, u32, u64)>> = Global::new(Vec::new());
+
+pub fn trace(what: u32, n: u64) {
+    TRACE.with(|t| {
+        if t.len() < t.capacity() {
+            t.push((now_ns(), what, n));
+        }
+    });
+}
+
+pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
+    let r = take_really(shared, cpu, oldest);
+    match &r {
+        Take::Run(live, _) => trace(0, live.cell.id.into()),
+        Take::Wait(_) => trace(1, 0),
+        _ => {}
+    }
+    r
+}
+
 /// Takes the next cell for `cpu`: the first of its queue or one stolen
 /// (`oldest`: the one that has waited longest anywhere, for a single CPU
 /// stepping through every cell).
-pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
+fn take_really(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
     let _p = cost::scope(Part::Sched);
     let _timed = prof::Timed::new(Count::SchedCycles);
     shared.with(|s| {

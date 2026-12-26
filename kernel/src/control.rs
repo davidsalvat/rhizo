@@ -295,6 +295,9 @@ pub fn serve() {
     loop {
         server.read();
         let busy = !server.items.is_empty();
+        if busy {
+            cell::trace(4, server.items.len() as u64);
+        }
         for item in core::mem::take(&mut server.items) {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.
@@ -306,8 +309,10 @@ pub fn serve() {
         }
         server.reap();
         server.expire();
-        if server.pace.is_due() || !server.host.wants_cpu() {
+        if option_env!("P_PACE").is_none() || server.pace.is_due() || !server.host.wants_cpu() {
+            cell::trace(2, crate::vsock::queued().unwrap_or(0) as u64 >> 10);
             server.flush();
+            cell::trace(3, 0);
         }
         // A record that waits still needs its cell's row.
         if server.audit() {
@@ -461,6 +466,18 @@ impl Server {
     fn execute(&mut self, id: u32, request: Request) -> Outcome {
         if matches!(request, Request::Scoped { .. }) {
             return self.apply(id, request);
+        }
+        if request == Request::Kill(u32::MAX) {
+            let trace = cell::TRACE.with(core::mem::take);
+            let mut last = trace.first().map_or(0, |t| t.0);
+            let mut out = String::from("trace");
+            for (at, what, n) in trace {
+                let us = (at - last) / 1000;
+                last = at;
+                out += &format!(" {us}{}{n}", ["r", "w", "f", "s", "q"][what as usize]);
+            }
+            cell::TRACE.with(|t| t.reserve_exact(6000));
+            return Err((Error::Failed, out));
         }
         let (name, target) = about(&request);
         let admin = administered(&request);
@@ -1878,7 +1895,11 @@ impl Server {
     /// little room or time for all, cells take turns.
     fn flush(&mut self) {
         let start = now_ns();
-        self.pass(start + PASS_NS);
+        self.pass(if option_env!("P_PACE").is_some() {
+            start + PASS_NS
+        } else {
+            u64::MAX
+        });
         self.pace.moved(now_ns() - start);
     }
 
