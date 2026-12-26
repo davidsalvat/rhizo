@@ -1211,6 +1211,7 @@ fn a_cell_without_a_memory_limit_cannot_multiply() {
 fn spawns() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
+    host.wait_unwatched();
     let mut files = rhizo_fs::Fs::new();
     files
         .put_file(b"/hello", crate::cell::test_image("hello"))
@@ -1247,11 +1248,18 @@ fn spawns() {
     host.grant_kernel(denied, kernel::CHANNEL)
         .expect("kernel endpoint");
     let twin = host.fork(denied, 1).expect("a host copy")[0];
+    // Until each copy ran the template from its start, however late the
+    // machine runs the CPU woken for it.
     host.run(|h| {
+        let nodes: alloc::vec::Vec<u32> = h.tree().iter().map(|n| n.id()).collect();
+        let mut copies = nodes
+            .into_iter()
+            .filter(|id| ![asker, template].contains(id));
         h.output(asker).is_some_and(|o| o.ends_with(b"gone 13\n"))
             && h.tree().children(asker).count() == 1
             && h.finished(denied).is_some()
             && h.finished(twin).is_some()
+            && copies.all(|id| h.output(id) == Some(b"idle\n"))
     });
     for cell in [denied, twin] {
         assert_eq!(
@@ -1311,7 +1319,6 @@ fn spawns() {
                 .into()
         )
     );
-    // Each copy ran the template from its start.
     for cell in [copy, promoted] {
         assert_eq!(ended(&host, cell), (Ending::Killed, "idle\n".into()));
     }

@@ -29,3 +29,13 @@
   architectures where the broker answers two sessions the other way round,
   and where a session closes with its request in flight and the broker is
   owed nothing after.
+- [x] 1.7 No turn asks for more than an answer carries (D6). Verify: the
+  in-kernel test of "More than an answer carries" and the host test of
+  "One domain asks for more than a frame carries", which fail without the
+  change.
+- [x] 1.8 The transcripts of hosted sessions are bounded: `accel.mem` counts
+  them, a byte for a byte, with `EDQUOT` past it, and all of them together
+  and each domain's have bounds of their own, with `EIO` past them (D7).
+  Verify: host tests that reach each bound, through turns and through
+  forks, where the session refused goes on as it was and another domain's
+  is answered; the help of `--accel-mem` says what it counts.

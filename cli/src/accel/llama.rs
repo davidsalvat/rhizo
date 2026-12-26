@@ -15,7 +15,7 @@ use super::{Answer, Call, Engine, Owner, Turn, http, locked};
 use rhizo_accel::Fingerprint;
 use rhizo_accel::frame::{Failure, Params, Request};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -58,15 +58,32 @@ fn shared(slot: &Slot, context: &[u32]) -> usize {
 }
 
 /// The slot for a request of `owner` with `context`: its own that keeps
-/// at least half of what it holds, the one that shares most, or the one
-/// unused for longest.
-fn pick(slots: &[Slot], owner: Owner, context: &[u32]) -> usize {
+/// at least half of what it holds, the one that shares most. If it has
+/// none, the one unused for longest of those nobody in `live` holds; or of
+/// its own, if it holds its share of them all; or of who holds more than
+/// that.
+fn pick(slots: &[Slot], live: &HashSet<Owner>, owner: Owner, context: &[u32]) -> usize {
     let shared = |s: &Slot| shared(s, context);
     let own = |s: &Slot| s.owner == Some(owner) && 2 * shared(s) >= s.tokens.len();
     let all = || slots.iter().enumerate();
     let kept = all().filter(|(_, s)| own(s)).max_by_key(|(_, s)| shared(s));
-    let oldest = || all().min_by_key(|(_, s)| s.used);
-    kept.or_else(oldest).map_or(0, |(i, _)| i)
+    if let Some((i, _)) = kept {
+        return i;
+    }
+    let mut holds = HashMap::from([(owner, 0)]);
+    for o in slots.iter().filter_map(|s| s.owner) {
+        *holds.entry(o).or_default() += 1;
+    }
+    holds.retain(|o, _| live.contains(o));
+    let share = (slots.len() / holds.len().max(1)).max(1);
+    let own = holds.get(&owner).is_some_and(|&n| n >= share);
+    let rank = |s: &Slot| match s.owner.and_then(|o| Some((o, *holds.get(&o)?))) {
+        None => 0,
+        Some((o, n)) if (own && o == owner) || (!own && n > share) => 1,
+        Some(_) => 2,
+    };
+    let given = all().min_by_key(|(_, s)| (rank(s), s.used));
+    given.map_or(0, |(i, _)| i)
 }
 
 impl Llama {
@@ -96,8 +113,15 @@ impl Llama {
 }
 
 impl Server {
-    /// Its answer to a turn of `owner`, whose whole context is `context`.
-    fn turn(&mut self, owner: Owner, mut context: Vec<u32>, params: Params) -> Answer {
+    /// Its answer to a turn of `owner`, whose whole context is `context`,
+    /// while those in `live` have sessions.
+    fn turn(
+        &mut self,
+        live: &HashSet<Owner>,
+        owner: Owner,
+        mut context: Vec<u32>,
+        params: Params,
+    ) -> Answer {
         let until = http::in_time();
         if !self.checked {
             let slots = check(&self.address, until).map_err(|e| {
@@ -106,7 +130,7 @@ impl Server {
             })?;
             self.slots = vec![Slot::default(); slots];
         }
-        let i = pick(&self.slots, owner, &context);
+        let i = pick(&self.slots, live, owner, &context);
         let used = self.slots.iter().map(|s| s.used).max().unwrap_or(0) + 1;
         let held = std::mem::take(&mut self.slots[i]);
         let keeps = match held.owner == Some(owner) {
@@ -261,9 +285,10 @@ impl Engine for Llama {
         if context.is_empty() {
             return Err(Failure::Refused);
         }
+        let live: HashSet<Owner> = self.sessions.values().map(|s| s.0).collect();
         let server = Arc::clone(&self.server);
         Ok(Turn::Call(Box::new(move || {
-            locked(&server).turn(owner, context, params)
+            locked(&server).turn(&live, owner, context, params)
         })))
     }
 
@@ -515,6 +540,82 @@ pub(super) mod tests {
         assert!(asked.iter().all(|a| a.1));
         assert_ne!(asked[0].0, asked[1].0, "a slot each");
         assert!(asked.chunks(2).all(|c| c == &asked[..2]));
+    }
+
+    /// `n` contexts with nothing in common, from the `first` on.
+    fn prompts(first: u32, n: u32) -> Vec<[u32; 20]> {
+        (first..first + n).map(|t| [t; 20]).collect()
+    }
+
+    /// Spec `accelerators`, "More contexts than slots": the other domain
+    /// computes only what is new, and once a third one comes each keeps one.
+    #[test]
+    fn accel_llama_a_domain_takes_its_share_of_the_slots() {
+        let server = Server::start(4);
+        let mut llama = server.engine();
+        let many = prompts(10, 6);
+        for p in &many {
+            assert_eq!(turn(&mut llama, A, p), Ok(20));
+        }
+        let own = prompts(50, 2);
+        assert_eq!(turn(&mut llama, B, &own[0]), Ok(20));
+        assert_eq!(turn(&mut llama, B, &own[1]), Ok(20));
+        for _ in 0..3 {
+            for p in &many {
+                turn(&mut llama, A, p).unwrap();
+            }
+            for p in &own {
+                assert_eq!(turn(&mut llama, B, p), Ok(1));
+            }
+        }
+        // Of four slots, the share of three domains is one.
+        let c = Owner { domain: 3, ..A };
+        for (owner, prompt) in [(c, [70; 20]), (B, own[1]), (A, many[0])] {
+            turn(&mut llama, owner, &prompt).unwrap();
+        }
+        for p in &many {
+            turn(&mut llama, A, p).unwrap();
+        }
+        assert_eq!(turn(&mut llama, c, &[70; 20]), Ok(1));
+        assert_eq!(turn(&mut llama, B, &own[1]), Ok(1));
+    }
+
+    /// Spec `accelerators`, "One more domain": the slot unused for longest
+    /// is of a domain with no other, and stays with it.
+    #[test]
+    fn accel_llama_a_new_domain_takes_from_who_has_most() {
+        let server = Server::start(4);
+        let mut llama = server.engine();
+        turn(&mut llama, B, &PROMPT).unwrap();
+        for p in prompts(10, 3) {
+            turn(&mut llama, A, &p).unwrap();
+        }
+        let c = Owner { domain: 3, ..A };
+        assert_eq!(turn(&mut llama, c, &PROMPT), Ok(20));
+        assert_eq!(turn(&mut llama, B, &PROMPT), Ok(1));
+    }
+
+    /// Spec `accelerators`, "Alone on the server": every slot is its own,
+    /// with the slots of domains whose sessions ended.
+    #[test]
+    fn accel_llama_a_domain_alone_uses_every_slot() {
+        let server = Server::start(4);
+        let mut llama = server.engine();
+        let gone: Vec<u32> = [B, Owner { domain: 3, ..A }]
+            .map(|o| llama.open(o).unwrap())
+            .into();
+        for (s, p) in gone.iter().zip(prompts(50, 2)) {
+            generate(&mut llama, *s, &p).unwrap();
+        }
+        for s in gone {
+            llama.close(s).unwrap();
+        }
+        let four = prompts(10, 4);
+        for computed in [20, 1, 1] {
+            for p in &four {
+                assert_eq!(turn(&mut llama, A, p), Ok(computed));
+            }
+        }
     }
 
     /// Spec `accelerators`, "A server that shares prompts".

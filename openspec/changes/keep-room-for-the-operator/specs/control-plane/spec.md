@@ -22,13 +22,13 @@ SHALL be read as part of another's frames.
 ## ADDED Requirements
 
 ### Requirement: Cells cannot fill the way to the host
-What cells cause SHALL never end the host's connection: past 2 MiB waiting for
-the host, the output of cells SHALL wait with each cell, at most 2 MiB of it,
+Over vsock, what cells cause SHALL never end the host's connection: past 2 MiB
+waiting for the host, the output of cells SHALL wait with each cell, at most 2 MiB of it,
 and past 2.5 MiB audit records SHALL wait in their 64 KiB. Watched cells SHALL
 get equal parts of the room there is.
 
 #### Scenario: Cells print without pause
-- **WHEN** one or four watched cells print without pause for a second, with the host's server running, slowed down or stopped for 2 seconds
+- **WHEN** one or four watched cells print without pause for a second, over vsock, with the host's server running, slowed down or stopped for 2 seconds
 - **THEN** each client gets its cell's end, and `list` is answered on the same connection
 
 #### Scenario: A quiet cell beside loud ones

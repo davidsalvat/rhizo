@@ -615,7 +615,7 @@ fn spawn() -> i32 {
     line(b"promote", ask(k, PROMOTE, copy2.get(), &[]).0);
     line(b"gone", ask(k, REPARENT, back.get(), &[]).0);
     loop {
-        rhizo_cells::sleep_ns(1_000_000_000);
+        rhizo_cells::sleep_ns(3_600_000_000_000);
     }
 }
 

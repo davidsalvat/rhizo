@@ -52,6 +52,39 @@ in all; a request past a bound SHALL fail at once and end no session.
 - **WHEN** one domain's waiting requests take all the memory a domain may have there, and it sends one more that has to wait
 - **THEN** that request fails, its session goes on, and a request of another domain may still wait
 
+### Requirement: An answer that can be delivered
+A turn that asks for more tokens than one answer carries SHALL fail with
+`EINVAL` in its place among the session's answers, and SHALL leave
+nothing. The broker SHALL refuse one whose answer no frame carries, and
+no other session SHALL notice.
+
+#### Scenario: More than an answer carries
+- **WHEN** a cell sends a turn, one that asks for more tokens than an answer carries, and a third
+- **THEN** it reads the first answer, then `EINVAL`, then the third answer, which is that of a session without the second
+
+#### Scenario: One domain asks for more than a frame carries
+- **WHEN** a turn whose answer no frame carries reaches the broker, and another domain sends a turn on the same connection
+- **THEN** the first fails, and the second is answered
+
+### Requirement: Hosted transcripts are bounded
+A session on a hosted model SHALL count its transcript in its handle's
+`accel.mem`, a byte for each byte; a request past it SHALL fail with
+`EDQUOT`. The host memory of the transcripts and of the calls made with
+them SHALL be bounded, for each domain and in all; a request past a bound
+SHALL fail at once with `EIO`. The session SHALL go on as it was.
+
+#### Scenario: A transcript past its handle's memory
+- **WHEN** a turn and the answer it asks for would take a hosted session's transcript past its handle's `accel.mem`
+- **THEN** it fails with `EDQUOT`, and a shorter one is taken
+
+#### Scenario: One domain's transcripts
+- **WHEN** the transcripts of one domain, copies made by forks among them, take all that a domain may hold, and it sends more
+- **THEN** that request fails with `EIO`, and another domain's is taken
+
+#### Scenario: All of them
+- **WHEN** the transcripts of several domains take all that the broker may hold, and one of them then closes a session
+- **THEN** a request refused before is taken
+
 ### Requirement: A failed turn leaves nothing
 A turn that fails SHALL leave the session's context as it was before the
 turn, in the broker, in the kernel and in a snapshot, whatever the

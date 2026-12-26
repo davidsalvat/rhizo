@@ -43,7 +43,7 @@ cell exists, SHALL count as its report.
 
 #### Scenario: Clearing hidden
 - **WHEN** a VM starts on a CPU that leaks its buffers and does not show that it can clear them
-- **THEN** `rhizo up` names the problem, says that the hypervisor does not show the clearing and what a cell could read, and names `--clear-buffers`
+- **THEN** `rhizo up` names the problem, says that the hypervisor does not show the clearing and what a cell could read, and names `--clear-buffers` and what it costs
 
 #### Scenario: A cell prints the report
 - **WHEN** a cell prints exactly the line the kernel's report has

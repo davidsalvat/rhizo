@@ -252,8 +252,13 @@ impl Engine for Api {
         hosted_model(&self.url, &self.model)
     }
 
+    /// A token is a byte of the transcript.
     fn kv_bytes(&self) -> u64 {
-        0
+        1
+    }
+
+    fn hosted(&self) -> bool {
+        true
     }
 
     fn open(&mut self, owner: Owner) -> Result<u32, Failure> {
@@ -393,7 +398,7 @@ mod tests {
     fn open_as(broker: &mut Broker<Api>, peer: Peer, domain: u32) -> u32 {
         let model = broker.engines[0].model();
         let budget = Budget {
-            mem: 0,
+            mem: 1 << 20,
             kv_host: 0,
             time: 0,
             sessions: 1,
