@@ -6,8 +6,8 @@
 //! same with 16 names given back first. With `make`, it
 //! prints `ready`, and once the host wakes it makes one directory and one
 //! file, and prints `made`. With `each` it makes 1500 directories, prints
-//! `ready`, makes one in each of them once woken, prints `changed`, and once
-//! woken again asks for more memory than there is and prints `full`. Never
+//! `ready`, makes one in each of them once woken twice, prints `changed`,
+//! and once woken again asks for more memory than there is and prints `full`. Never
 //! run on Linux.
 #![no_std]
 #![no_main]
@@ -65,6 +65,9 @@ fn main() -> i32 {
         };
         make(false);
         print(b"ready\n");
+        sleep_ns(3_600_000_000_000);
+        // Copied meanwhile: the page of the stack it writes is its own again
+        // before the host lets others take all memory.
         sleep_ns(3_600_000_000_000);
         make(true);
         print(b"changed\n");

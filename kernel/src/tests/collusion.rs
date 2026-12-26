@@ -274,6 +274,8 @@ fn a_limited_source_pays_for_what_its_copy_holds() {
     assert!(host.set_quota(source, reserved(16, 1)));
     host.run(|h| h.asleep(source));
     let copy = host.fork(source, 1).expect("fork namer")[0];
+    assert!(host.wake(source));
+    host.run(|h| h.asleep(source));
     let hog = spawn(&mut host, "hog", &[b"hold"]);
     until_said(&mut host, hog, b"exhausted\n");
     let counted = |h: &mut Host| h.counted_frames(source).expect("live") * FRAME_SIZE;

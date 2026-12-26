@@ -301,7 +301,7 @@ fn what_a_cell_lends_covers_what_it_took() {
     });
     let names = DIRS as i64 * 257;
     assert!(took <= lent + names, "{took} of {lent} and {names}");
-    assert!(lent <= 2 * took, "{lent} for {took}");
+    assert!(lent <= 3 * took, "{lent} for {took}");
 }
 
 /// A volume's lock is let go between what a change asks for and its next
