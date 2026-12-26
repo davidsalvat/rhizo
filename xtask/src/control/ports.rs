@@ -20,6 +20,8 @@ const WAIT: Duration = Duration::from_secs(30);
 /// The kernel is told of bytes taken once they are this many: a quarter of
 /// what it sends without being told.
 const TELL: u32 = 64 << 10;
+/// Most bytes sent and not read by the cell yet.
+const WINDOW: u32 = 256 << 10;
 /// Most connections of a cell.
 const PER_CELL: usize = 64;
 
@@ -30,6 +32,9 @@ struct Open {
     /// Bytes that came, and how many of them the kernel was told of.
     got: u32,
     told: u32,
+    /// Bytes sent, and how many of them the cell read.
+    sent: u32,
+    read: u32,
     /// What came, kept only for an echo; a flood's bytes are checked as
     /// they come.
     echo: Option<Vec<u8>>,
@@ -46,6 +51,8 @@ struct Link<'a> {
     /// Output by request, and the requests whose cell ended.
     output: BTreeMap<u32, Vec<u8>>,
     ended: BTreeSet<u32>,
+    /// Bytes a flood sends, from any place in its period of 251.
+    pattern: Vec<u8>,
 }
 
 impl<'a> Link<'a> {
@@ -57,6 +64,7 @@ impl<'a> Link<'a> {
             replies: BTreeMap::new(),
             output: BTreeMap::new(),
             ended: BTreeSet::new(),
+            pattern: (0..251 + MAX_PIECE).map(|i| (i % 251) as u8).collect(),
         }
     }
 
@@ -96,13 +104,19 @@ impl<'a> Link<'a> {
         if c.shut && (!piece.data.is_empty() || piece.end == End::Shut) {
             return Err(format!("connection {number}: {piece:?} after its end"));
         }
-        for (&b, i) in piece.data.iter().zip(c.got..) {
-            match &mut c.echo {
-                Some(echo) => echo.push(b),
-                None if u32::from(b) == i % 251 => {}
-                None => return Err(format!("connection {number}: byte {i} is {b}")),
+        match &mut c.echo {
+            Some(echo) => echo.extend(&piece.data),
+            // Whole pieces at once: the host is to be no slower than it must.
+            None if self.pattern[c.got as usize % 251..].starts_with(&piece.data) => {}
+            None => {
+                let mut bytes = piece.data.iter().zip(c.got..);
+                let wrong = bytes.find(|&(&b, i)| u32::from(b) != i % 251);
+                return Err(format!(
+                    "connection {number}: wrong (byte, place): {wrong:?}"
+                ));
             }
         }
+        c.read = piece.taken;
         c.got += piece.data.len() as u32;
         match piece.end {
             End::Open => {}
@@ -164,7 +178,11 @@ impl<'a> Link<'a> {
 
     /// Starts `server 80 mode` and returns it once it listens.
     fn server(&mut self, mode: &str) -> Result<u32> {
-        let (cell, id) = self.start(&["server", "80", mode])?;
+        let words: Vec<&str> = ["server", "80"]
+            .into_iter()
+            .chain(mode.split(' '))
+            .collect();
+        let (cell, id) = self.start(&words)?;
         self.until("the server's `listening`", |l| {
             l.output.get(&id).is_some_and(|o| o == b"listening\n")
         })?;
@@ -225,6 +243,30 @@ impl<'a> Link<'a> {
             Message::Done { .. } => Ok(t0.elapsed()),
             other => Err(format!("`list`: {other:?}")),
         }
+    }
+
+    /// Sends on each of `numbers` all its window lets, up to `each` bytes.
+    fn upload(&mut self, numbers: &[u32], each: u32) -> Result {
+        for &n in numbers {
+            let Some(c) = self.open.get_mut(&n) else {
+                return Err(format!("connection {n} was reset"));
+            };
+            let from = c.sent;
+            c.sent = each.min(c.read.saturating_add(WINDOW));
+            for at in (from..c.sent).step_by(MAX_PIECE) {
+                let len = MAX_PIECE.min((self.open[&n].sent - at) as usize);
+                self.send(n, 0, End::Open, vec![b'u'; len])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn kill(&mut self, cell: u32) -> Result {
+        let kill = self.vm.submit(&Request::Kill(cell))?;
+        self.reply(kill, "a reply to `kill`")?;
+        self.until("the resets of a killed cell's connections", |l| {
+            l.open.values().all(|c| c.cell != cell)
+        })
     }
 
     /// What goes to a server that sends it back comes back whole, then its
@@ -370,13 +412,71 @@ pub(super) fn longest_wait(vm: &mut Vm) -> Result<Option<f64>> {
     link.until("the end of a cell that computes", |l| {
         l.ended.contains(&watch)
     })?;
-    let kill = link.vm.submit(&Request::Kill(loud))?;
-    link.reply(kill, "a reply to `kill`")?;
+    link.kill(loud)?;
     let said = link.output.remove(&watch).unwrap_or_default();
     let said = String::from_utf8_lossy(&said);
     let us = said.trim().parse();
     us.map(Some)
         .map_err(|e| format!("`spin gap` said {said:?}: {e}"))
+}
+
+/// Connections timed for each figure of [`speeds`].
+const ROUND_TRIPS: usize = 50;
+const TRANSFERS: usize = 3;
+/// Bytes of a transfer.
+const TRANSFER: u32 = 64 << 20;
+
+/// The figures of a connection to a cell's port (design D9), as the host
+/// times its frames, without the server of `rhizo up`.
+pub(super) fn speeds(vm: &mut Vm) -> Result<[(&'static str, Vec<f64>); 3]> {
+    let mut link = Link::new(vm);
+    let l = &mut link;
+    let (mut rtt, mut down, mut up) = (Vec::new(), Vec::new(), Vec::new());
+    let echo = l.server("echo")?;
+    for _ in 0..ROUND_TRIPS {
+        let t0 = Instant::now();
+        let n = l.connected(echo, true)?;
+        l.send(n, 0, End::Open, vec![b'u'; 100])?;
+        l.until("an answer of 100 bytes", |l| l.open[&n].got == 100)?;
+        rtt.push(t0.elapsed().as_secs_f64() * 1e6);
+        l.send(n, 100, End::Shut, Vec::new())?;
+        l.until("the end of a connection", |l| l.open[&n].shut)?;
+        l.open.remove(&n);
+    }
+    l.kill(echo)?;
+    let speed = |t0: Instant| f64::from(TRANSFER >> 20) / t0.elapsed().as_secs_f64();
+    for _ in 0..TRANSFERS {
+        let cell = l.server(&format!("send {TRANSFER}"))?;
+        let t0 = Instant::now();
+        let n = l.connected(cell, false)?;
+        l.until("a cell's bytes", |l| l.open[&n].shut)?;
+        down.push(speed(t0));
+        let got = l.open.remove(&n).map(|c| c.got);
+        if got != Some(TRANSFER) {
+            return Err(format!("{got:?} of {TRANSFER} bytes came"));
+        }
+
+        let cell = l.server("take")?;
+        let t0 = Instant::now();
+        let n = l.connected(cell, false)?;
+        while l.open[&n].read < TRANSFER {
+            l.upload(&[n], TRANSFER)?;
+            let read = l.open[&n].read;
+            l.until("room for more bytes", |l| {
+                l.open.get(&n).is_none_or(|c| c.read > read)
+            })?;
+            if !l.open.contains_key(&n) {
+                return Err("an upload was reset".into());
+            }
+        }
+        up.push(speed(t0));
+        l.kill(cell)?;
+    }
+    Ok([
+        ("control.published_rtt_us", rtt),
+        ("control.published_down_mib_s", down),
+        ("control.published_up_mib_s", up),
+    ])
 }
 
 /// Spec `published-ports`, "Equal parts by cell", with what the kernel does

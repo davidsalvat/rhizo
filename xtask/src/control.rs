@@ -764,6 +764,7 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     }
     if !waits.is_empty() {
         samples.push(("control.loud_port_wait_us", waits));
+        samples.extend(ports::speeds(&mut vm)?);
     }
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
     if cpython {
@@ -793,6 +794,8 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
         .map(|(name, values)| {
             let unit = if name.ends_with("_ns_per_byte") {
                 "ns"
+            } else if name.ends_with("_mib_s") {
+                "MiB/s"
             } else {
                 "us"
             };
