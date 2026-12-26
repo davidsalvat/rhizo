@@ -560,13 +560,15 @@ fn probed(name: &[u8], theirs: Option<&[u8]>) -> String {
 /// cell of another domain that does the same to its own. It holds what it
 /// was made for, and data written over other data always fits.
 fn volume_colluders() {
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::user::set_kpti(crate::arch::user::turn() != 5);
     crate::cell::shout(format_args!("begins at {}", crate::cell::now_ns()));
     #[cfg(target_arch = "x86_64")]
     {
         let leaf = |l| core::arch::x86_64::__cpuid(l);
         let (one, eight, last) = (leaf(1), leaf(0x8000_0008), leaf(0x8000_0021));
         crate::cell::shout(format_args!(
-            "cpuid 1.eax={:#x} 1.ecx={:#x} 80000008.ebx={:#x} 80000021.eax={:#x} ecx={:#x} clears={} tags={} turn={}",
+            "cpuid 1.eax={:#x} 1.ecx={:#x} 80000008.ebx={:#x} 80000021.eax={:#x} ecx={:#x} clears={} tags={} turn={} kpti={}",
             one.eax,
             one.ecx,
             eight.ebx,
@@ -575,6 +577,7 @@ fn volume_colluders() {
             crate::arch::speculation::clears(),
             crate::arch::user::tags_on(),
             crate::arch::user::turn(),
+            crate::arch::user::kpti(),
         ));
     }
     let alone = probed(b"alone", None);
@@ -593,6 +596,8 @@ fn volume_colluders() {
         crate::cell::shout(format_args!("given {blocks} blocks"));
         probed(b"beside", Some(b"flood"));
     }
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::user::set_kpti(true); // as the build has it
 }
 
 /// Hostile (spec `isolation`, "fsync storm"): beside a cell whose 32 threads

@@ -300,17 +300,19 @@ pub fn init_tags() -> u16 {
 
 /// Which kind of boot this is, so that all run on one machine: 0 as it is,
 /// 1 without reports of free memory, 2 without tags, 3 with everything
-/// flushed at a cell's first entry on a CPU.
+/// flushed at a cell's first entry on a CPU, 4 with a cell's tag flushed at
+/// its every entry, 5 without KPTI.
 #[cfg(feature = "ktest")]
 pub fn turn() -> u64 {
     static TURN: AtomicU64 = AtomicU64::new(0);
-    if option_env!("RHIZO_TURNS").is_none() {
+    let Some(kinds) = option_env!("RHIZO_TURNS") else {
         return 0;
-    }
+    };
     // SAFETY: reading the time stamp counter has no side effects.
-    let now = unsafe { core::arch::x86_64::_rdtsc() } >> 4 & 3 | 4;
-    let _ = TURN.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
-    TURN.load(Ordering::Relaxed) & 3
+    let now = unsafe { core::arch::x86_64::_rdtsc() } >> 4;
+    let kind = kinds.as_bytes()[now as usize % kinds.len()] - b'0';
+    let _ = TURN.compare_exchange(0, kind as u64 | 8, Ordering::Relaxed, Ordering::Relaxed);
+    TURN.load(Ordering::Relaxed) & 7
 }
 
 /// Whether this boot tags translations.
@@ -433,6 +435,8 @@ fn load_cr3(value: u64) {
 /// before the cell's translations shrank on another CPU, can be used
 /// (design D6 of `add-scheduler`, D5 of `add-smp-scheduling`).
 pub fn enter_user(root: u64, tag: u16, flush: bool, regs: &mut Registers) -> Trap {
+    #[cfg(feature = "ktest")]
+    let flush = flush || turn() == 4;
     let cr3 = root | tag as u64;
     let cpu = index();
     // One test of what this CPU needs on the way (design D2 of `add-kpti`,

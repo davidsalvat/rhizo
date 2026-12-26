@@ -214,9 +214,28 @@ fn rounds(n: Option<usize>) {
     print(b"rounds ok\n");
 }
 
+/// The first bytes of an argument, read again each time.
+fn first_bytes(arg: &[u8]) -> usize {
+    core::hint::black_box(arg)
+        .iter()
+        .take(8)
+        .fold(0, |sum: usize, &b| sum << 8 | b as usize)
+}
+
 fn wait_for(path: &core::ffi::CStr) {
+    let mode = arg(1).map(first_bytes);
+    let mut turns = 0;
     while open(path, 0) < 0 {
         sleep_ns(100_000);
+        turns += 1;
+        let now = arg(1).map(first_bytes);
+        if now != mode {
+            field(b"CHANGED after", turns);
+            field(b"was", mode.unwrap_or(0));
+            field(b"now", now.unwrap_or(0));
+            print(b"\n");
+            break;
+        }
     }
 }
 

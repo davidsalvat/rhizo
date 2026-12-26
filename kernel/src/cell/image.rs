@@ -117,6 +117,20 @@ impl super::Host {
     /// What memory holds at `at` of cell `id`, past the CPU's translations;
     /// with `flush`, they are dropped before it runs again.
     pub fn look(&mut self, id: u32, at: &[u64], flush: bool) {
+        #[cfg(target_arch = "x86_64")]
+        shout(format_args!(
+            "look entered with {:x?}",
+            crate::arch::cpu::last_user_cr3()
+        ));
+        for other in id.saturating_sub(12)..id + 40 {
+            if let Some((root, tag, clean)) =
+                self.with_live(other, |l| (l.cell.root, l.tag, l.clean))
+            {
+                shout(format_args!(
+                    "look live {other}: root={root:#x} tag={tag} clean={clean:#x}"
+                ));
+            }
+        }
         let said = self.with_live(id, |live| {
             let pt = PageTable::<Format>::from_root(live.cell.root);
             let mut out = alloc::format!(

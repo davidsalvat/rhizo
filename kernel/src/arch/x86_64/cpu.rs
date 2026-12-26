@@ -240,6 +240,15 @@ impl PerCpu {
     }
 }
 
+/// The CR3 each of the first four CPUs last entered a cell with, with KPTI.
+#[cfg(feature = "ktest")]
+pub fn last_user_cr3() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i: usize| {
+        let cpu = &PERCPU.0[i % MAX_CPUS];
+        cpu.user_cr3.load(core::sync::atomic::Ordering::Relaxed)
+    })
+}
+
 /// The offsets the entry code clears buffers and counts it with.
 #[cfg(feature = "cells")]
 const _: () = assert!(core::mem::offset_of!(PerCpu, verw) == 72);
