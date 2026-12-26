@@ -108,7 +108,8 @@ no memory SHALL wait without keeping cells from running.
 ### Requirement: Equal parts by cell
 Bytes of published connections SHALL enter the queue to the host only under
 the limit for cells' output, in equal parts by cell however many connections
-it has, the connections of a cell taking turns.
+it has, the connections of a cell taking turns. At most 256 KiB of them
+SHALL wait in that queue.
 
 #### Scenario: Sixty-four loud connections
 - **WHEN** a cell sends without pause on 64 connections whose clients read, a second cell on one, and a third, watched, prints one line

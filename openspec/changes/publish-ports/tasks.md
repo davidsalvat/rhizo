@@ -12,6 +12,7 @@ the-server` (#686) is merged: both change `serve.rs`.
 - [ ] 1.4 Room by cell (D6). Verify in the `control` step: one cell with 64 connections that send without pause beside a watched cell that prints one line: `list` is answered and the line arrives, within the bounds the step has for #670
 - [ ] 1.5 `cell.loopback_rtt_insns` and `cell.syscall_insns` unchanged on both architectures. Verify with CI's counts before and after, in the pull request
 - [ ] 1.6 Moving bytes takes at most a sixth of the boot CPU while cells want it (D6). Verify with a host test of the rule for slices of any length, and in-kernel tests on both architectures: a cell that sends without end beside one that computes; bytes that wait only while a cell is ready. Before and after on KVM in the pull request
+- [ ] 1.7 At most 256 KiB of connections' bytes in the queue to the host (D6). Verify with a host test of the count, and the share of 1.4 in the `control` step on every VMM
 
 ## 2. The host
 

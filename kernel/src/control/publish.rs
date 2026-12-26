@@ -14,6 +14,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_control::{End, Message, Piece};
+use rhizo_virtio::vsock::Ahead;
 
 /// A cell the control loop looks for something to send of, while cells run.
 pub(super) enum Watched {
@@ -24,11 +25,27 @@ pub(super) enum Watched {
 }
 
 impl Watched {
-    pub(super) fn has_news(&self, host: &Host, inbound: &Inbound) -> bool {
+    pub(super) fn has_news(&self, host: &Host, inbound: &Inbound, ahead: &mut Ahead) -> bool {
         match *self {
             Self::Output(cell) => host.has_output(cell),
-            Self::Ports(cell) => inbound.is_ready(cell),
+            Self::Ports(cell) => inbound.is_ready(cell) && ports_room(ahead) > 0,
         }
+    }
+}
+
+/// Most bytes of cells' connections that wait in the queue to the host, and
+/// the least room there for more of them (design D6). All that waits goes
+/// ahead of a connection's next bytes, and one whose client read all it had
+/// gets a window of 256 KiB per round trip.
+const PORTS_QUEUED: usize = 256 << 10;
+const PORTS_MIN: usize = 64 << 10;
+
+/// Room in the queue to the host for bytes of cells' connections, of which
+/// `ahead` wait there; 0 while there is too little.
+pub(super) fn ports_room(ahead: &mut Ahead) -> usize {
+    match PORTS_QUEUED.saturating_sub(ahead.waiting(crate::vsock::left())) {
+        room if room < PORTS_MIN => 0,
+        room => room,
     }
 }
 
@@ -101,6 +118,7 @@ impl Server {
 /// many they take.
 pub(super) fn send_part(
     inbound: &mut Inbound,
+    ahead: &mut Ahead,
     host: &mut Host,
     cell: u32,
     part: usize,
@@ -110,8 +128,10 @@ pub(super) fn send_part(
     while left > FRAMES
         && let Some((number, piece)) = inbound.next(host, cell, left - FRAMES)
     {
-        left -= FRAMES + piece.data.len();
+        let n = FRAMES + piece.data.len();
+        left -= n;
         send(number, &Message::Bytes(piece));
+        ahead.add(n, crate::vsock::end());
         if now_ns() >= end {
             break;
         }

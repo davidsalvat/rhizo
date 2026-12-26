@@ -183,6 +183,24 @@ without pause gets the same part as a cell with one, and as the watcher of
 another cell's output. The scenario of #670 with that load is in the spec:
 `list` is answered, the quiet cell's line arrives, the audit records leave.
 
+**What lies ahead of a connection.** Equal parts are not equal shares while
+the queue is long. A cell with one connection has one window of 256 KiB, and
+gets the next only once its client was told of the last: everything queued
+goes first. With 2 MiB ahead, a round trip took 45 ms and more, and the cell
+got a ninth to a tenth of what one with 64 connections did. So of
+connections' bytes at most 256 KiB wait in the queue; output, replies and
+records keep the rest. Measured on KVM, five machines of four processors
+with Firecracker and Cloud Hypervisor, 30 runs of each:
+
+| Bound | 64 connections to 1 | `list` meanwhile |
+|---|---|---|
+| none (2 MiB) | 8.6 to 10.4 | 44 to 103 ms |
+| 512 KiB | 1.9 to 3.9 | 13 to 30 ms |
+| 256 KiB | 1.0 to 2.1 | 2 to 22 ms |
+
+One busy connection alone is as fast with each, within the runs' spread. 512
+KiB does not hold the third the spec asks for in every run.
+
 From the host, the kernel reads frames to their end while no cell runs on
 that CPU, a byte at a time. The 16 KiB limit of D4 bounds each stop, and the
 window bounds them together: a client gets to send more only when the cell
@@ -195,7 +213,8 @@ CPU's work and belongs to no cell's slice. Ports made it a loop: the host
 answers what it got with `bytes` frames, and a frame that waits ends the
 cells' run before its first slice. Measured on KVM before this rule: up to
 32 passes in a row and 607 ms without a cell. Output alone cannot do that,
-as the host sends nothing back for it: at most 17 ms on main.
+as the host sends nothing back for it: at most 21 ms beside eight cells that
+print without end, 7 ms with the rule.
 
 So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
 
@@ -206,7 +225,8 @@ So a pass is bounded, and so is what follows it (`rhizo_sched::Pace`):
   there, which is asked anew after each slice. While cells want the CPU,
   moving takes at most a sixth of it.
 - Requests are answered between slices, and the host's frames read, as
-  before: they free the queue. Only cells' bytes wait.
+  before: they free the queue. Only cells' bytes wait. (A host that keeps
+  requests on their way still keeps cells waiting, as before this change.)
 
 A slice is not cut short for this, so bytes may wait for one slice more than
 they have to. A cell with CPUs of its own (`--cpus`) is not concerned: the
