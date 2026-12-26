@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_module_runs_beside_a_greedy_neighbour),
     ktest_case!(limits_change_in_a_full_machine),
     ktest_case!(a_resumed_agent_goes_on_adding),
+    ktest_case!(a_suspension_gives_back_nothing_revoked),
     ktest_case!(no_request_is_lost_to_a_suspension),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
@@ -548,6 +549,56 @@ fn resumes() {
     assert!(host.kill(loaded) && host.drop_template(echo));
     host.run(|_| false);
     assert!(host.tree().is_empty());
+}
+
+/// Change `keep-kernel-endpoint`: what the host takes from an agent while
+/// it is suspended stays taken. Its endpoint revoked, it finds it closed
+/// and has the rights of the one given in its place, which a suspension
+/// keeps as they are; its policy changed, its next add meets the new one.
+fn a_suspension_gives_back_nothing_revoked() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let mut agent = spawn(&mut host, "asker", &[b"resumed"]);
+    let hello = crate::cell::test_image("hello");
+    assert!(host.write_file(agent, b"/hello", hello));
+    assert!(host.set_limits(agent, limit(48), 4), "limits");
+    let python = [entry(b"python", b"3", None)];
+    let policy = |entries| Policy::new(budget(16).budget(), Approver::Host, entries);
+    host.set_modules(agent, policy(&python).expect("a policy"))
+        .expect("set");
+    let end = host.grant_kernel(agent, kernel::ALL).expect("an endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
+        .expect("a module");
+    let adds = |host: &mut Host, id, said: &str| {
+        host.run(|h| {
+            h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"ready\n"))
+        });
+        let output = host.output(id).map(alloc::string::String::from_utf8_lossy);
+        assert_eq!(output.as_deref(), Some(said));
+        host.run(|h| h.asleep(id));
+    };
+    let resume = |host: &mut Host, snapshot| {
+        host.resume(snapshot, Resume::Eager, true, true)
+            .unwrap_or_else(|_| panic!("not resumed"))
+    };
+    adds(&mut host, agent, "lua 13\nadd 0\nspawn 0\nready\n");
+
+    let snapshot = host.suspend(agent).expect("suspended");
+    host.revoke(Actor::Host, end).expect("revoked");
+    agent = resume(&mut host, snapshot);
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("it has none");
+    assert!(host.wake(agent));
+    adds(&mut host, agent, "closed\nadd 0\nspawn 13\nready\n");
+
+    let snapshot = host.suspend(agent).expect("suspended");
+    host.set_modules(agent, policy(&[]).expect("a policy"))
+        .expect("set");
+    agent = resume(&mut host, snapshot);
+    assert!(host.wake(agent));
+    adds(&mut host, agent, "add 13\nspawn 13\nready\n");
 }
 
 /// Change `keep-kernel-endpoint`: an agent suspended and resumed at any
