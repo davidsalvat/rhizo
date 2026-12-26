@@ -667,12 +667,15 @@ impl Server {
         }
         match checked {
             Ok(None) => {
-                audit::record(
-                    Kind::Scoped,
-                    top,
-                    0,
-                    format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
-                );
+                // A load asked again at its end records only a refusal.
+                if self.arrived.is_none() {
+                    audit::record(
+                        Kind::Scoped,
+                        top,
+                        0,
+                        format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
+                    );
+                }
                 self.scope = Some(root);
                 let outcome = self.execute(id, request);
                 self.scope = None;
