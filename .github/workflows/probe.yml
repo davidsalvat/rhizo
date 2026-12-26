@@ -1,7 +1,7 @@
 name: Probe
 on:
   push:
-    branches: [probe-pace]
+    branches: [probe-pace-fixed]
 permissions:
   contents: read
 jobs:
@@ -19,21 +19,6 @@ jobs:
           qemu: qemu-system-x86
           sources: "true"
       - run: lscpu | grep -E 'Model name|^CPU\(s\)'
-      - if: always()
-        run: |
-          for vmm in firecracker cloud-hypervisor; do
-            P_NAME=before cargo xtask --arch x86_64 test --only control --vmm $vmm
-          done
-      - if: always()
-        run: |
-          for vmm in firecracker cloud-hypervisor; do
-            P_PACE=1 P_NAME=pace cargo xtask --arch x86_64 test --only control --vmm $vmm
-          done
-      - if: always()
-        run: |
-          for vmm in firecracker cloud-hypervisor; do
-            P_PACE=1 P_PORTS=512KiB P_NAME=pace+512 cargo xtask --arch x86_64 test --only control --vmm $vmm
-          done
       - if: always()
         run: |
           for vmm in firecracker cloud-hypervisor; do

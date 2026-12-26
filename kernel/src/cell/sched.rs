@@ -296,6 +296,7 @@ impl Host {
     /// other CPUs with threads left for more.
     pub fn wants_cpu(&self) -> bool {
         self.shared.with(|s| {
+            wake_woken(s, 0, now_ns);
             let gang = |g| may_join(&s.sched, 0, g);
             s.sched.is_wanted(0) || s.gangs.offering(now_ns()).any(gang)
         })
