@@ -57,6 +57,11 @@
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
 //!   sleeps until it is ended.
+//! - `inherits ALL MIB TIMES` (change `count-inherited-memory`): once it has
+//!   the file `/go`, takes ALL MiB, asks for a fork of itself with a limit of
+//!   MIB, printing `fork E`, and unmaps them, TIMES times or until refused;
+//!   then prints `done`. The fork takes memory until refused, prints `held`
+//!   and keeps it. Both sleep until they are ended.
 //! - `stale`: prints `template E` for a copy of the template its handle
 //!   `cell/tpl` controlled until it was revoked.
 //! - `modules` (task 1.2 of `add-cell-modules`): adds module `python` as
@@ -672,7 +677,9 @@ fn retry() -> i32 {
         rhizo_cells::sleep_ns(3_600_000_000_000);
         let mut p = Payload::new();
         p.u8(0);
-        child(&mut p, b"kid", 1, 0, false, false, false);
+        // As much as it holds, or the kernel refuses it before it makes one
+        // (`count-inherited-memory`, design D4).
+        child(&mut p, b"kid", 17, 0, false, false, false);
         line(b"spawn", ask(k, SPAWN, p.get(), &[]).0);
     }
 }
@@ -1000,6 +1007,59 @@ fn escape() -> i32 {
     let wider = fork(b"wide", true, false, false);
     line(b"wider child", ask(k, SPAWN, wider.get(), &[]).0);
     0
+}
+
+/// The `inherits` mode: forks of itself that inherit what it holds.
+fn inherits() -> i32 {
+    let n = |i| rhizo_cells::arg(i).map_or(0, rhizo_cells::number);
+    let (all, mib, times) = (n(2) << 20, n(3) as u64, n(4) as u8);
+    let take = |bytes: usize| {
+        let p = syscall(nr::MMAP, [0, bytes, 3, 0x22, usize::MAX, 0]);
+        for at in (0..bytes).step_by(4096).take_while(|_| p > 0) {
+            // SAFETY: inside the mapping just made.
+            unsafe { ((p as usize + at) as *mut u64).write_volatile(1) };
+        }
+        p
+    };
+    let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
+    while syscall(nr::OPENAT, go) < 0 {
+        rhizo_cells::sleep_ns(1_000_000);
+    }
+    let k = kernel_now();
+    for i in 0..times {
+        let p = take(all);
+        let mut asked = Payload::new();
+        asked
+            .u8(0)
+            .bytes(&[b'i', b'0' + i])
+            .u64(mib << 20)
+            .u64(u64::MAX)
+            .u32(0) // sockets
+            .u32(0) // descendants
+            .u8(0) // egress `none`
+            .u8(0) // ceiling: the egress policy
+            .u8(0) // cascade
+            .u8(0) // no kernel endpoint
+            .u32(0)
+            .u8(0);
+        send(k, SPAWN, asked.get(), &[]);
+        let (n, buf, ..) = reply_frame(k);
+        if n <= 0 {
+            while take(1 << 20) > 0 {}
+            print(b"held\n");
+            break;
+        }
+        let refused = errno_of(&buf);
+        line(b"fork", refused);
+        if refused != 0 {
+            break;
+        }
+        syscall(nr::MUNMAP, [p as usize, all, 0, 0, 0, 0]);
+    }
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
 }
 
 fn kinds() -> i32 {
@@ -1770,6 +1830,7 @@ fn main() -> i32 {
         Some(b"secret") => secret(rhizo_cells::arg(2).is_some()),
         Some(b"kinds") => kinds(),
         Some(b"copies") => copies(),
+        Some(b"inherits") => inherits(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
         Some(b"modules") => {
