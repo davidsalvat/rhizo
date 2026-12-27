@@ -1,0 +1,524 @@
+//! Forks and templates: many cells from one.
+
+use super::*;
+
+impl Host {
+    /// Puts `live`, which never runs again, among the templates. What a
+    /// child's memory limit leaves stays set aside, for its parent gets the
+    /// limit back once the template goes; a root's pages are the host's and
+    /// its limit nobody's (design D3 of `count-inherited-memory`).
+    pub(super) fn keep_template(&mut self, live: Live) {
+        let Live {
+            cell,
+            fs,
+            demand,
+            frames,
+            ..
+        } = live;
+        if frames.limit() < Quota::NONE.frames() && !self.is_root(cell.id) {
+            self.held_aside.push((cell.id, frames));
+        }
+        self.templates.push((cell, fs, demand.wx));
+    }
+
+    /// Forks live cell `id` into `n` children that share its memory
+    /// copy-on-write (spec `fork`); returns their identifiers. A child has
+    /// the cell's state, a new identifier and tag, and its own output.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn fork(&mut self, id: u32, n: usize) -> Option<Vec<u32>> {
+        let _p = cost::scope(Part::Spawn);
+        let Copies {
+            lives: mut children,
+            ends,
+            wake,
+            limited,
+            aside,
+        } = self.copies(id, n, true)?;
+        if !self.enter_copies(id, &mut children) {
+            // All or nothing: the children made so far never ran.
+            self.put_aside(0);
+            for child in &children {
+                Self::discard(child);
+            }
+            return None;
+        }
+        if limited && !self.copies_entered(id, &mut children) {
+            return None;
+        }
+        if any_handles() {
+            self.copy_handles(id, &ends, &mut children);
+        }
+        drop(aside);
+        let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
+        // Copies have their source's egress policy (design D7).
+        self.enter_networks(ids.iter().copied());
+        for child in children {
+            // Asleep as the cell was, unless a call of its ended meanwhile.
+            let wake = wake.filter(|_| !child.cell.threads.is_runnable());
+            self.requeue(child, wake);
+        }
+        Some(ids)
+    }
+
+    /// `n` copies of live cell `id`, sharing its memory copy-on-write, in
+    /// no tree and not yet run ([`Copies`]); the cell goes back to the
+    /// scheduler. All or none: `None` if the frames run short
+    /// or, for `siblings` (copies placed beside it), the kernel cannot
+    /// take them.
+    #[inline(always)]
+    pub(in crate::cell) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
+        let (mut parent, wake) = self.take_cell(id)?;
+        let memory = parent.cell.quota.memory;
+        let limited = memory != u64::MAX;
+        if limited {
+            if siblings && !self.admits_copies(id, n) {
+                self.requeue(parent, wake);
+                return None;
+            }
+            // The copies get their limits once they are in the tree: set
+            // aside by now (a root's), or out of its parent's (a cell's own
+            // copy: out of its own).
+            parent.cell.quota.memory = u64::MAX;
+        }
+        let pt = PageTable::<Format>::from_root(parent.cell.root);
+        // Pages still pending from a lazy resume come back first; short of
+        // frames, no copy is made and the cell keeps the rest pending.
+        if let Some(lazy) = parent.demand.lazy.as_mut()
+            && !lazy.finish(&pt, &parent.frames)
+        {
+            self.put_aside(0);
+            parent.cell.quota.memory = memory;
+            self.requeue(parent, wake);
+            return None;
+        }
+        parent.demand.lazy = None;
+        sync_fp(&mut parent, false);
+        let ends: Vec<u32> = match any_handles() {
+            true => parent.fs.sockets().collect(),
+            false => Vec::new(),
+        };
+        // Design D3 of `bound-file-copies`.
+        let handles = any_handles() && self.holds_handles(id);
+        let aside = hold_for_copies(&parent.fs, handles, n);
+        let mut children = Vec::with_capacity(n);
+        for _ in 0..n {
+            if aside.is_none() || !may_copy(&parent.cell) {
+                break;
+            }
+            let Some(mut child) = self.child_of(
+                parent.cell.clone(),
+                parent.fs.clone(),
+                parent.demand.wx.clone(),
+                (parent.output.is_some(), parent.echo),
+                (siblings && !limited, limited),
+            ) else {
+                break;
+            };
+            // Its calls that wait on descriptors, made again, end when the
+            // source's do (change `keep-fork-deadlines`).
+            if !parent.deadlines.is_empty() {
+                child.deadlines.clone_from(&parent.deadlines);
+            }
+            if parent.fs.locks_volumes() {
+                // A lock its threads wait for wakes the source only: each
+                // asks for itself.
+                child.cell.threads.wake_io();
+            }
+            children.push(child);
+        }
+        if siblings {
+            // The host's fork: a cell must not clear its count by asking
+            // for a copy of itself, even one that is refused.
+            parent.frames.set_copied(0);
+        }
+        parent.cell.quota.memory = memory;
+        // The parent lost write access to everything it shares: drop what its
+        // TLB still caches (on other CPUs, when it next runs there).
+        user::flush_user(parent.cell.root, parent.tag);
+        parent.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+        #[cfg(feature = "ktest")]
+        held_by(crate::arch::cpu::index(), parent.tag, parent.cell.id);
+        parent.shares = true;
+        self.requeue(parent, wake);
+        if children.len() < n {
+            self.put_aside(0);
+            for child in &children {
+                Self::discard(child);
+            }
+            return None;
+        }
+        Some(Copies {
+            lives: children,
+            ends,
+            wake,
+            limited,
+            aside: aside?,
+        })
+    }
+
+    /// A new live cell sharing `cell`'s memory copy-on-write, with its
+    /// files `fs` and its write-or-execute ranges `wx`. Only counts go up,
+    /// on tables `cell` holds, and only `cell`'s root changes: no
+    /// [`SHARING`], even while cells sharing those tables run (design D3 of
+    /// `host-ops-per-cell`). It stays in `cell`'s domain (design D13 of
+    /// `add-cell-hierarchy`), so sharing tells it nothing it does not hold.
+    /// It is a copy (design D22 of
+    /// `add-cell-hierarchy`): its generation is one more, and its wipe
+    /// ranges read as zero, the only work done for cells that have some;
+    /// without `wipe`, once the caller has its limit in the tree
+    /// ([`wipe_copy`]).
+    pub(in crate::cell) fn child_of(
+        &mut self,
+        mut cell: Cell,
+        fs: Fs,
+        wx: WxRanges,
+        (capture, echo): (bool, bool),
+        (wipe, limited): (bool, bool),
+    ) -> Option<Box<Live>> {
+        let id = new_id()?;
+        let pt = PageTable::<Format>::from_root(cell.root);
+        // A copy for a cell with a memory limit takes its root out of what is
+        // set aside: a queue that filled is no reason to refuse it.
+        let child = match limited {
+            false => pt.fork_lower_half(&mut DirectMap, &mut KernelFrames),
+            true => {
+                let root = Meter::new(0, 1);
+                pt.fork_lower_half(&mut DirectMap, &mut cell_frames(&root))
+            }
+        };
+        let child = child.ok()?;
+        // The child has the cell's quotas and none of its usage (design D3
+        // of `add-cell-quotas`): what it shares stays counted to the cell.
+        // Changed in place: a new one would copy the cell's record once more.
+        (cell.id, cell.root, cell.cpu_ns) = (id, child.root(), 0);
+        cell.generation += 1;
+        let fs = fork_cell_files(fs, &mut cell);
+        let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
+        if live.cell.signals.is_some() {
+            signals::copied(&mut live);
+        }
+        live.shares = true;
+        // One check for a cell without ranges, as most: `live` has none yet.
+        if !wx.is_empty() {
+            live.demand.wx = wx;
+            if wipe && !wipe_copy(&live) {
+                Self::discard(&live);
+                return None;
+            }
+        }
+        Some(live)
+    }
+
+    /// Freezes live cell `id` into a template: it never runs again, and
+    /// [`spawn_from_template`](Self::spawn_from_template) forks it.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests, benchmarks and the control kernel"
+        )
+    )]
+    pub fn freeze(&mut self, id: u32) -> bool {
+        let _p = cost::scope(Part::Spawn);
+        let Some((mut live, wake)) = self.take_cell(id) else {
+            return false;
+        };
+        let pt = PageTable::<Format>::from_root(live.cell.root);
+        let undone = undo_cut(&mut live);
+        let lazy = live.demand.lazy.as_mut();
+        if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
+            self.requeue(live, wake);
+            return false;
+        }
+        // A template never lets a lock go, and none wakes its copies. What
+        // they counted goes with its meter, below.
+        if live.fs.locks_volumes() {
+            live.fs.lose_locks(None);
+            live.cell.threads.wake_io();
+        }
+        sync_fp(&mut live, true);
+        user::release_user(live.cell.root, live.tag);
+        free_tag(live.tag);
+        self.keep_template(*live);
+        self.pause_deadline(id);
+        true
+    }
+
+    /// A snapshot of template `id` (design D3 of `snapshots-on-disk`): it
+    /// refers to the template's pages it shares, which stay the
+    /// template's. Its sockets are recorded, none parked. `None` when the
+    /// kernel heap could not hold it and its export.
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn template_snapshot(&mut self, id: u32) -> Option<Snapshot> {
+        let _p = cost::scope(Part::Spawn);
+        // Its cell handles, for a host binding their labels at a load;
+        // its endpoints read as reset in what it restores.
+        let handles = match any_handles() {
+            true => {
+                let fs = self.templates.iter().find(|(c, ..)| c.id == id)?.1.clone();
+                self.handles_of(id, &fs)
+            }
+            false => rhizo_snapshot::Handles::default(),
+        };
+        let (cell, fs, wx) = self.templates.iter_mut().find(|(c, ..)| c.id == id)?;
+        // What it is loaded into is a copy, as its forks are.
+        if let Some(s) = cell.signals.as_deref_mut() {
+            s.keep_for_copy();
+        }
+        let mut bytes = 0;
+        PageTable::<Format>::from_root(cell.root)
+            .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
+        // The snapshot and its export each hold its pages and its files.
+        if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
+            return None;
+        }
+        let (files, sockets) = export_sockets(fs, id);
+        let mut snapshot = sharing(true, || {
+            Snapshot::capture::<Format>(
+                user::MACHINE,
+                cell,
+                &[],
+                wx,
+                &files,
+                &sockets,
+                &handles,
+                now_ns(),
+                &mut DirectMap,
+                &mut KernelFrames,
+                release_frame,
+                false,
+            )
+        });
+        let profile = cell.cpu;
+        self.record_tree(&mut snapshot, id);
+        cpu::record(&mut snapshot, profile);
+        close_parked(&snapshot);
+        Some(snapshot)
+    }
+
+    /// Whether template `id` may be published, its copies then going into
+    /// other domains (design D22 of `add-cell-hierarchy`): not if the cell
+    /// it was made of reached the network card, unless the host attests
+    /// (`attested`) that it holds no secret. `None` if there is no such
+    /// template ([`publish`](Self::publish) asks it). A refusal, and a
+    /// publication on the host's word, are audited (design D18).
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+    )]
+    pub fn may_publish(&self, id: u32, attested: bool) -> Option<bool> {
+        let (cell, ..) = self.templates.iter().find(|(c, ..)| c.id == id)?;
+        if cell.exposed {
+            let domain = self.tree.get().root_of(id).unwrap_or(0);
+            if attested {
+                crate::audit::record(
+                    crate::audit::Kind::Attested,
+                    id,
+                    domain,
+                    b"published on the host's word that it holds no secret: it reached the \
+                      network card",
+                );
+            } else {
+                crate::audit::caused(
+                    crate::audit::Kind::Publish,
+                    id,
+                    domain,
+                    b"it reached the network card: publishing it needs the host's attestation",
+                );
+            }
+        }
+        Some(attested || !cell.exposed)
+    }
+
+    /// Drops template `id`: its memory and sockets go back once no copy
+    /// shares them. Returns whether it existed.
+    pub fn drop_template(&mut self, id: u32) -> bool {
+        let Some((cpu_ns, aside)) = self.remove_template(id) else {
+            return false;
+        };
+        self.ends.push(End { id, cpu_ns, aside });
+        self.settle();
+        true
+    }
+
+    /// Drops template `id` without applying it to the tree; returns the CPU
+    /// time it used before it was one and the frames still set aside for it,
+    /// `None` if it did not exist.
+    pub(in crate::cell) fn remove_template(&mut self, id: u32) -> Option<(u64, u64)> {
+        let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
+        let (template, fs, _) = self.templates.swap_remove(index);
+        self.forget_modules(template.id);
+        let meter = self.take_aside(template.id);
+        self.end_template_memory(template.id, template.root, meter.as_ref());
+        release_sockets(&fs, template.id, true);
+        drop(fs); // what it has open on volumes, while they are attached
+        self.cell_left(template.id, Ending::Killed);
+        Some((template.cpu_ns, meter.map_or(0, |m| m.end())))
+    }
+
+    /// Starts a new cell from template `id`: a fork of the frozen cell, with
+    /// every deadline of its threads expired (spec `fork`, templates keep no
+    /// time).
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests, benchmarks and the control kernel"
+        )
+    )]
+    pub fn spawn_from_template(&mut self, id: u32, capture: bool, echo: bool) -> Option<u32> {
+        let _p = cost::scope(Part::Spawn);
+        let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
+        let (cell, fs, _) = &self.templates[index];
+        if !may_copy(cell) {
+            return None;
+        }
+        // One check for most copies. It names all that a copy may hold and
+        // memory is asked for: a memory limit, handles and sockets.
+        match cell.quota.memory == u64::MAX && !any_handles() && !fs.has_sockets() {
+            true => self.copy_template(id, index, false, (capture, echo)),
+            false => self.copy_held(id, index, (capture, echo)),
+        }
+    }
+
+    /// [`copy_template`](Self::copy_template) for the other copies, with
+    /// the memory for what the kernel changes in them held until it has
+    /// (design D3 of `bound-file-copies`).
+    #[inline(never)]
+    pub(super) fn copy_held(&mut self, id: u32, index: usize, out: (bool, bool)) -> Option<u32> {
+        let limited = self.templates[index].0.quota.memory != u64::MAX;
+        if limited && !self.admits_copies(id, 1) {
+            return None;
+        }
+        let handles = any_handles() && self.holds_handles(id);
+        let aside = hold_for_copies(&self.templates[index].1, handles, 1);
+        let copy = (aside.is_some())
+            .then(|| self.copy_template(id, index, true, out))
+            .flatten();
+        self.put_aside(0); // if no copy took it
+        copy
+    }
+
+    /// A new cell from template `id`, at `index`: not `held` for a plain
+    /// copy, which has no memory limit and in which the kernel changes
+    /// nothing. Inlined, so that plain copies carry nothing of the others.
+    #[inline(always)]
+    pub(super) fn copy_template(
+        &mut self,
+        id: u32,
+        index: usize,
+        held: bool,
+        out: (bool, bool),
+    ) -> Option<u32> {
+        let (cell, fs, wx) = &self.templates[index];
+        let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        let limited = held && cell.quota.memory != u64::MAX;
+        let handles = held && any_handles();
+        let ends: Vec<u32> = match handles {
+            true => fs.sockets().collect(),
+            false => Vec::new(),
+        };
+        if limited {
+            cell.quota.memory = u64::MAX; // until it is in the tree
+        }
+        let mut child = self.child_of(cell, fs, wx, out, (!limited, limited))?;
+        child.expire_timers();
+        let mut copies = [child];
+        if !self.enter_copies(id, &mut copies) {
+            Self::discard(&copies[0]);
+            return None;
+        }
+        if limited && !self.copies_entered(id, &mut copies) {
+            return None;
+        }
+        if handles {
+            self.copy_handles(id, &ends, &mut copies);
+        }
+        let [child] = copies;
+        let child_id = child.cell.id;
+        self.resume_deadline(child_id);
+        self.enter_networks(core::iter::once(child_id));
+        self.admit(|s| file(s, None, child));
+        Some(child_id)
+    }
+}
+
+/// Copies of a live cell, made by [`Host::copies`].
+pub(in crate::cell) struct Copies {
+    /// The copies, in no tree and not yet run.
+    #[allow(clippy::vec_box, reason = "the scheduler takes each one boxed")]
+    pub lives: Vec<Box<Live>>,
+    /// The sockets the cell's files hold.
+    pub ends: Vec<u32>,
+    /// When the cell next wakes, if it sleeps.
+    pub wake: Option<u64>,
+    /// Whether the cell has a memory limit.
+    pub limited: bool,
+    /// Memory for what the kernel changes in the copies before they run.
+    pub aside: Aside,
+}
+
+impl Host {
+    /// Makes `snapshot`, taken in another domain than the one `cell`,
+    /// restored from it, just entered, one of `cell`'s domain (design D21
+    /// of `add-cell-hierarchy`): it keeps referring only to public frames.
+    /// `false`, with `cell` taken out of the tree again, if memory cannot
+    /// hold the contents of the others.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell) -> bool {
+        // Frames it alone holds are no domain's but its own (design D6 of
+        // `incremental-suspend`): kept, not copied.
+        let mut public = self.public_frames();
+        let mut keep = |phys, size| !KernelFrames.is_shared(phys, size) || public(phys);
+        let copied: u64 = (0..snapshot.pages())
+            .map(|i| snapshot.page(i))
+            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys, p.size)))
+            .map(|p| p.size.bytes())
+            .sum();
+        // Set aside for it: by its limit, or as it was admitted just now.
+        let admitted = u64::try_from(self.admitted).unwrap_or(0);
+        let held = self.aside(snapshot.origin()) + self.aside(cell.id);
+        let aside = (held + admitted) * FRAME_SIZE;
+        if !cells_may_take(copied.saturating_sub(aside)) {
+            self.leave_restored(cell, snapshot.origin());
+            return false;
+        }
+        snapshot.move_to(cell.domain, &DirectMap, &mut keep);
+        true
+    }
+}
+
+/// Makes the wipe ranges of `live`, a copy that never ran, read as zero
+/// (design D22 of `add-cell-hierarchy`), within its memory limit; returns
+/// whether it could. Kept out of line: copies of cells without ranges never
+/// come here.
+#[cold]
+#[inline(never)]
+pub(in crate::cell) fn wipe_copy(live: &Live) -> bool {
+    if live.demand.wx.wiped().is_empty() {
+        return true;
+    }
+    let pt = PageTable::<Format>::from_root(live.cell.root);
+    let mut frames = cell_frames(&live.frames);
+    let ranges = live.demand.wx.wiped();
+    sharing(true, || {
+        space::wipe(&pt, &mut DirectMap, &mut NewSpace, &mut frames, ranges)
+    })
+    .is_ok()
+}
+
+/// Whether `cell` may be copied: its thread table, which a cell of
+/// thousands of threads makes megabytes long, fits. Otherwise the copy
+/// fails as it does for lack of frames, instead of an allocation the
+/// kernel heap cannot grow for ending the kernel.
+#[inline]
+pub(in crate::cell) fn may_copy(cell: &Cell) -> bool {
+    cell.threads.len() <= FEW_THREADS || room_for_threads(cell.threads.len())
+}

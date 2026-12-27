@@ -1,0 +1,180 @@
+//! What the tables of a cell hold, its limits, and the inodes and descriptors they hand out.
+
+use super::*;
+
+impl Tables {
+    /// Sets the cell's quotas on descriptors (`EMFILE` past it, capped at
+    /// [`FD_MAX`]) and sockets (`ENFILE` past it). Descriptors already open
+    /// stay open. Not encoded: the kernel sets them from the cell's quota.
+    pub fn set_limits(&mut self, files: usize, sockets: usize) {
+        self.fd_limit = files.min(FD_MAX);
+        self.socket_limit = sockets;
+    }
+
+    /// The limits [`set_limits`](Self::set_limits) set: descriptors and
+    /// sockets ([`FD_MAX`] and [`SOCKETS_DEFAULT`] until set).
+    pub fn limits(&self) -> (usize, usize) {
+        (self.fd_limit, self.socket_limit)
+    }
+
+    pub(super) fn inode(&self, ino: Ino) -> &Inode {
+        match self.inodes.get(ino as usize) {
+            Some(slot) => slot.as_deref(),
+            None => dev::inode(ino),
+        }
+        .expect("inode numbers in use are valid")
+    }
+
+    pub(super) fn inode_mut(&mut self, ino: Ino) -> &mut Inode {
+        Arc::make_mut(
+            self.inodes[ino as usize]
+                .as_mut()
+                .expect("inode numbers in use are valid"),
+        )
+    }
+
+    pub(super) fn alloc_inode(&mut self, inode: Inode) -> Result<Ino> {
+        let inode = Some(Arc::new(inode));
+        if let Some(disk) = self.disk_mut() {
+            let ino = disk.new_number().ok_or(Error::NoSpace)?;
+            if self.inodes.len() <= ino as usize {
+                self.inodes.push(None);
+            }
+            self.inodes[ino as usize] = inode;
+            return Ok(ino);
+        }
+        match self.inodes.iter().position(Option::is_none) {
+            Some(i) => {
+                self.inodes[i] = inode;
+                Ok(i as Ino)
+            }
+            None if self.inodes.len() >= INODES_MAX => Err(Error::NoSpace),
+            None => {
+                self.inodes.push(inode);
+                Ok((self.inodes.len() - 1) as Ino)
+            }
+        }
+    }
+
+    /// Frees `ino` if no name and no open description refers to it.
+    pub(super) fn maybe_free(&mut self, ino: Ino) {
+        if self.inode(ino).links == 0 && !self.is_open(ino) {
+            self.free_inode(ino);
+        }
+    }
+
+    /// Whether a description is open on inode `ino`, or it is the program's
+    /// file, held as if one were.
+    pub(super) fn is_open(&self, ino: Ino) -> bool {
+        self.program == Some(ino) || self.has_open(ino)
+    }
+
+    /// Whether a description is open on inode `ino`.
+    pub(super) fn has_open(&self, ino: Ino) -> bool {
+        match &self.opened {
+            Some(opened) => opened.on.get(ino as usize).is_some_and(|&n| n > 0),
+            None => (self.descs.iter().flatten()).any(|d| d.target == Target::Inode(ino)),
+        }
+    }
+
+    /// Frees inode `ino`, which nothing names or has open.
+    pub(super) fn free_inode(&mut self, ino: Ino) {
+        self.drop_blocks(ino);
+        if self.disk().is_some() {
+            self.free_stored(ino);
+        }
+        self.inodes[ino as usize] = None;
+    }
+
+    /// Counts the blocks of `ino`, whose record goes, as no longer held.
+    pub(super) fn drop_blocks(&mut self, ino: Ino) {
+        let record = self.record(ino);
+        if let Node::File(f) = &record.node {
+            let (held, holes) = f.held();
+            let kept = match Arc::strong_count(record) {
+                1 => (f.blocks.iter().flatten())
+                    .filter(|b| held_elsewhere(b))
+                    .count() as u64,
+                _ => held,
+            };
+            self.used -= held;
+            self.holes -= holes;
+            self.kept += kept;
+        }
+    }
+
+    /// Whether the record of inode `ino` stays once its name is gone: it is
+    /// open, or a volume's disk has it.
+    pub(super) fn stays(&self, ino: Ino) -> bool {
+        self.is_open(ino) || self.disk().is_some()
+    }
+
+    /// Inode `ino` lost its name; `stays` as [`stays`](Self::stays) said.
+    /// A record that goes is not changed first, which would copy one other
+    /// cells share.
+    pub(super) fn unnamed(&mut self, ino: Ino, stays: bool) {
+        if !stays {
+            return self.free_inode(ino);
+        }
+        let inode = self.inode_mut(ino);
+        inode.links -= 1;
+        if let Node::Dir { parent, .. } = &mut inode.node {
+            // A removed directory still open lists nothing; `..` is itself.
+            *parent = ino;
+        }
+        self.maybe_free(ino);
+    }
+
+    /// Kernel memory these tables hold for the cell, counted against its
+    /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
+    /// ones included, their files' block lists, its names, its `epoll`
+    /// interests, and its places in the directories it reads. A fork starts
+    /// with its parent's. The volumes of its live views it owns count too
+    /// (design D11), and views of others' files do not.
+    pub fn charged(&self) -> u64 {
+        let own = self.charged_apart();
+        match self.views {
+            None => own,
+            Some(_) => own + self.owned_volumes(Tables::charged) + self.volume_locks_charged(),
+        }
+    }
+
+    /// [`charged`](Self::charged) without its volumes', which takes no lock.
+    pub fn charged_apart(&self) -> u64 {
+        self.used * BLOCK as u64
+            + (self.used + self.holes) * SLOT_COST
+            + self.names
+            + self.interests * INTEREST_COST
+            + self.place_bytes
+            + self.locks_charged()
+    }
+
+    /// Descriptors open.
+    pub fn descriptor_count(&self) -> usize {
+        self.fds.iter().flatten().count()
+    }
+
+    /// Bytes of file data these tables dropped so far whose memory nobody
+    /// got back: other files, a fork's or a view's, held it (change
+    /// `finite-default-limits`), and its own volumes'. Only grows.
+    pub fn kept(&self) -> u64 {
+        let own = self.kept * BLOCK as u64;
+        match self.views {
+            None => own,
+            Some(_) => own + self.owned_volumes(Tables::kept),
+        }
+    }
+
+    /// Open socket descriptions: each holds a socket of the kernel, which
+    /// the kernel counts against the cell's memory.
+    pub fn socket_count(&self) -> u32 {
+        self.socket_descs
+    }
+
+    /// Pipes: each holds up to [`PIPE_CAP`] bytes of the kernel's memory,
+    /// which the kernel counts against the cell's memory (design D2 of
+    /// `meter-unmetered-memory`).
+    pub fn pipe_count(&self) -> u32 {
+        self.pipes
+    }
+}
