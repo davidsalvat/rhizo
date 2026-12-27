@@ -28,7 +28,8 @@ Commands:
                              made durable in a volume outlives the VM
                              (protocol 16)
       --store-size <size>    A new store's size (default 16G, which takes
-                             room only as volumes fill)
+                             room only as volumes fill); one that is there is
+                             made longer, never shorter
       --pin                  Each vCPU on a host core of its own, for
                              exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
@@ -243,13 +244,21 @@ Commands:
                              Give running cell <holder> volume <name> as
                              directory <path>; rights: read (default), write;
                              the label is the name unless given (protocol 16)
-  volume create <name> --size <size> [--files <n>] [--cache <size>]
+  volume create <name> --size <size> [--max-size <size>] [--files <n>]
+                [--cache <size>]
                              Make an empty volume in the VM's store: room for
                              <size> of file contents and <n> files and
                              directories (default 4096); --cache (default 8M)
-                             is memory of the VM it takes while a cell has it
-  volume ls                  List the volumes, and what `grants` calls those
-                             that cells hold
+                             is memory of the VM it takes while a cell has it;
+                             --max-size is the largest it can ever grow to
+                             (default: four times <size>, within a quarter of
+                             the store's largest hole; protocol 18)
+  volume grow <name> [--size <size>] [--files <n>]
+                             Let a volume hold more, up to its largest, while
+                             cells use it (protocol 18)
+  volume ls                  List the volumes: size, largest, what is used of
+                             those that cells hold, and what `grants` calls
+                             them
   volume rm <name>           Remove a volume no cell holds, with its files
   revoke <grant>             Revoke a grant and everything derived from it
   grants [<id>]              List the grants cell <id> holds or that are on
@@ -433,7 +442,8 @@ pub struct Up {
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
     pub accelerator: Option<String>,
-    /// The volumes' file (`--store`), and its size if it is made.
+    /// The volumes' file (`--store`), and the size to make it or to make it
+    /// longer to.
     pub store: Option<PathBuf>,
     pub store_size: Option<u64>,
 }

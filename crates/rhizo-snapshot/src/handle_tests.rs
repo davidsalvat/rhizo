@@ -99,7 +99,7 @@ pub(super) fn exported(handles: &Handles) -> Vec<u8> {
         0,
         &mut mem,
         &mut frames,
-        |_, _| unreachable!("nothing shared"),
+        |_, _, _| unreachable!("nothing shared"),
         false,
     );
     snap.export(&mem, crc32c)

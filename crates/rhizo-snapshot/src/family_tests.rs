@@ -1,0 +1,303 @@
+//! Families of forks whose members are suspended and resumed (design D6 of
+//! `count-inherited-memory`): the snapshots count what they refer to.
+
+use super::*;
+use proptest::prelude::*;
+use rhizo_cell::quota::{Metered, RESERVE};
+use rhizo_cell::space;
+use rhizo_cell::testing::CountingFrames;
+use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
+use rhizo_mm::paging::X86_64;
+use std::cell::RefCell;
+
+const RW: PageFlags = PageFlags::USER
+    .union(PageFlags::WRITABLE)
+    .union(PageFlags::NO_EXECUTE);
+
+thread_local! {
+    static RAM: RefCell<CountingFrames> = RefCell::new(CountingFrames::new(0));
+}
+
+/// The frames of the thread, which snapshots give theirs back to as well.
+struct Ram;
+
+impl Frames for Ram {
+    fn alloc(&mut self) -> Option<u64> {
+        RAM.with_borrow_mut(|r| r.alloc())
+    }
+    fn alloc_large(&mut self) -> Option<u64> {
+        RAM.with_borrow_mut(|r| r.alloc_large())
+    }
+    fn free(&mut self, phys: u64, size: PageSize) {
+        RAM.with_borrow_mut(|r| r.free(phys, size));
+    }
+    fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
+        RAM.with_borrow_mut(|r| r.release(phys, size, back));
+    }
+    fn share(&mut self, phys: u64, size: PageSize) {
+        RAM.with_borrow_mut(|r| r.share(phys, size));
+    }
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        RAM.with_borrow(|r| r.is_shared(phys, size))
+    }
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        RAM.with_borrow(|r| r.is_shared_run(phys, count))
+    }
+    fn split(&mut self, phys: u64) -> bool {
+        RAM.with_borrow_mut(|r| r.split(phys))
+    }
+}
+
+fn metered(meter: &Meter) -> Metered<'_, Ram> {
+    Metered { frames: Ram, meter }
+}
+
+fn release(phys: u64, size: PageSize, meter: Option<&Meter>) {
+    metered(meter.expect("a family's")).free(phys, size);
+}
+
+/// Three 4 KiB pages, two of them in one table, and a 2 MiB page.
+const PAGES: [(u64, u64); 4] = [
+    (0x40_0000, FRAME_SIZE),
+    (0x40_1000, FRAME_SIZE),
+    (0x80_0000_0000, FRAME_SIZE),
+    (0x4000_0000, LARGE),
+];
+
+struct Live {
+    pt: PageTable<X86_64>,
+    meter: Meter,
+    /// What it was restored from, and the pages still only there.
+    from: Option<(Snapshot, Vec<usize>)>,
+}
+
+/// A suspended cell's snapshot and the meter that keeps its limit.
+struct Waiting(Snapshot, Meter);
+
+#[derive(Debug, Clone)]
+enum Op {
+    Fork(u64),
+    Write(usize, u64),
+    Map(usize),
+    Unmap(usize),
+    Suspend,
+    Resume(bool),
+    /// Restores one page more, or drops the snapshot when none is left.
+    PageIn(usize),
+    /// A suspended cell is killed.
+    Drop,
+    /// Snapshots of suspended cells take copies of what others hold.
+    Move,
+    End,
+    NoLarge(bool),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        3 => (0..600u64).prop_map(Op::Fork),
+        6 => (0..4usize, 0..20u64).prop_map(|(p, i)| Op::Write(p, i)),
+        2 => (0..4usize).prop_map(Op::Map),
+        3 => (0..4usize).prop_map(Op::Unmap),
+        3 => Just(Op::Suspend),
+        3 => any::<bool>().prop_map(Op::Resume),
+        4 => any::<usize>().prop_map(Op::PageIn),
+        1 => Just(Op::Drop),
+        1 => Just(Op::Move),
+        1 => Just(Op::End),
+        1 => any::<bool>().prop_map(Op::NoLarge),
+    ]
+}
+
+#[derive(Default)]
+struct Machine {
+    mem: FakePhysicalMemory,
+    live: Vec<Live>,
+    waiting: Vec<Waiting>,
+}
+
+impl Machine {
+    fn root(limit: u64) -> Self {
+        RAM.set(CountingFrames::new(0x10_0000));
+        let mut m = Self::default();
+        let meter = Meter::family(limit);
+        let pt = PageTable::new(&mut m.mem, &mut || metered(&meter).alloc()).unwrap();
+        let from = None;
+        m.live.push(Live { pt, meter, from });
+        (0..PAGES.len()).for_each(|p| m.step(0, &Op::Map(p)));
+        m
+    }
+
+    fn page_in(&mut self, c: usize, at: usize) {
+        let Live { pt, meter, from } = &mut self.live[c];
+        let Some((snapshot, pending)) = from else {
+            return;
+        };
+        if !pending.is_empty() {
+            let i = pending.swap_remove(at % pending.len());
+            let mem = &mut self.mem;
+            let done = meter.restoring(|| snapshot.restore_page(i, pt, mem, &mut metered(meter)));
+            done.expect("its limit held them");
+        }
+        if pending.is_empty() {
+            *from = None;
+        }
+    }
+
+    fn finish(&mut self, c: usize) {
+        while self.live[c].from.is_some() {
+            self.page_in(c, 0);
+        }
+    }
+
+    fn end(&mut self, c: usize) {
+        let Live { pt, meter, .. } = self.live.swap_remove(c);
+        space::destroy(pt, &mut self.mem, &mut metered(&meter));
+    }
+
+    fn step(&mut self, c: usize, op: &Op) {
+        let tlb = &mut RecordingTlb::default();
+        let c = c % self.live.len().max(1);
+        match *op {
+            Op::NoLarge(none) => RAM.with_borrow_mut(|r| r.no_large = none),
+            Op::Drop => drop(self.waiting.pop()),
+            Op::Move => {
+                if let Some(Waiting(snapshot, _)) = self.waiting.last_mut() {
+                    let alone = &mut |phys, size| !Ram.is_shared(phys, size);
+                    snapshot.move_to(9, &self.mem, alone);
+                }
+            }
+            Op::Resume(whole) => {
+                let Some(Waiting(mut snapshot, aside)) = self.waiting.pop() else {
+                    return;
+                };
+                let pt = PageTable::new(&mut self.mem, &mut || Ram.alloc()).unwrap();
+                let mut meter = Meter::new(1, aside.limit());
+                drop(aside);
+                snapshot.give_back();
+                meter.join(snapshot.meter().unwrap());
+                let pending = (0..snapshot.pages()).collect();
+                let from = Some((snapshot, pending));
+                self.live.push(Live { pt, meter, from });
+                let c = self.live.len() - 1;
+                self.live[c].meter.expect(1000);
+                if whole {
+                    self.finish(c);
+                }
+            }
+            _ if self.live.is_empty() => {}
+            Op::PageIn(at) => self.page_in(c, at),
+            Op::End => self.end(c),
+            Op::Fork(room) if self.live.len() + self.waiting.len() < 5 => {
+                self.finish(c);
+                let source = &self.live[c];
+                let (meter, more) = source.meter.fork().unwrap();
+                RESERVE.add(more + meter.move_limit(source.meter.used() + room));
+                let frames = &mut metered(&meter);
+                let pt = source.pt.fork_lower_half(&mut self.mem, frames).unwrap();
+                let from = None;
+                self.live.push(Live { pt, meter, from });
+            }
+            Op::Suspend => {
+                self.finish(c);
+                let Live { pt, mut meter, .. } = self.live.swap_remove(c);
+                let frames = &mut metered(&meter);
+                pt.unshare_tables(&mut self.mem, frames).expect("the pot's");
+                let cell = Cell::new(5, pt.root(), 0x40_0010, 0x7fff_0000, 0x61_0000);
+                let mut snapshot = Snapshot::capture::<X86_64>(
+                    Machine_::X86_64,
+                    &cell,
+                    &[],
+                    &WxRanges::default(),
+                    &Fs::new(),
+                    &[],
+                    &Handles::default(),
+                    0,
+                    &mut self.mem,
+                    &mut Ram,
+                    release,
+                    true,
+                );
+                let pages = snapshot.counts(|_| false);
+                let (counts, mapped) = meter.suspend(pages).unwrap();
+                snapshot.count_by(counts);
+                space::destroy(pt, &mut self.mem, &mut metered(&mapped));
+                assert_eq!(mapped.used(), 0);
+                self.waiting.push(Waiting(snapshot, meter));
+            }
+            Op::Write(p, i) => {
+                self.finish(c);
+                let Live { pt, meter, .. } = &self.live[c];
+                let (at, len) = PAGES[p];
+                let at = at + i * FRAME_SIZE % len;
+                if pt.translate(&self.mem, at).is_some() {
+                    let frames = &mut metered(meter);
+                    let done = pt.resolve_write(&mut self.mem, frames, tlb, at);
+                    assert_eq!(done, Ok(true), "a copy comes out of the pot");
+                }
+            }
+            Op::Map(p) => {
+                self.finish(c);
+                let Live { pt, meter, .. } = &self.live[c];
+                let (at, len) = PAGES[p];
+                if pt.translate(&self.mem, at).is_none() {
+                    let frames = &mut metered(meter);
+                    let _ = space::map_anonymous(pt, &mut self.mem, tlb, frames, at, len, RW);
+                }
+            }
+            Op::Unmap(p) => {
+                self.finish(c);
+                let Live { pt, meter, .. } = &self.live[c];
+                let ((at, len), frames) = (PAGES[p], &mut metered(meter));
+                space::unmap(pt, &mut self.mem, tlb, frames, at, len).unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    /// What is set aside is what the limits leave, and one frame less than
+    /// each frame is counted.
+    fn check(&self) {
+        let rest = |m: &Meter| m.limit() as i64 - m.used().min(m.limit()) as i64;
+        let live = self.live.iter().map(|l| &l.meter);
+        let limits = live.clone().chain(self.waiting.iter().map(|w| &w.1));
+        let snapshots = (self.live.iter())
+            .filter_map(|l| l.from.as_ref().map(|f| &f.0))
+            .chain(self.waiting.iter().map(|w| &w.0));
+        let counts = live.chain(snapshots.filter_map(|s| s.meter()));
+        let counted: u64 = counts.map(Meter::used).sum();
+        let pot = counted as i64 - RAM.with_borrow(|r| r.frames()) as i64;
+        let aside: i64 = limits.map(rest).sum();
+        assert_eq!(RESERVE.frames() as i64, aside + pot);
+        for Waiting(snapshot, record) in &self.waiting {
+            let holds = snapshot.meter().unwrap().used();
+            // More once the snapshot took copies of its own.
+            assert!(holds == record.used() || snapshot.domain() == 9);
+        }
+    }
+}
+
+use rhizo_cell::elf::Machine as Machine_;
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn a_suspended_member_counts_what_its_snapshot_holds(
+        ops in proptest::collection::vec((any::<usize>(), op()), 1..60),
+    ) {
+        // Whatever a failed case left, also below zero.
+        RESERVE.add(1 << 20);
+        RESERVE.add(-(RESERVE.frames() as i64));
+        let mut m = Machine::root(1200);
+        m.check();
+        for (c, op) in &ops {
+            m.step(*c, op);
+            m.check();
+        }
+        m.waiting.clear();
+        while !m.live.is_empty() {
+            m.end(0);
+        }
+        prop_assert_eq!((RESERVE.frames(), RAM.with_borrow(|r| r.frames())), (0, 0));
+    }
+}

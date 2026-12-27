@@ -377,7 +377,12 @@ impl GangCell {
         // Write-or-execute pages (design D3 of `node-jit`).
         if let Some(addr) = fault.exec_denied()
             && sharing(live.shares, || {
-                resolve_exec(&pt, &mut CellTlb::new(Some((gang, cpu))), addr)
+                resolve_exec(
+                    &pt,
+                    &mut CellTlb::new(Some((gang, cpu))),
+                    &live.frames,
+                    addr,
+                )
             })
         {
             return After::Resume;

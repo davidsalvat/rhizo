@@ -330,14 +330,32 @@ pub(super) fn resolve_write(
     let _p = cost::scope(Part::Cow);
     let shrank = core::mem::replace(&mut tlb.shrank, false);
     let mut frames = CopyFrames { meter, pt, addr };
-    let resolved = pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
-        || copy_set_aside(pt, tlb, meter, addr);
+    let resolved = match meter.is_family() {
+        true => write_in_family(pt, tlb, meter, addr),
+        false => {
+            pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
+                || copy_set_aside(pt, tlb, meter, addr)
+        }
+    };
     // A copied page was flushed between its two entries: once is enough.
     if resolved && !tlb.shrank {
         tlb.flush_page(addr);
     }
     tlb.shrank |= shrank;
     resolved
+}
+
+/// [`resolve_write`] for a cell of a family of forks: its copies come out of
+/// the family's pot (design D2 of `count-inherited-memory`).
+#[cold]
+#[inline(never)]
+fn write_in_family(
+    pt: &PageTable<Format>,
+    tlb: &mut CellTlb<'_>,
+    meter: &Meter,
+    addr: u64,
+) -> bool {
+    pt.resolve_write(&mut DirectMap, &mut cell_frames(meter), tlb, addr) == Ok(true)
 }
 
 /// The tables on the way to a page, below the root.
@@ -375,12 +393,11 @@ pub(super) fn resolve_write_wx(
     addr: u64,
 ) -> bool {
     let _p = cost::scope(Part::Fault);
-    let resolved = pt.resolve_write_wx(
-        &mut DirectMap,
-        &mut CopyFrames { meter, pt, addr },
-        tlb,
-        addr,
-    ) == Ok(true);
+    let mem = &mut DirectMap;
+    let resolved = match meter.is_family() {
+        true => pt.resolve_write_wx(mem, &mut cell_frames(meter), tlb, addr),
+        false => pt.resolve_write_wx(mem, &mut CopyFrames { meter, pt, addr }, tlb, addr),
+    } == Ok(true);
     if resolved {
         tlb.flush_page(addr);
     }
@@ -425,9 +442,11 @@ pub(super) fn wx_fault(
     let resolved = fault
         .missing_page()
         .is_some_and(|addr| back_wx(live, pt, &mut tlb, addr))
-        || fault
-            .exec_denied()
-            .is_some_and(|addr| sharing(live.shares, || resolve_exec(pt, &mut tlb, addr)))
+        || fault.exec_denied().is_some_and(|addr| {
+            sharing(live.shares, || {
+                resolve_exec(pt, &mut tlb, &live.frames, addr)
+            })
+        })
         || fault.write_denied().is_some_and(|addr| {
             !writes_own_code(pt, pc, addr)
                 && sharing(live.shares, || {
@@ -506,9 +525,18 @@ pub(super) fn short(meter: &Meter) -> Option<Short> {
 /// its old translation flushed through `tlb` from every CPU that may hold
 /// it, then (on AArch64) its contents made visible to instruction fetches.
 /// Returns `false` for any other page.
-pub(super) fn resolve_exec(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, addr: u64) -> bool {
+/// `meter` counts the tables it copies if the cell is of a family of forks.
+pub(super) fn resolve_exec(
+    pt: &PageTable<Format>,
+    tlb: &mut CellTlb<'_>,
+    meter: &Meter,
+    addr: u64,
+) -> bool {
     let _p = cost::scope(Part::Fault);
-    let resolved = pt.resolve_exec(&mut DirectMap, &mut KernelFrames, addr) == Ok(true);
+    let resolved = match meter.is_family() {
+        true => pt.resolve_exec(&mut DirectMap, &mut cell_frames(meter), addr),
+        false => pt.resolve_exec(&mut DirectMap, &mut KernelFrames, addr),
+    } == Ok(true);
     tlb.flush_page(addr);
     if !resolved {
         return false;

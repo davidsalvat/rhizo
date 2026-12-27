@@ -268,6 +268,10 @@ jobs:
         # Deterministic: each counted once; only the `-icount` metrics of
         # the `ci` baseline are compared (the VMM that ran).
         run: cargo xtask --arch x86_64 bench --icount-only --env ci --check --output bench-results-icount.json 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
+      - name: Timed cell benchmarks run to their end
+        # Some run only when timed, so the counts above do not reach them.
+        # Fails when a figure is missing, whatever the times.
+        run: cargo xtask --arch x86_64 bench --cells-only --vmm qemu-microvm --accel kvm 2>&1 | tee -a ci.log; exit "${PIPESTATUS[0]}"
       - name: Save the CPython build
         if: always() && steps.setup.outputs.cpython-hit != 'true' && hashFiles('target/cpython/*/recipe') != ''
         uses: actions/cache/save@v4
