@@ -37,7 +37,8 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Op
         }
     };
     let held = bytes == 0 || aside(bytes - own, own, holds);
-    let taken = held && live.frames.charge(counted);
+    // A cell past its limit is refused more, not what counts already.
+    let taken = held && (counted == 0 || live.frames.charge(counted));
     if held && !taken {
         memory::release_aside();
     }
