@@ -243,7 +243,7 @@ pub struct PageName {
 /// A regular file held as it was when taken ([`Fs::held_file`]): a write to
 /// the file, or its end, changes nothing here.
 #[derive(Debug, Clone)]
-pub struct HeldFile(Arc<Inode>);
+pub struct HeldFile(Arc<Inode>, Ino);
 
 impl HeldFile {
     fn file(&self) -> &File {
@@ -1188,6 +1188,11 @@ impl Tables {
         Ok(())
     }
 
+    /// Whether a descriptor is marked close-on-exec.
+    pub fn has_cloexec(&self) -> bool {
+        self.fds.iter().flatten().any(|&(_, cloexec)| cloexec)
+    }
+
     /// Descriptor `fd`, of description `d` and in no `epoll` list, is no more.
     fn drop_fd(&mut self, fd: Fd, d: u32) {
         self.fds[fd as usize] = None;
@@ -1668,12 +1673,21 @@ impl Tables {
 
     /// The regular file `path` names, and its size.
     pub fn file_at(&self, path: &[u8]) -> Result<(Ino, u64)> {
-        if let Route::View { .. } = self.route(None, path)? {
-            return Err(Error::NoDevice); // nor started
+        let ino = self.program(None, path)?;
+        Ok((ino, self.hold(ino)?.size()))
+    }
+
+    /// What `path` names from `dir`, if a program can start from there.
+    fn program(&self, dir: Option<Fd>, path: &[u8]) -> Result<Ino> {
+        match self.route(dir, path)? {
+            Route::View { .. } => Err(Error::NoDevice),
+            _ => self.lookup(dir, path),
         }
-        let ino = self.lookup(None, path)?;
+    }
+
+    fn hold(&self, ino: Ino) -> Result<HeldFile> {
         match &self.inode(ino).node {
-            Node::File(f) => Ok((ino, f.size)),
+            Node::File(_) => Ok(HeldFile(self.record(ino).clone(), ino)),
             Node::Dir { .. } => Err(Error::IsDir),
             Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
                 Err(Error::NoDevice)
@@ -1681,11 +1695,18 @@ impl Tables {
         }
     }
 
-    /// The regular file `path` names, held as it is now (to start a program
-    /// from it).
-    pub fn held_file(&self, path: &[u8]) -> Result<HeldFile> {
-        let (ino, _) = self.file_at(path)?;
-        Ok(HeldFile(self.record(ino).clone()))
+    /// The regular file `path` names, from directory `dir`, held as it is
+    /// now (to start a program from it).
+    pub fn held_file(&self, dir: Option<Fd>, path: &[u8]) -> Result<HeldFile> {
+        self.hold(self.program(dir, path)?)
+    }
+
+    /// The regular file open as `fd`, as [`held_file`](Self::held_file).
+    pub fn held_fd(&self, fd: Fd) -> Result<HeldFile> {
+        match self.desc(fd)?.target {
+            Target::Inode(ino) => self.hold(ino),
+            _ => Err(Error::NoDevice),
+        }
     }
 
     /// Page `index` (of [`BLOCK`] bytes) of regular file `ino`, as it is

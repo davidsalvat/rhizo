@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// In-kernel tests: how long a call goes on before it gives the CPU back,
+/// which on a fast machine no call of a test takes.
+#[cfg(feature = "ktest")]
+pub static CALL_TURN_NS: AtomicU64 = AtomicU64::new(rhizo_sched::SLICE_NS);
+
 /// Most output kept for one cell when the host captures it (spec
 /// `isolation`): a cell printing without end cannot fill the kernel heap.
 const CAPTURE_MAX: usize = 1 << 20;
@@ -146,7 +151,11 @@ impl Services for KernelServices<'_> {
 
     fn wanted(&mut self, cell: u32) -> bool {
         let taken = taken(crate::arch::cpu::index());
-        claimed(cell) || now_ns().saturating_sub(taken) >= rhizo_sched::SLICE_NS
+        #[cfg(not(feature = "ktest"))]
+        let turn = rhizo_sched::SLICE_NS;
+        #[cfg(feature = "ktest")]
+        let turn = CALL_TURN_NS.load(Ordering::Relaxed);
+        claimed(cell) || now_ns().saturating_sub(taken) >= turn
     }
 
     fn random(&mut self, out: &mut [u8]) {
