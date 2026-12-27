@@ -383,6 +383,22 @@ fn connection_ends(mut vm: Vm, (vmm, accel): (Vmm, Accel), file: &[u8]) -> Resul
         Message::Done { body, .. } => Ok(body),
         other => Err(format!("refused: {other:?}")),
     };
+    // The first load of a VM leaves tables that grew, which later ones use:
+    // one whole, before what is free is compared.
+    let id = vm.submit(&create("spare", SHAPE))?;
+    body(&mut host, id)?;
+    let transfer = Transfer::new(vmm)?;
+    let to = transfer.host;
+    let sent = transfer.send(file.to_vec());
+    let id = vm.submit(&load_with("spare", file.len(), to))?;
+    let Body::Cell(cell) = body(&mut host, id)? else {
+        return Err("the first load gave no cell".into());
+    };
+    sent.join().map_err(|_| "the transfer panicked")??;
+    for request in [Request::Kill(cell), remove("spare")] {
+        let id = vm.submit(&request)?;
+        body(&mut host, id)?;
+    }
     let id = vm.submit(&create("spare", SHAPE))?;
     body(&mut host, id)?;
     let id = vm.submit(&Request::Stats)?;
