@@ -175,7 +175,7 @@ pub(super) enum Take {
     Wait(Option<u64>),
     /// Cells ended that the boot CPU has not looked at: look first (its
     /// stop condition may hold now). On any CPU: look for a cell again,
-    /// those found so far are stopped.
+    /// the one found is stopped.
     Look,
     /// No cell can ever run again in this run.
     Done,
@@ -277,24 +277,18 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             s.sched
                 .wake_due(q, now, |live| live.ready = live.ready.due(now));
         }
-        let pick = |s: &mut Shared| match oldest {
-            true => s.sched.next_oldest(now),
-            false => s.sched.next(cpu, now),
+        let mut next = if oldest {
+            s.sched.next_oldest(now)
+        } else {
+            s.sched.next(cpu, now)
         };
-        let mut next = pick(s);
         // The cells of a closing subtree do not run (design D3 of
         // `tree-in-parts`).
-        if !s.closing.is_empty() {
-            match unstopped(s, next, pick) {
-                Ok(first) => next = first,
-                Err(()) => {
-                    // It works on: the sleepers it queued are the others'.
-                    s.idle &= !(1 << cpu);
-                    if s.idle != 0 || s.timer.armed().is_some() {
-                        cover(s, cpu, now, before);
-                    }
-                    return Take::Look;
-                }
+        if !s.closing.is_empty() && next.is_some() {
+            next = next.and_then(|live| stop(s, live));
+            if next.is_none() {
+                stopped(s, cpu, now, before);
+                return Take::Look;
             }
         }
         if s.idle & !(1 << cpu) != 0 && s.sched.sets().is_some() {
@@ -484,6 +478,17 @@ fn cover(s: &mut Shared, cpu: usize, now: u64, before: u64) {
         }
     }
     wake_cpus(wake);
+}
+
+/// `cpu` filed the cell it took as stopped, and looks again at once: the
+/// sleepers its look queued are the others' too.
+#[cold]
+#[inline(never)]
+fn stopped(s: &mut Shared, cpu: usize, now: u64, before: u64) {
+    s.idle &= !(1 << cpu);
+    if s.idle != 0 || s.timer.armed().is_some() {
+        cover(s, cpu, now, before);
+    }
 }
 
 /// Wakes the cells whose sockets changed since the last call (design D2 of

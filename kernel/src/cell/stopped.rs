@@ -8,10 +8,6 @@ use rhizo_cap::walk::{Act, Kind, Walk};
 use rhizo_cap::{Error as TreeError, HOST, Tree};
 use rhizo_sched::Stopped;
 
-/// Most cells one look for a cell to run files as stopped: each takes a
-/// look up the tree under the host's lock, which goes in between.
-const STOPS: usize = 16;
-
 /// Most places a walk's end looks at in one hold of the host's lock; few in
 /// the in-kernel tests, so that small ends have several parts.
 #[cfg_attr(
@@ -56,8 +52,8 @@ impl Closing {
 
     /// The walks open in `domain`.
     fn of(&self, domain: u32) -> core::ops::Range<usize> {
-        let below = |d| self.0.partition_point(|w| w.domain < d);
-        below(domain)..below(domain.saturating_add(1))
+        self.0.partition_point(|w| w.domain < domain)
+            ..self.0.partition_point(|w| w.domain <= domain)
     }
 
     /// The walk whose subtree holds cell `id`: at most `DEPTH_MAX` looks up
@@ -126,6 +122,8 @@ impl Closing {
 
 /// Files `live`, about to run, in the table of the walk that stops it;
 /// gives it back if none does.
+#[cold]
+#[inline(never)]
 pub(super) fn stop(s: &mut Shared, mut live: Box<Live>) -> Option<Box<Live>> {
     let id = live.cell.id;
     // Other domains' cells pay a search, no lock.
@@ -138,30 +136,6 @@ pub(super) fn stop(s: &mut Shared, mut live: Box<Live>) -> Option<Box<Live>> {
     // What woke it as it was queued: later wake-ups find it in the table.
     nudge(s, &mut live);
     s.closing.0[at].table.file(id, live).err()
-}
-
-/// `next`, taken to run, or the first after it that no walk stops: `Err`
-/// once [`STOPS`] were filed, to look again.
-#[cold]
-#[inline(never)]
-pub(super) fn unstopped(
-    s: &mut Shared,
-    mut next: Option<Box<Live>>,
-    pick: impl Fn(&mut Shared) -> Option<Box<Live>>,
-) -> Result<Option<Box<Live>>, ()> {
-    for left in (0..STOPS).rev() {
-        let Some(live) = next else {
-            return Ok(None);
-        };
-        if let Some(live) = stop(s, live) {
-            return Ok(Some(live));
-        }
-        if left == 0 {
-            break;
-        }
-        next = pick(s);
-    }
-    Err(())
 }
 
 #[cfg_attr(

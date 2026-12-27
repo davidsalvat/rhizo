@@ -15,7 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(input_to_a_stopped_cell_keeps_its_place),
     ktest_case!(a_wake_up_before_or_after_the_stop_is_kept),
     ktest_case!(overlapping_walks_never_run_a_stopped_cell),
-    ktest_case!(more_cells_stop_than_one_look_files),
+    ktest_case!(cells_stop_one_after_another_without_a_wait),
     ktest_case!(a_gang_under_a_mark_is_left),
 ];
 
@@ -233,10 +233,10 @@ fn walks_overlap() {
     assert!(host.tree().is_empty());
 }
 
-/// More runnable cells under a mark than one look for a cell files, none of
-/// which ran before: each look files its part and none waits with more to
-/// file, no cell runs, and all do once let go on.
-fn more_cells_stop_than_one_look_files() {
+/// Many runnable cells under a mark, none of which ran before: all stop
+/// without running, no CPU waits with more to file, and all run once let go
+/// on.
+fn cells_stop_one_after_another_without_a_wait() {
     const CELLS: usize = 40;
     let mut host = looking_host();
     let cells = [(); CELLS].map(|()| spawn(&mut host, "idle", &[]));

@@ -297,8 +297,8 @@ With a walk open, a picked cell's domain is looked up there first:
   (`handles::lent`, as system calls read it). The lock order, the
   host's lock then the sockets', is the one `wake_all` already uses.
 - **Under a marked top:** the cell is filed as stopped (below), and the
-  CPU picks again. After 16 cells filed it lets go of the host's lock
-  and looks again, without waiting. Under a sealed top the cell runs.
+  CPU picks again at once, the host's lock let go in between. Under a
+  sealed top the cell runs.
 
 CPUs do not join a gang (threads of one cell on several CPUs) of a
 closing subtree either, and its deadlines wake no idle CPU: the CPUs in
