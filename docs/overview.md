@@ -187,8 +187,7 @@ are in the [README](../README.md#the-numbers-that-matter).
 `cargo xtask bench` measures Rhizo and the existing mechanisms in the same
 run, on the same machine, with the same clock. Rhizo and the Linux processes
 it is compared with both run inside Firecracker; CRIU and gVisor run on the
-host. AArch64 has no KVM on GitHub's runners, so both architectures are also
-compared in retired instructions under QEMU `-icount`, which are the same on
+host. The figures are also given in retired instructions under QEMU `-icount`, which are the same on
 every run. Shared runners are noisy, so figures move between runs;
 publishable numbers will come from a dedicated machine. Every metric,
 environment and baseline is described in
@@ -235,15 +234,13 @@ and QEMU 8.2 or later; the C test cells also need gcc with a static glibc.
 On Debian/Ubuntu:
 
 ```bash
-sudo apt-get install qemu-system-arm qemu-system-x86 gcc libc6-dev
+sudo apt-get install qemu-system-x86 gcc libc6-dev
 ```
 
-Boot the kernel, run the in-kernel tests and every cell (AArch64, the
-default), then the same on the second architecture:
+Boot the kernel, run the in-kernel tests and every cell:
 
 ```bash
 cargo xtask test
-cargo xtask --arch x86_64 test
 ```
 
 Benchmarks (Firecracker and Cloud Hypervisor need KVM; `xtask` downloads
@@ -251,15 +248,13 @@ pinned releases on first use):
 
 ```bash
 cargo xtask bench
-cargo xtask --arch x86_64 bench
 ```
 
 `cargo xtask check` is the fast loop (format, lints, host tests, crate rules)
 and `cargo xtask ci` runs everything CI runs. [`AGENTS.md`](../AGENTS.md) has
 the whole feedback loop and the code map.
 
-AArch64 is the primary architecture: 16-bit ASIDs and TLB invalidation
-broadcast in hardware suit cells that switch and fork all the time. x86_64
-stays because GitHub's x86_64 runners are where CI can measure with KVM; only
-the thin `arch/` layer exists twice, and every spec is tested on both
-([trade-offs](../openspec/changes/archive/2026-11-19-switch-to-arm64/design.md)).
+x86_64 is the architecture developed and tested. The AArch64 port, which was
+the primary one until December 2026, is frozen: its code stays behind the thin
+`arch/` layer, untested and unmaintained
+([why](../openspec/changes/freeze-aarch64/proposal.md)).
