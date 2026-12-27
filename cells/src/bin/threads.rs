@@ -441,20 +441,26 @@ extern "C" fn nap(_: usize) -> usize {
     }
 }
 
-extern "C" fn report_lateness(_: usize) -> usize {
-    let mut late = [0u64; 51];
+/// Sleeps 1 ms `N` times and prints the median time from when a sleep was
+/// due to end until the cell ran again.
+fn lateness<const N: usize>() {
+    let mut late = [0u64; N];
     for l in &mut late {
         let due = now_ns() + 1_000_000;
         sleep_ns(1_000_000);
         *l = now_ns().saturating_sub(due);
     }
     late.sort_unstable();
-    let (mut n, mut text) = (late[25], *b"late_ns=0000000000000\n");
+    let (mut n, mut text) = (late[N / 2], *b"late_ns=0000000000000\n");
     for d in text[8..21].iter_mut().rev() {
         *d = b'0' + (n % 10) as u8;
         n /= 10;
     }
     print(&text);
+}
+
+extern "C" fn report_lateness(_: usize) -> usize {
+    lateness::<51>();
     rhizo_cells::exit(0)
 }
 
@@ -550,6 +556,10 @@ fn main() -> i32 {
         (Some(b"late"), _) => {
             start(0, report_lateness, 0);
             spin(0);
+        }
+        (Some(b"doze"), _) => {
+            lateness::<50>();
+            lateness::<50>();
         }
         (Some(b"nap"), _) => {
             nap(0);

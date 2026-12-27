@@ -171,6 +171,25 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "replace",
+        "no file: -1, errno 2\n\
+         a directory: -1, errno 13\n\
+         no path: -1, errno 14\n\
+         no arguments there: -1, errno 14\n\
+         still here: 9 9 1, open 1\n\
+         arguments: 8, last \"last one\", then \"\", environment A=1\n\
+         data 5, 0\n\
+         same process: 1 1\n\
+         open: 1 0\n\
+         end of the pipe: 0\n\
+         old memory: -1, errno 14\n\
+         actions: 1 1, stack 1\n\
+         blocked 1, pending 1\n\
+         the last one\n",
+        Ending::Exit(7),
+    ),
+    ("big", "big 0\n", Ending::Exit(0)),
+    (
         "devices",
         "null: char 1,3 mode 666 size 0, read 0, wrote 1048576 errno 0, poll 1, seek 0\n\
          zero: char 1,5 mode 666 size 0, read 1048576 zeros, wrote 1048576 errno 0, poll 1, seek 0\n\
@@ -185,6 +204,20 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          touch: 0 0 -1 errno 2\n\
          bad time: -1 errno 22\n\
          devices ok\n",
+        Ending::Exit(0),
+    ),
+    (
+        "locks",
+        "flock: ok ok EAGAIN ok EAGAIN ok ok EINVAL\n\
+         ranges: ok ok ok ok EAGAIN\n\
+         held: 0: write 0+20 own 20: read 20+10 own 40: write 50+100 own 150: free\n\
+         errors: EBADF EINVAL EINVAL EINVAL EOVERFLOW EBADF\n\
+         after a close: 0: free\n\
+         from the offset and the end: ok ok 0: read 6+0 description ok ok\n\
+         waited: ok, freed 1\n\
+         waited: ok, freed 1\n\
+         interrupted: EINTR EINTR\n\
+         after the last close: ok ok\n",
         Ending::Exit(0),
     ),
     (

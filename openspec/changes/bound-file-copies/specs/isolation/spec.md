@@ -37,6 +37,17 @@ host SHALL be refused in the same way.
 - **WHEN** a copy's removal of a name fails with `ENOMEM` and memory is free again later
 - **THEN** the name was still there and the same call removes it
 
+### Requirement: Files the host writes
+A file the host writes into the files of a cell that runs SHALL count
+against that cell's memory as one the cell writes: its data and the names it
+makes, less what it writes over. Without room in the cell's memory limit, or
+in the machine's memory, the write SHALL be refused and SHALL change and
+count nothing.
+
+#### Scenario: Written, written over and refused
+- **WHEN** the host writes ten blocks into a new file of a cell, then five bytes in their place, then more than the cell's limit leaves
+- **THEN** the cell counts the ten blocks and two names, then one block, and the last write is refused with the five bytes still there
+
 ### Requirement: Inherited files count for the copy
 The tables and names a copy inherited SHALL count against its memory when it
 makes them its own. A cell with a memory limit that has room for them SHALL
@@ -53,6 +64,44 @@ NOT be refused them, whatever other cells took.
 #### Scenario: Tables counted once after a resume
 - **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
 - **THEN** what it counts does not grow from one resume to the next
+
+### Requirement: Copies count while others hold the old ones
+What a cell with a memory limit copies of its files' tables, directories,
+block lists, pipes and `epoll` lists because other cells hold them SHALL
+count against its memory as far as its limit leaves room, until no other
+cell holds the old ones. The cell SHALL NOT be refused what fits its limit
+because of what other cells took, and SHALL have the memory back when it asks
+for more than its limit leaves. File data is not covered.
+
+#### Scenario: A source changes its directories beside a full machine
+- **WHEN** a cell with a memory limit and 1500 directories is forked, a cell without a limit takes every frame it can, and the source makes a directory in each of its own
+- **THEN** every call works, and the source counts 1 KB more for each directory
+
+#### Scenario: The copy ends
+- **WHEN** the copy ends and the source asks for more memory than its limit leaves
+- **THEN** what it counted for the old directories no longer counts
+
+#### Scenario: The copy is left alone with the old ones
+- **WHEN** a source with a memory limit changed a directory, its copy without a limit is the only holder of the old one, and no memory is left for cells
+- **THEN** the copy's change of that directory fails with `ENOMEM` and takes nothing of the kernel's reserve
+
+### Requirement: Old ones a cell counts for are bounded
+A cell with a memory limit SHALL count for at most 16,384 old ones at a time.
+A change that would add one more SHALL fail with `ENOMEM`, with nothing
+changed or counted, until another cell lets go of one. This SHALL NOT keep
+any other cell from its own changes.
+
+#### Scenario: Too many old ones
+- **WHEN** a cell counts for 16,384 old ones and changes one more thing a copy holds
+- **THEN** the change fails with `ENOMEM`, a copy of the cell can still make its own changes, and once one old one is let go of the cell's change succeeds
+
+### Requirement: Block lists count
+What a cell's memory counts for a file SHALL cover the list of its blocks,
+written or not, and so SHALL what a volume's limit counts.
+
+#### Scenario: Files written, cut and removed
+- **WHEN** a cell writes, truncates, renames and removes files at random
+- **THEN** what counts for it covers the memory its files' block lists take, and is what a restored copy of its files counts
 
 ### Requirement: Closing without memory
 Unlike on Linux, a `close` refused because there is no memory for a copy

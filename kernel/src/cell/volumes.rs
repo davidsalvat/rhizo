@@ -149,6 +149,10 @@ impl Lock for Spin {
             }
         });
     }
+
+    fn freed(&self, cell: u32) {
+        lock_freed(cell);
+    }
 }
 
 struct Attached {
@@ -200,10 +204,12 @@ enum Goal {
 enum Work {
     /// Reading the store's table.
     Open(Goal),
-    /// Writing `ops`, after which `table` is the store's.
+    /// Writing `ops`, after which `table` is the store's, and then what
+    /// `then` asks for.
     Write {
         ops: alloc::vec::IntoIter<Op>,
         table: Table,
+        then: Option<Goal>,
     },
     Attach {
         name: Vec<u8>,
@@ -297,8 +303,8 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Work, VolumeErro
                 .create(&name, id(), shape, disk, crc)
                 .map_err(VolumeError::Table)?;
             ops.extend(more);
-            let ops = ops.into_iter();
-            Ok(Work::Write { ops, table })
+            let (ops, then) = (ops.into_iter(), None);
+            Ok(Work::Write { ops, table, then })
         }
         Goal::Attach { name } => {
             let entry: Entry = table
@@ -332,26 +338,36 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
         (Work::Open(goal), Some(_)) => {
             let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
             let table = core::array::from_fn(|i| &blocks[i]);
-            let table = Table::decode(table, disk, crate::arch::mem::crc32c)
-                .map_err(VolumeError::Refused)?;
-            let work = plan(goal, table.as_ref(), disk)?;
-            STORE.with(|s| s.table = table);
-            work
+            let table =
+                Table::open(table, disk, crate::arch::mem::crc32c).map_err(VolumeError::Refused)?;
+            match table {
+                Some((table, ops)) => {
+                    let (ops, then) = (ops.into_iter(), Some(goal));
+                    Work::Write { ops, table, then }
+                }
+                None => plan(goal, None, disk)?,
+            }
         }
         (work, _) => work,
     };
     let read = |(at, blocks)| Op::Read { at, blocks };
     match work {
         Work::Open(goal) => Ok(Some((Work::Open(goal), read((0, TABLE))))),
-        Work::Write { mut ops, table } => {
+        Work::Write {
+            mut ops,
+            table,
+            then,
+        } => {
             // Until all of it is written, the disk may hold either table:
             // the store is read again if this fails.
             STORE.with(|s| s.table = None);
             if let Some(op) = ops.next() {
-                return Ok(Some((Work::Write { ops, table }, op)));
+                return Ok(Some((Work::Write { ops, table, then }, op)));
             }
+            let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
+            let next = then.map(|goal| plan(goal, Some(&table), disk));
             STORE.with(|s| s.table = Some(table));
-            Ok(None)
+            next.map_or(Ok(None), |work| advance(work?, None))
         }
         Work::Attach {
             name,

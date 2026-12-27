@@ -12,7 +12,7 @@ nanosecond; none was taken on KVM.
 | Freeing a 2 MiB page (for `munmap`) | page | 820 | 670 | 0.1 ms |
 | The same, last holder of a page that a copy had split | page | 13,500 | 12,700 | 2.3 ms |
 | Bringing in pages from a file's bytes | 4 KiB | 516 | 645 | 45 to 56 ms |
-| Freeing a file's blocks | 4 KiB | 168 | 178 | 15 ms |
+| Freeing a file's blocks | 4 KiB | 168 | 178 | at most 256 MiB: 1.2 to 3.1 ms on KVM |
 | `crowded_kill`, a whole small end | cell | 12,506 | | |
 
 How a cell ends today: the CPU that ran it, or the boot CPU for a kill, takes
@@ -63,7 +63,7 @@ today. What is larger becomes an **ending cell**:
 - Its slice ends as any other: when the host claims it or its 10 ms are over.
   An idle CPU takes it as it takes any runnable cell.
 - After the pages come the frames of a snapshot it was still restoring from,
-  then its files' blocks, with the freeing of `bound-long-calls` (D5 there).
+  then its files' blocks, in one step: 3.1 ms at most (`bound-long-calls` D5).
 - After the last step it ends as today, in today's order: sockets, record,
   parent, whoever waits.
 
