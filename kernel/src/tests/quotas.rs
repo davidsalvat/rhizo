@@ -28,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(channel_queues_leave_a_limits_memory),
     ktest_case!(queues_find_the_room_they_count),
     ktest_case!(a_suspended_cell_comes_back_beside_a_full_machine),
+    ktest_case!(a_cell_is_written_to_beside_a_full_machine),
     ktest_case!(queues_without_a_limit_leave_the_rest),
     ktest_case!(card_sockets_find_the_room_they_count),
     ktest_case!(queues_nobody_counts_leave_the_rest),
@@ -859,6 +860,17 @@ fn queues_find_the_room_they_count() {
     assert_eq!(rounds[1], rounds[0], "all of it back");
 }
 
+/// Every page cells may take, for the caller to free, with nothing left that
+/// the kernel keeps loaded and could drop.
+fn take_all() -> Vec<u64> {
+    crate::cell::drop_images();
+    let mut taken = Vec::with_capacity((free_for_cells() / rhizo_mm::FRAME_SIZE) as usize);
+    while let Some(phys) = memory::alloc_for_cell(1) {
+        taken.push(phys);
+    }
+    taken
+}
+
 /// What a suspended cell's limit sets aside is there for its first page too:
 /// it resumes, and takes all it was promised, though other cells took all they
 /// could and the queues of one filled, which are both taken and set aside
@@ -870,14 +882,33 @@ fn a_suspended_cell_comes_back_beside_a_full_machine() {
     assert!(host.write_file(id, b"/go", b""));
     run_short(&mut host, |_| free - memory::free_bytes() >= 50 << 20);
     let snapshot = host.suspend(promised).expect("suspended");
-    let mut taken = Vec::with_capacity(4096);
-    while let Some(phys) = memory::alloc_for_cell(1) {
-        taken.push(phys);
-    }
+    let taken = take_all();
     let back = host.resume(snapshot, Resume::Lazy, true, false);
     let back = back.unwrap_or_else(|_| panic!("refused what is set aside for it"));
     takes_its_own(&mut host, back);
     memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    assert!(host.kill(id));
+}
+
+/// The pipe of a cell's standard input counts in its limit as its others, so
+/// the host writes to it, and the cell reads and answers, though other cells
+/// took all they could.
+fn a_cell_is_written_to_beside_a_full_machine() {
+    use crate::tests::handles::handles_in;
+    let mut host = Host::new();
+    let id = handles_in(&mut host, &[b"full", b"self", b"0"]);
+    let quota = Quota {
+        memory: PROMISED << 20,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    host.run(|h| h.output(id) == Some(b"made 0\n"));
+    let taken = take_all();
+    assert_eq!(host.input(id, Some(&[b'x'; 40 << 10])), Some(Ok(())));
+    host.run(|h| h.output(id).is_none_or(|o| o.ends_with(b"full 0\n")));
+    memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    assert!(host.finished(id).is_none(), "{:?}", ended(&host, id));
+    assert_eq!(host.output(id), Some(&b"made 0\nfull 0\n"[..]));
     assert!(host.kill(id));
 }
 

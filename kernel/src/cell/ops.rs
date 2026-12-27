@@ -158,9 +158,14 @@ impl Host {
     pub fn input(&mut self, id: u32, data: Option<&[u8]>) -> Option<rhizo_fs::Result<()>> {
         let (mut live, _) = self.take_cell(id)?;
         let result = match data {
-            // The bytes wait in the kernel heap, as a cell's own pipe writes.
-            Some(data) if !cells_may_take(data.len() as u64) => Err(rhizo_fs::Error::NoSpace),
-            Some(data) => change(&mut live, |l| l.fs.push_input(data)),
+            // The bytes wait in the kernel heap, asked for as a cell's own
+            // pipe writes: a memory limit has set them aside already.
+            Some(data) => change(&mut live, |l| {
+                if l.fs.input_room().is_some_and(|room| data.len() <= room) {
+                    l.fs.make_input_room(data.len())?;
+                }
+                l.fs.push_input(data)
+            }),
             None => change(&mut live, |l| l.fs.close_input()),
         };
         // Filed back from outside the scheduler, its threads waiting on
