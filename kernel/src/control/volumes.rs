@@ -17,7 +17,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap::Object;
-use rhizo_control::{Grantable, Request, VolumeBind, VolumeInfo, VolumeShape, rights};
+use rhizo_control::{Grantable, Request, VolumeBind, VolumeInfo, VolumeRoom, VolumeShape, rights};
+use rhizo_fs::BLOCK;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
 use rhizo_snapshot::{HandleKind, Handles};
@@ -51,6 +52,18 @@ pub(super) fn volume_error(name: &[u8], e: VolumeError) -> (Error, String) {
         VolumeError::Table(TableError::Full) => (
             Error::Failed,
             "the store has no room for it, or holds as many volumes as it can".into(),
+        ),
+        VolumeError::Table(TableError::Smaller) => (
+            Error::Invalid,
+            "it can hold more than that already, and a volume only grows".into(),
+        ),
+        VolumeError::Table(TableError::Largest(most)) => (
+            Error::Invalid,
+            format!(
+                "it was made to grow to {} MiB and {} files at most",
+                (u64::from(most.blocks) * BLOCK as u64) >> 20,
+                most.files
+            ),
         ),
         VolumeError::NoDisk => (Error::Failed, "this VM has no store".into()),
         VolumeError::Disk => (Error::Failed, "the store's disk failed".into()),
@@ -293,7 +306,9 @@ impl Server {
         let name = match request {
             Request::Volumes if !w.asked && cell::volumes_known() => return Ok(true),
             Request::Volumes => &[][..],
-            Request::VolumeCreate { name, .. } | Request::VolumeRemove(name) => name,
+            Request::VolumeCreate { name, .. }
+            | Request::VolumeGrow { name, .. }
+            | Request::VolumeRemove(name) => name,
             Request::Save { cell, .. } | Request::SaveViews { cell, .. } => {
                 let cells: Vec<u32> = saved(self, *cell).into_iter().collect();
                 return self.committed(&mut w.commits, &cells);
@@ -319,13 +334,17 @@ impl Server {
             return Ok(false);
         }
         let started = match request {
-            Request::VolumeCreate { shape: s, .. } => {
+            Request::VolumeCreate { shape: s, most, .. } => {
                 let shape = Shape {
                     blocks: s.blocks,
                     files: s.files,
                     cache: s.cache,
                 };
-                self.host.create_volume(name, shape)
+                self.host.create_volume(name, shape, *most)
+            }
+            Request::VolumeGrow { blocks, files, .. } => {
+                let given = |n: u32| (n != 0).then_some(n);
+                self.host.grow_volume(name, given(*blocks), given(*files))
             }
             Request::VolumeRemove(_) => self.host.remove_volume(name),
             _ => self.host.read_volumes(),
@@ -403,12 +422,12 @@ impl Server {
     /// Audits the grants on volumes that kernel cells `cells` hold, made
     /// `how`.
     pub(super) fn audit_volumes(&mut self, cells: &[u32], how: &str) {
-        let names: Vec<_> = cell::volumes_made();
+        let made = cell::volumes_made();
         for (g, x) in self.host.grant_list() {
             let Object::View(v) = x.object() else {
                 continue;
             };
-            let Some(volume) = names.iter().find(|n| n.2 == Some(v)) else {
+            let Some(volume) = made.iter().find(|m| m.view == Some(v)) else {
                 continue;
             };
             if !cells.contains(&x.holder()) {
@@ -416,7 +435,7 @@ impl Server {
             }
             let detail = format!(
                 "grant {g}: volume `{}`, rights {}, label `{}`{how}",
-                String::from_utf8_lossy(&volume.0),
+                String::from_utf8_lossy(&volume.entry.name),
                 rights::text(x.rights().bits()),
                 String::from_utf8_lossy(x.label().as_bytes()),
             );
@@ -457,16 +476,23 @@ pub(super) fn waits_for_volumes(e: &Entry) -> bool {
             .is_some_and(|p| !p.bind_volume.is_empty())
 }
 
-/// `volumes`: those of the store.
-pub(super) fn made() -> Body {
-    let row = |(name, s, held): (Vec<u8>, Shape, Option<u32>)| VolumeInfo {
-        name,
+/// `volumes`: those of the store, or `name` alone.
+pub(super) fn made(name: Option<&[u8]>) -> Body {
+    let row = |v: cell::Made| VolumeInfo {
+        name: v.entry.name,
         shape: VolumeShape {
-            blocks: s.blocks,
-            files: s.files,
-            cache: s.cache,
+            blocks: v.entry.shape.blocks,
+            files: v.entry.shape.files,
+            cache: v.entry.shape.cache,
         },
-        held,
+        held: v.view,
+        room: Some(VolumeRoom {
+            blocks: v.entry.room.blocks,
+            files: v.entry.room.files,
+            used: v.used,
+        }),
     };
-    Body::Volumes(cell::volumes_made().into_iter().map(row).collect())
+    let mut made = cell::volumes_made();
+    made.retain(|v| name.is_none_or(|n| v.entry.name == n));
+    Body::Volumes(made.into_iter().map(row).collect())
 }

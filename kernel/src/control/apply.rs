@@ -216,7 +216,7 @@ impl Server {
                 .ok_or_else(|| (Error::NoMemory, self.no_room(target, n)))?;
                 if let (Some((parent, spec)), Some(template)) = (to, template) {
                     // Each copy keeps a number unlike its template's.
-                    let skip = self.host.tree().get(template).map_or(0, |n| n.pid());
+                    let skip = self.host.tree().pid(template).unwrap_or(0);
                     for &child in &children {
                         if let Err(e) = self.host.place(child, parent, spec.clone(), skip) {
                             for &child in &children {
@@ -338,9 +338,12 @@ impl Server {
             }
             Request::Connect { cell, port } => self.connect(id, cell, port),
             Request::Bytes { .. } => refuse(Error::Invalid), // taken by `handle`
-            Request::Volumes => Ok(volumes::made()),
+            Request::Volumes => Ok(volumes::made(None)),
             // Done by now (`volumes::Server::ready`).
-            Request::VolumeCreate { .. } | Request::VolumeRemove(_) => Ok(Body::None),
+            Request::VolumeCreate { name, .. } | Request::VolumeGrow { name, .. } => {
+                Ok(volumes::made(Some(&name)))
+            }
+            Request::VolumeRemove(_) => Ok(Body::None),
             Request::Usage { from, cell } => self.usage(from, cell, None),
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => {
@@ -507,6 +510,7 @@ pub(super) fn about(request: &Request) -> (&'static str, u32) {
         Request::Usage { cell, .. } => ("usage", *cell),
         Request::Volumes => ("volumes", 0),
         Request::VolumeCreate { .. } => ("volume create", 0),
+        Request::VolumeGrow { .. } => ("volume grow", 0),
         Request::VolumeRemove(_) => ("volume rm", 0),
         Request::CloseInput(cell) => ("close input", *cell),
         Request::Freeze(cell) => ("freeze", *cell),
@@ -607,7 +611,7 @@ pub(super) fn administered(request: &Request) -> Option<(Kind, String)> {
                 false => format!("{limits:?} {budgets:?}"),
             },
         )),
-        Request::VolumeCreate { name, shape } => Some((
+        Request::VolumeCreate { name, shape, .. } => Some((
             Kind::Volume,
             format!(
                 "volume `{}` made: {} blocks, {} files, a cache of {} blocks",
@@ -617,6 +621,22 @@ pub(super) fn administered(request: &Request) -> Option<(Kind, String)> {
                 shape.cache
             ),
         )),
+        Request::VolumeGrow {
+            name,
+            blocks,
+            files,
+        } => {
+            let to = |n: u32, what| match n {
+                0 => format!("{what} as before"),
+                n => format!("{n} {what}"),
+            };
+            let (blocks, files) = (to(*blocks, "blocks"), to(*files, "files"));
+            let name = String::from_utf8_lossy(name);
+            Some((
+                Kind::Volume,
+                format!("volume `{name}` grown: {blocks}, {files}"),
+            ))
+        }
         Request::VolumeRemove(name) => Some((
             Kind::Volume,
             format!("volume `{}` removed", String::from_utf8_lossy(name)),

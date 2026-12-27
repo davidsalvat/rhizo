@@ -1874,7 +1874,7 @@ fn files_module() {
         alloc::string::String::from_utf8_lossy(host.output(agent).expect("live")).into_owned();
     let children: Vec<u32> = host.tree().children(agent).collect();
     assert_eq!(children.len(), 1, "only python is a child: {out}");
-    let py = host.tree().get(children[0]).expect("python").pid();
+    let py = host.tree().pid(children[0]).expect("python");
     let expected = alloc::format!(
         "kernel 0\nadd 0 0\nread hello words\nwrite 30\ncreate 30\nagain 17\n\
          nochild 2\npy 0 {py}\npylib 0 0\nmine 2\ndone\n"

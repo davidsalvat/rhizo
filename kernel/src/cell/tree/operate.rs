@@ -59,14 +59,22 @@ impl Host {
             // The control kernel audits the refusal as a tree denial.
             return Err(TreeError::Invalid);
         }
-        let (old, old_pid) = (n.parent(), n.pid());
+        let old = n.parent();
+        // Not numbered yet: its promotion's walk goes on over it.
+        let rhizo_cap::Standing {
+            pid: Some(old_pid),
+            domain,
+            ..
+        } = self.tree.get().standing(n)
+        else {
+            return Err(TreeError::Closing);
+        };
         let saved = self.tree.get().spec(id).ok_or(TreeError::NotFound)?;
         // Only a cell just made is placed, never a promoted one, whose
         // weight its end here would give back to its lender.
         debug_assert_eq!(self.tree.get().lender(id), HOST);
         // Into another domain (a root's is new), it first takes private
         // copies of what it shares, or stays (design D21).
-        let domain = n.domain();
         if self.tree.get().domain(parent) != Some(domain) {
             self.unshare_subtree(id)?;
         }
@@ -146,7 +154,7 @@ impl Host {
         // copy it came from, keeps its thread's, which its program may hold
         // (`Cell::ran`): neither its CPU time, which counts only under a
         // quota, nor the CPUs it ran on here tell.
-        let pid = self.tree.get().get(id).map_or(0, |n| n.pid());
+        let pid = self.tree.get().pid(id).unwrap_or(0);
         self.with_live(id, |live| {
             let t = &live.cell.threads;
             if t.len() == 1 && t.current().tid == old_pid && !live.cell.ran {
@@ -459,7 +467,7 @@ impl Host {
         let mut has = [false; 3];
         while let Some(n) = tree.get(at) {
             has[0] |= tree.deadline(at, 0).is_some();
-            has[1] |= n.cpu_max() != u32::MAX;
+            has[1] |= tree.standing(n).cpu_max != u32::MAX;
             has[2] |= n.cpus() != 0;
             at = n.parent();
         }

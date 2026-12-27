@@ -40,6 +40,17 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// A closed connection whose peer does not close is aborted after this
 /// long (as Linux's FIN_WAIT_2 timeout does).
 const LINGER: Duration = Duration::from_secs(60);
+/// How long the reset of a connection may wait for its peer's hardware
+/// address, which the card may have to ask for again.
+const RESET_WAIT: Duration = Duration::from_secs(2);
+/// Card ports of connections that gave way, kept from new ones: the last so
+/// many.
+const LEFT_PORTS: usize = 1024;
+/// Longest time the card goes unpolled while cells use it and nothing else
+/// runs (design D4 of `add-virtio-net`).
+const BUSY_NS: u64 = 20_000;
+/// The same while its connections only wait for their peers to close.
+const CLOSING_NS: u64 = 100_000_000;
 /// Most connections still closing whose cells ended, in the whole kernel:
 /// past it, the domain with the most of them loses its oldest.
 pub(crate) const ORPHANS_MAX: usize = 256;
@@ -101,6 +112,11 @@ pub(crate) struct Wire {
     /// Connections closed by the cells, oldest first, dropped from
     /// `smoltcp` once done.
     closing: Vec<Closing>,
+    /// The ports of the last connections that gave way, in a ring, 0 where
+    /// there is none, and where the next goes. Their peers were not told and
+    /// may have them open still: one would take a new connection from the
+    /// same port for the old one, and leave it without an answer.
+    left: (Vec<u16>, usize),
     /// [`TIMEOUT`], or shorter in tests.
     timeout: Duration,
     /// Connections started since the last poll: their timeouts run from the
@@ -302,7 +318,7 @@ impl Wire {
             }
         }
         for only_sent in [true, false] {
-            let sockets = &mut self.sockets;
+            let (sockets, left) = (&mut self.sockets, &mut self.left);
             self.closing.retain(|c| {
                 if !of(c) {
                     return true;
@@ -316,7 +332,12 @@ impl Wire {
                     return true;
                 }
                 *go -= 1;
-                sockets.remove(c.handle);
+                if let Socket::Tcp(s) = sockets.remove(c.handle)
+                    && let Some(e) = s.local_endpoint()
+                {
+                    left.0[left.1] = e.port;
+                    left.1 = (left.1 + 1) % LEFT_PORTS;
+                }
                 false
             });
         }
@@ -412,6 +433,7 @@ impl Net {
             dns: [None; 3],
             places: 0,
             closing: Vec::new(),
+            left: (vec![0; LEFT_PORTS], 0),
             timeout: TIMEOUT,
             started: false,
             opens_by: None,
@@ -469,6 +491,17 @@ impl Net {
     /// polled often, design D4).
     pub fn wire_busy(&self) -> bool {
         self.wire_sockets() > 0
+    }
+
+    /// Longest time, in nanoseconds, the card may go unpolled while nothing
+    /// else runs; `None` without sockets on it. Connections that only wait
+    /// for their peer to close too, which it may never do, have nobody
+    /// waiting for them: they are polled seldom.
+    pub fn wire_rest(&self) -> Option<u64> {
+        let w = self.wire.as_ref().filter(|_| self.wire_busy())?;
+        let sent = |c: &Closing| w.sockets.get::<tcp::Socket>(c.handle).send_queue() == 0;
+        let quiet = w.closing.len() == self.wire_sockets() && w.closing.iter().all(sent);
+        Some(if quiet { CLOSING_NS } else { BUSY_NS })
     }
 
     /// The sockets and connections the card has, those still closing too.
@@ -610,12 +643,23 @@ impl Net {
             sockets, closing, ..
         } = wire;
         closing.retain_mut(|c| {
-            let give_up = *c.give_up.get_or_insert(now + LINGER);
+            let give_up = c.give_up.get_or_insert(now + LINGER);
             let socket = sockets.get_mut::<tcp::Socket>(c.handle);
-            if now >= give_up {
-                socket.abort();
-            }
-            let done = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
+            let done = match socket.state() {
+                tcp::State::TimeWait => true,
+                // Its peer is known until it was told.
+                tcp::State::Closed => {
+                    *give_up = (*give_up).min(now + RESET_WAIT);
+                    socket.remote_endpoint().is_none() || now >= *give_up
+                }
+                _ => {
+                    if now >= *give_up {
+                        socket.abort();
+                        *give_up = now + RESET_WAIT;
+                    }
+                    false
+                }
+            };
             if done {
                 sockets.remove(c.handle);
             }
@@ -656,10 +700,11 @@ impl Net {
             self.card_draws += 1;
             let port = EPHEMERAL.start() + (draw % span) as u16;
             let closing = self.wire.as_ref().is_some_and(|w| {
-                w.closing.iter().any(|c| {
+                let closing = w.closing.iter().any(|c| {
                     let s = w.sockets.get::<tcp::Socket>(c.handle);
                     s.local_endpoint().is_some_and(|e| e.port == port)
-                })
+                });
+                closing || w.left.0.contains(&port)
             });
             if !closing && self.sockets.iter().flatten().all(|s| s.card != port) {
                 return Ok(port);

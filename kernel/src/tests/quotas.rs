@@ -1384,12 +1384,13 @@ fn until_said(host: &mut Host, id: u32, line: &[u8]) {
     assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
 }
 
-/// A reserved root of 32 MiB that waits, takes all of them as it is told to.
-fn takes_32_mib(host: &mut Host, promised: u32) {
+/// A reserved root of `mib` MiB that waits, takes all of them as it is told
+/// to.
+fn takes(host: &mut Host, promised: u32, mib: u64) {
     assert!(host.write_file(promised, b"/go", b""));
     until_said(host, promised, b"exhausted\n");
     let takes = host.charged_frames(promised).expect("live") * FRAME_SIZE;
-    assert!(takes >= (32 << 20) - SLACK, "{takes} bytes");
+    assert!(takes >= (mib << 20) - SLACK, "{takes} bytes");
 }
 
 /// Spec `isolation`, "A page a copy still holds": beside a cell that took all
@@ -1409,7 +1410,7 @@ fn memory_a_copy_still_holds_is_not_set_aside() {
         assert!(host.write_file(id, b"/end", b""));
         until_said(&mut host, id, b"exhausted\n");
     }
-    takes_32_mib(&mut host, promised);
+    takes(&mut host, promised, 32);
     assert_eq!(memory::BROKEN.load(Ordering::Relaxed), broken);
 }
 
@@ -1430,11 +1431,16 @@ fn inheriting(host: &mut Host, args: [&[u8]; 3], mib: u64) -> u32 {
 /// Spec `isolation`, "A cell that forks itself": its children take all they
 /// may beside what they inherit, and the subtree holds no more than its
 /// root's limit; a root of another domain still takes all of its own. The
-/// scenario's sizes less a sixth, for what the VM has left by now.
+/// scenario's sizes are 96, 40, 48 and 32 MiB: 12, 5, 6 and 4 parts of 8 MiB,
+/// or of what a VM with less memory has for the 16 parts of both roots.
 fn a_cell_that_forks_itself_stays_within_its_limit() {
     let mut host = Host::new();
-    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
-    let root = inheriting(&mut host, [b"32", b"40", b"4"], 80);
+    // Beside the limits, the two cells before they have one.
+    let part = (((free_for_cells() >> 20) - 1) / 16).min(8);
+    let [all, own, child, other] = [12, 5, 6, 4].map(|parts| parts * part);
+    let promised = limited(&mut host, &[b"wait", b"hold"], other);
+    let [own, child] = [own, child].map(|mib| alloc::format!("{mib}"));
+    let root = inheriting(&mut host, [own.as_bytes(), child.as_bytes(), b"4"], all);
     let free = memory::free_bytes();
     assert!(host.write_file(root, b"/go", b""));
     host.run(|h| {
@@ -1445,9 +1451,9 @@ fn a_cell_that_forks_itself_stays_within_its_limit() {
     });
     assert!(host.tree().children(root).count() > 0, "one at least");
     let held = free.saturating_sub(memory::free_bytes());
-    assert!(held <= (80 << 20) + SLACK, "{held} bytes");
+    assert!(held <= (all << 20) + SLACK, "{held} bytes");
     refused_hog(&mut host, &[b"hold"]);
-    takes_32_mib(&mut host, promised);
+    takes(&mut host, promised, other);
 }
 
 /// Spec `isolation`, "Forks that ended": ten forks of a root that unmaps
@@ -1572,7 +1578,7 @@ fn a_family_writes_its_pages_beside_a_hog() {
         assert!(host.write_file(id, b"/go", b""));
         until_said(&mut host, id, b"exhausted\n");
     }
-    takes_32_mib(&mut host, promised);
+    takes(&mut host, promised, 32);
 }
 
 /// Spec `isolation`, "A copy of a template larger than its limit": of a

@@ -1329,7 +1329,7 @@ fn cells_kept_stay_within_the_cap() {
     let domain = host.tree().domain(root);
     assert!(host.kill(middle));
     let n = host.tree().get(low).expect("kept");
-    assert_eq!((n.parent(), Some(n.domain())), (root, domain));
+    assert_eq!((n.parent(), host.tree().domain(low)), (root, domain));
 
     // As in `cpu_cap_holds`: the cap, and what a slice overruns it.
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
@@ -1344,7 +1344,7 @@ fn cells_kept_stay_within_the_cap() {
     assert!(host.kill(root));
     for id in [low, other] {
         let n = host.tree().get(id).expect("kept");
-        assert_eq!((n.is_root(), n.cpu_max()), (true, 250));
+        assert_eq!((n.is_root(), host.tree().standing(n).cpu_max), (true, 250));
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
@@ -1446,7 +1446,7 @@ fn stopped_cells_keep_their_part_of_a_cap() {
     };
     let place = |host: &Host, id| {
         let n = host.tree().get(id).expect("in the tree");
-        (n.parent(), n.cpu_max())
+        (n.parent(), host.tree().standing(n).cpu_max)
     };
     let stopped = spinner_under(&mut host, root, kept());
     let twin = host.fork(stopped, 1).expect("the operator's copy")[0];

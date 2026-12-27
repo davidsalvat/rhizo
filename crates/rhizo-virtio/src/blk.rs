@@ -85,6 +85,10 @@ pub struct Done<'a, M> {
     pub tag: Tag,
     /// Whether the device did it. Whatever it did otherwise is unknown.
     pub ok: bool,
+    /// Whether it was a flush. One that failed leaves in doubt every write
+    /// that no flush handed over before it covers, whoever asked for either:
+    /// the device may report an error to one flush only.
+    pub flush: bool,
     /// Blocks it read: 0 if it failed or was no read.
     blocks: usize,
     mem: &'a M,
@@ -114,6 +118,13 @@ pub struct VirtioBlk<R, M> {
     busy: u16,
     /// Blocks each request reads.
     reads: [usize; REQUESTS],
+    /// Flushes the device has not answered, and those it did but that are
+    /// not handed over yet, one bit each.
+    flushes: u16,
+    held: u16,
+    /// For each of the latter, the flushes that were in flight with it and
+    /// are not answered.
+    after: [u16; REQUESTS],
     lost: bool,
 }
 
@@ -178,6 +189,9 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
             blocks: sectors / SECTORS,
             busy: 0,
             reads: [0; REQUESTS],
+            flushes: 0,
+            held: 0,
+            after: [0; REQUESTS],
             lost: false,
         })
     }
@@ -212,6 +226,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
         }
         self.busy |= 1 << tag;
         self.reads[tag] = if kind == T_IN { blocks } else { 0 };
+        self.flushes |= u16::from(kind == T_FLUSH) << tag;
         let (header, buffer) = (self.header(tag), self.buffer(tag));
         let mut h = [0u8; 16];
         h[..4].copy_from_slice(&kind.to_le_bytes());
@@ -242,7 +257,9 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
         Ok(tag)
     }
 
-    /// The next finished request, if there is one. A device that hands
+    /// The next finished request, if there is one. A flush that succeeded
+    /// comes after every flush that was in flight as the device answered
+    /// it: if one of those failed, that is known first. A device that hands
     /// back what was not in flight is lost, as nothing it says can be
     /// trusted; a lost device's requests are handed over as failed.
     ///
@@ -257,6 +274,46 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
         if self.busy == 0 {
             return None;
         }
+        let (tag, ok) = loop {
+            if let Some(tag) = self.settled() {
+                break (tag, true);
+            }
+            let (tag, ok) = self.answer()?;
+            if self.flushes & 1 << tag == 0 {
+                break (tag, ok);
+            }
+            self.flushes &= !(1 << tag);
+            for after in &mut self.after {
+                *after &= !(1 << tag);
+            }
+            self.held |= 1 << tag;
+            self.after[tag] = self.flushes;
+            if !ok {
+                break (tag, false);
+            }
+        };
+        let flush = self.held & 1 << tag != 0;
+        self.held &= !(1 << tag);
+        self.busy &= !(1 << tag);
+        Some(Done {
+            tag,
+            ok,
+            flush,
+            blocks: if ok { self.reads[tag] } else { 0 },
+            buffer: self.buffer(tag),
+            mem: &self.mem,
+        })
+    }
+
+    /// A flush that succeeded and waits for no other.
+    fn settled(&self) -> Option<Tag> {
+        let settled = |&tag: &Tag| self.held & 1 << tag != 0 && self.after[tag] == 0;
+        (0..REQUESTS).find(|tag| !self.lost && settled(tag))
+    }
+
+    /// The next request the device answered, and whether it did it; of a
+    /// lost one, the next in flight.
+    fn answer(&mut self) -> Option<(Tag, bool)> {
         let answer = match self.lost {
             true => None,
             false => self
@@ -264,7 +321,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
                 .take_entry(&self.mem, &mut self.regs)?
                 .map(|(head, len)| (usize::from(head / CHAIN), len as usize)),
         };
-        let (tag, ok) = match answer {
+        Some(match answer {
             Some((tag, len)) => {
                 let mut status = [0];
                 self.mem
@@ -276,14 +333,6 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
                 self.lost = true;
                 (self.busy.trailing_zeros() as usize, false)
             }
-        };
-        self.busy &= !(1 << tag);
-        Some(Done {
-            tag,
-            ok,
-            blocks: if ok { self.reads[tag] } else { 0 },
-            buffer: self.buffer(tag),
-            mem: &self.mem,
         })
     }
 

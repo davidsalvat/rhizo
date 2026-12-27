@@ -4,18 +4,11 @@
 use crate::client::{Client, Reply};
 use crate::shown;
 use crate::state::Dir;
-use rhizo_control::{Body, CellInfo, Request, Stats, UsageInfo, VERSION};
+use rhizo_control::{Body, CellInfo, Request, Stats, UsageInfo};
 use serde_json::{Value, json};
-
-/// What `rhizo stats` says of a kernel without a table.
-const OLDER: &str = "what each cell uses needs a newer kernel";
 
 pub fn run(dir: &Dir, id: Option<u32>, json: bool) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
-    let table = client.protocol == VERSION;
-    if !table && (json || id.is_some()) {
-        return Err(OLDER.into());
-    }
     if id.is_none() {
         let reply = client.call(&Request::Stats)?;
         let Body::Stats(s) = &reply.body else {
@@ -25,10 +18,6 @@ pub fn run(dir: &Dir, id: Option<u32>, json: bool) -> Result<(), String> {
             true => println!("{}", vm(s)),
             false => println!("{}\n(in {})", summary(s), reply.timing()),
         }
-    }
-    if !table {
-        eprintln!("rhizo: {OLDER}");
-        return Ok(());
     }
     let reply = client.list(&Request::Usage {
         from: 0,

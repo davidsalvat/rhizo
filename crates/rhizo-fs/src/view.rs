@@ -363,6 +363,14 @@ impl Volume {
         self.with(|t| t.request_done(tag, ok, read))
     }
 
+    /// A flush of the disk failed, whoever asked for it: a host may tell one
+    /// flush only that blocks were lost, whichever they were. So the volume
+    /// fails, as after a request of its own that did, if it wrote blocks
+    /// that no commit made durable yet; whether it did.
+    pub fn flush_failed(&self) -> bool {
+        self.with(|t| t.disk_mut().is_some_and(|d| d.flush_failed()))
+    }
+
     /// Whether a commit is under way.
     pub fn is_committing(&self) -> bool {
         self.with(|t| t.is_committing())
@@ -391,6 +399,21 @@ impl Volume {
             t.disk_works()?;
             Ok(t.finish())
         })
+    }
+
+    /// Lets this attached volume hold what `more` says, once the table that
+    /// says so is durable and not before: what it acknowledges from then on
+    /// may be past its old limits. The commit under way goes on. `false`,
+    /// having changed nothing, if `more` is another volume's or smaller.
+    pub fn grow(&self, mut more: store::Growth) -> bool {
+        // What it had for the old limits is freed without the lock.
+        self.with(|t| t.grow_disk(&mut more))
+    }
+
+    /// The blocks this volume's files span and how many files and
+    /// directories it has, if it is on disk.
+    pub fn used(&self) -> Option<(u32, u32)> {
+        self.with(|t| t.used())
     }
 
     /// The last commit a power loss leaves whole.

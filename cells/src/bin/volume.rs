@@ -36,6 +36,13 @@
 //!   refused, and a sum of its list of names. Each time it also checks that
 //!   a file made longer reads as zeros, and that a full volume takes a block
 //!   written over another;
+//! - `fills [N]`: writes blocks to the end of `/v/full` until refused, prints
+//!   how many it has and the error, and does so N times more on the same
+//!   descriptor, each once there is a file `/go0`, `/go1`; then calls `fsync`;
+//! - `full`: reads `/v/full`, checks every block and prints how many it has;
+//! - `watch`: reads `/v/full` over and over and checks every block, printing
+//!   `reading` after the first time, until there is a file `/go`; then once
+//!   more, and prints how many blocks it has;
 //! - `flood`: hostile: fills and empties the volume, in blocks and in files,
 //!   with an `fsync` after each, without end; prints a dot per round;
 //! - `storm`: hostile: 32 threads each write a block and call `fsync`
@@ -345,11 +352,11 @@ fn close(fd: usize) {
     syscall(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
 }
 
-/// Writes blocks to the end of `fd` until one is refused: how many, and
-/// the error.
-fn fill_blocks(fd: usize) -> (usize, isize) {
+/// Writes blocks from the `from`th on to the end of `fd` until one is
+/// refused: how many it has, and the error.
+fn fill_blocks(fd: usize, from: usize) -> (usize, isize) {
     let mut data = [0; BLOCK];
-    for i in 0.. {
+    for i in from.. {
         fill(&mut data, i * BLOCK);
         let n = pwrite(fd, &data, i * BLOCK);
         if n != BLOCK as isize {
@@ -433,7 +440,7 @@ fn probe() {
         for i in 0..8 {
             zeros(fd, &mut back, i * BLOCK);
         }
-        let (blocks, error) = fill_blocks(fd);
+        let (blocks, error) = fill_blocks(fd, 0);
         field(b"blocks", blocks);
         field(b"errno", error.unsigned_abs());
         fill(&mut data, 7);
@@ -472,10 +479,58 @@ fn probe() {
     }
 }
 
+fn fills(more: usize) {
+    let fd = made(c"/v/full");
+    let mut blocks = 0;
+    let goes = [None, Some(c"/go0"), Some(c"/go1")];
+    for go in &goes[..=more] {
+        if let Some(go) = go {
+            wait_for(go);
+        }
+        let error;
+        (blocks, error) = fill_blocks(fd, blocks);
+        field(b"blocks", blocks);
+        field(b"errno", error.unsigned_abs());
+        print(b"\n");
+    }
+    check(fsync(fd) == 0, "fsync");
+}
+
+/// Checks every block of `/v/full`: how many it has.
+fn read_full() -> usize {
+    let fd = open(c"/v/full", 0);
+    check(fd >= 0, "open");
+    let (mut back, mut blocks) = ([0; BLOCK], 0);
+    loop {
+        let read = pread(fd as usize, &mut back, blocks * BLOCK);
+        if read != BLOCK as isize {
+            check(read == 0, "the end of the file");
+            close(fd as usize);
+            return blocks;
+        }
+        check(filled(&back, blocks * BLOCK), "what was written");
+        blocks += 1;
+    }
+}
+
+fn full() {
+    field(b"blocks", read_full());
+    print(b"\n");
+}
+
+fn watch() {
+    read_full();
+    print(b"reading\n");
+    while open(c"/go", 0) < 0 {
+        read_full();
+    }
+    full();
+}
+
 fn flood() {
     loop {
         let fd = made(c"/v/flood");
-        fill_blocks(fd);
+        fill_blocks(fd, 0);
         check(fsync(fd) == 0, "fsync");
         check(unlink(c"/v/flood") == 0, "unlink");
         let (files, _) = fill_files();
@@ -617,6 +672,9 @@ fn main() -> i32 {
         Some(b"across") => across(),
         Some(b"share") => share(),
         Some(b"probe") => probe(),
+        Some(b"fills") => fills(n),
+        Some(b"full") => full(),
+        Some(b"watch") => watch(),
         Some(b"flood") => flood(),
         Some(b"storm") => storm(),
         Some(b"hits") => hits(),

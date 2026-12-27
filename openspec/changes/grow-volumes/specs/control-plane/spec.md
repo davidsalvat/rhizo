@@ -3,8 +3,8 @@
 ### Requirement: Growing volumes and the store
 `rhizo volume grow` SHALL raise a volume's size or files while the VM runs, and
 `rhizo volume create --max-size` SHALL say how far it can grow.
-`rhizo volume ls` SHALL show each volume's size, what is used and the largest
-it can be. `rhizo up --store-size` larger than an existing store SHALL make it
+`rhizo volume ls` SHALL show each volume's size, the largest it can be and,
+while the kernel has it attached, what is used of it. `rhizo up --store-size` larger than an existing store SHALL make it
 larger, and a smaller one SHALL be refused. A scoped client SHALL be refused a
 growth, and the refusal SHALL be audited.
 
@@ -24,7 +24,9 @@ growth, and the refusal SHALL be audited.
 Without `--max-size` a volume SHALL be able to grow to four times its size, but
 to no more than a quarter of the largest hole in the store, or to its size if
 that is more. With `--max-size` it SHALL get that room or be refused. The reply
-SHALL say how far it can grow.
+SHALL say how far it can grow. Its number of files SHALL be able to grow to the
+most a volume can have if the largest hole holds two such volumes, and SHALL
+stay as made otherwise.
 
 #### Scenario: Two of a size
 - **WHEN** a volume of 4 GiB is made in a new store of the default size without `--max-size`, and then another

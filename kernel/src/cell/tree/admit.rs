@@ -382,8 +382,9 @@ impl Host {
         placed: &mut dyn FnMut(usize, u32, u32),
     ) -> bool {
         let n = ids.len();
-        let node = self.tree.get().get(source);
-        let capped = node.is_some_and(|n| n.cpu_max() != u32::MAX);
+        let tree = self.tree.get();
+        let node = tree.get(source);
+        let capped = node.is_some_and(|n| tree.standing(n).cpu_max != u32::MAX);
         let joins = Joins {
             enter: n,
             to: self.joining(source, n),
