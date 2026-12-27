@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
-use rhizo_fs::store::{Op, Turns};
+use rhizo_fs::store::{Growth, Op, Steps, Turns};
 use rhizo_fs::{Fs, Lock, Parked, Tables, Volume};
 use rhizo_snapshot::{HandleKind, Handles};
 use rhizo_virtio::blk::{self, BLOCK, Done};
@@ -134,13 +134,19 @@ impl Drop for Aside {
 /// The lock of a volume on disk. After each call on the volume it takes
 /// what the volume holds now out of what is set aside for it: its cache
 /// grows as cells read and write, on any CPU, and no byte counts twice. It
-/// also says whether the volume wants the disk ([`Attached::wants`]).
-struct Spin(Global<(Tables, Aside)>, Arc<AtomicBool>);
+/// also says whether the volume wants the disk ([`Attached::wants`]), and
+/// takes what was set aside for it to grow ([`Attached::more`]).
+struct Spin(Global<(Tables, Aside)>, Arc<AtomicBool>, Arc<AtomicU64>);
 
 impl Lock for Spin {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
         self.0.with(|(t, aside)| {
             f(t);
+            if self.2.load(Ordering::Relaxed) != 0 {
+                let more = self.2.swap(0, Ordering::Relaxed);
+                aside.frames += more;
+                aside.kept += more;
+            }
             aside.used(t.held());
             if t.wants_disk() {
                 self.1.store(true, Ordering::Relaxed);
@@ -163,6 +169,8 @@ struct Attached {
     volume: Volume,
     /// Frames set aside for it.
     frames: u64,
+    /// Those of them that its lock has not taken yet.
+    more: Arc<AtomicU64>,
     /// Its live view, while cells hold it.
     view: Option<u32>,
     /// Whether a call on it left something to ask for since the boot CPU
@@ -195,12 +203,20 @@ struct Receiver {
 
 /// What was asked for.
 enum Goal {
+    /// Of `shape`, to grow to `most` blocks ([`Table::room`]).
     Create {
         name: Vec<u8>,
         shape: Shape,
+        most: Option<u32>,
     },
     Attach {
         name: Vec<u8>,
+    },
+    /// To hold so many blocks and files, or what it holds now.
+    Grow {
+        name: Vec<u8>,
+        blocks: Option<u32>,
+        files: Option<u32>,
     },
     #[cfg(feature = "control")]
     Remove {
@@ -211,16 +227,48 @@ enum Goal {
     List,
 }
 
+/// What is ready for an attached volume to grow, before the table is written:
+/// after it, nothing can fail (design D3 of `grow-volumes`).
+struct Grows {
+    number: u32,
+    aside: Aside,
+    growth: Growth,
+}
+
+impl Grows {
+    /// The table is durable: the volume takes its new limits, unless it was
+    /// detached meanwhile.
+    fn take(self) {
+        let frames = self.aside.frames;
+        let volume = change(self.number, |a| {
+            a.frames += frames;
+            a.more.store(frames, Ordering::Relaxed);
+            a.volume.clone()
+        });
+        if let Some(volume) = volume {
+            core::mem::forget(self.aside); // it is the volume's
+            let grew = volume.grow(self.growth);
+            debug_assert!(grew, "made for this volume");
+        }
+    }
+}
+
+/// What follows once the table is written.
+enum Then {
+    Nothing,
+    Plan(Goal),
+    Grow(Grows),
+}
+
 /// What is done for it, one request of the disk after another.
 enum Work {
     /// Reading the store's table.
     Open(Goal),
-    /// Writing `ops`, after which `table` is the store's, and then what
-    /// `then` asks for.
+    /// Writing `ops`, after which `table` is the store's, and then `then`.
     Write {
-        ops: alloc::vec::IntoIter<Op>,
+        ops: Steps,
         table: Table,
-        then: Option<Goal>,
+        then: Then,
     },
     Attach {
         name: Vec<u8>,
@@ -283,8 +331,27 @@ static STORE: Global<Store> = Global::new(Store {
 /// ended, a volume's request was answered, or a volume was detached.
 static NEWS: AtomicBool = AtomicBool::new(false);
 
+/// If `done` is a flush that failed: fails the volumes, and the write of the
+/// store's table under way, of which something is not durable yet. The host
+/// may have told this flush, and no other, that their blocks were lost
+/// (change `fail-with-the-disk`).
+fn look_at_flush(done: &Done<'_, DirectMap>) {
+    if done.ok || !done.flush {
+        return;
+    }
+    STORE.with(|s| {
+        for a in &mut s.attached {
+            a.answered |= a.volume.flush_failed();
+        }
+        if let Some(Work::Write { ops, .. }) = &mut s.work {
+            ops.flush_failed();
+        }
+    });
+}
+
 /// Takes the disk's answer to the host's request.
 fn answered(done: &Done<'_, DirectMap>, _: u64) {
+    look_at_flush(done); // of a request that was abandoned too
     STORE.with(|s| {
         let blocks = s.sent.take().unwrap_or(0);
         if s.work.is_none() {
@@ -307,7 +374,7 @@ fn answered(done: &Done<'_, DirectMap>, _: u64) {
 fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, VolumeError> {
     let crc = crate::arch::mem::crc32c;
     match goal {
-        Goal::Create { name, shape } => {
+        Goal::Create { name, shape, most } => {
             let id = || {
                 let mut id = [0; 16];
                 RANDOM.with(|g| g.fill(&mut id));
@@ -316,11 +383,33 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
             let first = table.is_none().then(|| Table::first(id()));
             let mut ops = first.as_ref().map_or(Vec::new(), |t| t.write(crc));
             let before = table.or(first.as_ref()).expect("one of the two");
+            let room = before.room(shape, most, disk);
             let (table, more) = before
-                .create(&name, id(), shape, disk, crc)
+                .create(&name, id(), (shape, room), disk, crc)
                 .map_err(VolumeError::Table)?;
             ops.extend(more);
-            let (ops, then) = (ops.into_iter(), None);
+            let (ops, then) = (Steps::new(ops), Then::Nothing);
+            Ok(Some(Work::Write { ops, table, then }))
+        }
+        Goal::Grow {
+            name,
+            blocks,
+            files,
+        } => {
+            let not_found = VolumeError::Table(TableError::NotFound);
+            let table = table.ok_or(not_found)?;
+            let of_name = |t: &Table| t.volumes.iter().find(|v| v.name == name).cloned();
+            let now = of_name(table).ok_or(not_found)?.shape;
+            let (blocks, files) = (blocks.unwrap_or(now.blocks), files.unwrap_or(now.files));
+            let (table, ops) = table
+                .grow(&name, blocks, files, crc)
+                .map_err(VolumeError::Table)?;
+            let entry = of_name(&table).expect("it was there");
+            let then = match grows(&entry)? {
+                Some(grows) => Then::Grow(grows),
+                None => Then::Nothing,
+            };
+            let ops = Steps::new(ops);
             Ok(Some(Work::Write { ops, table, then }))
         }
         #[cfg(feature = "control")]
@@ -331,7 +420,7 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
                 .ok_or(not_found)?
                 .remove(&name, crc)
                 .map_err(VolumeError::Table)?;
-            let (ops, then) = (ops.into_iter(), None);
+            let (ops, then) = (Steps::new(ops), Then::Nothing);
             Ok(Some(Work::Write { ops, table, then }))
         }
         #[cfg(feature = "control")]
@@ -360,6 +449,50 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
     }
 }
 
+/// What the volume of `entry` needs to take the size this gives it, if it is
+/// attached: its memory, set aside by the check that every attach passes.
+/// Refused if it failed: what it acknowledged last is in doubt.
+fn grows(entry: &Entry) -> Result<Option<Grows>, VolumeError> {
+    let attached = STORE.with(|s| {
+        let all = s.attached.iter().map(|a| a.frames).sum();
+        let a = s.attached.iter().find(|a| a.id == entry.id)?;
+        Some((
+            a.number,
+            a.volume.clone(),
+            a.leaving.is_some(),
+            a.frames,
+            all,
+        ))
+    });
+    let Some((number, volume, leaving, frames, all)) = attached else {
+        return Ok(None);
+    };
+    if volume.durable().is_err() {
+        return Err(failed(leaving));
+    }
+    let more = entry.shape.memory().div_ceil(FRAME_SIZE) - frames;
+    let aside = Aside::take(more * FRAME_SIZE, all)?;
+    let none = VolumeError::NoMemory {
+        needs: more * FRAME_SIZE,
+        left: 0,
+    };
+    let growth = Growth::new(entry).ok_or(none)?;
+    Ok(Some(Grows {
+        number,
+        aside,
+        growth,
+    }))
+}
+
+/// Why a volume that failed is refused: it goes with its last grant, and
+/// attached again it works.
+fn failed(leaving: bool) -> VolumeError {
+    match leaving {
+        true => VolumeError::Busy,
+        false => VolumeError::Disk,
+    }
+}
+
 /// Takes `data`, the answer to what `work` asked for (`None`: it asked for
 /// nothing yet), and gives what it asks for next, or `None` once it is over.
 fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, VolumeError> {
@@ -372,7 +505,7 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                 Table::open(table, disk, crate::arch::mem::crc32c).map_err(VolumeError::Refused)?;
             match table {
                 Some((table, ops)) => {
-                    let (ops, then) = (ops.into_iter(), Some(goal));
+                    let (ops, then) = (Steps::new(ops), Then::Plan(goal));
                     Work::Write { ops, table, then }
                 }
                 None => match plan(goal, None, disk)? {
@@ -394,14 +527,21 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
             // Until all of it is written, the disk may hold either table:
             // the store is read again if this fails.
             STORE.with(|s| s.table = None);
-            if let Some(op) = ops.next() {
+            if let Some(op) = ops.next().map_err(|_| VolumeError::Disk)? {
                 return Ok(Some((Work::Write { ops, table, then }, op)));
             }
             let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
-            let next = then.map(|goal| plan(goal, Some(&table), disk));
+            let next = match then {
+                Then::Plan(goal) => plan(goal, Some(&table), disk),
+                Then::Grow(grows) => {
+                    grows.take();
+                    Ok(None)
+                }
+                Then::Nothing => Ok(None),
+            };
             STORE.with(|s| s.table = Some(table));
             NEWS.store(true, Ordering::Relaxed); // for who waits to list it
-            match next.transpose()?.flatten() {
+            match next? {
                 Some(work) => advance(work, None),
                 None => Ok(None),
             }
@@ -439,8 +579,10 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
             }
             let frames = aside.frames;
             let wants = Arc::new(AtomicBool::new(true));
-            let told = wants.clone();
-            let lock = |t| -> Box<dyn Lock> { Box::new(Spin(Global::new((t, aside)), told)) };
+            let more = Arc::new(AtomicU64::new(0));
+            let (told, grown) = (wants.clone(), more.clone());
+            let lock =
+                |t| -> Box<dyn Lock> { Box::new(Spin(Global::new((t, aside)), told, grown)) };
             let volume = attach.finish(lock).expect("all of it was read");
             volume.held(); // the first call: what it read comes out
             STORE.with(|s| {
@@ -451,6 +593,7 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                     id,
                     volume,
                     frames,
+                    more,
                     view: None,
                     wants,
                     due: None,
@@ -548,6 +691,7 @@ fn change<R>(number: u32, f: impl FnOnce(&mut Attached) -> R) -> Option<R> {
 /// Takes the disk's answer to request `at` of a volume: the volume's number
 /// and its tag.
 fn volume_answered(done: &Done<'_, DirectMap>, at: u64) {
+    look_at_flush(done);
     let (number, tag) = ((at >> 32) as u32, at as u32);
     let Some(volume) = change(number, |a| a.volume.clone()) else {
         return; // never: it stays until this answer
@@ -860,13 +1004,40 @@ impl Live {
     )
 )]
 impl Host {
-    /// Starts making volume `name`, empty; [`volume_result`] says how it
+    /// Starts making volume `name`, empty, which can grow to `most` blocks,
+    /// or as far as [`Table::room`] says; [`volume_result`] says how it
     /// went.
     ///
     /// [`volume_result`]: super::volume_result
-    pub fn create_volume(&mut self, name: &[u8], shape: Shape) -> Result<(), VolumeError> {
+    pub fn create_volume(
+        &mut self,
+        name: &[u8],
+        shape: Shape,
+        most: Option<u32>,
+    ) -> Result<(), VolumeError> {
         let name = name.to_vec();
-        self.start_volume(Goal::Create { name, shape })
+        self.start_volume(Goal::Create { name, shape, most })
+    }
+
+    /// Starts letting volume `name`, attached or not, hold `blocks` and
+    /// `files`, where given. Its cells go on meanwhile. Refused, or if the
+    /// disk fails the store's table, it holds what it did.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        expect(dead_code, reason = "used by the control kernel from task 2.2 on")
+    )]
+    pub fn grow_volume(
+        &mut self,
+        name: &[u8],
+        blocks: Option<u32>,
+        files: Option<u32>,
+    ) -> Result<(), VolumeError> {
+        let name = name.to_vec();
+        self.start_volume(Goal::Grow {
+            name,
+            blocks,
+            files,
+        })
     }
 
     /// Starts attaching volume `name`: its memory is set aside, then all of
@@ -955,12 +1126,11 @@ impl Host {
             Some(table) => plan(goal, Some(&table), disk)?,
             None => Some(Work::Open(goal)),
         };
-        let Some(work) = work else {
+        // Over at once if the disk has nothing to do for it.
+        if work.map_or(Ok(true), |work| go_on(work, None))? {
             STORE.with(|s| s.result = Some(Ok(None)));
             NEWS.store(true, Ordering::Relaxed);
-            return Ok(());
-        };
-        go_on(work, None)?;
+        }
         self.wire_due = 0;
         Ok(())
     }
@@ -1254,11 +1424,7 @@ impl Host {
             Ok((a.volume.clone(), a.view, a.leaving.is_some()))
         })?;
         if volume.durable().is_err() {
-            // It goes with its last grant; attached again it works.
-            return Err(match leaving {
-                true => VolumeError::Busy,
-                false => VolumeError::Disk,
-            });
+            return Err(failed(leaving));
         }
         let v = match view {
             Some(v) => v,

@@ -1,6 +1,7 @@
 //! The link to a control kernel: its console, its frames and the VM that serves them.
 
 use super::*;
+use std::sync::{Condvar, MutexGuard};
 
 /// How long a control kernel may take to boot and say hello.
 pub const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -103,9 +104,31 @@ pub(super) fn secret_of(line: &[u8]) -> Option<Secret> {
     Some(secret)
 }
 
-/// Sends frames to a VM, from any thread.
+/// Sends frames to a VM, from any thread, in the order they asked to: a
+/// `Mutex` alone lets who just sent go again before those waiting.
 #[derive(Clone)]
-pub struct Writer(pub(super) Arc<Mutex<Link>>);
+pub struct Writer(Arc<Shared>);
+
+struct Shared {
+    link: Mutex<Link>,
+    /// The next number to give, and the number whose turn it is.
+    turns: Mutex<(u64, u64)>,
+    passed: Condvar,
+}
+
+/// A turn to send; the next one's once dropped.
+struct Turn<'a>(&'a Shared);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.turns).1 += 1;
+        self.0.passed.notify_all();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl std::fmt::Debug for Writer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -116,11 +139,21 @@ impl std::fmt::Debug for Writer {
 impl Writer {
     /// One that writes to `link`.
     pub fn new(link: Link) -> Self {
-        Self(Arc::new(Mutex::new(link)))
+        Self(Arc::new(Shared {
+            link: Mutex::new(link),
+            turns: Mutex::default(),
+            passed: Condvar::new(),
+        }))
     }
 
-    pub(super) fn link(&self) -> std::sync::MutexGuard<'_, Link> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    /// Waits for those who asked before.
+    fn turn(&self) -> Turn<'_> {
+        let mut turns = lock(&self.0.turns);
+        let mine = turns.0;
+        turns.0 += 1;
+        let waits = |t: &mut (u64, u64)| t.1 != mine;
+        drop(self.0.passed.wait_while(turns, waits));
+        Turn(&self.0)
     }
 
     /// Sends bytes (whole frames) to the kernel.
@@ -131,7 +164,8 @@ impl Writer {
     /// Runs `f`, which may send, while nobody else sends or changes where
     /// it goes.
     pub fn with<T>(&self, f: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result) -> T) -> T {
-        let mut link = self.link();
+        let _turn = self.turn();
+        let mut link = lock(&self.0.link);
         f(&mut |bytes| {
             link.write_all(bytes)
                 .and_then(|()| link.flush())
@@ -142,15 +176,15 @@ impl Writer {
     /// What is sent from now on goes where `other`, held nowhere else, sent
     /// it.
     pub fn replace(&self, other: Writer) {
-        if let Some(link) = Arc::into_inner(other.0) {
-            *self.link() = link.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let Some(other) = Arc::into_inner(other.0) {
+            *lock(&self.0.link) = other.link.into_inner().unwrap_or_else(|e| e.into_inner());
         }
     }
 
     /// Nothing can be sent from now on, until [`replace`](Self::replace).
     pub fn close(&self) {
         // Has room for no byte: every write fails.
-        *self.link() = Box::new(<&mut [u8]>::default());
+        *lock(&self.0.link) = Box::new(<&mut [u8]>::default());
     }
 }
 
@@ -426,7 +460,7 @@ impl Vm {
         thread::spawn(move || read_frames(stdout, &serial, Some(&to_serial)));
         let mut vm = Vm {
             child,
-            stdin: Writer(Arc::new(Mutex::new(Box::new(stdin)))),
+            stdin: Writer::new(Box::new(stdin)),
             events,
             console: Vec::new(),
             next_id: 1,
@@ -465,7 +499,7 @@ impl Vm {
         })?;
         let tx = self.tx.take().expect("attached once");
         thread::spawn(move || read_frames(reader, &tx, None));
-        *self.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = writer;
+        self.stdin.replace(Writer::new(writer));
         self.hello(vmm, VSOCK_TIMEOUT, "on its vsock")
     }
 
@@ -606,5 +640,44 @@ impl Drop for Vm {
         if let Some(v @ vmm::Vsock::Unix { .. }) = self.vsock {
             let _ = std::fs::remove_file(v.socket());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who sends without a pause does not go again before one who waited.
+    #[test]
+    fn a_writer_lets_through_who_asked_first() {
+        struct To(mpsc::Sender<u8>);
+        impl Write for To {
+            fn write(&mut self, bytes: &[u8]) -> stdio::Result<usize> {
+                let _ = self.0.send(bytes[0]);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> stdio::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, sent) = mpsc::channel();
+        let writer = Writer::new(Box::new(To(tx)));
+        thread::scope(|s| {
+            for _ in 0..200 {
+                let other = writer.with(|send| {
+                    let asked = lock(&writer.0.turns).0;
+                    let other = s.spawn(|| writer.send(b"o"));
+                    while lock(&writer.0.turns).0 == asked {
+                        thread::yield_now();
+                    }
+                    send(b"1").unwrap();
+                    other
+                });
+                writer.send(b"2").unwrap();
+                other.join().unwrap().unwrap();
+                let order: Vec<u8> = sent.try_iter().collect();
+                assert_eq!(order, b"1o2");
+            }
+        });
     }
 }

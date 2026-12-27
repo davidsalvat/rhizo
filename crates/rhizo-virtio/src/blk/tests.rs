@@ -523,6 +523,53 @@ fn blk_whole_blocks_of_an_uneven_disk() {
     assert_eq!(probe(small).0.unwrap().blocks(), 2);
 }
 
+/// A host reports an error once: a flush that succeeded may have been told
+/// nothing because one beside it was. So it is handed over after those it
+/// was in flight with, and before one started since.
+#[test]
+fn blk_a_flush_ends_after_those_beside_it() {
+    let (mut blk, d) = disk();
+    d.borrow_mut().prompt = false;
+    let read = Op::Read {
+        block: 0,
+        blocks: 1,
+    };
+    let first = blk.submit(Op::Flush).unwrap();
+    let second = blk.submit(Op::Flush).unwrap();
+    let other = blk.submit(read).unwrap();
+    let mut next = || blk.poll().map(|done| (done.tag, done.ok, done.flush));
+    d.borrow_mut().serve(1);
+    assert_eq!(next(), None, "the first may fail for it");
+    d.borrow_mut().serve(1);
+    assert_eq!(next(), Some((other, true, false)), "reads go on");
+    let since = blk.submit(Op::Flush).unwrap();
+    let mut next = || blk.poll().map(|done| (done.tag, done.ok, done.flush));
+    assert_ne!(since, second, "not free yet");
+    d.borrow_mut().answer = 1;
+    d.borrow_mut().serve(0);
+    assert_eq!(
+        next(),
+        Some((first, false, true)),
+        "the failure comes first"
+    );
+    assert_eq!(next(), Some((second, true, true)));
+    assert_eq!(next(), None);
+    d.borrow_mut().answer = S_OK;
+    d.borrow_mut().serve(0);
+    assert_eq!(next(), Some((since, true, true)));
+
+    // Lost with the device.
+    let tags = [(); 2].map(|()| blk.submit(Op::Flush).unwrap());
+    d.borrow_mut().serve(0);
+    assert!(blk.poll().is_none());
+    blk.lose();
+    for tag in tags {
+        let done = blk.poll().expect("handed over");
+        assert_eq!((done.tag, done.ok, done.flush), (tag, false, true));
+    }
+    assert!(blk.poll().is_none());
+}
+
 #[test]
 fn blk_a_device_that_never_answers_is_lost_without_a_wait() {
     let (mut blk, d) = disk();
@@ -615,7 +662,10 @@ proptest! {
             match what % 6 {
                 0 | 1 => {
                     let block = u64::from(index) % DISK as u64;
-                    let started = blk.submit(Op::Read { block, blocks: 1 });
+                    let started = blk.submit(match index % 3 {
+                        0 => Op::Flush,
+                        _ => Op::Read { block, blocks: 1 },
+                    });
                     if let Ok(tag) = started {
                         prop_assert!(!flying[tag], "a tag in flight");
                         flying[tag] = true;
@@ -639,7 +689,7 @@ proptest! {
                     if let Some(done) = blk.poll() {
                         prop_assert!(flying[done.tag], "handed over twice");
                         flying[done.tag] = false;
-                        if done.ok {
+                        if done.ok && !done.flush {
                             done.block(0, &mut [0; BLOCK]);
                         }
                     }

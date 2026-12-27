@@ -29,5 +29,7 @@
   one in which the holder is killed while another waits, and a copy of it.
 - [x] 2.4 The time of a look through the locks of 64 cells with 256 each: over
   20 us, so a volume is bounded at 4,096 (D3).
-- [ ] 2.5 Counts: no gated count over its baseline. Verify: the pull request's
+- [x] 2.5 Counts: no gated count over its baseline. Verify: the pull request's
   run.
+  Accepted with #844, which raised `cell.view_end_insns` and
+  `cell.crowded_resume_insns`, with the reason.

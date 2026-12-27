@@ -25,6 +25,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
+    ktest_case!(volume_fails_with_a_flush_of_others),
+    ktest_case!(volume_grows_under_its_cells),
+    ktest_case!(volume_growth_refused_changes_nothing),
     ktest_case!(volumes_wait_for_the_disk_in_order),
     ktest_case!(volume_colluders),
     ktest_case!(volume_beside_an_fsync_storm),
@@ -96,6 +99,16 @@ fn wait(host: &mut Host) -> Result<(), VolumeError> {
     granted(host).map(|g| assert_eq!(g, None))
 }
 
+/// As [`wait`], with no cell running meanwhile.
+fn polled(host: &mut Host) -> Result<Option<u32>, VolumeError> {
+    loop {
+        host.poll_disk(crate::cell::now_ns());
+        if let Some(result) = volume_result() {
+            return result;
+        }
+    }
+}
+
 /// Grants live cell `cell` volume `name` at `/v`.
 fn grant(host: &mut Host, name: &[u8], cell: u32, write: bool) -> Result<u32, VolumeError> {
     host.grant_volume(name, cell, b"/v", write, b"volume")?;
@@ -110,7 +123,7 @@ fn detached(host: &mut Host, before: u64) {
 
 fn create(name: &[u8], shape: Shape) -> Result<(), VolumeError> {
     let mut host = Host::new();
-    host.create_volume(name, shape)?;
+    host.create_volume(name, shape, None)?;
     wait(&mut host)
 }
 
@@ -368,6 +381,159 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     run_until(&mut host, |h| h.finished(idle).is_some());
     assert_eq!(ended(&host, idle).1, "ready\nacross\n");
     detached(&mut host, before);
+}
+
+/// Spec `volumes`, "A failed flush is everybody's in doubt": a flush of the
+/// store's table fails while a commit of a volume is written and has asked
+/// for no flush, then the volume's own as a table is written. Each time both
+/// fail; another volume, with nothing on its way to the disk, goes on. What
+/// failed works when it is asked for again.
+fn volume_fails_with_a_flush_of_others() {
+    for (own, new) in [(false, &b"doubt0"[..]), (true, b"doubt1")] {
+        have(b"kept", SMALL);
+        have(b"small", SMALL);
+        let before = memory::RESERVE.frames();
+        let mut host = Host::new();
+        let idle = spawn(&mut host, "volume", &[b"across"]);
+        grant(&mut host, b"kept", idle, true).expect("granted");
+        run_until(&mut host, |h| h.output(idle) == Some(b"ready\n"));
+        run_until(&mut host, |_| !volumes_change());
+        let busy = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+        grant(&mut host, b"small", busy, true).expect("granted");
+        run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
+        hold_in_fsync(&mut host, busy);
+        // Its writes are answered, and nobody sends its flush.
+        hold_volume_sends(true);
+        disk::hold_answers(false);
+        settle_disk();
+        assert!(volume_commits(b"small"), "half way");
+        hold_volume_sends(!own);
+        if own {
+            disk::hold_answers(true);
+            host.poll_disk(crate::cell::now_ns()); // sends it
+        }
+        host.create_volume(new, SMALL, None).expect("started");
+        disk::fail_flush();
+        disk::hold_answers(false);
+        assert_eq!(polled(&mut host), Err(VolumeError::Disk), "own: {own}");
+        hold_volume_sends(false);
+        // Nor does it grow: its last commit is in doubt.
+        let aside = memory::RESERVE.frames();
+        host.grow_volume(b"small", None, None).expect("started");
+        assert_eq!(polled(&mut host), Err(VolumeError::Disk));
+        assert_eq!(memory::RESERVE.frames(), aside);
+        run_until(&mut host, |h| h.finished(busy).is_some());
+        let says = "going\neio\n".into();
+        assert_eq!(ended(&host, busy), (Ending::Exit(0), says), "own: {own}");
+        assert!(host.write_file(idle, b"/go", b""));
+        run_until(&mut host, |h| h.finished(idle).is_some());
+        assert_eq!(ended(&host, idle).1, "ready\nacross\n");
+        detached(&mut host, before);
+
+        let again = spawn(&mut host, "volume", &[b"rounds", b"1"]);
+        grant(&mut host, b"small", again, true).expect("granted again");
+        run_until(&mut host, |h| h.finished(again).is_some());
+        assert_eq!(ended(&host, again).1, "going\nrounds ok\n");
+        detached(&mut host, before);
+        drop(host);
+        have(new, SMALL);
+    }
+}
+
+fn grow(
+    host: &mut Host,
+    name: &[u8],
+    blocks: Option<u32>,
+    files: Option<u32>,
+) -> Result<(), VolumeError> {
+    host.grow_volume(name, blocks, files)?;
+    wait(host)
+}
+
+/// Spec `volumes`, "Full, then grown": a cell that was refused a block
+/// writes on in the same file once its volume has grown, while another
+/// reads. A growth whose table the disk failed leaves it full. No memory is
+/// kept in the end, and it holds all of it once attached again.
+fn volume_grows_under_its_cells() {
+    have(b"grows", FEW);
+    let before = taken();
+    let mut host = Host::new();
+    let writer = spawn(&mut host, "volume", &[b"fills"]);
+    grant(&mut host, b"grows", writer, true).expect("granted");
+    let mut said = String::from(" blocks=512 errno=28\n");
+    run_until(&mut host, |h| h.output(writer) == Some(said.as_bytes()));
+    let reader = spawn(&mut host, "volume", &[b"watch"]);
+    grant(&mut host, b"grows", reader, false).expect("granted");
+    run_until(&mut host, |h| h.output(reader) == Some(b"reading\n"));
+    // What it wrote is durable: a flush that fails is not its own.
+    run_until(&mut host, |_| !volumes_change());
+
+    disk::fail_flush();
+    let failed = grow(&mut host, b"grows", Some(1024), Some(256));
+    assert_eq!(failed, Err(VolumeError::Disk));
+    assert!(host.write_file(writer, b"/go0", b""));
+    said += " blocks=512 errno=28\n";
+    run_until(&mut host, |h| h.output(writer) == Some(said.as_bytes()));
+
+    assert_eq!(grow(&mut host, b"grows", Some(1024), Some(256)), Ok(()));
+    assert_eq!(grow(&mut host, b"grows", None, None), Ok(()), "as it is");
+    let largest = grow(&mut host, b"grows", Some(1 << 20), None);
+    assert!(matches!(
+        largest,
+        Err(VolumeError::Table(TableError::Largest(_)))
+    ));
+    assert!(host.write_file(writer, b"/go1", b""));
+    run_until(&mut host, |h| h.finished(writer).is_some());
+    said += " blocks=1024 errno=28\n";
+    assert_eq!(ended(&host, writer), (Ending::Exit(0), said));
+    assert!(host.write_file(reader, b"/go", b""));
+    run_until(&mut host, |h| h.finished(reader).is_some());
+    let all = "reading\n blocks=1024\n".into();
+    assert_eq!(ended(&host, reader), (Ending::Exit(0), all));
+    detached(&mut host, before.0);
+
+    // Not attached, it grows too.
+    assert_eq!(grow(&mut host, b"grows", Some(1100), None), Ok(()));
+    assert_eq!(memory::RESERVE.frames(), before.0);
+    let again = spawn(&mut host, "volume", &[b"watch"]);
+    assert!(host.write_file(again, b"/go", b""));
+    grant(&mut host, b"grows", again, false).expect("granted again");
+    run_until(&mut host, |h| h.finished(again).is_some());
+    let all = " blocks=1024\n".into();
+    assert_eq!(ended(&host, again), (Ending::Exit(0), all));
+    detached(&mut host, before.0);
+    drop(host);
+    assert_eq!(taken(), before);
+}
+
+/// Spec `volumes`: a growth that memory has no room for says what it needs,
+/// and leaves the free memory, the volume and the store as they were.
+fn volume_growth_refused_changes_nothing() {
+    let quarter = memory::shared_frames() / 4;
+    // Files are what takes memory: 512 bytes each.
+    let more = 32768 * 512 / FRAME_SIZE;
+    let shape = Shape {
+        cache: (quarter - more / 2) as u32,
+        ..FEW
+    };
+    have(b"files", shape);
+    let before = balance();
+    attach(b"files").expect("attached");
+    let (on_disk, with) = (table(), balance());
+    let mut host = Host::new();
+    let refused = grow(&mut host, b"files", None, Some(32768));
+    drop(host);
+    let Err(VolumeError::NoMemory { needs, left }) = refused else {
+        panic!("{refused:?}");
+    };
+    let taken = shape.memory().div_ceil(FRAME_SIZE);
+    assert_eq!(left, (quarter - taken) * FRAME_SIZE);
+    assert!(needs > left && needs <= more * FRAME_SIZE, "{needs}");
+    assert_eq!(balance(), with);
+    assert!(table() == on_disk, "the store's table is as it was");
+    drop(on_disk);
+    detach_volume(b"files").expect("detached");
+    assert_eq!(balance(), before);
 }
 
 /// Two of [`waiters`] fill the disk's queue, and the others wait for room.

@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap::Object;
 use rhizo_control::{Grantable, Request, VolumeBind, VolumeInfo, VolumeShape, rights};
+use rhizo_fs::BLOCK;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
 use rhizo_snapshot::{HandleKind, Handles};
@@ -51,6 +52,18 @@ pub(super) fn volume_error(name: &[u8], e: VolumeError) -> (Error, String) {
         VolumeError::Table(TableError::Full) => (
             Error::Failed,
             "the store has no room for it, or holds as many volumes as it can".into(),
+        ),
+        VolumeError::Table(TableError::Smaller) => (
+            Error::Invalid,
+            "it can hold more than that already, and a volume only grows".into(),
+        ),
+        VolumeError::Table(TableError::Largest(most)) => (
+            Error::Invalid,
+            format!(
+                "it was made to grow to {} MiB and {} files at most",
+                (u64::from(most.blocks) * BLOCK as u64) >> 20,
+                most.files
+            ),
         ),
         VolumeError::NoDisk => (Error::Failed, "this VM has no store".into()),
         VolumeError::Disk => (Error::Failed, "the store's disk failed".into()),
@@ -325,7 +338,7 @@ impl Server {
                     files: s.files,
                     cache: s.cache,
                 };
-                self.host.create_volume(name, shape)
+                self.host.create_volume(name, shape, None)
             }
             Request::VolumeRemove(_) => self.host.remove_volume(name),
             _ => self.host.read_volumes(),
