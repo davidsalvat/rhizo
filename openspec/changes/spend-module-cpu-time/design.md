@@ -36,12 +36,10 @@ what goes beyond the last of the budget is lost, at most one slice for each
 CPU and each module alive at that moment. It is never taken from what the
 agent may use itself.
 
-**An add with no CPU time is refused.** A module child with a limit of zero
-would still run its first slice, and with a budget of zero it would cost
-nothing, without end. So while the module budget has a bound, an add that
-makes a cell with a CPU time limit of zero is refused with `EDQUOT`. One
+**An add with no CPU time** is already refused, with `ETIME`
+(`built-modules-answer`), so no module runs its first slice for nothing. One
 with a tiny limit costs all it used, and once the budget is zero no limit
-above zero fits. A module of files alone makes no cell and is not refused.
+above zero fits.
 
 ## D2. What was spent is kept beside the policy, not in it
 
@@ -79,7 +77,9 @@ nor fails. `check` verifies this for every module child in the tree.
   already lowered. Its policy gets the budget in force, with nothing spent:
   one new policy for all the copies of a call, and only if something was
   spent. With the whole budget it would not fit its limits.
-- **A saved file** holds the budget in force too (`Node::spec`). The format
+- **A saved file** holds the budget in force too: `Tree::spec` gives the
+  policy and what is spent apart, so that a suspension needs no memory for
+  another policy. The format
   does not change. In a bundle, a child's policy may then name more than
   its parent's: loading already intersects each policy with the one above.
 - **A cell that moves:** see D7.
@@ -137,7 +137,8 @@ each of its descendants, having used `u` itself:
   to the old root: `Tree::spend(cell, u)`, the rule of D1 one cell lower. A
   module budget on the way falls too;
 - what is left of `u`, time past its limit, is spent by its parent as at a
-  cell's end (below);
+  cell's end: by its module budget for a module child (D1), and else by what
+  the parent may use itself (below);
 - its count starts again from zero.
 
 Then the move is the one of today, with the smaller limits. What each cell
@@ -174,7 +175,8 @@ parent left with nothing ends after its own next slice.
 **The exact sums.** For each cell, let `own` be its limit less what is
 reserved from it, and `u` its count. For each cell `c` of the subtree,
 `e(c) = u(c) - min(u(c), own(c))`. For each cell `p`, let `E(p)` be the sum
-of `e` over its children in the subtree that moves. Then after the spending
+of `e` over its children in the subtree that moves, module children apart:
+theirs falls from what is left of `p`'s module budget. Then after the spending
 and before the move, with `f(p) = own(p) - min(u(p), own(p))` in the
 subtree and `f(p) = own(p)` above it:
 
@@ -192,7 +194,9 @@ All own counts are spent first and then all excesses.
 with the limits as they will be, and changes nothing. `make`, which cannot
 fail, spends and moves. The kernel resets the counts after `make`, by
 taking off what was planned, not by writing zero: a slice that ends in
-between counts in the new place. So a move refused for its budget, its
+between counts in the new place. It does so before it lowers the quotas, so
+that no cell that runs meanwhile is over its own, and a cell that ended
+meanwhile has its count lowered where it waits to be applied to the tree. So a move refused for its budget, its
 handles, its private copies or lack of memory changes no count.
 
 **Its children.** A cell's count holds only its own use: what its ended
@@ -204,7 +208,8 @@ is taken only from what no child reserves, so the reservations always fit.
 **Suspended cells and templates.** The count of a suspended cell is in its
 snapshot and in `held_cpu`. The move takes off the second, and a resume in
 place takes the count from there and the quota from the tree, never from
-the snapshot, or the time would count twice. A frozen template's count is
+the snapshot, or the time would count twice. A file saved after the move
+says the same as they do. A frozen template's count is
 in its cell, and its copies get its limit, so after a move they get what it
 had left. A snapshot exported before the move is a file like any other:
 loaded, it has the limit and the count it had when it was taken, and
