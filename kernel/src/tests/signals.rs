@@ -227,8 +227,9 @@ fn file_and_flags(snapshot: &Snapshot) -> (Vec<u8>, Option<usize>) {
     let register = if cfg!(target_arch = "x86_64") { 14 } else { 28 };
     let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
     // The threads come before the pages: 31 registers, the thread pointer
-    // and the flags.
-    let at = bytes.windows(8).position(|w| w == mark);
+    // and the flags. Not further on, where the program's own code has the
+    // mark too.
+    let at = bytes[..4096].windows(8).position(|w| w == mark);
     let at = at.map(|at| at + (31 - register + 1) * 8);
     (bytes, at)
 }
@@ -270,9 +271,11 @@ fn a_step_stays_with_its_thread_in_copies() {
 fn a_loaded_snapshot_brings_no_flag_of_the_kernel() {
     let mut host = Host::new();
     let id = spawn(&mut host, "faults", &[b"flags"]);
-    while host.output(id) != Some(b"sleeping\n") {
+    // Not only until it says so: its slice may end before it sleeps.
+    while !host.asleep(id) {
         host.step();
     }
+    assert_eq!(host.output(id), Some(&b"sleeping\n"[..]));
     let snapshot = host.suspend(id).expect("it sleeps");
     let (mut bytes, at) = file_and_flags(&snapshot);
     let at = at.expect("the mark");

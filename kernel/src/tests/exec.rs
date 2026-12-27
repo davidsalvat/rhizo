@@ -4,6 +4,8 @@
 use super::collusion::{child, reserved};
 use super::handles::until_printed;
 use super::*;
+use crate::cell::CALL_TURN_NS;
+use core::sync::atomic::Ordering;
 use rhizo_cap::Actor;
 use rhizo_cell::quota::Quota;
 
@@ -48,11 +50,19 @@ fn start_big(host: &mut Host) -> u32 {
     start(host, &[b"run", b"/big"], &[(b"/big", big)])
 }
 
+/// Runs `host` until `done`, with calls that give the CPU back so soon that
+/// the load of `/big` is cut on the fastest machine, and a look at each turn.
+fn run_cutting(host: &mut Host, done: impl FnMut(&mut Host) -> bool) {
+    CALL_TURN_NS.store(100_000, Ordering::Relaxed);
+    host.look_every(Some(50_000));
+    host.run(done);
+    host.look_every(None);
+    CALL_TURN_NS.store(rhizo_sched::SLICE_NS, Ordering::Relaxed);
+}
+
 /// Runs `host` until `id` stopped in the middle of its load.
 fn until_cut(host: &mut Host, id: u32) {
-    host.look_every(Some(200_000));
-    host.run(|h| h.in_a_cut_call(id) || h.finished(id).is_some());
-    host.look_every(None);
+    run_cutting(host, |h| h.in_a_cut_call(id) || h.finished(id).is_some());
     assert!(host.finished(id).is_none(), "never cut");
 }
 
@@ -147,9 +157,8 @@ fn exec_failure_goes_on() {
 fn exec_gives_the_cpu_back() {
     let mut host = Host::new();
     let cell = start_big(&mut host);
-    host.look_every(Some(200_000));
     let mut cut = 0;
-    host.run(|h| {
+    run_cutting(&mut host, |h| {
         cut += u32::from(h.in_a_cut_call(cell));
         h.finished(cell).is_some()
     });

@@ -13,6 +13,7 @@ use rhizo_sched::SLICE_NS;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(domains_share_by_weight, 45),
     ktest_case!(root_weights_share_a_cpu, 25),
+    ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
@@ -96,6 +97,52 @@ fn charged_until(host: &mut Host, x: u32, y: u32, ns: u64) -> (u64, u64, u64) {
             return (a, b, longest);
         }
     }
+}
+
+/// Spec `scheduling`, "Beside two busy domains a CPU": the median delay of a
+/// cell that sleeps 1 ms at a time is by weight at most four times what it
+/// is round robin on the same host just before, and does not grow: over the
+/// second fifty sleeps it is at most twice that of the first, and a round
+/// robin delay more.
+fn a_sleeper_wakes_as_soon_by_weight() {
+    // The two medians and how long it took, `None` if longer than `most`.
+    let delays = |weight, most| {
+        let mut host = Host::new();
+        for _ in 0..2 * crate::smp::count() {
+            spawn(&mut host, "spin", &[]);
+        }
+        let id = spawn(&mut host, "threads", &[b"doze"]);
+        let spec = Spec {
+            weight,
+            ..Spec::default()
+        };
+        host.place(id, HOST, spec, 0).expect("placed");
+        assert_eq!(host.shares_by_weight(), weight != 100);
+        let t0 = now_ns();
+        host.run_until(t0.saturating_add(most), |h| h.finished(id).is_some());
+        let took = now_ns() - t0;
+        host.finished(id)?;
+        let (ending, out) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0));
+        let mut halves = out.lines().map(|l| {
+            let ns = l.strip_prefix("late_ns=").expect("a delay");
+            ns.parse::<u64>().expect("a number")
+        });
+        let halves = (
+            halves.next().expect("first"),
+            halves.next().expect("second"),
+        );
+        Some((halves, took))
+    };
+    let ((a, b), took) = delays(100, u64::MAX).expect("round robin");
+    let robin = a.max(b);
+    let Some(((first, second), _)) = delays(101, 4 * took) else {
+        panic!("a hundred sleeps took over 4 times the {took} ns of round robin");
+    };
+    assert!(
+        first.max(second) <= 4 * robin && second <= 2 * first + robin,
+        "{first} then {second} ns late by weight, {robin} round robin"
+    );
 }
 
 /// Spec `cell-hierarchy`, "Many cells do not buy CPU": on one CPU, a
