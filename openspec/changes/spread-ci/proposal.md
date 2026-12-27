@@ -20,12 +20,13 @@ and 59 to 62 minutes of machines. Its length is that of its longest job:
 - `ci --no-host` leaves the host tests out, and CI's parts use it.
 - The steps on `q35` run beside the others, in the last part.
 - The parts are dealt by times taken on the runner in use.
+- The host tests are built with light optimization.
 
 Every test still runs in each run, on the same VMMs and numbers of CPUs.
 
 ## Impact
 
 - Specs: `developer-feedback`.
-- Code: `xtask/src/{lib,parts}.rs`, `.github/workflows/ci.yml`.
+- Code: `xtask/src/{lib,parts}.rs`, `.github/workflows/ci.yml`, `Cargo.toml`.
 - A run uses 5 machines for the two KVM VMMs instead of 2; each more costs some
   2 minutes to set up and build.
