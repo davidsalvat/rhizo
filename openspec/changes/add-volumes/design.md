@@ -256,7 +256,8 @@ as the host's file system keeps its own promise for `fdatasync`.
 **Errors.** The first request that fails or is lost, a read included,
 **fails the volume**: `fsync` and every later call on it return `EIO`
 until it is detached and attached again, or the VM starts again. The other
-volumes go on, unless the device itself is lost. There is no retry: after
+volumes go on, unless the device itself is lost or a flush failed while they
+had writes on their way (change `fail-with-the-disk`). There is no retry: after
 a failed flush nobody knows what is on the disk.
 
 In the same VM the volume is attached again as at the last commit whose

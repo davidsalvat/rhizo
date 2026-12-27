@@ -511,7 +511,7 @@ impl Slow {
     /// Connects `vm`'s requests and their replies to `on`.
     pub(super) fn connect(vm: &Vm, on: vmm::Vsock, secret: &[u8]) -> Result<Self> {
         let (reader, writer) = connect(on, secret).map_err(|e| format!("the vsock: {e}"))?;
-        *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = writer;
+        vm.stdin.replace(Writer::new(writer));
         Ok(Self {
             reader,
             decoder: Decoder::new(),
@@ -707,7 +707,7 @@ pub(super) fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> 
     vm.submit(&save(transfer.host))?;
     thread::sleep(Duration::from_millis(300));
     // Both halves of the connection: `vm` holds the one it writes to.
-    *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = Box::new(std::io::sink());
+    vm.stdin.replace(Writer::new(Box::new(std::io::sink())));
     drop(host);
     let t0 = Instant::now();
     let mut host = Slow::connect(&vm, on, &secret)?;

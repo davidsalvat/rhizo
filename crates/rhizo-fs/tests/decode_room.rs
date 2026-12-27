@@ -1,11 +1,13 @@
 //! What decoding a cell's files takes in memory, measured, against what
 //! [`Fs::decode_room`] says: the kernel refuses a file by that number, and
 //! an allocation it has no room for ends it. And what a copy of a directory
-//! takes.
+//! takes, and a volume that grows.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use rhizo_fs::store::Growth;
+use rhizo_fs::store::format::{CACHE_MIN, Entry, Shape, TABLE};
 use rhizo_fs::{
     BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Lock, OpenFlags, Result, Tables, Tree,
 };
@@ -15,6 +17,8 @@ struct Counting;
 
 thread_local! {
     static HELD: Cell<(i64, i64)> = const { Cell::new((0, 0)) };
+    /// Bytes this thread may hold; past them it gets no memory.
+    static MOST: Cell<i64> = const { Cell::new(i64::MAX) };
 }
 
 fn count(bytes: i64) {
@@ -28,6 +32,10 @@ fn count(bytes: i64) {
 // allocates nothing.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let left = MOST.get().saturating_sub(HELD.get().0);
+        if layout.size() as i64 > left {
+            return std::ptr::null_mut();
+        }
         count(layout.size() as i64);
         // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.alloc(layout) }
@@ -591,4 +599,39 @@ fn descriptors_are_counted() {
     bytes.resize(bytes.len() + 16 * n + 4, 0xff);
     const { assert!(FD_MAX < 1 << 16) };
     assert!(!fits("interests", &bytes));
+}
+
+/// Spec `volumes`, "No memory for it": without memory for both bitmaps of a
+/// volume's new size there is nothing to grow it with, and what was taken is
+/// back.
+#[test]
+fn a_growth_without_memory_takes_none() {
+    let shape = Shape {
+        blocks: 10 << 18, // 10 GiB
+        files: 1000,
+        cache: CACHE_MIN,
+    };
+    let entry = Entry {
+        name: b"data".to_vec(),
+        id: [1; 16],
+        start: TABLE as u64,
+        shape,
+        room: shape,
+    };
+    let bitmap = i64::from(shape.data().div_ceil(64)) * 8;
+    let start = HELD.get().0;
+    for (left, enough) in [
+        (0, false),
+        (bitmap, false),
+        (2 * bitmap - 1, false),
+        (2 * bitmap, true),
+    ] {
+        MOST.set(start + left);
+        let growth = Growth::new(&entry);
+        MOST.set(i64::MAX);
+        assert_eq!(growth.is_some(), enough, "{left} bytes left");
+        assert_eq!(HELD.get().0 - start, if enough { left } else { 0 });
+        drop(growth);
+        assert_eq!(HELD.get().0, start);
+    }
 }

@@ -24,6 +24,10 @@ were.
 - **WHEN** a cell's write failed with `ENOSPC`, the host grows the volume, and the cell makes the same write again on the same descriptor
 - **THEN** the write succeeds, and another cell that read the volume meanwhile saw no error
 
+#### Scenario: A flush fails meanwhile
+- **WHEN** a flush of the disk fails while a volume that cells use grows
+- **THEN** the growth is answered as failed, the volume keeps its limits, and asked for again it grows
+
 #### Scenario: Past the largest
 - **WHEN** the host asks for more than the largest size the volume was made for
 - **THEN** it is refused with that size and nothing changes

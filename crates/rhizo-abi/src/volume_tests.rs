@@ -111,7 +111,9 @@ impl Rig {
             cache: CACHE_MIN,
         };
         let first = Table::first([7; 16]);
-        let (table, ops) = first.create(b"data", [1; 16], shape, 1 << 16, sum).unwrap();
+        let (table, ops) = first
+            .create(b"data", [1; 16], (shape, shape), 1 << 16, sum)
+            .unwrap();
         let mut shown = Blocks::new();
         for op in first.write(sum).into_iter().chain(ops) {
             if let Op::Write { at, data } = op {
