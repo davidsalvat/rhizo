@@ -8,7 +8,7 @@
 
 use super::*;
 use rhizo_cap::limits::WEIGHT_DEFAULT;
-use rhizo_cap::{Error as TreeError, Node};
+use rhizo_cap::{Error as TreeError, Node, Tree};
 use rhizo_sched::fair::{self, DEPTH, Flat, PERIOD_NS, Room, with_room};
 use rhizo_sched::{Sets, Share as _};
 
@@ -21,7 +21,7 @@ const RETRY_NS: u64 = 1_000_000_000;
 /// Whether node `n` takes from round robin what its weight gives it: a
 /// root (alone in its domain) of the default weight, without a cap.
 fn even(n: &Node) -> bool {
-    n.is_root() && n.weight() == WEIGHT_DEFAULT && n.cpu_max() == u32::MAX
+    n.root_cap() == Some(u32::MAX) && n.weight() == WEIGHT_DEFAULT
 }
 
 /// Whether node `n` leaves the scheduler as round robin over every CPU:
@@ -32,8 +32,8 @@ fn plain(n: &Node) -> bool {
 
 /// Whether every node of `tree` is plain, or is once cell `id` is a root
 /// with its weight.
-pub(super) fn plain_as_root(tree: &rhizo_cap::Tree, id: u32) -> bool {
-    let alone = |n: &Node| n.children() == 0 && n.cpu_max() == u32::MAX;
+pub(super) fn plain_as_root(tree: &Tree, id: u32) -> bool {
+    let alone = |n: &Node| n.children() == 0 && tree.standing(n).cpu_max == u32::MAX;
     tree.iter().all(|n| match n.id() == id {
         true => alone(n) && n.weight() == WEIGHT_DEFAULT,
         false => plain(n),
@@ -259,7 +259,7 @@ impl Host {
         let n = tree.len() + joins.enter;
         let (mut caps, mut sets) = (joins.capped, !joins.plain);
         for n in tree.iter() {
-            caps += usize::from(n.cpu_max() != u32::MAX);
+            caps += usize::from(tree.standing(n).cpu_max != u32::MAX);
             sets |= n.cpus() != 0;
         }
         let above = caps.min(DEPTH);
@@ -410,7 +410,12 @@ impl Host {
     pub(super) fn hand_down(&mut self, owed: &[(u32, u32, u32)]) {
         let (tree, now) = (self.tree.get(), now_ns());
         let parts = owed.iter().filter_map(|&(from, to, parts)| {
-            Some((from, to, parts, cap_ns(tree.get(to)?.cpu_max())?))
+            Some((
+                from,
+                to,
+                parts,
+                cap_ns(tree.standing(tree.get(to)?).cpu_max)?,
+            ))
         });
         let hand = |s: &mut Shared| {
             if let Some(f) = s.sched.shares() {
@@ -462,7 +467,8 @@ impl Host {
                 s.sched.set_sets(sets);
             }
         });
-        let nodes = || self.tree.get().iter();
+        let tree = self.tree.get();
+        let nodes = || tree.iter();
         if nodes().all(even) {
             self.admit(unweighed);
             return;
@@ -471,14 +477,15 @@ impl Host {
             key: n.id(),
             parent: (!n.is_root()).then(|| n.parent()),
             weight: n.weight().into(),
-            cap_ns: cap_ns(n.cpu_max()),
+            cap_ns: cap_ns(tree.standing(n).cpu_max),
         }));
         shares.extend(nodes().enumerate().map(|(i, n)| {
             let mut capped = lists.pop().unwrap_or_default();
             let share = flat.place(i, &mut capped);
             let root = n.is_root().then(|| n.weight().into());
-            let cap = cap_ns(n.cpu_max());
-            (n.id(), n.domain(), root, share, capped, cap)
+            let at = tree.standing(n);
+            let cap = cap_ns(at.cpu_max);
+            (n.id(), at.domain, root, share, capped, cap)
         }));
         let now = now_ns();
         self.admit(|s| {
@@ -509,21 +516,19 @@ impl Host {
     /// one. The host gives only sets that fit ([`set_fits`]). `keys` has
     /// the room.
     fn sets(&self, mut keys: Vec<(u32, u64)>) -> Option<Sets> {
-        let roots = self
-            .tree
-            .get()
-            .iter()
-            .filter(|n| n.is_root() && n.cpus() != 0);
-        let mut sets: Vec<(u32, u64)> = roots.map(|n| (n.domain(), n.cpus())).collect();
+        let tree = self.tree.get();
+        let domain = |n: &Node| tree.standing(n).domain;
+        let roots = tree.iter().filter(|n| n.is_root() && n.cpus() != 0);
+        let mut sets: Vec<(u32, u64)> = roots.map(|n| (domain(n), n.cpus())).collect();
         if sets.is_empty() {
             return None;
         }
         sets.sort_unstable();
         let set = |n: &Node| {
-            let at = sets.binary_search_by_key(&n.domain(), |s| s.0).ok()?;
+            let at = sets.binary_search_by_key(&domain(n), |s| s.0).ok()?;
             Some((n.id(), sets[at].1))
         };
-        keys.extend(self.tree.get().iter().filter_map(set));
+        keys.extend(tree.iter().filter_map(set));
         Sets::new(crate::smp::count(), keys)
     }
 

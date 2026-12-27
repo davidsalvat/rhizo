@@ -771,7 +771,7 @@ impl Host {
     /// kernel's end `socket`, the requester by its number in the
     /// approver's domain: `EAGAIN` if the channel is full.
     fn show(&self, socket: u32, p: &Pending) -> Result<(), u16> {
-        let pid = self.tree.get().get(p.cell).ok_or(ENOENT)?.pid();
+        let pid = self.tree.get().pid(p.cell).ok_or(ENOENT)?;
         let shown = Approval {
             cell: pid,
             ..p.approval.clone()

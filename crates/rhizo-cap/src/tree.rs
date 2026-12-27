@@ -4,13 +4,17 @@ use crate::limits::{CHILDREN_MAX, DEPTH_MAX, LABEL_MAX, WEIGHT_DEFAULT, WEIGHT_M
 use crate::{Egress, Error, alloc_point, modules, reserve};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 
 mod budgets;
 mod families;
+mod lag;
 use budgets::Extra;
 pub use budgets::{NetBudget, OnDeadline};
 pub use families::Asked;
 use families::Family;
+use lag::Lag;
+pub use lag::Standing;
 
 /// The parent of a root: the host, which is not a cell.
 pub const HOST: u32 = 0;
@@ -315,6 +319,11 @@ const PENDING: u8 = 1 << 4;
 /// still under it and its charges on its parent, until its walk reaches
 /// it.
 const DEAD: u8 = 1 << 5;
+/// A promoted top whose subtree's depths, domain, numbers and caps wait
+/// for its walk (design D2 of `tree-in-parts`, [`lag::Lag`]).
+const LAG: u8 = 1 << 6;
+/// Below a [`LAG`] top: its walk applied this cell, and every one below.
+const DONE: u8 = 1 << 7;
 /// The bits that make a node a top.
 const TOP: u8 = SEALED | CLOSING | PENDING;
 
@@ -343,22 +352,6 @@ impl Node {
     pub(crate) fn next_sibling(&self) -> u32 {
         self.next_sibling
     }
-    /// Its depth below the host: 1 for a root.
-    pub fn depth(&self) -> u8 {
-        self.depth
-    }
-    /// Its domain's identifier, the tenant it belongs to: never 0, unique
-    /// among the domains that
-    /// ever lived while the kernel's fresh identifiers are (see
-    /// [`Tree::add_root`]), and unchanged while the domain lives.
-    pub fn domain(&self) -> u32 {
-        self.domain
-    }
-    /// Its number inside its domain, what `getpid` returns: 1 for a root
-    /// made as one, then in the order cells join the domain.
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
     pub fn limits(&self) -> Limits {
         self.limits
     }
@@ -367,10 +360,6 @@ impl Node {
     }
     pub fn on_parent_end(&self) -> OnParentEnd {
         self.on_parent_end
-    }
-    /// Its policies, shared and immutable.
-    pub fn policy(&self) -> &Arc<Policy> {
-        &self.policy
     }
     pub fn egress(&self) -> &Egress {
         &self.policy.egress
@@ -384,8 +373,10 @@ impl Node {
     pub fn weight(&self) -> u16 {
         self.policy.weight
     }
-    pub fn cpu_max(&self) -> u32 {
-        self.policy.cpu_max
+    /// The CPU cap of a root, which waits for no promotion's record; `None`
+    /// for a child, whose cap its tree reads ([`Tree::standing`]).
+    pub fn root_cap(&self) -> Option<u32> {
+        self.is_root().then(|| self.policy.cpu_max)
     }
     pub fn cpus(&self) -> u64 {
         self.policy.cpus
@@ -428,6 +419,27 @@ impl Node {
     /// walk.
     pub fn is_dead(&self) -> bool {
         self.flags & DEAD != 0
+    }
+}
+
+/// The fields [`Tree::standing`] reads, as they are stored, for this
+/// crate's tests: outside it nothing reads them past a promotion that lags.
+#[cfg(test)]
+impl Node {
+    pub(crate) fn depth(&self) -> u8 {
+        self.depth
+    }
+    pub(crate) fn domain(&self) -> u32 {
+        self.domain
+    }
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub(crate) fn cpu_max(&self) -> u32 {
+        self.policy.cpu_max
+    }
+    pub(crate) fn policy(&self) -> &Arc<Policy> {
+        &self.policy
     }
 }
 
@@ -734,6 +746,8 @@ pub struct Tree {
     /// none, no look up the parents is needed (design D1 of
     /// `tree-in-parts`).
     tops: u32,
+    /// Promoted subtrees waiting for their walk, by top (design D2).
+    lags: Vec<Lag>,
 }
 
 /// How many cells have an egress other than `None`, and a ceiling other
@@ -819,6 +833,7 @@ impl Tree {
             room: u32::MAX,
             policed: Policed::default(),
             tops: 0,
+            lags: Vec::new(),
         }
     }
 
@@ -911,11 +926,6 @@ impl Tree {
     fn node_mut(&mut self, id: u32) -> &mut Node {
         let i = self.index(id).expect("a cell of the tree");
         &mut self.nodes[i]
-    }
-
-    /// The domain of cell `id`.
-    pub fn domain(&self, id: u32) -> Option<u32> {
-        self.get(id).map(|n| n.domain)
     }
 
     /// The root of cell `id`'s domain.
@@ -1014,11 +1024,10 @@ impl Tree {
 
     /// How many levels the subtree of `id` has below it.
     fn height(&self, sub: &[u32]) -> u8 {
-        let top = self.node(sub[0]).depth;
-        sub.iter()
-            .map(|&c| self.node(c).depth - top)
-            .max()
-            .unwrap_or(0)
+        let depth = |c: u32| self.standing(self.node(c)).depth;
+        let top = depth(sub[0]);
+        let below = sub[1..].iter().map(|&c| depth(c) - top);
+        below.max().unwrap_or(0)
     }
 
     /// What a creator would give a cell to make it as cell `id`: its
@@ -1034,7 +1043,7 @@ impl Tree {
             ceiling: Some(p.ceiling.clone()),
             label: p.label.clone(),
             weight: p.weight,
-            cpu_max: p.cpu_max,
+            cpu_max: self.standing(n).cpu_max,
             cpus: p.cpus,
             modules: p.modules.clone(),
             modules_spent: if n.moduled() { self.spent(id) } else { 0 },
@@ -1186,6 +1195,7 @@ impl Tree {
         if !p.limits.bounded() {
             return Err(Waits::Refused(Error::Unlimited));
         }
+        let domain = self.standing(p).domain;
         // The parent and its ancestors, with what waits below each and not
         // below the one before.
         let mut chain = [(HOST, 0u32, 0u64); DEPTH_MAX as usize];
@@ -1202,7 +1212,7 @@ impl Tree {
             }
             if last.0 != to {
                 // Nothing in another domain is below the parent's root.
-                let near = self.get(to).is_some_and(|n| n.domain == p.domain);
+                let near = self.domain(to) == Some(domain);
                 let mut at = if near { to } else { HOST };
                 last = (to, None);
                 while at != HOST && last.1.is_none() {
@@ -1302,8 +1312,13 @@ impl Tree {
 
     /// A cell leaves domain `id`, which closes with its last.
     fn leave(&mut self, id: u32) {
+        self.leave_many(id, 1);
+    }
+
+    /// `count` cells leave domain `id`, which closes with its last.
+    fn leave_many(&mut self, id: u32, count: u32) {
         let at = self.domain_at(id).expect("an open domain");
-        self.domains[at].members -= 1;
+        self.domains[at].members -= count;
         if self.domains[at].members == 0 {
             let closed = self.domains.remove(at);
             self.family_left(closed.family);
@@ -1395,6 +1410,9 @@ impl Tree {
     /// Clears the seal, the mark and `pending` of cell `id`: its walk
     /// ended or gave up.
     pub fn clear(&mut self, id: u32) -> Result<(), Error> {
+        if self.get(id).ok_or(Error::NotFound)?.flags & LAG != 0 {
+            return Err(Error::Closing); // its walk has cells to apply
+        }
         self.set_top(id, TOP, false)
     }
 
@@ -1484,7 +1502,7 @@ impl Tree {
         let ceiling = spec.ceiling.as_ref().unwrap_or(&spec.egress);
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
-            || spec.cpu_max > p.cpu_max()
+            || spec.cpu_max > p.policy.cpu_max
             || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
             return Err(Error::Denied);
@@ -1821,10 +1839,12 @@ impl Tree {
     /// kernel identifier); its place and domain stay. A resume is a copy
     /// (design D22): the cell takes a new number in its domain, never its
     /// old one, unless its domain has none left: then it keeps the one it
-    /// had, which no other cell got meanwhile. Returns its node, or `None`
-    /// if `old` was not in the tree or `new` was.
-    pub fn rekey(&mut self, old: u32, new: u32) -> Option<&Node> {
-        if new == HOST {
+    /// had, which no other cell got meanwhile. Returns its number
+    /// and domain, or `None` if `old` was not in the tree or `new` was, or
+    /// while the walk over its promoted subtree is not done (design D2 of
+    /// `tree-in-parts`).
+    pub fn rekey(&mut self, old: u32, new: u32) -> Option<(NonZeroU32, u32)> {
+        if new == HOST || (!self.lags.is_empty() && self.lags_at(old)) {
             return None;
         }
         let mut at = self.find(new).err()?;
@@ -1864,16 +1884,18 @@ impl Tree {
             n.parent = new;
             c = n.next_sibling;
         }
-        let d = self.domain_at(self.nodes[at].domain);
+        let domain = self.nodes[at].domain;
+        let d = self.domain_at(domain);
         if let Ok(pid) = self.next_numbers(d.expect("an open domain"), 0, 1) {
             self.nodes[at].pid = pid;
         }
+        // Never 0, so that the pair comes back in registers.
+        let pid = NonZeroU32::new(self.nodes[at].pid);
         self.rekey_extra(old, new);
         if self.gone > self.len() {
             self.tidy();
-            return self.get(new);
         }
-        Some(&self.nodes[at])
+        pid.map(|pid| (pid, domain))
     }
 
     /// Moves cell `id` under `to` ([`HOST`]: makes it a root), at `by`'s
@@ -2009,7 +2031,12 @@ impl Tree {
                 promote |= c.on_parent_end == OnParentEnd::Promote;
                 let egress = c.egress().intersect(&top.egress)?;
                 let ceiling = c.ceiling().intersect(&top.ceiling)?;
-                narrowed.push(self.narrowed(c, egress, ceiling, c.cpu_max().min(top.cpu_max))?);
+                narrowed.push(self.narrowed(
+                    c,
+                    egress,
+                    ceiling,
+                    c.policy.cpu_max.min(top.cpu_max),
+                )?);
             }
             // Below a module child, every cell cascades.
             if promote && self.in_module(to) {
@@ -2198,7 +2225,7 @@ impl Tree {
     pub fn cpu_holder(&self, mut at: u32) -> Option<u32> {
         while at != HOST {
             let n = self.node(at);
-            if n.cpu_max() != u32::MAX || n.cpus() != 0 {
+            if self.standing(n).cpu_max != u32::MAX || n.cpus() != 0 {
                 return Some(at);
             }
             at = n.parent;
@@ -2336,11 +2363,11 @@ impl Tree {
     ) -> Result<(Vec<u32>, Vec<(u32, u32, u32)>), Error> {
         let (mut caps, mut owed) = (Vec::new(), Vec::new());
         reserve(&mut caps, kept.len())?;
-        caps.extend(kept.iter().map(|&p| self.node(p).cpu_max()));
+        caps.extend(kept.iter().map(|&p| self.node(p).policy.cpu_max));
         // The capped cells that end and how many are kept below each.
         let mut capped = Vec::new();
         for &g in gone {
-            if self.node(g).cpu_max() != u32::MAX {
+            if self.node(g).policy.cpu_max != u32::MAX {
                 reserve(&mut capped, 1)?;
                 capped.push((g, 0u32));
             }
@@ -2364,7 +2391,7 @@ impl Tree {
             let mut at = self.node(p).parent;
             while at != end {
                 if let Some(i) = find(&capped, at) {
-                    *cap = (*cap).min(self.node(at).cpu_max() / capped[i].1);
+                    *cap = (*cap).min(self.node(at).policy.cpu_max / capped[i].1);
                     reserve(&mut owed, 1)?;
                     owed.push((at, p, capped[i].1));
                 }
@@ -2394,25 +2421,62 @@ impl Tree {
     /// while a walk's top is below it: that walk ends first (D5).
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
         match self.tops {
-            0 => self.remove::<false>(id, now, fresh),
-            _ => self.end_in_walk(id, now, fresh),
+            0 => self.remove::<false>(id, now, fresh, None),
+            _ => self.end_in_walk(id, now, fresh, None),
+        }
+    }
+
+    /// [`end`](Self::end) of a dead node by its walk, that leaves to the
+    /// walk over each promoted subtree what it can (design D2 of
+    /// `tree-in-parts`): the depth, domain, number and cap of every cell
+    /// below a promoted top wait in a record on that top, applied by
+    /// [`apply_lag`](Self::apply_lag) as that walk passes and read
+    /// meanwhile through [`standing`](Self::standing). `counts` holds, by
+    /// identifier, how many nodes the subtree of each `promote` child has,
+    /// itself included, as this walk counted them; `Invalid` if one is
+    /// missing. Until the record is gone, the promoted top is not ended,
+    /// moved or cleared, nor a dead node below it removed
+    /// ([`Error::Closing`]).
+    pub fn end_lagging(
+        &mut self,
+        id: u32,
+        now: u64,
+        fresh: Fresh,
+        counts: &[(u32, u32)],
+    ) -> Result<Ended, Error> {
+        match self.get(id).ok_or(Error::NotFound)?.is_dead() {
+            true => self.end_in_walk(id, now, fresh, Some(counts)),
+            false => Err(Error::Invalid),
         }
     }
 
     /// [`end`](Self::end) while a walk is open.
     #[cold]
     #[inline(never)]
-    fn end_in_walk(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
+    fn end_in_walk(
+        &mut self,
+        id: u32,
+        now: u64,
+        fresh: Fresh,
+        lag: Option<&[(u32, u32)]>,
+    ) -> Result<Ended, Error> {
         let i = self.index(id).ok_or(Error::NotFound)?;
         let n = &self.nodes[i];
         let top = n.is_sealed();
+        if n.flags & LAG != 0 {
+            return Err(Error::Closing); // a promoted top its walk applies
+        }
         if !n.is_dead() && self.climb(id).is_some() {
             // Under a walk's top (design D1 of `tree-in-parts`): the node
             // stays, with its charges and its children, for the walk.
             self.nodes[i].set(DEAD, true);
             return Ok(Ended::default());
         }
-        let ended = self.remove::<true>(id, now, fresh)?;
+        if self.in_lag(id) {
+            // Its promotion's walk is not done (D2).
+            return Err(Error::Closing);
+        }
+        let ended = self.remove::<true>(id, now, fresh, lag)?;
         if top {
             self.tops -= 1; // a dead top, which its walk removes
         }
@@ -2427,6 +2491,7 @@ impl Tree {
         id: u32,
         now: u64,
         fresh: Fresh,
+        lag: Option<&[(u32, u32)]>,
     ) -> Result<Ended, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
@@ -2470,21 +2535,44 @@ impl Tree {
             }
             i += 1;
         }
-        let mut subs = Vec::new();
+        // Each promoted subtree, listed, or with `lag` only counted (D2 of
+        // `tree-in-parts`).
+        let (mut subs, mut counts) = (Vec::new(), Vec::new());
         reserve(&mut subs, ended.promoted.len())?;
+        reserve(&mut counts, ended.promoted.len())?;
         for &p in &ended.promoted {
-            subs.push(self.subtree(p)?);
+            let Some(noted) = lag else {
+                subs.push(self.subtree(p)?);
+                continue;
+            };
+            let at = noted.binary_search_by_key(&p, |c| c.0);
+            let count = noted[at.map_err(|_| Error::Invalid)?].1;
+            #[cfg(test)]
+            assert_eq!(count as usize, self.subtree(p)?.len(), "{p} miscounted");
+            counts.push(count);
         }
         // A walk open below waits for its own end (design D5 of
         // `tree-in-parts`): only it removes or moves its top. Dead nodes
         // below are this walk's own (D2): an end walk's, which removes
         // them with its top, and those of cells that died in a subtree it
         // promotes, which go with it, still dead.
-        let below = ended.gone[1..].iter().chain(subs.iter().flatten());
-        if WALK && below.into_iter().any(|&c| self.node(c).flags & TOP != 0) {
+        // Subtrees not listed are looked at from the tops.
+        let mut below = ended.gone[1..].iter().chain(subs.iter().flatten());
+        let open = match lag {
+            Some(_) => self.walks_below(id),
+            None => WALK && below.any(|&c| self.node(c).flags & TOP != 0),
+        };
+        if open {
             return Err(Error::Closing);
         }
         let walked = WALK && self.node(id).is_dead();
+        match lag {
+            Some(_) => {
+                reserve(&mut self.lags, ended.promoted.len())?;
+                subs.resize_with(ended.promoted.len(), Vec::new);
+            }
+            None => counts.extend(subs.iter().map(|s| s.len() as u32)),
+        }
         // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
         let to = self.cpu_holder(parent).unwrap_or(HOST);
@@ -2542,12 +2630,16 @@ impl Tree {
                 _ => {
                     ended.promoted.swap(fit, k);
                     subs.swap(fit, k);
+                    counts.swap(fit, k);
                     caps.swap(fit, k);
                     weights.swap(fit, k);
                     (fit, room) = (fit + 1, room - 1);
                     continue;
                 }
             };
+            if lag.is_some() {
+                subs[k] = self.subtree(ended.promoted[k])?;
+            }
             reserve(&mut ended.unfit, 1)?;
             reserve(&mut ended.gone, subs[k].len())?;
             ended.unfit.push((ended.promoted[k], why));
@@ -2558,10 +2650,18 @@ impl Tree {
             reserve(&mut ended.refused, fit)?;
         }
         subs.truncate(fit);
+        counts.truncate(fit);
         caps.truncate(fit);
         weights.truncate(fit);
         let mut narrowed = Vec::new();
-        for ((sub, &cap), &weight) in subs.iter().zip(&caps).zip(&weights) {
+        for (((sub, &cap), &weight), &p) in
+            subs.iter().zip(&caps).zip(&weights).zip(&ended.promoted)
+        {
+            // With `lag`, the top alone: the record narrows the others.
+            let sub = match lag {
+                Some(_) => core::slice::from_ref(&p),
+                None => &sub[..],
+            };
             for &c in sub {
                 let p = &self.node(c).policy;
                 let weight = if c == sub[0] { weight } else { p.weight };
@@ -2620,12 +2720,23 @@ impl Tree {
                 _ => self.node(to).depth + 1,
             };
             let shift = self.node(p).depth - depth;
-            for &c in &subs[k] {
+            let sub = match lag {
+                Some(_) => core::slice::from_ref(&p),
+                None => &subs[k][..],
+            };
+            for &c in sub {
                 self.node_mut(c).depth -= shift;
             }
+            let mut joins = None;
             match to {
                 HOST => {
-                    self.renumber(&subs[k], domains[k], true);
+                    match lag {
+                        Some(_) => {
+                            let next = self.move_counted(p, counts[k], domains[k]);
+                            joins = Some((domains[k], next));
+                        }
+                        None => self.renumber(sub, domains[k], true),
+                    }
                     self.family_born(domains[k]);
                 }
                 _ => self.link(p, to),
@@ -2637,6 +2748,20 @@ impl Tree {
                 self.node_mut(p).set(SEALED | CLOSING, true);
                 self.tops += 1;
             }
+            if lag.is_some() && counts[k] > 1 {
+                self.node_mut(p).set(LAG, true);
+                self.lags.push(Lag {
+                    top: p,
+                    shift,
+                    joins,
+                    cap: caps[k],
+                    left: counts[k] - 1,
+                });
+            }
+        }
+        if lag.is_some() {
+            // Once for all: a cell can leave tens of thousands promoted.
+            self.lags.sort_unstable_by_key(|l| l.top);
         }
         if root == id {
             self.give_back(id, left - weights.iter().sum::<u16>());
@@ -2767,9 +2892,9 @@ impl Tree {
                 c.egress().intersect(&egress)?,
                 c.ceiling().intersect(&ceiling)?,
             );
-            narrowed.push(self.narrowed(c, e, ce, c.cpu_max())?);
+            narrowed.push(self.narrowed(c, e, ce, c.policy.cpu_max)?);
         }
-        narrowed.push(self.narrowed(n, egress, ceiling, n.cpu_max())?);
+        narrowed.push(self.narrowed(n, egress, ceiling, n.policy.cpu_max)?);
         narrowed.rotate_right(1); // in the subtree's order, its top first
         let places = places(&sub, &narrowed)?;
         Ok(Change {
@@ -2883,25 +3008,27 @@ impl Tree {
         if self.nodes.iter().filter(|n| n.depth == GONE).count() != self.gone {
             return Err("gone nodes miscounted");
         }
+        // As read: a cell whose promotion lags (design D2 of
+        // `tree-in-parts`) holds its old fields until its walk passes.
+        let at = |id| self.standing(self.node(id));
         for n in self.iter() {
-            if n.id == HOST || n.domain == 0 || n.pid == 0 {
+            let s = self.standing(n);
+            if n.id == HOST || s.domain == 0 || s.pid == Some(0) {
                 return Err("identifier, domain or number 0");
             }
             let root = self.root_of(n.id).ok_or("a broken parent chain")?;
-            let d = self.domain_at(n.domain).map(|at| self.domains[at]);
-            if n.domain != self.node(root).domain || d.is_err() {
+            let d = self.domain_at(s.domain).map(|at| self.domains[at]);
+            if s.domain != at(root).domain || d.is_err() {
                 return Err("a domain unlike its root's, or closed");
             }
-            if d.is_ok_and(|d| n.pid >= d.next_pid) {
+            if d.is_ok_and(|d| s.pid.is_some_and(|p| p >= d.next_pid)) {
                 return Err("a number not below its domain's counter");
             }
-            if n.pid >= NUMBERS_END {
+            if s.pid.is_some_and(|p| p >= NUMBERS_END) {
                 return Err("a number that is no positive `pid_t`");
             }
-            if self
-                .iter()
-                .any(|m| m.id != n.id && m.domain == n.domain && m.pid == n.pid)
-            {
+            let same = |m: &Node| (at(m.id).domain, at(m.id).pid) == (s.domain, s.pid);
+            if s.pid.is_some() && self.iter().any(|m| m.id != n.id && same(m)) {
                 return Err("a number twice in a domain");
             }
             let count = self.children(n.id).count();
@@ -2912,7 +3039,8 @@ impl Tree {
             let (mut sum, mut modules) = (budget, Limits::ZERO);
             for c in self.children(n.id) {
                 let c = self.get(c).ok_or("a child not in the tree")?;
-                if c.parent != n.id || c.depth != n.depth + 1 {
+                let below = self.standing(c);
+                if c.parent != n.id || below.depth != s.depth + 1 {
                     return Err("a child's parent or depth is wrong");
                 }
                 if c.egress().opens_beyond(n.egress()) {
@@ -2920,7 +3048,7 @@ impl Tree {
                 }
                 if !c.egress().within(n.egress())
                     || !c.ceiling().within(n.ceiling())
-                    || c.cpu_max() > n.cpu_max()
+                    || below.cpu_max > s.cpu_max
                     || !c.modules().within(n.modules())
                 {
                     return Err("a child's policy is wider than its parent's");
@@ -2949,7 +3077,7 @@ impl Tree {
             if (count > 0 || budgeted) && !n.limits.bounded() {
                 return Err("children under unbounded limits");
             }
-            if n.depth == 0 || n.depth > DEPTH_MAX || (n.is_root() != (n.depth == 1)) {
+            if s.depth == 0 || s.depth > DEPTH_MAX || (n.is_root() != (s.depth == 1)) {
                 return Err("a depth out of bounds");
             }
             if n.parent != HOST {
@@ -2972,6 +3100,7 @@ impl Tree {
         if self.iter().filter(|n| n.is_sealed()).count() != self.tops as usize {
             return Err("walks' tops miscounted");
         }
+        self.check_lags()?;
         if self.iter().any(|n| n.is_closing() && n.flags & SEALED == 0) {
             return Err("a closing top not sealed");
         }
@@ -2985,7 +3114,10 @@ impl Tree {
             return Err("roots without a memory limit miscounted");
         }
         for d in &self.domains {
-            let members = self.iter().filter(|n| n.domain == d.id).count();
+            let members = self
+                .iter()
+                .filter(|n| self.standing(n).domain == d.id)
+                .count();
             if d.members == 0 || d.members as usize != members {
                 return Err("a domain's cells miscounted");
             }

@@ -10,7 +10,7 @@ use super::shares::{Joins, To};
 use super::*;
 pub(in crate::cell) use admit::*;
 use alloc::string::String;
-use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Tree};
+use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Standing, Tree};
 use rhizo_control::audit::Kind;
 
 /// Sockets and cells the reserved roots hold.
@@ -113,7 +113,14 @@ impl Host {
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             unreachable!("just entered");
         };
-        let (pid, domain) = (n.pid(), n.domain());
+        let Standing {
+            pid: Some(pid),
+            domain,
+            ..
+        } = tree.standing(n)
+        else {
+            unreachable!("numbered as it entered");
+        };
         if !self.handles_admit(tree, &[id]) {
             self.leave_child(child);
             return Err(TreeError::Denied);
@@ -402,7 +409,10 @@ impl Host {
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             return 0;
         };
-        let (pid, domain) = (n.pid(), n.domain());
+        let Standing { pid, domain, .. } = tree.standing(n);
+        let Some(pid) = pid else {
+            return 0; // its promotion's walk numbers it, then syncs it
+        };
         let budget = budget / FRAME_SIZE;
         let held = tree.module_rooms(id).div_ceil(FRAME_SIZE);
         let apply = |cell: &mut Cell| {

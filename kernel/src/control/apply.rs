@@ -216,7 +216,7 @@ impl Server {
                 .ok_or_else(|| (Error::NoMemory, self.no_room(target, n)))?;
                 if let (Some((parent, spec)), Some(template)) = (to, template) {
                     // Each copy keeps a number unlike its template's.
-                    let skip = self.host.tree().get(template).map_or(0, |n| n.pid());
+                    let skip = self.host.tree().pid(template).unwrap_or(0);
                     for &child in &children {
                         if let Err(e) = self.host.place(child, parent, spec.clone(), skip) {
                             for &child in &children {

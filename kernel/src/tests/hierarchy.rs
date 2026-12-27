@@ -107,7 +107,7 @@ fn identifiers_are_never_used_twice() {
     assert_eq!(moved, Err(TreeError::NoMemory));
 
     assert!(host.kill(parent));
-    let domain = |id| host.tree().get(id).expect("promoted").domain();
+    let domain = |id| host.tree().domain(id).expect("promoted");
     let mut ids = [parent, a, b, asleep, domain(a), domain(b)];
     ids.sort_unstable();
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?} has one twice");
@@ -309,7 +309,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     assert!(host.fork(ids, 2).is_none(), "two copies for one number");
     assert_eq!(records(), 1, "why a copy was refused");
     let copy = host.fork(ids, 1).expect("the last number")[0];
-    assert_eq!(host.tree().get(copy).map(|n| n.pid()), Some(LAST));
+    assert_eq!(host.tree().pid(copy), Some(LAST));
     assert!(host.fork(ids, 1).is_none(), "a copy");
     let mut resumed = ids;
     for _ in 0..2 {
@@ -360,7 +360,11 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
         Ok(_) => panic!("resumed with no memory for its pages"),
     };
     assert_eq!(snapshot.origin(), moved);
-    let at = |host: &Host, id| host.tree().get(id).map(|n| (n.parent(), n.pid()));
+    let at = |host: &Host, id| {
+        let t = host.tree();
+        t.get(id)
+            .map(|n| (n.parent(), t.pid(id).expect("numbered")))
+    };
     assert_eq!(
         at(&host, moved),
         Some((parent, LAST)),
@@ -484,7 +488,7 @@ fn a_restored_cell_keeps_its_thread() {
         .expect("a copy");
     host.place(copy, HOST, Spec::default(), 0).expect("a root");
     host.place(copy, parent, child(8, 0), 0).expect("placed");
-    let pid = host.tree().get(copy).expect("placed").pid();
+    let pid = host.tree().pid(copy).expect("placed");
     assert_ne!(pid, 1, "a new number");
     host.run(|h| h.finished(copy).is_some());
     let out = alloc::format!("pid {pid} tid 1\n");
@@ -558,8 +562,8 @@ fn tree_operations() {
     let (p, c) = (host.tree().get(parent), host.tree().get(second));
     assert_eq!(p.map(|n| n.limits().memory), Some(56 * MIB));
     assert_eq!(
-        c.map(|n| (n.is_root(), n.limits().memory, n.pid())),
-        Some((true, 8 * MIB, 1))
+        c.map(|n| (n.is_root(), n.limits().memory, host.tree().pid(second))),
+        Some((true, 8 * MIB, Some(1)))
     );
     assert_ne!(host.domain(second), host.domain(parent));
 
@@ -607,7 +611,7 @@ fn cascade_and_promote() {
         assert_eq!(host.spawn_from_template(frozen, false, false), None);
         let k = host.tree().get(kept).expect("promoted");
         assert!(
-            k.is_root() && k.pid() == 1,
+            k.is_root() && host.tree().pid(kept) == Some(1),
             "a root numbered 1 in its domain"
         );
         assert_eq!(host.live(), 1, "the promoted cell runs on");
@@ -1989,7 +1993,7 @@ fn bombs() {
     let mut deepest = 0;
     host.run(|h| {
         let cells = h.tree().subtree(bomb).expect("live");
-        let depth = |c: u32| h.tree().get(c).map_or(0, |n| n.depth());
+        let depth = |c: u32| h.tree().get(c).map_or(0, |n| h.tree().standing(n).depth);
         deepest = cells.iter().map(|&c| depth(c)).fold(deepest, u8::max);
         assert!(cells.len() <= 9, "{} descendants", cells.len() - 1);
         h.finished(other).is_some()

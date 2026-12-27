@@ -581,7 +581,7 @@ impl Tree {
         reserve(&mut all, count)?;
         reserve(&mut out, count)?;
         // Nothing fails from here.
-        let depth = |id: u32| self.node(id).depth;
+        let depth = |id: u32| self.get(id).map_or(0, |n| self.standing(n).depth);
         all.extend(self.extras.iter().filter(due).map(|e| (depth(e.id), e.id)));
         all.sort_unstable();
         for &(_, id) in &all {
