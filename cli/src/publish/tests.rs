@@ -4,6 +4,7 @@
 use super::*;
 use rhizo_control::audit::{Kind, Record};
 use rhizo_control::{Body, Decoder, Item};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
@@ -214,12 +215,17 @@ fn failed(error: Error) -> Message {
     }
 }
 
-/// A port of 127.0.0.2 nobody listens on.
+/// A port of 127.0.0.2 nobody listens on. It is below those the system hands
+/// out, which another program could get before the test takes it, and apart
+/// from those of tests that run at once in this process or another.
 fn free_port() -> SocketAddrV4 {
-    let any = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
-    match any.local_addr().unwrap() {
-        std::net::SocketAddr::V4(at) => at,
-        at => panic!("{at}"),
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = TAKEN.fetch_add(1, Ordering::Relaxed);
+        let port = 15_000 + ((std::process::id() * 97 + n) % 16_000) as u16;
+        if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() {
+            return SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), port);
+        }
     }
 }
 
