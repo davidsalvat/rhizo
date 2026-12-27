@@ -363,6 +363,14 @@ impl Volume {
         self.with(|t| t.request_done(tag, ok, read))
     }
 
+    /// A flush of the disk failed, whoever asked for it: a host may tell one
+    /// flush only that blocks were lost, whichever they were. So the volume
+    /// fails, as after a request of its own that did, if it wrote blocks
+    /// that no commit made durable yet; whether it did.
+    pub fn flush_failed(&self) -> bool {
+        self.with(|t| t.disk_mut().is_some_and(|d| d.flush_failed()))
+    }
+
     /// Whether a commit is under way.
     pub fn is_committing(&self) -> bool {
         self.with(|t| t.is_committing())

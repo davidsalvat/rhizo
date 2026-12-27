@@ -44,6 +44,10 @@ static BOOT_WAITS: AtomicBool = AtomicBool::new(false);
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 static HELD: AtomicBool = AtomicBool::new(false);
 
+/// Whether the next flush handed over failed ([`fail_flush`]).
+#[cfg(feature = "ktest")]
+static FAILS: AtomicBool = AtomicBool::new(false);
+
 /// How long the disk has to answer a request before it is given up.
 const REQUEST_NS: u64 = 30_000_000_000;
 /// How long it has to answer while it is brought up.
@@ -141,6 +145,13 @@ pub fn hold_answers(hold: bool) {
     HELD.store(hold, Ordering::Relaxed);
 }
 
+/// Hands the next flush over as failed, whatever the disk says of it
+/// (tests).
+#[cfg(feature = "ktest")]
+pub fn fail_flush() {
+    FAILS.store(true, Ordering::Relaxed);
+}
+
 /// Hands over what the disk finished.
 pub fn poll(now_ns: u64) {
     // First, so that a `look` during the poll counts for the next one.
@@ -170,7 +181,10 @@ pub fn poll(now_ns: u64) {
 }
 
 fn hand_over(device: &mut Device, sent: &mut [Option<(u64, Receiver, u64)>; REQUESTS]) {
-    while let Some(done) = device.poll() {
+    #[cfg_attr(not(feature = "ktest"), expect(unused_mut, reason = "for tests"))]
+    while let Some(mut done) = device.poll() {
+        #[cfg(feature = "ktest")]
+        (done.ok &= !(done.flush && FAILS.swap(false, Ordering::Relaxed)));
         if let Some((_, to, number)) = sent[done.tag].take() {
             to(&done, number);
         }
