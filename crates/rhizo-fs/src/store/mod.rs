@@ -20,6 +20,7 @@ pub(crate) mod commit;
 pub mod format;
 mod turns;
 
+pub use commit::Growth;
 pub use turns::Turns;
 
 use crate::{BLOCK, Shared};
