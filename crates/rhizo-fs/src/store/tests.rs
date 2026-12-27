@@ -3,7 +3,7 @@
 
 use super::attach::{Attach, Last, TableError};
 use super::commit::COMMIT_MS;
-use super::format::{CACHE_MIN, Checksum, Entry, Refused, Shape, TABLE, Table, header};
+use super::format::{CACHE_MIN, Checksum, Entry, FILES_MAX, Refused, Shape, TABLE, Table, header};
 use super::*;
 use crate::{Error, Fs, Lock, OpenFlags, Tables, Volume};
 use proptest::prelude::*;
@@ -163,24 +163,20 @@ const SMALL: Shape = Shape {
 
 /// A disk with one volume of `shape`, and its entry.
 fn made(shape: Shape) -> (Disk, Entry) {
-    let mut disk = Disk::default();
-    let first = Table::first([7; 16]);
-    disk.run(&first.write(CRC), usize::MAX);
-    let (table, ops) = first.create(b"data", [1; 16], shape, BLOCKS, CRC).unwrap();
-    disk.run(&ops, usize::MAX);
-    assert_eq!(disk.table(), Ok(Some(table.clone())));
+    let (disk, table) = made_with_room(shape, shape);
     (disk, table.volumes[0].clone())
 }
 
 /// A disk with one volume of `shape` that can grow to `room`, and its table.
 fn made_with_room(shape: Shape, room: Shape) -> (Disk, Table) {
-    let (mut disk, _) = made(room);
-    let mut t = disk.table().unwrap().unwrap();
-    t.generation += 1;
-    t.volumes[0].shape = shape;
-    disk.run(&t.write(CRC), usize::MAX);
-    assert_eq!(disk.table(), Ok(Some(t.clone())));
-    (disk, t)
+    let mut disk = Disk::default();
+    let first = Table::first([7; 16]);
+    disk.run(&first.write(CRC), usize::MAX);
+    let made = first.create(b"data", [1; 16], (shape, room), BLOCKS, CRC);
+    let (table, ops) = made.unwrap();
+    disk.run(&ops, usize::MAX);
+    assert_eq!(disk.table(), Ok(Some(table.clone())));
+    (disk, table)
 }
 
 fn attach(disk: &Disk, entry: &Entry) -> Result<(Volume, Option<u64>), Refused> {
@@ -758,7 +754,9 @@ fn a_cut_while_a_volume_is_made_or_removed() {
         }
     }
     empty.run(&first.write(CRC), usize::MAX);
-    let (one, make) = first.create(b"a", [1; 16], SMALL, BLOCKS, CRC).unwrap();
+    let (one, make) = first
+        .create(b"a", [1; 16], (SMALL, SMALL), BLOCKS, CRC)
+        .unwrap();
     let mut full = empty.clone();
     full.run(&make, usize::MAX);
     let (none, remove) = one.remove(b"a", CRC).unwrap();
@@ -786,7 +784,9 @@ fn a_cut_while_a_volume_is_made_or_removed() {
 fn a_table_whose_flush_failed_is_durable_before_it_is_used() {
     let (disk, _) = made(SMALL);
     let one = disk.table().unwrap().unwrap();
-    let (two, ops) = one.create(b"new", [2; 16], SMALL, BLOCKS, CRC).unwrap();
+    let (two, ops) = one
+        .create(b"new", [2; 16], (SMALL, SMALL), BLOCKS, CRC)
+        .unwrap();
     let mut after = [0, 0];
     for failed in (0..ops.len()).filter(|&i| matches!(ops[i], Op::Flush)) {
         for seed in 0..64 {
@@ -832,7 +832,9 @@ fn a_volume_with_room_keeps_to_its_size() {
     let (disk, t) = made_with_room(SMALL, room);
     let entry = &t.volumes[0];
     // The next volume goes after its room.
-    let (two, _) = t.create(b"b", [2; 16], SMALL, BLOCKS, CRC).unwrap();
+    let (two, _) = t
+        .create(b"b", [2; 16], (SMALL, SMALL), BLOCKS, CRC)
+        .unwrap();
     assert_eq!(two.volumes[1].start, entry.start + room.region());
 
     let mut m = Machine::new(disk, entry);
@@ -865,6 +867,43 @@ fn a_volume_with_room_keeps_to_its_size() {
     assert_eq!(Machine::new(m.disk, entry).dump()["/v/f"], Some(full));
 }
 
+/// Design D2 of `grow-volumes`: four times the size within a quarter of the
+/// largest hole, or the size; or what was asked for, or nothing.
+#[test]
+fn a_new_volume_gets_room_by_its_size_and_the_store() {
+    let store = Table::first([7; 16]);
+    let gib = |n: u64| (n << 30 >> 12) as u32;
+    let disk = gib(16).into();
+    let of = |blocks| Shape {
+        blocks,
+        files: 1024,
+        cache: 1024,
+    };
+    let room = |blocks, most| store.room(of(blocks), most, disk);
+    let near = |a: u32, b| (b - b / 30..=b).contains(&a);
+    assert!(near(room(gib(1), None).blocks, gib(4)));
+    assert!(room(gib(1), None).region() <= disk / 4);
+    assert_eq!(room(256, None).blocks, 1024);
+    assert_eq!(room(gib(4), None).blocks, gib(4));
+    assert_eq!(room(gib(1), Some(gib(9))).blocks, gib(9));
+    assert_eq!(room(gib(4), None).files, FILES_MAX);
+    // Another like it fits, and is not kept out by room for more files.
+    let add = |t: &Table, name: &[u8], blocks, most| {
+        let room = t.room(of(blocks), most, disk);
+        t.create(name, [1; 16], (of(blocks), room), disk, CRC)
+    };
+    for blocks in [gib(4), disk as u32 / 100 * 49] {
+        let (one, _) = add(&store, b"a", blocks, None).unwrap();
+        assert!(add(&one, b"b", blocks, None).is_ok(), "{blocks}");
+    }
+    let refused = |blocks, most| add(&store, b"a", blocks, most).unwrap_err();
+    assert_eq!(refused(gib(1), Some(gib(16))), TableError::Full);
+    assert_eq!(refused(gib(1), Some(gib(1) - 1)), TableError::Invalid);
+    assert_eq!(refused(gib(1), Some(u32::MAX)), TableError::Invalid);
+    assert_eq!(refused(0, None), TableError::Invalid);
+    assert_eq!(refused(u32::MAX, None), TableError::Invalid);
+}
+
 #[test]
 fn volumes_get_holes_and_never_what_was_there() {
     let shape = SMALL;
@@ -872,7 +911,7 @@ fn volumes_get_holes_and_never_what_was_there() {
     let mut t = Table::first([7; 16]);
     let mut d = Disk::default();
     d.run(&t.write(CRC), usize::MAX);
-    let add = |t: &Table, name: &[u8], id| t.create(name, [id; 16], shape, disk, CRC);
+    let add = |t: &Table, name: &[u8], id| t.create(name, [id; 16], (shape, shape), disk, CRC);
     for (id, name) in [b"a", b"b", b"c"].into_iter().enumerate() {
         let (next, ops) = add(&t, name, id as u8).unwrap();
         d.run(&ops, usize::MAX);
@@ -1460,7 +1499,9 @@ fn a_volume_that_sent_nothing_goes_on_after_a_failed_flush() {
 fn a_table_is_not_durable_after_a_flush_that_failed_for_a_volume() {
     let (disk, _) = made(SMALL);
     let one = disk.table().unwrap().unwrap();
-    let (two, ops) = one.create(b"new", [2; 16], SMALL, BLOCKS, CRC).unwrap();
+    let (two, ops) = one
+        .create(b"new", [2; 16], (SMALL, SMALL), BLOCKS, CRC)
+        .unwrap();
     for (point, seed) in (0..=ops.len()).flat_map(|p| (0..64).map(move |s| (p, s))) {
         let mut d = disk.clone();
         let mut steps = Steps::new(ops.clone());

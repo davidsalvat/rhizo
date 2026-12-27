@@ -39,7 +39,9 @@ there already.
   does not make attaches slower.
 - The room for files is the most a volume can have (32,768) unless the store
   gets a larger limit. It costs about 37 MiB of the store's addresses for the
-  two logs, and saves an option.
+  two logs, and saves an option. **In a small store it would be most of it**,
+  so a volume gets it only if two such volumes fit in the largest hole;
+  otherwise its files cannot grow past what it was made with.
 - The room for blocks costs its own addresses, and 1.7% more for the logs.
 
 Whatever compares regions uses the room: the checks of a table (overlaps, the
@@ -72,6 +74,8 @@ what it got. In a new store of 16 GiB:
 | 4 GiB | 4 GiB, its size: a second one fits |
 | 1 MiB | 4 MiB |
 
+All of it counts in that quarter: logs, cache and the room for files (D1).
+
 A volume at its largest cannot grow; the error says so and names that size.
 
 **The store must be able to grow too**, or its first size would be the limit
@@ -103,6 +107,12 @@ Its cells run all the time; they wait for its lock in step 4 only. From 1 to
 10 GiB that copies two bitmaps of 32 KiB into two of 320 KiB, which were
 allocated and cleared before. The time in the kernel is to be measured (D7);
 on a host the copy took 2 us, 14 at most of 200.
+
+**A flush that fails meanwhile**, whoever sent it, fails the growth as it fails
+any write of the table (`fail-with-the-disk`): the attached volume keeps its
+old limits, and if it had writes in doubt itself, it fails as well. One that
+fails after step 4 leaves the new limits, whose table was durable by then. A
+volume that is detached before step 4 is grown in the table alone.
 
 **A power loss** before the header of step 3 is on disk leaves the old limits,
 after it the new ones. Both are right for what the volume holds: all of it is

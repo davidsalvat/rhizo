@@ -338,7 +338,7 @@ impl Server {
                     files: s.files,
                     cache: s.cache,
                 };
-                self.host.create_volume(name, shape)
+                self.host.create_volume(name, shape, None)
             }
             Request::VolumeRemove(_) => self.host.remove_volume(name),
             _ => self.host.read_volumes(),

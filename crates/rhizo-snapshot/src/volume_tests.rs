@@ -23,7 +23,9 @@ fn on_disk() -> Volume {
         cache: CACHE_MIN,
     };
     let first = Table::first([7; 16]);
-    let (table, ops) = first.create(b"v", [1; 16], shape, 1 << 16, sum).unwrap();
+    let (table, ops) = first
+        .create(b"v", [1; 16], (shape, shape), 1 << 16, sum)
+        .unwrap();
     let mut disk = std::collections::BTreeMap::new();
     for op in ops {
         if let Op::Write { at, data } = op {
