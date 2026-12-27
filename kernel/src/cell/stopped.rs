@@ -20,7 +20,9 @@ use rhizo_sched::Stopped;
 const PUTS: usize = if cfg!(feature = "ktest") { 8 } else { 512 };
 
 /// The cell each CPU was told to leave as a walk marked its subtree (0:
-/// none): written under the host's lock.
+/// none): written under the host's lock, under which a CPU also takes or
+/// joins a cell, so none enters it untold. A CPU that left it by a system
+/// call first keeps the word: that cell's next slice there is a short one.
 static LEAVE: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// Whether `cpu`, interrupted in cell `id`, leaves it now, its slice cut:

@@ -313,16 +313,36 @@ fn a_closing_gang_stops_within_a_slice() {
         ("threads", &[&b"gang"[..], b"0"][..], 2),
         ("spin", &[][..], 1),
     ] {
-        let id = spawn(&mut host, name, args);
-        let mut marked = false;
-        run_until(&mut host, "every CPU leaves", |h| {
-            if !marked && h.cpus_on(id) >= others.min(cpus) {
+        let cpus = others.min(cpus);
+        let mut id = spawn(&mut host, name, args);
+        // Alone, the boot CPU could take it again after each look, which
+        // wakes no other CPU: with one more to run, it wakes one, and the
+        // walk is over the one of the two that runs there.
+        let mut beside = (cpus == 1).then(|| spawn(&mut host, "spin", &[]));
+        let (mut marked, mut left) = (false, false);
+        host.run_until(now_ns() + 10_000 * MS, |h| {
+            if let Some(beside) = &mut beside
+                && h.cpus_on(*beside) != 0
+            {
+                core::mem::swap(&mut id, beside);
+            }
+            if !marked && h.cpus_on(id) >= cpus {
+                if let Some(beside) = beside.take() {
+                    assert!(h.kill(beside));
+                }
+                // The CPU whose slice just ended takes it again.
+                while cpus != 0 && h.cpus_on(id) == 0 {
+                    core::hint::spin_loop();
+                }
                 TICKS.store(u32::MAX, Ordering::Relaxed);
                 h.stop_tree(id).expect("stopped");
                 marked = true;
             }
-            marked && h.cells_stopped().0 == 1
+            left = marked && h.cells_stopped().0 == 1;
+            left
         });
+        assert!(marked, "{name} never ran on {cpus} other CPUs");
+        assert!(left, "every CPU leaves {name}");
         TICKS.store(2, Ordering::Relaxed);
         host.let_go_on(id);
         assert_eq!(host.cells_stopped(), (0, 0));
