@@ -16,6 +16,7 @@ mod busy;
 mod parts;
 mod ports;
 mod usage;
+mod volumes;
 
 use crate::bench::{Metric, summarize};
 use crate::report::Failure;
@@ -438,6 +439,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         selfcheck: None,
         control: true,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: false,
     }
@@ -470,7 +472,7 @@ impl Vm {
             vmm,
             &Guest::Rhizo(kernel.to_path_buf()),
             &opts,
-            None,
+            opts.store,
             &scratch,
         )?;
         cmd.stdin(Stdio::piped())
@@ -3967,6 +3969,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .expected("every byte in its place, a third of a loud cell's for another, and replies")
             .actual(why)
             .hint("`Server::flush` in `kernel/src/control.rs` and `kernel/src/cell/inbound.rs`")
+            .reproduce(reproduce)
+            .into_error()
+    })?;
+    let volumes = volumes::check(vmm, accel, kernel)
+        .and_then(|()| volumes::commands(vmm, accel, kernel, rhizo));
+    volumes.map_err(|why| {
+        Failure::new("control", "volumes, asked for in frames and with `rhizo`")
+            .expected("what `add-volumes` says of each request")
+            .actual(why)
+            .hint("`kernel/src/control/volumes.rs`")
             .reproduce(reproduce)
             .into_error()
     })?;
