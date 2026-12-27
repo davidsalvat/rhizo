@@ -17,6 +17,8 @@
   - limited children started from one private program take no more than their
     limits;
   - a cell without a limit that maps private files, limited later, counts them.
+  In main (#773) with its tests. Left: a test of the last case, a cell limited
+  after it mapped private files.
 - [ ] 4. No gated count is worse; `workload.dynamic_run_insns`,
   `cell.cow_fault_insns`, `cell.child_spawn_insns` and the counts of forks are
   level. Verify with the instruction counts of CI.

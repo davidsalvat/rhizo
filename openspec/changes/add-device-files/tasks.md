@@ -8,5 +8,7 @@
   `devices.c` prints the same as a cell and on Linux; host tests of a long
   read cut at every piece, copied in the middle, and with its descriptor
   closed.
-- [ ] 1.3 Both architectures, and the instruction counts, in the joined run.
+- [x] 1.3 Both architectures, and the instruction counts, in the joined run.
   Verify: no gated count over its baseline.
+  Accepted with #823: `cell.file_write_read_insns` on x86_64, 3,881,734 to
+  3,960,678, of which 4,391 are of this change.

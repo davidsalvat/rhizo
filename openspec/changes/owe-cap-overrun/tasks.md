@@ -9,5 +9,5 @@
 - [x] 1.3 In-kernel tests: CPU time over 20 periods at least, on 1 and 4 CPUs,
   caps of 0.05 and 0.5, with and without long calls; each fails on main.
 - [x] 1.4 A held cell is killed, suspended and ended by a signal at once.
-- [ ] 1.5 Instruction counts: `cell.switch`, `shares.switch` and
+- [x] 1.5 Instruction counts: `cell.switch`, `shares.switch` and
   `cell.pipe_rtt` unchanged; the cost of a capped slice stated.
