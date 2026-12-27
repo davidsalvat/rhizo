@@ -639,8 +639,11 @@ fn a_lagging_promotion_without_memory_changes_nothing() {
     ] {
         t.add_child(id, parent, s, Actor::Host, &none).unwrap();
     }
+    // A kill is never refused, so its bits take no memory (D5).
+    FAIL_IN.with(|f| f.set(Some(0)));
     t.seal(TOP).unwrap();
     t.mark(TOP).unwrap();
+    FAIL_IN.with(|f| f.set(None));
     t.end(TOP, 0, &mut fresh()).unwrap();
     let counts = [(20, 3), (30, 1)];
     let (ended, failed) =

@@ -150,11 +150,13 @@ impl Tree {
         !self.lags.is_empty() && self.above(id).any(|n| n.flags & LAG != 0)
     }
 
-    /// Whether a walk other than `id`'s has its top below `id`: a look up
-    /// from each open top, none with only `id`'s open.
+    /// Whether a walk other than `id`'s has its top below `id`: one pass
+    /// over the nodes, as the removal of `id` takes, and a look up from
+    /// each top; neither with only `id`'s open. (A list of the tops would
+    /// take memory, which a seal must not: design D5 of `tree-in-parts`.)
     pub(super) fn walks_below(&self, id: u32) -> bool {
-        let mut others = self.tops.iter().filter(|&&t| t != id);
-        others.any(|&t| self.is_ancestor(id, t))
+        let mut tops = self.iter().filter(|n| n.is_sealed());
+        self.tops > 1 && tops.any(|n| self.is_ancestor(id, n.id))
     }
 
     /// Promoted top `p` with `count` nodes moves into fresh domain `domain`
@@ -175,13 +177,9 @@ impl Tree {
         first + 1
     }
 
-    /// Node `old` is now `new`: the lists of tops and records follow it, in
-    /// place (no room needed).
-    pub(super) fn rekey_tops(&mut self, old: u32, new: u32) {
-        if let Ok(i) = self.tops.binary_search(&old) {
-            self.tops[i] = new;
-            self.tops.sort_unstable();
-        }
+    /// Node `old` is now `new`: its record follows it, in place (no room
+    /// needed).
+    pub(super) fn rekey_lag(&mut self, old: u32, new: u32) {
         if let Some(i) = self.lag_at(old) {
             self.lags[i].top = new;
             self.lags.sort_unstable_by_key(|l| l.top);
@@ -237,13 +235,9 @@ impl Tree {
         }
     }
 
-    /// The records, the lists of tops and the marks say the same (for
+    /// The records and the marks say the same (for
     /// [`check`](Self::check)).
     pub(super) fn check_lags(&self) -> Result<(), &'static str> {
-        let tops = self.iter().filter(|n| n.is_sealed()).map(|n| n.id);
-        if tops.ne(self.tops.iter().copied()) {
-            return Err("walks' tops listed wrongly");
-        }
         let lagging = self.iter().filter(|n| n.flags & LAG != 0);
         if lagging.map(|n| n.id).ne(self.lags.iter().map(|l| l.top)) {
             return Err("lagging tops listed wrongly");

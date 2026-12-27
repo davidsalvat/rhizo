@@ -736,10 +736,10 @@ pub struct Tree {
     /// not `Full`: with none of either, no exposure can leave a ceiling
     /// (design D10 of `park-idle-cells`, the check's fast path).
     policed: Policed,
-    /// Nodes that are the top of a walk (sealed, closing or pending), by
-    /// identifier: with none, no look up the parents is needed (design D1
-    /// of `tree-in-parts`).
-    tops: Vec<u32>,
+    /// Nodes that are the top of a walk (sealed, closing or pending): with
+    /// none, no look up the parents is needed (design D1 of
+    /// `tree-in-parts`).
+    tops: u32,
     /// Promoted subtrees waiting for their walk, by top (design D2).
     lags: Vec<Lag>,
 }
@@ -826,7 +826,7 @@ impl Tree {
             unreserved: 0,
             room: u32::MAX,
             policed: Policed::default(),
-            tops: Vec::new(),
+            tops: 0,
             lags: Vec::new(),
         }
     }
@@ -1323,7 +1323,7 @@ impl Tree {
     /// [`DEPTH_MAX`] looks, and none while no walk is open.
     #[inline]
     pub fn closing_top(&self, id: u32) -> Option<u32> {
-        match self.tops.len() {
+        match self.tops {
             0 => None,
             _ => self.climb(id),
         }
@@ -1347,7 +1347,7 @@ impl Tree {
     /// [`Error::Closing`] if `id` is in the subtree of a walk's top.
     #[inline(always)]
     fn unsealed(&self, id: u32) -> Result<(), Error> {
-        match self.tops.len() {
+        match self.tops {
             0 => Ok(()),
             _ => self.unsealed_climb(id),
         }
@@ -1362,34 +1362,17 @@ impl Tree {
         }
     }
 
-    /// Sets or clears `bit` of the walk on cell `id`, listing the tops.
+    /// Sets or clears `bit` of the walk on cell `id`, counting the tops.
     fn set_top(&mut self, id: u32, bit: u8, on: bool) -> Result<(), Error> {
-        let was = self.get(id).ok_or(Error::NotFound)?.is_sealed();
-        if !was && on {
-            reserve(&mut self.tops, 1)?;
-        }
-        let n = self.node_mut(id);
+        let n = self
+            .index(id)
+            .map(|i| &mut self.nodes[i])
+            .ok_or(Error::NotFound)?;
+        let was = n.is_sealed();
         n.set(bit, on);
-        match (was, n.is_sealed()) {
-            (false, true) => self.top_in(id),
-            (true, false) => self.top_out(id),
-            _ => {}
-        }
+        let now = n.is_sealed();
+        self.tops = self.tops + u32::from(now) - u32::from(was);
         Ok(())
-    }
-
-    /// Node `id` became a top (room reserved in `tops`).
-    fn top_in(&mut self, id: u32) {
-        if let Err(at) = self.tops.binary_search(&id) {
-            self.tops.insert(at, id);
-        }
-    }
-
-    /// Node `id` is no longer a top.
-    fn top_out(&mut self, id: u32) {
-        if let Ok(at) = self.tops.binary_search(&id) {
-            self.tops.remove(at);
-        }
     }
 
     /// Seals cell `id`, the top of a walk (design D1 of `tree-in-parts`):
@@ -1892,7 +1875,7 @@ impl Tree {
             n.parent = new;
             c = n.next_sibling;
         }
-        self.rekey_tops(old, new);
+        self.rekey_lag(old, new);
         // A cell whose promotion lags is numbered by its walk (D2 of
         // `tree-in-parts`).
         let d = self.domain_at(self.nodes[at].domain);
@@ -2431,7 +2414,7 @@ impl Tree {
     /// over it, with the dead nodes it holds (D2). [`Error::Closing`]
     /// while a walk's top is below it: that walk ends first (D5).
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
-        match self.tops.len() {
+        match self.tops {
             0 => self.remove::<false>(id, now, fresh, None),
             _ => self.end_in_walk(id, now, fresh, None),
         }
@@ -2489,7 +2472,7 @@ impl Tree {
         }
         let ended = self.remove::<true>(id, now, fresh, lag)?;
         if top {
-            self.top_out(id); // a dead top, which its walk removes
+            self.tops -= 1; // a dead top, which its walk removes
         }
         Ok(ended)
     }
@@ -2577,9 +2560,6 @@ impl Tree {
             return Err(Error::Closing);
         }
         let walked = WALK && self.node(id).is_dead();
-        if walked {
-            reserve(&mut self.tops, ended.promoted.len())?;
-        }
         match lag {
             Some(_) => {
                 reserve(&mut self.lags, ended.promoted.len())?;
@@ -2760,7 +2740,7 @@ impl Tree {
                 // A walk goes on over it (D2), its cells stopped: it is
                 // that walk's top, sealed and marked.
                 self.node_mut(p).set(SEALED | CLOSING, true);
-                self.tops.push(p);
+                self.tops += 1;
             }
             if lag.is_some() && counts[k] > 1 {
                 self.node_mut(p).set(LAG, true);
@@ -2773,9 +2753,8 @@ impl Tree {
                 });
             }
         }
-        if walked {
+        if lag.is_some() {
             // Once for all: a cell can leave tens of thousands promoted.
-            self.tops.sort_unstable();
             self.lags.sort_unstable_by_key(|l| l.top);
         }
         if root == id {
@@ -3111,6 +3090,9 @@ impl Tree {
         }
         if policed != self.policed {
             return Err("policed cells counted other than afresh");
+        }
+        if self.iter().filter(|n| n.is_sealed()).count() != self.tops as usize {
+            return Err("walks' tops miscounted");
         }
         self.check_lags()?;
         if self.iter().any(|n| n.is_closing() && n.flags & SEALED == 0) {
