@@ -7,6 +7,7 @@ mod accel;
 mod cells;
 mod children;
 mod compare;
+mod dataset;
 mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
@@ -18,6 +19,7 @@ use accel::*;
 use cells::*;
 use children::*;
 pub use compare::compare_with_vms;
+pub use dataset::dataset;
 use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;

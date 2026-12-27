@@ -24,15 +24,18 @@ const DETERMINISTIC: [&str; 4] = [
 ];
 
 /// Metrics for which higher is better (every other metric: lower is).
-const HIGHER_IS_BETTER: [&str; 8] = [
+const HIGHER_IS_BETTER: [&str; 11] = [
     "control.published_down_mib_s",
     "control.published_up_mib_s",
     "density.cells",
     "density.ops_per_s",
     "density.oom_cells",
     "density.returned_bytes",
+    "volume.dataset_read_mib_s",
     "volume.read_mib_s",
+    "volume.write_cached_mib_s",
     "volume.write_mib_s",
+    "volume.write_small_cache_mib_s",
 ];
 
 /// Metrics reported and never gated, whatever the baseline holds: the
@@ -45,6 +48,8 @@ const REPORTED_ONLY: [&str; 1] = ["covert."];
 pub enum Only {
     Laptop,
     Server,
+    /// Copies of a template that holds a volume of 1 GiB.
+    Dataset,
     /// The Node.js workload (change `add-node-workload`).
     Node,
     /// The control plane's figures (change `measure-control-path`).
@@ -161,12 +166,13 @@ impl Options {
                     o.workload = Some(match value("--workload")?.as_str() {
                         "laptop" => Only::Laptop,
                         "server" => Only::Server,
+                        "dataset" => Only::Dataset,
                         "node" => Only::Node,
                         "control" => Only::Control,
                         other => {
                             return Err(format!(
-                                "unknown workload `{other}` (expected laptop, server, node or \
-                                 control)"
+                                "unknown workload `{other}` (expected laptop, server, dataset, \
+                                 node or control)"
                             ));
                         }
                     });
@@ -569,6 +575,11 @@ fn measure(opts: &Options) -> Result<Results> {
         let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
         if opts.cells_only {
             measure_cells(opts, &mut metrics, &mut skipped)?;
+            let before = skipped.len();
+            crate::workloads::dataset(opts, &mut metrics, &mut skipped)?;
+            if let Some((what, why)) = skipped.get(before) {
+                return Err(format!("not measured: {what}: {why}"));
+            }
         } else if opts.icount_only {
             crate::profile::measure_icount(&mut metrics, &mut skipped)?;
         } else if opts.workload == Some(Only::Node) {
