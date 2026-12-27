@@ -135,6 +135,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         pinned: up.pin,
         production: up.production,
         leave_free: !up.unlimited,
+        store: store.as_ref().map(|(path, _)| path.clone()),
     }
     .write(dir)?;
     own.extend(xtask::hostnet::host_address(vmm).parse::<std::net::Ipv4Addr>());
