@@ -67,6 +67,7 @@ mod threads;
 mod usage;
 mod views;
 mod volumes;
+mod walks;
 mod wasm;
 
 use boot::*;
@@ -98,6 +99,7 @@ const AREAS: &[&[TestCase]] = &[
     leaks::ALL,
     speculation::ALL,
     hierarchy::ALL,
+    walks::ALL,
     modules::ALL,
     collusion::ALL,
     handles::ALL,
