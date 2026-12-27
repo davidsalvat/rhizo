@@ -240,8 +240,8 @@ fn a_turn_waits_for_the_cards_address() {
     }
     let (mut host, terms) = fake_host();
     let expected = opened_alone(&mut host, terms);
-    let (link, replies): (fn(bool), fn(bool)) = (Host::hold_accel_link, Host::hold_accel_replies);
-    for (hold, back) in [(link, false), (replies, false), (replies, true)] {
+    let holds = [Host::hold_accel_link, Host::hold_accel_replies];
+    for (hold, back) in [(holds[0], false), (holds[1], false), (holds[1], true)] {
         let Some(id) = turn_without_address(&mut host, terms, hold, back) else {
             arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
             return;
