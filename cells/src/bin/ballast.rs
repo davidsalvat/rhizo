@@ -15,10 +15,7 @@
 //! with `churn`, argument 2 MiB (default 8) every 50 ms, for ever (design
 //! D3 of `report-what-stays-free`). With `more` as argument 3, once it
 //! has read its pages back it asks for 1 MiB and prints `refused` if it
-//! gets `ENOMEM` (change `finite-default-limits`). With `some` it reads
-//! every page back, writes those of the first 4 MiB and prints `checked`;
-//! woken, it unmaps them all, prints `gone` and sleeps again (change
-//! `count-inherited-memory`).
+//! gets `ENOMEM` (change `finite-default-limits`).
 #![no_std]
 #![no_main]
 
@@ -121,19 +118,12 @@ fn main() -> i32 {
         // SAFETY: as above.
         let v = unsafe { w.read_volatile() };
         check(v == page as u64 + 1, "page contents");
-        if mode == b"write" || mode == b"first" || mode == b"some" && page < 1024 {
+        if mode == b"write" || mode == b"first" {
             // SAFETY: as above.
             unsafe { w.write_volatile(v + 1) };
         }
     }
     print(b"checked\n");
-    if mode == b"some" {
-        sleep_ns(3_600_000_000_000);
-        let gone = syscall(nr::MUNMAP, [p as usize, size, 0, 0, 0, 0]);
-        check(gone == 0, "munmap");
-        print(b"gone\n");
-        sleep_ns(3_600_000_000_000);
-    }
     if arg(3) == Some(b"more") {
         let more = [0, 1 << 20, 3, 0x22, usize::MAX, 0];
         if syscall(nr::MMAP, more) == -12 {
