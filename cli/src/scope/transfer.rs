@@ -75,12 +75,12 @@ impl Running {
     }
 }
 
-/// A place among the [`MOST`], given back when it is dropped.
-struct Slot(Arc<AtomicUsize>);
+/// A place among so many, given back when it is dropped.
+pub(super) struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
-    fn take(slots: &Arc<AtomicUsize>) -> Option<Self> {
-        let one_more = |n| (n < MOST).then_some(n + 1);
+    pub(super) fn take(slots: &Arc<AtomicUsize>, most: usize) -> Option<Self> {
+        let one_more = |n| (n < most).then_some(n + 1);
         slots
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
             .ok()?;
@@ -113,7 +113,7 @@ pub(super) fn start(
     asked: Asked,
 ) -> Result<(), (Error, String)> {
     let busy = || (Error::Failed, "too many transfers at once".into());
-    let slot = Slot::take(&of.slots).ok_or_else(busy)?;
+    let slot = Slot::take(&of.slots, MOST).ok_or_else(busy)?;
     let load = matches!(asked.what, What::Load(_));
     if let What::Load(size) = asked.what
         && size > of.memory

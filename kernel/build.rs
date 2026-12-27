@@ -15,7 +15,8 @@ const OPTIONAL: [&str; 7] = [
 /// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
 /// benchmark needs most of it). The C cells here are those no benchmark
 /// runs, but for `signals`.
-const TEST_ONLY: [&str; 21] = [
+const TEST_ONLY: [&str; 24] = [
+    "big",
     "cpuview",
     "devices",
     "distro-files",
@@ -31,8 +32,10 @@ const TEST_ONLY: [&str; 21] = [
     "libc_jit",
     "libc_net",
     "libc_threads",
+    "locks",
     "peers",
     "perfcount",
+    "replace",
     "rhizo-mod",
     "signals",
     "waits",
@@ -119,7 +122,7 @@ fn embed_cells() {
                 if TEST_ONLY.contains(&name.as_str())
                     && !ktest
                     && !(control && name == "peers")
-                    && !(bench && name == "signals") =>
+                    && !(bench && matches!(name.as_str(), "replace" | "signals")) =>
             {
                 Vec::new()
             }

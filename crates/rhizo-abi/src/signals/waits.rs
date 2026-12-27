@@ -317,6 +317,8 @@ fn restarts(arch: Arch, nr: u64) -> bool {
                 | Sendmsg
                 | Accept
                 | Accept4
+                | Flock
+                | Fcntl
         )
     )
 }
@@ -347,7 +349,8 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: K
             .threads
             .get(tid)
             .map(|t| t.wait)
-            // A call that waits for a commit ends with it, as on Linux.
+            // A call that waits for a commit ends with it, as on Linux, and
+            // a rest is no call.
             .filter(|&w| waits(w))
         else {
             continue;
@@ -468,7 +471,7 @@ pub(crate) fn wakes(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
 
 /// Whether a thread in `wait` waits in a call a signal can end.
 fn waits(wait: Wait) -> bool {
-    !wait.is_ready() && !matches!(wait, Wait::Commit { .. })
+    !wait.is_ready() && !matches!(wait, Wait::Commit { .. } | Wait::Rest(_))
 }
 
 /// The waiting thread's call is over (it runs next); its saved mask stays

@@ -272,7 +272,8 @@ impl GangCell {
                 self.end(gang, cpu, Ending::Signal(sig.into()));
                 After::Leave
             }
-            Outcome::Yield => {
+            // The last thread of a gang goes on in a slice of its own.
+            Outcome::Yield | Outcome::Replace => {
                 self.put_back(cpu, tid, None);
                 After::Leave
             }
@@ -332,6 +333,9 @@ impl GangCell {
             // It faults again, or not, once the other's memory call ended,
             // which this CPU goes on with if none does (design D4 of
             // `bound-long-calls`).
+            if fault.rests() {
+                slice::rests(&mut self.live.cell, tid, now_ns());
+            }
             self.put_back(cpu, tid, Some(regs));
             return After::Switch(self.choose(gang, cpu, now_ns(), regs));
         }
@@ -396,6 +400,11 @@ impl GangCell {
             threads.make_current(tid);
             threads.current_mut().regs = *regs;
             if signals::fault(live, Some((gang, cpu)), fp_key(gang.id, tid), fault) {
+                let now = now_ns();
+                if fault.rests() && slice::rests(&mut live.cell, tid, now) {
+                    self.put_back(cpu, tid, None);
+                    return After::Switch(self.choose(gang, cpu, now, regs));
+                }
                 *regs = *live.cell.regs();
                 return After::Switch(Some(tid));
             }
@@ -621,7 +630,21 @@ fn run_gang(
                             || seen(cell.live.cell.cpu),
                             |pc| instruction(&pt, pc),
                         )
-                    }) => {}
+                    }) =>
+                {
+                    if fault.rests()
+                        && let Some(next) = gang.locked(shared, ptr, |cell| {
+                            let now = now_ns();
+                            if !slice::rests(&mut cell.live.cell, tid, now) {
+                                return None;
+                            }
+                            cell.put_back(cpu, tid, Some(&regs));
+                            Some(cell.choose(gang, cpu, now, &mut regs))
+                        })
+                    {
+                        break next;
+                    }
+                }
                 Trap::Fault(fault) => {
                     match gang.locked(shared, ptr, |cell| {
                         cell.fault(gang, cpu, tid, &fault, &mut regs)

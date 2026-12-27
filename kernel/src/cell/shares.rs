@@ -162,6 +162,15 @@ fn take_room(own: u64, mut walk: impl FnMut(&mut Room)) -> Result<(), TreeError>
     }
 }
 
+/// Cells share evenly from now on: those a cap holds run.
+fn unweighed(s: &mut Shared) {
+    if let Some(f) = s.sched.shares() {
+        f.uncap();
+        s.sched.unhold();
+    }
+    s.sched.set_shares(None);
+}
+
 /// The scheduler places a cell however deep the tree lets it be.
 const _: () = assert!(DEPTH == rhizo_cap::limits::DEPTH_MAX as usize);
 
@@ -338,6 +347,7 @@ impl Host {
                 let forget = |s: &mut Shared| {
                     if let Some(f) = s.sched.shares() {
                         f.retain(|id| tree.get(id).is_some());
+                        s.sched.unhold();
                     }
                 };
                 match self.others {
@@ -372,12 +382,45 @@ impl Host {
     /// Round robin over every CPU: takes no memory.
     fn share_evenly(&mut self) {
         (self.by_weight, self.late) = (false, None);
-        self.locked(|s| {
+        self.admit(|s| {
             if s.sched.sets().is_some() {
                 s.sched.set_sets(None);
             }
-            s.sched.set_shares(None);
+            unweighed(s);
         });
+    }
+
+    /// Suspended cell `old` is now `new`, or back: so is its cap, with what
+    /// it owes (design D3 of `owe-cap-overrun`). [`reshare`](Self::reshare)
+    /// follows.
+    pub(super) fn rekey_cap(&mut self, old: u32, new: u32) {
+        if self.by_weight {
+            self.locked(|s| {
+                if let Some(f) = s.sched.shares() {
+                    f.rekey_cap(old, new);
+                }
+            });
+        }
+    }
+
+    /// The cells an end kept get their parts of what the capped cells above
+    /// them that ended owe ([`rhizo_cap::Ended::owed`]).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hand_down(&mut self, owed: &[(u32, u32, u32)]) {
+        let (tree, now) = (self.tree.get(), now_ns());
+        let parts = owed.iter().filter_map(|&(from, to, parts)| {
+            Some((from, to, parts, cap_ns(tree.get(to)?.cpu_max())?))
+        });
+        let hand = |s: &mut Shared| {
+            if let Some(f) = s.sched.shares() {
+                f.hand_down(parts, now);
+            }
+        };
+        match self.others {
+            true => self.shared.with(hand),
+            false => hand(self.shared.get_mut()),
+        }
     }
 
     /// Whether cells share by weight now, not round robin.
@@ -421,7 +464,7 @@ impl Host {
         });
         let nodes = || self.tree.get().iter();
         if nodes().all(even) {
-            self.locked(|s| s.sched.set_shares(None));
+            self.admit(unweighed);
             return;
         }
         flat.fill(nodes().map(|n| fair::Node {
@@ -437,22 +480,27 @@ impl Host {
             let cap = cap_ns(n.cpu_max());
             (n.id(), n.domain(), root, share, capped, cap)
         }));
-        self.locked(|s| {
+        let now = now_ns();
+        self.admit(|s| {
             if s.sched.shares().is_none() {
                 s.sched.set_shares(fair);
             }
             let Some(f) = s.sched.shares() else {
                 return;
             };
-            for (id, domain, root, share, capped, cap) in shares {
-                if let Some(weight) = root {
-                    f.set_domain(domain, weight);
+            for (id, domain, root, share, capped, _) in &mut shares {
+                if let Some(weight) = *root {
+                    f.set_domain(*domain, weight);
                 }
-                f.set_cell(id, domain, share, capped);
-                f.set_cap(id, cap);
+                f.set_cell(*id, *domain, *share, core::mem::take(capped));
+            }
+            // After the cells: those that left a stop note the end it had.
+            for (id, .., cap) in shares {
+                f.set_cap(id, cap, now);
             }
             // Last, so that the domains made ready for new cells stay.
             f.retain(|id| flat.at(id).is_some());
+            s.sched.unhold();
         });
     }
 
@@ -495,12 +543,10 @@ impl Host {
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
     }
 
-    /// A question about the CPU time of cell `id`
-    /// ([`count`](rhizo_sched::Scheduler::count); in-kernel tests).
+    /// Whether a used-up CPU cap holds live cell `id` (in-kernel tests).
     #[cfg(feature = "ktest")]
-    pub fn count_cpu(&mut self, id: u32) -> Option<rhizo_sched::Count> {
-        let now = now_ns();
-        self.locked(|s| s.sched.count(id, now))
+    pub fn cap_holds(&mut self, id: u32) -> bool {
+        self.locked(|s| s.sched.held(id))
     }
 
     /// Whether an end left the shares for later (in-kernel tests).

@@ -713,7 +713,7 @@ fn labels_and_weights_are_checked() {
         ..spec(limits(MIB, 0))
     };
     t.add_root(3, labelled.clone(), 0).unwrap();
-    let back = t.get(3).unwrap().spec();
+    let back = t.spec(3).unwrap();
     assert_eq!(
         back,
         Spec {
@@ -1377,7 +1377,7 @@ fn spent_cpu_time_leaves_every_limit_above() {
     t.add_child(3, 2, spec(timed(MIB, 300, 0)), Actor::Host, &none)
         .unwrap();
     t.end(3, 0, &mut || unreachable!()).unwrap();
-    t.spend(2, 120);
+    t.spend(2, false, 120);
     let cpu = |t: &Tree, id| {
         (
             t.get(id).unwrap().limits().cpu_ns,
@@ -1385,7 +1385,7 @@ fn spent_cpu_time_leaves_every_limit_above() {
         )
     };
     assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((880, 500), (380, 380)));
-    t.spend(2, 400);
+    t.spend(2, false, 400);
     assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((500, 500), (0, 0)));
     assert_eq!(t.check(), Ok(()));
 }
@@ -1425,6 +1425,7 @@ mod budgets;
 mod channels;
 mod grants;
 mod modules;
+mod spending;
 mod waiting;
 
 /// A tree of random caps and policies: cell 1 a root, each other cell under

@@ -402,6 +402,11 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
     );
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-proc exec_ns={}",
+        execs()
+    );
     if let Some(hit) = hit() {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),

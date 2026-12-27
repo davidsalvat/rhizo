@@ -79,9 +79,11 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
-#[cfg(feature = "control")]
+#[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
 mod tree;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod usage;
 mod views;
 mod volumes;
 
@@ -95,7 +97,7 @@ pub use agent::*;
 pub use asks::last_look;
 use asks::{ASKED, asked};
 #[cfg(feature = "control")]
-pub use asks::{wire_egress, wire_limits, wire_modules};
+pub use asks::{wire_egress, wire_limits};
 #[cfg(feature = "ktest")]
 pub use barrier::domain_changes;
 #[cfg(feature = "bench-cell")]
@@ -132,14 +134,18 @@ pub use publish::*;
 use sched::*;
 #[cfg(feature = "control")]
 pub use services::Captured;
-#[cfg(feature = "ktest")]
-pub use services::captured;
 use services::*;
+#[cfg(feature = "ktest")]
+pub use services::{CALL_TURN_NS, captured};
 #[cfg(any(feature = "control", feature = "ktest"))]
 pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use usage::{Asked, Usages};
+#[cfg(feature = "control")]
+pub use usage::{Kept, PART_NS};
 #[cfg(feature = "ktest")]
 pub use views::set_last_view;
 use views::*;

@@ -162,7 +162,7 @@ fn closing_connections_of_an_ended_child_give_way() {
     let other = spawn(&mut host, "hog", &[b"wait", b"hold"]);
     let rest = memory::free_for_cells() * FRAME_SIZE / MIB - CLOSER_MIB - 3;
     assert!(host.set_limits(parent, mib(CLOSER_MIB + 2), 1));
-    let mut spec = host.tree().get(child).expect("live").spec();
+    let mut spec = host.tree().spec(child).expect("live");
     (spec.limits.memory, spec.limits.sockets) = (CLOSER_MIB * MIB, 120);
     spec.limits.cells = 0;
     host.place(child, parent, spec, 0).expect("placed");
@@ -187,7 +187,7 @@ fn closing_connections_stay_within_a_domains_sockets() {
     assert!(host.set_limits(parent, limits, 1));
     until(&mut host, parent, b"closed\n");
     let child = spawn(&mut host, "idle", &[]);
-    let mut spec = host.tree().get(child).expect("live").spec();
+    let mut spec = host.tree().spec(child).expect("live");
     (spec.limits.memory, spec.limits.sockets) = (2 * MIB, 90);
     spec.limits.cells = 0;
     host.place(child, parent, spec, 0).expect("placed");

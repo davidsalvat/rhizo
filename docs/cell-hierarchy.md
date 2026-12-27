@@ -82,7 +82,8 @@ host
 ## Budgets: no fork bombs
 
 A child's memory, CPU time, sockets and number of descendants are carved
-from its parent's budget when it is created, and come back when it ends.
+from its parent's budget when it is created, and come back when it ends,
+except the CPU time it used: that is spent, for its parent too.
 
 - A subtree can never hold more than its root was given.
 - Children are reserved, only: siblings never compete, so one cannot
@@ -387,6 +388,7 @@ deadline.
 ```text
 rhizo run python --parent 3 --egress model --mem 256M --cells 4
 rhizo ps --tree
+rhizo stats 3                            # its CPU time, memory, sockets, sessions
 rhizo reparent 7 --to root
 rhizo policy 7 --egress allow:tcp:10.0.2.2/32:8080
 rhizo grant channel 3 7 --label tools
@@ -406,6 +408,14 @@ was there throughout is shown, once, and one that started or ended
 meanwhile may or may not be. `rhizo ps --tree` shows a cell whose parent
 moved or ended meanwhile at the top level.
 
+`rhizo stats` reads what each cell uses the same way, and wakes no cell. The
+kernel counts CPU time from the first question on, so that one says
+`counting`; it stops once nobody asks for ten minutes. A copy's memory counts
+all that it maps, shared or not, so the rows can add up to more than the VM
+has. `rhizo stats --json` prints one object a line for programs, with `null`
+for what the kernel does not know. A scoped client gets the use of the cells
+of its subtree, and no figure in it says what other domains hold.
+
 A client of a `rhizo scope` socket speaks the control protocol. With a
 `save` or a `load` it passes a file or a pipe (`SCM_RIGHTS`), which the
 bytes go to or come from. The address in its request is not used: the
@@ -417,6 +427,11 @@ descriptor delays its own request alone. No transfer is larger than the VM's
 memory, and the disk needs room for them: one that would leave less than
 256 MiB free there, for the audit log, fails. On a `tmpfs` they take the
 host's memory.
+
+One `rhizo scope` serves 64 clients at once and tells one more so. Of the
+requests of all scopes, 16 at most are on their way to the kernel, 8 of one
+scope. The others wait, each scope in its turn; none is refused for it, and
+the operator's requests do not wait for them.
 
 A scope's client cannot save a cell or a template, only drive the cells and
 read what they print: the kernel refuses each save and audits it. With
@@ -446,6 +461,9 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
   shares memory copy-on-write, in memory and on disk (delta files).
   Loaded modules are public objects, shared by every domain, and each
   module child reseeds after its copy.
+- **The CPU time modules use is spent**: from the agent's module budget
+  and its own limit, whichever way a module ends. An agent cannot buy more
+  by adding the same module again.
 - **File-only modules** are read-only views.
 - **The agent adds modules itself**, within a whitelist and a budget set
   when it was created. Sensitive modules, and anything that would give

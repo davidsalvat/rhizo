@@ -79,6 +79,13 @@ impl UserFault {
         ((esr >> 26) & 0x3f == 0x20 && permission).then_some(self.0.far)
     }
 
+    /// Whether the thread may have to rest after this fault, which the
+    /// kernel answered: after none.
+    #[expect(clippy::unused_self, reason = "as on x86_64")]
+    pub fn rests(&self) -> bool {
+        false
+    }
+
     /// Answers the cell's read of an ID register (`MRS Xt, MIDR_EL1`...,
     /// which EL0 cannot do; `HWCAP_CPUID` tells programs they may, as on
     /// Linux): the value goes to `regs`, which then resume after the

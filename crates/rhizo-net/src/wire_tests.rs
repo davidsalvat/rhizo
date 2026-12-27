@@ -307,6 +307,16 @@ fn a_peer_that_never_closes_is_given_up() {
     assert!(!w.net.wire_busy(), "aborted after the linger time");
 }
 
+#[test]
+fn a_connection_cut_short_waits_for_no_peer() {
+    let mut w = World::new();
+    let s = w.connect(80);
+    w.peer.closes = false;
+    w.net.abort(s);
+    w.run(20);
+    assert!(!w.net.wire_busy(), "nothing left in smoltcp");
+}
+
 /// A connection of the cell with network `net`, in domain `domain`, open
 /// to a peer that never closes its side.
 fn open_in(w: &mut World, net: u32, domain: u32) -> Handle {

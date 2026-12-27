@@ -396,7 +396,13 @@ impl<'a> Image<'a> {
                         &self.data[from..from + (hi - lo) as usize],
                     );
                 }
-                if let Err(e) = pt.map(mem, &mut || frames.alloc(), page, frame, size, s.flags) {
+                // `.bss` alone is anonymous memory.
+                let alloc = &mut || frames.alloc();
+                let mapped = match hi > lo {
+                    true => pt.map_file(mem, alloc, page, frame, size, s.flags),
+                    false => pt.map(mem, alloc, page, frame, size, s.flags),
+                };
+                if let Err(e) = mapped {
                     frames.free(frame, size);
                     return Err(match e {
                         MapError::OutOfFrames => ElfError::OutOfMemory,
@@ -999,7 +1005,8 @@ pub(crate) mod tests {
 
     /// Whole 2 MiB-aligned pieces of a segment get 2 MiB pages, the rest
     /// 4 KiB pages, with the file's bytes where they belong in both; with no
-    /// 2 MiB frame free, 4 KiB pages only.
+    /// 2 MiB frame free, 4 KiB pages only. A page with bytes of the file is
+    /// told to be of a file; one of `.bss` alone is not.
     #[test]
     fn whole_2mib_pieces_of_a_segment_get_2mib_pages() {
         let text: Vec<u8> = (0..0x1100u32).map(|i| (i % 251) as u8).collect();
@@ -1023,6 +1030,9 @@ pub(crate) mod tests {
                     PageSize::Small
                 };
                 assert_eq!(t.size, expected, "{at:#x}");
+                // The file's bytes end at 0x40_0100.
+                let last = if large { 0x5f_ffff } else { 0x40_0fff };
+                assert_eq!(pt.is_file(&mem, at), at <= last, "{at:#x}");
                 let mut byte = [0u8];
                 mem.read_bytes(t.phys, &mut byte);
                 let i = (at - 0x3f_f000) as usize;

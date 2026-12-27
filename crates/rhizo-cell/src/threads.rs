@@ -44,6 +44,10 @@ pub enum Wait {
         mount: u32,
         number: u64,
     },
+    /// A rest the kernel gives it between two instructions, until this
+    /// monotonic time ([`Threads::rest`]). No signal ends it, as the thread
+    /// is in no call, and no snapshot holds it.
+    Rest(u64),
     // The states of a thread that can run come last: `is_ready` is then one
     // comparison.
     /// Nothing: it can run.
@@ -87,6 +91,7 @@ impl Wait {
             | Wait::Volume
             | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
+            Wait::Rest(until) => Some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
     }
@@ -226,6 +231,14 @@ impl Threads {
         debug_assert!(self.others.is_empty(), "a cell that has not run");
         self.current.tid = tid;
         self.next_tid = tid.saturating_add(1);
+    }
+
+    /// The only thread is now `first`, of a new program; identifiers go on
+    /// from where they were.
+    pub fn start_over(&mut self, first: Thread) {
+        assert!(self.others.is_empty(), "threads of the old program");
+        self.current = first;
+        self.look = false;
     }
 
     /// Rebuilds a table from its parts, the current thread first (a
@@ -379,6 +392,13 @@ impl Threads {
     /// Makes the current thread wait for `wait`.
     pub fn block(&mut self, wait: Wait) {
         self.current.wait = wait;
+    }
+
+    /// Thread `tid` rests until `until`, monotonic nanoseconds.
+    pub fn rest(&mut self, tid: u32, until: u64) {
+        if let Some(t) = self.get_mut(tid) {
+            t.wait = Wait::Rest(until);
+        }
     }
 
     /// Wakes up to `n` threads waiting on the futex word at `addr` with a
@@ -742,6 +762,22 @@ mod tests {
         assert_eq!(t.wake(0x2000, u32::MAX, 5), 1, "8 is the last waiter");
         assert_eq!(t.wake(0x2000, u32::MAX, 5), 0);
         assert_eq!(t.wake(0x3000, u32::MAX, 0), 0, "a wake of 0 wakes none");
+    }
+
+    /// Design D3 of `trap-bus-locks`.
+    #[test]
+    fn a_thread_rests_and_goes_on_as_it_was() {
+        let mut t = three();
+        t.rest(7, 150);
+        t.rest(9, 200);
+        let regs = t.get(7).unwrap().regs;
+        t.wake_io();
+        assert!(t.next(149));
+        assert_eq!(t.current().tid, 8, "the one that does not rest");
+        t.block(futex(0x40, 1, None));
+        assert_eq!(t.wake_at(), Some(150));
+        assert!(t.next(150));
+        assert_eq!((t.current().tid, t.current().regs), (7, regs));
     }
 
     #[test]
