@@ -1397,7 +1397,9 @@ fn missing() -> u64 {
     .expect("memory is set up")
 }
 
-/// How often [`take_at_once`] had all its pages.
+/// How often [`take_at_once`] had more than is left beside the limit, so that
+/// the limit did not fit meanwhile. All its pages it may never have: earlier
+/// tests leave memory in pieces.
 static TAKES: AtomicU64 = AtomicU64::new(0);
 
 /// Takes pages as a cell without a limit does, many at once, and gives them
@@ -1413,7 +1415,8 @@ fn take_at_once(_: u64) -> u64 {
             chain(&mut pages, page);
             count += 1;
         }
-        TAKES.fetch_add(u64::from(count == TAKEN), Ordering::Relaxed);
+        let competed = count as u64 * 512 > BESIDE;
+        TAKES.fetch_add(u64::from(competed), Ordering::Relaxed);
         for _ in 0..4 {
             most = most.max(missing());
             pause(200);
@@ -1432,8 +1435,8 @@ fn pause(spins: u32) {
     }
 }
 
-/// Has `admit` take a limit of 24 MiB at least 100 times, with little free beside
-/// it, while the other CPUs take what they can: at no moment is more set
+/// Has `admit` take a limit of 24 MiB at least 100 times, with little free
+/// beside it, while the other CPUs take what they can: at no moment is more set
 /// aside than there is.
 fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host) -> bool) {
     let mut held = 0;
