@@ -38,7 +38,9 @@ it had failed in a pull request. The one of that day,
 delay in 576 rounds on idle ones, and failures beside six busy loops, also
 where the kernel did nothing. Stopping the VM at random on the working machine
 had shown nothing, and neither had busy loops there, as its CPU lacks what the
-test is about. So: the rules "A test does not time the host" and "A failure is
+test is about. Not all of them were the machine's: one read again fits a fault
+of the kernel, output dropped while memory was under report, mended later that
+day (`captures-wait-for-reports`). So: the rules "A test does not time the host" and "A failure is
 the code's until shown otherwise", and the tests beside busy loops every night.
 
 **Split**, one concern per file, by moving whole functions: the first of the
