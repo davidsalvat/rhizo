@@ -172,6 +172,9 @@ pub(crate) struct Disk {
     tag: u32,
     /// The block a file read in order needs next.
     ahead: Key,
+    /// Whether blocks were written, or sent to be, that no commit made
+    /// durable yet.
+    in_doubt: bool,
     failed: bool,
 }
 
@@ -320,6 +323,7 @@ impl Disk {
             flying: BTreeMap::new(),
             tag: 0,
             ahead: (ROOT, 0),
+            in_doubt: false,
             failed: false,
         }
     }
@@ -504,6 +508,7 @@ impl Disk {
     fn send(&mut self, what: Flying, op: Op) -> Option<Request> {
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(1);
+        self.in_doubt |= matches!(op, Op::Write { .. });
         self.flying.insert(tag, what);
         Some(Request { tag, op })
     }
@@ -577,6 +582,14 @@ impl Disk {
         self.log_end = c.log_at;
         self.chain = c.chain;
         self.durable = self.number;
+        self.in_doubt = false;
+    }
+
+    /// [`Volume::flush_failed`](crate::Volume::flush_failed).
+    pub(crate) fn flush_failed(&mut self) -> bool {
+        let fails = self.in_doubt && !self.failed;
+        self.failed |= fails;
+        fails
     }
 
     /// The result of request `tag`; `read` gives each block of a read.
@@ -623,6 +636,7 @@ impl Disk {
                 self.failed = over.is_err();
                 if over? {
                     self.again = None;
+                    self.in_doubt = false;
                 }
             }
         }

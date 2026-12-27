@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_idle_is_not_asked_beside_a_commit),
+    ktest_case!(volume_fails_with_a_flush_of_others),
     ktest_case!(volumes_wait_for_the_disk_in_order),
     ktest_case!(volume_colluders),
     ktest_case!(volume_beside_an_fsync_storm),
@@ -368,6 +369,64 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     run_until(&mut host, |h| h.finished(idle).is_some());
     assert_eq!(ended(&host, idle).1, "ready\nacross\n");
     detached(&mut host, before);
+}
+
+/// Spec `volumes`, "A failed flush is everybody's in doubt": a flush of the
+/// store's table fails while a commit of a volume is written and has asked
+/// for no flush, then the volume's own as a table is written. Each time both
+/// fail; another volume, with nothing on its way to the disk, goes on. What
+/// failed works when it is asked for again.
+fn volume_fails_with_a_flush_of_others() {
+    for (own, new) in [(false, &b"doubt0"[..]), (true, b"doubt1")] {
+        have(b"kept", SMALL);
+        have(b"small", SMALL);
+        let before = memory::RESERVE.frames();
+        let mut host = Host::new();
+        let idle = spawn(&mut host, "volume", &[b"across"]);
+        grant(&mut host, b"kept", idle, true).expect("granted");
+        run_until(&mut host, |h| h.output(idle) == Some(b"ready\n"));
+        run_until(&mut host, |_| !volumes_change());
+        let busy = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+        grant(&mut host, b"small", busy, true).expect("granted");
+        run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
+        hold_in_fsync(&mut host, busy);
+        // Its writes are answered, and nobody sends its flush.
+        hold_volume_sends(true);
+        disk::hold_answers(false);
+        settle_disk();
+        assert!(volume_commits(b"small"), "half way");
+        hold_volume_sends(!own);
+        if own {
+            disk::hold_answers(true);
+            host.poll_disk(crate::cell::now_ns()); // sends it
+        }
+        host.create_volume(new, SMALL).expect("started");
+        disk::fail_flush();
+        disk::hold_answers(false);
+        let result = loop {
+            host.poll_disk(crate::cell::now_ns());
+            if let Some(result) = volume_result() {
+                break result;
+            }
+        };
+        hold_volume_sends(false);
+        assert_eq!(result, Err(VolumeError::Disk), "own: {own}");
+        run_until(&mut host, |h| h.finished(busy).is_some());
+        let says = "going\neio\n".into();
+        assert_eq!(ended(&host, busy), (Ending::Exit(0), says), "own: {own}");
+        assert!(host.write_file(idle, b"/go", b""));
+        run_until(&mut host, |h| h.finished(idle).is_some());
+        assert_eq!(ended(&host, idle).1, "ready\nacross\n");
+        detached(&mut host, before);
+
+        let again = spawn(&mut host, "volume", &[b"rounds", b"1"]);
+        grant(&mut host, b"small", again, true).expect("granted again");
+        run_until(&mut host, |h| h.finished(again).is_some());
+        assert_eq!(ended(&host, again).1, "going\nrounds ok\n");
+        detached(&mut host, before);
+        drop(host);
+        have(new, SMALL);
+    }
 }
 
 /// Two of [`waiters`] fill the disk's queue, and the others wait for room.
