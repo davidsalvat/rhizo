@@ -128,8 +128,19 @@ impl Clone for Fs {
     fn clone(&self) -> Self {
         // A copy not changed yet still has its inherited names to count.
         self.shared.set(self.shared.get() | SOURCE);
+        // Locks in a volume stay with the cell that took them: its copy has
+        // tables of its own, for which its views have the kernel set memory
+        // aside.
+        let tables = match self.tables.locks_volumes() {
+            false => self.tables.clone(),
+            true => {
+                let mut tables = Tables::clone(&self.tables);
+                tables.revoke_locked(&self.tables);
+                Arc::new(tables)
+            }
+        };
         Self {
-            tables: self.tables.clone(),
+            tables,
             shared: Cell::new(self.shared.get() | COPY),
             lent: None,
             program: self.program,
@@ -751,6 +762,7 @@ impl Tables {
             })
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
+            + size_of_val(&self.locks[..]) as u64
             + self.views().map_or(0, view::Views::size)
     }
 }

@@ -168,6 +168,42 @@ fn calls_on_shared_files_are_refused_and_then_work() {
     }
 }
 
+/// A file lock is refused for the tables a copy shares, a range then for its
+/// place in them, and is the copy's alone once there is memory.
+#[test]
+fn locks_on_shared_files_are_refused_and_then_work() {
+    const FCNTL: u64 = 25;
+    let whole = |w: &mut World| w.poke(DATA, &[1u64, 0, 0, 0].map(u64::to_le_bytes).concat());
+    let calls: [(u64, &[u64]); 2] = [(32, &[FILE, 2]), (FCNTL, &[FILE, 6, DATA])];
+    for (nr, args) in calls {
+        let mut w = world(Arch::Aarch64);
+        whole(&mut w);
+        let mut source = w.fs.clone();
+        let kept = encoded(&source);
+        w.services.room = Some(0);
+        assert_eq!(w.call(nr, args).0, -ENOMEM, "the tables");
+        assert!(w.fs.shares_with(&source));
+
+        w.services.room = None;
+        assert_eq!(w.call(FCNTL, &[FILE, 2, 0]).0, 0, "tables of its own");
+        let (before, counted) = (encoded(&w.fs), w.frames.kernel);
+        w.services.room = Some(0);
+        if nr == FCNTL {
+            assert_eq!(w.call(nr, args).0, -37, "ENOLCK");
+            assert_eq!(encoded(&w.fs), before);
+            assert_eq!(w.frames.kernel, counted);
+            w.services.room = None;
+        }
+        assert_eq!(w.call(nr, args).0, 0);
+        assert_eq!(w.services.aside, None);
+        assert_eq!(encoded(&source), kept);
+        source.flock(FILE as u32, Some(true), (1, false)).unwrap();
+        w.fs.clone_from(&source); // a copy with the lock
+        w.services.room = Some(0);
+        assert_eq!(w.call(32, &[FILE, 8]).0, -ENOMEM, "nor is it left");
+    }
+}
+
 /// A volume's lock.
 struct Locked(std::sync::Mutex<rhizo_fs::Tree>);
 
