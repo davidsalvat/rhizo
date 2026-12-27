@@ -189,12 +189,16 @@ impl Host {
                 .alloc()
                 .or_else(|| limited.then(|| cell_frames(&Meter::new(0, 1)).alloc())?)
         };
-        let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut root) else {
+        let pt = match user::CELL_ROOT_HAS_KERNEL_HALF {
+            true => {
+                let kernel = user::cell_kernel_half();
+                PageTable::<Format>::with_upper_half(&mut DirectMap, &mut root, &kernel)
+            }
+            false => PageTable::<Format>::new(&mut DirectMap, &mut root),
+        };
+        let Ok(pt) = pt else {
             return Err(snapshot);
         };
-        if user::CELL_ROOT_HAS_KERNEL_HALF {
-            pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
-        }
         let now = now_ns();
         let mut cell = snapshot.cell(id, pt.root(), now);
         cell.cpu = profile;
