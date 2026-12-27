@@ -253,7 +253,7 @@ impl Write for &Own {
 }
 
 /// The bytes a process without privileges may still write where `file` is.
-pub(super) fn free(file: &File) -> io::Result<u64> {
+pub(crate) fn free(file: &File) -> io::Result<u64> {
     // SAFETY: a `statvfs` of zeros is a valid one.
     let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `file` is open, and the call writes `found` alone.
