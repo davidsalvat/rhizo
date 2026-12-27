@@ -438,9 +438,13 @@ fn benchmarks(console: &mut impl Console) {
                 if let Some(s) = speed() {
                     let _ = writeln!(
                         rhizo_hal::ConsoleWriter(console),
-                        "rhizo-volume-speed load_ns={} attach_ns={}{}",
+                        "rhizo-volume-speed load_ns={} attach_ns={} grow_ns={} grow_hold_ns={} \
+                         grow_hold_large_ns={}{}",
                         s.load,
                         s.attach,
+                        s.grow,
+                        s.grow_hold,
+                        s.grow_hold_large,
                         s.cell.trim_end()
                     );
                 }
