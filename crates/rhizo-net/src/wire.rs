@@ -90,6 +90,8 @@ pub(crate) struct Wire {
     places: usize,
     dhcp: Option<SocketHandle>,
     addr: Option<[u8; 4]>,
+    /// Times the address was set or lost.
+    moves: u64,
     /// The first and last address of the card's network.
     lan: Option<(u32, u32)>,
     /// The host as the guest sees it: the gateway and the name servers
@@ -379,6 +381,7 @@ impl Wire {
             let _ = self.iface.routes_mut().add_default_ipv4_route(v4(gw));
         }
         self.addr = cidr.map(|(ip, _)| ip);
+        self.moves += 1;
         self.lan = cidr.map(|(ip, prefix)| {
             let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
             let ip = u32::from_be_bytes(ip);
@@ -403,6 +406,7 @@ impl Net {
             sockets: SocketSet::new(Vec::new()),
             dhcp: None,
             addr: None,
+            moves: 0,
             lan: None,
             gateway: None,
             dns: [None; 3],
@@ -442,6 +446,12 @@ impl Net {
     /// lost the one it had.
     pub fn wire_waits(&self) -> bool {
         self.wire.as_ref().is_some_and(|w| w.addr.is_none())
+    }
+
+    /// Times the card's address was set or lost: a connection made before
+    /// the last one may be reset, even if the card has its address again.
+    pub fn wire_moves(&self) -> u64 {
+        self.wire.as_ref().map_or(0, |w| w.moves)
     }
 
     /// Loses the card's lease at the next poll, which asks for another

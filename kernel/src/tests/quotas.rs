@@ -1170,7 +1170,10 @@ fn an_end_for_want_of_memory_says_who_refused() {
         let args: [&[u8]; 3] = [b"shares", all.as_bytes(), all.as_bytes()];
         let id = spawn(&mut host, "hog", &args);
         host.run(|h| h.output(id) == Some(b"filled\n"));
-        let copy = host.fork(id, 1).expect("forked")[0];
+        // It never runs again: awake while its copy holds all the memory, it
+        // could be the one that gets no page.
+        assert!(host.freeze(id));
+        let copy = host.spawn_from_template(id, true, true).expect("copied");
         assert!(host.write_file(copy, b"/go", b""));
         host.run(|h| h.finished(copy).is_some());
         assert_eq!(ended(&host, copy).0, Ending::Fault);

@@ -126,6 +126,8 @@ struct Link {
     hello: Vec<u8>,
     /// When this connection was started.
     since: u64,
+    /// [`Net::wire_moves`] then.
+    moves: u64,
     /// Since when turns wait for the card to have an address.
     unaddressed: Option<u64>,
     /// The last broker that answered did not hold the key, which the
@@ -426,6 +428,7 @@ static LINK: Global<Link> = Global::new(Link {
     said: None,
     hello: Vec::new(),
     since: 0,
+    moves: 0,
     unaddressed: None,
     foreign: false,
     #[cfg(feature = "ktest")]
@@ -871,6 +874,11 @@ impl Link {
             return now_ns() - since <= ADDRESS_NS.load(Ordering::Relaxed);
         }
         self.unaddressed = None;
+        // Lost and back since the last look: that reset the connection, with
+        // no request sent on it yet.
+        if !self.proved && self.moves != net.wire_moves() {
+            self.hang_up(net);
+        }
         let h = match self.socket {
             Some(h) => h,
             None => match net.socket(Family::Inet, Type::Stream) {
@@ -884,6 +892,7 @@ impl Link {
                     };
                     let _ = net.set_options(h, opts);
                     (self.socket, self.since) = (Some(h), now_ns());
+                    self.moves = net.wire_moves();
                     h
                 }
                 Err(_) => return false,
