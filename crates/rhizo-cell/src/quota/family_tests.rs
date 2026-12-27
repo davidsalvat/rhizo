@@ -217,6 +217,7 @@ impl Frames for &mut Ram {
 const RW: PageFlags = PageFlags::USER
     .union(PageFlags::WRITABLE)
     .union(PageFlags::NO_EXECUTE);
+const RO: PageFlags = PageFlags::USER.union(PageFlags::NO_EXECUTE);
 
 /// Where 4 KiB pages are mapped (two in one table), then two 2 MiB pieces.
 const SMALL: [u64; 3] = [0x40_0000, 0x40_1000, 0x80_0000_0000];
@@ -290,6 +291,11 @@ enum Op {
     WriteMost(usize),
     Unmap(usize),
     UnmapLarge(usize),
+    /// Unmaps some 4 KiB pages of a 2 MiB piece, from one on (change
+    /// `add-bun-workload`): a page still whole is split.
+    UnmapPart(usize, u64, u64),
+    /// Makes some 4 KiB pages of a piece read only, or writable.
+    ProtectPart(usize, u64, u64, bool),
     /// A copy by the host, this much above what it counts from the start.
     Fork(u64),
     /// A copy the cell asks for.
@@ -322,6 +328,9 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (0..2usize).prop_map(Op::WriteMost),
         2 => (0..SMALL.len()).prop_map(Op::Unmap),
         2 => (0..2usize).prop_map(Op::UnmapLarge),
+        3 => (0..2usize, 0..LARGE_FRAMES, 1..40u64).prop_map(|(a, i, n)| Op::UnmapPart(a, i, n)),
+        3 => (0..2usize, 0..LARGE_FRAMES, 1..40u64, any::<bool>())
+            .prop_map(|(a, i, n, w)| Op::ProtectPart(a, i, n, w)),
         4 => room().prop_map(Op::Fork),
         4 => room().prop_map(Op::Carve),
         2 => Just(Op::End),
@@ -501,6 +510,22 @@ impl<F: EntryFormat> Machine<F> {
             Op::WriteMuch(a) => (0..12).for_each(|i| self.write(c, LARGE[a] + i * 0x7000)),
             Op::Unmap(a) => self.unmap(c, SMALL[a], FRAME_SIZE),
             Op::UnmapLarge(a) => self.unmap(c, LARGE[a], LARGE_PAGE_SIZE),
+            Op::UnmapPart(a, i, n) => {
+                let n = n.min(LARGE_FRAMES - i);
+                self.unmap(c, LARGE[a] + i * FRAME_SIZE, n * FRAME_SIZE);
+            }
+            Op::ProtectPart(a, i, n, writable) if !self.cells.is_empty() => {
+                let n = n.min(LARGE_FRAMES - i);
+                let (at, len) = (LARGE[a] + i * FRAME_SIZE, n * FRAME_SIZE);
+                let need = self.of_its_own(c, at);
+                let flags = if writable { RW } else { RO };
+                let done = self.with(c, |pt, mem, frames| {
+                    space::protect(pt, mem, tlb, frames, at, len, flags)
+                });
+                if done == Some(Err(space::ProtectError::OutOfMemory)) && !self.stays_whole(c, at) {
+                    self.refused_for(c, need, "an mprotect", at);
+                }
+            }
             Op::Fork(more) | Op::Carve(more) if self.cells.len() < 6 => {
                 let Some(source) = self.cells.get(c) else {
                     return;
@@ -689,7 +714,13 @@ impl<F: EntryFormat> Machine<F> {
         let need = self.of_its_own(c, at);
         let refused = self.with(c, |pt, mem, frames| {
             pt.translate(mem, at)?;
-            Some(pt.resolve_write(mem, frames, tlb, at) != Ok(true))
+            let done = pt.resolve_write(mem, frames, tlb, at);
+            if done == Ok(false) {
+                let page = pt.leaf_or_hole(mem, true, at);
+                let writes = |f: PageFlags| f.is_writable() || f.contains(PageFlags::COPY_ON_WRITE);
+                assert!(page.is_ok_and(|(_, f)| !writes(f)), "refused");
+            }
+            Some(done.is_err())
         });
         if refused == Some(Some(true)) {
             self.refused_for(c, need, "a write", at);
@@ -706,9 +737,19 @@ impl<F: EntryFormat> Machine<F> {
         let done = self.with(c, |pt, mem, frames| {
             space::unmap(pt, mem, tlb, frames, at, len).is_ok()
         });
-        if done == Some(false) {
+        if done == Some(false) && !(len < LARGE_PAGE_SIZE && self.stays_whole(c, at)) {
             self.refused_for(c, need, "an unmap", at);
         }
+    }
+
+    /// Whether part of the page at `at` cannot be changed for want of a
+    /// split: it is still whole.
+    fn stays_whole(&self, c: usize, at: u64) -> bool {
+        let Memory::Mapped(pt) = &self.cells[c].memory else {
+            return false;
+        };
+        let page = pt.translate(&self.mem, at);
+        self.ram.no_split && page.is_some_and(|t| t.size == PageSize::Large)
     }
 
     fn refused_for(&self, c: usize, need: u64, what: &str, at: u64) {

@@ -518,7 +518,7 @@ fn thread_words<'t>(
         Wait::Ready | Wait::Again | Wait::Answered | Wait::Cut => {
             (0, 0, 0, kept.map_or(NO_DEADLINE, left))
         }
-        Wait::Closed => (0, 0, 0, NO_DEADLINE),
+        Wait::Closed | Wait::Rest(_) => (0, 0, 0, NO_DEADLINE),
         Wait::Io { until } => (3, 0, 0, until.map_or(NO_DEADLINE, left)),
         Wait::Sleep(until) => (1, 0, 0, left(until)),
         Wait::Futex {
@@ -1504,6 +1504,13 @@ impl Snapshot {
             let at = HEADER + i * 8;
             self.bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
+    }
+
+    /// Sets the CPU time the cell used to `ns`: the host may have moved it
+    /// since, and paid for it.
+    pub fn set_cpu_used(&mut self, ns: u64) {
+        let at = HEADER + 6 * 8;
+        self.bytes[at..at + 8].copy_from_slice(&ns.to_le_bytes());
     }
 
     /// The cell's threads, their deadlines taken as time left after

@@ -4,12 +4,13 @@
 //! busy cell (task 3.4c).
 
 use super::*;
+use crate::cell::volumes::VolumeBind;
 use rhizo_fs::OpenFlags;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
 
-/// As many as a store has.
-const VOLUMES: usize = 32;
+/// As many as a store has, less the one of [`speed`].
+const VOLUMES: usize = 31;
 const COPIES: usize = 500;
 /// Twice as many, for the suspend.
 const CROWD: usize = 2 * COPIES;
@@ -174,4 +175,95 @@ pub(super) fn fsync_busy() -> Option<u64> {
     drop(host);
     no_handles_left();
     Some(round)
+}
+
+/// `volume.hit`: a 4 KiB `pread` of a block the volume keeps in memory, the
+/// mean of 1,000. `None` without a disk.
+pub(super) fn hit() -> Option<u64> {
+    crate::disk::blocks()?;
+    let before = crate::memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cell = volume_cell(&mut host, &[b"volume", b"hits"]);
+    grant(&mut host, b"bench0", cell, true);
+    run_until(&mut host, |h| h.output(cell) == Some(b"ready\n"));
+    while !host.asleep(cell) {
+        host.step();
+    }
+    let t0 = bench_clock();
+    assert!(host.wake(cell));
+    host.run(|h| h.finished(cell).is_some());
+    let hit = bench_ns(bench_clock() - t0).unwrap_or(0) / 1000;
+    let done = host.finished(cell).expect("ended");
+    assert_eq!(done.ending, Ending::Exit(0), "{:?}", done.output);
+    run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
+    drop(host);
+    no_handles_left();
+    Some(hit)
+}
+
+/// What [`speed`] measures.
+pub(super) struct Speed {
+    /// The cell's own figures, as it printed them.
+    pub cell: alloc::string::String,
+    /// A cell loaded from bytes, with the volume bound that is attached.
+    pub load: u64,
+    pub attach: u64,
+}
+
+/// `volume.write`, `volume.read`, `volume.fsync`, `volume.load` and
+/// `volume.attach`, on a volume of 1 GiB that has 64 MiB in one file and
+/// 8,192 empty ones. For timed runs only. `None` without a disk.
+pub(super) fn speed() -> Option<Speed> {
+    crate::disk::blocks()?;
+    let before = crate::memory::RESERVE.frames();
+    let mut host = Host::new();
+    let shape = Shape {
+        blocks: 1 << 18,
+        files: 8194, // the root and the large file too
+        cache: 2048,
+    };
+    host.create_volume(b"speed", shape).expect("asked");
+    over(&mut host).expect("made");
+    let cell = volume_cell(&mut host, &[b"volume", b"speed"]);
+    grant(&mut host, b"speed", cell, true);
+    run_until(&mut host, |h| {
+        assert!(h.finished(cell).is_none(), "{:?}", h.finished(cell));
+        h.output(cell).is_some_and(|o| o.ends_with(b"\n"))
+    });
+    let said = host.output(cell).expect("its figures").to_vec();
+    let suspended = host.suspend(cell).expect("suspended");
+    let crc = crate::arch::mem::crc32c;
+    let bytes = suspended.export(&crate::memory::DirectMap, crc);
+    let volumes = [VolumeBind {
+        label: b"volume".to_vec(),
+        name: b"speed".to_vec(),
+        write: true,
+    }];
+    let mut binds = Binds {
+        volumes: &volumes,
+        ..Binds::default()
+    };
+    let t0 = bench_clock();
+    let machine = crate::arch::user::MACHINE;
+    let file = Snapshot::from_bytes(bytes, machine, crc).expect("valid");
+    let loaded = host.resume_bound(file, Resume::Lazy, true, false, &mut binds);
+    let load = bench_ns(bench_clock() - t0).unwrap_or(0);
+    let loaded = loaded.map_err(|_| binds.volume_refused).expect("loaded");
+    assert!(host.kill(loaded));
+    host.drop_snapshot(&suspended);
+    drop(suspended);
+    run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
+    let t0 = bench_clock();
+    host.attach_volume(b"speed").expect("asked");
+    over(&mut host).expect("attached");
+    let attach = bench_ns(bench_clock() - t0).unwrap_or(0);
+    detach_volume(b"speed").expect("no cell holds it");
+    run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
+    drop(host);
+    no_handles_left();
+    Some(Speed {
+        cell: alloc::string::String::from_utf8(said).expect("text"),
+        load,
+        attach,
+    })
 }

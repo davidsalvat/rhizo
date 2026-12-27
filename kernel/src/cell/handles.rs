@@ -259,7 +259,12 @@ impl rhizo_net::Input for Stdin<'_> {
         live.fs.input_room().is_none_or(|room| {
             // Under the scheduler's lock: only the allocator is asked.
             len <= room && {
-                let made = change_with(live, memory::set_aside, |l| l.fs.make_input_room(len));
+                let made = change_with(
+                    live,
+                    memory::set_aside,
+                    |_| None,
+                    |l| l.fs.make_input_room(len),
+                );
                 if made.is_err()
                     && INPUT_LATE.swap(now_ns() + INPUT_RETRY_NS, Ordering::AcqRel) == 0
                     && crate::arch::cpu::index() != 0

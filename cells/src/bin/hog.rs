@@ -447,8 +447,8 @@ fn late(kind: &[u8], n: usize) -> isize {
     }
     let mut fds = [0i32; 2];
     let out = fds.as_mut_ptr() as usize;
-    for i in 0..n {
-        ends[i] = match kind {
+    for (i, end) in ends.iter_mut().enumerate() {
+        *end = match kind {
             b"pipes" => {
                 made(syscall(nr::PIPE2, [out, O_NONBLOCK, 0, 0, 0, 0]));
                 fds[1] as usize

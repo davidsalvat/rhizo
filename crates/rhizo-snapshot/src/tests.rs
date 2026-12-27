@@ -1570,6 +1570,7 @@ fn busy_spec() -> rhizo_cap::Spec {
         cpu_max: 1500,
         cpus: 0b1100,
         modules: rhizo_cap::modules::Policy::EMPTY,
+        modules_spent: 0,
     }
 }
 
@@ -2139,7 +2140,7 @@ fn decode_room_counts_holes() {
         let fd = fs.open(None, name, create, 1).unwrap();
         fs.write(fd, b"x", Some(rhizo_fs::DATA_MAX - 1)).unwrap();
     }
-    let lists = 3 * rhizo_fs::DATA_MAX / rhizo_fs::BLOCK as u64 * rhizo_fs::HOLE_COST;
+    let lists = 3 * rhizo_fs::DATA_MAX / rhizo_fs::BLOCK as u64 * rhizo_fs::SLOT_COST;
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
     let c = cell::<Aarch64>(&mut mem, &mut frames);
     let snap = Snapshot::capture::<Aarch64>(

@@ -102,3 +102,89 @@ demo only where the host has the cells' architecture, as it packs the
 distribution's programs: CI's AArch64 runners build their own, and elsewhere
 the compiled program's tests say that they did not run. The build with a JIT
 is packed on any host.
+
+## D6. Part of a 2 MiB page
+
+A compiled program makes 16 KiB of its memory read only. The kernel gave that
+memory in 2 MiB pages and refused to change part of one with `EINVAL`; on
+Linux page sizes do not show. `munmap`, `mprotect` and `mmap` with `MAP_FIXED`
+now split such a page into 512 pages of 4 KiB first, then work as before.
+
+- **Before anything changes.** Only the pages at the two ends of a range can
+  lie partly outside it, so a call splits at most two. Each split takes one
+  table, counted to the cell, and asks for it first. Without it the call is
+  `ENOMEM`: no byte, permission or mapping has changed, though the page at
+  the start may be split already, which a cell cannot see.
+- **Permissions never widen.** The 512 entries have the whole page's frame,
+  permissions and marks (copy-on-write, write-or-execute, clean, kept). The
+  large entry goes invalid, its 2 MiB are flushed on every CPU that runs the
+  cell, then the table takes its place. A thread that touches the page
+  meanwhile faults and waits for the cell's lock. The parts then change as
+  any 4 KiB page does, flushed before the call returns, and a frame is given
+  back only after its flush.
+- **Never whole again over a change.** The new table carries the count that
+  `promote` leaves alone (`COPIES_FULL`), which a fork copies with the table.
+  Where the count is lost, in a template's copy or a resume, a page is made
+  whole only if its 512 parts are all present with the same permissions.
+- **Shared pages.** A fork or template that holds the page keeps it whole,
+  with its bytes and permissions. The frames are then counted one by one, so
+  each goes back, and counts back against the limit, once: with its
+  `munmap` or at the end of its last holder.
+- **A call that goes on.** A cut call (change `bound-long-calls`) looks at
+  its ends again each turn, since the cell may have been resumed between two
+  turns with the page at the end whole.
+- **Time.** One split takes 4,907 instructions on x86_64 and 3,440 on
+  AArch64, 8,704 and 8,000 when a fork shares the page. The kernel's first
+  split of all adds some 100,000: its list of split pages grows, as it did
+  for copy-on-write. An `mprotect` of 2 MiB across two pages, both splits
+  included, takes 61,289 and 53,904. All are far below the 1.5 M between two
+  looks of `bound-long-calls`.
+
+The wipe marks still refuse part of a whole 2 MiB page.
+
+## D7. A mark on the pages of a file
+
+`madvise(MADV_DONTNEED)` is ignored and answers 0, so private anonymous
+memory keeps its bytes where Linux gives zeros. They are the cell's own bytes,
+never another's. Bun relies on the zeros: its allocator takes such memory for
+zeroed when the call succeeds. On Linux with every `madvise` made to do
+nothing, Bun 1.5.0 gave out new `Uint8Array`s and `Buffer.alloc`s with old
+bytes in them, then crashed, in a test that allocates and frees much. The demo
+never gives this advice and ran as usual. The call is to be answered as on
+Linux (task 2.5); until then Bun in a cell is only right for programs as small
+as the demo.
+
+On Linux the same advice on a private *file* mapping brings back the file's
+bytes, which the kernel no longer has at hand once the cell wrote to the page.
+Zeros there would be wrong in silence, so the call must know such a page. It
+could not: a page copied on write looks like any other page of the cell.
+
+- **One bit of the entry.** The mark means "came from a file, private". It is
+  bit 53 on x86_64, ignored in a leaf (Intel SDM 3A, 4.5), and bit 63 on
+  AArch64, "reserved for software use" in a stage 1 block or page descriptor
+  in the Non-secure state and the Realm EL1&0 regime, and ignored in the
+  Secure state (Arm ARM, DDI 0487 M.a.a, D8.3.1.2). The four software bits 55
+  to 58 were taken, and 59 to 62 can have a meaning. The build fails if the
+  bit meets another in use.
+- **Set where pages are mapped**: `mmap` of a file, and the pages of an
+  executable that hold bytes of its file. Those of `.bss` alone are
+  anonymous. In a statically linked program a 2 MiB page with some of the
+  file's bytes is marked whole.
+- **Kept without work.** Forks, templates, parking and copies on write copy
+  the entry as a word. Where an entry is built again from its flags, on a
+  split, a join or a change of permissions, the bit is taken from the old
+  entry. `promote` compares it over the 512 parts, so parts that differ in it
+  are not joined.
+- **Not one of the page flags.** As one of them, every page mapped and every
+  walk paid for it: resuming a cell took 3 % more instructions. It is a bit
+  of the entry that only mapping a file sets and only who asks reads.
+- **Cleared by replacement.** Anonymous memory is mapped without it.
+
+A list of file ranges beside the write-or-execute ranges was the other way: it
+needs a bound, a cell past it needs an answer, and each `mmap` and `munmap`
+of a library would change it.
+
+### Known limit: resumed cells
+
+A snapshot has no place for the mark until version 24, so the pages of a cell
+resumed from one count as anonymous. Task 2.6 takes the limit away.

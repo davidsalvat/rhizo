@@ -110,14 +110,16 @@ impl Host {
     }
 
     /// Creates or replaces file `path` with `data` in live cell `id`'s
-    /// files; returns whether it could (how a host hands a forked cell its
-    /// part, design D3 of `add-agent-workload`).
+    /// files, counted against its memory; returns whether it could (how a
+    /// host hands a forked cell its part, design D3 of
+    /// `add-agent-workload`).
     #[cfg_attr(
         not(any(feature = "ktest", feature = "bench-cell")),
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        self.change_files(id, |l| l.fs.write_file(path, data)) == Some(Ok(()))
+        let adds = |fs: &Fs| Some(fs.write_file_cost(path, data.len()));
+        self.change_counted(id, adds, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 
     /// The contents of file `path` in live cell `id`'s files, as the cell
@@ -156,9 +158,14 @@ impl Host {
     pub fn input(&mut self, id: u32, data: Option<&[u8]>) -> Option<rhizo_fs::Result<()>> {
         let (mut live, _) = self.take_cell(id)?;
         let result = match data {
-            // The bytes wait in the kernel heap, as a cell's own pipe writes.
-            Some(data) if !cells_may_take(data.len() as u64) => Err(rhizo_fs::Error::NoSpace),
-            Some(data) => change(&mut live, |l| l.fs.push_input(data)),
+            // The bytes wait in the kernel heap, asked for as a cell's own
+            // pipe writes: a memory limit has set them aside already.
+            Some(data) => change(&mut live, |l| {
+                if l.fs.input_room().is_some_and(|room| data.len() <= room) {
+                    l.fs.make_input_room(data.len())?;
+                }
+                l.fs.push_input(data)
+            }),
             None => change(&mut live, |l| l.fs.close_input()),
         };
         // Filed back from outside the scheduler, its threads waiting on

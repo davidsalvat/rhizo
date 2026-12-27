@@ -220,6 +220,15 @@ impl Policy {
         }))))
     }
 
+    /// This policy with `spent` of its budget's CPU time gone.
+    pub(crate) fn less(&self, spent: u64) -> Result<Self, Error> {
+        if spent == 0 {
+            return Ok(self.clone());
+        }
+        let budget = Budget::of_limits(self.budget().as_limits().left(crate::tree::cpu(spent)));
+        Self::new(budget, self.approver(), self.entries())
+    }
+
     /// Whether this is the empty policy.
     pub fn is_empty(&self) -> bool {
         self.0.is_none()

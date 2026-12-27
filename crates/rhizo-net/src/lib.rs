@@ -1117,15 +1117,21 @@ impl Net {
         }
     }
 
-    /// [`release`](Self::release) of a loopback connection that was cut
-    /// short: its peer is reset, so that it takes what it got for a part and
-    /// not for the whole, which the end of the stream would say.
+    /// [`release`](Self::release) of a connection that was cut short: its
+    /// peer is reset, so that it takes what it got for a part and not for the
+    /// whole, which the end of the stream would say. One through the card
+    /// gives its memory back without waiting for its peer to close.
     pub fn abort(&mut self, h: Handle) {
-        if let Ok(s) = self.get_mut(h)
-            && let State::Connected { peer } = &mut s.state
-            && let Some(p) = peer.take()
-        {
-            self.reset(p);
+        let Ok(s) = self.get_mut(h) else { return };
+        let net = s.net;
+        match &mut s.state {
+            State::Connected { peer } => {
+                if let Some(p) = peer.take() {
+                    self.reset(p);
+                }
+            }
+            &mut State::Wire { handle, domain, .. } => self.wire_reset(h, handle, net, domain),
+            _ => {}
         }
         self.release(h);
     }

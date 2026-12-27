@@ -201,6 +201,7 @@ fn laptop(
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };
@@ -334,6 +335,7 @@ fn server(opts: &Options, vmm: Vmm, guest: &Guest, metrics: &mut Vec<Metric>) ->
         selfcheck: None,
         control: false,
         broker: None,
+        store: None,
         vsock: None,
         leave_free: true,
     };

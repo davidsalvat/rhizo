@@ -79,9 +79,11 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
-#[cfg(feature = "control")]
+#[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
 mod tree;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod usage;
 mod views;
 mod volumes;
 
@@ -95,7 +97,7 @@ pub use agent::*;
 pub use asks::last_look;
 use asks::{ASKED, asked};
 #[cfg(feature = "control")]
-pub use asks::{wire_egress, wire_limits, wire_modules};
+pub use asks::{wire_egress, wire_limits};
 #[cfg(feature = "ktest")]
 pub use barrier::domain_changes;
 #[cfg(feature = "bench-cell")]
@@ -134,9 +136,9 @@ pub use publish::*;
 use sched::*;
 #[cfg(feature = "control")]
 pub use services::Captured;
-#[cfg(feature = "ktest")]
-pub use services::captured;
 use services::*;
+#[cfg(feature = "ktest")]
+pub use services::{CALL_TURN_NS, captured};
 #[cfg(any(feature = "control", feature = "ktest"))]
 pub use signals::Posted;
 use slice::*;
@@ -144,6 +146,10 @@ pub use snapshot::*;
 pub use sockets::*;
 #[cfg(feature = "ktest")]
 pub use tree::reserved;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use usage::{Asked, Usages};
+#[cfg(feature = "control")]
+pub use usage::{Kept, PART_NS};
 #[cfg(feature = "ktest")]
 pub use views::set_last_view;
 use views::*;
@@ -151,14 +157,23 @@ use views::*;
 pub use volumes::Binds;
 #[cfg(not(any(feature = "ktest", feature = "control", feature = "bench-cell")))]
 use volumes::Binds;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use volumes::VolumeBind;
 pub use volumes::abandon_volume_request;
-use volumes::disk_looked;
-#[cfg(feature = "ktest")]
-pub use volumes::{
-    VolumeBind, detach_volume, hold_volume_sends, volume_asked, volume_number, volumes_served,
-};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
-pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
+pub use volumes::detach_volume;
+use volumes::disk_looked;
+#[cfg(feature = "control")]
+pub use volumes::{
+    Commits, commits_durable, is_volume, record_durable, volume_attached, volume_news,
+    volumes_known, volumes_made,
+};
+#[cfg(any(feature = "ktest", feature = "bench-cell", feature = "control"))]
+pub use volumes::{VolumeError, volume_result};
+#[cfg(feature = "ktest")]
+pub use volumes::{hold_volume_sends, volume_asked, volume_number, volumes_served};
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub use volumes::{volume_commits, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of

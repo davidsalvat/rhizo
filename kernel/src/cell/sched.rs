@@ -367,6 +367,25 @@ impl Host {
                 || s.gangs.offering(now).any(gang)
         })
     }
+
+    /// Whether any CPU runs a cell or could: each stops while the boot one
+    /// answers the host, so requests hold them all up (design D2 of
+    /// `requests-leave-the-cpu`).
+    pub fn any_ready(&self) -> bool {
+        self.shared.with(|s| {
+            let now = now_ns();
+            wake_woken(s, 0, || now);
+            s.running > 0
+                || s.sched.runnable() > 0
+                || s.sched.next_wake().is_some_and(|at| at <= now)
+        })
+    }
+
+    /// Whether requests may be answered now: cells had their slice since
+    /// those `turn` counts, or none is ready.
+    pub fn may_ask(&self, turn: &rhizo_sched::Turn) -> bool {
+        turn.is_due() || !self.any_ready()
+    }
 }
 
 /// The earliest deadline of the cells that are not running, but for the
@@ -440,17 +459,34 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
     NET.with(|net| {
         // Input sent to a cell wakes it: it is in its standard input first.
         deliver_waiting(s, net);
-        net.drain_woken(|id| {
-            let waited = s.sched.wake(cpu, id, |live| {
-                live.cell.threads.wake_io();
-                live.ready = live.ready.net_change(now);
-                live.io_woken = prof::on();
-            });
-            if !waited {
-                s.nudged.insert(id);
-            }
-        })
+        net.drain_woken(|id| wake_one(s, cpu, now, id))
     });
+    if any_freed() {
+        wake_freed(s, cpu, now);
+    }
+}
+
+/// Wakes cell `id`, or nudges it.
+#[inline(always)]
+fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
+    let waited = s.sched.wake(cpu, id, |live| {
+        live.cell.threads.wake_io();
+        live.ready = live.ready.net_change(now);
+        live.io_woken = prof::on();
+    });
+    if !waited {
+        s.nudged.insert(id);
+    }
+}
+
+/// [`wake_all`] of the cells that wait for a file lock. Out of line: a
+/// socket's wake-up carries none of it.
+#[cold]
+#[inline(never)]
+fn wake_freed(s: &mut Shared, cpu: usize, now: u64) {
+    for id in take_freed() {
+        wake_one(s, cpu, now, id);
+    }
 }
 
 /// Lets the threads of `live` waiting on descriptors look again if a
@@ -686,6 +722,11 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
         if fp_owner() >> 32 == live.cell.id as u64 {
             set_fp_owner(FP_STALE);
         }
+        // The program an `execve` was loading: it is in no cell's tables.
+        sharing(live.shares, || {
+            let frames = &mut cell_frames(&live.frames);
+            live.abi.give_up_exec::<Format>(&mut DirectMap, frames);
+        });
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
             let (pt, meter) = (PageTable::from_root(live.cell.root), &live.frames);

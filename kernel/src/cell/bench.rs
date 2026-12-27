@@ -402,6 +402,17 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
     );
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-proc exec_ns={}",
+        execs()
+    );
+    if let Some(hit) = hit() {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-volume-hit read_ns={hit}"
+        );
+    }
     // By the cell's own clock, so in timed runs only.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
         let _ = writeln!(
@@ -424,6 +435,15 @@ fn benchmarks(console: &mut impl Console) {
                     rhizo_hal::ConsoleWriter(console),
                     "rhizo-volume-busy fsync_ns={round}"
                 );
+                if let Some(s) = speed() {
+                    let _ = writeln!(
+                        rhizo_hal::ConsoleWriter(console),
+                        "rhizo-volume-speed load_ns={} attach_ns={}{}",
+                        s.load,
+                        s.attach,
+                        s.cell.trim_end()
+                    );
+                }
             }
         }
         Err(why) => {

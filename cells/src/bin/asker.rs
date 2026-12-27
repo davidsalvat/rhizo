@@ -208,7 +208,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 15;
+const VERSION: u8 = 17;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -1075,6 +1075,25 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
     p
 }
 
+/// Adds `python` with `ns` of CPU time, and again each time the host wakes
+/// it, until refused; tells what each add gave.
+fn again(ns: u64) -> i32 {
+    let k = kernel_now();
+    for round in 0..100u8 {
+        let mut p = Payload::new();
+        p.bytes(b"python").bytes(b"3");
+        p.bytes(&[b'm', b'0' + round / 10, b'0' + round % 10]);
+        p.u64(1 << 20).u64(ns).u32(1).u32(1);
+        let e = ask(k, ADD, p.get(), &[]).0;
+        line(b"add", e);
+        if e != 0 {
+            break;
+        }
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+    0
+}
+
 /// For `keep-kernel-endpoint`: suspended, resumed, copied or loaded on the
 /// way. `busy`: 2000 adds of a module that is not there, each answered.
 /// Else an add of `lua`, then `python` and a child each time the host wakes
@@ -1761,6 +1780,7 @@ fn main() -> i32 {
             }
             modules()
         }
+        Some(b"again") => again(rhizo_cells::arg(2).map_or(0, rhizo_cells::number) as u64),
         Some(b"resumed") => resumed(),
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),

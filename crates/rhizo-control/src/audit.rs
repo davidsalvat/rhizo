@@ -107,10 +107,13 @@ pub enum Kind {
     /// how many of them may have when that failed (version 14, change
     /// `record-saves-in-the-kernel`).
     Saved = 35,
+    /// A volume of the VM's store made or removed (version 16, design D9 of
+    /// `add-volumes`).
+    Volume = 36,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 26] = [
+    pub const ALL: [Kind; 27] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -137,6 +140,7 @@ impl Kind {
         Kind::Expired,
         Kind::Signaled,
         Kind::Saved,
+        Kind::Volume,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -184,6 +188,7 @@ impl Kind {
             Kind::Expired => "expired",
             Kind::Signaled => "signaled",
             Kind::Saved => "saved",
+            Kind::Volume => "volume",
         }
     }
 

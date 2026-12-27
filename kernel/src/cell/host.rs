@@ -180,6 +180,10 @@ pub struct Host {
     /// Templates published, and dropped ones still shared (design D21 of
     /// `add-cell-hierarchy`).
     pub(super) published: Published,
+    /// The CPU time counted of cells suspended since
+    /// [`left_counts`](Self::left_counts).
+    #[cfg(any(feature = "ktest", feature = "control"))]
+    pub(super) left_counts: Vec<(u32, usage::Kept)>,
 }
 
 /// Words of a running cell's memory ([`Host::watch`]), read through the
@@ -252,6 +256,8 @@ impl Host {
             held_aside: Vec::new(),
             held_signals: rhizo_cell::signals::Held::new(),
             published: Published::default(),
+            #[cfg(any(feature = "ktest", feature = "control"))]
+            left_counts: Vec::new(),
         }
     }
 
@@ -336,7 +342,7 @@ impl Host {
 
     /// [`locked`](Self::locked) for an operation on a cell, for which the
     /// other CPUs first take over what the boot CPU looked after.
-    fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
+    pub(super) fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
         if self.others {
             if self.looks_after {
                 self.hand_over();
@@ -505,7 +511,7 @@ impl Host {
     /// the run ends.
     #[cold]
     #[inline(never)]
-    fn gather(&mut self) {
+    pub(super) fn gather(&mut self) {
         let ended = self.shared.with(|s| core::mem::take(&mut s.ended));
         if !ended.is_empty() {
             self.record_ended(ended);
@@ -912,10 +918,16 @@ impl Host {
     /// Ends `live`, taken out of the scheduler, and keeps what remains of
     /// it.
     pub(super) fn end(&mut self, live: Box<Live>, ending: Ending) {
-        self.locked(|s| {
+        let _counted = self.locked(|s| {
             s.nudged.remove(&live.cell.id);
-            s.sched.uncount(live.cell.id);
+            s.sched.uncount(live.cell.id)
         });
+        #[cfg(any(feature = "ktest", feature = "control"))]
+        if ending == Ending::Suspended
+            && let Some(count) = _counted
+        {
+            self.keep_count(live.cell.id, count);
+        }
         let finished = end(live, ending);
         self.ended(&finished);
         self.finished.push(finished);

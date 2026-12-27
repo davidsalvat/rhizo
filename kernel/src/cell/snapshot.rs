@@ -163,6 +163,11 @@ impl Host {
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
+        // Nobody waits for a lock of a cell that may never come back: the
+        // descriptors that held one were captured as failed.
+        if live.fs.locks_volumes() {
+            without_locks(&mut live, |fs| fs.lose_locks(None));
+        }
         if on_disk {
             volumes::park(id, &mut live.fs);
         }
@@ -177,8 +182,10 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
-            // Its tables are counted as they come back.
-            heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
+            // Its tables are counted as they come back, and what it copied
+            // while others held the old ones is all its own then.
+            heap: (live.frames.heap())
+                .saturating_sub(parked + live.fs.own_bytes() + live.fs.lent()),
             queues,
             sockets: live.fs.sockets_held(),
             resized: false,
@@ -338,7 +345,16 @@ impl Host {
         let Some(id) = new_id() else {
             return Err(snapshot);
         };
-        let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut || KernelFrames.alloc()) else {
+        // One suspended here with a memory limit takes its root out of what
+        // is set aside, as a copy does ([`child_of`](Self::child_of)): others
+        // that took all they could are no reason to refuse it.
+        let limited = back && self.held_aside.iter().any(|h| h.0 == origin);
+        let mut root = || {
+            KernelFrames
+                .alloc()
+                .or_else(|| limited.then(|| cell_frames(&Meter::new(0, 1)).alloc())?)
+        };
+        let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut root) else {
             return Err(snapshot);
         };
         if user::CELL_ROOT_HAS_KERNEL_HALF {
@@ -584,15 +600,25 @@ impl Host {
             if aside.is_none() || !may_copy(&parent.cell) {
                 break;
             }
-            let Some(child) = self.child_of(
+            let Some(mut child) = self.child_of(
                 parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 (parent.output.is_some(), parent.echo),
-                siblings && !limited,
+                (siblings && !limited, limited),
             ) else {
                 break;
             };
+            // Its calls that wait on descriptors, made again, end when the
+            // source's do (change `keep-fork-deadlines`).
+            if !parent.deadlines.is_empty() {
+                child.deadlines.clone_from(&parent.deadlines);
+            }
+            if parent.fs.locks_volumes() {
+                // A lock its threads wait for wakes the source only: each
+                // asks for itself.
+                child.cell.threads.wake_io();
+            }
             children.push(child);
         }
         if siblings {
@@ -670,11 +696,20 @@ impl Host {
         fs: Fs,
         wx: WxRanges,
         (capture, echo): (bool, bool),
-        wipe: bool,
+        (wipe, limited): (bool, bool),
     ) -> Option<Box<Live>> {
         let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
-        let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
+        // A copy for a cell with a memory limit takes its root out of what is
+        // set aside: a queue that filled is no reason to refuse it.
+        let child = match limited {
+            false => pt.fork_lower_half(&mut DirectMap, &mut KernelFrames),
+            true => {
+                let root = Meter::new(0, 1);
+                pt.fork_lower_half(&mut DirectMap, &mut cell_frames(&root))
+            }
+        };
+        let child = child.ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
         // Changed in place: a new one would copy the cell's record once more.
@@ -728,6 +763,12 @@ impl Host {
         if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);
             return false;
+        }
+        // A template never lets a lock go, and none wakes its copies. What
+        // they counted goes with its meter, below.
+        if live.fs.locks_volumes() {
+            live.fs.lose_locks(None);
+            live.cell.threads.wake_io();
         }
         sync_fp(&mut live, true);
         user::release_user(live.cell.root, live.tag);
@@ -917,7 +958,7 @@ impl Host {
         if limited {
             cell.quota.memory = u64::MAX; // until it is in the tree
         }
-        let mut child = self.child_of(cell, fs, wx, out, !limited)?;
+        let mut child = self.child_of(cell, fs, wx, out, (!limited, limited))?;
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {

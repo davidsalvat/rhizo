@@ -28,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(busy_cpus_do_not_starve_a_cell),
     ktest_case!(cells_in_parallel_stay_isolated),
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
+    ktest_case!(part_of_a_large_page_changes_on_every_cpu),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
@@ -562,6 +563,31 @@ fn unmapped_page_is_gone_on_every_cpu() {
     in_both_table_modes(|| {
         for _ in 0..4 {
             run_expected("shootdown");
+        }
+    });
+    assert_eq!(free_or_in_heap(), before, "every frame returned");
+}
+
+/// Threads write 2 MiB pages on other CPUs while part of each is made read
+/// only and part unmapped: no write is lost or late, and every frame comes
+/// back (spec `linux-abi`, change `add-bun-workload`).
+fn part_of_a_large_page_changes_on_every_cpu() {
+    run_expected("changed_parts");
+    let before = free_or_in_heap();
+    in_both_table_modes(|| {
+        for _ in 0..2 {
+            run_expected("changed_parts");
+            let (ending, out) = crate::cell::run(
+                crate::cell::test_image("changed_parts"),
+                &[b"changed_parts", b"ro"],
+            )
+            .unwrap();
+            assert_eq!(
+                ending,
+                Ending::Fault,
+                "{}",
+                alloc::string::String::from_utf8_lossy(&out)
+            );
         }
     });
     assert_eq!(free_or_in_heap(), before, "every frame returned");
@@ -1371,7 +1397,9 @@ fn missing() -> u64 {
     .expect("memory is set up")
 }
 
-/// How often [`take_at_once`] had all its pages.
+/// How often [`take_at_once`] had more than is left beside the limit, so that
+/// the limit did not fit meanwhile. All its pages it may never have: earlier
+/// tests leave memory in pieces.
 static TAKES: AtomicU64 = AtomicU64::new(0);
 
 /// Takes pages as a cell without a limit does, many at once, and gives them
@@ -1387,7 +1415,8 @@ fn take_at_once(_: u64) -> u64 {
             chain(&mut pages, page);
             count += 1;
         }
-        TAKES.fetch_add(u64::from(count == TAKEN), Ordering::Relaxed);
+        let competed = count as u64 * 512 > BESIDE;
+        TAKES.fetch_add(u64::from(competed), Ordering::Relaxed);
         for _ in 0..4 {
             most = most.max(missing());
             pause(200);
@@ -1406,8 +1435,8 @@ fn pause(spins: u32) {
     }
 }
 
-/// Has `admit` take a limit of 24 MiB 100 times, with little free beside
-/// it, while the other CPUs take what they can: at no moment is more set
+/// Has `admit` take a limit of 24 MiB at least 100 times, with little free
+/// beside it, while the other CPUs take what they can: at no moment is more set
 /// aside than there is.
 fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host) -> bool) {
     let mut held = 0;
@@ -1421,7 +1450,9 @@ fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host)
     }
     let (mut given, mut most) = (0, 0);
     let end = now_ns() + 60_000_000_000;
-    while given < 100 && now_ns() < end {
+    // On until another CPU had its pages in between, or nothing was tried.
+    let tried = || crate::smp::count() == 1 || TAKES.load(Ordering::SeqCst) > 0;
+    while (given < 100 || !tried()) && now_ns() < end {
         given += u32::from(admit(host));
         most = most.max(missing());
         pause(500);
@@ -1430,7 +1461,7 @@ fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host)
     let theirs = (1..crate::smp::count()).map(crate::smp::join).max();
     give_back(held);
     let takes = TAKES.load(Ordering::SeqCst);
-    assert_eq!(given, 100, "{what}: taken from it {takes} times");
+    assert!(given >= 100, "{what}: taken from it {takes} times");
     assert!(
         takes > 0 || crate::smp::count() == 1,
         "{what}: nothing taken"

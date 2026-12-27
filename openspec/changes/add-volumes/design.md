@@ -55,9 +55,11 @@ Blocks of 4 KiB; integers little endian; every record carries a CRC-32C.
 header (blocks 0 and 1) and its entries (blocks 2 and 3). A header holds
 magic, version, generation, store identity (16 random bytes), how many
 entries there are and their CRC. An entry, of at most 32, holds name,
-volume identity (16 random bytes), start, size, files and cache. The slot
+volume identity (16 random bytes), start, size, files and cache, and its
+room: the size and files it may grow to (`grow-volumes` D1). The slot
 of the highest generation counts. A change writes the other slot: the
-entries, a flush, the header, a flush.
+entries, a flush, the header, a flush. The table is written once more, the
+same way, each time it is read (`grow-volumes` D3).
 
 **Volume region.**
 
@@ -605,13 +607,62 @@ Alternatives:
   instruction, read-only unless `rw`; the label is the volume's name.
 - `rhizo grant volume NAME --to CELL --at PATH --rights read[,write]
   [--label L]` for a running cell; `rhizo revoke` as for any grant.
-- `rhizo load --bind-volume LABEL=NAME`.
+- `rhizo load --bind-volume LABEL=NAME[:rw]`: read-only unless `rw`, as for
+  `run`; with it the cell writes if the file says that it could.
+- Unless told otherwise: a store of 16 GiB, sparse; a volume with 4,096
+  files and 8 MiB of cache.
+- The server of `up` locks the store (`flock`) before it starts the VMM,
+  which inherits the lock: if the server is killed, no other VM gets the
+  store until the VMM ended too. A path with a comma is refused: the VMMs
+  take it among their options.
 
-The next free protocol version (given when task 4.1 starts): requests
-`volumes`, `volume-create` and `volume-remove`, a `Grantable` for volumes with a path, and lists of
-volumes at the end of `run` and `load`, written only when not empty.
-Encoded for the version before, each is refused. An attach that reads a large log answers
+Protocol version 16: requests `volumes`, `volume-create` and
+`volume-remove`, a `Grantable` for volumes with a path, and lists of
+volumes in `run` and `load`, written only when not empty, so either keeps
+its bytes without them: in `load` at the end, in `run` after the byte of
+`watch`, which says that they follow (its end tells what is there by what
+is left). A label bound twice, or a volume given twice to a cell, is
+refused as the frame is read. A reply can name the volumes that changed
+after a save (D8). Encoded for the version before, each is refused, and
+none is read there. An attach that reads a large log answers
 when done, cells running meanwhile, as a `load` does.
+
+**As built (task 4.2).**
+
+- A request that needs the disk waits aside, while cells run and other
+  requests are answered; those that wait take their turns, one step of the
+  store at a time, at most 32 of them. A new connection of the host drops
+  them with what they had done.
+- One that needs nothing more of the store does not wait for those before
+  it, nor does any wait behind a transfer that waits for another to end: a
+  slow host of one scope holds only transfers. `volumes` waits for one read
+  or write of the store's table at most.
+- **A disk that never answers** is given up 30 s after it was asked: every
+  request that waits is then refused, `volumes` with them, and the power
+  off goes on. A disk that is slow and answers has no such limit: requests
+  on volumes wait for its steps before theirs, and the power off for all
+  that is left to write.
+- `run`, a grant and a load first attach every volume they name, and are
+  then executed whole. Whatever comes of them, a volume no cell holds is
+  detached, but one that the load in progress is to give a cell.
+- A loaded cell takes its volumes as it is resumed, as it takes its other
+  bindings: its `resume` waits for the attach, and names the volumes that
+  changed. A bundle runs from its load, whose reply names them. If the cell
+  does not get its place in the tree, it is suspended without them.
+- An `fsync` after an attach commits once more though nothing changed (D4),
+  so a volume may be named as changed for that alone.
+- A save waits for the commit that holds what the volumes of its cells hold
+  as it is asked. The record of a template is made as it is saved: it never
+  names a commit later than the last durable one, as what the template has
+  open is older. A volume whose disk failed refuses the save, until its
+  grant is revoked. A grant revoked while the cell was suspended is not
+  waited for: a file that then names a commit the disk lost is refused as it
+  is bound.
+- `shutdown` stops the cells, then waits for every volume: for a disk that
+  never answers, 30 s in all, as it is given up once for every volume.
+- A scoped client gets none of it, nor may it resume a loaded cell that is
+  to get volumes. It may save, which waits as above, and list the grants
+  of its own cells: a volume's number, rights and label, not its name.
 
 ## D10. Cost
 
@@ -629,12 +680,55 @@ when done, cells running meanwhile, as a `load` does.
 | `volume.fsync_us` | A 4 KiB `write` and `fsync` |
 | `volume.read_mib_s`, `volume.write_mib_s` | 64 MiB in order, `fsync` at the end |
 | `volume.attach_ms` | Attach of a volume with 8,192 files and 1 GiB |
-| `volume.load_ms` | A cell loaded from bytes with its volume bound, attached already |
-| `volume.poll_insns` | A poll of the disk beside a commit, 32 volumes attached |
+| `volume.load_us` | A cell loaded from bytes with its volume bound, attached already |
+| `volume.poll_insns` | A poll of the disk beside a commit, 31 volumes attached |
 | `volume.fsync_busy_us` | A write, an `fsync`, a read and a short sleep beside a cell that never stops, on one CPU |
 | `volume.revoke_copies_insns` | A revoke that ends the mounts of 500 suspended copies |
 | `volume.suspend_copies_insns` | A suspend beside 1,000 suspended copies that share the volume |
 | `volume.remove_open_insns` | A removal on a volume with 1,000 files open |
+
+### The dataset of 1 GiB (task 5.4)
+
+A workload of its own, `bench=dataset`, in a VM of 512 MiB, where volumes
+may take 128 MiB. The figures above stay in their VM, and no counted figure
+moves.
+
+1. A cell writes 1 GiB into a volume of the default files and cache (8 MiB),
+   each block with words that say where it is, calls `fsync` and ends.
+2. A cell with the volume read-only opens the file, reads its first block,
+   closes it and sleeps: the template. A second template is the same program
+   without a volume.
+3. 100 copies of each kind: those without the volume first, so that what
+   they take is known, then those with it, all alive. Copy `i` reads
+   the `i`th hundredth of the file, checks every word and sleeps, so that
+   together they read all of it once. Those without a volume read as many
+   bytes from `/dev/zero`, with the same loop and buffer: what is left
+   between the two is the descriptor, its view and what the kernel keeps.
+
+| Metric | What |
+|---|---|
+| `volume.dataset_copy_bytes` | Memory a copy takes more than one without the volume: what is taken with its 100 asleep after reading, less that of the other 100, by 100. The frames taken outside the kernel heap and the heap's live bytes, together |
+| `volume.dataset_copy_us` | The time of a copy with the volume, median of 100 |
+| `volume.dataset_plain_copy_us` | The same without it, in the same boot |
+| `volume.dataset_read_mib_s` | The 100 copies' reading, all together |
+| `volume.write_cached_mib_s` | 256 MiB written in order with an `fsync` at the end, 96 MiB of cache; beside it, the same volume shape with 8 MiB |
+
+- **What must hold** is checked in the run, not only reported: what is set
+  aside for volumes is the same before the first copy and after the last
+  read, and `volume.dataset_copy_bytes` stays under 64 KiB. That is there
+  to catch a copy that keeps the 10 MiB it read; a small rise is for the
+  metric's key in the baseline to show.
+- **One hundredth each, not all**: 100 readings of 1 GiB measure the disk
+  100 times over and say nothing more of memory, as the cache holds 8 MiB
+  of 1 GiB either way.
+- **The host** needs 2 GiB free for the disk, whose blocks are written this
+  time: without them the workload is skipped, with the reason.
+- **Where**: with the timed benchmarks, on both architectures, in one VMM
+  each: the memory does not depend on the VMM, and a run writes 1 GiB. The
+  memory figure does not depend on the machine either and can have a key in
+  the baseline; the times get theirs with the others (task 5.2). How long
+  the workload takes with KVM is not known; if it is over 60 s a boot, it
+  runs weekly.
 
 ## D11. Hostile inputs
 
