@@ -59,6 +59,22 @@ impl Places {
         Self(vec![0; blocks.div_ceil(64) as usize])
     }
 
+    /// As [`new`](Self::new), `None` if there is no memory for it.
+    fn try_new(blocks: u32) -> Option<Self> {
+        let words = blocks.div_ceil(64) as usize;
+        let mut set = Vec::new();
+        set.try_reserve_exact(words).ok()?;
+        set.resize(words, 0);
+        Some(Self(set))
+    }
+
+    /// Takes what is in `old`, of no more blocks, and changes places
+    /// with it.
+    fn take(&mut self, old: &mut Self) {
+        self.0[..old.0.len()].copy_from_slice(&old.0);
+        core::mem::swap(self, old);
+    }
+
     fn add(&mut self, at: u32) {
         self.0[at as usize / 64] |= 1 << (at % 64);
     }
@@ -74,6 +90,29 @@ impl Places {
             at = (at / 64 + 1) * 64;
         }
         None
+    }
+}
+
+/// What an attached volume needs to take the limits its entry in the table
+/// has now (design D3 of `grow-volumes`): made before the table is written,
+/// so that nothing is left to fail once it is, and out of the volume's lock.
+#[derive(Debug)]
+pub struct Growth {
+    id: Id,
+    shape: Shape,
+    used: Places,
+    freed: Places,
+}
+
+impl Growth {
+    /// `None` if there is no memory for it.
+    pub fn new(entry: &format::Entry) -> Option<Self> {
+        Some(Self {
+            id: entry.id,
+            shape: entry.shape,
+            used: Places::try_new(entry.shape.data())?,
+            freed: Places::try_new(entry.shape.data())?,
+        })
     }
 }
 
@@ -298,6 +337,20 @@ impl Disk {
         };
         self.made[ino as usize] = self.number + 1;
         Some(ino)
+    }
+
+    /// Takes the limits of `more`, and leaves it what it had for the old
+    /// ones; `false`, having changed nothing, if it is not for this volume.
+    fn grow(&mut self, more: &mut Growth) -> bool {
+        let (now, new) = (&self.shape, &more.shape);
+        let grows = now.blocks <= new.blocks && now.files <= new.files && now.cache == new.cache;
+        if more.id != self.id || !grows {
+            return false;
+        }
+        more.used.take(&mut self.used);
+        more.freed.take(&mut self.freed);
+        self.shape = more.shape;
+        true
     }
 
     /// The volume's identity.
@@ -1153,6 +1206,11 @@ impl Tables {
     pub(crate) fn finish(&mut self) -> u64 {
         let changed = self.disk().is_some_and(Disk::has_changes);
         self.sync_disk(changed)
+    }
+
+    /// [`Volume::grow`](crate::Volume::grow).
+    pub(crate) fn grow_disk(&mut self, more: &mut Growth) -> bool {
+        self.disk_mut().is_some_and(|d| d.grow(more))
     }
 
     pub(crate) fn is_committing(&self) -> bool {

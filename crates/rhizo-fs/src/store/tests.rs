@@ -10,6 +10,8 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+mod grow;
+
 type Block = [u8; BLOCK];
 
 /// CRC-32C, from a table.
@@ -168,6 +170,17 @@ fn made(shape: Shape) -> (Disk, Entry) {
     disk.run(&ops, usize::MAX);
     assert_eq!(disk.table(), Ok(Some(table.clone())));
     (disk, table.volumes[0].clone())
+}
+
+/// A disk with one volume of `shape` that can grow to `room`, and its table.
+fn made_with_room(shape: Shape, room: Shape) -> (Disk, Table) {
+    let (mut disk, _) = made(room);
+    let mut t = disk.table().unwrap().unwrap();
+    t.generation += 1;
+    t.volumes[0].shape = shape;
+    disk.run(&t.write(CRC), usize::MAX);
+    assert_eq!(disk.table(), Ok(Some(t.clone())));
+    (disk, t)
 }
 
 fn attach(disk: &Disk, entry: &Entry) -> Result<(Volume, Option<u64>), Refused> {
@@ -816,12 +829,7 @@ fn a_volume_with_room_keeps_to_its_size() {
         files: 1000,
         ..SMALL
     };
-    let (mut disk, _) = made(room);
-    let mut t = disk.table().unwrap().unwrap();
-    t.generation += 1;
-    t.volumes[0].shape = SMALL;
-    disk.run(&t.write(CRC), usize::MAX);
-    assert_eq!(disk.table(), Ok(Some(t.clone())));
+    let (disk, t) = made_with_room(SMALL, room);
     let entry = &t.volumes[0];
     // The next volume goes after its room.
     let (two, _) = t.create(b"b", [2; 16], SMALL, BLOCKS, CRC).unwrap();

@@ -12,7 +12,7 @@
   Verify: a volume made with room attaches and reads only the log of its
   shape; no two volumes overlap by their rooms; the fuzzer covers a shape over
   its room.
-- [ ] 1.2 Growing in the table and in an attached volume (D3). Verify: a full
+- [x] 1.2 Growing in the table and in an attached volume (D3). Verify: a full
   volume grows and takes the next write; the power is cut at every request of
   a growth, with commits before, during and after it, and the volume attaches
   with the old or the new size and the state of a commit no older than the
