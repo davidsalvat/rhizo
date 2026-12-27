@@ -61,7 +61,7 @@ pub(super) fn volume_error(name: &[u8], e: VolumeError) -> (Error, String) {
             Error::Invalid,
             format!(
                 "it was made to grow to {} MiB and {} files at most",
-                u64::from(most.blocks) * BLOCK as u64 >> 20,
+                (u64::from(most.blocks) * BLOCK as u64) >> 20,
                 most.files
             ),
         ),
