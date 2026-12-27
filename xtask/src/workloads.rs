@@ -8,6 +8,8 @@ use crate::bench::{Metric, Only, Options, RUN_TIMEOUT, deterministic, summarize}
 use crate::vmm::{self, Bench, Guest, Mark, RunOptions, VmResult, VmRun, Vmm};
 use crate::{Profile, Result, build_kernel, report};
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::time::Duration;
 
 /// Memory of the laptop VM: the agents, their snapshots and the template.
@@ -18,12 +20,22 @@ const LAPTOP_CPUS: u32 = 2;
 /// Memory of the server VM: 10,000 active cells and the out-of-memory push.
 const SERVER_MEMORY_MIB: u32 = 1024;
 
+/// Memory of the dataset VM: volumes may take a quarter of it, and one here
+/// has a cache of 96 MiB.
+const DATASET_MEMORY_MIB: u32 = 512;
+
 /// Measures the workloads `opts` asks for on every VMM available.
 pub fn measure(
     opts: &Options,
     metrics: &mut Vec<Metric>,
     skipped: &mut Vec<(String, String)>,
 ) -> Result {
+    if opts.workload.is_none_or(|w| w == Only::Dataset) {
+        dataset(opts, metrics, skipped)?;
+    }
+    if opts.workload == Some(Only::Dataset) {
+        return Ok(());
+    }
     let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
     let guest = Guest::Rhizo(kernel);
     for &vmm in &opts.vmms {
@@ -233,6 +245,109 @@ fn laptop(
     Ok(())
 }
 
+/// Free bytes the host needs for the dataset's disk, whose blocks are written.
+const DATASET_DISK: u64 = 2 << 30;
+
+/// The bytes a process without privileges may still write under `dir`.
+fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    let dir = std::fs::File::open(dir)?;
+    // SAFETY: a `statvfs` of zeros is a valid one.
+    let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is open, and the call writes `found` alone.
+    if unsafe { libc::fstatvfs(dir.as_raw_fd(), &mut found) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(found.f_bavail.saturating_mul(found.f_frsize))
+}
+
+/// The metrics of a `rhizo-dataset` line.
+fn parse_dataset(output: &str) -> Option<[(&'static str, &'static str, f64); 6]> {
+    let f = fields(output, "rhizo-dataset ")?;
+    let us = |k: &str| Some(*f.get(k)? as f64 / 1e3);
+    let mib_s = |mib: f64, k: &str| Some(mib * 1e9 / *f.get(k)? as f64);
+    Some([
+        (
+            "volume.dataset_copy_bytes",
+            "bytes",
+            *f.get("copy_bytes")? as f64,
+        ),
+        ("volume.dataset_copy_us", "us", us("copy_ns")?),
+        ("volume.dataset_plain_copy_us", "us", us("plain_copy_ns")?),
+        (
+            "volume.dataset_read_mib_s",
+            "MiB/s",
+            mib_s(1024.0, "read_ns")?,
+        ),
+        (
+            "volume.write_cached_mib_s",
+            "MiB/s",
+            mib_s(256.0, "write_cached_ns")?,
+        ),
+        (
+            "volume.write_small_cache_mib_s",
+            "MiB/s",
+            mib_s(256.0, "write_small_ns")?,
+        ),
+    ])
+}
+
+/// 100 copies of a template that holds a volume of 1 GiB (design D10 of
+/// `add-volumes`), one boot on the first VMM there is: memory does not depend
+/// on the VMM, and a run writes 1.5 GiB.
+pub fn dataset(
+    opts: &Options,
+    metrics: &mut Vec<Metric>,
+    skipped: &mut Vec<(String, String)>,
+) -> Result {
+    let there = |vmm: &&Vmm| vmm.unavailable_reason(opts.accel).is_none();
+    let Some(&vmm) = opts.vmms.iter().find(there) else {
+        skipped.push(("volume.dataset_*".into(), "no VMM available".into()));
+        return Ok(());
+    };
+    let dir = crate::tools::dir()?;
+    let free = free_bytes(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if free < DATASET_DISK {
+        let why = format!("{} has {} MiB free, not 2048", dir.display(), free >> 20);
+        skipped.push(("volume.dataset_*".into(), why));
+        return Ok(());
+    }
+    report::text(&format!("dataset workload on {}", vmm.id()));
+    let guest = Guest::Rhizo(build_kernel(Profile::Release, &["bench-cell"])?);
+    let run = RunOptions {
+        stop_at_ready: false,
+        timeout: 4 * RUN_TIMEOUT,
+        limit: None,
+        echo: false,
+        accel: opts.accel,
+        gdb: false,
+        network: false,
+        pci_card: false,
+        cpus: 1,
+        pin: false,
+        clear_buffers: false,
+        memory_mib: DATASET_MEMORY_MIB,
+        bench: Some(Bench::Dataset),
+        shard: None,
+        selfcheck: None,
+        control: false,
+        broker: None,
+        store: None,
+        vsock: None,
+        leave_free: true,
+    };
+    let from = std::time::Instant::now();
+    let out = vmm::run(vmm, &guest, run)?;
+    let line = parse_dataset(&out.output).filter(|_| out.result != VmResult::Failed);
+    let line = line.ok_or_else(|| failed("dataset", vmm, &out))?;
+    report::text(&format!("dataset: {:.1} s", from.elapsed().as_secs_f64()));
+    let said = out.output.lines().find(|l| l.starts_with("rhizo-dataset "));
+    report::text(said.unwrap_or_default());
+    for (name, unit, value) in line {
+        push(metrics, vmm, name, unit, &mut [value]);
+    }
+    Ok(())
+}
+
 /// The figures of one server run (design D2) and its out-of-memory checks
 /// (design D3).
 fn parse_server(
@@ -394,6 +509,17 @@ mod tests {
             cpu_ns: Some(cpu_ms * 1_000_000),
             pss_bytes: None,
         }
+    }
+
+    #[test]
+    fn dataset_line_is_parsed() {
+        let line = "x\nrhizo-dataset copy_bytes=778 plain_bytes=9 copy_ns=7500 \
+                    plain_copy_ns=4500 read_ns=2000000000 write_small_ns=1000000000 \
+                    write_cached_ns=500000000\n";
+        let values = parse_dataset(line).expect("whole").map(|(_, _, v)| v);
+        assert_eq!(values, [778.0, 7.5, 4.5, 512.0, 512.0, 256.0]);
+        assert_eq!(parse_dataset("rhizo-dataset copy_bytes=778\n"), None);
+        assert_eq!(parse_dataset("rhizo-dataset skipped: no disk\n"), None);
     }
 
     #[test]
