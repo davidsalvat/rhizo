@@ -70,11 +70,12 @@ use alloc::vec::Vec;
 /// of a scope, design D5 of `record-saves-in-the-kernel`, and the rights of a
 /// binding, design D3 of `bind-states-the-rights`; 15: connections to
 /// published ports, design D4 of `publish-ports`; 16: volumes, design D9 of
-/// `add-volumes`; 17: what each cell uses, design D3 of `show-cell-usage`).
-pub const VERSION: u8 = 17;
+/// `add-volumes`; 17: what each cell uses, design D3 of `show-cell-usage`;
+/// 18: volumes that grow, design D2 and D4 of `grow-volumes`).
+pub const VERSION: u8 = 18;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 16;
+pub const PREVIOUS: u8 = 17;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -192,6 +193,7 @@ mod kind {
     pub const VOLUME_CREATE: u8 = 0x2c;
     pub const VOLUME_REMOVE: u8 = 0x2d;
     pub const USAGE: u8 = 0x2e;
+    pub const VOLUME_GROW: u8 = 0x2f;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -1152,8 +1154,8 @@ pub struct AccelUse {
     pub sessions: u32,
 }
 
-/// The size of a volume, fixed when it is created (version 16, design D4 of
-/// `add-volumes`). The kernel checks it.
+/// The size of a volume (version 16, design D4 of `add-volumes`). The kernel
+/// checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VolumeShape {
     /// Blocks of 4 KiB its files may span.
@@ -1192,6 +1194,20 @@ pub struct VolumeInfo {
     pub shape: VolumeShape,
     /// The number that [`Held::Volume`] names it by, while cells hold it.
     pub held: Option<u32>,
+    /// Not told by version 17.
+    pub room: Option<VolumeRoom>,
+}
+
+/// How far a volume can grow, and what is used of it (version 18, design D2
+/// of `grow-volumes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeRoom {
+    /// The most blocks and files it can ever have.
+    pub blocks: u32,
+    pub files: u32,
+    /// The blocks its files span and how many there are, known while it is
+    /// attached.
+    pub used: Option<(u32, u32)>,
 }
 
 /// What a [`Request::Grant`] gives its holder (version 4): a handle on a
@@ -1609,8 +1625,21 @@ pub enum Request {
     /// The volumes of the VM's store (version 16, design D9 of
     /// `add-volumes`); replies [`Body::Volumes`].
     Volumes,
-    /// Make volume `name`, empty (version 16); replies [`Body::None`].
-    VolumeCreate { name: Vec<u8>, shape: VolumeShape },
+    /// Make volume `name`, empty (version 16), which can grow to `most`
+    /// blocks (version 18), or as far as the kernel decides; replies its row
+    /// in a [`Body::Volumes`], or [`Body::None`] in version 17.
+    VolumeCreate {
+        name: Vec<u8>,
+        shape: VolumeShape,
+        most: Option<u32>,
+    },
+    /// Let volume `name` hold so many blocks and files, 0: as many as now
+    /// (version 18); replies its row in a [`Body::Volumes`].
+    VolumeGrow {
+        name: Vec<u8>,
+        blocks: u32,
+        files: u32,
+    },
     /// Remove volume `name`, which no cell holds (version 16); replies
     /// [`Body::None`].
     VolumeRemove(Vec<u8>),
@@ -1704,24 +1733,32 @@ impl Request {
         self.encode_as(VERSION, id).unwrap_or_default()
     }
 
-    /// Whether it lists, makes, removes, grants or binds a volume (version
+    /// Whether it lists, makes, grows, removes, grants or binds a volume (version
     /// 16). What a scope wraps is asked itself.
     pub fn names_volumes(&self) -> bool {
         match self {
             Request::Run(run) => !run.volumes.is_empty(),
             Request::Load { bind_volume, .. } => !bind_volume.is_empty(),
             Request::Grant { object, .. } => matches!(object, Grantable::Volume { .. }),
-            Request::Volumes | Request::VolumeCreate { .. } | Request::VolumeRemove(_) => true,
+            Request::Volumes
+            | Request::VolumeCreate { .. }
+            | Request::VolumeGrow { .. }
+            | Request::VolumeRemove(_) => true,
             _ => false,
         }
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] for another, and for `usage` in the
-    /// one before, which has none.
+    /// [`PREVIOUS`]); [`Error::Version`] for another, and in the one before
+    /// for what only this one has: a volume that grows, or is made to grow so
+    /// far.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         match self {
-            Request::Usage { .. } if version != VERSION => return Err(Error::Version),
+            Request::VolumeGrow { .. } | Request::VolumeCreate { most: Some(_), .. }
+                if version != VERSION =>
+            {
+                return Err(Error::Version);
+            }
             _ if version != VERSION && version != PREVIOUS => return Err(Error::Version),
             _ => {}
         }
@@ -2010,9 +2047,21 @@ impl Request {
                 kind::BYTES
             }
             Request::Volumes => kind::VOLUMES,
-            Request::VolumeCreate { name, shape } => {
+            Request::VolumeCreate { name, shape, most } => {
                 w.bytes(name).volume_shape(shape);
+                // Only when given: the frame of version 17 otherwise.
+                if let Some(most) = most {
+                    w.u32(*most);
+                }
                 kind::VOLUME_CREATE
+            }
+            Request::VolumeGrow {
+                name,
+                blocks,
+                files,
+            } => {
+                w.bytes(name).u32(*blocks).u32(*files);
+                kind::VOLUME_GROW
             }
             Request::VolumeRemove(name) => {
                 w.bytes(name);
@@ -2393,9 +2442,18 @@ impl Request {
             kind::VOLUME_CREATE => Request::VolumeCreate {
                 name: r.bytes()?,
                 shape: r.volume_shape()?,
+                most: match r.1 && !r.0.is_empty() {
+                    true => Some(r.u32()?),
+                    false => None,
+                },
+            },
+            kind::VOLUME_GROW if r.1 => Request::VolumeGrow {
+                name: r.bytes()?,
+                blocks: r.u32()?,
+                files: r.u32()?,
             },
             kind::VOLUME_REMOVE => Request::VolumeRemove(r.bytes()?),
-            kind::USAGE if r.1 => Request::Usage {
+            kind::USAGE => Request::Usage {
                 from: r.u32()?,
                 cell: r.u32()?,
             },
@@ -2784,11 +2842,25 @@ impl Body {
                 }
             }
             Body::Volumes(volumes) => {
-                w.u8(14).list(volumes, |w, v| {
+                // With their room (version 18), a tag of its own.
+                let more = volumes.iter().any(|v| v.room.is_some());
+                w.u8(if more { 17 } else { 14 }).list(volumes, |w, v| {
                     w.bytes(&v.name).volume_shape(&v.shape);
                     match v.held {
                         None => w.u8(0),
                         Some(n) => w.u8(1).u32(n),
+                    };
+                    if !more {
+                        return;
+                    }
+                    let Some(room) = &v.room else {
+                        w.u8(0);
+                        return;
+                    };
+                    w.u8(1).u32(room.blocks).u32(room.files);
+                    match room.used {
+                        None => w.u8(0),
+                        Some((blocks, files)) => w.u8(1).u32(blocks).u32(files),
                     };
                 });
             }
@@ -2933,18 +3005,29 @@ impl Body {
                 sent: r.list(Reader::u32)?,
                 pending: r.list(Reader::u32)?,
             },
-            14 => Body::Volumes(r.list(|r| {
+            tag @ (14 | 17) if tag == 14 || r.1 => Body::Volumes(r.list(|r| {
                 Ok(VolumeInfo {
                     name: r.bytes()?,
                     shape: r.volume_shape()?,
                     held: if r.flag()? { Some(r.u32()?) } else { None },
+                    room: match tag == 17 && r.flag()? {
+                        true => Some(VolumeRoom {
+                            blocks: r.u32()?,
+                            files: r.u32()?,
+                            used: match r.flag()? {
+                                true => Some((r.u32()?, r.u32()?)),
+                                false => None,
+                            },
+                        }),
+                        false => None,
+                    },
                 })
             })?),
             15 => Body::Newer {
                 cells: r.list(Reader::u32)?,
                 volumes: r.volumes(Reader::bytes)?,
             },
-            16 if r.1 => Body::Usage(r.list(UsageInfo::read)?),
+            16 => Body::Usage(r.list(UsageInfo::read)?),
             _ => return Err(Error::Malformed),
         })
     }
