@@ -11,9 +11,15 @@ unit is the **agent cell**: an isolated environment that can be created,
 suspended, resumed and forked natively. See [README.md](README.md) for the
 thesis and roadmap.
 
-The project is a proof of concept. AArch64 is the primary architecture and
-x86_64 the second one; both run under QEMU, Firecracker and Cloud Hypervisor,
-and every spec must hold on both.
+The project is a proof of concept. It is developed and tested on x86_64,
+under QEMU, Firecracker and Cloud Hypervisor.
+
+**AArch64 is frozen** (change `freeze-aarch64`). Its code stays in the tree and
+nobody maintains it: do not write, port, build or test anything for it, and do
+not delete it. A change to shared code may leave the AArch64 kernel broken.
+Where a spec says "both architectures", it means x86_64. Host tests of its
+formats still run with the others; one that a shared change breaks for AArch64
+alone gets `#[ignore = "AArch64 is frozen"]`, the only exception to rule 9.
 
 ## Workflow: specs first (OpenSpec)
 
@@ -85,19 +91,17 @@ This repository uses spec-driven development with
 
 ## Build and test
 
-Requires the Rust toolchain (via rustup), `qemu-system-aarch64` and, for the
-second architecture, `qemu-system-x86_64`, plus gcc with a static glibc for
-the C cells (`gcc`, `libc6-dev`; to cross-build, `gcc-aarch64-linux-gnu` or
+Requires the Rust toolchain (via rustup), `qemu-system-x86_64`, plus
+gcc with a static glibc for the C cells (`gcc`, `libc6-dev`; to cross-build,
 `gcc-x86-64-linux-gnu`), and `zlib1g-dev` to build the CPython cell
-(when `RHIZO_CPYTHON_SRC` names its tarball; it is built natively on each
-architecture). With `RHIZO_NODE` set, `xtask` downloads the pinned Node.js
+(when `RHIZO_CPYTHON_SRC` names its tarball). With `RHIZO_NODE` set, `xtask` downloads the pinned Node.js
 build and runs its tests (step `ktest-node`, a kernel of its own in a
 1 GiB VM) and benchmarks; with `RHIZO_CPYTHON_SRC` set it also downloads
 pinned wheels from PyPI (numpy, requests) for step `ktest-packages` and
 the numpy benchmark. With `RHIZO_LLAMA` set, the host tests download
 the pinned llama.cpp CPU build and run the accelerator broker against
 `llama-server` on the tiny model in `cli/testdata`. Every `cargo xtask` command takes
-`--arch aarch64` (default) or `--arch x86_64` right after `xtask`.
+`--arch x86_64` (default) or `--arch aarch64` (frozen) right after `xtask`.
 
 The feedback loop, fastest first:
 
@@ -108,7 +112,7 @@ The feedback loop, fastest first:
 | `cargo xtask test --only <step>` | seconds | One VM step: `boot`, `ktest` (192 MiB), `ktest-smp` (4 vCPUs, 192 MiB), `ktest-no-smap` (x86_64: hostile cells on CPUs without SMAP), `ktest-node` (Node.js, with `RHIZO_NODE`), `ktest-packages` (numpy and requests, with `RHIZO_CPYTHON_SRC`), or a self-check such as `ktest-page-fault` |
 | `cargo xtask test --affected` | seconds to ~1 min | Only the host test crates and VM steps the files changed against `origin/main` reach, through the crate table below (local loop only; CI runs everything) |
 | `cargo xtask test` | ~1 min | Host tests, boot check, in-kernel tests, all self-checks |
-| `cargo xtask ci` | minutes | Everything CI runs. **Run before pushing.** (`--part K/N`: one of `N` shares of the test steps, as CI's two AArch64 runners do) |
+| `cargo xtask ci` | minutes | Everything CI runs. **Run before pushing.** (`--part K/N`: one of `N` shares of the test steps, as CI's two runners do) |
 | `cargo xtask bench` | minutes | Release boot benchmarks per VMM (`--env ci --check` gates; `--icount-only` for the instruction counts alone, as pull requests run) |
 | `cargo xtask mutants` | long | Mutation testing (weekly in CI) |
 
@@ -117,7 +121,7 @@ The feedback loop, fastest first:
   shows its console output. `RHIZO_JOBS=N` sets the CPUs it uses
   (`RHIZO_JOBS=1`: one step at a time, output live). Firecracker, Cloud
   Hypervisor and `--gdb` run one step at a time. `RHIZO_SHARDS=N` splits
-  the in-kernel tests over `N` VMs (CI uses 2 on AArch64; a failing VM's
+  the in-kernel tests over `N` VMs (a failing VM's
   `reproduce` keeps the split).
 - Add `--json` to `check`, `test`, `ci` or `bench` for one JSON object per
   line on stdout (`step`, `failure`, `data`, `summary`).
@@ -139,8 +143,8 @@ The feedback loop, fastest first:
   docs only (`docs/`, `openspec/`, `.agents/`, `*.md`, images) runs the
   `docs` job (specs, changed changes, Markdown links, images when they
   change); `cli/` alone adds the quick checks and the control plane;
-  anything else runs everything at once, the tests of each
-  architecture on two runners (`ci --part`); a failing quick job (`cargo xtask check`)
+  anything else runs everything at once, the tests on two
+  runners (`ci --part`); a failing quick job (`cargo xtask check`)
   cancels the run. A draft code pull request runs only the quick checks; a
   `train-*` branch, which joins reviewed ones, runs everything, as main does
   every night. Pull requests are gated on instruction
@@ -159,8 +163,10 @@ Several agents work at once; these rules keep merges cheap.
 - **One open pull request at a time per hotspot.** The hotspots: the
   cell host's shared types (`Live`, `Shared` and `Host`, in
   `kernel/src/cell/{live,sched,host}.rs`), the snapshot format version,
-  the control protocol version, `bench/baseline.json` and
-  `docs/security.md`. Check open pull requests before starting on one.
+  the control protocol version, `bench/baseline.json`,
+  `docs/security.md`, and the files that collide most
+  ([docs/working-method.md](docs/working-method.md)). Check open pull requests
+  before starting on one.
   `kernel/src/cell/` and `kernel/src/tests/` hold one concern or test area
   per file: a new in-kernel test touches only its area's file.
 - **One lane, one agent.** Open tasks are grouped by the files they touch
@@ -168,8 +174,8 @@ Several agents work at once; these rules keep merges cheap.
   does the tasks of its lane in order. Tasks that touch the same files go in
   one pull request when it stays reviewable (some 600 changed lines without
   tests); a design with no open question goes with its first code.
-- **Push early.** A draft is pushed as soon as it builds for both
-  architectures and its own new test passes; its body says what is not done.
+- **Push early.** A draft is pushed as soon as it builds and
+  its own new test passes; its body says what is not done.
   GitHub runs the suites, not the shared machine. An agent does not wait for
   the result or the review: it goes on with its lane on top of its own
   branch. A finding that is no security hole nor a way to stop the kernel
@@ -178,14 +184,32 @@ Several agents work at once; these rules keep merges cheap.
   merge cleanly in a branch `train-<name>` with a draft pull request of its
   own, which runs every job once, while they are still being reviewed. What
   fails goes back to its agent; the others are tried again without it.
+- **Joined small and often.** A finished change is joined the day it is
+  finished, four at most in a group. While more than four finished changes
+  wait, nobody starts a new task: joining them comes first.
+- **The joined tree is tried here first.** Before it is pushed, it passes
+  `cargo xtask check` and the steps `ktest` and `ktest-smp`: a run on GitHub is
+  for what this machine cannot run.
+- **Changes that need each other are a stack** of two to four pull requests,
+  each based on the one below, merged from the bottom. Changes that do not
+  are never stacked.
+- **Conflicts go through Mergiraf first** (`mergiraf solve <file>`), which
+  reads the syntax. What it solves is read and tried like any other change:
+  it does not see that a function changed its meaning.
+- **The code map is the coordinator's.** An agent writes in its pull request
+  what its row should say; the coordinator edits the table once per group.
 - **Merged only when reviewed and green.** Main then has exactly the tree
   that was tested. The review is as deep as the risk: whole for memory,
   isolation, permissions and the kernel's entry, exit and switch paths; the
   tests and the interfaces for the rest.
 - **A failure of another change's test holds nobody twice.** It gets an
   issue and an owner, and the job one re-run.
-- **Measured weekly.** Merges a day, and hours from the first push to the
-  merge. Runs that fail are the price of trying early.
+- **Reviewed weekly, looking outside too.** The coordinator measures the
+  merges a day, the hours from the first push to the merge, the runs that
+  failed and the files that collided; looks for what git, GitHub and other
+  projects have now; tries what fits on this repository's own history; and
+  writes the result, also of what is discarded, in
+  [docs/working-method.md](docs/working-method.md).
 - **Merge main only when GitHub reports a conflict**, not to keep a branch
   fresh: every merge restarts CI.
 - **The coordinator merges in order** and re-runs CI only for pull requests
@@ -242,8 +266,8 @@ instructions and core cycles, where the guest has them). `cpu::index()` is
 the running CPU's number (0 for the
 boot CPU). Anything instruction-set specific (assembly, system
 registers, ports, MMIO registers, entry encodings) goes behind it. New arch
-hooks are written for AArch64 first and must reach x86_64 in the same
-milestone. Tests that need architecture details go in `arch/<cpu>/tests.rs`.
+hooks are written for x86_64 only. Tests that need architecture details go in
+`arch/<cpu>/tests.rs`.
 
 Memory layout, the same on both architectures (see
 `openspec/specs/virtual-memory`):

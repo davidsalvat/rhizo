@@ -8,9 +8,9 @@ use std::sync::OnceLock;
 /// A kernel architecture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
-    /// Primary architecture.
+    /// Frozen: kept, neither tested nor maintained.
     Aarch64,
-    /// Second architecture behind the same `arch/` boundary.
+    /// The architecture developed and tested.
     X86_64,
 }
 
@@ -78,9 +78,9 @@ impl Arch {
     }
 }
 
-/// The architecture selected with `--arch` (default: AArch64).
+/// The architecture selected with `--arch` (default: x86_64).
 pub fn current() -> Arch {
-    *CURRENT.get_or_init(|| Arch::Aarch64)
+    *CURRENT.get_or_init(|| Arch::X86_64)
 }
 
 /// Selects the architecture for this run. Call once, before `current`.

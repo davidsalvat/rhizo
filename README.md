@@ -82,8 +82,9 @@ another, as many times as needed.
 - **Follow it**: star the repository and watch its releases.
 
 > **Status: proof of concept, measured in CI.** Rhizo already runs CPython,
-> Node.js and numpy agents in cells, on Arm and x86, with every figure below
-> measured on each change. It is not ready for production, and its external
+> Node.js and numpy agents in cells on x86_64, with its figures below
+> measured in CI. The AArch64 port is frozen since December 2026: its code is
+> kept, but no longer tested or maintained. It is not ready for production, and its external
 > security audit is still to come.
 
 ## What a cell does
@@ -294,7 +295,7 @@ second.
 
 ```bash
 git clone https://github.com/davidsalvat/rhizo && cd rhizo
-sudo apt-get install qemu-system-x86 qemu-system-arm gcc libc6-dev zlib1g-dev
+sudo apt-get install qemu-system-x86 gcc libc6-dev zlib1g-dev
 curl -LO https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tar.xz
 export RHIZO_CPYTHON_SRC=$PWD/Python-3.13.18.tar.xz
 cargo build -p rhizo-cli && alias rhizo=$PWD/target/debug/rhizo
@@ -482,8 +483,8 @@ Good first areas:
   ([`add-cell-hierarchy`](openspec/changes/archive/2026-12-20-add-cell-hierarchy/), built).
 - **Run your own agent or program in a cell** and report what breaks: a
   missing Linux system call is a well-scoped change.
-- **Measure on real hardware**, an ARM64 machine above all
-  ([`bench/README.md`](bench/README.md#measuring-on-real-arm64-hardware-dedicated)).
+- **Measure on real x86_64 hardware**
+  ([`bench/README.md`](bench/README.md)).
 - **Close a listed gap**: TLS for the CPython cell, a virtio-rng driver, a
   disk to save snapshots on VMs without a network card, coverage-guided
   fuzzing ([`docs/security.md`](docs/security.md#known-limitations-and-open-findings)).

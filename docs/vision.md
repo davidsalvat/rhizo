@@ -27,8 +27,8 @@ what comes next.
   agent sandbox of the computer. Same engine, different product around it.
 
 The two are not exclusive: density, security and compatibility are what both
-need. We validate on servers (clean numbers) and design for local (AArch64,
-compatibility, host integration).
+need. We validate on servers (clean numbers) and design for local
+(compatibility, host integration).
 
 ## Local architecture
 
@@ -60,8 +60,9 @@ compatibility, host integration).
 - **GPU inside cells (later).** CUDA talks to the host driver through
   `ioctl`s. Rhizo will not ship GPU drivers. A forwarding proxy (as gVisor's
   `nvproxy` does) can let a cell use the host GPU without one.
-- **AArch64 first fits local:** Apple silicon, Snapdragon laptops and NVIDIA
-  DGX Spark are ARM.
+- **x86_64 only, for now:** Apple silicon, Snapdragon laptops and NVIDIA DGX
+  Spark are ARM, and wait: the AArch64 port is frozen (change
+  `freeze-aarch64`).
 
 ## "Two clicks": the product around the kernel
 

@@ -39,6 +39,10 @@ The scope we would hand an external auditor (trust boundaries, components
 ranked by risk with their size, open questions and an effort estimate) is
 in [`audit-scope.md`](audit-scope.md).
 
+**AArch64 is frozen** since 27 December 2026 (change `freeze-aarch64`): what
+this document says of it was true then and is no longer tested. Run nothing
+you do not trust on it.
+
 ## Threat model
 
 **Attacker.** Arbitrary code running in a cell: any instruction the CPU

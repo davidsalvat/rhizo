@@ -7,6 +7,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 
 ## Known issues
 
+- AArch64 is frozen (change `freeze-aarch64`): CI no longer counts it, and the
+  `ci-arm` baseline keeps the last figures, of 27 December 2026.
 - The arm64 reference kernel (Firecracker's CI build) has no PL011 driver,
   which is the UART of QEMU `virt` and Cloud Hypervisor, so on AArch64 the
   reference Linux guest is measured on Firecracker only. A reference kernel

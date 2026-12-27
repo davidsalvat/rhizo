@@ -25,7 +25,7 @@ serial line (`authenticate-control-channel`, closing O8 as S28).
 ## 1. System overview
 
 Rhizo is an operating system kernel written in Rust (edition 2024, stable
-toolchain, `no_std`), MIT licensed, for AArch64 (primary) and x86_64. It
+toolchain, `no_std`), MIT licensed, for x86_64 (the AArch64 port is frozen and out of scope). It
 runs as a guest under QEMU, Firecracker or Cloud Hypervisor. Its unit of
 isolation is the **agent cell**: an address space with threads, files and
 sockets that runs unmodified static or dynamically linked Linux programs
