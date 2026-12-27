@@ -69,6 +69,10 @@ impl Host {
             return None;
         }
         sync_fp(&mut live, true);
+        if live.frames.is_family() && !copy::own_tables(live.cell.root, &live.frames) {
+            self.requeue(live, wake);
+            return None;
+        }
         // Its handles first, while its sockets still hold their endpoints
         // (format versions 12 and 13, design D13 of `add-cell-hierarchy`).
         let mut handles = match any_handles() {
@@ -132,6 +136,16 @@ impl Host {
         if files.shares_with(&no_files()) {
             snapshot.mark_plain_files();
         }
+        // The snapshot stays a member of the cell's family with the pages it
+        // refers to, whose count its record keeps; the cell gives back what
+        // it maps as it ends (design D6 of `count-inherited-memory`).
+        let mut mapped = None;
+        if live.frames.is_family()
+            && let Some((held, rest)) = live.frames.suspend(snapshot.counts(is_kept))
+        {
+            snapshot.count_by(held);
+            mapped = Some(rest);
+        }
         let (used, limit) = (live.frames.used(), live.frames.limit());
         let queues = live.frames.queues();
         self.suspended.push(Suspended {
@@ -150,6 +164,9 @@ impl Host {
         if limit < Quota::NONE.frames() {
             let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
             self.held_aside.push((id, meter));
+        }
+        if let Some(mapped) = mapped {
+            live.frames = mapped;
         }
         self.end(live, Ending::Suspended);
         Some(snapshot)

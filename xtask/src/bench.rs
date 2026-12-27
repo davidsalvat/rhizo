@@ -920,7 +920,7 @@ fn measure_cells(
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
         let mut fsync_busy = Vec::new();
-        let mut volume_speed: [Vec<f64>; 6] = Default::default();
+        let mut volume_speed: [Vec<f64>; 9] = Default::default();
         let mut exposure_check = Vec::new();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
@@ -1252,6 +1252,9 @@ fn measure_cells(
             volume_fsync,
             volume_load,
             volume_attach,
+            volume_grow,
+            volume_grow_hold,
+            volume_grow_hold_large,
         ] = &mut volume_speed;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
@@ -1315,6 +1318,9 @@ fn measure_cells(
             ("volume.fsync_us", "us", volume_fsync),
             ("volume.load_us", "us", volume_load),
             ("volume.attach_ms", "ms", volume_attach),
+            ("volume.grow_ms", "ms", volume_grow),
+            ("volume.grow_hold_us", "us", volume_grow_hold),
+            ("volume.grow_hold_large_us", "us", volume_grow_hold_large),
             ("cell.exposure_check_us", "us", &mut exposure_check),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
@@ -2400,13 +2406,16 @@ type Figure = fn(f64) -> f64;
 /// The figures of the `rhizo-volume-speed` line, in the order of their
 /// metrics, and what makes the metric of the nanoseconds. The cell moves 64
 /// MiB in whole pieces of 100 KiB, 655 of them.
-const VOLUME_SPEED: [(&str, Figure); 6] = [
+const VOLUME_SPEED: [(&str, Figure); 9] = [
     ("write_ns", mib_s),
     ("scan_ns", mib_s),
     ("read_ns", |ns| ns / 1e3),
     ("fsync_ns", |ns| ns / 1e3),
     ("load_ns", |ns| ns / 1e3),
     ("attach_ns", |ns| ns / 1e6),
+    ("grow_ns", |ns| ns / 1e6),
+    ("grow_hold_ns", |ns| ns / 1e3),
+    ("grow_hold_large_ns", |ns| ns / 1e3),
 ];
 
 fn mib_s(ns: f64) -> f64 {

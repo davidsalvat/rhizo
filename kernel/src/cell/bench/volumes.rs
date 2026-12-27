@@ -208,11 +208,18 @@ pub(super) struct Speed {
     /// A cell loaded from bytes, with the volume bound that is attached.
     pub load: u64,
     pub attach: u64,
+    /// The volume grown to 10 GiB while attached, and how long of that its
+    /// cells would wait for its lock.
+    pub grow: u64,
+    pub grow_hold: u64,
+    /// The same wait as it grows on from there: what the lock is held for
+    /// goes with the size it had.
+    pub grow_hold_large: u64,
 }
 
-/// `volume.write`, `volume.read`, `volume.fsync`, `volume.load` and
-/// `volume.attach`, on a volume of 1 GiB that has 64 MiB in one file and
-/// 8,192 empty ones. For timed runs only. `None` without a disk.
+/// `volume.write`, `volume.read`, `volume.fsync`, `volume.load`,
+/// `volume.attach` and `volume.grow`, on a volume of 1 GiB that has 64 MiB in
+/// one file and 8,192 empty ones. For timed runs only. `None` without a disk.
 pub(super) fn speed() -> Option<Speed> {
     crate::disk::blocks()?;
     let before = crate::memory::RESERVE.frames();
@@ -222,7 +229,9 @@ pub(super) fn speed() -> Option<Speed> {
         files: 8194, // the root and the large file too
         cache: 2048,
     };
-    host.create_volume(b"speed", shape, None).expect("asked");
+    let most = 12 * shape.blocks;
+    host.create_volume(b"speed", shape, Some(most))
+        .expect("asked");
     over(&mut host).expect("made");
     let cell = volume_cell(&mut host, &[b"volume", b"speed"]);
     grant(&mut host, b"speed", cell, true);
@@ -257,6 +266,17 @@ pub(super) fn speed() -> Option<Speed> {
     host.attach_volume(b"speed").expect("asked");
     over(&mut host).expect("attached");
     let attach = bench_ns(bench_clock() - t0).unwrap_or(0);
+    let mut grown = |blocks| {
+        let t0 = bench_clock();
+        host.grow_volume(b"speed", Some(blocks), None)
+            .expect("asked");
+        over(&mut host).expect("grown");
+        let took = bench_clock() - t0;
+        let held = crate::cell::volumes::GREW_IN.load(Ordering::Relaxed);
+        [took, held].map(|t| bench_ns(t).unwrap_or(0))
+    };
+    let [grow, grow_hold] = grown(10 * shape.blocks);
+    let [_, grow_hold_large] = grown(most);
     detach_volume(b"speed").expect("no cell holds it");
     run_until(&mut host, |_| crate::memory::RESERVE.frames() == before);
     drop(host);
@@ -265,5 +285,8 @@ pub(super) fn speed() -> Option<Speed> {
         cell: alloc::string::String::from_utf8(said).expect("text"),
         load,
         attach,
+        grow,
+        grow_hold,
+        grow_hold_large,
     })
 }

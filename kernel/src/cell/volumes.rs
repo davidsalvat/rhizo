@@ -247,11 +247,20 @@ impl Grows {
         });
         if let Some(volume) = volume {
             core::mem::forget(self.aside); // it is the volume's
+            #[cfg(feature = "bench-cell")]
+            let from = super::bench::bench_clock();
             let grew = volume.grow(self.growth);
+            #[cfg(feature = "bench-cell")]
+            GREW_IN.store(super::bench::bench_clock() - from, Ordering::Relaxed);
             debug_assert!(grew, "made for this volume");
         }
     }
 }
+
+/// How long the last growth had its volume's lock, the old bitmaps freed
+/// after it included, on the benchmarks' clock.
+#[cfg(feature = "bench-cell")]
+pub(super) static GREW_IN: AtomicU64 = AtomicU64::new(0);
 
 /// What follows once the table is written.
 enum Then {
@@ -1022,10 +1031,6 @@ impl Host {
     /// Starts letting volume `name`, attached or not, hold `blocks` and
     /// `files`, where given. Its cells go on meanwhile. Refused, or if the
     /// disk fails the store's table, it holds what it did.
-    #[cfg_attr(
-        not(any(feature = "ktest", feature = "control")),
-        expect(dead_code, reason = "the benchmark of task 3.1 is its next user")
-    )]
     pub fn grow_volume(
         &mut self,
         name: &[u8],
@@ -1573,7 +1578,7 @@ impl Host {
         });
         let mut woken = false;
         for id in holders {
-            let looked = self.locked(|s| {
+            let looked = self.locked_with(|s, tree| {
                 // Not looked for while it runs: that walks every queue and
                 // sleeper.
                 if running_on(s, id) != 0 {
@@ -1583,7 +1588,7 @@ impl Host {
                     s.nudged.insert(id);
                     return false;
                 }
-                let live = s.sched.find_mut(id);
+                let live = s.find_mut(Some(tree), id);
                 live.is_some_and(|l| !l.cell.threads.is_runnable() & l.disk_answered())
             });
             if looked {

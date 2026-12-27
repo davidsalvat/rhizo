@@ -117,7 +117,7 @@ fn both(c: &Cell, now: u64) -> [Snapshot; 2] {
         now,
         &mut mem,
         &mut frames,
-        |_, _| unreachable!("nothing shared"),
+        |_, _, _| unreachable!("nothing shared"),
         false,
     );
     let read = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();

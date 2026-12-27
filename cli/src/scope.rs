@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+pub(crate) use transfer::free;
 use transfer::{Running, Slot};
 use xtask::vmm::Vmm;
 
