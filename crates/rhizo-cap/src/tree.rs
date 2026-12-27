@@ -4,6 +4,7 @@ use crate::limits::{CHILDREN_MAX, DEPTH_MAX, LABEL_MAX, WEIGHT_DEFAULT, WEIGHT_M
 use crate::{Egress, Error, alloc_point, modules, reserve};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 
 mod budgets;
 mod families;
@@ -1838,10 +1839,12 @@ impl Tree {
     /// kernel identifier); its place and domain stay. A resume is a copy
     /// (design D22): the cell takes a new number in its domain, never its
     /// old one, unless its domain has none left: then it keeps the one it
-    /// had, which no other cell got meanwhile. Returns where it stands, or
-    /// `None` if `old` was not in the tree or `new` was.
-    pub fn rekey(&mut self, old: u32, new: u32) -> Option<Standing> {
-        if new == HOST {
+    /// had, which no other cell got meanwhile. Returns its number
+    /// and domain, or `None` if `old` was not in the tree or `new` was, or
+    /// while the walk over its promoted subtree is not done (design D2 of
+    /// `tree-in-parts`).
+    pub fn rekey(&mut self, old: u32, new: u32) -> Option<(NonZeroU32, u32)> {
+        if new == HOST || (!self.lags.is_empty() && self.lags_at(old)) {
             return None;
         }
         let mut at = self.find(new).err()?;
@@ -1881,23 +1884,18 @@ impl Tree {
             n.parent = new;
             c = n.next_sibling;
         }
-        if !self.lags.is_empty() {
-            self.rekey_lag(old, new);
-        }
-        // A cell whose promotion lags is numbered by its walk (D2 of
-        // `tree-in-parts`).
-        let d = self.domain_at(self.nodes[at].domain);
-        if self.standing(&self.nodes[at]).pid.is_some()
-            && let Ok(pid) = self.next_numbers(d.expect("an open domain"), 0, 1)
-        {
+        let domain = self.nodes[at].domain;
+        let d = self.domain_at(domain);
+        if let Ok(pid) = self.next_numbers(d.expect("an open domain"), 0, 1) {
             self.nodes[at].pid = pid;
         }
+        // Never 0, so that the pair comes back in registers.
+        let pid = NonZeroU32::new(self.nodes[at].pid);
         self.rekey_extra(old, new);
         if self.gone > self.len() {
             self.tidy();
-            return self.get(new).map(|n| self.standing(n));
         }
-        Some(self.standing(&self.nodes[at]))
+        pid.map(|pid| (pid, domain))
     }
 
     /// Moves cell `id` under `to` ([`HOST`]: makes it a root), at `by`'s

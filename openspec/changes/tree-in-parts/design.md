@@ -215,6 +215,10 @@ domain it left, nor by one it does not have yet. Each cell gets one of
 the numbers `Tree::end` would give its subtree. A promotion numbers its
 cells again today too; only the top's number (1) is fixed.
 
+**A suspended cell under a pending top is not resumed** until the record
+is dropped: `Tree::rekey` refuses it, and the resume is refused as every
+request inside a closing subtree is (D7).
+
 **The record's order.** The walk applies the record children first and
 marks each cell applied. A mark stands for all below it, so a look up
 stops at the first mark or at the top. A cell with one below it that

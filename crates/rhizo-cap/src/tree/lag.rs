@@ -67,12 +67,27 @@ impl Tree {
 
     /// The domain of cell `id`.
     pub fn domain(&self, id: u32) -> Option<u32> {
-        self.get(id).map(|n| self.standing(n).domain)
+        match self.lags.is_empty() {
+            true => self.get(id).map(|n| n.domain),
+            false => self.standing_of(id).map(|s| s.domain),
+        }
     }
 
     /// The number of cell `id` in its domain ([`Standing::pid`]).
     pub fn pid(&self, id: u32) -> Option<u32> {
-        self.get(id).and_then(|n| self.standing(n).pid)
+        match self.lags.is_empty() {
+            true => self.get(id).map(|n| n.pid),
+            false => self.standing_of(id)?.pid,
+        }
+    }
+
+    /// [`standing`](Self::standing) of cell `id`, while a promotion lags:
+    /// whole and out of the way, so that a look with none lagging saves no
+    /// register for it.
+    #[cold]
+    #[inline(never)]
+    fn standing_of(&self, id: u32) -> Option<Standing> {
+        self.get(id).map(|n| self.standing(n))
     }
 
     /// The cell numbered `pid` in domain `domain`, if one is.
@@ -177,15 +192,12 @@ impl Tree {
         first + 1
     }
 
-    /// Node `old` is now `new`: its record follows it, in place (no room
-    /// needed).
+    /// Whether node `id` is a promoted top whose walk is not done, or below
+    /// one.
     #[cold]
-    pub(super) fn rekey_lag(&mut self, old: u32, new: u32) {
-        if let Some(i) = self.lag_at(old) {
-            let record = self.lags.remove(i);
-            let at = self.lags.partition_point(|l| l.top < new);
-            self.lags.insert(at, Lag { top: new, ..record });
-        }
+    pub(super) fn lags_at(&self, id: u32) -> bool {
+        self.get(id)
+            .is_some_and(|n| n.flags & LAG != 0 || self.in_lag(id))
     }
 
     fn lag_at(&self, top: u32) -> Option<usize> {

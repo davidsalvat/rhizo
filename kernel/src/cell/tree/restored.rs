@@ -68,7 +68,7 @@ impl Host {
             return false;
         };
         if back
-            && let Some(n) = self.tree_mut(|t| {
+            && let Some((pid, domain)) = self.tree_mut(|t| {
                 let n = t.rekey(origin, id);
                 if n.is_some() {
                     signals::retarget(origin, id);
@@ -76,8 +76,7 @@ impl Host {
                 n
             })
         {
-            // Not numbered by its promotion's walk yet: as it was.
-            (cell.pid, cell.domain) = (n.pid.unwrap_or(cell.pid), n.domain);
+            (cell.pid, cell.domain) = (pid.get(), domain);
             if let Some(s) = self.suspended.last().filter(|s| s.resized) {
                 cell.cpu_ns = s.cpu_ns; // less, if it was moved
                 let q = &mut cell.quota;

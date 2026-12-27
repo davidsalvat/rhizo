@@ -582,11 +582,16 @@ fn a_lagging_top_waits_for_its_walk() {
     assert_eq!(t.end(21, 0, &mut f), Err(Error::Closing), "before the walk");
     t.check().unwrap();
     assert_eq!(t.end_lag(20), Err(Error::Invalid), "21 still waits");
+    for id in [20, 21] {
+        assert_eq!(t.rekey(id, 60), None, "{id} not resumed yet");
+    }
     assert_eq!(t.apply_lag(21), Ok(Some((old_pid, 2))));
     t.end_lag(20).unwrap();
     assert_eq!(t.numbered(domain, 2), Some(21));
     assert_eq!(t.end(21, 0, &mut f), Ok(Ended::default()), "after it");
     t.clear(20).unwrap();
+    let resumed = t.rekey(20, 60).map(|(pid, d)| (pid.get(), d));
+    assert_eq!(resumed, Some((3, domain)), "resumed now");
     t.check().unwrap();
 }
 
