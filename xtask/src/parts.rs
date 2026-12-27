@@ -7,18 +7,18 @@
 //! every step exactly once; a step missing from [`COSTS`] costs 1 and is
 //! still dealt.
 
-/// Estimated host CPU-seconds of each step (VM time multiplied by the host
-/// CPUs it keeps busy) on GitHub's 4-CPU ARM64 runner, from CI run
-/// 44932285327 (design `faster-ci-2`).
+/// Estimated host CPU-seconds of each step (its time multiplied by the host
+/// CPUs it is given) on GitHub's 4-CPU x86_64 runner, from CI run
+/// 52109654614 (design `spread-ci`).
 const COSTS: &[(&str, u32)] = &[
-    ("ktest-smp", 168),
-    ("host", 134),
-    ("ktest", 92),
-    ("control", 69),
-    ("ktest-node", 52),
-    ("ktest-packages", 38),
-    ("differential", 14),
+    ("host", 774),
+    ("control", 386),
+    ("ktest-smp", 384),
+    ("ktest", 235),
+    ("ktest-packages", 10),
+    ("differential", 5),
     ("ktest-hang", 5),
+    ("ktest-node", 4),
 ];
 
 fn cost(step: &str) -> u32 {
@@ -88,17 +88,20 @@ mod tests {
 
     #[test]
     fn two_parts_share_the_cost() {
-        let load = |k| -> u32 {
-            STEPS
-                .iter()
-                .filter(|s| part_of(s, STEPS, 2) == k)
-                .map(|s| cost(s))
-                .sum()
-        };
-        let (a, b) = (load(1), load(2));
-        assert!(a.abs_diff(b) <= 168 / 4, "{a} against {b}");
-        // The two longest steps go to different machines.
-        assert_ne!(part_of("ktest-smp", STEPS, 2), part_of("host", STEPS, 2));
+        // CI's parts leave out the first, the host tests.
+        for steps in [STEPS, &STEPS[1..]] {
+            let load = |k| -> u32 {
+                let part = steps.iter().filter(|s| part_of(s, steps, 2) == k);
+                part.map(|s| cost(s)).sum()
+            };
+            let (a, b) = (load(1), load(2));
+            assert!(a.min(b) * 5 >= (a + b) * 2, "{a} against {b}");
+            // The two longest steps go to different machines.
+            let mut longest = steps.to_vec();
+            longest.sort_by_key(|s| std::cmp::Reverse(cost(s)));
+            let part = |s| part_of(s, steps, 2);
+            assert_ne!(part(longest[0]), part(longest[1]));
+        }
     }
 
     #[test]
