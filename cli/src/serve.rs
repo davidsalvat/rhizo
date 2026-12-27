@@ -199,6 +199,8 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         audit.sync_due();
     }
     audit.sync();
+    // `rhizo down` returns once the state is gone: the store is free by then.
+    drop((vm, store));
     dir.clean();
     Ok(())
 }
