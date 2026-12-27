@@ -612,6 +612,11 @@ impl Host {
         if reserved && !self.admits_root(cell.id, spec.limits) {
             return false;
         }
+        // The bytes say each limit twice: what the tree shows holds, and is
+        // what was admitted.
+        let q = &mut cell.quota;
+        (q.memory, q.cpu_ns, q.sockets) =
+            (spec.limits.memory, spec.limits.cpu_ns, spec.limits.sockets);
         let Ok(pid) = self.tree_mut(|t| t.add_root(cell.id, spec, source)) else {
             self.put_aside(0);
             return false;

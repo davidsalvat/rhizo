@@ -1011,4 +1011,5 @@ fn forged_snapshot_authority() {
     host.kill_tree(parent, Actor::Host).expect("ended");
     host.run(|_| false);
     assert!(host.tree().is_empty());
+    assert_eq!(memory::RESERVE.frames(), 0, "nothing kept for a claim");
 }
