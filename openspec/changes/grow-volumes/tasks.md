@@ -35,5 +35,5 @@
 
 - [x] 3.1 `volume.grow_ms` and the longest hold of the lock (D7). Verify: under
   100 us from 1 to 10 GiB, or the bitmaps are kept in pieces.
-- [ ] 3.2 The user documents: growing, the largest size, and what happens when
+- [x] 3.2 The user documents: growing, the largest size, and what happens when
   the host's disk is full.
