@@ -501,7 +501,7 @@ fn rekey_keeps_the_place() {
     let n = t.get(40).unwrap();
     assert_eq!((n.parent(), n.pid(), n.domain()), (1, 5, 1), "a new number");
     assert_eq!(t.get(4).unwrap().parent(), 40);
-    assert_eq!(t.rekey(1, 50).map(Node::pid), Some(6));
+    assert_eq!(t.rekey(1, 50).map(|n| n.0.get()), Some(6));
     assert_eq!(t.get(40).unwrap().parent(), 50);
     assert_eq!(t.domain(4), Some(1), "the domain keeps its identifier");
     t.check().unwrap();
@@ -550,7 +550,7 @@ fn a_domain_s_numbers_stay_positive() {
     a.reparent(3, HOST, Actor::Host, &none, 0, &mut fresh())
         .unwrap();
     assert_eq!(a.get(3).unwrap().pid(), 1);
-    assert_eq!(a.rekey(2, 5).map(Node::pid), Some(2));
+    assert_eq!(a.rekey(2, 5).map(|n| n.0.get()), Some(2));
     a.check().unwrap();
     a.end(5, 0, &mut fresh()).unwrap();
     a.add_child_back(5, 1, small(), &none, 2).unwrap();
@@ -562,7 +562,7 @@ fn a_domain_s_numbers_stay_positive() {
     assert_eq!(b.add_copies(2, &[4, 5], &none, &mut placed), refused);
     let moved = b.reparent(10, 1, Actor::Host, &none, 0, &mut fresh());
     assert_eq!(moved, refused, "a subtree of two");
-    assert_eq!(b.rekey(2, 4).map(Node::pid), Some(LAST));
+    assert_eq!(b.rekey(2, 4).map(|n| n.0.get()), Some(LAST));
     let mut c = near(2);
     let mut pids = Vec::new();
     c.add_copies(2, &[4, 5], &none, &mut |_, pid, _| pids.push(pid))
