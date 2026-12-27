@@ -99,8 +99,8 @@ pub fn map_anonymous<F: EntryFormat>(
     result
 }
 
-/// Maps `len` bytes at `addr` (both 4 KiB aligned) with `flags`, page `i` to
-/// the frame `frame(i)` gives with a reference the mapping takes over
+/// Maps `len` bytes of a file at `addr` (both 4 KiB aligned) with `flags`,
+/// page `i` to the frame `frame(i)` gives with a reference the mapping takes over
 /// (`None`: no memory). A frame another mapping still uses is mapped
 /// copy-on-write when `flags` is writable (spec `isolation`). On failure
 /// nothing stays mapped and every reference is returned.
@@ -139,7 +139,7 @@ pub fn map_frames<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         };
         let shared = frames.is_shared(phys, PageSize::Small);
         let first = if shared { read_only } else { flags };
-        if let Err(e) = pt.map(
+        if let Err(e) = pt.map_file(
             mem,
             &mut || frames.alloc(),
             at,

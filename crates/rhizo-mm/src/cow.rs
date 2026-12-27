@@ -616,7 +616,7 @@ impl<F: EntryFormat> PageTable<F> {
             flags = flags | PageFlags::KEPT;
         }
         let leaf = F::leaf(page, PageSize::Small, flags);
-        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE));
+        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE)) | entry & F::FILE;
         // The address is the entry's low bits from bit 12: the next part's
         // entry is the word plus 4 KiB.
         for i in 0..ENTRIES {
@@ -1142,7 +1142,7 @@ fn split_large<F: EntryFormat>(
         return Ok(false);
     }
     let written = index(virt, 0);
-    let leaf = F::leaf(page, PageSize::Small, F::flags(entry));
+    let leaf = F::leaf(page, PageSize::Small, F::flags(entry)) | entry & F::FILE;
     let read_only = F::with_cow(F::with_leaf_writable(leaf, false), true);
     // The address is the entry's low bits from bit 12: the next part's
     // entry is the word plus 4 KiB.
@@ -1155,7 +1155,7 @@ fn split_large<F: EntryFormat>(
     if shared {
         mem.copy(part, copy, FRAME_SIZE);
     }
-    let private = F::leaf(mine, PageSize::Small, F::flags(writable));
+    let private = F::leaf(mine, PageSize::Small, F::flags(writable)) | entry & F::FILE;
     mem.write_u64(table + written * 8, private);
     mem.write_u64(slot, 0);
     tlb.flush_page(virt & !(crate::LARGE_PAGE_SIZE - 1));
@@ -1199,7 +1199,7 @@ fn split_clean<F: EntryFormat>(
         frames.free_table(page, table);
         return false;
     }
-    let small = F::leaf(page, PageSize::Small, F::flags(writable));
+    let small = F::leaf(page, PageSize::Small, F::flags(writable)) | writable & F::FILE;
     // The address is the entry's low bits from bit 12: the next frame's
     // entry is the word plus 4 KiB.
     let clean = F::with_clean(F::with_leaf_writable(small, false), true);
@@ -1363,7 +1363,8 @@ fn promote<F: EntryFormat>(
         let e = mem.read_u64(table + i * 8);
         let frame = F::address(e);
         if F::with_address(e, 0) != F::with_address(last, 0) {
-            if !F::is_valid(e) || F::flags(plain(e)) != flags {
+            let same = F::flags(plain(e)) == flags && (e ^ last) & F::FILE == 0;
+            if !F::is_valid(e) || !same {
                 mem.write_u64(above, entry);
                 frames.free(page, PageSize::Large);
                 return false;
@@ -1383,7 +1384,8 @@ fn promote<F: EntryFormat>(
     }
     mem.copy(from, page + at, len);
     drop_pages::<F>(mem, frames, table);
-    mem.write_u64(above, F::leaf(page, PageSize::Large, flags));
+    let mark = last & F::FILE;
+    mem.write_u64(above, F::leaf(page, PageSize::Large, flags) | mark);
     frames.free(table, PageSize::Small);
     true
 }
@@ -1420,7 +1422,7 @@ fn copy_as_small_pages<F: EntryFormat, A: Frames>(
         };
         mem.copy(page + i * FRAME_SIZE, copy, FRAME_SIZE);
         let leaf = F::with_cow(F::leaf(copy, PageSize::Small, flags), false);
-        mem.write_u64(table + i * 8, leaf);
+        mem.write_u64(table + i * 8, leaf | writable & F::FILE);
     }
     Ok(table)
 }

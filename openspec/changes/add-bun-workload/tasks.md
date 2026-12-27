@@ -10,6 +10,9 @@
 - [x] 2.1 `madvise` below a cell's first address (D2); verify `cargo test -p rhizo-abi madvise`
 - [x] 2.2 `/proc/self/exe` and `/proc/self/maps` (D3); verify `cargo test -p rhizo-abi proc_self`
 - [x] 2.3 `munmap`, `mprotect` and `MAP_FIXED` on part of a 2 MiB page (D6), with a property test against a model of 4 KiB pages and a cell with threads on four CPUs; verify `cargo test -p rhizo-cell parts_of` and `cargo xtask test --only ktest-smp`
+- [ ] 2.4 The mark on the pages of a file (D7), with a property test over forks, copies, parking, splits, joins and permissions; verify `cargo test -p rhizo-mm cow`, `cargo test -p rhizo-abi files_map_privately` and that the counts of `fork`, `cow_fault`, `spawn`, `track_fault`, `resume` and `workload.dynamic_run_insns` stay level on both architectures
+- [ ] 2.5 `MADV_DONTNEED` gives zeros on private anonymous memory and refuses the pages of a file, its design and requirement first; verify `cargo test -p rhizo-abi madvise` and `cargo xtask test --only ktest-smp`
+- [ ] 2.6 The mark in snapshot version 24, which the change `add-cell-processes` brings; verify `cargo test -p rhizo-snapshot`
 
 ## 3. Bun
 
