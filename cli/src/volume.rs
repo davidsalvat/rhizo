@@ -5,7 +5,7 @@ use crate::args::{number, size};
 use crate::client::Client;
 use crate::shown;
 use crate::state::Dir;
-use rhizo_control::{Body, Request, VolumeBind, VolumeGrant, VolumeShape};
+use rhizo_control::{Body, Request, VolumeBind, VolumeGrant, VolumeInfo, VolumeShape};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,13 +19,25 @@ const STORE_SIZE: u64 = 16 << 30;
 const FILES: u32 = 4096;
 const CACHE: u64 = 8 << 20;
 
-const USAGE: &str = "usage: rhizo volume create <name> --size <size> [--files <n>] \
-                     [--cache <size>], rhizo volume ls, or rhizo volume rm <name>";
+const USAGE: &str = "usage: rhizo volume create <name> --size <size> [--max-size <size>] \
+                     [--files <n>] [--cache <size>], rhizo volume grow <name> [--size <size>] \
+                     [--files <n>], rhizo volume ls, or rhizo volume rm <name>";
 
 /// `rhizo volume`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Volume {
-    Create { name: String, shape: VolumeShape },
+    /// To grow to `most` blocks, or as far as the kernel decides.
+    Create {
+        name: String,
+        shape: VolumeShape,
+        most: Option<u32>,
+    },
+    /// To so many blocks and files, 0: as now.
+    Grow {
+        name: String,
+        blocks: u32,
+        files: u32,
+    },
     List,
     Remove(String),
 }
@@ -38,17 +50,19 @@ fn blocks(flag: &str, value: &str) -> Result<u32, String> {
 
 pub fn parse(args: &[String]) -> Result<Volume, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (name, mut options) = match words[..] {
+    let (grow, name, mut options) = match words[..] {
         ["ls"] => return Ok(Volume::List),
         ["rm", name] => return Ok(Volume::Remove(name.into())),
-        ["create", name, ref options @ ..] => (name, options.iter()),
+        ["create", name, ref options @ ..] => (false, name, options.iter()),
+        ["grow", name, ref options @ ..] => (true, name, options.iter()),
         _ => return Err(USAGE.into()),
     };
     let mut shape = VolumeShape {
         blocks: 0,
-        files: FILES,
+        files: if grow { 0 } else { FILES },
         cache: (CACHE / BLOCK) as u32,
     };
+    let mut most = None;
     while let Some(&flag) = options.next() {
         let value = *options
             .next()
@@ -56,17 +70,57 @@ pub fn parse(args: &[String]) -> Result<Volume, String> {
         match flag {
             "--size" => shape.blocks = blocks(flag, value)?,
             "--files" => shape.files = number(flag, value)?,
-            "--cache" => shape.cache = blocks(flag, value)?,
+            "--cache" if !grow => shape.cache = blocks(flag, value)?,
+            "--max-size" if !grow => most = Some(blocks(flag, value)?),
             other => return Err(format!("unknown option `{other}`; {USAGE}")),
         }
+    }
+    if grow {
+        let VolumeShape { blocks, files, .. } = shape;
+        if (blocks, files) == (0, 0) {
+            return Err(format!("--size or --files is needed, and not 0; {USAGE}"));
+        }
+        let name = name.into();
+        return Ok(Volume::Grow {
+            name,
+            blocks,
+            files,
+        });
     }
     if shape.blocks == 0 {
         return Err(format!("--size is needed, and not 0; {USAGE}"));
     }
+    if most.is_some_and(|most| most < shape.blocks) {
+        return Err("--max-size is less than --size".into());
+    }
     Ok(Volume::Create {
         name: name.into(),
         shape,
+        most,
     })
+}
+
+fn mib(blocks: u32) -> String {
+    format!("{:.1} MiB", f64::from(blocks) / 256.0)
+}
+
+/// What the reply to a volume made or grown says of it; nothing in protocol
+/// 17.
+fn limits(reply: &Body) -> String {
+    let Body::Volumes(rows) = reply else {
+        return String::new();
+    };
+    let row = |v: &VolumeInfo| {
+        let (size, files) = (mib(v.shape.blocks), v.shape.files);
+        let room = v.room.as_ref().map_or(String::new(), |r| {
+            format!("; it can grow to {} and {} files", mib(r.blocks), r.files)
+        });
+        format!(
+            "volume {} holds {size} and {files} files{room}",
+            shown(&v.name)
+        )
+    };
+    rows.iter().map(|v| row(v) + "\n").collect()
 }
 
 /// `text` without the `:rw` that lets a cell write, and whether it had it.
@@ -176,13 +230,29 @@ pub fn share_lock(store: &File) -> Result<(), String> {
 pub fn run(dir: &Dir, volume: Volume) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     match volume {
-        Volume::Create { name, shape } => {
+        Volume::Create { name, shape, most } => {
             let request = Request::VolumeCreate {
                 name: name.clone().into(),
                 shape,
+                most,
             };
             let reply = client.call(&request)?;
             println!("made volume {name} in {}", reply.timing());
+            print!("{}", limits(&reply.body));
+        }
+        Volume::Grow {
+            name,
+            blocks,
+            files,
+        } => {
+            let request = Request::VolumeGrow {
+                name: name.clone().into(),
+                blocks,
+                files,
+            };
+            let reply = client.call(&request)?;
+            println!("grew volume {name} in {}", reply.timing());
+            print!("{}", limits(&reply.body));
         }
         Volume::Remove(name) => {
             let reply = client.call(&Request::VolumeRemove(name.clone().into()))?;
@@ -193,25 +263,51 @@ pub fn run(dir: &Dir, volume: Volume) -> Result<(), String> {
             let Body::Volumes(volumes) = &reply.body else {
                 return Err(format!("unexpected reply {:?}", reply.body));
             };
-            let mib = |blocks: u32| format!("{:.1} MiB", f64::from(blocks) / 256.0);
-            println!(
-                "{:<24} {:>12} {:>6} {:>10}  HELD AS",
-                "VOLUME", "SIZE", "FILES", "CACHE"
-            );
-            for v in volumes {
-                let held = v.held.map_or("-".into(), |n| format!("volume {n}"));
-                println!(
-                    "{:<24} {:>12} {:>6} {:>10}  {held}",
-                    shown(&v.name),
-                    mib(v.shape.blocks),
-                    v.shape.files,
-                    mib(v.shape.cache)
-                );
-            }
+            print!("{}", table(volumes));
             println!("{} volumes in {}", volumes.len(), reply.timing());
         }
     }
     Ok(())
+}
+
+/// `volume ls`; what is used is known while the volume is in use.
+fn table(volumes: &[VolumeInfo]) -> String {
+    let line = |[
+        name,
+        size,
+        used,
+        most,
+        files,
+        files_used,
+        files_most,
+        cache,
+        held,
+    ]: [&str; 9]| {
+        format!(
+            "{name:<24} {size:>12} {used:>12} {most:>12} {files:>6} {files_used:>6} \
+             {files_most:>7} {cache:>10}  {held}\n"
+        )
+    };
+    let mut table = line([
+        "VOLUME", "SIZE", "USED", "LARGEST", "FILES", "USED", "LARGEST", "CACHE", "HELD AS",
+    ]);
+    for v in volumes {
+        let unknown = || String::from("-");
+        let room = v.room.as_ref();
+        let used = room.and_then(|r| r.used);
+        table += &line([
+            &shown(&v.name),
+            &mib(v.shape.blocks),
+            &used.map_or_else(unknown, |u| mib(u.0)),
+            &room.map_or_else(unknown, |r| mib(r.blocks)),
+            &v.shape.files.to_string(),
+            &used.map_or_else(unknown, |u| u.1.to_string()),
+            &room.map_or_else(unknown, |r| r.files.to_string()),
+            &mib(v.shape.cache),
+            &v.held.map_or_else(unknown, |n| format!("volume {n}")),
+        ]);
+    }
+    table
 }
 
 #[cfg(test)]
@@ -230,10 +326,23 @@ mod tests {
             files: FILES,
             cache: 2048,
         };
-        let create = |shape| Volume::Create {
+        let create_to = |shape, most| Volume::Create {
             name: "data".into(),
             shape,
+            most,
         };
+        let create = |shape| create_to(shape, None);
+        assert_eq!(
+            volume("create data --size 1G --max-size 5000M"),
+            Ok(create_to(shape, Some(5000 << 8)))
+        );
+        let grow = |blocks, files| Volume::Grow {
+            name: "data".into(),
+            blocks,
+            files,
+        };
+        assert_eq!(volume("grow data --size 2G"), Ok(grow(512 << 10, 0)));
+        assert_eq!(volume("grow data --files 9"), Ok(grow(0, 9)));
         assert_eq!(volume("create data --size 1G"), Ok(create(shape)));
         assert_eq!(
             volume("create data --files 9 --cache 1M --size 5000"),
@@ -254,9 +363,52 @@ mod tests {
             "create data --size",
             "create data --size 1G --mode x",
             "create data --size 99999999G",
+            "create data --size 1G --max-size 1M",
+            "grow",
+            "grow data",
+            "grow data --size 0",
+            "grow data --size 1G --cache 1M",
+            "grow data --size 1G --max-size 2G",
         ] {
             assert!(volume(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Spec `control-plane`, "Growing volumes and the store": what is not
+    /// known, in protocol 17 or while no cell has the volume, is a dash.
+    #[test]
+    fn volumes_are_listed_with_how_far_they_can_grow() {
+        let (blocks, files) = (256, 64);
+        let room = |used| rhizo_control::VolumeRoom {
+            blocks: 1024,
+            files,
+            used,
+        };
+        let row = |room| VolumeInfo {
+            name: b"data".to_vec(),
+            shape: VolumeShape {
+                blocks,
+                files,
+                cache: 256,
+            },
+            held: None,
+            room,
+        };
+        let rows = [None, Some(room(None)), Some(room(Some((128, 2))))].map(row);
+        let table = table(&rows);
+        let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lines: Vec<String> = table.lines().skip(1).map(words).collect();
+        let expected = [
+            "data 1.0 MiB - - 64 - - 1.0 MiB -",
+            "data 1.0 MiB - 4.0 MiB 64 - 64 1.0 MiB -",
+            "data 1.0 MiB 0.5 MiB 4.0 MiB 64 2 64 1.0 MiB -",
+        ];
+        assert_eq!(lines, expected);
+        assert_eq!(
+            limits(&Body::Volumes(rows[1..2].to_vec())),
+            "volume data holds 1.0 MiB and 64 files; it can grow to 4.0 MiB and 64 files\n"
+        );
+        assert_eq!(limits(&Body::None), "");
     }
 
     /// Spec `control-plane`, "Read-only by default".

@@ -168,6 +168,12 @@ requests. The room was the volume's own from the start, so growing shows
 nothing to other domains. The memory it takes leaves less for other volumes,
 which the host alone is told, as at an attach today.
 
+**Protocol 18** adds the request to grow, the largest size in the one to
+create, and to a volume's row how far it can grow and what is used. The replies
+to both requests are that row. What version 17 had keeps its bytes. `ls` says
+what is used only of a volume that is attached: the table does not have it, and
+reading the logs of the others for a list would cost an attach each.
+
 **The host's disk is not promised.** The store is sparse, so its volumes may
 together hold more than the host has free. When the host is full, a write of
 the store fails, and the volume it belonged to fails with `EIO` until it is
