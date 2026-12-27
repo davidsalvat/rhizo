@@ -345,7 +345,16 @@ impl Host {
         let Some(id) = new_id() else {
             return Err(snapshot);
         };
-        let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut || KernelFrames.alloc()) else {
+        // One suspended here with a memory limit takes its root out of what
+        // is set aside, as a copy does ([`child_of`](Self::child_of)): others
+        // that took all they could are no reason to refuse it.
+        let limited = back && self.held_aside.iter().any(|h| h.0 == origin);
+        let mut root = || {
+            KernelFrames
+                .alloc()
+                .or_else(|| limited.then(|| cell_frames(&Meter::new(0, 1)).alloc())?)
+        };
+        let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut root) else {
             return Err(snapshot);
         };
         if user::CELL_ROOT_HAS_KERNEL_HALF {

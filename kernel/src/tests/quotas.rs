@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
     ktest_case!(channel_queues_leave_a_limits_memory),
     ktest_case!(queues_find_the_room_they_count),
+    ktest_case!(a_suspended_cell_comes_back_beside_a_full_machine),
     ktest_case!(queues_without_a_limit_leave_the_rest),
     ktest_case!(card_sockets_find_the_room_they_count),
     ktest_case!(queues_nobody_counts_leave_the_rest),
@@ -856,6 +857,28 @@ fn queues_find_the_room_they_count() {
         held()
     });
     assert_eq!(rounds[1], rounds[0], "all of it back");
+}
+
+/// What a suspended cell's limit sets aside is there for its first page too:
+/// it resumes, and takes all it was promised, though other cells took all they
+/// could and the queues of one filled, which are both taken and set aside
+/// (spec `isolation`, "Queues find the room they count").
+fn a_suspended_cell_comes_back_beside_a_full_machine() {
+    let mut host = Host::new();
+    let (id, promised) = late(&mut host, b"pairs", b"200", Some(53));
+    let free = memory::free_bytes();
+    assert!(host.write_file(id, b"/go", b""));
+    run_short(&mut host, |_| free - memory::free_bytes() >= 50 << 20);
+    let snapshot = host.suspend(promised).expect("suspended");
+    let mut taken = Vec::with_capacity(4096);
+    while let Some(phys) = memory::alloc_for_cell(1) {
+        taken.push(phys);
+    }
+    let back = host.resume(snapshot, Resume::Lazy, true, false);
+    let back = back.unwrap_or_else(|_| panic!("refused what is set aside for it"));
+    takes_its_own(&mut host, back);
+    memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    assert!(host.kill(id));
 }
 
 /// The same queues of a cell without a limit are refused once the rest is
