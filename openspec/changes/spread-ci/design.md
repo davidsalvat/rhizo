@@ -33,3 +33,18 @@ It allowed a difference of a quarter of the longest step. With the times of
 x86_64 the host tests are 43 % of all, and no deal does better than 805 against
 1,005. It now asks for at least two fifths in each part, of all the steps and of
 those without the host tests.
+
+## D5. Host tests built with optimization
+
+With D1 to D3 the quick checks are the longest job: 9.0 min, of which 6 run the
+host tests one crate after another. They were built without optimization, and
+most of the time goes into property tests and fuzzers. At `opt-level = 1` the
+tests of `rhizo-abi`, `rhizo-cap`, `rhizo-cell` and `rhizo-snapshot` take 25 s
+instead of more than 100 on the same machine.
+
+Dependencies stay unoptimized. With them the tests took 19 s, but a CI run
+compiled 93 crates instead of 16, 1.5 to 2.5 min more, and always would: the
+key of its cache does not change with a profile, so the new ones are not saved.
+
+Only the `test` profile changes. The kernels and cells that VMs boot are built
+with `dev` and `release`, as before.
