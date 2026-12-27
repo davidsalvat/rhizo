@@ -60,7 +60,7 @@ fn drop_spare(images: &mut Images<KEPT_IMAGES>) {
             space::destroy(
                 PageTable::<Format>::from_root(root),
                 &mut DirectMap,
-                &mut ImageFrames,
+                &mut ImageFrames::default(),
             );
         },
     );
@@ -78,7 +78,7 @@ fn drop_spare(images: &mut Images<KEPT_IMAGES>) {
 )]
 pub fn drop_images() {
     IMAGES.with(drop_spare);
-    PAGES.with(|pages| pages.trim(&mut ImageFrames));
+    PAGES.with(|pages| pages.trim(&mut ImageFrames::default()));
 }
 
 /// Whether CPU 1 gets a frame from [`KernelFrames`] when its first try
@@ -172,13 +172,14 @@ pub(crate) fn cell_may_hold(bytes: u64, holds: u64) -> bool {
 
 /// A space of its own holding the segments of the executable `data`, parsed
 /// as `image` (design D2 of `add-image-cache`): a copy of the space kept
-/// for it, loaded first if it is not kept yet.
+/// for it, loaded first if it is not kept yet. `used` counts what is its own.
 pub(super) fn image_space(
     data: &'static [u8],
     image: &Image,
+    used: &Meter,
 ) -> Result<PageTable<Format>, ElfError> {
     let key = (data.as_ptr() as u64, data.len() as u64);
-    if let Some(pt) = IMAGES.with(|images| copy_image(images, key, image)) {
+    if let Some(pt) = IMAGES.with(|images| copy_image(images, key, image, used)) {
         return Ok(pt);
     }
     // Loaded outside the lock: loading may drop the images kept.
@@ -188,16 +189,16 @@ pub(super) fn image_space(
         .with(|images| {
             if images.get(key).is_some() {
                 // Another CPU loaded it meanwhile.
-                space::destroy(loaded, &mut DirectMap, &mut ImageFrames);
+                space::destroy(loaded, &mut DirectMap, &mut ImageFrames::default());
             } else if let Some(old) = images.insert(key, loaded.root(), spare) {
                 space::destroy(
                     PageTable::<Format>::from_root(old),
                     &mut DirectMap,
-                    &mut ImageFrames,
+                    &mut ImageFrames::default(),
                 );
             }
             NEXT_LOOK.store(0, Ordering::Relaxed);
-            copy_image(images, key, image)
+            copy_image(images, key, image, used)
         })
         .ok_or(ElfError::OutOfMemory)
 }
@@ -210,9 +211,12 @@ fn copy_image(
     images: &mut Images<KEPT_IMAGES>,
     key: images::Key,
     image: &Image,
+    used: &Meter,
 ) -> Option<PageTable<Format>> {
     let kept = PageTable::<Format>::from_root(images.get(key)?);
-    if let Ok(copy) = kept.clone_lower_half(&mut DirectMap, &mut ImageFrames, image.span()) {
+    let mut frames = ImageFrames::default();
+    if let Ok(copy) = kept.clone_lower_half(&mut DirectMap, &mut frames, image.span()) {
+        used.set_used(frames.taken);
         return Some(copy);
     }
     images.remove(key);
@@ -222,17 +226,22 @@ fn copy_image(
 
 /// The frames of [`KernelFrames`] for work under the [`IMAGES`] lock: an
 /// allocation that fails does not try to drop images.
-#[derive(Debug)]
-pub(super) struct ImageFrames;
+#[derive(Debug, Default)]
+pub(super) struct ImageFrames {
+    /// Frames taken.
+    taken: u64,
+}
 
 impl Frames for ImageFrames {
     fn alloc(&mut self) -> Option<u64> {
         let _p = cost::scope(Part::Frames);
+        self.taken += 1;
         memory::alloc_for_cell(1)
     }
 
     fn alloc_large(&mut self) -> Option<u64> {
         let _p = cost::scope(Part::Frames);
+        self.taken += LARGE_PAGE_SIZE / FRAME_SIZE;
         let take = || memory::alloc_for_cell((LARGE_PAGE_SIZE / FRAME_SIZE) as usize);
         take().or_else(|| crate::heap::trimmed_for(take))
     }

@@ -639,6 +639,12 @@ pub mod testing {
             self.live.len()
         }
 
+        /// The 4 KiB frames of those pages.
+        pub fn frames(&self) -> u64 {
+            let sizes = self.live.values().map(|(size, _)| size.bytes());
+            sizes.sum::<u64>() / FRAME_SIZE
+        }
+
         fn parts(page: u64) -> impl Iterator<Item = u64> {
             (page..page + LARGE_PAGE_SIZE).step_by(FRAME_SIZE as usize)
         }
@@ -747,9 +753,12 @@ pub mod testing {
 
         fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
             let shared = self.is_shared(phys, size);
+            let split = size != PageSize::Small && self.wholes.contains_key(&phys);
+            let was = if split { self.frames() } else { 0 };
             self.free(phys, size);
             back(match shared {
                 true if self.kept.contains(&phys) => None,
+                true if split => Some(was - self.frames()),
                 true => Some(0),
                 false => Some(size.bytes() / FRAME_SIZE),
             });

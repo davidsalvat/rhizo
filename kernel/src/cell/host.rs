@@ -2,6 +2,7 @@
 //! condition holds, and collecting how they ended.
 
 use super::*;
+use rhizo_cap::Tree;
 
 /// A cell that ended, with its captured output.
 #[derive(Debug)]
@@ -225,6 +226,7 @@ impl Host {
                 timer: IdleTimer::new(),
                 on_cpu: [0; MAX_CPUS],
                 claimed: None,
+                closing: Closing::new(),
                 pressure: park::Pressure::On,
             }),
             finished: Vec::new(),
@@ -333,24 +335,35 @@ impl Host {
     /// operations between runs cost what they did before change
     /// `host-ops-per-cell`).
     pub(super) fn locked<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
+        self.locked_with(|s, _| f(s))
+    }
+
+    /// [`locked`](Self::locked), with the tree: what finds a stopped cell
+    /// ([`Shared::find_mut`]).
+    #[inline(always)]
+    pub(super) fn locked_with<R>(&mut self, f: impl FnOnce(&mut Shared, &Tree) -> R) -> R {
+        let tree = self.tree.get();
         if self.others {
-            self.shared.with(f)
+            self.shared.with(|s| f(s, tree))
         } else {
-            f(self.shared.get_mut())
+            f(self.shared.get_mut(), tree)
         }
     }
 
     /// [`locked`](Self::locked) for an operation on a cell, for which the
     /// other CPUs first take over what the boot CPU looked after.
     pub(super) fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
-        if self.others {
-            if self.looks_after {
-                self.hand_over();
-            }
-            self.shared.with(f)
-        } else {
-            f(self.shared.get_mut())
+        self.working_with(|s, _| f(s))
+    }
+
+    /// [`working`](Self::working), with the tree, as
+    /// [`locked_with`](Self::locked_with).
+    #[inline(always)]
+    fn working_with<R>(&mut self, f: impl FnOnce(&mut Shared, &Tree) -> R) -> R {
+        if self.others && self.looks_after {
+            self.hand_over();
         }
+        self.locked_with(f)
     }
 
     /// The boot CPU works for the host until its next look for cells, once
@@ -392,17 +405,20 @@ impl Host {
 
     fn take(&mut self, id: u32, tables: bool) -> Option<(Box<Live>, Option<u64>)> {
         let mut kept = false;
-        let (running, idle) = self.working(|s| {
+        let (running, idle) = self.working_with(|s, tree| {
             // A parked cell gets its tables back first; short of memory it
             // stays parked and the operation finds no live cell.
-            if tables && let Some(l) = s.sched.find_mut(id).filter(|l| l.parked.is_some()) {
+            if tables && let Some(l) = s.find_mut(Some(tree), id).filter(|l| l.parked.is_some()) {
                 match park::unpark(l) {
                     park::Unparked::Refused => return (Err(0), 0),
                     park::Unparked::Kept => kept = true,
                     park::Unparked::Back => {}
                 }
             }
-            let found = s.sched.remove(id);
+            let found = match s.closing.take(tree, id) {
+                Some(stopped) => Some((stopped, None)),
+                None => s.sched.remove(id),
+            };
             // This CPU works for the host now, not on the cells it left
             // runnable: an idle CPU takes them.
             let idle = left_by_host(s);
@@ -460,7 +476,8 @@ impl Host {
     /// [`take_cell`]: Self::take_cell
     pub(super) fn with_live<R>(&mut self, id: u32, f: impl FnOnce(&mut Live) -> R) -> Option<R> {
         let mut f = Some(f);
-        let found = self.working(|s| s.sched.find_mut(id).map(|l| f.take().map(|f| f(l))));
+        let found = self
+            .working_with(|s, tree| (s.find_mut(Some(tree), id)).map(|l| f.take().map(|f| f(l))));
         if let Some(r) = found {
             return r;
         }
@@ -642,7 +659,7 @@ impl Host {
             id,
             &parsed,
             user::MACHINE,
-            image_space(image, &parsed)?,
+            image_space(image, &parsed, &used)?,
             kernel_half,
             &mut DirectMap,
             &mut cell_frames(&used),
@@ -845,8 +862,8 @@ impl Host {
             debug_assert!(state.gangs.is_empty(), "every CPU left every cell");
             debug_assert!(state.claimed.is_none(), "the host took what it claimed");
         }
-        // Between runs every live cell is in the scheduler: a cell nudged
-        // after it ended is forgotten.
+        // Between runs every live cell is in the scheduler, or stopped, its
+        // wake-ups with it: a cell nudged after it ended is forgotten.
         let state = self.state();
         if !state.nudged.is_empty() {
             let sched = &mut state.sched;
@@ -938,6 +955,8 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.settling = true; // every cell ends: nothing to cascade
+        let Shared { closing, sched, .. } = self.state();
+        closing.empty_into(sched);
         while let Some(live) = self.state().sched.pop() {
             self.end(live, Ending::Killed);
         }

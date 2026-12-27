@@ -10,7 +10,7 @@ const RW: PageFlags = PageFlags::USER
 const RX: PageFlags = PageFlags::USER;
 
 /// The release of snapshots of cells that share no page.
-fn unshared(phys: u64, _: PageSize) {
+fn unshared(phys: u64, _: PageSize, _: Option<&Meter>) {
     unreachable!("{phys:#x} was never shared");
 }
 
@@ -1167,7 +1167,7 @@ thread_local! {
     static RELEASED: std::cell::RefCell<Vec<(u64, PageSize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn release(phys: u64, size: PageSize) {
+fn release(phys: u64, size: PageSize, _: Option<&Meter>) {
     RELEASED.with(|r| r.borrow_mut().push((phys, size)));
 }
 

@@ -61,7 +61,7 @@ impl Host {
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
     /// limits it cannot run in ([`can_run`]) or below what its program takes
-    /// to load (`ENOMEM`), an identifier past its domain's
+    /// to load or a copy starts with (`ENOMEM`), an identifier past its domain's
     /// part ([`taking_id`](Self::taking_id)), a label or handle the request
     /// names badly, a control handle under that label already (`EEXIST`), a
     /// template it holds no control handle
@@ -105,7 +105,7 @@ impl Host {
         }
         let name = spec.label.clone();
         let made = self.taking_id(by, |h| match &s.source {
-            Source::Fork => match h.copies(by, 1, false) {
+            Source::Fork => match h.copies(by, 1, Some(spec.limits.memory)) {
                 Some(mut c) => Ok((c.lives.pop().expect("one copy"), false, None)),
                 None => Err(ENOMEM),
             },
@@ -116,7 +116,7 @@ impl Host {
             )),
             Source::Template(l) => {
                 let t = h.controlled(asked, l)?;
-                Ok((h.template_copy(by, t)?, false, Some(t)))
+                Ok((h.template_copy(by, t, spec.limits.memory)?, false, Some(t)))
             }
         });
         let (mut child, fresh, template) = made.map_err(cap_errno)??;
@@ -192,8 +192,9 @@ impl Host {
     }
 
     /// A copy of template `t`, its output kept as live cell `by`'s is:
-    /// `EINVAL` if `t` is no template.
-    pub(super) fn template_copy(&mut self, by: u32, t: u32) -> Result<Box<Live>, u16> {
+    /// `EINVAL` if `t` is no template, `ENOMEM` if it starts with more than
+    /// `limit` bytes counted.
+    pub(super) fn template_copy(&mut self, by: u32, t: u32, limit: u64) -> Result<Box<Live>, u16> {
         let (cell, fs, wx) = self
             .templates
             .iter()
@@ -212,9 +213,15 @@ impl Host {
             })
             .ok_or(ENOENT)?;
         let aside = hold_for_copies(&fs, false, 1).ok_or(ENOMEM)?;
-        let mut child = self
-            .child_of(cell, fs, wx, out, (false, limited))
-            .ok_or(ENOMEM)?;
+        let meter = match self.aside_family(t) {
+            Some(m) if m.counted() * FRAME_SIZE > limit => return Err(ENOMEM),
+            Some(_) => self.fork_aside(t),
+            None => None,
+        };
+        let Some(mut child) = self.child_of(cell, fs, wx, out, (false, limited), meter) else {
+            self.put_aside(0);
+            return Err(ENOMEM);
+        };
         drop(aside);
         child.expire_timers();
         Ok(child)

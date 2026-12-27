@@ -284,7 +284,9 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn charged_frames(&mut self, id: u32) -> Option<u64> {
-        self.with_live(id, |live| live.frames.used())
+        let live = self.with_live(id, |live| live.frames.used());
+        let suspended = || self.suspended.iter().find(|s| s.id == id);
+        live.or_else(|| suspended().map(|s| s.frames))
     }
 
     /// Frames live cell `id` counts: those charged and those its pages not
@@ -292,6 +294,12 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn counted_frames(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| live.frames.counted())
+    }
+
+    /// The pot of live cell `id`'s family of forks ([`Meter::pot`]).
+    #[cfg(feature = "ktest")]
+    pub fn pot(&mut self, id: u32) -> Option<(usize, i64)> {
+        self.with_live(id, |live| live.frames.pot()).flatten()
     }
 
     /// Whether a cell ended on another CPU and the host has not looked yet.
@@ -409,6 +417,6 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn live(&self) -> usize {
-        self.shared.with(|s| s.sched.len() + s.running)
+        self.shared.with(|s| s.live())
     }
 }

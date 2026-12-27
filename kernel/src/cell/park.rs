@@ -101,7 +101,12 @@ pub(super) fn park(live: &mut Live) -> bool {
     // them once freed; the next entry loads the cell's new root.
     user::leave_user();
     let pt = PageTable::<Format>::from_root(live.cell.root);
-    let Ok(list) = pt.park(&mut DirectMap, &mut KernelFrames) else {
+    let list = match live.frames.is_family() {
+        // Its end takes what it still counts for pages others hold.
+        true => pt.park(&mut DirectMap, &mut cell_frames(&live.frames)),
+        false => pt.park(&mut DirectMap, &mut KernelFrames),
+    };
+    let Ok(list) = list else {
         return false;
     };
     live.cell.root = 0;
@@ -131,7 +136,12 @@ pub(super) fn unpark(live: &mut Live) -> Unparked {
     let Some(list) = live.parked.take() else {
         return Unparked::Back;
     };
-    match list.unpark(&mut DirectMap, &mut KernelFrames, &user::cell_kernel_half()) {
+    let half = user::cell_kernel_half();
+    let built = match live.frames.is_family() {
+        true => list.unpark(&mut DirectMap, &mut cell_frames(&live.frames), &half),
+        false => list.unpark(&mut DirectMap, &mut KernelFrames, &half),
+    };
+    match built {
         Ok(pt) => {
             live.cell.root = pt.root();
             match signals::has_kept(live.cell.id) {

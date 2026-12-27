@@ -88,7 +88,13 @@ fn files(base: &[(u64, u8)], full: &[(u64, u8)]) -> (Vec<u8>, Vec<u8>) {
 fn on(delta: &[u8], base: &[u8], digest: [u8; 64]) -> Result<Snapshot, FormatError> {
     let base = Snapshot::from_bytes(base.to_vec(), Machine::Aarch64, crc32c).unwrap();
     let found = |d: &[u8; 64]| (*d == digest).then_some(&base);
-    Snapshot::from_bytes_on(delta.to_vec(), Machine::Aarch64, crc32c, found, |_, _| {})
+    Snapshot::from_bytes_on(
+        delta.to_vec(),
+        Machine::Aarch64,
+        crc32c,
+        found,
+        |_, _, _| {},
+    )
 }
 
 fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -141,7 +147,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn release(phys: u64, size: PageSize) {
+fn release(phys: u64, size: PageSize, _: Option<&Meter>) {
     RELEASED.with(|r| r.borrow_mut().push((phys, size)));
 }
 

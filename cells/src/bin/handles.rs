@@ -17,6 +17,7 @@
 //!   `late`, it prints `open` and waits before it writes, and waits after;
 //! - `echo`: reads one line from its standard input and prints `echo
 //!   LINE`;
+//! - `echo beside`: the same, beside a thread that spins;
 //! - `busy`: prints `busy`, then does what `echo` does without ever waiting
 //!   for the line;
 //! - `refused LABEL`: tries the three uses of its handle `LABEL` and prints
@@ -127,9 +128,10 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::AtomicU32;
 use rhizo_cells::{
-    arg, check, local_port, loopback, nr, number, print, sleep_ns, syscall, tcp_connect,
-    tcp_listen, tcp_socket,
+    arg, check, local_port, loopback, nr, number, print, sleep_ns, spawn_thread, syscall,
+    tcp_connect, tcp_listen, tcp_socket,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -344,6 +346,21 @@ fn echo() {
     check(n > 0, "a line");
     print(b"echo ");
     print(&buf[..n as usize]);
+}
+
+/// Starts a thread that spins for ever.
+fn spin_beside() {
+    const STACK: usize = 16 << 10;
+    static TID: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn spin(_: usize) -> usize {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let stack = syscall(nr::MMAP, [0, STACK, 3, 0x22, usize::MAX, 0]);
+    check(stack > 0, "mmap");
+    let tid = spawn_thread(spin, 0, stack as usize + STACK, 0, &TID);
+    check(tid > 0, "clone");
 }
 
 fn busy() {
@@ -1015,7 +1032,12 @@ fn run(at: usize) -> i32 {
         Some(b"client") => client(label),
         Some(b"observe") => observe(label),
         Some(b"input") => input(label, arg(at + 2).unwrap_or(b""), arg(at + 3).is_some()),
-        Some(b"echo") => echo(),
+        Some(b"echo") => {
+            if label == b"beside" {
+                spin_beside();
+            }
+            echo()
+        }
         Some(b"busy") => busy(),
         Some(b"refused") => refused(label),
         Some(b"pair") => pair(label),
