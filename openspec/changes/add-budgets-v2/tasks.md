@@ -29,6 +29,8 @@ version 21 is reserved for this change.
 ## 4. Snapshot
 
 - [ ] 4.1 `rhizo-snapshot`: format version 21, the `budgets` part before `cpu`, `ROOM`, the checks, the upgrade from 20 and a recorded `version-20.rhz` (D6); verify `cargo test -p rhizo-snapshot budgets` and `version_20_file_upgrades`
+  Version 21 and `version-20.rhz` went to another change since: this one needs
+  a new number.
 - [ ] 4.2 The kernel records the budget and the time left at capture and takes them at restore, a file's as restrictions (D3, D6); in-kernel tests of a round trip through a file; verify `cargo xtask test --only ktest` on both architectures
 
 ## 5. Live changes in saved files
