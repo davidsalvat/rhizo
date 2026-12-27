@@ -80,6 +80,9 @@ impl Host {
         let now = now_ns();
         let taken = self.locked(|s| {
             let mut live = s.sched.take(id)?;
+            if !s.closing.is_empty() {
+                live = stop(s, live)?;
+            }
             if s.nudged.remove(&id) {
                 live.cell.threads.wake_io();
                 disk_looked(&mut live);

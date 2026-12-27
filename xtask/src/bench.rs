@@ -76,6 +76,9 @@ pub struct Options {
     pub icount: bool,
     /// Measure only the instruction counts under `-icount`.
     pub icount_only: bool,
+    /// Only run the cell benchmarks once, and fail if one gave no figure:
+    /// pull requests run them so, gating no time.
+    pub cells_only: bool,
     /// Measure only this reference workload.
     pub workload: Option<Only>,
     /// The long versions of the workloads (the weekly soak).
@@ -105,6 +108,7 @@ impl Default for Options {
             reference: true,
             icount: true,
             icount_only: false,
+            cells_only: false,
             workload: None,
             soak: false,
             llm_delay_ms: 0,
@@ -152,6 +156,7 @@ impl Options {
                 "--no-reference" => o.reference = false,
                 "--no-icount" => o.icount = false,
                 "--icount-only" => o.icount_only = true,
+                "--cells-only" => (o.cells_only, o.runs) = (true, 1),
                 "--workload" => {
                     o.workload = Some(match value("--workload")?.as_str() {
                         "laptop" => Only::Laptop,
@@ -202,6 +207,9 @@ impl Options {
                 "--learn-class takes at least {LEARN_RUNS} runs (`--from` each), and goes \
                  without --check, --update-baseline and --readme"
             ));
+        }
+        if o.cells_only && (o.check || o.update_baseline) {
+            return Err("--cells-only gates no time: not with --check or --update-baseline".into());
         }
         if o.cpus != 1 && (o.check || o.update_baseline) {
             // The baselines hold the server run on 1 CPU.
@@ -557,9 +565,11 @@ fn load_results(path: &std::path::Path) -> Result<Results> {
 fn measure(opts: &Options) -> Result<Results> {
     // Before the benchmarks; instruction counts alone need no timings.
     let mem = (!opts.icount_only).then(mem_latency_ns);
-    if opts.workload.is_some() || opts.icount_only {
+    if opts.workload.is_some() || opts.icount_only || opts.cells_only {
         let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
-        if opts.icount_only {
+        if opts.cells_only {
+            measure_cells(opts, &mut metrics, &mut skipped)?;
+        } else if opts.icount_only {
             crate::profile::measure_icount(&mut metrics, &mut skipped)?;
         } else if opts.workload == Some(Only::Node) {
             measure_runtime(opts, &mut metrics, &mut skipped, &NODE)?;
@@ -850,7 +860,10 @@ fn measure_cells(
     // or why none was restored.
     let (mut prefilled, mut prefill_skipped) = (None::<u64>, None);
     for &vmm in &opts.vmms {
-        if vmm.unavailable_reason(opts.accel).is_some() {
+        if let Some(reason) = vmm.unavailable_reason(opts.accel) {
+            if opts.cells_only {
+                return Err(format!("{} is not available: {reason}", vmm.id()));
+            }
             continue; // already reported by the boot benchmark
         }
         report::text(&format!("cells on {}", vmm.id()));
@@ -1220,6 +1233,7 @@ fn measure_cells(
             crowd_move,
         ] = &mut crowded;
         let [view_grant, view_read, own_read, view_end] = &mut viewed;
+        let mut absent = Vec::new();
         let [
             volume_write,
             volume_scan,
@@ -1340,6 +1354,9 @@ fn measure_cells(
                 &mut host_op_stall_stopped,
             ),
         ] {
+            if values.is_empty() {
+                absent.push(name);
+            }
             if values.is_empty() && name == "net.tcp_rtt_us" {
                 let why = match crate::hostnet::for_vmm(vmm, crate::hostnet::Servers::Tests) {
                     crate::hostnet::Network::None(why) => why,
@@ -1372,6 +1389,32 @@ fn measure_cells(
                     p90,
                     runs: values.len(),
                 });
+            }
+        }
+        if opts.cells_only {
+            // Programs built only when their sources are given, as in CI.
+            for (source, figures) in [
+                ("RHIZO_MICROPYTHON_SRC", ["workload.python_"; 2]),
+                (
+                    "RHIZO_CPYTHON_SRC",
+                    ["workload.cpython_", "workload.agent_"],
+                ),
+            ] {
+                if std::env::var_os(source).is_none() {
+                    absent.retain(|name| !figures.iter().any(|f| name.starts_with(f)));
+                }
+            }
+            if !absent.is_empty() {
+                let why: Vec<_> = skipped
+                    .iter()
+                    .map(|(what, e)| format!("{what}: {e}"))
+                    .collect();
+                return Err(format!(
+                    "not measured on {}: {}\n{}",
+                    vmm.id(),
+                    absent.join(", "),
+                    why.join("\n")
+                ));
             }
         }
         metrics.extend(counted.metrics(vmm.id()));
@@ -4607,6 +4650,18 @@ mod tests {
             let bad: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(Options::parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_cells_run_once_gates_nothing() {
+        let parse = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            Options::parse(&args)
+        };
+        let o = parse("--cells-only --vmm qemu-microvm").expect("valid");
+        assert!(o.cells_only && o.runs == 1);
+        assert!(parse("--cells-only --check").is_err());
+        assert!(parse("--cells-only --update-baseline").is_err());
     }
 
     #[test]

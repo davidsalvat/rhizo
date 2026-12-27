@@ -517,7 +517,9 @@ pub fn parse_ready_cycles(output: &str) -> Option<u64> {
 struct Disk(PathBuf);
 
 impl Disk {
-    const BYTES: u64 = 2 << 30;
+    /// A store's default size with `rhizo up`: the cell benchmarks make 31
+    /// volumes and one of 1 GiB in it, each with room to grow.
+    const BYTES: u64 = 16 << 30;
 
     fn create(scratch: &Path) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

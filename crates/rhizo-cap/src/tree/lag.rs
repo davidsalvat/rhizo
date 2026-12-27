@@ -167,11 +167,13 @@ impl Tree {
 
     /// Whether a walk other than `id`'s has its top below `id`: one pass
     /// over the nodes, as the removal of `id` takes, and a look up from
-    /// each top; neither with only `id`'s open. (A list of the tops would
-    /// take memory, which a seal must not: design D5 of `tree-in-parts`.)
+    /// each top; the caller asks only while such a walk may be open. (A
+    /// list of the tops would take memory, which a seal must not: design D5
+    /// of `tree-in-parts`.)
+    #[cold]
     pub(super) fn walks_below(&self, id: u32) -> bool {
         let mut tops = self.iter().filter(|n| n.is_sealed());
-        self.tops > 1 && tops.any(|n| self.is_ancestor(id, n.id))
+        tops.any(|n| self.is_ancestor(id, n.id))
     }
 
     /// Promoted top `p` with `count` nodes moves into fresh domain `domain`
@@ -190,14 +192,6 @@ impl Tree {
         let n = self.node_mut(p);
         (n.domain, n.pid) = (domain, first);
         first + 1
-    }
-
-    /// Whether node `id` is a promoted top whose walk is not done, or below
-    /// one.
-    #[cold]
-    pub(super) fn lags_at(&self, id: u32) -> bool {
-        self.get(id)
-            .is_some_and(|n| n.flags & LAG != 0 || self.in_lag(id))
     }
 
     fn lag_at(&self, top: u32) -> Option<usize> {

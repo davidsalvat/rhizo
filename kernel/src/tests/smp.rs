@@ -600,7 +600,7 @@ fn a_cell_on_several_cpus_survives_suspend_and_fork() {
 
 /// Starts `progress` and watches its two words ([`Host::watch`]): rounds
 /// made and longest gap.
-fn watched_progress(host: &mut Host) -> (u32, crate::cell::Watched) {
+pub(super) fn watched_progress(host: &mut Host) -> (u32, crate::cell::Watched) {
     // The boot CPU looks often even while the other CPUs run every cell.
     host.look_every(Some(1_000_000));
     let id = spawn(host, "progress", &[]);
