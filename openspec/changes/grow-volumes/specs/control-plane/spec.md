@@ -24,7 +24,9 @@ growth, and the refusal SHALL be audited.
 Without `--max-size` a volume SHALL be able to grow to four times its size, but
 to no more than a quarter of the largest hole in the store, or to its size if
 that is more. With `--max-size` it SHALL get that room or be refused. The reply
-SHALL say how far it can grow.
+SHALL say how far it can grow. Its number of files SHALL be able to grow to the
+most a volume can have if the largest hole holds two such volumes, and SHALL
+stay as made otherwise.
 
 #### Scenario: Two of a size
 - **WHEN** a volume of 4 GiB is made in a new store of the default size without `--max-size`, and then another

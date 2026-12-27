@@ -268,53 +268,104 @@ proptest! {
     }
 }
 
-/// A flush of the new table fails: the volume goes on within its old limits,
-/// loses nothing whichever table the disk has, and can grow again.
+/// A flush fails, the table's or the volume's own, at every point of a
+/// growth beside every point of a commit, and the later ones succeed. A
+/// growth that began fails, and the volume has its old limits; one that
+/// ended has the new ones. What was acknowledged is there, whichever table
+/// the disk has, and the volume can grow again.
 #[test]
 fn a_growth_whose_flush_failed_leaves_the_volume_as_it_was() {
     let (disk, table) = made_with_room(SMALL, ROOM);
     let past = u64::from(SMALL.blocks) * BLOCK as u64;
-    let mut found = [0, 0];
+    let data = pattern(3, 9000);
     let ops = Growing::new(&table, LARGER).ops;
-    for failed in (0..ops.len()).filter(|&i| matches!(ops[i], Op::Flush)) {
-        for seed in 0..32 {
-            let mut m = Machine::started(disk.clone(), &table.volumes[0]);
-            m.disk.run(&ops[..failed], usize::MAX);
-            m.disk.fail(coin(seed));
-            let fd = m.open("/v/f", CREATE).unwrap();
-            assert_eq!(m.write(fd, past, b"x"), Err(Error::NoSpace));
-            m.write(fd, 0, b"kept").unwrap();
-            m.sync();
-
-            let mut cut = m.disk.clone();
-            cut.cut(|| false);
-            let entry = open(&mut cut).volumes.remove(0);
-            let dump = Machine::new(cut, &entry).dump();
-            assert_eq!(dump["/v/f"], Some(b"kept".to_vec()));
-
-            // The next request reads the table again.
-            let shown = open(&mut m.disk);
-            let is_new = shown.volumes[0].shape == LARGER;
-            found[usize::from(is_new)] += 1;
-            assert_eq!(Growing::new(&shown, LARGER).ops.is_empty(), is_new);
-            let again = Growing::new(&shown, LARGER);
-            if is_new {
-                again.apply(&m);
-            } else {
-                grow(&mut m, &shown, LARGER);
-            }
-            m.write(fd, past, b"x").unwrap();
-            m.sync();
-            m.disk.cut(|| false);
-            let entry = open(&mut m.disk).volumes.remove(0);
-            assert_eq!(entry, again.entry);
-            let mut want = b"kept".to_vec();
-            want.resize(past as usize, 0);
-            want.push(b'x');
-            assert!(Machine::new(m.disk, &entry).dump()["/v/f"] == Some(want));
+    let mut seen = [[0; 2]; 3];
+    let points = (0..=ops.len()).flat_map(|g| (0..12).map(move |c| (g, c)));
+    for ((grown, point), seed) in points.flat_map(|p| (0..8).map(move |s| (p, s))) {
+        let mut m = Machine::started(disk.clone(), &table.volumes[0]);
+        let fd = m.open("/v/f", CREATE).unwrap();
+        m.write(fd, 0, b"kept").unwrap();
+        m.sync();
+        m.write(fd, 0, &data).unwrap();
+        let commit = m.volume.sync().unwrap();
+        for i in 0..point {
+            m.answer(i);
         }
+        let mut steps = Steps::new(ops.clone());
+        for _ in 0..grown {
+            let op = steps.next().unwrap().expect("more");
+            m.disk.arrive(u32::MAX, &op);
+            match op {
+                // Of what was answered, the volume's too.
+                Op::Flush => m.disk.flush(),
+                _ => m.disk.answer(u32::MAX),
+            }
+        }
+        let over = grown == ops.len();
+        if over {
+            assert!(steps.next().unwrap().is_none());
+            Growing::new(&table, LARGER).apply(&m);
+        }
+        m.disk.fail(coin(seed));
+        steps.flush_failed();
+        assert!(over || steps.next().is_err() == (grown > 0));
+        let failed = m.volume.flush_failed();
+        let limit = match (failed, over) {
+            (true, _) => Err(Error::Io),
+            (false, true) => Ok(()),
+            (false, false) => Err(Error::NoSpace),
+        };
+        let mut want = b"kept".to_vec();
+        if !failed {
+            while m.volume.durable().unwrap() < commit {
+                assert!(m.answer(1));
+            }
+            want = data.clone();
+        }
+        // Whatever it acknowledged is there after a power loss.
+        let mut cut = m.disk.clone();
+        cut.cut(coin(seed));
+        let entry = open(&mut cut).volumes.remove(0);
+        assert!(!over || entry.shape == LARGER, "acknowledged");
+        let dump = Machine::new(cut, &entry).dump();
+        let found = dump["/v/f"].as_ref();
+        assert!(found == Some(&want) || failed && found == Some(&data));
+        assert_eq!(m.write(fd, past, b"x"), limit);
+
+        // The same kernel goes on: it reads the table again.
+        for r in std::mem::take(&mut m.flying) {
+            m.volume.done(r.tag, true, |_, _| ()).unwrap();
+        }
+        let shown = open(&mut m.disk);
+        let is_new = shown.volumes[0].shape == LARGER;
+        seen[if failed { 2 } else { usize::from(over) }][usize::from(is_new)] += 1;
+        if failed {
+            m = Machine::again(m.disk, &shown.volumes[0], m.volume.last());
+        }
+        let again = Growing::new(&shown, LARGER);
+        assert_eq!(again.ops.is_empty(), is_new);
+        match is_new {
+            true => again.apply(&m),
+            false => drop(grow(&mut m, &shown, LARGER)),
+        }
+        let fd = m.open("/v/f", CREATE).unwrap();
+        m.write(fd, 0, &data).unwrap();
+        m.write(fd, past, b"x").unwrap();
+        m.sync();
+        m.disk.cut(|| false);
+        let entry = open(&mut m.disk).volumes.remove(0);
+        assert_eq!(entry, again.entry);
+        let mut want = data.clone();
+        want.resize(past as usize, 0);
+        want.push(b'x');
+        assert!(Machine::new(m.disk, &entry).dump()["/v/f"] == Some(want));
     }
-    assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+    // Beside a commit or not, with either table found.
+    assert!(seen[0][0] > 0 && seen[0][1] > 0, "{seen:?}");
+    assert!(
+        seen[2][0] > 0 && seen[2][1] > 0 && seen[1][1] > 0,
+        "{seen:?}"
+    );
 }
 
 /// What a volume gets as it grows held a removed one's logs and data: none
@@ -333,12 +384,9 @@ fn what_a_volume_grows_into_reads_as_zeros() {
     // Another in its place, with its room.
     let (none, ops) = table.remove(b"data", CRC).unwrap();
     m.disk.run(&ops, usize::MAX);
-    let (mut table, _) = none.create(b"data", [2; 16], ROOM, BLOCKS, CRC).unwrap();
-    let (_, ops) = none.create(b"data", [2; 16], ROOM, BLOCKS, CRC).unwrap();
+    let made = none.create(b"data", [2; 16], (SMALL, ROOM), BLOCKS, CRC);
+    let (table, ops) = made.unwrap();
     m.disk.run(&ops, usize::MAX);
-    table.generation += 1;
-    table.volumes[0].shape = SMALL;
-    m.disk.run(&table.write(CRC), usize::MAX);
     let start = table.volumes[0].start;
     let new_log = start + ROOM.log_at(1) + SMALL.log();
     let new_data = start + ROOM.data_at() + u64::from(SMALL.data());
