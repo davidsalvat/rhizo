@@ -86,7 +86,7 @@ pub(super) fn volumes() -> Option<[u64; 4]> {
         cache: 256,
     };
     for name in &names {
-        let asked = host.create_volume(name, shape);
+        let asked = host.create_volume(name, shape, None);
         let made = asked.and_then(|()| over(&mut host));
         // An earlier pass made it.
         assert!(matches!(
@@ -222,7 +222,7 @@ pub(super) fn speed() -> Option<Speed> {
         files: 8194, // the root and the large file too
         cache: 2048,
     };
-    host.create_volume(b"speed", shape).expect("asked");
+    host.create_volume(b"speed", shape, None).expect("asked");
     over(&mut host).expect("made");
     let cell = volume_cell(&mut host, &[b"volume", b"speed"]);
     grant(&mut host, b"speed", cell, true);

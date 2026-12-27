@@ -4,8 +4,8 @@
 use super::again;
 use super::commit::{Disk, Stored};
 use super::format::{
-    self, Body, Checksum, End, Entry, Id, Log, Refused, Scan, Shape, TABLE, Table, Tree, VOLUMES,
-    Writer,
+    self, Body, Checksum, End, Entry, FILES_MAX, Id, Log, Refused, Scan, Shape, TABLE, Table, Tree,
+    VOLUMES, Writer,
 };
 use super::{Data, Op, REQUEST_MAX};
 use crate::{BLOCK, Block, Ino, Inode, Lock, Node, ROOT, Tables, Volume, view};
@@ -73,39 +73,84 @@ impl Table {
         vec![entries, Op::Flush, write(slot, header), Op::Flush]
     }
 
-    /// The table with an empty volume `name` more, on a store of `disk`
-    /// blocks, and what puts it there, as for [`write`](Self::write).
+    /// The holes between the volumes in a store of `disk` blocks: where each
+    /// begins, and its blocks.
+    fn holes(&self, disk: u64) -> Vec<(u64, u64)> {
+        let ends = |v: &Entry| (v.start, v.start + v.room.region());
+        let mut taken: Vec<(u64, u64)> = self.volumes.iter().map(ends).collect();
+        taken.push((disk, disk));
+        taken.sort_unstable();
+        let mut start = TABLE as u64;
+        let hole = |(from, to)| (core::mem::replace(&mut start, to), from);
+        let holes = taken.into_iter().map(hole);
+        holes
+            .map(|(at, end)| (at, end.saturating_sub(at)))
+            .collect()
+    }
+
+    /// The most that a new volume of `shape` can ever hold (design D2 of
+    /// `grow-volumes`): `most` blocks, or, unless that is given, four times
+    /// its size within a quarter of the largest hole, and no less than its
+    /// size. As many files as a volume can have if two such volumes fit in
+    /// that hole, as they take room for logs.
+    pub fn room(&self, shape: Shape, most: Option<u32>, disk: u64) -> Shape {
+        let hole = self.holes(disk).iter().map(|h| h.1).max().unwrap_or(0);
+        let mut room = Shape {
+            blocks: most.unwrap_or(shape.blocks),
+            files: FILES_MAX,
+            ..shape
+        };
+        if !room.is_valid() {
+            return room; // no volume can have it
+        }
+        if room.region() * 2 > hole {
+            room.files = shape.files;
+        }
+        if most.is_none() {
+            let fits = |blocks| {
+                let room = Shape { blocks, ..room };
+                room.is_valid() && room.region() <= hole / 4
+            };
+            let (mut least, mut over) = (shape.blocks, shape.blocks.saturating_mul(4));
+            if fits(over) {
+                least = over;
+            }
+            while over - least > 1 {
+                let middle = least + (over - least) / 2;
+                match fits(middle) {
+                    true => least = middle,
+                    false => over = middle,
+                }
+            }
+            room.blocks = least;
+        }
+        room
+    }
+
+    /// The table with an empty volume `name` more, which can grow to `room`,
+    /// on a store of `disk` blocks, and what puts it there, as for
+    /// [`write`](Self::write).
     pub fn create(
         &self,
         name: &[u8],
         id: Id,
-        shape: Shape,
+        (shape, room): (Shape, Shape),
         disk: u64,
         crc: Checksum,
     ) -> Result<(Self, Vec<Op>), TableError> {
-        if !format::is_volume_name(name) || !shape.is_valid() {
+        let grows = shape.blocks <= room.blocks && shape.files <= room.files;
+        let valid = shape.is_valid() && room.is_valid() && shape.cache == room.cache;
+        if !format::is_volume_name(name) || !valid || !grows {
             return Err(TableError::Invalid);
         }
         if self.volumes.iter().any(|v| v.name == name) {
             return Err(TableError::Exists);
         }
-        // The first hole large enough.
-        let mut taken: Vec<(u64, u64)> = self
-            .volumes
-            .iter()
-            .map(|v| (v.start, v.start + v.room.region()))
-            .collect();
-        taken.sort_unstable();
-        let mut start = TABLE as u64;
-        for (from, to) in taken {
-            if from - start >= shape.region() {
-                break;
-            }
-            start = to;
-        }
-        if self.volumes.len() >= VOLUMES || disk.saturating_sub(start) < shape.region() {
-            return Err(TableError::Full);
-        }
+        let holes = self.holes(disk);
+        let first = holes.iter().find(|h| h.1 >= room.region());
+        let &(start, _) = first
+            .filter(|_| self.volumes.len() < VOLUMES)
+            .ok_or(TableError::Full)?;
         let mut next = self.clone();
         next.generation += 1;
         next.volumes.push(Entry {
@@ -113,12 +158,12 @@ impl Table {
             id,
             start,
             shape,
-            room: shape,
+            room,
         });
         // An empty tree in log 1, of generation 1, before anything names
         // the volume.
         let mut ops = Vec::new();
-        let mut log_at = start + shape.log_at(1);
+        let mut log_at = start + room.log_at(1);
         Writer::new(Log::new(crc, &id, 1), 1, 0).finish(&mut |b| {
             ops.push(write(log_at, Box::new(*b)));
             log_at += 1;
