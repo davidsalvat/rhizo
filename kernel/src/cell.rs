@@ -79,9 +79,11 @@ mod slice;
 mod snapshot;
 mod sockets;
 mod transfer;
-#[cfg(feature = "control")]
+#[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
 mod tree;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod usage;
 mod views;
 mod volumes;
 
@@ -140,6 +142,10 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use usage::{Asked, Usages};
+#[cfg(feature = "control")]
+pub use usage::{Kept, PART_NS};
 #[cfg(feature = "ktest")]
 pub use views::set_last_view;
 use views::*;

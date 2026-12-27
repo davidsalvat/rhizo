@@ -1560,6 +1560,8 @@ mod fair_shares {
         Host(u32),
         /// Entry `.0` moves to domain `.1` (a tree change).
         Move(u32, u32),
+        /// The kernel worked `.1` ns for entry `.0`, wherever that is.
+        Work(u32, u64),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -1570,6 +1572,7 @@ mod fair_shares {
             (1u64..10).prop_map(Op::Tick),
             (0u32..12).prop_map(Op::Host),
             (0u32..12, 0u32..3).prop_map(|(k, d)| Op::Move(k, d)),
+            (0u32..12, 1..=SLICE_NS).prop_map(|(k, n)| Op::Work(k, n)),
         ]
     }
 
@@ -1621,6 +1624,7 @@ mod fair_shares {
                             }
                         }
                     }
+                    Op::Work(e, ns) => s.charge(0, e, ns, now),
                     Op::Move(e, d) if e < entries => {
                         s.shares().set_domain(d, 100);
                         s.shares().set_cell(e, d, WHOLE / 2, Vec::new());

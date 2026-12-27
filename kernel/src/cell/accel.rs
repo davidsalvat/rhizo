@@ -1642,6 +1642,52 @@ impl Host {
     }
 }
 
+/// The model sessions of one cell, and the tokens of their contexts: `None`
+/// once those of one are not kept ([`Session::tokens`]).
+#[cfg(any(feature = "ktest", feature = "control"))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Contexts {
+    pub(super) cell: u32,
+    pub(super) sessions: u32,
+    pub(super) tokens: Option<u64>,
+}
+
+/// The [`Contexts`] of every cell that has a session, in the order of their
+/// numbers; `None` if memory cannot hold them.
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub(super) fn contexts() -> Option<Vec<Contexts>> {
+    let mut all = Vec::new();
+    if !any_session() {
+        return Some(all);
+    }
+    // Only the boot CPU opens sessions, and it is here.
+    let open = LINK.with(|l| l.sessions.len());
+    all.try_reserve_exact(open).ok()?;
+    with_net(|net| {
+        LINK.with(|l| {
+            for s in &mut l.sessions {
+                if let Some((cell, _)) = net.session_near(s.end, &mut s.near) {
+                    all.push(Contexts {
+                        cell,
+                        sessions: 1,
+                        tokens: s.tokens.as_ref().map(|t| t.len() as u64),
+                    });
+                }
+            }
+        });
+    });
+    all.sort_unstable_by_key(|c| c.cell);
+    all.dedup_by(|c, one| {
+        let same = c.cell == one.cell;
+        if same {
+            one.sessions += c.sessions;
+            one.tokens = one.tokens.zip(c.tokens).map(|(a, b)| a + b);
+        }
+        same
+    });
+    Some(all)
+}
+
 /// Whether some session is open ([`ACTIVE`]): otherwise no suspend has
 /// any to save.
 #[inline(always)]
