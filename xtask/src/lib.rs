@@ -88,6 +88,7 @@ Commands:
                              CI runs everything)
       --part <k>/<n>         Only the k-th of n shares of the steps (the n
                              shares together run every step once)
+      --no-host              Without the host tests (`check` runs them)
   bench [options]            Release-build boot benchmarks on every VMM
       --runs <n>             Boots per VMM (default 20)
       --vmm <a,b,...>        Restrict the VMMs
@@ -122,7 +123,8 @@ Commands:
       --accel <a>            QEMU acceleration
       --out <dir>            Where to write them (default target/profile)
       --per-cell             One frame per cell under the image
-  ci [--part <k>/<n>]        Everything CI runs: fmt, clippy, test; with
+  ci [--part <k>/<n>] [--no-host]
+                             Everything CI runs: fmt, clippy, test; with
                              --part, part 1 lints and every part runs its
                              share of the test steps
   compare [options]          The comparison's agent as a Rhizo cell and as a
@@ -185,7 +187,7 @@ pub fn main() -> ExitCode {
             build_kernel(Profile::from_args(rest), &[]).map(|path| println!("{}", path.display()))
         }
         Some("run") => RunArgs::parse(rest).and_then(|a| cmd_run(&a)),
-        Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a)),
+        Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a, false)),
         Some("bench") => bench::Options::parse(rest).and_then(|o| bench::cmd(&o)),
         Some("profile") => profile::ProfileArgs::parse(rest).and_then(|a| profile::cmd(&a)),
         Some("ci") => RunArgs::parse_ci(rest).and_then(|a| cmd_ci(&a)),
@@ -254,6 +256,8 @@ struct RunArgs {
     only: Option<String>,
     /// Run only this share `(k, n)` of the steps (`--part k/n`).
     part: Option<(usize, usize)>,
+    /// Leave the host tests out (`--no-host`): another machine runs them.
+    no_host: bool,
     /// Run only what the changed files reach (`--affected`).
     affected: Option<affected::Affected>,
 }
@@ -267,6 +271,7 @@ impl RunArgs {
             gdb: false,
             only: None,
             part: None,
+            no_host: false,
             affected: None,
         };
         let mut it = args.iter();
@@ -304,6 +309,7 @@ impl RunArgs {
                     parsed.only = Some(step);
                 }
                 "--part" => parsed.part = Some(parts::parse(&value("--part")?)?),
+                "--no-host" => parsed.no_host = true,
                 "--affected" => {
                     parsed.affected = Some(affected::Affected::of(&affected::changed_paths()?))
                 }
@@ -316,39 +322,49 @@ impl RunArgs {
         Ok(parsed)
     }
 
-    /// `ci`'s options: only `--part`.
+    /// `ci`'s options: only `--part` and `--no-host`.
     fn parse_ci(args: &[String]) -> Result<Self> {
-        match args {
-            [] => Self::parse(&[]),
-            [flag, _] if flag == "--part" => Self::parse(args),
-            _ => Err(format!("ci takes only --part <k>/<n>, not {args:?}")),
+        let parsed = Self::parse(args)?;
+        let part = if parsed.part.is_some() { 2 } else { 0 };
+        if args.len() != part + usize::from(parsed.no_host) {
+            return Err(format!(
+                "ci takes only --part <k>/<n> and --no-host, not {args:?}"
+            ));
         }
+        Ok(parsed)
+    }
+
+    /// The steps the parts share.
+    fn steps(&self) -> Vec<&'static str> {
+        let mut steps = test_steps();
+        steps.retain(|s| !self.no_host || *s != "host");
+        steps
     }
 
     fn wants(&self, step: &str) -> bool {
         self.only.as_deref().is_none_or(|only| only == step)
+            && !(self.no_host && step == "host")
             && self
                 .part
-                .is_none_or(|(k, n)| parts::part_of(step, &test_steps(), n) == k)
+                .is_none_or(|(k, n)| parts::part_of(step, &self.steps(), n) == k)
             && self.affected.as_ref().is_none_or(|a| a.wants(step))
     }
 
     /// Whether this run is the first share (or the only one): `ci` lints
-    /// and runs its extra x86_64 steps there.
+    /// there.
     fn first_part(&self) -> bool {
         self.part.is_none_or(|(k, _)| k == 1)
     }
 
+    /// Whether this run is the last share (or the only one): `ci` runs its
+    /// q35 steps there.
+    fn last_part(&self) -> bool {
+        self.part.is_none_or(|(k, n)| k == n)
+    }
+
     /// Command that reruns `step` with the same VMM.
     fn reproduce(&self, step: &str) -> String {
-        let mut cmd = format!(
-            "cargo xtask --arch {} test --only {step}",
-            arch::current().id()
-        );
-        if self.vmm != Vmm::default_for(arch::current()) {
-            cmd += &format!(" --vmm {}", self.vmm.id());
-        }
-        cmd
+        reproduce(self.vmm, step)
     }
 
     fn run_options(&self, timeout: Duration) -> RunOptions {
@@ -459,7 +475,19 @@ fn test_steps() -> Vec<&'static str> {
     steps
 }
 
-fn cmd_test(args: &RunArgs) -> Result {
+/// Command that reruns `step` on `vmm`.
+fn reproduce(vmm: Vmm, step: &str) -> String {
+    let arch = arch::current();
+    let mut cmd = format!("cargo xtask --arch {} test --only {step}", arch.id());
+    if vmm != Vmm::default_for(arch) {
+        cmd += &format!(" --vmm {}", vmm.id());
+    }
+    cmd
+}
+
+/// The steps of `test` that `args` asks for; `q35`: also `ci`'s on the q35
+/// machine.
+fn cmd_test(args: &RunArgs, q35: bool) -> Result {
     let mut host_args = vec![
         "test",
         "--workspace",
@@ -518,15 +546,22 @@ fn cmd_test(args: &RunArgs) -> Result {
         cargo(&no_run)?;
         jobs.push(Job::host(&host_args));
     }
-    if args.wants("boot") {
+    if args.wants("boot") || q35 {
         let kernel = keep_kernel("boot", &build_kernel(Profile::Debug, &[])?)?;
-        jobs.push(Job::vm(
-            format!("boot check on {}", args.vmm.id()),
-            kernel,
-            opts,
-            Check::Boot,
-            args.reproduce("boot"),
-        ));
+        let vmms = [
+            args.wants("boot").then_some(args.vmm),
+            q35.then_some(Vmm::QemuQ35),
+        ];
+        for vmm in vmms.into_iter().flatten() {
+            jobs.push(Job::vm(
+                vmm,
+                format!("boot check on {}", vmm.id()),
+                kernel.clone(),
+                opts,
+                Check::Boot,
+                reproduce(vmm, "boot"),
+            ));
+        }
     }
     // One test kernel runs the suite, on one CPU and on several, and every
     // self-check, chosen at boot (change `fewer-kernel-builds`).
@@ -535,19 +570,24 @@ fn cmd_test(args: &RunArgs) -> Result {
     let no_smap = arch::current() == arch::Arch::X86_64
         && !args.vmm.requires_kvm()
         && args.wants("ktest-no-smap");
-    let ktest_kernel =
-        if args.wants("ktest") || args.wants("ktest-smp") || no_smap || !self_checks.is_empty() {
-            Some(keep_kernel(
-                "ktest",
-                &build_kernel(Profile::Debug, &["ktest"])?,
-            )?)
-        } else {
-            None
-        };
+    let ktest_kernel = if args.wants("ktest")
+        || args.wants("ktest-smp")
+        || no_smap
+        || q35
+        || !self_checks.is_empty()
+    {
+        Some(keep_kernel(
+            "ktest",
+            &build_kernel(Profile::Debug, &["ktest"])?,
+        )?)
+    } else {
+        None
+    };
     if let (true, Some(kernel)) = (args.wants("ktest"), &ktest_kernel) {
         let shards = shards(parallel);
         for i in 0..shards {
             jobs.push(Job::vm(
+                args.vmm,
                 shard_name("in-kernel tests", i, shards),
                 kernel.clone(),
                 RunOptions {
@@ -569,6 +609,7 @@ fn cmd_test(args: &RunArgs) -> Result {
         let shards = shards(parallel / 2);
         for i in 0..shards {
             jobs.push(Job::vm(
+                args.vmm,
                 shard_name(&format!("in-kernel tests on {SMP_CPUS} CPUs"), i, shards),
                 kernel.clone(),
                 RunOptions {
@@ -589,9 +630,27 @@ fn cmd_test(args: &RunArgs) -> Result {
             ));
         }
     }
+    if let (true, Some(kernel)) = (q35, &ktest_kernel) {
+        jobs.push(Job::vm(
+            Vmm::QemuQ35,
+            "in-kernel tests on qemu-q35 (virtio-pci card)".into(),
+            kernel.clone(),
+            RunOptions {
+                network: true,
+                memory_mib: KTEST_MEMORY_MIB,
+                ..opts
+            },
+            Check::Ktest {
+                cpus: 1,
+                egress: true,
+            },
+            reproduce(Vmm::QemuQ35, "ktest"),
+        ));
+    }
     if let (true, Some(kernel)) = (no_smap, &ktest_kernel) {
         for cpus in [1, SMP_CPUS] {
             jobs.push(Job::vm(
+                args.vmm,
                 format!("hostile cells without SMAP and SMEP, CPUs: {cpus}"),
                 kernel.clone(),
                 RunOptions {
@@ -611,6 +670,7 @@ fn cmd_test(args: &RunArgs) -> Result {
         match node_unavailable_reason() {
             Some(why) => report::text(&format!("[xtask] Node.js tests not run: {why}")),
             None => jobs.push(Job::vm(
+                args.vmm,
                 format!("Node.js in cells on {} CPUs", NODE_CPUS),
                 keep_kernel(
                     "ktest-node",
@@ -635,6 +695,7 @@ fn cmd_test(args: &RunArgs) -> Result {
         match packages_unavailable_reason() {
             Some(why) => report::text(&format!("[xtask] package tests not run: {why}")),
             None => jobs.push(Job::vm(
+                args.vmm,
                 format!("PyPI packages in cells on {} CPUs", PACKAGES_CPUS),
                 keep_kernel(
                     "ktest-packages",
@@ -683,6 +744,7 @@ fn cmd_test(args: &RunArgs) -> Result {
             .map(Duration::from_secs)
             .unwrap_or(timeout);
         jobs.push(Job::vm(
+            args.vmm,
             format!("self-check: {}", check.description),
             kernel.clone(),
             RunOptions {
@@ -825,6 +887,7 @@ enum JobWork {
         reproduce: String,
     },
     Vm {
+        vmm: Vmm,
         kernel: PathBuf,
         opts: RunOptions,
         check: Check,
@@ -852,6 +915,7 @@ impl Job {
     }
 
     fn vm(
+        vmm: Vmm,
         name: String,
         kernel: PathBuf,
         opts: RunOptions,
@@ -861,6 +925,7 @@ impl Job {
         Job {
             name,
             work: JobWork::Vm {
+                vmm,
                 kernel,
                 opts,
                 check,
@@ -902,6 +967,7 @@ impl Job {
                 reproduce,
             } => control::check(vmm, *accel, kernel, rhizo, reproduce),
             JobWork::Vm {
+                vmm,
                 kernel,
                 opts,
                 check,
@@ -911,8 +977,8 @@ impl Job {
                     echo: !quiet,
                     ..*opts
                 };
-                let run = vmm::run(vmm, &Guest::Rhizo(kernel.clone()), opts)?;
-                let verdict = verify(vmm, *check, reproduce, &run);
+                let run = vmm::run(*vmm, &Guest::Rhizo(kernel.clone()), opts)?;
+                let verdict = verify(*vmm, *check, reproduce, &run);
                 if verdict.is_err() && quiet {
                     report::text(&format!("[xtask] console output of `{}`:", self.name));
                     report::text(&run.output);
@@ -1057,6 +1123,17 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
                     kind: "ktest",
                     what: "in-kernel tests must pass".into(),
                     expected: "Passed with `test result: ok.`".into(),
+                    reproduce: reproduce.into(),
+                },
+                run,
+            )?;
+            // q35 is the x86_64 machine whose network card is on PCI.
+            check_vm(
+                !egress || vmm != Vmm::QemuQ35 || run.output.contains("at virtio-pci "),
+                VmCheck {
+                    kind: "ktest",
+                    what: "in-kernel tests on q35 must have a virtio-pci card".into(),
+                    expected: "`net: card ... at virtio-pci`".into(),
                     reproduce: reproduce.into(),
                 },
                 run,
@@ -1241,11 +1318,8 @@ fn cmd_ci(args: &RunArgs) -> Result {
     if args.first_part() {
         lint_all()?;
     }
-    cmd_test(args)?;
-    if arch::current() != arch::Arch::X86_64 || !args.first_part() {
-        return Ok(());
-    }
-    ci_q35()
+    let q35 = arch::current() == arch::Arch::X86_64 && args.last_part();
+    cmd_test(args, q35)
 }
 
 /// `ci`'s lints: format, clippy for the host crates, the cells and every
@@ -1300,55 +1374,6 @@ fn lint_all() -> Result {
 
     step("crate dependency rules");
     deps::check()
-}
-
-/// x86_64's extra `ci` steps on the q35 machine.
-fn ci_q35() -> Result {
-    step("boot check on qemu-q35");
-    let kernel = build_kernel(Profile::Debug, &[])?;
-    let timeout = test_timeout()?;
-    let opts = RunOptions {
-        limit: Some(timeout * TEST_LIMIT_TIMEOUTS),
-        ..RunArgs::parse(&["--machine".into(), "q35".into()])?.run_options(timeout)
-    };
-    let run = vmm::run(Vmm::QemuQ35, &Guest::Rhizo(kernel), opts)?;
-    report_timing(Vmm::QemuQ35, &run);
-    check_vm(
-        run.result == VmResult::Passed,
-        VmCheck {
-            kind: "boot",
-            what: "q35 boot must exit successfully".into(),
-            expected: "Passed".into(),
-            reproduce: "cargo xtask --arch x86_64 test --only boot --vmm qemu-q35".into(),
-        },
-        &run,
-    )?;
-
-    // q35 is the x86_64 machine whose network card is on PCI. Its
-    // in-kernel tests get the memory every other in-kernel test VM gets.
-    step("in-kernel tests on qemu-q35 (virtio-pci card)");
-    let kernel = build_kernel(Profile::Debug, &["ktest"])?;
-    let run = vmm::run(
-        Vmm::QemuQ35,
-        &Guest::Rhizo(kernel),
-        RunOptions {
-            network: true,
-            memory_mib: KTEST_MEMORY_MIB,
-            ..opts
-        },
-    )?;
-    check_vm(
-        run.result == VmResult::Passed
-            && run.output.contains("test result: ok.")
-            && run.output.contains("at virtio-pci "),
-        VmCheck {
-            kind: "ktest",
-            what: "in-kernel tests must pass on q35 with a virtio-pci card".into(),
-            expected: "`net: card ... at virtio-pci` and Passed with `test result: ok.`".into(),
-            reproduce: "cargo xtask --arch x86_64 test --only ktest --vmm qemu-q35".into(),
-        },
-        &run,
-    )
 }
 
 /// A run of the test kernel that must fail in a specific, detectable way.
@@ -1962,8 +1987,26 @@ mod tests {
                 assert_eq!(runs, 1, "{step} with {n} parts");
             }
             assert_eq!(parts.iter().filter(|p| p.first_part()).count(), 1);
+            assert_eq!(parts.iter().filter(|p| p.last_part()).count(), 1);
         }
         assert!(RunArgs::parse_ci(&["--only".into(), "ktest".into()]).is_err());
+    }
+
+    #[test]
+    fn without_the_host_tests_the_parts_hold_every_other_step_once() {
+        let parts: Vec<RunArgs> = ["1/2", "2/2"]
+            .map(|p| ["--part", p, "--no-host"].map(String::from))
+            .map(|args| RunArgs::parse_ci(&args).unwrap())
+            .into();
+        for step in test_steps() {
+            let runs = parts.iter().filter(|p| p.wants(step)).count();
+            assert_eq!(runs, usize::from(step != "host"), "{step}");
+        }
+        assert!(
+            !RunArgs::parse_ci(&["--no-host".into()])
+                .unwrap()
+                .wants("host")
+        );
     }
 
     #[test]

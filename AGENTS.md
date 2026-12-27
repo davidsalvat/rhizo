@@ -112,7 +112,7 @@ The feedback loop, fastest first:
 | `cargo xtask test --only <step>` | seconds | One VM step: `boot`, `ktest` (192 MiB), `ktest-smp` (4 vCPUs, 192 MiB), `ktest-no-smap` (x86_64: hostile cells on CPUs without SMAP), `ktest-node` (Node.js, with `RHIZO_NODE`), `ktest-packages` (numpy and requests, with `RHIZO_CPYTHON_SRC`), or a self-check such as `ktest-page-fault` |
 | `cargo xtask test --affected` | seconds to ~1 min | Only the host test crates and VM steps the files changed against `origin/main` reach, through the crate table below (local loop only; CI runs everything) |
 | `cargo xtask test` | ~1 min | Host tests, boot check, in-kernel tests, all self-checks |
-| `cargo xtask ci` | minutes | Everything CI runs. **Run before pushing.** (`--part K/N`: one of `N` shares of the test steps, as CI's two runners do) |
+| `cargo xtask ci` | minutes | Everything CI runs. **Run before pushing.** (`--part K/N`: one of `N` shares of the test steps, as CI's two runners do; `--no-host`: without the host tests, which `check` runs) |
 | `cargo xtask bench` | minutes | Release boot benchmarks per VMM (`--env ci --check` gates; `--icount-only` for the instruction counts alone, as pull requests run) |
 | `cargo xtask mutants` | long | Mutation testing (weekly in CI) |
 

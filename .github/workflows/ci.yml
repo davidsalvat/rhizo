@@ -168,7 +168,7 @@ jobs:
         run: cargo xtask --arch x86_64 test --only control
 
   ci:
-    name: x86_64 tests, part ${{ matrix.part }} of 2 (host and QEMU)
+    name: x86_64 tests, part ${{ matrix.part }} of 2 (QEMU)
     needs: changes
     if: needs.changes.outputs.class == 'code'
     runs-on: ubuntu-24.04
@@ -189,7 +189,8 @@ jobs:
           qemu: qemu-system-x86
           sources: "true"
       - name: Run all checks
-        run: cargo xtask --arch x86_64 ci --part ${{ matrix.part }}/2 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
+        # `quick` runs the host tests, in the same run.
+        run: cargo xtask --arch x86_64 ci --part ${{ matrix.part }}/2 --no-host 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
       - name: Save the CPython build
         # Also when a later check failed: the build itself is done once its
         # recipe stamp exists.
@@ -206,7 +207,7 @@ jobs:
           echo "::error title=ci-log::$(tail -c 3000 "$log" | tr -d '\r' | sed -e 's/%/%25/g' | tr '\n' '|')"
 
   vmm:
-    name: x86_64 tests on ${{ matrix.vmm }} (KVM)
+    name: x86_64 ${{ matrix.step }} on ${{ matrix.vmm }} (KVM)
     needs: changes
     if: needs.changes.outputs.class == 'code'
     runs-on: ubuntu-24.04
@@ -214,7 +215,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A machine for each: VMs on a tap device run one at a time.
         vmm: [firecracker, cloud-hypervisor]
+        step: [ktest, ktest-smp, control]
+        exclude:
+          - {vmm: cloud-hypervisor, step: ktest}
     env:
       RHIZO_NODE: "1"
     steps:
@@ -226,21 +231,17 @@ jobs:
           sources: "true"
       - name: Check KVM
         run: ls -l /dev/kvm
-      - name: Boot
-        run: cargo xtask --arch x86_64 run --release --vmm ${{ matrix.vmm }}
-      - name: In-kernel tests
-        if: matrix.vmm == 'firecracker'
-        run: cargo xtask --arch x86_64 test --only ktest --vmm firecracker
-      - name: In-kernel tests on 4 CPUs
-        run: cargo xtask --arch x86_64 test --only ktest-smp --vmm ${{ matrix.vmm }}
-      - name: Node.js tests
-        if: matrix.vmm == 'firecracker'
-        run: cargo xtask --arch x86_64 test --only ktest-node --vmm firecracker
-      # The control plane over vsock, strangers included (change
+      # `control` over vsock, strangers included (change
       # `authenticate-control-channel`): the step fails if it fell back to
       # the serial line.
-      - name: Control plane (vsock)
-        run: cargo xtask --arch x86_64 test --only control --vmm ${{ matrix.vmm }}
+      - name: ${{ matrix.step }}
+        run: cargo xtask --arch x86_64 test --only ${{ matrix.step }} --vmm ${{ matrix.vmm }}
+      - name: Boot
+        if: matrix.step == 'control'
+        run: cargo xtask --arch x86_64 run --release --vmm ${{ matrix.vmm }}
+      - name: Node.js tests
+        if: matrix.step == 'control' && matrix.vmm == 'firecracker'
+        run: cargo xtask --arch x86_64 test --only ktest-node --vmm firecracker
       - name: Save the CPython build
         if: always() && steps.setup.outputs.cpython-hit != 'true' && hashFiles('target/cpython/*/recipe') != ''
         uses: actions/cache/save@v4
