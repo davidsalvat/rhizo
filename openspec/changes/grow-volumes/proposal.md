@@ -38,8 +38,8 @@ be made larger once it exists.
 ## Impact
 
 `rhizo-fs` (the store: table, layout and the limits of an attached volume),
-the kernel's volume requests, the control protocol (one request, in the next
-free version) and `rhizo`. No system call changes, nor any path of a cell
+the kernel's volume requests, the control protocol (one request, in version
+18) and `rhizo`. No system call changes, nor any path of a cell
 without a volume.
 
 It builds on phase 4 of `add-volumes` (#767, #819, #834) and is archived after
