@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to ops = [(0, Pipe, false), (0, Mkdir(0), false), (0, WriteFile(1, 1), false)]
+cc 2c6c74f1bb312fde9be2808e00acb372e3ec71baa8fc88d96962bcff0ee0724e # shrinks to ops = [(0, WriteFile(3, 1), false), (0, Fork, false), (0, Open(3, true), false)]

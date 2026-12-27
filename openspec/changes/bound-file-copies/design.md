@@ -107,9 +107,8 @@ inherits is not counted for it today.
   more than it holds, however often it forks. Nothing records which
   directories were counted, so changes to one can count names of others
   early.
-- The source has counted its names already. When it copies a directory a
-  fork still holds, the kernel is asked for the memory and nothing more is
-  counted.
+- The source has counted its names already. What it copies while a fork
+  holds the old one is lent (below).
 - The tables a cell makes its own are counted for it: their whole size for a
   copy, and for a source only what they grew since it last counted them, as
   the old ones stay with its copies.
@@ -124,20 +123,46 @@ inherits is not counted for it today.
   most, and the names of the directory. Its limit then has that much less. It
   is not refused memory it was promised later, because the same frames are no
   longer promised.
-- A copy of a directory takes a node and its records however few names it
-  has: 1.1 KB at most beyond its names, as asked for. In a cell with a
-  memory limit that comes out of the room its limit leaves, held during the
-  call and not counted after it, so its neighbours cannot have it refused.
-  So a cell that changes every directory it inherited, 4096 at most, ends
-  with up to 4.5 MB (1.1 KB each) that were promised to it and count for
-  nobody. Task 2.2 counts them.
-- Block lists, pipes and `epoll` lists are asked for and not counted, as
-  today.
+- **Lent.** When a cell with a memory limit copies its tables, a directory,
+  a file's block list, a pipe or an `epoll` list, there are two of them until
+  the other holders let go of the old one, and only one counts with the
+  cell's files. So what the copy takes, less the names it counts, also counts
+  for the cell that made it, as far as its limit leaves room; only what does
+  not fit is asked of the kernel and counts for nobody, as before. `Fs`
+  keeps a weak reference to each old one with its bytes. They are credited
+  once nobody holds it: when the cell asks for more than its limit leaves
+  (for files, `mmap` or `brk`), or the list has doubled since it was last
+  looked through. Nothing is lent twice, a fork starts with none, and a
+  resumed cell too, as all it has is its own. An operation that then fails
+  or copies nothing gives its bytes back at once.
+- **What a weak reference moves.** The other holder of a lent record, once
+  the only one, changes it in place no more: `Arc::make_mut` moves it to a
+  new allocation, as the lender still points to the old one. So it asks for
+  that too: 128 bytes for a record, the size of the struct for the tables. A
+  limit's room pays for it without counting it, as the lender counts the old
+  place. Unasked it came out of the kernel's reserve, 512 KB for the 4,096
+  records a copy can hold. A new record for a file emptied by `O_TRUNC` is
+  asked for in the same way.
+- **At most 16,384 things are lent by a cell** (four times the files a cell
+  may hold), 64 bytes each in the list, which are counted. A cell at its limit
+  looks through all of them at each call that wants memory. A change that
+  would lend one more is refused with `ENOMEM`, changing and counting
+  nothing, even with memory free, until a holder lets go. One living copy
+  holds at most 4,096 files and directories, its tables and what it has open,
+  so it takes about four generations of copies that all live, with a cell
+  that changed everything it has after each fork. The list is the cell's
+  own: no other cell fills it. One entry for all the rest would not refuse,
+  but nothing says when the last holder of the rest lets go: copies, views
+  and restored cells share records without a common count (task 2.9).
+- This holds for the copy as for the source: a directory costs 1 KB however
+  few names it has, and what its names do not pay for is lent.
+- A cell without a memory limit lends nothing: the kernel is asked, as
+  before.
 - A file that is the cell's own needs a longer block list as it grows. In a
   cell with a memory limit that comes out of the room its limit leaves, held
   during the call and not counted after it. Only what does not fit is asked
-  of the kernel. The copy of a list that others share is always asked of the kernel:
-  a copy after each fork would otherwise take memory without end.
+  of the kernel. The copy of a list that others share is lent, so a copy
+  after each fork takes memory only until the limit is full.
 - The slot of each block counts as a hole's does, 16 bytes with the room a
   grown list has to spare: 1/256 of the file data, 1 MiB for the 256 MiB a
   cell's files may hold. Uncounted, all cells together passed the kernel's
@@ -145,13 +170,25 @@ inherits is not counted for it today.
   of a cell or of a volume, holds that much less data. What a file or its
   copies gave back while others hold it keeps counting without its slot.
 
-**Known gap** (accepted by the coordinator until then). Until file data goes
-through the family's pot (D7 of `count-inherited-memory`), the source's copy
-comes out of memory nobody has set aside, also for a cell with a memory
-limit. It can then be refused because others took that memory. With D7 a
-fork of a counted cell counts what its source counts, the copy is taken from
-the pot, and `owed` starts at 0. It stays for copies of a host's template
-and of a cell without a limit, whose names are counted for nobody.
+Rejected: counting for good what a cell copied while others held it, as
+`kept` does for a cell without a limit. A cell that forks and rewrites its
+files again and again would find its limit smaller each time, until it is
+suspended (measured: five rounds with a five-block file, 100 KB).
+
+**Known gaps.**
+
+- **File data** (D7 of `count-inherited-memory`, accepted by the coordinator
+  until then). A weak reference would keep the block's memory, so blocks are
+  not lent. A block a cell with a limit writes while others hold the old one
+  is neither counted for it nor asked for. With D7 a fork of a counted cell
+  counts what its source counts, the copy is taken from the pot, and `owed`
+  starts at 0. It stays for copies of a host's template and of a cell without
+  a limit, whose names are counted for nobody.
+- **A cell at its limit** asks the kernel for what it copies, and can be
+  refused because others took that memory.
+- **A volume** whose owner lost it is no cell's to count: its tables and
+  directories are asked of the kernel, but for 1 KB a change, which the
+  limit's room pays for uncounted.
 
 A fork that changes no directory counts none of its inherited names, even if
 its source has removed them.

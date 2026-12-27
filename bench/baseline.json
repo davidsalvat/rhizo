@@ -804,7 +804,7 @@
       "cell.handle_pass_insns/rhizo/qemu-virt-icount": 16836.0,
       "cell.loopback_rtt_insns/rhizo/qemu-virt-icount": 6991.0,
       "cell.own_read_insns/rhizo/qemu-virt-icount": 303040.0,
-      "cell.pipe_rtt_insns/rhizo/qemu-virt-icount": 1502.0,
+      "cell.pipe_rtt_insns/rhizo/qemu-virt-icount": 1535.0,
       "cell.resume_eager_insns/rhizo/qemu-virt-icount": 12338.0,
       "cell.resume_insns/rhizo/qemu-virt-icount": 2622.0,
       "cell.resume_touch_insns/rhizo/qemu-virt-icount": 48740.0,
