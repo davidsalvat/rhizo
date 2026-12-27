@@ -181,8 +181,10 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
-            // Its tables are counted as they come back.
-            heap: (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes()),
+            // Its tables are counted as they come back, and what it copied
+            // while others held the old ones is all its own then.
+            heap: (live.frames.heap())
+                .saturating_sub(parked + live.fs.own_bytes() + live.fs.lent()),
             sockets: live.fs.sockets_held(),
             resized: false,
         });
@@ -606,6 +608,11 @@ impl Host {
             ) else {
                 break;
             };
+            // Its calls that wait on descriptors, made again, end when the
+            // source's do (change `keep-fork-deadlines`).
+            if !parent.deadlines.is_empty() {
+                child.deadlines.clone_from(&parent.deadlines);
+            }
             if parent.fs.locks_volumes() {
                 // A lock its threads wait for wakes the source only: each
                 // asks for itself.

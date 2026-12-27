@@ -153,11 +153,25 @@ proptest! {
                 cells.push(copy);
                 continue;
             }
-            fs.own();
+            // Every other one has a memory limit, and all the room it asks.
+            let limited = cell % n % 2 == 0;
+            match limited {
+                true => fs.own_lent(fs.own_copies().lent),
+                false => fs.own(),
+            }
             prop_assert_eq!(fs.own_cost(), (0, 0));
             let (before, charged) = (encoded(fs), fs.charged());
             let shared = shared_records(fs);
+            let kept = fs.kept();
+            let cost = match &op {
+                Op::WriteFile(p, n) => Some(fs.write_file_cost(&path(*p), *n)),
+                _ => None,
+            };
             let result = apply(fs, &op);
+            if let Some((bytes, counted)) = cost {
+                prop_assert!(fs.charged() <= charged + counted, "{:?}", op);
+                prop_assert!(fs.charged() + fs.kept() <= charged + kept + bytes, "{:?}", op);
+            }
             prop_assert_eq!(took(fs, &shared), 0, "not asked: {:?}", op);
             if result == Err(Error::NoMemory) {
                 prop_assert_eq!(&encoded(fs), &before, "refused: {:?}", op);
@@ -165,8 +179,12 @@ proptest! {
                 if !refuse {
                     let copies = fs.copies();
                     fs.grant();
+                    if limited {
+                        fs.lend(copies.lent);
+                    }
                     let result = apply(fs, &op);
                     fs.end_grant();
+                    let _ = fs.end_lend();
                     prop_assert!(took(fs, &shared) <= copies.bytes, "more than asked: {:?}", op);
                     prop_assert_ne!(result, Err(Error::NoMemory), "asks again: {:?}", op);
                 }
@@ -182,17 +200,27 @@ struct SharedRecords {
     objects: Vec<(usize, *const io::Object, u64)>,
 }
 
+/// What a change to `r` copies: all its `size` if others hold it, its record
+/// alone if a cell that lent it still points to it.
+fn copied<T>(r: &Arc<T>, size: u64) -> Option<u64> {
+    match (Arc::strong_count(r), Arc::weak_count(r)) {
+        (1, 0) => None,
+        (1, _) => Some(size_of::<T>() as u64),
+        _ => Some(size),
+    }
+}
+
 fn shared_records(t: &Tables) -> SharedRecords {
     let inodes = t.inodes.iter().enumerate();
     let objects = t.objects.iter().enumerate();
     SharedRecords {
         inodes: inodes
-            .filter_map(|(n, r)| Some((n, r.as_ref().filter(|r| Arc::strong_count(r) > 1)?)))
-            .map(|(n, r)| (n, Arc::as_ptr(r), weight(r)))
+            .filter_map(|(n, r)| Some((n, r.as_ref()?)))
+            .filter_map(|(n, r)| Some((n, Arc::as_ptr(r), copied(r, weight(r))?)))
             .collect(),
         objects: objects
-            .filter_map(|(n, r)| Some((n, r.as_ref().filter(|r| Arc::strong_count(r) > 1)?)))
-            .map(|(n, r)| (n, Arc::as_ptr(r), r.size()))
+            .filter_map(|(n, r)| Some((n, r.as_ref()?)))
+            .filter_map(|(n, r)| Some((n, Arc::as_ptr(r), copied(r, r.size())?)))
             .collect(),
     }
 }
@@ -204,14 +232,14 @@ fn took(fs: &Fs, shared: &SharedRecords) -> u64 {
         .inodes
         .iter()
         .map(|&(n, was, size)| match &fs.inodes[n] {
-            Some(r) if Arc::as_ptr(r) != was => size.min(weight(r)),
+            Some(r) if Arc::as_ptr(r) != was => size.min(weight(r).max(copies::RECORD)),
             _ => 0,
         });
     let objects = shared
         .objects
         .iter()
         .map(|&(n, was, size)| match &fs.objects[n] {
-            Some(r) if Arc::as_ptr(r) != was => size.min(r.size()),
+            Some(r) if Arc::as_ptr(r) != was => size.min(r.size().max(copies::RECORD)),
             _ => 0,
         });
     inodes.sum::<u64>() + objects.sum::<u64>()

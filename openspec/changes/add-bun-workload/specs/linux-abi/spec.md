@@ -63,3 +63,27 @@ It SHALL be read only.
 #### Scenario: More pages than are looked at
 - **WHEN** a cell with 200 MiB of 4 KiB pages opens `/proc/self/maps`
 - **THEN** its later areas are missing and its last line is the stack
+
+### Requirement: Part of a large page
+`munmap`, `mprotect` and `mmap` with `MAP_FIXED` SHALL work on any range of
+4 KiB pages, whatever page sizes the kernel gave the memory in. The pages
+around the range SHALL keep their bytes and permissions, and so SHALL every
+page of a fork or template that shares the memory. Without memory for the
+split the call SHALL fail with `ENOMEM` and change no byte, permission or
+mapping.
+
+#### Scenario: A few pages made read only
+- **WHEN** a cell maps 2 MiB and makes 16 KiB in the middle read only
+- **THEN** the call succeeds, writes to the 16 KiB fault, and the rest is still writable
+
+#### Scenario: The rest is written afterwards
+- **WHEN** a cell made part of a 2 MiB page read only, was forked, and both write twenty other parts
+- **THEN** that part is still read only in both
+
+#### Scenario: Threads on other CPUs
+- **WHEN** a thread writes to a part on one CPU while another unmaps it or makes it read only
+- **THEN** no write succeeds once the call has returned, and writes to the rest are kept
+
+#### Scenario: No memory for the split
+- **WHEN** a cell unmaps 16 KiB of a 2 MiB page and no frame is left for the split
+- **THEN** it receives `ENOMEM`, and its memory is as it was
