@@ -52,6 +52,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_child_too_small_is_refused),
     ktest_case!(a_fork_at_its_limit_splits_without_a_free_block),
     ktest_case!(a_family_writes_its_pages_beside_a_hog),
+    ktest_case!(a_limited_copy_counts_what_it_writes),
+    ktest_case!(a_childs_template_gives_its_limit_back),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1570,5 +1572,71 @@ fn a_family_writes_its_pages_beside_a_hog() {
         assert!(host.write_file(id, b"/go", b""));
         until_said(&mut host, id, b"exhausted\n");
     }
+    takes_32_mib(&mut host, promised);
+}
+
+/// Spec `isolation`, "A copy of a template larger than its limit": of a
+/// template that had a limit and of one that had none. What the copy gives
+/// back of the template's gives it nothing.
+fn a_limited_copy_counts_what_it_writes() {
+    for template in [Some(32 << 20), None] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "ballast", &[b"some", b"24", b"hold"]);
+        until_said(&mut host, id, b"filled\n");
+        let quota = |memory| Quota {
+            memory,
+            ..Quota::NONE
+        };
+        assert!(template.is_none_or(|limit| host.set_quota(id, quota(limit))));
+        assert!(host.freeze(id));
+        let copy = host.spawn_from_template(id, true, false).expect("a copy");
+        assert!(host.set_quota(copy, quota(8 << 20)));
+        until_said(&mut host, copy, b"checked\n");
+        let counts = host.charged_frames(copy).expect("live") * FRAME_SIZE;
+        assert!((4 << 20..8 << 20).contains(&counts), "{counts} bytes");
+        assert!(host.wake(copy));
+        until_said(&mut host, copy, b"gone\n");
+        let left = host.charged_frames(copy).expect("live") * FRAME_SIZE;
+        // Its tables may stay; what it wrote is gone, and no more than that.
+        let gone = counts - left;
+        assert!(gone.abs_diff(4 << 20) <= SLACK, "{gone} of {counts} bytes");
+    }
+}
+
+/// Spec `isolation`, "The template of a child is dropped": its parent gets
+/// the limit back, and no more is set aside than is free while a copy still
+/// holds the template's pages. A child of 14 MiB, for the copy is one more
+/// beside it.
+fn a_childs_template_gives_its_limit_back() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 4));
+    let kid = spawn(&mut host, "ballast", &[b"some", b"12", b"hold"]);
+    until_said(&mut host, kid, b"filled\n");
+    let spec = rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory: 14 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ..Default::default()
+    };
+    let placed = host.adopt(kid, root, spec, rhizo_cap::Actor::Host);
+    placed.expect("placed");
+    let before = memory::RESERVE.frames();
+    assert!(host.freeze(kid));
+    assert_eq!(memory::RESERVE.frames(), before, "still the child's");
+    let copy = host.spawn_from_template(kid, true, false).expect("a copy");
+    assert!(host.drop_template(kid));
+    refused_hog(&mut host, &[b"hold"]);
+    aside_is_free();
+    until_said(&mut host, copy, b"checked\n");
     takes_32_mib(&mut host, promised);
 }

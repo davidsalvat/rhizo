@@ -19,8 +19,8 @@ impl Host {
         let keeps = match self.is_root(cell.id) {
             true => {
                 let pt = PageTable::<Format>::from_root(cell.root);
-                frames.is_family()
-                    && !sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames))
+                let counted = frames.is_family() || frames.limit() < Quota::NONE.frames();
+                counted && !sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames))
             }
             false => frames.is_family() || frames.limit() < Quota::NONE.frames(),
         };

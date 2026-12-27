@@ -107,18 +107,27 @@ impl Refs {
         if none_kept && let Some(counts) = self.extra.get_mut(first..first + count) {
             return (count_down(counts), 0, 0);
         }
-        let (mut last, mut kept, mut kept_last) = (Bits::default(), 0, 0);
-        for i in 0..count {
-            let is_kept = self.is_kept(first + i);
-            kept += u64::from(is_kept);
-            match self.extra.get_mut(first + i) {
-                Some(extra) if *extra > 0 => *extra -= 1,
-                _ => {
-                    last[i / 64] |= 1 << (i % 64);
-                    if is_kept {
-                        kept_last += 1;
-                        self.set_kept(first + i, false);
-                    }
+        if self.extra.len() < first + count {
+            self.extra.resize(first + count, 0);
+        }
+        let last = count_down(&mut self.extra[first..first + count]);
+        let (mut kept, mut kept_last) = (0, 0);
+        // The marks of 64 frames at a time, which two words may hold.
+        for (i, last) in last.iter().enumerate().take(count.div_ceil(64)) {
+            let (word, bit) = ((first + i * 64) / 64, first % 64);
+            let part = (count - i * 64).min(64);
+            let mask = u128::from(u64::MAX >> (64 - part)) << bit;
+            let two = |k: &[u64]| {
+                let at = |w| u128::from(k.get(w).copied().unwrap_or(0));
+                at(word) | at(word + 1) << 64
+            };
+            let marks = two(&self.kept) & mask;
+            let gone = marks & u128::from(*last) << bit;
+            kept += u64::from(marks.count_ones());
+            kept_last += u64::from(gone.count_ones());
+            for (w, gone) in [(word, gone as u64), (word + 1, (gone >> 64) as u64)] {
+                if let Some(k) = self.kept.get_mut(w) {
+                    *k &= !gone;
                 }
             }
         }
