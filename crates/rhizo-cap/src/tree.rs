@@ -1841,10 +1841,10 @@ impl Tree {
     /// old one, unless its domain has none left: then it keeps the one it
     /// had, which no other cell got meanwhile. Returns its number
     /// and domain, or `None` if `old` was not in the tree or `new` was, or
-    /// while the walk over its promoted subtree is not done (design D2 of
-    /// `tree-in-parts`).
+    /// while a walk is open at it or above it (design D1 of
+    /// `tree-in-parts`): the walk counted the cells there.
     pub fn rekey(&mut self, old: u32, new: u32) -> Option<(NonZeroU32, u32)> {
-        if new == HOST || (!self.lags.is_empty() && self.lags_at(old)) {
+        if new == HOST || self.unsealed(old).is_err() {
             return None;
         }
         let mut at = self.find(new).err()?;
@@ -1945,6 +1945,9 @@ impl Tree {
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
         self.unsealed(id)?;
+        if self.tops != 0 && self.walks_below(id) {
+            return Err(Error::Closing); // it comes after that walk (D5)
+        }
         if to != HOST {
             self.unsealed(to)?;
         }
@@ -2559,7 +2562,7 @@ impl Tree {
         // Subtrees not listed are looked at from the tops.
         let mut below = ended.gone[1..].iter().chain(subs.iter().flatten());
         let open = match lag {
-            Some(_) => self.walks_below(id),
+            Some(_) => self.tops > 1 && self.walks_below(id),
             None => WALK && below.any(|&c| self.node(c).flags & TOP != 0),
         };
         if open {

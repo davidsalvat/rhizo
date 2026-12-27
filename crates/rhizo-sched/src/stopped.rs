@@ -46,6 +46,16 @@ fn reserve<V: Clone>(n: usize, v: V) -> Option<Box<[V]>> {
 }
 
 impl<T> Stopped<T> {
+    /// The slots of the index of a table with room for `room` cells.
+    fn slots(room: usize) -> usize {
+        (2 * room).next_power_of_two()
+    }
+
+    /// The bytes [`reserve`](Self::reserve) takes for `room` cells.
+    pub fn bytes(room: usize) -> usize {
+        room * size_of::<Option<T>>() + Self::slots(room) * size_of::<(u32, u32)>()
+    }
+
     /// A table with room for `room` cells, its index mixed by `mix`, or
     /// `None` without memory for it (the caller checks the memory first,
     /// as cells take it).
@@ -56,10 +66,9 @@ impl<T> Stopped<T> {
         let mut cells = Vec::new();
         cells.try_reserve_exact(room).ok()?;
         cells.resize_with(room, || None);
-        let slots = (2 * room).next_power_of_two();
         Some(Self {
             cells: cells.into_boxed_slice(),
-            index: reserve(slots, (0, FREE))?,
+            index: reserve(Self::slots(room), (0, FREE))?,
             given: 0,
             held: 0,
             mix,
@@ -121,16 +130,10 @@ impl<T> Stopped<T> {
         Some(cell)
     }
 
-    /// Applies `f` to the cell of `key` where it lies (a wake), if it is
-    /// here.
-    pub fn apply(&mut self, key: u32, f: impl FnOnce(&mut T)) -> bool {
-        match self.place(key).and_then(|p| self.cells[p].as_mut()) {
-            Some(cell) => {
-                f(cell);
-                true
-            }
-            None => false,
-        }
+    /// The cell of `key` where it lies, if it is here (a wake changes it
+    /// there).
+    pub fn find_mut(&mut self, key: u32) -> Option<&mut T> {
+        self.cells[self.place(key)?].as_mut()
     }
 
     /// Gives `out` the cells of `most` places from place `from` on (one
@@ -146,6 +149,11 @@ impl<T> Stopped<T> {
             out(cell);
         }
         (end < self.given as usize).then_some(end)
+    }
+
+    /// How many places hold a cell.
+    pub fn len(&self) -> usize {
+        self.held as usize
     }
 
     /// No place holds a cell (the table may be freed).
@@ -180,6 +188,7 @@ mod tests {
         assert_eq!(t.file(6, cell(6)), Ok(()));
         assert_eq!(t.take(5), None);
         assert!(!t.is_empty());
+        assert_eq!(t.len(), 1);
     }
 
     #[test]
@@ -201,12 +210,12 @@ mod tests {
     #[test]
     fn a_wake_reaches_a_stopped_cell_only() {
         let mut t = Stopped::reserve(1, 3).unwrap();
-        assert!(!t.apply(4, |c: &mut Cell| c.wakes += 1));
+        assert!(t.find_mut(4).is_none());
         assert_eq!(t.file(4, cell(4)), Ok(()));
-        assert!(t.apply(4, |c| c.wakes += 1));
+        t.find_mut(4).unwrap().wakes += 1;
         let c = t.take(4).unwrap();
         assert_eq!(c.wakes, 1);
-        assert!(!t.apply(4, |c| c.wakes += 1), "taken out");
+        assert!(t.find_mut(4).is_none(), "taken out");
     }
 
     #[test]
@@ -595,7 +604,7 @@ mod tests {
                 }
                 State::Stopped(_) => {
                     let table = self.walks[owner.unwrap()].table.as_mut().unwrap();
-                    assert!(table.apply(n, |c| c.wakes += 1), "a wake was lost");
+                    table.find_mut(n).expect("a wake was lost").wakes += 1;
                 }
                 State::Kept(_) | State::Suspended | State::Dead => node.wakes -= 1,
             }

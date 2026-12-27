@@ -116,6 +116,8 @@ pub struct Info {
     /// Whether cells without a memory limit leave memory free (not with
     /// `up --unlimited`, nor under a server older than the rule).
     pub leave_free: bool,
+    /// The volumes' file (`None` too under a server that did not write it).
+    pub store: Option<PathBuf>,
 }
 
 impl Info {
@@ -129,6 +131,10 @@ impl Info {
         }
         if let Some(u) = &self.unseen {
             text += &format!("unseen={u}\n");
+        }
+        if let Some(s) = &self.store {
+            // A path with no control characters (`volume::store`).
+            text += &format!("store={}\n", s.display());
         }
         for (name, on) in [
             ("pinned", self.pinned),
@@ -167,6 +173,7 @@ impl Info {
             pinned: field("pinned") == Some("1"),
             production: field("production") == Some("1"),
             leave_free: field("leave_free") == Some("1"),
+            store: field("store").map(PathBuf::from),
         })
     }
 
@@ -218,6 +225,7 @@ mod tests {
             pinned: true,
             production: true,
             leave_free: true,
+            store: Some("/a dir/s=1.img".into()),
         };
         assert_eq!(Info::decode(&info.encode()), Some(info.clone()));
         // A version-3 server wrote no protocol.
@@ -228,6 +236,7 @@ mod tests {
             pinned: false,
             production: false,
             leave_free: false,
+            store: None,
             ..info
         };
         assert_eq!(old.encode().lines().count(), 7);

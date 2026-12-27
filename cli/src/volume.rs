@@ -6,9 +6,10 @@ use crate::client::Client;
 use crate::shown;
 use crate::state::Dir;
 use rhizo_control::{Body, Request, VolumeBind, VolumeGrant, VolumeInfo, VolumeShape};
+use rhizo_fs::store::format::{Shape, TABLE};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const BLOCK: u64 = 4096;
@@ -174,8 +175,9 @@ fn newer(volumes: &[Vec<u8>]) -> String {
     format!("changed since the save: volume {}", names.join(", "))
 }
 
-/// The store at `path`, made if it is missing (`size` bytes, sparse) and
-/// locked: refused while another VM has it.
+/// The store at `path`, made if it is missing (`size` bytes, sparse), made
+/// longer if `size` is more than it has, and locked: refused while another VM
+/// has it.
 pub fn store(path: &Path, size: Option<u64>) -> Result<(PathBuf, File), String> {
     let on = |e: &dyn std::fmt::Display| format!("--store {}: {e}", path.display());
     if size.is_some_and(|s| s == 0 || s % BLOCK != 0) {
@@ -203,8 +205,9 @@ pub fn store(path: &Path, size: Option<u64>) -> Result<(PathBuf, File), String> 
         (0, size) => file
             .set_len(size.unwrap_or(STORE_SIZE))
             .map_err(|e| on(&e))?,
-        (is, Some(asked)) if is != asked => {
-            return Err(on(&format!("it is made already, with {is} bytes")));
+        (is, Some(asked)) if is < asked => file.set_len(asked).map_err(|e| on(&e))?,
+        (is, Some(asked)) if is > asked => {
+            return Err(on(&format!("it has {is} bytes, and a store only grows")));
         }
         _ => {}
     }
@@ -227,6 +230,60 @@ pub fn share_lock(store: &File) -> Result<(), String> {
     }
 }
 
+/// Warns if the volumes of the store may take more than the host's disk has:
+/// it is not promised (design D4 of `grow-volumes`).
+pub fn warn_of_full_host(client: &mut Client) {
+    let Some(path) = client.info.store.clone() else {
+        return; // no store, or a server that did not say
+    };
+    let mut look = || -> Result<Option<String>, String> {
+        let reply = client.call(&Request::Volumes)?;
+        let Body::Volumes(volumes) = &reply.body else {
+            return Err(format!("unexpected reply {:?}", reply.body));
+        };
+        let on = |e| format!("{}: {e}", path.display());
+        let file = File::open(&path).map_err(on)?;
+        let taken = file.metadata().map_err(on)?.blocks() * 512;
+        let free = crate::scope::free(&file).map_err(on)?;
+        Ok(too_much(volumes, taken, free))
+    };
+    match look() {
+        Ok(None) => {}
+        Ok(Some(warning)) => eprintln!("rhizo: warning: {warning}"),
+        Err(e) => eprintln!("rhizo: warning: whether the volumes fit the host's disk: {e}"),
+    }
+}
+
+/// What to say if `volumes` may take more than the bytes their store's file
+/// has `taken` and those `free` where it is.
+fn too_much(volumes: &[VolumeInfo], taken: u64, free: u64) -> Option<String> {
+    let region = |v: &VolumeInfo| {
+        let VolumeShape {
+            blocks,
+            files,
+            cache,
+        } = v.shape;
+        let shape = Shape {
+            blocks,
+            files,
+            cache,
+        };
+        // The kernel makes no other.
+        if shape.is_valid() { shape.region() } else { 0 }
+    };
+    let most = BLOCK * (TABLE as u64 + volumes.iter().map(region).sum::<u64>());
+    let mib = |bytes: u64| format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20));
+    (most > taken.saturating_add(free)).then(|| {
+        format!(
+            "the volumes of the store may take {} of the host's disk: it takes {} now, with {} \
+             free. A volume whose write finds the disk full fails until it is attached again",
+            mib(most),
+            mib(taken),
+            mib(free)
+        )
+    })
+}
+
 pub fn run(dir: &Dir, volume: Volume) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     match volume {
@@ -239,6 +296,7 @@ pub fn run(dir: &Dir, volume: Volume) -> Result<(), String> {
             let reply = client.call(&request)?;
             println!("made volume {name} in {}", reply.timing());
             print!("{}", limits(&reply.body));
+            warn_of_full_host(&mut client);
         }
         Volume::Grow {
             name,
@@ -253,6 +311,7 @@ pub fn run(dir: &Dir, volume: Volume) -> Result<(), String> {
             let reply = client.call(&request)?;
             println!("grew volume {name} in {}", reply.timing());
             print!("{}", limits(&reply.body));
+            warn_of_full_host(&mut client);
         }
         Volume::Remove(name) => {
             let reply = client.call(&Request::VolumeRemove(name.clone().into()))?;
@@ -374,6 +433,30 @@ mod tests {
         }
     }
 
+    /// Spec `control-plane`, "Warning of a full host".
+    #[test]
+    fn volumes_that_may_take_more_than_is_free_are_said() {
+        let volume = |blocks| VolumeInfo {
+            name: b"data".to_vec(),
+            shape: VolumeShape {
+                blocks,
+                files: 64,
+                cache: 256,
+            },
+            held: None,
+            room: None,
+        };
+        const GIB: u64 = 1 << 30;
+        let two = [volume(256 << 10), volume(256 << 10)];
+        // Their logs and caches too: a little over 2 GiB.
+        assert_eq!(too_much(&two, 0, 3 * GIB), None);
+        assert_eq!(too_much(&two, GIB, GIB + GIB / 2), None);
+        let said = too_much(&two, GIB, GIB).expect("more than there is");
+        let parts = ["may take 20", "it takes 1024.0 MiB now", "1024.0 MiB free"];
+        assert!(parts.iter().all(|p| said.contains(p)), "{said}");
+        assert_eq!(too_much(&[], 0, 1 << 20), None);
+    }
+
     /// Spec `control-plane`, "Growing volumes and the store": what is not
     /// known, in protocol 17 or while no cell has the volume, is a dash.
     #[test]
@@ -444,15 +527,22 @@ mod tests {
         let path = dir.join("s.img");
         let (at, held) = store(&path, Some(1 << 20)).expect("made");
         assert_eq!(held.metadata().expect("open").len(), 1 << 20);
-        let refused = store(&path, None).expect_err("in use");
+        let refused = store(&path, Some(2 << 20)).expect_err("in use");
         assert!(refused.contains("another VM uses it"), "{refused}");
         std::fs::write(&at, [7; 4096]).expect("written");
         drop(held);
         let (_, held) = store(&path, None).expect("free again");
         assert_eq!(held.metadata().expect("open").len(), 4096, "as it was");
         drop(held);
+        // Longer when asked (spec `control-plane`, "Larger store").
+        let (_, held) = store(&path, Some(1 << 20)).expect("longer");
+        drop(held);
+        let refused = store(&path, Some(4096)).expect_err("shorter");
+        assert!(refused.contains("a store only grows"), "{refused}");
+        let bytes = std::fs::read(&path).expect("read");
+        assert!(bytes[..4096] == [7; 4096] && bytes.len() == 1 << 20);
+        assert!(bytes[4096..].iter().all(|b| *b == 0));
         for (path, size) in [
-            (path.clone(), Some(1 << 20)),
             (path, Some(1)),
             (dir.join("a,b"), None),
             (dir.clone(), None),
