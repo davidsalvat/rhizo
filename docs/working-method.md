@@ -30,6 +30,19 @@ that nothing is tried twice or forgotten. It is reviewed weekly, newest first.
 | [Merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | Needs a repository owned by an organization | Not available; `train-*` branches do its work |
 | [Weave](https://github.com/ataraxy-labs/weave), a merge driver by function for several agents (MIT or Apache-2.0) | Not tried | Next review |
 
+**Failures that were not the change's**, over the last 700 CI runs (23 to 27
+December): 76 runs had a failed job, and at least 13 of them passed later on
+the same commit. Most of those tests had been repaired one by one, each after
+it had failed in a pull request. The one of that day,
+`rare_bus_locks_cost_a_cell_little`, was measured on 12 machines of GitHub: no
+delay in 576 rounds on idle ones, and failures beside six busy loops, also
+where the kernel did nothing. Stopping the VM at random on the working machine
+had shown nothing, and neither had busy loops there, as its CPU lacks what the
+test is about. Not all of them were the machine's: one read again fits a fault
+of the kernel, output dropped while memory was under report, mended later that
+day (`captures-wait-for-reports`). So: the rules "A test does not time the host" and "A failure is
+the code's until shown otherwise", and the tests beside busy loops every night.
+
 **Split**, one concern per file, by moving whole functions: the first of the
 list and the next six with more than 700 lines. The largest left are
 `xtask/src/control.rs` (its `check` is one function of 2,600 lines) and

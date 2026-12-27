@@ -60,10 +60,11 @@ fn pinger(host: &mut Host, (ip, port): ([u8; 4], u16), n: &str) -> u32 {
 /// Spec `networking`, "Rate held": `ECHOES` echoes of 64 bytes at `BPS`
 /// bytes per second each way take at least the time the rate gives the
 /// bytes beyond the full bucket's; a cell without a budget beside it is
-/// not slowed: it takes less than that, which leaves a busy host 41 ms for
-/// each round trip. A stream through the card is charged its payload only,
-/// never past the tokens it has, and the bucket starts full at its depth:
-/// no run can be faster than that bound.
+/// not slowed: it takes less than that, which leaves the host 41 ms for each
+/// round trip. A busy one may need more, so one of five rounds is enough: one
+/// that was charged would take longer in each. A stream through the card is
+/// charged its payload only, never past the tokens it has, and the bucket
+/// starts full at its depth: no run can be faster than that bound.
 fn the_rate_is_held_through_the_card() {
     const ECHOES: u64 = 70;
     const BPS: u64 = 1024;
@@ -72,38 +73,44 @@ fn the_rate_is_held_through_the_card() {
     let mut host = Host::new();
     let Some(at) = echo(&mut host) else { return };
     let echoes = alloc::format!("{ECHOES}");
-    let slow = pinger(&mut host, at, &echoes);
-    host.set_budgets(slow, budget(BPS, 4), None)
-        .expect("a root's budget");
-    assert!(host.set_egress(slow, crate::wire::echo_egress()));
-    let fast = pinger(&mut host, at, &echoes);
-    assert!(host.set_egress(fast, crate::wire::echo_egress()));
-    let start = now_ns();
-    let (mut slow_at, mut fast_at) = (None, None);
-    host.run(|h| {
-        let now = now_ns();
-        if h.finished(slow).is_some() {
-            slow_at.get_or_insert(now);
+    let mut fast_took = 0;
+    for _ in 0..5 {
+        let slow = pinger(&mut host, at, &echoes);
+        host.set_budgets(slow, budget(BPS, 4), None)
+            .expect("a root's budget");
+        assert!(host.set_egress(slow, crate::wire::echo_egress()));
+        let fast = pinger(&mut host, at, &echoes);
+        assert!(host.set_egress(fast, crate::wire::echo_egress()));
+        let start = now_ns();
+        let (mut slow_at, mut fast_at) = (None, None);
+        host.run(|h| {
+            let now = now_ns();
+            if h.finished(slow).is_some() {
+                slow_at.get_or_insert(now);
+            }
+            if h.finished(fast).is_some() {
+                fast_at.get_or_insert(now);
+            }
+            slow_at.is_some() && fast_at.is_some()
+        });
+        for id in [slow, fast] {
+            assert_eq!(ended(&host, id), (Ending::Exit(0), "pinged\n".into()));
         }
-        if h.finished(fast).is_some() {
-            fast_at.get_or_insert(now);
+        let (slow_at, fast_at) = (slow_at.unwrap(), fast_at.unwrap());
+        assert!(
+            slow_at - start >= fastest,
+            "budgeted: {} ms, at least {} ms",
+            (slow_at - start) / MS,
+            fastest / MS
+        );
+        fast_took = fast_at - start;
+        if fast_took < fastest {
+            return;
         }
-        slow_at.is_some() && fast_at.is_some()
-    });
-    for id in [slow, fast] {
-        assert_eq!(ended(&host, id), (Ending::Exit(0), "pinged\n".into()));
     }
-    let (slow_at, fast_at) = (slow_at.unwrap(), fast_at.unwrap());
-    assert!(
-        slow_at - start >= fastest,
-        "budgeted: {} ms, at least {} ms",
-        (slow_at - start) / MS,
-        fastest / MS
-    );
-    assert!(
-        fast_at - start < fastest,
+    panic!(
         "without a budget: {} ms, less than {} ms",
-        (fast_at - start) / MS,
+        fast_took / MS,
         fastest / MS
     );
 }

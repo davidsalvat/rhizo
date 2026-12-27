@@ -202,6 +202,15 @@ Several agents work at once; these rules keep merges cheap.
   that was tested. The review is as deep as the risk: whole for memory,
   isolation, permissions and the kernel's entry, exit and switch paths; the
   tests and the interfaces for the rest.
+- **A test does not time the host.** A busy machine stops a VM for tens of
+  milliseconds. Assert what the kernel did (a count), or a lower bound: no
+  machine makes time shorter. Where only an upper bound shows it, run
+  several rounds and ask for one in time, if the fault would delay each.
+  Such a test runs beside busy loops before it is pushed
+  (`.agents/skills/kernel-test`).
+- **A failure is the code's until shown otherwise.** That it passed on a
+  re-run shows nothing: a race does too. Reproduce it, or have the kernel
+  count what happened, on the kind of machine that failed.
 - **A failure of another change's test holds nobody twice.** It gets an
   issue and an owner, and the job one re-run.
 - **Reviewed weekly, looking outside too.** The coordinator measures the
