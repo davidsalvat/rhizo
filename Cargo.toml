@@ -39,6 +39,12 @@ codegen-units = 1
 panic = "abort"
 debug = false
 
+# The host's property tests run thousands of cases each: unoptimized they were
+# most of `cargo xtask check` (design D5 of `spread-ci`). Overflow checks and
+# debug assertions stay on, as in `dev`.
+[profile.test]
+opt-level = 1
+
 # The ChaCha20 generator runs on every getrandom: optimized in test builds
 # too, which run under emulation (design D1 of add-crypto-random).
 [profile.dev.package.rhizo-core]
