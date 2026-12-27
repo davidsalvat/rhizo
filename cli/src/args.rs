@@ -28,7 +28,8 @@ Commands:
                              made durable in a volume outlives the VM
                              (protocol 16)
       --store-size <size>    A new store's size (default 16G, which takes
-                             room only as volumes fill)
+                             room only as volumes fill); one that is there is
+                             made longer, never shorter
       --pin                  Each vCPU on a host core of its own, for
                              exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
@@ -441,7 +442,8 @@ pub struct Up {
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
     pub accelerator: Option<String>,
-    /// The volumes' file (`--store`), and its size if it is made.
+    /// The volumes' file (`--store`), and the size to make it or to make it
+    /// longer to.
     pub store: Option<PathBuf>,
     pub store_size: Option<u64>,
 }

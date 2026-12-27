@@ -73,8 +73,9 @@ fn placed(parent: u32, mib: u64, cells: u32) -> Placement {
     }
 }
 
-/// Runs the program `volume` in `mode`, its arguments after a space, with the volume named at `/v` from
-/// its start, to write there or not; the cell and its watch.
+/// Runs the program `volume` in `mode`, its arguments after a space, with
+/// the volume named at `/v` from its start, to write there or not; the cell
+/// and its watch.
 fn run(vm: &mut Vm, mode: &str, volume: Option<(&str, bool)>) -> Result<(u32, u32)> {
     let id = vm.next_id;
     let grant = |(name, write): (&str, bool)| VolumeGrant {
@@ -698,6 +699,30 @@ pub(super) fn commands(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path) -> R
         return Err(format!("the volume grown is listed as {listed}"));
     }
     vm.says(&["volume", "rm", "full"], true, "removed volume full")?;
+
+    // A longer store: what did not fit does, what was there is as it was. It
+    // is longer than the host's disk, and only what may be taken of it is
+    // said.
+    let late = ["volume", "create", "late", "--size", "60M"];
+    vm.says(&late, false, "no room")?;
+    vm.says(&["down"], true, "")?;
+    let sized = |size| [&up[..], &["--store-size", size]].concat();
+    vm.says(&sized("32M"), false, "a store only grows")?;
+    let warns = "the volumes of the store may take";
+    if vm.says(&sized("6144G"), true, "is up")?.contains(warns) {
+        return Err("volumes of 4 MiB are said to fill the host's disk".into());
+    }
+    vm.says(&find, true, "found")?;
+    vm.says(&late, true, "made volume late")?;
+    let large = ["volume", "create", "large", "--size", "4096G"];
+    vm.says(&large, true, warns)?;
+    let grown = ["volume", "grow", "late", "--size", "61M"];
+    vm.says(&grown, true, warns)?;
+    vm.says(&["down"], true, "")?;
+    vm.says(&up, true, warns)?;
+    for name in ["large", "late"] {
+        vm.says(&["volume", "rm", name], true, "removed volume")?;
+    }
 
     // The identifier in `cell N started` and `as suspended cell N`.
     let cell = |said: &str| -> Result<String> {
