@@ -89,7 +89,7 @@ impl Host {
         // A snapshot of a cell this host still holds (a template's) makes a
         // copy of it: a sibling in its domain (design D13).
         if origin != 0 && self.tree.get().get(origin).is_some() {
-            if limited && !self.admits_copies(origin, 1) {
+            if limited && !self.admits_copies(origin, 1, 0) {
                 return false;
             }
             // Not `cell` itself in the closure: its address would escape,

@@ -659,7 +659,7 @@ impl Host {
             id,
             &parsed,
             user::MACHINE,
-            image_space(image, &parsed)?,
+            image_space(image, &parsed, &used)?,
             kernel_half,
             &mut DirectMap,
             &mut cell_frames(&used),

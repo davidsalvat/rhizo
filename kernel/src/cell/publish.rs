@@ -29,6 +29,8 @@ pub enum Refused {
     /// The cell it was made of may hold a secret (it reached the network
     /// card), and the host did not attest that it holds none (design D22).
     MayHoldSecret,
+    /// Forks of its cell share its pages, and memory cannot hold copies.
+    NoMemory,
 }
 
 /// A copy of `pt`'s user half that shares only the frames `public` names
@@ -70,6 +72,10 @@ impl Host {
         }
         if self.is_published(id) {
             return Ok(());
+        }
+        // Its pages go to other domains, which no family reaches into.
+        if self.aside_family(id).is_some() && !self.unshare(id) {
+            return Err(Refused::NoMemory);
         }
         let Some((_, fs, _)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) else {
             return Err(Refused::NoTemplate);
@@ -167,7 +173,10 @@ impl Host {
         let mut public = self.public_frames();
         if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             let old = PageTable::<Format>::from_root(cell.root);
-            if !shares_private(&old, true, &mut public) {
+            let family = (self.held_aside.iter_mut())
+                .find(|h| h.0 == id && h.1.is_family())
+                .map(|h| &mut h.1);
+            if family.is_none() && !shares_private(&old, true, &mut public) {
                 return true;
             }
             if !cells_may_take(mapped_bytes(&old)) {
@@ -178,7 +187,13 @@ impl Host {
                 return false;
             };
             cell.root = new.root();
-            destroy_shared(old);
+            match family {
+                None => destroy_shared(old),
+                Some(meter) => {
+                    leave_family(old, meter);
+                    meter.set_pages(all.used());
+                }
+            }
             return true;
         }
         let Some((mut live, wake)) = self.take_cell(id) else {
@@ -254,13 +269,26 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
     #[cfg(feature = "ktest")]
     held_by(crate::arch::cpu::index(), live.tag, live.cell.id);
-    sharing(live.shares, || {
-        space::destroy(old, &mut DirectMap, &mut KernelFrames)
-    });
+    match live.frames.is_family() {
+        true => leave_family(old, &mut live.frames),
+        false => sharing(live.shares, || {
+            space::destroy(old, &mut DirectMap, &mut KernelFrames)
+        }),
+    }
     live.frames.set_pages(used.used());
     back(live);
     live.shares = false;
     true
+}
+
+/// Gives back `old`, the tables of a cell that has private copies now, by its
+/// `meter`, which then is of no family (design D6 of
+/// `count-inherited-memory`).
+fn leave_family(old: PageTable<Format>, meter: &mut Meter) {
+    sharing(true, || {
+        space::destroy(old, &mut DirectMap, &mut cell_frames(meter))
+    });
+    meter.leave_family();
 }
 
 /// Whether another cell may reach a page of `pt` that `public` does not

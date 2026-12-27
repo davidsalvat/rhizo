@@ -108,7 +108,7 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
     }
     drop(host);
     withdraw_pages(&pages);
-    PAGES.with(|pages| pages.trim(&mut ImageFrames));
+    PAGES.with(|pages| pages.trim(&mut ImageFrames::default()));
     Some((robust(&mut run), robust(&mut warm)))
 }
 

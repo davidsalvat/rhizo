@@ -952,9 +952,9 @@ fn tables_count_once_after_a_resume() {
     assert!(last[5].abs_diff(first) <= 2, "{first}, then {last:?}");
 }
 
-/// Spec `cell-hierarchy`, "The other holder ends": pages a cell shares with
-/// a copy of it are not counted at its resume; once the copy is gone, those
-/// that come back are, even past its limit.
+/// Spec `cell-hierarchy`, "The other holder ends": pages a cell with a limit
+/// shares with a copy of it count from its resume on; they come back once
+/// the copy is gone, and the count stays.
 fn pages_no_longer_shared_count_as_they_come_back() {
     let mut host = Host::new();
     let hog = spawn(&mut host, "hog", &[b"again", b"touch"]);
@@ -968,6 +968,11 @@ fn pages_no_longer_shared_count_as_they_come_back() {
     let hog = host
         .resume(snapshot, Resume::Lazy, true, false)
         .unwrap_or_else(|_| panic!("not resumed"));
+    let back = host.counted_frames(hog).expect("live");
+    assert!(back >= full, "{full} before, {back} resumed");
+    // No room for a file of the host's until it has a higher limit.
+    assert!(!host.write_file(hog, b"/go", b""));
+    assert!(host.set_quota(hog, quota(9)));
     let mut goes_on = |file: &[u8], lines| {
         assert!(host.write_file(hog, file, b""));
         host.run(|h| {
@@ -982,10 +987,11 @@ fn pages_no_longer_shared_count_as_they_come_back() {
         host.counted_frames(hog).expect("live")
     };
     let filled = goes_on(b"/go", 1);
-    assert!(filled <= 8 * MIB / FRAME_SIZE, "{filled}");
+    let most = 9 * MIB / FRAME_SIZE;
+    assert!((back..=most).contains(&filled), "{filled}");
     let touched = goes_on(b"/touch", 3);
     assert!(
-        touched >= filled + 4 * MIB / FRAME_SIZE,
+        (filled - 2..=most).contains(&touched),
         "{full} {filled} {touched}"
     );
     let output = host.output(hog).expect("live");
@@ -1179,9 +1185,19 @@ fn copies_of_a_root_without_room_leave_nothing() {
     assert!(host.drop_template(cell));
 }
 
+/// The frames that the families of forks of `cells` count more than once,
+/// set aside for the copies they may make.
+pub(super) fn counted_twice(host: &mut Host, cells: impl Iterator<Item = u32>) -> u64 {
+    let mut pots: Vec<_> = cells.filter_map(|c| host.pot(c)).collect();
+    pots.sort_unstable();
+    pots.dedup();
+    let twice: i64 = pots.iter().map(|p| p.1).sum();
+    u64::try_from(twice).expect("none owed")
+}
+
 /// Checks that what is set aside for limits is, to the frame, those of the
-/// roots less what their cells use. `away`: a suspended cell and what it
-/// used.
+/// roots less what their cells use, and what their families of forks count
+/// more than once. `away`: a suspended cell and what it used.
 fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) {
     let cells: Vec<(u32, bool, u64)> = (host.tree().iter())
         .filter(|n| n.limits().memory != u64::MAX)
@@ -1194,7 +1210,9 @@ fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) 
         _ => host.charged_frames(c.0).unwrap_or(0),
     };
     let used: u64 = cells.iter().map(used).sum();
-    assert_eq!(memory::RESERVE.promised(), limits - used, "{step}");
+    let twice = counted_twice(host, cells.iter().map(|c| c.0));
+    let aside = limits - used + twice;
+    assert_eq!(memory::RESERVE.promised(), aside, "{step}");
 }
 
 /// Spec `cell-hierarchy`, "What is set aside": whatever is done to the cells
@@ -1247,6 +1265,10 @@ fn what_is_set_aside_is_what_a_family_leaves() {
     aside_is_what_is_left(&mut host, None, "resumed");
     let copy = host.fork(grand, 1).expect("a copy")[0];
     aside_is_what_is_left(&mut host, None, "copied");
+    // All it maps but its root table counts in both.
+    let (_, twice) = host.pot(grand).expect("a family");
+    let counts = host.charged_frames(grand).expect("live");
+    assert_eq!(twice as u64 + 1, counts);
     assert!(host.kill(copy));
     aside_is_what_is_left(&mut host, None, "the copy ended");
     assert!(host.kill(kid));

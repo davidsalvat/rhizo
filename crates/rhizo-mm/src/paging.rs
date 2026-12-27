@@ -640,6 +640,21 @@ impl<F: EntryFormat> PageTable<F> {
         Ok(Self::from_root(root))
     }
 
+    /// Creates a hierarchy with an empty lower half and the upper half of
+    /// `kernel` ([`share_upper_half`](Self::share_upper_half)), using a frame
+    /// from `alloc_frame`: [`new`](Self::new) would write the upper half
+    /// twice (256 instructions).
+    pub fn with_upper_half(
+        mem: &mut impl PhysicalMemory,
+        alloc_frame: &mut impl FnMut() -> Option<u64>,
+        kernel: &PageTable<F>,
+    ) -> Result<Self, MapError> {
+        let pt = Self::from_root(alloc_frame().ok_or(MapError::OutOfFrames)?);
+        mem.zero(pt.root, ENTRIES / 2 * 8);
+        pt.share_upper_half(mem, kernel);
+        Ok(pt)
+    }
+
     /// Wraps an existing hierarchy rooted at `root`.
     pub const fn from_root(root: u64) -> Self {
         Self {
@@ -1385,6 +1400,26 @@ mod tests {
                     }
                     // root + PDPT + PD + PT, regardless of how many pages share them.
                     assert_eq!(count, 4);
+                }
+
+                #[test]
+                fn a_root_made_with_an_upper_half_keeps_nothing_of_its_frame() {
+                    let mut mem = FakePhysicalMemory::new();
+                    let mut alloc = frames();
+                    let kernel = PT::new(&mut mem, &mut alloc).unwrap();
+                    for i in 256..512 {
+                        mem.write_u64(kernel.root() + i * 8, i << 12);
+                    }
+                    let used = alloc().unwrap();
+                    for i in 0..512 {
+                        mem.write_u64(used + i * 8, u64::MAX);
+                    }
+                    let cell = PT::with_upper_half(&mut mem, &mut || Some(used), &kernel).unwrap();
+                    assert_eq!(cell.root(), used);
+                    for i in 0..512 {
+                        let expected = if i < 256 { 0 } else { i << 12 };
+                        assert_eq!(mem.read_u64(used + i * 8), expected, "root entry {i}");
+                    }
                 }
 
                 #[test]

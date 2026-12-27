@@ -43,6 +43,12 @@
 //! the file `/go`, writes the first SOME of them again, prints `wrote SOME`
 //! and `exhausted`, and keeps them (copies of it write what they share).
 //!
+//! With `inherits ALL ROUNDS`, it takes ALL MiB, prints `filled` and, once it
+//! has the file `/0`, unmaps them and prints `dropped`; it does so ROUNDS
+//! times, the files' names counting up. Once it has `/end`, whatever it
+//! waits for, it takes memory until refused, prints `took N`, in MiB, and
+//! `exhausted`, and keeps it.
+//!
 //! With `trades WHAT ALL`, it takes ALL MiB and prints `filled`; once it has
 //! the file `/go`, takes memory until refused, gives back as much of the ALL
 //! and starts again, until it is given none or has none to give back; prints
@@ -127,15 +133,19 @@ fn fill(fd: usize) -> isize {
 
 /// Waits until the host gives the cell the file `path`.
 fn wait_for(path: &CStr) {
-    let path = path.as_ptr() as usize;
-    loop {
-        let fd = syscall(nr::OPENAT, [AT_FDCWD, path, 0, 0, 0, 0]);
-        if fd >= 0 {
-            syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
-            return;
-        }
+    while !has(path) {
         sleep_ns(1_000_000);
     }
+}
+
+/// Whether the host gave the cell the file `path`.
+fn has(path: &CStr) -> bool {
+    let path = path.as_ptr() as usize;
+    let fd = syscall(nr::OPENAT, [AT_FDCWD, path, 0, 0, 0, 0]);
+    if fd >= 0 {
+        syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+    }
+    fd >= 0
 }
 
 /// Pipes filled with 64 KiB each until `pipe2` refuses; returns them.
@@ -546,6 +556,28 @@ fn main() -> i32 {
         wait_for(c"/go");
         touch(p as usize, mib(3));
         return hold(b"wrote", mib(3) >> 20);
+    }
+    if arg(1) == Some(b"inherits") {
+        let all = arg(2).map_or(0, number) << 20;
+        for round in 0..arg(3).map_or(0, number) as u8 {
+            let p = syscall(nr::MMAP, [0, all, 3, 0x22, usize::MAX, 0]);
+            check(p > 0, "mmap");
+            touch(p as usize, all);
+            print(b"filled\n");
+            let path = [b'/', b'0' + round, 0];
+            let next = CStr::from_bytes_until_nul(&path).unwrap_or(c"/0");
+            while !has(next) {
+                if has(c"/end") {
+                    return hold(b"took", take(usize::MAX));
+                }
+                sleep_ns(1_000_000);
+            }
+            let r = syscall(nr::MUNMAP, [p as usize, all, 0, 0, 0, 0]);
+            check(r == 0, "munmap");
+            print(b"dropped\n");
+        }
+        wait_for(c"/end");
+        return hold(b"took", take(usize::MAX));
     }
     if arg(1) == Some(b"trades") {
         let took = trades(arg(2).unwrap_or(b""), arg(3).map_or(0, number));
