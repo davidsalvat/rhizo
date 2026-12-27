@@ -1372,6 +1372,116 @@ fn a_commit_whose_flush_failed_is_dropped() {
     assert!(dump.contains_key("/v/d"));
 }
 
+/// The host tells one flush only that blocks were lost: here one that
+/// another volume, or whoever writes the table, sent at any point of a
+/// commit, the first after an attach or a later one. The volume's own flush
+/// then succeeds, and the power goes, or the volume is attached again and
+/// goes on. What it acknowledged is there.
+#[test]
+fn a_flush_that_fails_for_another_loses_nothing_acknowledged() {
+    let data = pattern(3, 9000);
+    let mut failed = [0, 0];
+    for (first, seed) in (0..32).map(|i| (i % 2 == 0, i / 2)) {
+        for point in 0.. {
+            let (disk, entry) = made(SMALL);
+            let mut m = Machine::started(disk, &entry);
+            let fd = m.open("/v/f", CREATE).unwrap();
+            m.write(fd, 0, b"kept").unwrap();
+            m.sync();
+            if first {
+                m = Machine::new(m.disk, &entry);
+            }
+            let fd = m.open("/v/f", CREATE).unwrap();
+            m.write(fd, 0, &data).unwrap();
+            let commit = m.volume.sync().unwrap();
+            for i in 0..point {
+                m.answer(i);
+            }
+            let over = m.volume.durable() == Ok(commit);
+            m.disk.fail(coin(seed));
+            let fails = m.volume.flush_failed();
+            assert!(!over || !fails, "nothing of it was in doubt");
+            while m.volume.durable().is_ok_and(|d| d < commit) {
+                assert!(m.answer(1), "a commit that never ends");
+            }
+            assert_eq!(m.volume.durable().is_err(), fails);
+            for r in std::mem::take(&mut m.flying) {
+                m.volume.done(r.tag, true, |_, _| ()).unwrap();
+            }
+            failed[usize::from(fails)] += 1;
+
+            let mut cut = m.disk.clone();
+            cut.cut(coin(seed));
+            let found = Machine::new(cut, &entry).dump()["/v/f"].clone().unwrap();
+            let there = found == data;
+            assert!(there || fails && found == b"kept", "point {point}");
+            if fails {
+                m = Machine::again(m.disk, &entry, m.volume.last());
+                let fd = m.open("/v/f", CREATE).unwrap();
+                m.write(fd, 0, &data).unwrap();
+                m.sync();
+                m.disk.cut(|| false);
+                let found = Machine::new(m.disk, &entry).dump();
+                assert_eq!(found["/v/f"].as_ref(), Some(&data));
+            }
+            if over {
+                break;
+            }
+        }
+    }
+    assert!(failed[0] >= 32 && failed[1] > 32, "{failed:?}");
+}
+
+/// What a cell wrote that no request carries yet is not in doubt.
+#[test]
+fn a_volume_that_sent_nothing_goes_on_after_a_failed_flush() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::started(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"kept").unwrap();
+    m.disk.fail(|| false);
+    assert!(!m.volume.flush_failed());
+    m.sync();
+    m.disk.cut(|| false);
+    let dump = Machine::new(m.disk, &entry).dump();
+    assert_eq!(dump["/v/f"].as_deref(), Some(&b"kept"[..]));
+}
+
+/// The same for the table: a volume's flush takes its error at any point.
+#[test]
+fn a_table_is_not_durable_after_a_flush_that_failed_for_a_volume() {
+    let (disk, _) = made(SMALL);
+    let one = disk.table().unwrap().unwrap();
+    let (two, ops) = one.create(b"new", [2; 16], SMALL, BLOCKS, CRC).unwrap();
+    for (point, seed) in (0..=ops.len()).flat_map(|p| (0..64).map(move |s| (p, s))) {
+        let mut d = disk.clone();
+        let mut steps = Steps::new(ops.clone());
+        let mut sent = 0;
+        let end = loop {
+            if sent == point {
+                d.fail(coin(seed));
+                steps.flush_failed();
+            }
+            match steps.next() {
+                Ok(Some(op)) => d.run(&[op], usize::MAX),
+                end => break end.map(|_| ()),
+            }
+            sent += 1;
+        };
+        d.cut(coin(seed));
+        let table = d.table().unwrap().unwrap();
+        assert!(
+            table == two || end.is_err() && table == one,
+            "point {point}"
+        );
+        for v in &table.volumes {
+            assert!(Machine::new(d.clone(), v).dump().is_empty());
+        }
+        // Before the first request, nothing of it was in doubt.
+        assert_eq!(end.is_ok(), point == 0, "point {point}");
+    }
+}
+
 #[test]
 fn a_new_kernel_makes_the_last_commit_durable_before_the_next() {
     let (disk, entry) = made(SMALL);

@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
-use rhizo_fs::store::{Op, Turns};
+use rhizo_fs::store::{Op, Steps, Turns};
 use rhizo_fs::{Fs, Lock, Parked, Tables, Volume};
 use rhizo_snapshot::{HandleKind, Handles};
 use rhizo_virtio::blk::{self, BLOCK, Done};
@@ -218,7 +218,7 @@ enum Work {
     /// Writing `ops`, after which `table` is the store's, and then what
     /// `then` asks for.
     Write {
-        ops: alloc::vec::IntoIter<Op>,
+        ops: Steps,
         table: Table,
         then: Option<Goal>,
     },
@@ -283,8 +283,27 @@ static STORE: Global<Store> = Global::new(Store {
 /// ended, a volume's request was answered, or a volume was detached.
 static NEWS: AtomicBool = AtomicBool::new(false);
 
+/// If `done` is a flush that failed: fails the volumes, and the write of the
+/// store's table under way, of which something is not durable yet. The host
+/// may have told this flush, and no other, that their blocks were lost
+/// (change `fail-with-the-disk`).
+fn look_at_flush(done: &Done<'_, DirectMap>) {
+    if done.ok || !done.flush {
+        return;
+    }
+    STORE.with(|s| {
+        for a in &mut s.attached {
+            a.answered |= a.volume.flush_failed();
+        }
+        if let Some(Work::Write { ops, .. }) = &mut s.work {
+            ops.flush_failed();
+        }
+    });
+}
+
 /// Takes the disk's answer to the host's request.
 fn answered(done: &Done<'_, DirectMap>, _: u64) {
+    look_at_flush(done); // of a request that was abandoned too
     STORE.with(|s| {
         let blocks = s.sent.take().unwrap_or(0);
         if s.work.is_none() {
@@ -320,7 +339,7 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
                 .create(&name, id(), shape, disk, crc)
                 .map_err(VolumeError::Table)?;
             ops.extend(more);
-            let (ops, then) = (ops.into_iter(), None);
+            let (ops, then) = (Steps::new(ops), None);
             Ok(Some(Work::Write { ops, table, then }))
         }
         #[cfg(feature = "control")]
@@ -331,7 +350,7 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Option<Work>, Vo
                 .ok_or(not_found)?
                 .remove(&name, crc)
                 .map_err(VolumeError::Table)?;
-            let (ops, then) = (ops.into_iter(), None);
+            let (ops, then) = (Steps::new(ops), None);
             Ok(Some(Work::Write { ops, table, then }))
         }
         #[cfg(feature = "control")]
@@ -372,7 +391,7 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
                 Table::open(table, disk, crate::arch::mem::crc32c).map_err(VolumeError::Refused)?;
             match table {
                 Some((table, ops)) => {
-                    let (ops, then) = (ops.into_iter(), Some(goal));
+                    let (ops, then) = (Steps::new(ops), Some(goal));
                     Work::Write { ops, table, then }
                 }
                 None => match plan(goal, None, disk)? {
@@ -394,7 +413,7 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
             // Until all of it is written, the disk may hold either table:
             // the store is read again if this fails.
             STORE.with(|s| s.table = None);
-            if let Some(op) = ops.next() {
+            if let Some(op) = ops.next().map_err(|_| VolumeError::Disk)? {
                 return Ok(Some((Work::Write { ops, table, then }, op)));
             }
             let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
@@ -548,6 +567,7 @@ fn change<R>(number: u32, f: impl FnOnce(&mut Attached) -> R) -> Option<R> {
 /// Takes the disk's answer to request `at` of a volume: the volume's number
 /// and its tag.
 fn volume_answered(done: &Done<'_, DirectMap>, at: u64) {
+    look_at_flush(done);
     let (number, tag) = ((at >> 32) as u32, at as u32);
     let Some(volume) = change(number, |a| a.volume.clone()) else {
         return; // never: it stays until this answer

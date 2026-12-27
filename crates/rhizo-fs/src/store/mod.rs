@@ -18,8 +18,10 @@ pub mod attach;
 pub(crate) mod cache;
 pub(crate) mod commit;
 pub mod format;
+mod steps;
 mod turns;
 
+pub use steps::Steps;
 pub use turns::Turns;
 
 use crate::{BLOCK, Shared};
