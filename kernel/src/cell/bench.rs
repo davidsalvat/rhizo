@@ -402,6 +402,11 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
     );
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-proc exec_ns={}",
+        execs()
+    );
     // By the cell's own clock, so in timed runs only.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
         let _ = writeln!(

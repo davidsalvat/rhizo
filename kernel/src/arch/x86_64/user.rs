@@ -17,6 +17,14 @@ const PLATFORM_INFO: u32 = 0xce;
 const MISC_FEATURES_ENABLES: u32 = 0x140;
 /// The general-protection exception, which `CPUID` raises under faulting.
 const GENERAL_PROTECTION: u8 = 13;
+const DEBUG: u8 = 1;
+
+/// Bus locks of cells trapped ([`UserFault::emulate`]).
+#[cfg(feature = "ktest")]
+pub static BUS_LOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the last `#DB` of a cell on each CPU was of a bus lock.
+static LOCKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// `Registers::gpr` indices.
 const RAX: usize = 0;
 const RBX: usize = 1;
@@ -96,7 +104,14 @@ impl UserFault {
             .flatten()
     }
 
-    /// Whether the kernel answered the fault by emulating the instruction:
+    /// Whether the thread may have to rest after this fault: after a bus
+    /// lock, stepped or not (design D3 of `trap-bus-locks`). To call on the
+    /// CPU that took it, after [`emulate`](Self::emulate).
+    pub fn rests(&self) -> bool {
+        self.0.vector == DEBUG && LOCKED[super::cpu::index()].load(Ordering::Relaxed)
+    }
+
+    /// Whether the kernel answered the fault. By emulating the instruction:
     /// a `CPUID` (`0F A2`) of a cell whose profile hides features, which
     /// runs with CPUID faulting and so raises `#GP(0)` (design D3 of
     /// `add-cpu-profile`). The kernel runs `CPUID` for the cell's leaf and
@@ -104,6 +119,9 @@ impl UserFault {
     /// the instruction. `seen` gives what the profile shows, asked only for
     /// such a fault; `insn` reads the instruction at an address of the
     /// cell.
+    ///
+    /// Or a bus lock, whose instruction is done (change `trap-bus-locks`),
+    /// unless the cell stepped it: that is its own signal too.
     pub fn emulate(
         &self,
         regs: &mut Registers,
@@ -115,7 +133,14 @@ impl UserFault {
             || info.error_code != 0
             || insn(info.rip).is_none_or(|w| w as u16 != 0xa20f)
         {
-            return false;
+            if info.vector != DEBUG {
+                return false;
+            }
+            let (lock, step) = super::cpu::bus_lock_and_step();
+            LOCKED[super::cpu::index()].store(lock, Ordering::Relaxed);
+            #[cfg(feature = "ktest")]
+            BUS_LOCKS.fetch_add(lock.into(), Ordering::Relaxed);
+            return lock && !step;
         }
         let (leaf, sub) = (regs.gpr[RAX] as u32, regs.gpr[RCX] as u32);
         let r = core::arch::x86_64::__cpuid_count(leaf, sub);

@@ -97,7 +97,7 @@ impl Server {
     pub(super) fn grant(
         &mut self,
         to: u32,
-        object: Grantable,
+        object: &Grantable,
         rights: u16,
         label: &[u8],
     ) -> Outcome {
@@ -111,7 +111,7 @@ impl Server {
         let r = Rights::from_bits(rights);
         let made: Vec<u32> = match object {
             Grantable::Cell(id) => {
-                let target = self.node_of(id)?;
+                let target = self.node_of(*id)?;
                 let g = self
                     .host
                     .grant(cap::Actor::Host, holder, target, r, label)
@@ -119,7 +119,7 @@ impl Server {
                 Vec::from([g])
             }
             Grantable::Channel(id) => {
-                let other = self.live(id)?;
+                let other = self.live(*id)?;
                 Vec::from(
                     self.host
                         .grant_channel(holder, other, r, label)
@@ -127,10 +127,14 @@ impl Server {
                 )
             }
             Grantable::Accel { accel, budget } => {
-                let Some(i) = self.accels.iter().position(|d| d.id == accel) else {
+                let Some(i) = self.accels.iter().position(|d| d.id == *accel) else {
                     return Err((Error::Invalid, format!("no accelerator {accel}")));
                 };
-                Vec::from([self.give_accel(holder, i, rights, &budget, label)?])
+                Vec::from([self.give_accel(holder, i, rights, budget, label)?])
+            }
+            // Task 4.2 of `add-volumes` serves it.
+            Grantable::Volume { .. } => {
+                return Err((Error::UnknownKind, String::from("volumes")));
             }
         };
         let rows = self.rows(None, |g, _| made.contains(&g))?.0.rows;
@@ -138,6 +142,7 @@ impl Server {
             let what = match row.object {
                 Held::Cell(c) => format!("a handle on cell {c}"),
                 Held::Endpoint(e) => format!("end {} of channel {}", e & 1, e >> 1),
+                Held::Volume(v) => format!("volume {v}"),
                 Held::Accel(a) => match object {
                     Grantable::Accel { budget: b, .. } => format!(
                         "accelerator {a}, mem {}, kv_host {}, time {} ms/s, sessions {}",

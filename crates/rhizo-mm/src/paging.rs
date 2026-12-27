@@ -163,6 +163,13 @@ pub trait EntryFormat {
     /// Whether a leaf entry carries the kept mark ([`PageFlags::KEPT`]).
     /// Not in [`flags`](Self::flags): only capture looks for it.
     fn is_kept(entry: u64) -> bool;
+    /// The bit of a leaf entry that says its page is of a private mapping of
+    /// a file, written since or not (change `add-bun-workload`, design D7):
+    /// anonymous memory has none. The hardware ignores it. Neither
+    /// [`leaf`](Self::leaf) nor [`flags`](Self::flags) knows it, so that no
+    /// other page pays for it: whoever builds an entry again from its flags
+    /// takes it from the old one.
+    const FILE: u64;
 }
 
 /// The software marks of a leaf: write-or-execute, clean and kept.
@@ -220,10 +227,30 @@ mod x86 {
     /// `smaller-diffs`). Bits 52 to 58 of a table entry above a last-level
     /// table count copies (`cow-small-pages`), never of a leaf.
     pub const KEPT: u64 = 1 << 52;
+    /// Ignored by the hardware in a leaf (Intel SDM volume 3A, 4.5: bits 58
+    /// to 52): the page is of a file.
+    pub const FILE: u64 = 1 << 53;
     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    const _: () = assert!(
+        FILE & (PRESENT
+            | WRITABLE
+            | USER
+            | WRITE_THROUGH
+            | CACHE_DISABLE
+            | HUGE
+            | NO_EXECUTE
+            | COW
+            | WX
+            | CLEAN
+            | KEPT
+            | ADDR)
+            == 0
+    );
 }
 
 impl EntryFormat for X86_64 {
+    const FILE: u64 = x86::FILE;
+
     fn table(frame: u64) -> u64 {
         // Permissions are decided at the leaf.
         frame | x86::PRESENT | x86::WRITABLE | x86::USER
@@ -370,12 +397,37 @@ mod a64 {
     /// Reserved for software in leaf descriptors: the kept mark (change
     /// `smaller-diffs`).
     pub const KEPT: u64 = 1 << 58;
+    /// The page is of a file. Reserved for software in a stage 1 block or
+    /// page descriptor of the Non-secure state and of the Realm EL1&0
+    /// regime, ignored in the Secure state (Arm ARM, DDI 0487 M.a.a,
+    /// D8.3.1.2, bit 63).
+    pub const FILE: u64 = 1 << 63;
     /// Table descriptors: `APTable[1]`, no writes at the levels below.
     pub const AP_TABLE_READ_ONLY: u64 = 1 << 62;
     pub const ADDR: u64 = 0x0000_ffff_ffff_f000;
+    const _: () = assert!(
+        FILE & (VALID
+            | TABLE_OR_PAGE
+            | ATTR_MASK
+            | AP_EL0
+            | AP_READ_ONLY
+            | INNER_SHAREABLE
+            | ACCESS_FLAG
+            | NOT_GLOBAL
+            | PXN
+            | UXN
+            | COW
+            | WX
+            | CLEAN
+            | KEPT
+            | ADDR)
+            == 0
+    );
 }
 
 impl EntryFormat for Aarch64 {
+    const FILE: u64 = a64::FILE;
+
     fn table(frame: u64) -> u64 {
         frame | a64::VALID | a64::TABLE_OR_PAGE
     }
@@ -617,6 +669,37 @@ impl<F: EntryFormat> PageTable<F> {
         size: PageSize,
         flags: PageFlags,
     ) -> Result<(), MapError> {
+        self.map_marked(mem, alloc_frame, virt, phys, size, flags, 0)
+    }
+
+    /// [`map`](Self::map) for a page of a private mapping of a file
+    /// ([`EntryFormat::FILE`]).
+    pub fn map_file(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        alloc_frame: &mut impl FnMut() -> Option<u64>,
+        virt: u64,
+        phys: u64,
+        size: PageSize,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        self.map_marked(mem, alloc_frame, virt, phys, size, flags, F::FILE)
+    }
+
+    /// [`map`](Self::map) with the bits `mark` in the entry. Inlined, so
+    /// that a page without any pays nothing for them.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn map_marked(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        alloc_frame: &mut impl FnMut() -> Option<u64>,
+        virt: u64,
+        phys: u64,
+        size: PageSize,
+        flags: PageFlags,
+        mark: u64,
+    ) -> Result<(), MapError> {
         if !is_canonical(virt) {
             return Err(MapError::NonCanonical(virt));
         }
@@ -652,8 +735,15 @@ impl<F: EntryFormat> PageTable<F> {
         if flags.contains(PageFlags::COPY_ON_WRITE) && flags.is_writable() {
             leaf = F::with_cow(F::with_leaf_writable(leaf, false), true);
         }
-        mem.write_u64(slot, leaf);
+        mem.write_u64(slot, leaf | mark);
         Ok(())
+    }
+
+    /// Whether the page `virt` lies in is of a private mapping of a file
+    /// ([`EntryFormat::FILE`]).
+    pub fn is_file(&self, mem: &impl PhysicalMemory, virt: u64) -> bool {
+        self.leaf_slot(mem, virt)
+            .is_some_and(|(_, entry, _)| entry & F::FILE != 0)
     }
 
     /// Returns the physical address and flags `virt` maps to, if any.
@@ -735,7 +825,7 @@ impl<F: EntryFormat> PageTable<F> {
         if cow && plain.is_writable() {
             new = F::with_cow(F::with_leaf_writable(new, false), true);
         }
-        mem.write_u64(slot, new);
+        mem.write_u64(slot, new | entry & F::FILE);
         tlb.flush_page(virt & !(size.bytes() - 1));
         Ok(size)
     }

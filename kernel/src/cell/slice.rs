@@ -2,6 +2,7 @@
 //! the slice, their system calls, and the CPU quota.
 
 use super::*;
+use rhizo_cell::rests::Rests;
 
 /// Runs the system call of `live`'s current thread, whose FP/SIMD state is
 /// in this CPU's registers when `fp_in_cpu`, through the TLB of `gang` when
@@ -96,6 +97,40 @@ fn go_on(live: &mut Live) -> Outcome {
     outcome
 }
 
+/// Lets the program `live` loaded take the place of its own
+/// ([`Outcome::Replace`], design D4 of `add-cell-processes`), and gives the
+/// old address space back. The cell has one thread and this CPU alone: no
+/// other enters its tables before they are gone. Returns what the thread
+/// does next: the call may still fail, with the old program as it was.
+#[cold]
+#[inline(never)]
+fn replace(live: &mut Live) -> Outcome {
+    assert_eq!(live.cell.threads.len(), 1, "threads of the old program");
+    // The registers may hold the old program's FP/SIMD state: from here on
+    // they are nobody's, and it is in memory if the call fails.
+    sync_fp(live, true);
+    let old = live.cell.root;
+    live.abi.let_replace();
+    let outcome = go_on(live); // no CPU's TLB is clean after it
+    if live.cell.root == old {
+        return outcome;
+    }
+    user::release_user(old, live.tag);
+    // What was to come on demand was the old program's.
+    if let Some(lazy) = live.demand.lazy.as_mut() {
+        lazy.unmapped(&live.frames, 0, rhizo_cell::USER_END);
+    }
+    live.demand = OnDemand::default();
+    sharing(live.shares, || {
+        space::destroy(
+            PageTable::<Format>::from_root(old),
+            &mut DirectMap,
+            &mut cell_frames(&live.frames),
+        )
+    });
+    outcome
+}
+
 /// Whether calls of `live`'s threads woke threads of their own cell waiting
 /// on descriptors (two threads talking over loopback, design D5 of
 /// `add-cell-hierarchy`): then they are woken here, to run in this slice,
@@ -129,6 +164,23 @@ impl Live {
             self.expire_timers();
         }
     }
+}
+
+/// How often the cells of a domain may lock the bus (design D3 of
+/// `trap-bus-locks`).
+const LOCK_NS: u64 = 1_000_000;
+
+static RESTS: Global<Rests> = Global::new(Rests::new());
+
+/// Whether thread `tid` of `cell`, which has just locked the bus, rests.
+#[cold]
+#[inline(never)]
+pub(super) fn rests(cell: &mut Cell, tid: u32, now: u64) -> bool {
+    let until = RESTS.with(|r| r.next(cell.domain, cell.id, now, LOCK_NS));
+    if let Some(until) = until {
+        cell.threads.rest(tid, until);
+    }
+    until.is_some()
 }
 
 /// Runs `live`'s threads on `cpu` until the cell ends, yields, has no
@@ -172,7 +224,7 @@ pub(super) fn run_slice(
     }
     live.cpus |= 1 << cpu;
     live.cell.ran = true;
-    let pt = PageTable::<Format>::from_root(live.cell.root);
+    let mut pt = PageTable::<Format>::from_root(live.cell.root);
     // Ticks seen in this slice: the first may have been pending since
     // before the cell was picked, so a cell is preempted at the second,
     // and always makes progress (design D4).
@@ -189,7 +241,11 @@ pub(super) fn run_slice(
         // Its thread is the current one, and runs none of its code before
         // the end of its call (design D4 of `bound-long-calls`).
         if live.cell.threads.open != 0 {
-            let outcome = go_on(&mut live);
+            let mut outcome = go_on(&mut live);
+            if let Outcome::Replace = outcome {
+                outcome = replace(&mut live);
+                pt = PageTable::from_root(live.cell.root);
+            }
             key = fp_key(live.cell.id, live.cell.threads.current().tid);
             match outcome {
                 Outcome::Yield => break 'thread Back::Requeue,
@@ -248,6 +304,12 @@ pub(super) fn run_slice(
                         Outcome::Resume => continue,
                         Outcome::Signal => continue 'thread,
                         Outcome::Yield => break 'thread Back::Requeue,
+                        Outcome::Replace => {
+                            replace(&mut live);
+                            pt = PageTable::from_root(live.cell.root);
+                            fp_mine = false;
+                            continue 'thread;
+                        }
                         Outcome::Block => {
                             // Its FP/SIMD state goes to memory (the
                             // registers stay its until another thread
@@ -350,6 +412,12 @@ pub(super) fn run_slice(
                         )
                     } =>
                 {
+                    if fault.rests() {
+                        let tid = live.cell.threads.current().tid;
+                        if rests(&mut live.cell, tid, now_ns()) {
+                            break 'thread Back::File;
+                        }
+                    }
                     continue;
                 }
                 Trap::Fault(fault) => {
@@ -357,6 +425,12 @@ pub(super) fn run_slice(
                         continue;
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
+                        // Its handler runs after the rest.
+                        let tid = live.cell.threads.current().tid;
+                        if fault.rests() && rests(&mut live.cell, tid, now_ns()) {
+                            fp_mine = false;
+                            break 'thread Back::File;
+                        }
                         continue 'thread;
                     }
                     if last_try(&mut live, &pt, None, &fault) {

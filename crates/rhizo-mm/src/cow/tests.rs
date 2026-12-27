@@ -190,6 +190,21 @@ impl<F: EntryFormat> World<F> {
     }
 
     fn map(&mut self, pt: &PageTable<F>, virt: u64, size: PageSize, flags: PageFlags) {
+        self.map_of(false, pt, virt, size, flags);
+    }
+
+    fn map_file(&mut self, pt: &PageTable<F>, virt: u64, size: PageSize, flags: PageFlags) {
+        self.map_of(true, pt, virt, size, flags);
+    }
+
+    fn map_of(
+        &mut self,
+        file: bool,
+        pt: &PageTable<F>,
+        virt: u64,
+        size: PageSize,
+        flags: PageFlags,
+    ) {
         pt.unshare_path(
             &mut self.mem,
             &mut self.frames,
@@ -204,14 +219,11 @@ impl<F: EntryFormat> World<F> {
         .unwrap();
         self.mem.write_u64(page, 0);
         let frames = &mut self.frames;
-        pt.map(
-            &mut self.mem,
-            &mut || frames.alloc(),
-            virt,
-            page,
-            size,
-            flags,
-        )
+        let (mem, alloc) = (&mut self.mem, &mut || frames.alloc());
+        match file {
+            true => pt.map_file(mem, alloc, virt, page, size, flags),
+            false => pt.map(mem, alloc, virt, page, size, flags),
+        }
         .unwrap();
     }
 
@@ -1110,6 +1122,145 @@ impl Tlb for WrittenThrough {
     }
 }
 
+/// The TLB of [`split_page_keeps_every_part`]: at each flush the entry at
+/// `slot` is invalid (break-before-make).
+struct Broken<F> {
+    mem: SharedMemory,
+    slot: u64,
+    flushed: Vec<u64>,
+    _f: core::marker::PhantomData<F>,
+}
+
+impl<F: EntryFormat> Tlb for Broken<F> {
+    fn flush_page(&mut self, virt: u64) {
+        assert!(!F::is_valid(self.mem.read_u64(self.slot)), "still mapped");
+        self.flushed.push(virt);
+    }
+}
+
+/// `split_page` (change `add-bun-workload`, design D6): each of the 512
+/// parts has the frame, the permissions and the marks of the whole page,
+/// which goes break-before-make with one flush; without a frame for the
+/// table, or frames that cannot count its parts, nothing changes.
+fn split_page_keeps_every_part<F: EntryFormat>() {
+    let running = PageFlags::USER | PageFlags::WRITE_OR_EXEC;
+    for flags in [
+        RW,
+        RO,
+        PageFlags::USER,
+        RO | PageFlags::COPY_ON_WRITE,
+        WX,
+        running,
+        CLEAN,
+        RO | PageFlags::KEPT,
+    ] {
+        let mut w = World::<F>::new();
+        let pt = w.table();
+        w.map(&pt, BIG, PageSize::Large, flags);
+        let page = w.page(&pt, BIG);
+        let table = [3, 2].iter().fold(pt.root(), |table, &level| {
+            F::address(w.mem.read_u64(table + index(BIG, level) * 8))
+        });
+        let slot = table + index(BIG, 1) * 8;
+        let whole = pt.leaf_or_hole(&w.mem, true, BIG).unwrap().1;
+        let marks = |e| (F::is_clean(e), F::is_kept(e));
+        let marked = marks(w.mem.read_u64(slot));
+        let refs = w.frames.refs.len();
+        for no_split in [false, true] {
+            (w.frames.budget, w.frames.no_split) = (Some(usize::from(no_split)), no_split);
+            let tlb = &mut RecordingTlb::default();
+            let split = pt.split_page(&mut w.mem, &mut w.frames, tlb, BIG);
+            assert_eq!(split, Err(MapError::OutOfFrames));
+            assert_eq!(
+                w.leaves(&pt),
+                [(BIG, page, PageSize::Large, w.flags(&pt, BIG))]
+            );
+            assert_eq!(w.frames.refs.len(), refs, "nothing taken");
+        }
+        (w.frames.budget, w.frames.no_split) = (None, false);
+        let shared = SharedMemory(std::rc::Rc::new(std::cell::RefCell::new(w.mem)));
+        let mut mem = shared.clone();
+        let mut tlb = Broken::<F> {
+            mem: shared.clone(),
+            slot,
+            flushed: Vec::new(),
+            _f: core::marker::PhantomData,
+        };
+        let inside = BIG + 7 * FRAME_SIZE + 5;
+        for _ in 0..2 {
+            // The second time it is split already.
+            pt.split_page(&mut mem, &mut w.frames, &mut tlb, inside)
+                .unwrap();
+        }
+        assert_eq!(tlb.flushed, [BIG]);
+        let table = F::address(mem.read_u64(slot));
+        for i in 0..ENTRIES {
+            let at = BIG + i * FRAME_SIZE;
+            let found = pt.leaf_or_hole(&mem, true, at);
+            assert_eq!(found, Ok((PageSize::Small, whole)), "part {i} of {flags:?}");
+            let entry = mem.read_u64(table + i * 8);
+            assert_eq!(F::address(entry), page + i * FRAME_SIZE);
+            assert_eq!(marks(entry), marked, "part {i} of {flags:?}");
+        }
+        pt.destroy_lower_half(&mut mem, &mut w.frames);
+        assert_eq!(w.frames.live(), 0);
+    }
+}
+
+/// A page split to change part of it is never whole again, whatever is
+/// written around the part, in the cell nor in a fork; and a fork that held
+/// it whole keeps it so, with its bytes (change `add-bun-workload`).
+fn split_page_never_covers_a_changed_part<F: EntryFormat>() {
+    for unmapped in [false, true] {
+        let mut w = World::<F>::new();
+        let pt = w.table();
+        w.map(&pt, BIG, PageSize::Large, RW);
+        let page = w.page(&pt, BIG);
+        for i in 0..ENTRIES {
+            w.mem.write_u64(page + i * FRAME_SIZE, i);
+        }
+        let before = pt.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        let tlb = &mut RecordingTlb::default();
+        pt.split_page(&mut w.mem, &mut w.frames, tlb, BIG).unwrap();
+        let part = BIG + 100 * FRAME_SIZE;
+        if unmapped {
+            w.unmap(&pt, part);
+        } else {
+            pt.protect(&mut w.mem, tlb, part, RO).unwrap();
+        }
+        let after = pt.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        for pt in [&pt, &after] {
+            // A fault in each of twenty groups: enough to have an ordinary
+            // split page whole again.
+            for i in (0..ENTRIES).step_by(GROUP as usize).take(20) {
+                let at = BIG + i * FRAME_SIZE;
+                if at != part {
+                    assert!(w.write(pt, at, 1000 + i));
+                }
+            }
+            assert_eq!(pt.translate(&w.mem, BIG).unwrap().size, PageSize::Small);
+            match (unmapped, pt.translate(&w.mem, part)) {
+                (true, found) => assert!(found.is_none()),
+                (false, found) => {
+                    let flags = found.expect("mapped").flags;
+                    assert!(!flags.is_writable() && !flags.contains(PageFlags::COPY_ON_WRITE));
+                    assert!(!w.write(pt, part, 7), "read only");
+                    assert_eq!(w.read(pt, part), 100);
+                }
+            }
+        }
+        assert_eq!(before.translate(&w.mem, BIG).unwrap().size, PageSize::Large);
+        for i in 0..ENTRIES {
+            assert_eq!(w.read(&before, BIG + i * FRAME_SIZE), i, "the fork's bytes");
+        }
+        assert!(w.write(&before, part, 7), "and its permissions");
+        for pt in [pt, before, after] {
+            pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+        }
+        assert_eq!(w.frames.live(), 0);
+    }
+}
+
 /// While a split page is copied whole, another CPU running the cell writes
 /// a part that is private already: the write is in the new page.
 fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
@@ -1135,6 +1286,57 @@ fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
     assert_eq!(page.size, PageSize::Large, "promoted");
     assert_eq!(other.at, None, "the other CPU's translation was flushed");
     assert_eq!(mem.read_u64(page.phys), 77, "its write was kept");
+}
+
+/// A split page of a file, one part of it replaced by anonymous memory,
+/// is never made whole again, however many parts are written: a whole page
+/// has one mark. The part stays unmarked, and the others marked. So do the
+/// parts of a page split by the first write after a tracked save.
+fn parts_with_and_without_a_file_never_join<F: EntryFormat>() {
+    let file = |w: &World<F>, pt: &PageTable<F>, at| {
+        let t = pt.translate(&w.mem, at).unwrap();
+        (t.size, pt.is_file(&w.mem, at))
+    };
+    for replaced in [false, true] {
+        let mut w = World::<F>::new();
+        let parent = w.table();
+        w.map_file(&parent, LARGE, PageSize::Large, RW);
+        let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        assert!(w.write(&child, LARGE, 1));
+        let part = LARGE + 0x1f_f000;
+        if replaced {
+            w.unmap(&child, part);
+            w.map(&child, part, PageSize::Small, RW);
+        }
+        for i in 1..PROMOTE + 2 {
+            assert!(w.write(&child, LARGE + i * GROUP * 0x1000, i));
+        }
+        let (size, marked) = match replaced {
+            true => (PageSize::Small, false),
+            false => (PageSize::Large, true),
+        };
+        assert_eq!(file(&w, &child, part), (size, marked));
+        assert_eq!(file(&w, &child, LARGE), (size, true));
+        for pt in [parent, child] {
+            pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+        }
+        assert_eq!(w.frames.live(), 0);
+    }
+    let mut w = World::<F>::new();
+    let pt = w.table();
+    w.map_file(&pt, LARGE, PageSize::Large, CLEAN);
+    assert!(w.write(&pt, LARGE, 1));
+    for at in [LARGE, LARGE + 0x1000] {
+        assert_eq!(file(&w, &pt, at), (PageSize::Small, true));
+    }
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
+}
+
+#[test]
+fn parts_with_and_without_a_file_never_join_in_both_formats() {
+    parts_with_and_without_a_file_never_join::<Aarch64>();
+    parts_with_and_without_a_file_never_join::<X86_64>();
 }
 
 /// A split page is forked, parked and unparked, held as a snapshot holds
@@ -1538,6 +1740,8 @@ fn fork_aarch64() {
     the_last_whole_mapping_is_split_in_place::<Aarch64>();
     split_page_promoted_after_many_copies::<Aarch64>();
     split_page_kept_split::<Aarch64>();
+    split_page_keeps_every_part::<Aarch64>();
+    split_page_never_covers_a_changed_part::<Aarch64>();
     promotion_keeps_writes_of_other_cpus::<Aarch64>();
     copies_are_break_before_make::<Aarch64>();
     unshare_tables_leaves_pages_shared::<Aarch64>();
@@ -1557,6 +1761,8 @@ fn fork_x86_64() {
     the_last_whole_mapping_is_split_in_place::<X86_64>();
     split_page_promoted_after_many_copies::<X86_64>();
     split_page_kept_split::<X86_64>();
+    split_page_keeps_every_part::<X86_64>();
+    split_page_never_covers_a_changed_part::<X86_64>();
     promotion_keeps_writes_of_other_cpus::<X86_64>();
     copies_are_break_before_make::<X86_64>();
     unshare_tables_leaves_pages_shared::<X86_64>();
@@ -1871,6 +2077,12 @@ const ADDRS: [u64; 9] = [
     LARGE + 0x1000,
     LARGE + 0x1f_f008,
 ];
+/// Whether the model maps `at` as a page of a file ([`EntryFormat::FILE`]):
+/// the 2 MiB page and one 4 KiB page of each two, so that marked and
+/// unmarked ones are neighbours.
+fn of_file(at: u64) -> bool {
+    ADDRS.iter().position(|&a| a == at).unwrap() % 2 == 1 || at >= LARGE
+}
 /// Where [`Op::MapLarge`] maps a 2 MiB page.
 const LARGE: u64 = 0x4000_0000_0000;
 /// The addresses of [`ADDRS`] that 4 KiB pages are mapped at.
@@ -1889,6 +2101,11 @@ enum Op {
     MapLarge(usize),
     /// Unmaps whatever is mapped of the 2 MiB at [`LARGE`].
     UnmapLarge(usize),
+    /// Splits the 2 MiB page at [`LARGE`] without a write
+    /// ([`PageTable::split_page`]).
+    Split(usize),
+    /// Sets the permissions of a page, told nothing of its mark.
+    Protect(usize, usize),
     Fork(usize),
     Clone(usize),
     /// A full copy that shares no page (design D21 of
@@ -1920,6 +2137,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Fetch(c, a)),
         (0..4usize, 0..ADDRS.len(), 1..1000u64).prop_map(|(c, a, v)| Op::Write(c, a, v)),
         (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Unmap(c, a)),
+        (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Protect(c, a)),
         (0..4usize).prop_map(Op::Fork),
         (0..4usize).prop_map(Op::Clone),
         (0..4usize).prop_map(Op::Destroy),
@@ -1936,6 +2154,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
             8 => small,
             2 => (0..4usize).prop_map(Op::MapLarge),
             1 => (0..4usize).prop_map(Op::UnmapLarge),
+            1 => (0..4usize).prop_map(Op::Split),
             2 => (0..4usize).prop_map(Op::Fork),
             4 => (0..4usize, SMALL..ADDRS.len(), 1..1000u64)
                 .prop_map(|(c, a, v)| Op::Write(c, a, v)),
@@ -1948,7 +2167,8 @@ fn op(large: bool) -> BoxedStrategy<Op> {
 /// Random sequences on up to four cells against a model of each cell's
 /// memory: every read matches the model, a page held never changes, no
 /// page is ever writable and executable, a write-or-execute page always
-/// runs and an ordinary one never does (spec `virtual-memory`), and all
+/// runs and an ordinary one never does, a page is told to be of a file
+/// exactly where it was mapped as one (spec `virtual-memory`), and all
 /// frames return at the end.
 fn model_check<F: EntryFormat>(ops: &[Op]) {
     let mut w = World::<F>::new();
@@ -1965,12 +2185,12 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         match *op {
             Op::Map(c, a) if c < n && !cells[c].1.contains_key(&ADDRS[a]) && !wx.contains(&a) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, ADDRS[a], PageSize::Small, RW);
+                w.map_of(of_file(ADDRS[a]), &pt, ADDRS[a], PageSize::Small, RW);
                 cells[c].1.insert(ADDRS[a], 0);
             }
             Op::MapWx(c, a) if c < n && !used(a) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, ADDRS[a], PageSize::Small, WX);
+                w.map_of(of_file(ADDRS[a]), &pt, ADDRS[a], PageSize::Small, WX);
                 cells[c].1.insert(ADDRS[a], 0);
                 wx.insert(a);
             }
@@ -1990,7 +2210,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
             }
             Op::MapLarge(c) if c < n && !cells[c].1.contains_key(&ADDRS[SMALL]) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
-                w.map(&pt, LARGE, PageSize::Large, RW);
+                w.map_file(&pt, LARGE, PageSize::Large, RW);
                 for &a in &ADDRS[SMALL..] {
                     cells[c].1.insert(a, 0);
                 }
@@ -2013,6 +2233,21 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 for a in &ADDRS[SMALL..] {
                     cells[c].1.remove(a);
                 }
+            }
+            Op::Split(c) if c < n && cells[c].1.contains_key(&ADDRS[SMALL]) => {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                let tlb = &mut RecordingTlb::default();
+                pt.split_page(&mut w.mem, &mut w.frames, tlb, LARGE)
+                    .unwrap();
+            }
+            Op::Protect(c, a)
+                if c < n && cells[c].1.contains_key(&ADDRS[a]) && !wx.contains(&a) =>
+            {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                let tlb = &mut RecordingTlb::default();
+                pt.unshare_path(&mut w.mem, &mut w.frames, tlb, ADDRS[a])
+                    .unwrap();
+                pt.protect(&mut w.mem, tlb, ADDRS[a], RW).unwrap();
             }
             Op::Fork(c) if c < n && n < 4 => {
                 let child = cells[c]
@@ -2087,7 +2322,10 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
             assert_never_wx(&w, pt);
             for &a in &ADDRS {
                 match model.get(&a) {
-                    Some(&v) => assert_eq!(w.read(pt, a), v, "{a:#x} after {op:?}"),
+                    Some(&v) => {
+                        assert_eq!(w.read(pt, a), v, "{a:#x} after {op:?}");
+                        assert_eq!(pt.is_file(&w.mem, a), of_file(a), "{a:#x} after {op:?}");
+                    }
                     None => assert!(pt.translate(&w.mem, a).is_none(), "{a:#x} after {op:?}"),
                 }
             }
@@ -2097,6 +2335,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         let pt = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
         for (&a, &v) in &model {
             assert_eq!(w.read(&pt, a), v, "{a:#x} after its unpark");
+            assert_eq!(pt.is_file(&w.mem, a), of_file(a), "{a:#x}");
         }
         cells.push((pt, model));
     }

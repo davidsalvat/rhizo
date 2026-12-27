@@ -11,7 +11,9 @@ extern crate alloc;
 
 mod devices;
 mod exec;
+mod execve;
 mod files;
+mod locks;
 mod packets;
 mod pages;
 mod poll;
@@ -40,6 +42,8 @@ use rhizo_net::Ports;
 pub mod errno {
     pub const EPERM: i64 = 1;
     pub const ENOENT: i64 = 2;
+    pub const E2BIG: i64 = 7;
+    pub const ENOEXEC: i64 = 8;
     pub const EBADF: i64 = 9;
     pub const EAGAIN: i64 = 11;
     pub const ENOMEM: i64 = 12;
@@ -160,6 +164,7 @@ enum Sys {
     Dup2,
     Dup3,
     Fcntl,
+    Flock,
     Faccessat,
     Faccessat2,
     Access,
@@ -206,6 +211,8 @@ enum Sys {
     SchedGetparam,
     SchedGetscheduler,
     IoUringSetup,
+    Execve,
+    Execveat,
 }
 
 impl Sys {
@@ -308,7 +315,10 @@ impl Arch {
             (Arch::X86_64, 33) => Dup2,
             (Arch::Aarch64, 24) | (Arch::X86_64, 292) => Dup3,
             (Arch::Aarch64, 436) | (Arch::X86_64, 436) => CloseRange,
+            (Arch::Aarch64, 221) | (Arch::X86_64, 59) => Execve,
+            (Arch::Aarch64, 281) | (Arch::X86_64, 322) => Execveat,
             (Arch::Aarch64, 25) | (Arch::X86_64, 72) => Fcntl,
+            (Arch::Aarch64, 32) | (Arch::X86_64, 73) => Flock,
             (Arch::Aarch64, 48) | (Arch::X86_64, 269) => Faccessat,
             (Arch::Aarch64, 439) | (Arch::X86_64, 439) => Faccessat2,
             (Arch::X86_64, 21) => Access,
@@ -441,8 +451,10 @@ impl Sys {
         match self {
             Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
             | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64
-            | Fstat | Lseek | Ftruncate | Fsync | Fchmod | Fadvise64 | Openat | Mkdirat
-            | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat => named(0),
+            | Fstat | Lseek | Ftruncate | Fsync | Fcntl | Flock | Fchmod | Fadvise64 | Openat
+            | Mkdirat | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat => {
+                named(0)
+            }
             Renameat | Renameat2 => named(0) || named(2),
             Mmap => named(4) && a[3] & MAP_ANONYMOUS == 0,
             _ => false,
@@ -540,6 +552,11 @@ pub enum Outcome {
     /// deliverable to its threads ([`Abi::deliver`]; change `add-signals`,
     /// design D4). The thread's FP/SIMD state may have changed in memory.
     Signal,
+    /// The program an `execve` starts is whole, and takes the place of the
+    /// cell's once the kernel lets it ([`Abi::let_replace`]) and goes on with
+    /// the call, on one CPU and with no other in the cell. Else as
+    /// [`Yield`](Self::Yield).
+    Replace,
     /// The cell ends by this signal's default action (design D7).
     Signaled(u8),
 }
@@ -724,7 +741,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// Counted first, a cell with a memory limit takes them out of what is
     /// set aside for it.
     fn store(&mut self, bytes: u64) -> bool {
-        if !self.frames.charge(bytes) {
+        if !self.frames.charge(bytes) && !(self.lent_back(bytes) && self.frames.charge(bytes)) {
             return false;
         }
         if self.has_counted(bytes) {
@@ -769,6 +786,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
+        self.lent_back(bytes);
         let (room, holds) = match self.limit_left() {
             Some(room) => (room, 0),
             None => (0, self.holds() + bytes.div_ceil(FRAME_SIZE)),
@@ -787,24 +805,44 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         }
     }
 
-    /// Counts `counted` against the cell's memory and holds the memory of a
-    /// copy of `bytes`, until `release`. What a cell with a memory limit
-    /// counts is set aside for it already, and so is the room its limit
-    /// leaves, which `list` of them may take: only the rest is asked of the
-    /// kernel (design D2 of `bound-file-copies`).
-    fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
-        let (own, holds) = match self.limit_left() {
-            Some(left) => (
-                (counted + list.min(left.saturating_sub(counted))).min(bytes),
-                0,
-            ),
-            None => (0, self.copied_with(bytes)),
+    /// Credits what the cell counts for others that hold what it copied, if
+    /// they no longer do; looks only if its limit leaves less than `bytes`,
+    /// or there is much of it. Returns whether it looked.
+    #[inline]
+    fn lent_back(&mut self, bytes: u64) -> bool {
+        let short = self.limit_left().is_none_or(|left| left < bytes);
+        let looks = self.fs.may_have_back(short);
+        if looks {
+            let back = self.fs.lent_back();
+            self.frames.credit(back);
+        }
+        looks
+    }
+
+    /// Holds the memory of the copies `c` until `release`, and counts what a
+    /// cell counts of them against its memory. What a cell with a memory
+    /// limit counts is set aside for it already, and so is the room its limit
+    /// leaves: only the rest is asked of the kernel (design D2 of
+    /// `bound-file-copies`). Returns the bytes counted that others hold, or
+    /// `None` without the memory.
+    fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<u64> {
+        let bytes = c.bytes;
+        self.lent_back(c.names + c.lent + c.list);
+        if self.limit_left().is_some() && !self.fs.may_lend(&c) {
+            return None;
+        }
+        let (counted, own, holds) = match self.limit_left() {
+            Some(left) => {
+                let (counted, list) = c.paid(left);
+                (counted, (counted + list).min(bytes), 0)
+            }
+            None => (c.names, 0, self.copied_with(bytes)),
         };
         if own > 0 {
             self.services.make_room();
         }
         if bytes > 0 && !self.services.set_aside(bytes - own, own, holds) {
-            return false;
+            return None;
         }
         let charged = self.frames.charge(counted);
         if !charged {
@@ -812,7 +850,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         } else if !self.reserved() {
             self.frames.copied(bytes / FRAME_SIZE);
         }
-        charged
+        charged.then_some(counted - c.names)
     }
 
     /// [`files_hold`] of the cell's files, and without a memory limit what
@@ -861,13 +899,12 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     fn own_tables(&mut self) -> bool {
-        let (bytes, counted) = self.fs.own_cost();
-        let given = self.take_copy(bytes, counted, 0);
-        if given {
-            self.fs.own();
-            self.services.release();
-        }
-        given
+        let Some(lent) = self.take_copy(self.fs.own_copies()) else {
+            return false;
+        };
+        self.fs.own_lent(lent);
+        self.services.release();
+        true
     }
 
     /// The error of call `sys`, with arguments `a`, on a cell that shares its
@@ -929,6 +966,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[inline(never)]
     fn end_copies(&mut self) {
         self.fs.end_grant();
+        let back = self.fs.end_lend();
+        self.frames.credit(back);
         self.services.release();
     }
 
@@ -937,12 +976,12 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     fn give_copies(&mut self) -> bool {
-        let copies = self.fs.copies();
-        let given = self.take_copy(copies.bytes, copies.names, copies.list);
-        if given {
-            self.fs.grant();
-        }
-        given
+        let Some(lent) = self.take_copy(self.fs.copies()) else {
+            return false;
+        };
+        self.fs.grant();
+        self.fs.lend(lent);
+        true
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -980,6 +1019,9 @@ pub struct Abi {
     /// one before that comes from the cell it is a copy of, which was given
     /// the same bytes (design D2 of `bound-long-calls`).
     cut: bool,
+    /// The program an `execve` is loading (design D4 of
+    /// `add-cell-processes`): only while that call is cut.
+    exec: Option<alloc::boxed::Box<execve::Exec>>,
 }
 
 /// Kernel memory a pipe counts against the cell's memory, from `pipe2` to
@@ -1029,6 +1071,7 @@ impl Abi {
             reported: [0; 16],
             next_port: 0,
             cut: false,
+            exec: None,
         }
     }
 
@@ -1192,6 +1235,7 @@ impl Abi {
                 | Sys::Dup2
                 | Sys::Dup3
                 | Sys::Fcntl
+                | Sys::Flock
                 | Sys::Ioctl
                 | Sys::Pipe2
                 | Sys::Pipe
@@ -1319,6 +1363,26 @@ impl Abi {
             Some(Sys::Getsockopt) => sockets::getsockopt(cx, a),
             Some(Sys::Brk) => return memory_call(cell, cx, self.arch, a, brk),
             Some(Sys::Mmap) => return memory_call(cell, cx, self.arch, a, mmap),
+            Some(Sys::Execve) => {
+                let from = execve::From {
+                    dir: AT_FDCWD,
+                    path: a[0],
+                    argv: a[1],
+                    envp: a[2],
+                    flags: 0,
+                };
+                return execve::execve(&mut self.exec, cell, cx, self.arch, &from);
+            }
+            Some(Sys::Execveat) => {
+                let from = execve::From {
+                    dir: a[0],
+                    path: a[1],
+                    argv: a[2],
+                    envp: a[3],
+                    flags: a[4],
+                };
+                return execve::execve(&mut self.exec, cell, cx, self.arch, &from);
+            }
             Some(Sys::Munmap) => return memory_call(cell, cx, self.arch, a, munmap),
             Some(Sys::Getpid) => cell.pid as i64,
             Some(Sys::Gettid) => cell.threads.current().tid as i64,
@@ -1482,7 +1546,8 @@ impl Abi {
                 }
                 files::dup3(cx, a[0], a[1], a[2])
             }
-            Some(Sys::Fcntl) => files::fcntl(cx, a[0], a[1], a[2]),
+            Some(Sys::Fcntl) => files::fcntl(cx, (cell.pid, cell.id), a[0], a[1], a[2]),
+            Some(Sys::Flock) => locks::flock(cx, cell.id, a[0], a[1]),
             Some(Sys::Faccessat) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Faccessat2) => files::faccessat(cx, a[0], a[1], a[2]),
             Some(Sys::Access) => files::faccessat(cx, AT_FDCWD, a[0], a[1]),
@@ -1659,6 +1724,27 @@ impl Abi {
         }
     }
 
+    /// The program an `execve` loaded ([`Outcome::Replace`]) may take the
+    /// place of the cell's when the kernel goes on with that call: its root
+    /// is then another, and the old one is the kernel's to give back.
+    pub fn let_replace(&mut self) {
+        if let Some(exec) = &mut self.exec {
+            exec.replaces = true;
+        }
+    }
+
+    /// Gives the program an unfinished `execve` was loading back to `frames`:
+    /// the cell ends, or makes the call again from its start.
+    pub fn give_up_exec<F: EntryFormat>(
+        &mut self,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) {
+        if let Some(exec) = self.exec.take() {
+            exec.give_up::<F>(mem, frames);
+        }
+    }
+
     /// Called before `cell` is suspended or becomes a template: its memory
     /// call cut half way, if any, is made again from its start, and what the
     /// call mapped where that start would meet it goes (design D2 of
@@ -1666,12 +1752,13 @@ impl Abi {
     /// out: the call then goes on, to fail for the same. A call that moves
     /// bytes keeps its count, and goes on in the copy or after the load.
     pub fn undo_cut<F: EntryFormat>(
-        &self,
+        &mut self,
         cell: &mut Cell,
         mem: &mut impl PhysicalMemory,
         tlb: &mut impl Tlb,
         frames: &mut impl Frames,
     ) -> bool {
+        self.give_up_exec::<F>(mem, frames);
         let pt = PageTable::<F>::from_root(cell.root);
         let Some(t) = cell.threads.get(cell.threads.open) else {
             return true;
@@ -2101,7 +2188,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
         };
         if fixed
             && (ranges.is_some() && keep_split(cx, addr, end).is_err()
-                || can_unmap(cx, addr, len).is_err())
+                || cut_ends(cx, addr, len).is_err())
         {
             return Turn::Done(-ENOMEM);
         }
@@ -2260,7 +2347,9 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 ) -> Result<Option<u64>, ()> {
     let before = before.unwrap_or(0);
     let mut at = part_start(start, before);
-    let mut back = before & BACK != 0;
+    let mut back = before & BACK != 0
+        // As in `unmap_parts`.
+        || replace && before != 0 && cut_ends(cx, at, end.saturating_sub(at)).is_err();
     while !back {
         let to = part_end(at, end);
         if replace && take_part(cx, at, to).is_err()
@@ -2285,11 +2374,10 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     }
 }
 
-/// [`space::can_unmap`]: a page still in the snapshot that `addr..addr +
-/// len` would split is brought in first, to be refused as any other, or for
-/// lack of memory.
+/// [`space::cut_ends`]: a page still in the snapshot that `addr..addr + len`
+/// splits is brought in first.
 #[inline(always)]
-fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+fn cut_ends<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -2306,7 +2394,7 @@ fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
             }
         }
     }
-    space::can_unmap(&cx.pt, cx.mem, addr, len)
+    space::cut_ends(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)
 }
 
 /// Takes `addr..end` away, also what is still in a lazily resumed cell's
@@ -2320,10 +2408,10 @@ fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F
     end: u64,
     before: Option<u64>,
 ) -> Result<Option<u64>, space::UnmapError> {
-    if before.is_none() {
-        can_unmap(cx, addr, end - addr)?;
-    }
+    // Also when it goes on: a cell resumed meanwhile may have the page at the
+    // end whole again.
     let from = part_start(addr, before.unwrap_or(0));
+    cut_ends(cx, from, end.saturating_sub(from))?;
     let mut at = from;
     while at < end {
         at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
@@ -2761,11 +2849,9 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
     }
     set_wx(cx.pager, ranges);
     if before.is_none() && part_end(addr, end) < end {
-        // Part of a 2 MiB page at either end: refused before any part.
-        match can_unmap(cx, addr, end - addr) {
-            Ok(()) => {}
-            Err(space::UnmapError::OutOfMemory) => return Turn::Done(-ENOMEM),
-            Err(_) => return Turn::Done(-EINVAL),
+        // Part of a 2 MiB page at either end: split before any part changes.
+        if cut_ends(cx, addr, end - addr).is_err() {
+            return Turn::Done(-ENOMEM);
         }
     }
     let mut at = part_start(addr, before.unwrap_or(0));
@@ -2827,7 +2913,6 @@ fn protect_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<
     }
     match space::protect(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr, flags) {
         Ok(()) => Ok(()),
-        Err(space::ProtectError::PartialLargePage(_)) => Err(-EINVAL),
         Err(_) => Err(-ENOMEM),
     }
 }
@@ -2876,11 +2961,7 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F,
                 .pt
                 .translate(cx.mem, at)
                 .map_or(FRAME_SIZE, |t| t.size.bytes());
-            let base = at & !(size - 1);
-            if base < addr || base + size > end {
-                return Err(-EINVAL); // part of a 2 MiB page
-            }
-            at = base + size;
+            at = (at & !(size - 1)) + size;
         }
         if at < end && cx.services.wanted(cell.id) {
             return Ok(Some(parts_from(addr, at)));
@@ -2889,6 +2970,17 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F,
     if before & SECOND == 0 {
         at = addr;
     }
+    // Every page is in memory: split at the ends, also when it goes on, as
+    // in `unmap_parts`.
+    space::cut_ends(
+        &cx.pt,
+        cx.mem,
+        cx.tlb,
+        cx.frames,
+        at,
+        end.saturating_sub(at),
+    )
+    .map_err(|_| -ENOMEM)?;
     while at < end {
         let to = part_end(at, end);
         while at < to {

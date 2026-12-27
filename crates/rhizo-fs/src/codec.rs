@@ -270,7 +270,7 @@ pub(crate) fn skip_inode(r: &mut Reader, room: &mut u64) -> core::result::Result
         1 => {
             r.u64()?; // size
             let count = r.count()?;
-            *room += count as u64 * HOLE_COST;
+            *room += count as u64 * SLOT_COST;
             for _ in 0..count {
                 if r.flag()? {
                     r.take(BLOCK)?;
@@ -936,11 +936,13 @@ impl Tables {
 
             places: Vec::new(),
             place_bytes: 0,
+            locks: Vec::new(),
             changes: 0,
             owed: 0,
             own_bytes: 0,
             room: u64::MAX,
             copies: Default::default(),
+            sharing: Vec::new(),
         })
     }
 
@@ -1044,6 +1046,9 @@ impl Tables {
             if !kind_ok {
                 return false;
             }
+        }
+        if !self.check_flocks() {
+            return false;
         }
         // The host's input is a pipe, its one write end outside the
         // descriptions.

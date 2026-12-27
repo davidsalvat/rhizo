@@ -62,7 +62,7 @@ const VERSION: u32 = 1;
 const TABLE_MAGIC: &[u8; 8] = b"RhizoVol";
 const HEADER_MAGIC: &[u8; 8] = b"RhizoTre";
 /// Bytes of a table entry.
-const ENTRY: usize = 1 + VOLUME_NAME_MAX + 16 + 8 + 4 + 4 + 4;
+const ENTRY: usize = 1 + VOLUME_NAME_MAX + 16 + 8 + 5 * 4;
 const _: () = assert!(VOLUMES * ENTRY <= BLOCK);
 /// Blocks of the table, before the first region.
 pub const TABLE: usize = 4;
@@ -189,7 +189,7 @@ fn newer<T>(a: (u64, T), b: (u64, T)) -> Result<(u64, T)> {
     Ok(if a.0 > b.0 { a } else { b })
 }
 
-/// The size of a volume, fixed when it is created.
+/// The size of a volume, or its largest ([`Entry::room`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     /// Blocks its files may span: each file counts up to its last block
@@ -264,7 +264,12 @@ pub struct Entry {
     pub id: Id,
     /// First block of its region.
     pub start: u64,
+    /// What its files may take, and its memory.
     pub shape: Shape,
+    /// The largest shape it can ever have, with the same cache. It says
+    /// where the parts of the region are, so none moves if the volume grows
+    /// (design D1 of `grow-volumes`).
+    pub room: Shape,
 }
 
 /// Whether a volume can have this name: letters, digits, `-`, `_` and `.`,
@@ -298,7 +303,9 @@ impl Table {
             rest[16..24].copy_from_slice(&v.start.to_le_bytes());
             rest[24..28].copy_from_slice(&v.shape.blocks.to_le_bytes());
             rest[28..32].copy_from_slice(&v.shape.files.to_le_bytes());
-            rest[32..].copy_from_slice(&v.shape.cache.to_le_bytes());
+            rest[32..36].copy_from_slice(&v.shape.cache.to_le_bytes());
+            rest[36..40].copy_from_slice(&v.room.blocks.to_le_bytes());
+            rest[40..].copy_from_slice(&v.room.files.to_le_bytes());
         }
         let (mut b, at) = slot(TABLE_MAGIC, self.generation, &self.store);
         b[at..at + 4].copy_from_slice(&(self.volumes.len() as u32).to_le_bytes());
@@ -336,19 +343,28 @@ impl Table {
         for _ in 0..count {
             let len = usize::from(r.u8()?);
             let name = r.take(VOLUME_NAME_MAX)?;
+            let (id, start) = (r.array()?, r.u64()?);
+            let shape = Shape {
+                blocks: r.u32()?,
+                files: r.u32()?,
+                cache: r.u32()?,
+            };
             let v = Entry {
                 name: name.get(..len).unwrap_or(&[]).to_vec(),
-                id: r.array()?,
-                start: r.u64()?,
-                shape: Shape {
+                id,
+                start,
+                shape,
+                room: Shape {
                     blocks: r.u32()?,
                     files: r.u32()?,
-                    cache: r.u32()?,
+                    ..shape
                 },
             };
             check(is_volume_name(&v.name), "a volume's name")?;
             check(v.shape.is_valid(), "a volume's size")?;
-            let end = v.start.checked_add(v.shape.region());
+            let holds = v.room.blocks >= shape.blocks && v.room.files >= shape.files;
+            check(holds && v.room.is_valid(), "a volume's room")?;
+            let end = v.start.checked_add(v.room.region());
             check(
                 v.start >= TABLE as u64 && end.is_some_and(|e| e <= disk),
                 "a volume's region",
@@ -356,7 +372,7 @@ impl Table {
             for w in &volumes {
                 check(w.name != v.name && w.id != v.id, "two volumes alike")?;
                 let apart =
-                    v.start + v.shape.region() <= w.start || w.start + w.shape.region() <= v.start;
+                    v.start + v.room.region() <= w.start || w.start + w.room.region() <= v.start;
                 check(apart, "two volumes in one place")?;
             }
             volumes.push(v);
