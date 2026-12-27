@@ -688,7 +688,7 @@ impl Host {
             }
         }
         self.bundling = false;
-        let number = |id: &u32| self.tree.get().get(*id).map_or(0, |n| n.pid());
+        let number = |id: &u32| self.tree.get().pid(*id).unwrap_or(0);
         let numbers: Vec<(u32, u32)> = had.into_iter().zip(ids.iter().map(number)).collect();
         for &id in &ids {
             let found = self.with_live(id, |live| {

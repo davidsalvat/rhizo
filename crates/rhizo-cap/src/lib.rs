@@ -44,7 +44,7 @@ pub use grants::{
 };
 pub use tree::{
     Actor, Asked, Change, Ended, HOST, Label, Limits, Mode, NetBudget, Node, OnDeadline,
-    OnParentEnd, Spec, Tree, Waits,
+    OnParentEnd, Spec, Standing, Tree, Waits,
 };
 
 #[cfg(test)]

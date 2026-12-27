@@ -164,7 +164,11 @@ they set aside (`End::aside`), and its last act removes its top: one
   and the narrowing of each one's policy. A pending record on the
   promoted top holds them, so the step grows with the tops, not with
   their subtrees. `subtree` of the promoted child (18 ms of the 51) is
-  not taken there either: the second walk goes over it.
+  not taken there either: the second walk goes over it. How many numbers
+  to reserve is what the parent's walk counted (D3): it hands the count
+  of each `promote` child's subtree to the step (`Tree::end_lagging`),
+  which refuses one without a count. Once the walk has marked, only it
+  removes nodes below its top, so its counts hold.
 - **seals and marks each promoted top**: the top of the walk that goes
   on over its subtree, one cell per step, counted in the part like any
   other cell. That walk applies the pending record to each cell, syncs
@@ -176,10 +180,11 @@ they set aside (`End::aside`), and its last act removes its top: one
   (D4) and clears the mark.
 
 **What lags, and its one reader.** Until its walk passes, the depth,
-domain, number and policy of a cell under a pending top are read
-through one function that applies the record (at most 16 steps up). The
-raw fields are private to `rhizo-cap`, so a new reader cannot read them
-wrong. Every reader from outside the sealed subtree either goes through
+domain, number and cap (all a promotion narrows of a policy) of a cell
+under a pending top are read through one function, `Tree::standing`,
+that applies the record (at most 16 steps up; one test while there is no
+record). The raw fields are private to `rhizo-cap`, so a new reader
+cannot read them wrong. Every reader from outside the sealed subtree either goes through
 that function or is refused with `Closing`: `ps`, grants and the
 exposure check with a cell in it as target, signals and notices to it,
 the card's egress check and frames for its connections, the
@@ -189,7 +194,32 @@ An `end`, `promote` or `reparent` that meets a pending top is refused
 with `Closing`, as for an open walk, and never forgotten. The property
 test checks, at every part and for every cell, that the function's
 answer is what one `Tree::end` gives at once, and at the end the fields
-themselves.
+themselves, but for the numbers in a new domain (next).
+
+**The step, measured (task 1.4).** On the host (`rhizo-cap`, release, a
+2.1 GHz Xeon with other builds running, five rounds), one promoted child
+with 65,024 cells below it, no cap narrowed: one `Tree::end` takes 14.0
+to 16.6 ms, the step 0.34 to 0.50 ms. Its walk applies the record in 24
+to 25 ms in all, the longest 512 cells in 0.27 to 0.39 ms.
+
+**Numbers in a new domain (corrected in task 1.4).** `Tree::end` numbers
+a promoted subtree breadth first, and a look up its parents does not
+find a cell's place in that order. So the cells below the top take the
+reserved numbers in the order the walk passes them, children first; the
+top has the first. Until then a cell has no number there: the function
+says so (`None`), and nobody finds the cell by the number it had in the
+domain it left, nor by one it does not have yet. Each cell gets one of
+the numbers `Tree::end` would give its subtree. A promotion numbers its
+cells again today too; only the top's number (1) is fixed.
+
+**The record's order.** The walk applies the record children first and
+marks each cell applied. A mark stands for all below it, so a look up
+stops at the first mark or at the top. A cell with one below it that
+still waits is refused, and the record is not dropped while a cell
+waits. The dead nodes below the top are applied like the others, and
+removed once the record is dropped: a child that one of them promoted
+before that, under a capped ancestor inside the subtree, would have the
+record applied to it twice.
 
 **How long promoted cells stand still.** They are stopped from their
 parent's walk's mark until their own walk passes them: the ends of the

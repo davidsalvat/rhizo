@@ -455,7 +455,7 @@ fn signal_while_suspended(kept: bool) {
     let resumed = host
         .resume(snapshot, Resume::Eager, true, false)
         .expect("resume");
-    let number = host.tree().get(resumed).map(|n| n.pid());
+    let number = host.tree().pid(resumed);
     assert_eq!(number, Some(if kept { 2 } else { 3 }));
     host.run(|h| h.finished(resumed).is_some());
     let out = "SIGTERM from 1 uid 0 code 0\nkill parent: -1 errno 3\n";
@@ -799,7 +799,7 @@ fn an_old_number_names_no_child() {
             host.set_limits(parent, room, 2),
             "the first parent's budget"
         );
-        let number = |host: &Host, id| host.tree().get(id).expect("in the tree").pid();
+        let number = |host: &Host, id| host.tree().pid(id).expect("in the tree");
         // It sent them as number 1: placed, they name it by its number too.
         host.place(id, parent, child_spec(1), 0).expect("placed");
         assert_eq!(number(&host, id), 2);
