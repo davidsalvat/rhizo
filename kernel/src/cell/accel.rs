@@ -1801,14 +1801,22 @@ impl Kept {
 
 /// [`release_frame`] for a snapshot holding KV pages: the kernel's own
 /// reference to a block goes once no snapshot holds its frames (task 2.3).
-pub(super) fn release_kv(phys: u64, size: PageSize) {
-    release_frame(phys, size);
-    if ANY_KEPT.load(Ordering::Relaxed) {
-        KEPT.with(|k| {
-            let block = k.frames.get(&phys).copied();
-            k.sweep(block);
-        });
+/// Each cell counts a block in full, with nothing in its family's pot.
+pub(super) fn release_kv(phys: u64, size: PageSize, meter: Option<&Meter>) {
+    if !ANY_KEPT.load(Ordering::Relaxed) {
+        return release_frame(phys, size, meter);
     }
+    KEPT.with(|k| {
+        let block = k.frames.get(&phys).copied();
+        match meter.filter(|_| block.is_some()) {
+            None => release_frame(phys, size, meter),
+            Some(meter) => {
+                meter.hand_over(1, 0);
+                KernelFrames.free(phys, size);
+            }
+        }
+        k.sweep(block);
+    });
 }
 
 /// Maps `block` (encoded as `bytes`) read-only at `at` in the cell of

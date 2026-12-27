@@ -446,8 +446,16 @@ impl<F: EntryFormat> Machine<F> {
                 let Memory::Mapped(pt) = &cell.memory else {
                     return;
                 };
+                // Its limit came before the fork that starts the family, or
+                // comes with it.
+                let limited = room % 2 == 1;
+                if limited {
+                    cell.meter.set_limit(most + room);
+                }
                 cell.meter.start_family(pt, &self.mem, &mut &mut self.ram);
-                cell.meter.set_limit(cell.meter.used() + room);
+                if !limited {
+                    cell.meter.set_limit(cell.meter.used() + room);
+                }
                 (cell.role, cell.family) = (Role::Member, ids);
                 self.ids = ids;
             }
@@ -547,21 +555,23 @@ impl<F: EntryFormat> Machine<F> {
                 if host && limit > self.unpromised() {
                     return;
                 }
-                let (reserve, free) = (RESERVE.frames(), self.ram.free_frames());
-                let meter = match host {
-                    true => source.meter.fork(limit),
+                let free = self.ram.free_frames();
+                let own = source.meter.limit();
+                // What the kernel asks before it makes the child.
+                let fits = match host {
+                    true => true,
                     false if !limited(&source.meter) => return,
-                    false => {
-                        let below = source.meter.carve(source.meter.used() - 1);
-                        assert!(below.is_none(), "a child that starts past its limit");
-                        source.meter.carve(limit)
-                    }
+                    false => source.meter.used() + limit <= own,
                 };
-                let Some(meter) = meter else {
-                    assert!(!has(self, c, limit), "a child within the limit");
-                    assert_eq!(RESERVE.frames(), reserve);
+                if !fits {
                     return;
+                }
+                let (meter, more) = source.meter.fork().expect("of a family");
+                let left = match host {
+                    true => 0,
+                    false => source.meter.move_limit(own - limit),
                 };
+                RESERVE.add(more + left + meter.move_limit(limit));
                 let mut frames = Metered::<_> {
                     frames: &mut self.ram,
                     meter: &meter,
@@ -798,7 +808,9 @@ impl<F: EntryFormat> Machine<F> {
         }
         if let Some(parent) = cell.parent {
             let parent = self.cells.iter().find(|x| x.id == parent).unwrap();
-            cell.meter.end_into(&parent.meter);
+            let limit = parent.meter.limit() + cell.meter.limit();
+            let aside = cell.meter.end() as i64;
+            RESERVE.add(parent.meter.move_limit(limit) - aside);
         }
     }
 
@@ -994,7 +1006,8 @@ fn a_copy_for_nothing_goes_back_to_the_pot() {
         meter: &cell,
     };
     let (_root, page) = (cells.alloc().unwrap(), cells.alloc().unwrap());
-    let snapshot = cell.fork(4).unwrap(); // counts the page
+    let (snapshot, more) = cell.fork().unwrap(); // counts the page
+    RESERVE.add(more + snapshot.move_limit(4));
     cells.share(page, PageSize::Small);
     let promised = RESERVE.frames();
     let _copy = cells.alloc_copy(page, PageSize::Small).unwrap();

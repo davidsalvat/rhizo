@@ -58,7 +58,7 @@ fn capture_with<F: EntryFormat>(
         0,
         mem,
         frames,
-        |_, _| {},
+        |_, _, _| {},
         false,
     )
 }
@@ -177,13 +177,13 @@ fn tracked_saves_diff<F: EntryFormat>() {
     both.extend_from_slice(&sum.to_le_bytes());
     let found = |d: &[u8; 64]| (*d == DIGEST).then_some(&file);
     assert_eq!(
-        Snapshot::from_bytes_on(both, Machine::Aarch64, crc32c, found, |_, _| {}).err(),
+        Snapshot::from_bytes_on(both, Machine::Aarch64, crc32c, found, |_, _, _| {}).err(),
         Some(FormatError::BadTree)
     );
     let base = Snapshot::from_bytes(file.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     let found = |d: &[u8; 64]| (*d == DIGEST).then_some(&base);
     let rebuilt =
-        Snapshot::from_bytes_on(named, Machine::Aarch64, crc32c, found, |_, _| {}).unwrap();
+        Snapshot::from_bytes_on(named, Machine::Aarch64, crc32c, found, |_, _, _| {}).unwrap();
     let whole = Snapshot::from_bytes(whole, Machine::Aarch64, crc32c).unwrap();
     assert_eq!(rebuilt.pages(), whole.pages());
     for i in 0..whole.pages() {

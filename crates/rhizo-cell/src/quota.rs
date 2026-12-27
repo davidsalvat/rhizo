@@ -133,6 +133,15 @@ struct Pot(AtomicI64);
 /// split needs, so that a cell at its limit can always split one.
 const LARGE_COUNT: u64 = LARGE_PAGE_SIZE / FRAME_SIZE + 1;
 
+/// Frames a page of `size` counts in a family.
+#[inline(always)]
+pub const fn count(size: PageSize) -> u64 {
+    match size {
+        PageSize::Small => 1,
+        _ => LARGE_COUNT,
+    }
+}
+
 /// Memory set aside for the cells of reserved domains (design D4 of
 /// `add-cell-hierarchy`): what the limits of every live [`Meter`] leave
 /// unused, and what the kernel holds for suspended cells. The kernel's
@@ -186,65 +195,85 @@ impl Meter {
         first
     }
 
-    /// The meter of a copy of this cell, made by the host with a limit of
-    /// its own: it counts all its source maps but the root table, which the
-    /// copy takes next. The host has made sure of `limit` free frames.
-    /// `None` if this meter is not of a family.
-    pub fn fork(&self, limit: u64) -> Option<Self> {
-        self.child(limit, self.limit())
+    /// Whether the meter is of a family.
+    #[inline(always)]
+    pub fn is_family(&self) -> bool {
+        self.pot.is_some()
     }
 
-    /// The meter of a copy of itself this cell asks for, whose limit comes
-    /// out of this cell's at once: no other CPU sees those frames as free.
-    /// `None`, changing nothing, if the limit is below what the copy counts
-    /// from the start, or above what this cell's leaves, or if this meter
-    /// is not of a family.
-    pub fn carve(&self, limit: u64) -> Option<Self> {
-        let left = match self.limit() {
-            own if own < Quota::NONE.frames() => {
-                own.checked_sub(limit).filter(|&l| l >= self.used())?
-            }
-            none => none,
-        };
-        (limit >= self.pages())
-            .then(|| self.child(limit, left))
-            .flatten()
-    }
-
-    /// A copy's meter with `limit`, this one's limit becoming `own`.
-    fn child(&self, limit: u64, own: u64) -> Option<Self> {
+    /// The family's pot, for checks: which it is, and the frames in it.
+    pub fn pot(&self) -> Option<(usize, i64)> {
         let pot = self.pot.as_ref()?;
-        let shared = self.pages() - 1;
-        let more = held(shared, limit) as i64 + held(self.used(), own) as i64
-            - held(self.used(), self.limit()) as i64;
-        pot.0.fetch_add(shared as i64, Ordering::Relaxed);
-        RESERVE.add(more + shared as i64);
-        self.put_limit(own);
-        Some(Self {
-            used: Counter::new(shared),
-            limit: Counter::new(limit),
-            heap: Counter::new(0),
-            ahead: Counter::new(0),
-            cap: Counter::new(limit),
-            restoring: Counter::new(false),
-            copied: Counter::new(0),
-            budget: Counter::new(0),
-            rooms: Counter::new(0),
-            queues: Counter::new(0),
-            pot: Some(pot.clone()),
-        })
+        let which = Arc::as_ptr(pot) as usize;
+        Some((which, pot.0.load(Ordering::Relaxed)))
     }
 
-    /// Ends the meter of a cell made with [`carve`](Self::carve), whose page
-    /// tables are gone: its limit goes back to `parent` at once.
-    pub fn end_into(self, parent: &Self) {
-        let limit = match parent.limit() {
-            own if own < Quota::NONE.frames() => own + self.limit(),
-            none => none,
-        };
-        let more = held(parent.used(), limit) as i64 - held(parent.used(), parent.limit()) as i64;
-        parent.put_limit(limit);
-        RESERVE.add(self.leave() + more);
+    /// The meter of a copy of this cell, without a limit yet: it counts all
+    /// its source maps but the root table, which the copy takes next. With
+    /// it, how many frames the pot got for that, for the caller to add to
+    /// the [`RESERVE`]: in one step with the copy's limit, which the host
+    /// has made sure of (its own copy) or takes from the source's (a cell's
+    /// copy of itself). `None` if this meter is not of a family.
+    #[must_use]
+    pub fn fork(&self) -> Option<(Self, i64)> {
+        let shared = self.pages() - 1;
+        self.member(shared).map(|m| (m, shared as i64))
+    }
+
+    /// A meter without a limit for `pages` of the pages this one counts,
+    /// which a snapshot of its cell refers to (design D6 of
+    /// `count-inherited-memory`). `None` if this one is not of a family.
+    #[must_use]
+    pub fn refer(&self, pages: u64) -> Option<Self> {
+        let snapshot = self.member(pages)?;
+        RESERVE.add(pages as i64);
+        Some(snapshot)
+    }
+
+    /// Splits the meter of a cell that is suspended, whose snapshot refers
+    /// to `pages` of its pages: a meter for the snapshot, and one for what
+    /// the cell maps until its tables are gone. This one keeps the limit, the
+    /// kernel memory and the count of the snapshot's pages, of no family.
+    /// `None`, changing nothing, if it is not of one.
+    #[must_use]
+    pub fn suspend(&mut self, pages: u64) -> Option<(Self, Self)> {
+        let snapshot = self.refer(pages)?;
+        let mut mapped = Self::new(self.pages(), Quota::NONE.frames());
+        mapped.pot = self.pot.take();
+        self.set_pages(pages);
+        Some((snapshot, mapped))
+    }
+
+    /// Joins the family of `snapshot`, which the cell of this meter is
+    /// restored from: it shares nothing yet.
+    pub fn join(&mut self, snapshot: &Self) {
+        self.pot.clone_from(&snapshot.pot);
+    }
+
+    /// Leaves the family: the cell has private copies of what it shared, and
+    /// gave everything back through this meter. What is still counted is
+    /// mapped by others.
+    pub fn leave_family(&mut self) {
+        let pages = self.pages();
+        self.set_shared(self.used() - pages, -(pages as i64));
+        self.pot = None;
+    }
+
+    /// Counts `pages` fewer: the cell restored from this snapshot has them
+    /// from now on, and counts them. `tables` more in the pot, for those it
+    /// maps as a 2 MiB page.
+    pub fn hand_over(&self, pages: u64, tables: i64) {
+        self.set_shared(self.used() - pages, tables);
+    }
+
+    /// A meter of this family without a limit that counts `pages` that this
+    /// one counts too, and has put them in the pot.
+    fn member(&self, pages: u64) -> Option<Self> {
+        let pot = self.pot.as_ref()?;
+        pot.0.fetch_add(pages as i64, Ordering::Relaxed);
+        let mut member = Self::new(pages, Quota::NONE.frames());
+        member.pot = Some(pot.clone());
+        Some(member)
     }
 
     /// Makes the pages and page tables of `pt`, the memory of a cell that
@@ -278,11 +307,10 @@ impl Meter {
         true
     }
 
-    /// Makes this meter, of a cell without a limit whose memory is `pt`, the
-    /// first of a family, still without a limit (design D2 of
-    /// `count-inherited-memory`): what the cell shares becomes the host's,
-    /// and it counts the rest. The caller has made sure of a free frame for
-    /// each 2 MiB page the cell maps.
+    /// Makes this meter, of a cell whose memory is `pt`, the first of a
+    /// family (design D2 of `count-inherited-memory`): what the cell shares
+    /// becomes the host's, and it counts the rest. A 2 MiB page counts one
+    /// frame more from now on, which a limit may leave no room for.
     pub fn start_family<F: EntryFormat>(
         &mut self,
         pt: &PageTable<F>,
@@ -300,10 +328,9 @@ impl Meter {
                 _ => large += 1,
             }
         });
-        self.used
-            .set(pages + large * LARGE_COUNT + self.heap.get().div_ceil(FRAME_SIZE));
-        self.pot = Some(Arc::new(Pot(AtomicI64::new(large as i64))));
-        RESERVE.add(large as i64);
+        self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
+        let heap = self.heap.get().div_ceil(FRAME_SIZE);
+        self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);
     }
 
     /// Ends the meter of a cell whose memory went back through it: its whole
@@ -369,6 +396,23 @@ impl Meter {
         own.0.fetch_add(pot, Ordering::Relaxed);
         RESERVE.add(held(used, limit) as i64 - held(self.used(), limit) as i64 + pot);
         self.used.set(used);
+    }
+
+    /// Counts `count` frames fewer in a family, `freed` of them free again.
+    /// While others hold the page, what the limit leaves grows by what the
+    /// pot loses: most of what a copy gives back as it ends.
+    #[inline(always)]
+    fn gave_back(&self, count: u64, freed: u64) {
+        let used = self.used();
+        match &self.pot {
+            Some(pot)
+                if freed == 0 && used <= self.limit() && self.limit() < Quota::NONE.frames() =>
+            {
+                pot.0.fetch_sub(count as i64, Ordering::Relaxed);
+                self.used.set(used - count);
+            }
+            _ => self.set_shared(used - count, freed as i64 - count as i64),
+        }
     }
 
     /// Frames counted.
@@ -882,11 +926,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
                 let count = size.bytes() / FRAME_SIZE;
                 return meter.set_used(used - meter.back(count, freed));
             }
-            let count = match size {
-                PageSize::Small => 1,
-                _ => LARGE_COUNT,
-            };
-            meter.set_shared(used - count, freed as i64 - count as i64);
+            meter.gave_back(count(size), freed);
         });
     }
 
@@ -896,7 +936,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             let used = meter.used();
             match meter.pot {
                 None => meter.set_used(used - meter.back(counted, freed)),
-                Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
+                Some(_) => meter.gave_back(counted, freed),
             }
         });
     }
@@ -920,8 +960,28 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.frames.split(phys)
     }
 
-    fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
-        let count = size.bytes() / FRAME_SIZE;
+    /// Another mapping of a page a family counts is one frame more to copy
+    /// it to.
+    #[inline(always)]
+    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
+        let shared = self.frames.try_share(phys, size);
+        if shared && self.counts(phys) {
+            let count = count(size);
+            self.meter
+                .set_shared(self.meter.used() + count, count as i64);
+        }
+        shared
+    }
+
+    /// In a family, a snapshot of its cell counted the page until now, and
+    /// what it put in the pot for it stays there.
+    #[inline(always)]
+    fn adopt(&mut self, phys: u64, size: PageSize) -> bool {
+        let count = match size {
+            _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
+            _ if self.frames.is_kept(phys) => return true,
+            _ => count(size),
+        };
         let used = self.meter.used() + count;
         // One being restored is the cell's already, whatever the limit.
         let fits = used <= self.meter.cap.get() || self.meter.restoring.get();
@@ -929,6 +989,15 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             self.meter.set_used(used);
         }
         fits
+    }
+
+    fn unadopt(&mut self, phys: u64, size: PageSize) {
+        if !self.meter.is_family() {
+            self.frames.share(phys, size);
+            self.free(phys, size);
+        } else if self.counts(phys) {
+            self.meter.set_used(self.meter.used() - count(size));
+        }
     }
 
     fn metered(&self) -> Option<(u64, u64)> {

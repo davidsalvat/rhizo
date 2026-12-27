@@ -186,6 +186,8 @@ anybody.
 counts its pages. The template stays a member of its family, as a suspended
 cell does: it keeps its count, its limit, what is set aside and its place in
 the pot. `RESERVE` does not change. Its copies count its pages, as forks do.
+Only a root's limit goes, with what it left set aside: nobody gets it back,
+and the template never runs again.
 
 This is what keeps a child's limit exact. The tree gives it back to the
 parent when the template is dropped, not when the cell is frozen, and copies

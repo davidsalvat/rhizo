@@ -281,7 +281,8 @@ pub fn rebuild(diff: &[u8], base: &[u8], crc: Crc32c) -> Result<Vec<u8>, FormatE
         }
     };
     let base = Snapshot::from_bytes(base.to_vec(), machine, crc)?;
-    let whole = Snapshot::from_bytes_on(diff.to_vec(), machine, crc, |_| Some(&base), |_, _| {})?;
+    let whole =
+        Snapshot::from_bytes_on(diff.to_vec(), machine, crc, |_| Some(&base), |_, _, _| {})?;
     Ok(whole.sealed(whole.bytes.clone(), crc))
 }
 
