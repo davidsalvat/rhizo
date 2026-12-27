@@ -88,25 +88,27 @@ a volume that is being attached is never grown meanwhile. In this order:
 1. **Checks:** no less than now in both, within the room, not failed.
 2. **Memory:** if attached, sets aside what the new shape needs more, by the
    check every attach passes (all volumes at most a quarter of the memory
-   cells share). The old bitmaps count beside the new ones until step 3 is
-   over. Refused for memory, it says what it needs and what is left.
-3. **Both bitmaps get longer**, from that memory, under the volume's lock.
-   The search for a free place reads them up to the new shape's end, so they
-   come before the shape.
-4. **The table** with the new shape is written and flushed.
-5. **Only then the shape of the attached volume grows.** Nothing past the old
-   limits can be on disk before the table on disk allows it.
+   cells share), and takes from it both bitmaps in their new length. The old
+   ones count beside them until step 4 is over. Refused for memory, it says
+   what it needs and what is left.
+3. **The table** with the new shape is written and flushed.
+4. **Only then the attached volume grows**, under its lock, held once: what
+   the old bitmaps say is copied into the new ones, which take their place,
+   and the shape is raised. Nothing past the old limits can be on disk before
+   the table on disk allows it. The old bitmaps are freed after the lock.
 
-A refusal in steps 1 to 3 gives back what was taken, and the volume goes on
-as it was. Its cells run all the time; they wait for its lock in step 3 only.
-From 1 to 10 GiB that copies two bitmaps of 32 KiB into two of 320 KiB. The
-time is to be measured (D7).
+A refusal in steps 1 and 2, and a table that could not be written, give back
+what was taken: the volume was not touched. Nothing is left to fail in step 4.
+Its cells run all the time; they wait for its lock in step 4 only. From 1 to
+10 GiB that copies two bitmaps of 32 KiB into two of 320 KiB, which were
+allocated and cleared before. The time in the kernel is to be measured (D7);
+on a host the copy took 2 us, 14 at most of 200.
 
-**A power loss** before the header of step 4 is on disk leaves the old limits,
+**A power loss** before the header of step 3 is on disk leaves the old limits,
 after it the new ones. Both are right for what the volume holds: all of it is
 within the old limits, which the new ones include.
 
-**If the write of step 4 fails**, nobody knows which of the two tables the disk
+**If the write of step 3 fails**, nobody knows which of the two tables the disk
 has. The growth is answered as failed and the attached volume keeps its old
 limits, which either table allows. Today the next job on the store then reads
 the table again. **That does not end the doubt:** after a failed flush the host
@@ -136,10 +138,10 @@ way with what it acknowledged. So it is a task of its own, before growing
 **The log in use gets longer in the middle of its generation.** A record may
 then go past the old end. This volume never wrote there, so what is there is
 zeros or a removed volume's blocks, which carry another identity: they do not
-count, as behind the end of any log today. A commit begun before step 5 stays
+count, as behind the end of any log today. A commit begun before step 4 stays
 within the old end.
 
-A volume that is not attached needs steps 1 and 4 only. One that failed is
+A volume that is not attached needs steps 1 and 3 only. One that failed is
 refused until it is attached again: its last commit is in doubt, and nothing
 should be added to that.
 
@@ -198,7 +200,7 @@ moving anything. That is the better change if the need comes.
 - No gated count should move: the limits are read from the same fields, and
   the layout is computed where it is today.
 - New: `volume.grow_ms`, from 1 to 10 GiB while attached, and in the same run
-  the longest hold of the volume's lock (step 3). Past 100 us, the bitmaps are
+  the longest hold of the volume's lock (step 4). Past 100 us, the bitmaps are
   kept in pieces. Reported, not gated.
 
 ## Hostile inputs
@@ -221,5 +223,4 @@ not tested.
 
 1. The room goes into version 1 now, before #834 (D5).
 2. The default room (D2).
-3. The control protocol version for the new request is 19, or a lower one if
-   this lands before 17 and 18.
+3. The control protocol version for the new request is 18.
