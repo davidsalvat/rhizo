@@ -21,6 +21,7 @@ pub mod format;
 mod steps;
 mod turns;
 
+pub use commit::Growth;
 pub use steps::Steps;
 pub use turns::Turns;
 

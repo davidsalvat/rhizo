@@ -1279,19 +1279,22 @@ fn cmd_check() -> Result {
         "-D",
         "warnings",
     ])?;
-    step(&format!("clippy (kernel, {})", arch.id()));
-    cargo(&[
-        "clippy",
-        "-p",
-        KERNEL_PACKAGE,
-        "--target",
-        arch.target(),
-        "--features",
-        "ktest",
-        "--",
-        "-D",
-        "warnings",
-    ])?;
+    // The two between them hold nearly all of its code.
+    for features in ["ktest", "control"] {
+        step(&format!("clippy (kernel, {}, `{features}`)", arch.id()));
+        cargo(&[
+            "clippy",
+            "-p",
+            KERNEL_PACKAGE,
+            "--target",
+            arch.target(),
+            "--features",
+            features,
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    }
     step("host tests");
     cargo(&[
         "test",

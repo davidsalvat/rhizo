@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Why a volume is not made or removed.
+/// Why a volume is not made, removed or grown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableError {
     /// Not a name a volume can have, or a size it cannot have.
@@ -23,6 +23,10 @@ pub enum TableError {
     NotFound,
     /// The store has [`VOLUMES`], or no hole large enough for the volume.
     Full,
+    /// To grow it: less than it has.
+    Smaller,
+    /// To grow it: more than this, the most it was made for.
+    Largest(Shape),
 }
 
 fn write(at: u64, block: Box<Block>) -> Op {
@@ -127,6 +131,36 @@ impl Table {
         }
         ops.push(Op::Flush);
         ops.extend(next.write(crc));
+        Ok((next, ops))
+    }
+
+    /// The table with volume `name` grown to `blocks` and `files` within its
+    /// room, and what puts it there, as for [`write`](Self::write): nothing
+    /// if it has that size already. If the volume is attached, it keeps its
+    /// limits until all of that is done, and then takes the new ones
+    /// ([`Growth`](super::Growth)); if any of it fails, it keeps them.
+    pub fn grow(
+        &self,
+        name: &[u8],
+        blocks: u32,
+        files: u32,
+        crc: Checksum,
+    ) -> Result<(Self, Vec<Op>), TableError> {
+        let mut next = self.clone();
+        let of_name = next.volumes.iter_mut().find(|v| v.name == name);
+        let Entry { shape, room, .. } = of_name.ok_or(TableError::NotFound)?;
+        if blocks < shape.blocks || files < shape.files {
+            return Err(TableError::Smaller);
+        }
+        if blocks > room.blocks || files > room.files {
+            return Err(TableError::Largest(*room));
+        }
+        (shape.blocks, shape.files) = (blocks, files);
+        if next == *self {
+            return Ok((next, Vec::new()));
+        }
+        next.generation += 1;
+        let ops = next.write(crc);
         Ok((next, ops))
     }
 

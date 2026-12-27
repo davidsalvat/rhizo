@@ -401,6 +401,15 @@ impl Volume {
         })
     }
 
+    /// Lets this attached volume hold what `more` says, once the table that
+    /// says so is durable and not before: what it acknowledges from then on
+    /// may be past its old limits. The commit under way goes on. `false`,
+    /// having changed nothing, if `more` is another volume's or smaller.
+    pub fn grow(&self, mut more: store::Growth) -> bool {
+        // What it had for the old limits is freed without the lock.
+        self.with(|t| t.grow_disk(&mut more))
+    }
+
     /// The last commit a power loss leaves whole.
     pub fn durable(&self) -> Result<u64> {
         self.with(|t| {
