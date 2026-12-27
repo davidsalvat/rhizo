@@ -187,6 +187,13 @@ pub trait Frames {
         let _ = (phys, size);
         true
     }
+    /// Undoes an [`adopt`](Self::adopt) that counted the page at `phys`:
+    /// its holder has it back.
+    fn unadopt(&mut self, phys: u64, size: PageSize) {
+        // One more reference and its free give back the count.
+        self.share(phys, size);
+        self.free(phys, size);
+    }
     /// The frames counted against a quota and the quota's limit, in
     /// frames, when these frames are metered; `None` otherwise.
     fn metered(&self) -> Option<(u64, u64)> {

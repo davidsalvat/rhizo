@@ -70,6 +70,14 @@ pub trait PhysicalMemory {
         }
     }
 
+    /// Fills the `len` bytes at physical address `phys`, both multiples of
+    /// 8, with zeros: for less than a frame.
+    fn zero(&mut self, phys: u64, len: u64) {
+        for offset in (0..len).step_by(8) {
+            self.write_u64(phys + offset, 0);
+        }
+    }
+
     /// Copies `out.len()` bytes starting at physical address `phys` (any
     /// alignment) into `out`.
     fn read_bytes(&self, phys: u64, out: &mut [u8]) {

@@ -1705,6 +1705,7 @@ fn closing_refuses_what_would_change_the_subtree() {
     child(&mut t, 3, 2, limits(4 * MIB, 1)).unwrap();
     child(&mut t, 4, 1, limits(4 * MIB, 1)).unwrap();
     t.add_root(7, spec(limits(4 * MIB, 0)), 0).unwrap();
+    t.add_root(8, spec(limits(128 * MIB, 32)), 0).unwrap();
     assert_eq!(t.closing_top(3), None);
     t.seal(2).unwrap();
     t.seal(7).unwrap();
@@ -1739,6 +1740,12 @@ fn closing_refuses_what_would_change_the_subtree() {
         Err(Error::Closing)
     );
     assert_eq!(t.set_cpus(7, 0b10), Err(Error::Closing));
+    assert_eq!(t.rekey(3, 60), None, "no resume inside");
+    // Nor does a cell move with a walk's top below it.
+    assert_eq!(
+        t.reparent(1, 8, Actor::Host, &none, 0, &mut f),
+        Err(Error::Closing)
+    );
     assert_eq!(t, before, "refusals change nothing");
     // A walk inside keeps the outermost top.
     t.seal(3).unwrap();

@@ -110,7 +110,7 @@ fn neighbours<F: EntryFormat>(
         0,
         mem,
         frames,
-        |_, _| {},
+        |_, _, _| {},
         true,
     );
     space::destroy(pt, mem, frames);

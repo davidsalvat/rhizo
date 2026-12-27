@@ -2,6 +2,10 @@
 //! waking sleepers and idling until the next deadline.
 
 use super::*;
+use rhizo_cap::Tree;
+
+/// The scheduler of a host's cells.
+pub(super) type Sched = Scheduler<Box<Live>, Option<Fair>>;
 
 /// What the CPUs running a host's cells share (design D3 of
 /// `add-smp-scheduling`), behind one lock taken only to take a cell, give
@@ -14,7 +18,7 @@ pub(super) struct Shared {
     /// sleepers (spec `scheduling`); round robin, or by weight once the
     /// tree needs it, and within exclusive CPU sets once a domain has one
     /// ([`Host::reshare`]).
-    pub(super) sched: Scheduler<Box<Live>, Option<Fair>>,
+    pub(super) sched: Sched,
     /// Cells that ended since the host last looked ([`Host::collect`]).
     pub(super) ended: Vec<Finished>,
     /// Cells taken out of `sched`, running on a CPU.
@@ -45,6 +49,30 @@ pub(super) struct Shared {
     pub(super) claimed: Option<Box<Live>>,
     /// Parking under memory pressure (design D4 of `park-idle-cells`).
     pub(super) pressure: park::Pressure,
+    /// The cells walks over a subtree stopped, neither in `sched` nor
+    /// running (design D3 of `tree-in-parts`).
+    pub(super) closing: Closing,
+}
+
+impl Shared {
+    /// The live cells: queued, asleep, running or stopped.
+    pub(super) fn live(&self) -> usize {
+        self.sched.len() + self.running + self.closing.len()
+    }
+
+    /// Live cell `id` that no CPU runs, where it is: in the scheduler, or
+    /// stopped by a walk, found through `tree`.
+    #[inline(always)]
+    pub(super) fn find_mut(&mut self, tree: Option<&Tree>, id: u32) -> Option<&mut Box<Live>> {
+        // Asked first: the scheduler looks through every queue for a cell it
+        // does not have.
+        if let Some(tree) = tree
+            && let Some(live) = self.closing.find_mut(tree, id)
+        {
+            return Some(live);
+        }
+        self.sched.find_mut(id)
+    }
 }
 
 /// The cell a host operation waits for while a CPU runs it (0: none): the
@@ -146,7 +174,8 @@ pub(super) enum Take {
     /// Wait for work until this time (or a wake-up, or for ever).
     Wait(Option<u64>),
     /// Cells ended that the boot CPU has not looked at: look first (its
-    /// stop condition may hold now).
+    /// stop condition may hold now). On any CPU: look for a cell again,
+    /// the one found is stopped.
     Look,
     /// No cell can ever run again in this run.
     Done,
@@ -248,11 +277,20 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             s.sched
                 .wake_due(q, now, |live| live.ready = live.ready.due(now));
         }
-        let next = if oldest {
+        let mut next = if oldest {
             s.sched.next_oldest(now)
         } else {
             s.sched.next(cpu, now)
         };
+        // The cells of a closing subtree do not run (design D3 of
+        // `tree-in-parts`).
+        if !s.closing.is_empty() && next.is_some() {
+            next = next.and_then(|live| stop(s, live));
+            if next.is_none() {
+                stopped(s, cpu, now, before);
+                return Take::Look;
+            }
+        }
         if s.idle & !(1 << cpu) != 0 && s.sched.sets().is_some() {
             wake_classes(s, cpu, now);
         }
@@ -331,7 +369,7 @@ fn wake_classes(s: &Shared, cpu: usize, now: u64) {
     let mut wake = s.sched.wanting(idle, None);
     for g in s.gangs.offering(now) {
         let may = s.sched.allowed(g.1);
-        if may & 1 << cpu == 0 && !s.sched.held(g.1) {
+        if may & 1 << cpu == 0 && open(&s.sched, &s.closing, g) {
             wake |= idle & may & (idle & may).wrapping_neg();
         }
     }
@@ -342,12 +380,14 @@ fn wake_classes(s: &Shared, cpu: usize, now: u64) {
 /// `add-cell-hierarchy`) and no used-up cap holds (design D2 of
 /// `charge-gangs`).
 fn join(s: &mut Shared, cpu: usize, now: u64) -> Option<GangPtr> {
-    let sched = &s.sched;
-    s.gangs.join_where(cpu, now, |g| may_join(sched, cpu, g))
+    let (sched, closing) = (&s.sched, &s.closing);
+    let may = |g: GangPtr| sched.allowed(g.1) & 1 << cpu != 0 && open(sched, closing, g);
+    s.gangs.join_where(cpu, now, may)
 }
 
-fn may_join(sched: &Scheduler<Box<Live>, Option<Fair>>, cpu: usize, g: GangPtr) -> bool {
-    sched.allowed(g.1) & 1 << cpu != 0 && !sched.held(g.1)
+/// Whether CPUs may join `g`: no used-up cap holds it, no walk stops it.
+fn open(sched: &Sched, closing: &Closing, g: GangPtr) -> bool {
+    !sched.held(g.1) && !closing.stops(g.1)
 }
 
 #[cfg(any(feature = "ktest", feature = "control"))]
@@ -358,10 +398,11 @@ impl Host {
     /// does one whose sleep ended, for any CPU: this one's next look for a
     /// cell queues it.
     pub fn wants_cpu(&self) -> bool {
+        self.lend(); // a wake-up may be a stopped cell's
         self.shared.with(|s| {
             let now = now_ns();
             wake_woken(s, 0, || now);
-            let gang = |g| may_join(&s.sched, 0, g);
+            let gang = |g: GangPtr| s.sched.allowed(g.1) & 1 != 0 && open(&s.sched, &s.closing, g);
             s.sched.is_wanted(0)
                 || s.sched.next_wake().is_some_and(|at| at <= now)
                 || s.gangs.offering(now).any(gang)
@@ -372,6 +413,7 @@ impl Host {
     /// answers the host, so requests hold them all up (design D2 of
     /// `requests-leave-the-cpu`).
     pub fn any_ready(&self) -> bool {
+        self.lend(); // as above
         self.shared.with(|s| {
             let now = now_ns();
             wake_woken(s, 0, || now);
@@ -389,15 +431,16 @@ impl Host {
 }
 
 /// The earliest deadline of the cells that are not running, but for the
-/// gangs no idle CPU may join for it: those a used-up cap holds, and those
-/// whose exclusive CPUs are all busy (each looks at its slice's end, or as
-/// it goes idle). A deadline that has come at `now` and `cpu` may not join
+/// gangs no idle CPU may join for it: those a used-up cap holds or a walk
+/// stops, and those whose exclusive CPUs are all busy (each looks at its
+/// slice's end, or as it goes idle). A deadline that has come at `now` and `cpu` may not join
 /// for counts no more: `wake_classes` just woke a CPU that may.
 fn next_wake(s: &Shared, cpu: usize, now: u64) -> Option<u64> {
     let idle = u64::from(s.idle);
     let gangs = s.gangs.next_wake(|g, at| {
         let may = s.sched.allowed(g.1);
-        may & idle != 0 && (at > now || may & 1 << cpu != 0) && !s.sched.held(g.1)
+        let ours = at > now || may & 1 << cpu != 0;
+        may & idle != 0 && ours && open(&s.sched, &s.closing, g)
     });
     match (s.sched.next_wake(), gangs) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -437,6 +480,17 @@ fn cover(s: &mut Shared, cpu: usize, now: u64, before: u64) {
     wake_cpus(wake);
 }
 
+/// `cpu` filed the cell it took as stopped, and looks again at once: the
+/// sleepers its look queued are the others' too.
+#[cold]
+#[inline(never)]
+fn stopped(s: &mut Shared, cpu: usize, now: u64, before: u64) {
+    s.idle &= !(1 << cpu);
+    if s.idle != 0 || s.timer.armed().is_some() {
+        cover(s, cpu, now, before);
+    }
+}
+
 /// Wakes the cells whose sockets changed since the last call (design D2 of
 /// `add-socket-wait-queues`): a waiting one joins `cpu`'s queue and makes
 /// its calls again; any other is nudged ([`Shared::nudged`]). Called under
@@ -466,17 +520,25 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
     }
 }
 
-/// Wakes cell `id`, or nudges it.
+/// Wakes cell `id`, or nudges it: under the sockets' lock too.
 #[inline(always)]
 fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
-    let waited = s.sched.wake(cpu, id, |live| {
+    let look = |live: &mut Box<Live>| {
         live.cell.threads.wake_io();
         live.ready = live.ready.net_change(now);
         live.io_woken = prof::on();
-    });
-    if !waited {
-        s.nudged.insert(id);
+    };
+    if s.sched.wake(cpu, id, look) {
+        return;
     }
+    // Stopped, it takes the wake-up where it is.
+    if !s.closing.is_empty()
+        && let Some(live) = lent_tree().and_then(|t| s.closing.find_mut(t, id))
+    {
+        look(live);
+        return;
+    }
+    s.nudged.insert(id);
 }
 
 /// [`wake_all`] of the cells that wait for a file lock. Out of line: a
@@ -484,15 +546,18 @@ fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
 #[cold]
 #[inline(never)]
 fn wake_freed(s: &mut Shared, cpu: usize, now: u64) {
-    for id in take_freed() {
-        wake_one(s, cpu, now, id);
-    }
+    let freed = take_freed();
+    NET.with(|_| {
+        for id in freed {
+            wake_one(s, cpu, now, id);
+        }
+    });
 }
 
 /// Lets the threads of `live` waiting on descriptors look again if a
 /// socket they waited on changed while the cell was out of the waiting set.
 #[inline(always)]
-fn nudge(s: &mut Shared, live: &mut Live) {
+pub(super) fn nudge(s: &mut Shared, live: &mut Live) {
     if !s.nudged.is_empty() {
         nudged(s, live);
     }
@@ -730,7 +795,8 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
             let (pt, meter) = (PageTable::from_root(live.cell.root), &live.frames);
-            sharing(live.shares, || match meter.limit() < Quota::NONE.frames() {
+            let counted = meter.limit() < Quota::NONE.frames() || meter.is_family();
+            sharing(live.shares, || match counted {
                 true => destroy_limited(pt, meter),
                 false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
             });
@@ -787,7 +853,8 @@ pub(super) fn run_cpu(shared: u64) -> u64 {
             Take::Run(live, now) => run_slice(shared, cpu, live, now, true),
             Take::Join(gang, nudged) => join_gang(shared, cpu, gang, nudged),
             Take::Wait(wake) => wait(wake),
-            Take::Done | Take::Look => wait(None),
+            Take::Look => {}
+            Take::Done => wait(None),
             Take::Stop => break,
         }
     }

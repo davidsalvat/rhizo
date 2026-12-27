@@ -48,6 +48,12 @@ impl PhysicalMemory for DirectMap {
         unsafe { mem::zero_page(Self::virt(frame) as *mut u8) }
     }
 
+    fn zero(&mut self, phys: u64, len: u64) {
+        let _copy = copying();
+        // SAFETY: as for `write_u64`; the range is RAM owned by the caller.
+        unsafe { core::ptr::write_bytes(Self::virt(phys) as *mut u8, 0, len as usize) }
+    }
+
     fn read_bytes(&self, phys: u64, out: &mut [u8]) {
         let _copy = copying();
         let src = Self::virt(phys) as *const u8;

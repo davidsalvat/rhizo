@@ -189,12 +189,16 @@ impl Host {
                 .alloc()
                 .or_else(|| limited.then(|| cell_frames(&Meter::new(0, 1)).alloc())?)
         };
-        let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut root) else {
+        let pt = match user::CELL_ROOT_HAS_KERNEL_HALF {
+            true => {
+                let kernel = user::cell_kernel_half();
+                PageTable::<Format>::with_upper_half(&mut DirectMap, &mut root, &kernel)
+            }
+            false => PageTable::<Format>::new(&mut DirectMap, &mut root),
+        };
+        let Ok(pt) = pt else {
             return Err(snapshot);
         };
-        if user::CELL_ROOT_HAS_KERNEL_HALF {
-            pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
-        }
         let now = now_ns();
         let mut cell = snapshot.cell(id, pt.root(), now);
         cell.cpu = profile;
@@ -293,6 +297,10 @@ impl Host {
         if limit != u64::MAX || back && !self.held_aside.is_empty() {
             self.limit_resumed(&mut live, limit, if back { origin } else { id });
         }
+        if let Some(meter) = lazy.snapshot().meter() {
+            live.frames.join(meter);
+            live.shares = true;
+        }
         if mode == Resume::Eager {
             // Short of frames, what is left stays pending, restored lazily.
             // Its limit refuses none of them: it held them before.
@@ -374,6 +382,9 @@ impl Host {
                 &mut cell_frames(&live.frames),
             )
         });
+        if live.frames.is_family() {
+            live.frames.end(); // what it counted below tables others share
+        }
     }
 
     /// Puts back a cell taken out of the scheduler: asleep until `wake`, or
