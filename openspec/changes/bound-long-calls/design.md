@@ -32,7 +32,7 @@ Times with "about" are estimates from the instructions, at 3 per nanosecond.
 | `mmap` of a file, its first time | 4 KiB | 2,867 | 2,931 | 256 MiB | 41 to 69 ms |
 | the same again | 4 KiB | 758 | 696 | 256 MiB | 4 to 6 ms |
 | `ftruncate` to 0, blocks shared with the page cache | 4 KiB | 14 | 16 | 256 MiB | about 0.3 ms |
-| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 0.9 to 1.8 ms |
+| last `close` or `unlink` of a file | 4 KiB | 168 | 178 | 256 MiB | 1.2 to 3.1 ms (D5) |
 | `writev` of 1,024 entries, 1 byte each | call | 1.1 M | 1.0 M | as shown, plus its bytes | 0.12 to 0.16 ms |
 | `getdents64`, 64 KiB | call | 0.9 M | 0.9 M | as shown | about 0.3 ms |
 
@@ -119,13 +119,14 @@ the host asks.
 | Work | Piece | Most instructions in it |
 |---|---|---|
 | `getrandom` | 16 KiB | 0.43 M |
-| `read`, `write`, `readv`, `writev`, console | 64 KiB, or 1,024 entries | 1.1 M |
+| `read`, `write`, `readv`, `writev` on files | 64 KiB, or 1,024 entries | 1.1 M |
+| console | 4 KiB | not counted: the device's time |
 | memory calls | up to the next 2 MiB boundary | 1.5 M (a file's first `mmap`) |
-| freeing a file's blocks (D5) | 512 blocks | 0.1 M |
 
 The bound: **1.5 M instructions between two looks, 0.3 to 0.6 ms** on KVM,
-a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Console
-steps also write to a device, whose time is the VMM's.
+a tenth of the 5 ms that #549 and the parts of `tree-in-parts` take. Freeing
+a file's blocks is the exception, 3.1 ms at most (D5). Console steps also
+write to a device, whose time is the VMM's.
 
 **Nothing is added to a short call.** Both questions, the clock's included,
 sit between two pieces, so a call of one piece asks neither. `syscall`,
@@ -162,12 +163,18 @@ result. The rule becomes:
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
 
+A count alone does not tell a call that was cut from one that waited, which
+a signal ends. So a call that counts bytes is marked when it is cut:
+`Wait::Cut`, a state of a thread that can run. The mark goes when the thread
+enters the kernel. A fault before that (its code page is gone) ends the call
+with its count.
+
 **Snapshots: no new format version.** Bits 29 to 31 never leave memory.
 When a cell is suspended between two pieces:
 
 | Call | In the snapshot | Why it is right |
 |---|---|---|
-| `read`, `write` and the like | the count | A runnable thread with a count goes on from it, as after a volume's wait |
+| `read`, `write` and the like | the count | The thread goes on from it, as after a volume's wait (D6). With threads beside it, one cut at its descriptor's own offset is saved as a thread that computes, with its count: the others wait for its end after the load too |
 | `getrandom` | nothing: made again from its start | the bytes are random either way |
 | memory calls | nothing: made again from its start | see below |
 
@@ -281,7 +288,26 @@ While such a call is cut:
 
 The mark is the thread's identifier, in the cell's threads. A copy has it
 too, as its tables are as far. In a snapshot it is gone with the progress
-(D2).
+(D2), and set again for a `read` or `write` with its count.
+
+The kernel goes on with a `read` or `write` at the own offset itself, as with
+a memory call. If that call comes to wait for a disk, the mark is gone and
+the others go on, as they do today.
+
+**A limit: other writers' bytes between two pieces.** Linux keeps one `write`
+to a file whole against another. Here a `write` of more than 64 KiB (a print
+of more than 4 KiB) that is cut keeps out only calls that wait for its end:
+
+| Writers of the same bytes, or of the same end of the file | Can they mix? |
+|---|---|
+| Two threads of a cell in `write` or `writev`, on one descriptor or two, `O_APPEND` or not | No: the second waits. Yes once the first waits for a disk half way, as before this change |
+| `pwrite64` beside any of them | Yes |
+| Two prints | Yes |
+| Two cells on a shared volume | Yes: the mark is of one cell |
+
+No byte is lost or written twice, and an append goes on at the end the file has
+by then. Processes that share files will be cells of their own, so the last row
+will hold for their logs too: an open question of `add-cell-processes`.
 
 This is looked at where a cell has several threads and takes its lock
 already, and at each turn of a cell. It comes with the memory calls
@@ -289,15 +315,34 @@ already, and at each turn of a cell. It comes with the memory calls
 
 ## D5. What is not cut by a piece of the range
 
-- **A file's blocks.** `ftruncate`, `close` and `unlink` take the blocks out
-  of the file at once, so every reader sees the change, and the same call
-  frees them in pieces. What is left to free is kept with the cell's files
-  and counts against its memory until it is freed. A suspend frees it
-  first: 4 ms at most.
+- **A file's blocks.** `ftruncate`, the last `close`, `unlink`, a `rename` over
+  a file and an `open` with `O_TRUNC` free them whole. All the files of a cell
+  hold 256 MiB at most (`DATA_MAX`), so that is the most one call frees, and
+  several calls in a row free no more. Last `close` of a removed file, release
+  kernel, KVM, eight times on each machine (four boots); AArch64 was not timed:
+
+  | Machine | 64 MiB | 240 MiB | 256 MiB, scaled |
+  |---|---|---|---|
+  | EPYC 7763 | 0.27 to 0.39 ms | 1.1 to 1.4 ms | 1.2 to 1.5 ms |
+  | Xeon 6975P-C | 0.51 to 0.55 ms | 2.1 to 2.3 ms | 2.2 to 2.5 ms |
+  | EPYC 9V45 | 0.59 to 0.66 ms | 2.3 to 2.9 ms | 2.4 to 3.1 ms |
+
+  This is under the 5 ms of #619, so it is not cut. A cut would need a list of
+  blocks on their way out in the cell's files, counted, freed before a suspend
+  or a copy, and calls that end after their result is known, to take 3 ms off
+  the longest wait of a cell that gives up 256 MiB at once.
+
+  **When to look again:** if `DATA_MAX` is raised past 384 MiB, or a slower
+  machine passes 5 ms. A file system in memory shared by several cells frees
+  under its lock, which the others then wait for just as long.
 - **Pages still in the snapshot.** `munmap` looks at every one of them on
   each call, whatever its length. They are sorted by address, so it looks
-  only at those of its range (task 2.1). In a cell with a memory limit it
-  still counts all that are left, to know what they will take: task 2.2.
+  only at those of its range (task 2.1). In a cell with a memory limit
+  a page is marked when the limit counts its frames, and an unmapping takes
+  off those of its range that have the mark. A page table is taken off with
+  the last 2 MiB of its pages if one call drops them all. One that several
+  calls empty stays counted until the last page is restored or dropped: at most one
+  frame in 512, and never too few.
 
 ## D6. A descriptor closed or replaced under a call
 
@@ -348,6 +393,11 @@ come first. Pending means waiting, or woken and not yet back in its call.
   its call may rightly mean the new file. So a wake marks the thread, and
   its next entry to the kernel clears the mark. Only cells with several
   threads mark or clear.
+- **A call cut between two pieces** (`pread64`, `pwrite64`, the console) can
+  run and was never woken. Its mark is `Wait::Cut` (D2), and a close ends it
+  as a woken one. With `O_SYNC` its bytes are made durable at each cut, as before
+  a wait. One at the descriptor's own offset cannot meet a close: the others
+  wait for its end.
 - **In a snapshot** a marked thread is saved as one that waits on descriptors,
   with the deadline it had. The format has that wait already, and a cell new
   to the scheduler makes all such calls again. A thread waiting for a disk

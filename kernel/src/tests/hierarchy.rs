@@ -881,7 +881,10 @@ fn files_count_after_a_resume() {
             let count = host.counted_frames(hog).expect("live");
             assert!(count.abs_diff(last) <= 2, "{count}, not {last}");
         }
+        // The host's file counts too: room for it, and none for the cell.
+        assert!(host.set_quota(hog, quota(9)));
         assert!(host.write_file(hog, b"/go", b""));
+        assert!(host.set_quota(hog, quota(8)));
         while host.finished(hog).is_none()
             && !host
                 .output(hog)
@@ -1355,8 +1358,10 @@ fn endless_requests_do_not_hold_the_host() {
             *n += usize::from(!look.cells().is_empty());
             assert!(*n <= floods.len() + 1, "not answered in {n} looks");
         }
-        if look.cells().contains(&one) {
-            answers += 1;
+        let given = look.cells().iter().filter(|&&c| c == one).count();
+        if given > 0 {
+            // One look may answer it several times: it asks again meanwhile.
+            answers += given;
             looks = None;
             told = h.output(one).map(<[u8]>::len);
         } else if looks.is_none() && h.waits(one) && h.output(one).map(<[u8]>::len) != told {
@@ -1364,7 +1369,7 @@ fn endless_requests_do_not_hold_the_host() {
         }
         h.finished(one).is_some()
     });
-    assert!(answers > 1, "asked and answered among them");
+    assert_eq!(answers, 7, "each of its requests answered among them");
     assert_eq!(
         host.finished(one).map(|f| f.ending),
         Some(Ending::Exit(0)),

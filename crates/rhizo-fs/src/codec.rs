@@ -270,7 +270,7 @@ pub(crate) fn skip_inode(r: &mut Reader, room: &mut u64) -> core::result::Result
         1 => {
             r.u64()?; // size
             let count = r.count()?;
-            *room += count as u64 * HOLE_COST;
+            *room += count as u64 * SLOT_COST;
             for _ in 0..count {
                 if r.flag()? {
                     r.take(BLOCK)?;
@@ -430,7 +430,7 @@ impl Tables {
             .flat_map(|v| v.mounts.iter().flatten())
         {
             if let Some(live) = m.live.as_ref().filter(|l| l.owner) {
-                let tree = live.volume.with(|t| t.inodes.clone());
+                let tree = live.volume.read(|t| t.inodes.clone());
                 let first = next;
                 next += tree.len() as Ino - 1;
                 owned.push((m.at, tree, first));
@@ -449,7 +449,11 @@ impl Tables {
             )
         };
         for (i, slot) in self.inodes.iter().enumerate() {
-            let Some(inode) = slot.as_deref().filter(|_| !grant(&(i as Ino))) else {
+            // Nor the program's file once it has no name, unless it is open:
+            // nothing in the bytes would refer to it (module `program`).
+            let left_out =
+                |inode: &Inode| grant(&(i as Ino)) || inode.links == 0 && !self.has_open(i as Ino);
+            let Some(inode) = slot.as_deref().filter(|inode| !left_out(inode)) else {
                 out.push(0);
                 continue;
             };
@@ -906,6 +910,7 @@ impl Tables {
             })
             .sum();
         Ok(Tables {
+            program: None,
             inodes,
             descs,
             fds,

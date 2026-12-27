@@ -21,6 +21,7 @@ mod codec;
 mod copies;
 mod dev;
 mod io;
+mod program;
 mod rhizo;
 pub mod store;
 mod view;
@@ -58,7 +59,9 @@ pub const FD_MAX: usize = 1024;
 /// Sockets a cell may hold until the kernel sets its quota
 /// (`rhizo_cell::quota::SOCKETS_DEFAULT`, finding S21).
 pub const SOCKETS_DEFAULT: usize = 256;
-/// Most file data a cell may hold, and the largest file size (bytes).
+/// Most file data a cell may hold, and the largest file size (bytes). One
+/// call frees it whole: raising this makes the longest call longer (design D5
+/// of `bound-long-calls`).
 pub const DATA_MAX: u64 = 256 << 20;
 /// Most files and directories a cell may have (the root included): bounds
 /// the kernel memory its names take, and so how deep a path can nest.
@@ -67,11 +70,10 @@ pub const INODES_MAX: usize = 4096;
 /// cell's memory ([`Tables::charged`]): its directory entry, and the inode
 /// it most often is the only name of (an estimate, on the high side).
 pub const NAME_COST: u64 = 256;
-/// Kernel memory a hole of a file takes, counted against the cell's memory
-/// ([`Tables::charged`]): its slot in the file's block list, twice, as a
-/// list that grew may have room for as many again. A block's slot is left
-/// out, small beside its bytes.
-pub const HOLE_COST: u64 = 16;
+/// Kernel memory the slot of a block, or of a hole, takes in its file's
+/// block list, counted against the cell's memory ([`Tables::charged`]):
+/// twice, as a list that grew may have room for as many again.
+pub const SLOT_COST: u64 = 16;
 /// Kernel memory that keeping a description's place in a directory takes
 /// besides the name, counted against the cell's memory
 /// ([`Tables::charged`]): its entry in a list with room to grow.
@@ -126,6 +128,8 @@ pub enum Error {
     Refused,
     /// The kernel keeps it: `/run/rhizo`, or a read-only view (`EROFS`).
     ReadOnly,
+    /// The file of the running program, opened to write (`ETXTBSY`).
+    TextBusy,
     /// Opened through a view since revoked (`EIO`).
     Io,
     /// Across a view's boundary (`EXDEV`).
@@ -157,6 +161,7 @@ impl Error {
             Error::Invalid => 22,
             Error::TooManySockets => 23,
             Error::TooManyFiles => 24,
+            Error::TextBusy => 26,
             Error::TooBig => 27,
             Error::ReadOnly => 30,
             Error::NoSpace => 28,
@@ -509,7 +514,7 @@ pub struct Tables {
     cwd: Ino,
     /// File blocks held (shared ones included), at most `DATA_MAX / BLOCK`.
     used: u64,
-    /// Holes in the files' block lists, [`HOLE_COST`] each.
+    /// Holes in the files' block lists, [`SLOT_COST`] each.
     holes: u64,
     /// File blocks dropped so far that other files held ([`Tables::kept`]).
     kept: u64,
@@ -542,6 +547,9 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
+    /// The file the cell was started from, held as if open (module
+    /// `program`).
+    program: Option<Ino>,
     /// In a volume's tables, which hold what every cell has open there,
     /// suspended copies too, what is to be known of `fds` and `descs`
     /// without a search (issues #621, #650); no program sees their numbers.
@@ -610,6 +618,7 @@ impl Tables {
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
+            program: None,
             opened: None,
             views: None,
 
@@ -681,8 +690,14 @@ impl Tables {
         }
     }
 
-    /// Whether a description is open on inode `ino`.
+    /// Whether a description is open on inode `ino`, or it is the program's
+    /// file, held as if one were.
     fn is_open(&self, ino: Ino) -> bool {
+        self.program == Some(ino) || self.has_open(ino)
+    }
+
+    /// Whether a description is open on inode `ino`.
+    fn has_open(&self, ino: Ino) -> bool {
         match &self.opened {
             Some(opened) => opened.on.get(ino as usize).is_some_and(|&n| n > 0),
             None => (self.descs.iter().flatten()).any(|d| d.target == Target::Inode(ino)),
@@ -803,20 +818,30 @@ impl Tables {
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, the holes between them, its names, its `epoll`
+    /// ones included, their files' block lists, its names, its `epoll`
     /// interests, and its places in the directories it reads. A fork starts
     /// with its parent's. The volumes of its live views it owns count too
     /// (design D11), and views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let own = self.used * BLOCK as u64
-            + self.holes * HOLE_COST
-            + self.names
-            + self.interests * INTEREST_COST
-            + self.place_bytes;
+        let own = self.charged_apart();
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(Tables::charged),
         }
+    }
+
+    /// [`charged`](Self::charged) without its volumes', which takes no lock.
+    pub fn charged_apart(&self) -> u64 {
+        self.used * BLOCK as u64
+            + (self.used + self.holes) * SLOT_COST
+            + self.names
+            + self.interests * INTEREST_COST
+            + self.place_bytes
+    }
+
+    /// Descriptors open.
+    pub fn descriptor_count(&self) -> usize {
+        self.fds.iter().flatten().count()
     }
 
     /// Bytes of file data these tables dropped so far whose memory nobody
@@ -879,7 +904,7 @@ impl Tables {
             Target::Socket(_) => Kind::Socket,
             Target::View(_) | Target::Revoked => {
                 let file = self.through(fd)?.ok_or(Error::Io)?;
-                return file.with(|t, fd| t.kind(fd));
+                return file.read(|t, fd| t.kind(fd));
             }
         })
     }
@@ -1087,6 +1112,9 @@ impl Tables {
         if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
+        if (flags.write || flags.truncate) && self.program == Some(ino) {
+            return Err(Error::TextBusy);
+        }
         if flags.truncate && flags.write {
             let Inode { links, node } = self.inode(ino);
             match node {
@@ -1108,7 +1136,7 @@ impl Tables {
             .inspect_err(|_| self.free_desc(desc))
     }
 
-    /// Opens, read only, a new file holding `data` (at most one block)
+    /// Opens, read only, a new file holding `data`
     /// that no name refers to: it goes when its last descriptor closes.
     /// `flags` is [`O_PATH_FLAG`] or 0.
     /// How the kernel hands a cell a value of its own, such as its copy
@@ -1124,13 +1152,15 @@ impl Tables {
             self.maybe_free(ino);
             return Err(Error::TooManyFiles);
         };
-        let written = self.write_with(fd, 0, data.len(), |dst| {
-            dst.copy_from_slice(data);
-            dst.len() == data.len()
-        });
-        if written != Ok(Some(data.len())) {
-            self.close(fd)?;
-            return Err(Error::NoSpace);
+        for (i, block) in data.chunks(BLOCK).enumerate() {
+            let written = self.write_with(fd, (i * BLOCK) as u64, block.len(), |dst| {
+                dst.copy_from_slice(block);
+                true
+            });
+            if written != Ok(Some(block.len())) {
+                self.close(fd)?;
+                return Err(Error::NoSpace);
+            }
         }
         Ok(fd)
     }
@@ -1264,7 +1294,7 @@ impl Tables {
             && let Some(file) = self.through(fd)?
         {
             let desc = self.desc(fd)?;
-            file.with(|t, fd| t.file(fd).map(|_| ()))?;
+            file.read(|t, fd| t.file(fd).map(|_| ()))?;
             if desc.flags & 3 == 1 {
                 return Err(Error::BadFd); // O_WRONLY
             }
@@ -1290,7 +1320,7 @@ impl Tables {
         }
         if let Some(file) = through {
             let desc = self.desc(fd)?;
-            let size = file.with(|t, fd| t.file(fd).map(|(_, size)| size))?;
+            let size = file.read(|t, fd| t.file(fd).map(|(_, size)| size))?;
             return Ok(match offset {
                 Some(at) => at,
                 None if desc.flags & O_APPEND_FLAG != 0 => size,
@@ -1325,10 +1355,10 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
-            return file.with(|t, fd| match t.file_of(fd) {
-                Ok((_, file, _)) => Ok(file.read_with(at, len, drain)),
-                Err(_) => t.read_stored(fd, at, len, drain),
-            });
+            if file.stored() {
+                return file.with(|t, fd| t.read_stored(fd, at, len, drain));
+            }
+            return file.read(|t, fd| Ok(t.file_of(fd)?.1.read_with(at, len, drain)));
         }
         let (_, file, _) = self.file_of(fd)?;
         Ok(file.read_with(at, len, drain))
@@ -1336,17 +1366,17 @@ impl Tables {
 
     /// The most a write at byte `at` of file `fd`, within one block, adds
     /// to what the files hold ([`charged`](Self::charged)): nothing in a
-    /// block it has, else a block and the holes before it. And whether
+    /// block it has, else a block and the slots its list grows by. And whether
     /// others hold the block, which the write then copies.
     pub fn write_cost(&self, fd: Fd, at: u64) -> (u64, bool) {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
             // Data of a volume on disk takes no memory of the cell.
-            return file.with(|t, fd| match t.disk() {
-                Some(_) => (0, false),
-                None => t.write_cost(fd, at),
-            });
+            return match file.stored() {
+                true => (0, false),
+                false => file.read(|t, fd| t.write_cost(fd, at)),
+            };
         }
         // Past the largest file the write fails.
         let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
@@ -1354,7 +1384,7 @@ impl Tables {
             Ok((ino, file, _)) => match index::get(&file.blocks, b) {
                 Some(Some(block)) => return (0, self.others_hold(ino, block)),
                 Some(None) => BLOCK as u64,
-                None => BLOCK as u64 + (b - file.blocks.len()) as u64 * HOLE_COST,
+                None => BLOCK as u64 + (b + 1 - file.blocks.len()) as u64 * SLOT_COST,
             },
             Err(_) => BLOCK as u64,
         };
@@ -1373,7 +1403,7 @@ impl Tables {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
-            return file.with(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+            return file.read(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
         }
         let Ok((ino, file, _)) = self.file_of(fd) else {
             return false;
@@ -1397,11 +1427,8 @@ impl Tables {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<Option<usize>> {
-        if self.views.is_some()
-            && let Some(file) = self.through(fd)?
-        {
-            self.may_write(fd, file)?;
-            return Self::write_view(file, at, len, fill);
+        if self.views.is_some() && self.through(fd)?.is_some() {
+            return self.write_through(fd, at, len, fill);
         }
         let (ino, file, _) = self.file_of(fd)?;
         let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
@@ -1502,7 +1529,7 @@ impl Tables {
             },
             Target::View(_) | Target::Revoked => {
                 let file = self.through(fd)?.ok_or(Error::Io)?;
-                file.with(|t, fd| match t.file(fd) {
+                file.read(|t, fd| match t.file(fd) {
                     Err(Error::Io) => Err(Error::Io),
                     file => Ok(file.map_or(0, |(_, size)| size)),
                 })?
@@ -1534,10 +1561,11 @@ impl Tables {
             && let Some(file) = self.through(fd)?
         {
             self.may_write(fd, file)?;
-            return file.with(|t, fd| match t.disk() {
+            let done = file.change(self.room, |t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
             });
+            return self.changed(done);
         }
         let (ino, _, desc) = self.file_of(fd)?;
         if desc.flags & 3 == 0 {
@@ -2111,8 +2139,50 @@ impl Tables {
         if changed[0] == dev::DEV {
             return Err(Error::ReadOnly);
         }
-        self.may_change(&changed)?;
-        self.put_file(path, data)
+        // A volume asks for its own, not for the directory it is mounted on.
+        if let view::Route::Own = self.route(None, path)? {
+            self.may_change(&changed)?;
+        }
+        self.put_file_in(path, data)
+    }
+
+    /// The most [`write_file`](Self::write_file) of `len` bytes to `path`
+    /// adds: the memory it takes, and what these tables then hold more
+    /// ([`charged`](Self::charged)). A file it writes over gives its blocks
+    /// back, but memory only for those nothing else holds. Through a view it
+    /// may add less.
+    pub fn write_file_cost(&self, path: &[u8], len: usize) -> (u64, u64) {
+        let mut parts = path.split(|&b| b == b'/').filter(|p| !p.is_empty());
+        let (mut dir, mut names, mut old) = (ROOT, 0, None);
+        while let Some(part) = parts.next() {
+            match self.step(dir, part) {
+                Ok(next) => dir = next,
+                Err(Error::NotDir) => {
+                    if let Node::Dir { entries, .. } = &self.inode(dir).node {
+                        old = entries.get(part).copied();
+                    }
+                    break;
+                }
+                Err(_) => {
+                    let missing = core::iter::once(part).chain(parts);
+                    names = missing.map(|p| NAME_COST + p.len() as u64).sum();
+                    break;
+                }
+            }
+        }
+        let (block, blocks) = (BLOCK as u64, len.div_ceil(BLOCK) as u64);
+        let (mut held, mut freed) = (0, 0);
+        if let Some(ino) = old
+            && let Node::File(file) = &self.inode(ino).node
+        {
+            let (kept, holes) = file.held();
+            let own = |b: &&Shared| !self.others_hold(ino, b);
+            let alone = file.blocks.iter().flatten().filter(own).count() as u64;
+            let slots = (kept + holes) * SLOT_COST;
+            (held, freed) = (kept * block + slots, alone * block + slots);
+        }
+        let new = names + blocks * (block + SLOT_COST);
+        (new.saturating_sub(freed), new.saturating_sub(held))
     }
 
     fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {

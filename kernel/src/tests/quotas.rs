@@ -7,6 +7,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
+    ktest_case!(pages_given_up_in_the_snapshot_stop_counting),
     ktest_case!(a_copy_starts_with_no_cpu_time_used),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
@@ -33,7 +34,53 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
     ktest_case!(groups_stop_at_the_low_mark),
+    ktest_case!(what_the_host_writes_into_files_counts),
 ];
+
+/// Spec `isolation`, "Files the host writes": they count against the cell's
+/// memory as the cell's own do, a file written over gives back what it held,
+/// and one that does not fit changes and counts nothing, for want of the
+/// cell's limit or of the machine's memory.
+fn what_the_host_writes_into_files_counts() {
+    const BLOCKS: u64 = 10;
+    let data = |blocks: u64| alloc::vec![7; (blocks * FRAME_SIZE) as usize];
+    let mut host = Host::new();
+    let limited = spawn(&mut host, "idle", &[]);
+    let open = spawn(&mut host, "idle", &[]);
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let used = |host: &mut Host, id| host.charged_frames(id).expect("live");
+    let memory = (used(&mut host, limited) + 2 * BLOCKS) * FRAME_SIZE;
+    let quota = Quota {
+        memory,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(limited, quota));
+    for id in [limited, open] {
+        let before = used(&mut host, id);
+        // Two names, in at most a frame more than the data.
+        let holds = |host: &mut Host, blocks| {
+            let more = used(host, id) - before;
+            assert!((blocks..=blocks + 1).contains(&more), "{more} for {blocks}");
+        };
+        assert!(host.write_file(id, b"/made/file", &data(BLOCKS)));
+        holds(&mut host, BLOCKS);
+        assert!(host.write_file(id, b"/made/file", &data(BLOCKS + BLOCKS / 2)));
+        holds(&mut host, BLOCKS + BLOCKS / 2);
+        assert!(host.write_file(id, b"/made/file", b"short"));
+        holds(&mut host, 1);
+        let refused = match id == limited {
+            true => !host.write_file(id, b"/made/file", &data(4 * BLOCKS)),
+            false => super::collusion::with_spare(64 << 10, || {
+                !host.write_file(id, b"/made/file", &data(4 * BLOCKS))
+            }),
+        };
+        assert!(refused, "four times as much");
+        holds(&mut host, 1);
+        let left = host.read_file(id, b"/made/file").expect("live");
+        assert_eq!(left.as_deref(), Ok(&b"short"[..]));
+        assert!(host.kill(id));
+    }
+}
 
 /// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
 /// what its tables hold through splits, copies and promotions, and
@@ -314,6 +361,50 @@ fn quota_refuses_the_hog(args: &[&[u8]]) {
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
     drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with a memory limit that unmaps memory still in its snapshot gives
+/// up what the limit counted for it, and no more; the time of a one-page
+/// call is printed (design D5 of `bound-long-calls`).
+fn pages_given_up_in_the_snapshot_stop_counting() {
+    const MIB: u64 = 1 << 20;
+    const PAGES: u64 = MIB / FRAME_SIZE;
+    let before = memory_balance();
+    for size in [4, 32] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000));
+        let arg = alloc::format!("{size}");
+        let id = spawn(&mut host, "longcall", &[b"pending", arg.as_bytes()]);
+        let quota = Quota {
+            memory: 64 * MIB,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(id, quota));
+        host.run(|h| h.output(id) == Some(b"mapped\n"));
+        let all = host.counted_frames(id).expect("live");
+        assert!(all > size * PAGES, "{all}");
+        let snapshot = host.suspend(id).expect("live");
+        let id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .expect("resumed");
+        assert!(host.pending_pages(id).expect("live") as u64 > size * PAGES);
+        let counted = host.counted_frames(id).expect("live");
+        assert!(counted.abs_diff(all) <= 16, "{counted} of {all}");
+        host.run(|h| h.output(id).is_some_and(|o| o.ends_with(b"unmapped\n")));
+        let gone = counted - host.counted_frames(id).expect("live");
+        let small = (size - 2) * PAGES;
+        // Their page tables too; what the cell touched since came back.
+        assert!(
+            gone >= small && gone <= small + size / 2 + 4,
+            "{gone} for {small}"
+        );
+        let text = alloc::string::String::from_utf8_lossy(host.output(id).expect("live"))
+            .replace('\n', " ");
+        arch::console::BootConsole
+            .write_bytes(alloc::format!("{size} MiB pending, one page: {text}\n").as_bytes());
+        assert!(host.kill(id));
+    }
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 

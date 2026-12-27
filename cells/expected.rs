@@ -221,6 +221,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
     // Threads on several CPUs at once (spec `threads`, `multi-core`).
     ("parsum", "sum 15df5a63211010ed\n", Ending::Exit(0)),
     ("shootdown", "", Ending::Fault),
+    ("changed_parts", "counts ok\n", Ending::Fault),
     // Hostile cells (spec `isolation`) whose answers Linux gives too.
     (
         "hostile_ptrs",
@@ -410,6 +411,11 @@ pub const DYNAMIC: &[(&str, &[&str], &str)] = &[
         "usr/bin/hello",
         &["hello", "wait"],
         "ready\nhello from a dynamically linked cell: 2 argument(s), interpreter found\n",
+    ),
+    (
+        "usr/bin/self",
+        &["self"],
+        "executable found, stack known\n",
     ),
     ("usr/bin/ls", &["ls", "data"], "fruit\nnumbers\n"),
     (

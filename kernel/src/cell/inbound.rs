@@ -154,6 +154,12 @@ impl Inbound {
         Self { open: Vec::new() }
     }
 
+    /// The cell of connection `number`.
+    pub fn cell(&self, number: u32) -> Option<u32> {
+        let c = self.open.iter().find(|c| c.number == number)?;
+        Some(c.cell)
+    }
+
     /// The cells that have one that may still send.
     pub fn cells(&self) -> Vec<u32> {
         self.cells_where(|c| c.socket.is_some())

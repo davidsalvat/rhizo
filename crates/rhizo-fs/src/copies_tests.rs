@@ -20,10 +20,11 @@ fn encoded(fs: &Fs) -> Vec<u8> {
     out
 }
 
-/// Bytes of an inode a copy of it takes: names, or a file's block list.
+/// Bytes of an inode a copy of it takes: a directory's entries, whose names
+/// are shared, or a file's block list.
 fn weight(inode: &Inode) -> u64 {
     match &inode.node {
-        Node::Dir { entries, .. } => view::names_of(entries),
+        Node::Dir { entries, .. } => view::copy_of(entries),
         Node::File(f) => (f.blocks.len() * size_of::<Option<Shared>>()) as u64,
         _ => 0,
     }
@@ -156,7 +157,16 @@ proptest! {
             prop_assert_eq!(fs.own_cost(), (0, 0));
             let (before, charged) = (encoded(fs), fs.charged());
             let shared = shared_records(fs);
+            let kept = fs.kept();
+            let cost = match &op {
+                Op::WriteFile(p, n) => Some(fs.write_file_cost(&path(*p), *n)),
+                _ => None,
+            };
             let result = apply(fs, &op);
+            if let Some((bytes, counted)) = cost {
+                prop_assert!(fs.charged() <= charged + counted, "{:?}", op);
+                prop_assert!(fs.charged() + fs.kept() <= charged + kept + bytes, "{:?}", op);
+            }
             prop_assert_eq!(took(fs, &shared), 0, "not asked: {:?}", op);
             if result == Err(Error::NoMemory) {
                 prop_assert_eq!(&encoded(fs), &before, "refused: {:?}", op);
@@ -338,7 +348,7 @@ fn a_copys_cost_covers_its_handles() {
         }
     });
     let copied = took(&copy, &shared);
-    assert!(copied > 60 * NAME_COST, "{copied}");
+    assert!(copied > 60 * 64, "{copied}");
     assert!(copied + copy.size() <= cost, "{copied} of {cost}");
 }
 

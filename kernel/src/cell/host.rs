@@ -128,6 +128,8 @@ pub struct Host {
     /// [`wait_unwatched`](Self::wait_unwatched).
     #[cfg(feature = "ktest")]
     unwatched: bool,
+    /// Whether its cells get no tag ([`new_untagged`](Self::new_untagged)).
+    untagged: bool,
     /// The output [`output`](Self::output) copied last.
     pub(super) peeked: Vec<u8>,
     /// Whether other CPUs run cells: during a run on several CPUs (see
@@ -163,8 +165,9 @@ pub struct Host {
     /// cell table (design D4 of `add-cell-hierarchy`), counted in
     /// [`RESERVED_SOCKETS`] and [`RESERVED_CELLS`].
     pub(super) reserved: rhizo_cap::Limits,
-    /// The memory of suspended cells with a limit on it, whose unused part
-    /// stays set aside (design D4).
+    /// The meters of cells with a memory limit that do not run (suspended,
+    /// children frozen into templates, copies being restored): what their
+    /// limits leave stays set aside (design D4).
     pub(super) held_aside: Vec<(u32, Meter)>,
     /// Standard signals sent to suspended cells, bounded per cell (design
     /// D8 of `add-signals`), posted at their resume.
@@ -172,6 +175,10 @@ pub struct Host {
     /// Templates published, and dropped ones still shared (design D21 of
     /// `add-cell-hierarchy`).
     pub(super) published: Published,
+    /// The CPU time counted of cells suspended since
+    /// [`left_counts`](Self::left_counts).
+    #[cfg(any(feature = "ktest", feature = "control"))]
+    pub(super) left_counts: Vec<(u32, usage::Kept)>,
 }
 
 /// Words of a running cell's memory ([`Host::watch`]), read through the
@@ -203,7 +210,6 @@ impl Host {
         Self {
             shared: Global::new(Shared {
                 sched: Scheduler::switchable(crate::smp::count()),
-                tags: TagPool::new(MAX_TAG.load(Ordering::Relaxed)),
                 ended: Vec::new(),
                 look: false,
                 running: 0,
@@ -226,6 +232,7 @@ impl Host {
             look_every: None,
             #[cfg(feature = "ktest")]
             unwatched: false,
+            untagged: false,
             peeked: Vec::new(),
             others: false,
             looks_after: false,
@@ -243,6 +250,8 @@ impl Host {
             held_aside: Vec::new(),
             held_signals: rhizo_cell::signals::Held::new(),
             published: Published::default(),
+            #[cfg(any(feature = "ktest", feature = "control"))]
+            left_counts: Vec::new(),
         }
     }
 
@@ -303,7 +312,7 @@ impl Host {
     #[cfg(feature = "bench-cell")]
     pub(super) fn new_untagged() -> Self {
         let mut host = Self::new();
-        host.shared.get_mut().tags = TagPool::new(0);
+        host.untagged = true;
         host
     }
 
@@ -327,7 +336,7 @@ impl Host {
 
     /// [`locked`](Self::locked) for an operation on a cell, for which the
     /// other CPUs first take over what the boot CPU looked after.
-    fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
+    pub(super) fn working<R>(&mut self, f: impl FnOnce(&mut Shared) -> R) -> R {
         if self.others {
             if self.looks_after {
                 self.hand_over();
@@ -543,7 +552,11 @@ impl Host {
         if fs.limits() != limits {
             fs.set_limits(limits.0, limits.1);
         }
-        let tag = self.locked(|s| s.tags.alloc());
+        let tag = if self.untagged {
+            None
+        } else {
+            TAGS.with(TagPool::alloc)
+        };
         if tag.is_none() {
             prof::add(Count::Untagged, 1);
         }
@@ -633,7 +646,7 @@ impl Host {
         )?;
         let mut live = self.new_live(cell, capture, echo, files, used.used());
         if !self.enter_root(&mut live.cell) {
-            self.discard(&live);
+            Self::discard(&live);
             return Err(ElfError::OutOfMemory);
         }
         self.admit(|s| s.sched.place(live));
@@ -652,7 +665,7 @@ impl Host {
     )]
     pub fn spawn_file(
         &mut self,
-        files: Fs,
+        mut files: Fs,
         path: &[u8],
         argv: &[&[u8]],
         envp: &[&[u8]],
@@ -678,9 +691,10 @@ impl Host {
             envp,
             random,
         )?;
+        files.set_program(path);
         let mut live = self.new_live(cell, capture, echo, files, used.used());
         if !self.enter_root(&mut live.cell) {
-            self.discard(&live);
+            Self::discard(&live);
             return Err(ElfError::OutOfMemory.into());
         }
         self.admit(|s| s.sched.place(live));
@@ -895,14 +909,17 @@ impl Host {
     /// Ends `live`, taken out of the scheduler, and keeps what remains of
     /// it.
     pub(super) fn end(&mut self, live: Box<Live>, ending: Ending) {
-        self.locked(|s| {
+        let _counted = self.locked(|s| {
             s.nudged.remove(&live.cell.id);
-            s.sched.uncount(live.cell.id);
+            s.sched.uncount(live.cell.id)
         });
-        let (finished, tag) = end(live, ending);
-        if tag != 0 {
-            self.locked(|s| s.tags.free(tag));
+        #[cfg(any(feature = "ktest", feature = "control"))]
+        if ending == Ending::Suspended
+            && let Some(count) = _counted
+        {
+            self.keep_count(live.cell.id, count);
         }
+        let finished = end(live, ending);
         self.ended(&finished);
         self.finished.push(finished);
         self.settle();

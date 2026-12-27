@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_childs_end_frees_nothing_of_its_parents),
     ktest_case!(a_parents_end_frees_nothing_of_its_own_parents),
     ktest_case!(no_other_cpu_sees_promised_memory_free),
+    ktest_case!(a_childs_template_keeps_its_limit_set_aside),
     ktest_case!(tree_changes_with_no_memory_left),
     ktest_case!(forged_snapshot_authority),
 ];
@@ -395,12 +396,9 @@ fn a_parents_end_frees_nothing_of_its_own_parents() {
     }
 }
 
-/// The same while the host ends, suspends and resumes cells with a limit,
-/// or drops their snapshots, looked at from another CPU all the while.
-fn no_other_cpu_sees_promised_memory_free() {
-    if crate::smp::count() == 1 {
-        return;
-    }
+/// The most cells without a limit find free while `f` runs, looked at from
+/// another CPU all the while.
+fn seen(f: &mut dyn FnMut()) -> u64 {
     static LOOKING: AtomicBool = AtomicBool::new(false);
     fn look(_: u64) -> u64 {
         let mut most = memory::free_for_cells();
@@ -410,16 +408,21 @@ fn no_other_cpu_sees_promised_memory_free() {
         }
         most
     }
-    // The most seen free while `f` runs.
-    let seen = |f: &mut dyn FnMut()| {
-        crate::smp::post(1, look, 0);
-        while !LOOKING.load(Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
-        f();
-        LOOKING.store(false, Ordering::Release);
-        crate::smp::join(1)
-    };
+    crate::smp::post(1, look, 0);
+    while !LOOKING.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    f();
+    LOOKING.store(false, Ordering::Release);
+    crate::smp::join(1)
+}
+
+/// The same while the host ends, suspends and resumes cells with a limit,
+/// or drops their snapshots, looked at from another CPU all the while.
+fn no_other_cpu_sees_promised_memory_free() {
+    if crate::smp::count() == 1 {
+        return;
+    }
     let mut host = Host::new();
     let parent = spawn(&mut host, "idle", &[]);
     until_said(&mut host, parent, b"idle\n");
@@ -464,6 +467,55 @@ fn no_other_cpu_sees_promised_memory_free() {
             root = host.resume(s, Resume::Eager, true, false).expect("room");
         });
         only_its_own(was, most, "its module budget");
+    }
+}
+
+/// The same for a child frozen into a template: what its limit leaves stays
+/// set aside, copies take nothing of it, and it is the parent's again once
+/// the template goes, dropped or with its parent.
+fn a_childs_template_keeps_its_limit_set_aside() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    for with_parent in [false, true] {
+        let mut host = Host::new();
+        let oldest = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, oldest, b"idle\n");
+        assert!(host.set_limits(oldest, reserved(64, 4), 8));
+        let aside = memory::RESERVE.frames();
+        let parent = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, parent, b"idle\n");
+        host.adopt(parent, oldest, child(52, 0, 4), Actor::Host)
+            .expect("placed");
+        let t = spawn(&mut host, "idle", &[]);
+        until_said(&mut host, t, b"idle\n");
+        host.adopt(t, parent, child(16, 0, 0), Actor::Host)
+            .expect("placed");
+        let was = memory::free_for_cells();
+        let most = seen(&mut || assert!(host.freeze(t)));
+        only_its_own(was, most, "frozen");
+
+        let mut copies = Vec::new();
+        for _ in 0..2 {
+            let most = seen(&mut || {
+                let s = host.template_snapshot(t).expect("room");
+                copies.push(host.resume(s, Resume::Eager, true, false).expect("room"));
+            });
+            only_its_own(was, most, "copied");
+        }
+        for copy in copies {
+            let most = seen(&mut || assert!(host.kill(copy)));
+            only_its_own(was, most, "a copy killed");
+        }
+        let most = seen(&mut || match with_parent {
+            true => assert!(host.kill_tree(parent, Actor::Host).is_ok()),
+            false => assert!(host.drop_template(t)),
+        });
+        only_its_own(was, most, "dropped");
+        if !with_parent {
+            assert!(host.kill(parent));
+        }
+        assert_eq!(memory::RESERVE.frames(), aside, "the oldest's again");
     }
 }
 
@@ -732,7 +784,7 @@ fn changes_with_no_memory_left() {
 /// Runs `f` with every free frame taken, the kernel's reserve too, and
 /// every free block of the kernel heap, then gives them back: whatever `f`
 /// allocates fails.
-fn short_of_memory<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn short_of_memory<T>(f: impl FnOnce() -> T) -> T {
     // The blocks taken are listed in themselves: their next and their size.
     const WORD: usize = core::mem::size_of::<usize>();
     let layout = |size| Layout::from_size_align(size, WORD).expect("a layout");

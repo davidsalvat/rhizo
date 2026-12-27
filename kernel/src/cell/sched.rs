@@ -15,7 +15,6 @@ pub(super) struct Shared {
     /// tree needs it, and within exclusive CPU sets once a domain has one
     /// ([`Host::reshare`]).
     pub(super) sched: Scheduler<Box<Live>, Option<Fair>>,
-    pub(super) tags: TagPool,
     /// Cells that ended since the host last looked ([`Host::collect`]).
     pub(super) ended: Vec<Finished>,
     /// Cells taken out of `sched`, running on a CPU.
@@ -368,6 +367,25 @@ impl Host {
                 || s.gangs.offering(now).any(gang)
         })
     }
+
+    /// Whether any CPU runs a cell or could: each stops while the boot one
+    /// answers the host, so requests hold them all up (design D2 of
+    /// `requests-leave-the-cpu`).
+    pub fn any_ready(&self) -> bool {
+        self.shared.with(|s| {
+            let now = now_ns();
+            wake_woken(s, 0, || now);
+            s.running > 0
+                || s.sched.runnable() > 0
+                || s.sched.next_wake().is_some_and(|at| at <= now)
+        })
+    }
+
+    /// Whether requests may be answered now: cells had their slice since
+    /// those `turn` counts, or none is ready.
+    pub fn may_ask(&self, turn: &rhizo_sched::Turn) -> bool {
+        turn.is_due() || !self.any_ready()
+    }
 }
 
 /// The earliest deadline of the cells that are not running, but for the
@@ -513,7 +531,10 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             (Some(end(live, ending)), None)
         }
         Back::Requeue => {
-            live.ready = ready_now();
+            // Else as `take` left it: the default.
+            if prof::on() {
+                live.ready = ready_now();
+            }
             (None, Some((live, false)))
         }
         Back::File | Back::Share => (None, Some((live, true))),
@@ -537,10 +558,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
         s.running -= 1;
         s.on_cpu[cpu] = 0;
-        if let Some((finished, tag)) = ended {
-            if tag != 0 {
-                s.tags.free(tag);
-            }
+        if let Some(finished) = ended {
             s.ended.push(finished);
         }
         let others = s.idle & !(1 << cpu);
@@ -548,7 +566,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             within_classes(s, cpu, others, was_end)
         } else if s.sched.runnable() > 1 && others != 0 {
             others & others.wrapping_neg() // the lowest idle CPU
-        } else if was_end || (s.running == 0 && s.sched.runnable() == 0) {
+        } else if was_end || (s.running == 0 && !s.sched.has_runnable()) {
             // The boot CPU checks whether the run is over: woken if it
             // idles, else at its next take (it gave this cell back itself:
             // it looks next anyway).
@@ -677,10 +695,10 @@ fn ready_now() -> Ready {
 }
 
 /// Ends `live`: drops the CPU's hold on its address space and FP/SIMD
-/// state, frees its memory, and returns what the host keeps of it and the
-/// tag to free. Then gives the kernel heap's free pages back if enough of
+/// state, frees its memory and its tag, and returns what the host keeps of
+/// it. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
-pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
+pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;
@@ -714,7 +732,8 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
-        (finished, live.tag)
+        free_tag(live.tag);
+        finished
     };
     crate::heap::trim_if_due();
     crate::balloon::report_if_due();
@@ -759,6 +778,45 @@ pub(super) fn flushed_on(cpu: usize) -> u32 {
     } else {
         1 << cpu
     }
+}
+
+/// In-kernel tests: the cell last flushed for in each TLB (one stands for
+/// all when flushes are broadcast), by tag. Kept apart from the cells' own
+/// marks, to check them.
+#[cfg(feature = "ktest")]
+static HOLDERS: [[AtomicU32; user::TAGS]; TLBS] =
+    [const { [const { AtomicU32::new(0) }; user::TAGS] }; TLBS];
+#[cfg(feature = "ktest")]
+const TLBS: usize = if user::TLB_FLUSH_IS_BROADCAST {
+    1
+} else {
+    MAX_CPUS
+};
+
+/// In-kernel tests: the TLB of `cpu` in [`HOLDERS`].
+#[cfg(feature = "ktest")]
+fn tlb_of(cpu: usize) -> usize {
+    if user::TLB_FLUSH_IS_BROADCAST { 0 } else { cpu }
+}
+
+/// In-kernel tests: `cpu` flushed `tag` for cell `id`.
+#[cfg(feature = "ktest")]
+pub(super) fn held_by(cpu: usize, tag: u16, id: u32) {
+    HOLDERS[tlb_of(cpu)][tag as usize].store(id, Ordering::SeqCst);
+}
+
+/// In-kernel tests: `cpu` enters cell `id`. Without a flush, the tag must
+/// have been flushed there for no other cell since (change `one-tag-pool`).
+#[cfg(feature = "ktest")]
+pub(super) fn check_holder(cpu: usize, tag: u16, id: u32, flush: bool) {
+    if flush {
+        return held_by(cpu, tag, id);
+    }
+    let last = HOLDERS[tlb_of(cpu)][tag as usize].load(Ordering::SeqCst);
+    assert!(
+        tag == 0 || last == id,
+        "CPU {cpu} enters cell {id} unflushed: cell {last} had tag {tag} last"
+    );
 }
 
 /// The CPUs whose TLB holds nothing stale for a cell once the kernel,

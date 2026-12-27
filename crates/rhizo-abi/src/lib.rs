@@ -15,6 +15,7 @@ mod files;
 mod packets;
 mod pages;
 mod poll;
+mod proc;
 mod signals;
 mod sockets;
 mod streams;
@@ -789,11 +790,14 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// Counts `counted` against the cell's memory and holds the memory of a
     /// copy of `bytes`, until `release`. What a cell with a memory limit
     /// counts is set aside for it already, and so is the room its limit
-    /// leaves, which a longer block `list` of its own file may take: only
-    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    /// leaves, which `list` of them may take: only the rest is asked of the
+    /// kernel (design D2 of `bound-file-copies`).
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
         let (own, holds) = match self.limit_left() {
-            Some(left) => ((counted + list.min(left)).min(bytes), 0),
+            Some(left) => (
+                (counted + list.min(left.saturating_sub(counted))).min(bytes),
+                0,
+            ),
             None => (0, self.copied_with(bytes)),
         };
         if own > 0 {
@@ -883,8 +887,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     }
 
     /// Runs `op` on the cell's files. If it would copy what other cells
-    /// share, the memory is asked for and held, and `op` runs once more;
-    /// without it, `NoMemory`, and nothing changed.
+    /// share, the memory is asked for and held, and `op` runs once more,
+    /// or twice: a volume's tables come first, then what is in them. Without
+    /// it, `NoMemory`, and nothing changed.
     #[inline(always)]
     fn copying<R>(
         &mut self,
@@ -896,7 +901,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         loop {
             match op(self) {
                 Ok(done) if !given => return Ok(done),
-                Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
+                Err(rhizo_fs::Error::NoMemory) if self.next_copies(&mut given) => {}
                 done => {
                     if given {
                         self.end_copies();
@@ -905,6 +910,18 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
                 }
             }
         }
+    }
+
+    /// Ends what is `given`, which was not enough, and gives what the last
+    /// operation would copy. Returns whether it is given.
+    #[cold]
+    #[inline(never)]
+    fn next_copies(&mut self, given: &mut bool) -> bool {
+        if *given {
+            self.end_copies();
+        }
+        *given = self.give_copies();
+        *given
     }
 
     /// What [`give_copies`](Self::give_copies) held and gave is over.
@@ -988,8 +1005,14 @@ const BLOCK: i64 = i64::MIN;
 const VOLUME: i64 = BLOCK + 1;
 /// As [`BLOCK`], with the thread's [`Wait::Commit`] already set.
 const COMMIT: i64 = BLOCK + 2;
+/// As [`BLOCK`], of a call that moves bytes and gives up the CPU between two
+/// pieces, its count in [`Thread::done`] ([`Outcome::Yield`]).
+const PIECE: i64 = BLOCK + 3;
+/// As [`PIECE`], at the descriptor's own offset: the other threads of the
+/// cell wait for the end of the call (design D4 of `bound-long-calls`).
+const OWN_PIECE: i64 = BLOCK + 4;
 /// As [`BLOCK`]: a read of a device, which [`Abi::read_device`] makes.
-const DEVICE: i64 = BLOCK + 3;
+const DEVICE: i64 = BLOCK + 5;
 /// Bytes copied per step when moving data between a cell and the kernel.
 const CHUNK: usize = 256;
 const MAP_PRIVATE: u64 = 0x02;
@@ -1130,11 +1153,12 @@ impl Abi {
                 cell.regs_mut().pc -= self.arch.syscall_len();
                 return Outcome::Block;
             }
-            if let Wait::Closed = cell.threads.current().wait {
+            let wait = cell.threads.current().wait;
+            if let Wait::Closed = wait {
                 return Self::end_closed(cell);
             }
             cell.threads.looked();
-            Some(cx.fs.changes())
+            Some((cx.fs.changes(), wait == Wait::Cut))
         } else {
             None
         };
@@ -1392,12 +1416,15 @@ impl Abi {
                 self.replaced(cell, cx, a[0]);
                 files::close(cx, a[0])
             }
-            Some(Sys::Read) => files::read(cx, cell.threads.current_mut(), a[0], a[1], a[2], None),
+            Some(Sys::Read) => {
+                let thread = cell.threads.current_mut();
+                files::read(cx, thread, cell.id, a[0], a[1], a[2], None)
+            }
             Some(Sys::Pread) => match a[3] as i64 {
                 at if at < 0 => -EINVAL,
                 at => {
                     let thread = cell.threads.current_mut();
-                    files::read(cx, thread, a[0], a[1], a[2], Some(at as u64))
+                    files::read(cx, thread, cell.id, a[0], a[1], a[2], Some(at as u64))
                 }
             },
             Some(Sys::Pwrite) => match a[3] as i64 {
@@ -1505,8 +1532,10 @@ impl Abi {
         // Another thread of the cell may wait for what changed in its pipes,
         // event counters or `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
-        if let Some(seen) = fs_seen {
+        let mut was_cut = false;
+        if let Some((seen, cut)) = fs_seen {
             wake_on_fs_change(cell, cx.fs.changes() != seen);
+            was_cut = cut;
         }
         // One comparison with a number the instruction holds: no Linux result
         // is that low.
@@ -1523,16 +1552,27 @@ impl Abi {
             cell.threads.block(Wait::Io { until: cx.deadline });
             return Outcome::Block;
         }
+        // A signal that came between two pieces waited for this.
+        if was_cut && cell.signals.is_some() {
+            cell.regs_mut().gpr[0] = result as u64;
+            return Outcome::Signal;
+        }
         // The result goes in x0 / rax, which is gpr[0] on both.
         cell.regs_mut().gpr[0] = result as u64;
         Outcome::Resume
     }
 
     /// The calling thread waits for the disk, as `result` says ([`VOLUME`]
-    /// or [`COMMIT`]).
+    /// or [`COMMIT`]), or can run and stopped between two pieces ([`PIECE`]
+    /// or [`OWN_PIECE`]).
     #[cold]
     #[inline(never)]
     fn wait_for_disk(&self, cell: &mut Cell, result: i64) -> Outcome {
+        if matches!(result, PIECE | OWN_PIECE) {
+            cell.threads.cut(result == OWN_PIECE);
+            cell.regs_mut().pc -= self.arch.syscall_len();
+            return Outcome::Yield;
+        }
         debug_assert!(matches!(result, VOLUME | COMMIT), "no such wait: {result}");
         let thread = cell.threads.current_mut();
         if result == VOLUME {
@@ -1583,14 +1623,19 @@ impl Abi {
                 continue;
             };
             match &mut t.wait {
-                // Between two pieces of a read of a device: it gave these.
+                // Between two pieces of a read of a device: it gave these, or in a
+                // copy, which starts again, none ([`own_cuts`](Self::own_cuts)).
                 Wait::Ready
                     if t.done & Thread::CUT != 0 && matches!(sys, Sys::Read | Sys::Pread) =>
                 {
-                    t.done = devices::given(t.done) as u32;
+                    t.done = if self.cut {
+                        devices::given(t.done) as u32
+                    } else {
+                        0
+                    };
                     t.wait = Wait::Closed;
                 }
-                Wait::Again | Wait::Answered | Wait::Io { .. } | Wait::Volume => {
+                Wait::Again | Wait::Answered | Wait::Cut | Wait::Io { .. } | Wait::Volume => {
                     t.wait = Wait::Closed;
                 }
                 Wait::Commit { result, .. } if t.done != 0 => {
@@ -1602,19 +1647,24 @@ impl Abi {
         }
     }
 
-    /// Readies `cell`, one of whose threads was cut in the middle of a memory
-    /// call, for the next [`handle`](Self::handle), which goes on with it,
-    /// without the thread making the call again.
+    /// Readies `cell`, one of whose threads was cut in the middle of a call,
+    /// for the next [`handle`](Self::handle), which goes on with it, without
+    /// the thread making the call again.
     pub fn go_on(&self, cell: &mut Cell) {
         cell.threads.make_current(cell.threads.open);
         cell.regs_mut().pc += self.arch.syscall_len();
+        // A memory call sees to it itself.
+        if cell.threads.current().done & Thread::CUT == 0 {
+            cell.threads.open = 0;
+        }
     }
 
     /// Called before `cell` is suspended or becomes a template: its memory
     /// call cut half way, if any, is made again from its start, and what the
     /// call mapped where that start would meet it goes (design D2 of
     /// `bound-long-calls`). `false` when memory for a table of its own ran
-    /// out: the call then goes on, to fail for the same.
+    /// out: the call then goes on, to fail for the same. A call that moves
+    /// bytes keeps its count, and goes on in the copy or after the load.
     pub fn undo_cut<F: EntryFormat>(
         &self,
         cell: &mut Cell,
@@ -1626,6 +1676,9 @@ impl Abi {
         let Some(t) = cell.threads.get(cell.threads.open) else {
             return true;
         };
+        if t.done & Thread::CUT == 0 {
+            return true;
+        }
         let (nr, a) = self.arch.call_in(&t.regs);
         let mapped = match self.arch.decode(nr) {
             Some(Sys::Brk) if a[0] > cell.brk => {
@@ -1761,8 +1814,8 @@ impl Abi {
     }
 }
 
-/// `writev`, or `readv` with `read`; made again after a wait, it skips the
-/// bytes `thread` already moved.
+/// `writev`, or `readv` with `read`; made again after a wait or between two
+/// pieces, it skips the bytes `thread` already moved.
 fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
@@ -1780,7 +1833,16 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     }
     let mut skip = u64::from(core::mem::take(&mut thread.done));
     let mut total = skip as i64;
+    let before = skip;
+    let mut look = skip + files::SMALL_LOOK;
     for i in 0..count {
+        if total as u64 >= look {
+            if let Some(result) = files::stops(cx, cell, fd, total as u64 - before) {
+                thread.done = total as u32; // at most `MAX_COUNT`
+                return result;
+            }
+            look = total as u64 + files::SMALL_LOOK;
+        }
         let mut entry = [0u8; 16];
         if cx.read(iov.wrapping_add(i * 16), &mut entry).is_err() {
             return if total == 0 { -EFAULT } else { total };
@@ -1797,7 +1859,7 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         let base = base.wrapping_add(skipped);
         let len = (len - skipped).min(files::MAX_COUNT.saturating_sub(total as u64));
         let n = if read {
-            match files::read(cx, thread, fd, base, len, None) {
+            match files::read(cx, thread, cell, fd, base, len, None) {
                 // Ends short, never to be gone on with: a copy would share
                 // the random bytes given.
                 DEVICE if total >= devices::PIECE as i64 && cx.services.wanted(cell) => break,
@@ -1808,7 +1870,7 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
             files::write_entry(cx, thread, cell, fd, base, len)
         };
         if n < 0 {
-            if n == VOLUME {
+            if matches!(n, VOLUME | PIECE | OWN_PIECE) {
                 thread.done += total as u32;
                 return n;
             }
@@ -2039,7 +2101,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>
         };
         if fixed
             && (ranges.is_some() && keep_split(cx, addr, end).is_err()
-                || can_unmap(cx, addr, len).is_err())
+                || cut_ends(cx, addr, len).is_err())
         {
             return Turn::Done(-ENOMEM);
         }
@@ -2198,7 +2260,9 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
 ) -> Result<Option<u64>, ()> {
     let before = before.unwrap_or(0);
     let mut at = part_start(start, before);
-    let mut back = before & BACK != 0;
+    let mut back = before & BACK != 0
+        // As in `unmap_parts`.
+        || replace && before != 0 && cut_ends(cx, at, end.saturating_sub(at)).is_err();
     while !back {
         let to = part_end(at, end);
         if replace && take_part(cx, at, to).is_err()
@@ -2223,11 +2287,10 @@ fn map_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
     }
 }
 
-/// [`space::can_unmap`]: a page still in the snapshot that `addr..addr +
-/// len` would split is brought in first, to be refused as any other, or for
-/// lack of memory.
+/// [`space::cut_ends`]: a page still in the snapshot that `addr..addr + len`
+/// splits is brought in first.
 #[inline(always)]
-fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+fn cut_ends<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -2244,7 +2307,7 @@ fn can_unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, 
             }
         }
     }
-    space::can_unmap(&cx.pt, cx.mem, addr, len)
+    space::cut_ends(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)
 }
 
 /// Takes `addr..end` away, also what is still in a lazily resumed cell's
@@ -2258,10 +2321,10 @@ fn unmap_parts<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F
     end: u64,
     before: Option<u64>,
 ) -> Result<Option<u64>, space::UnmapError> {
-    if before.is_none() {
-        can_unmap(cx, addr, end - addr)?;
-    }
+    // Also when it goes on: a cell resumed meanwhile may have the page at the
+    // end whole again.
     let from = part_start(addr, before.unwrap_or(0));
+    cut_ends(cx, from, end.saturating_sub(from))?;
     let mut at = from;
     while at < end {
         at = space::unmap_part(&cx.pt, cx.mem, cx.tlb, cx.frames, at, end)?;
@@ -2699,11 +2762,9 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M
     }
     set_wx(cx.pager, ranges);
     if before.is_none() && part_end(addr, end) < end {
-        // Part of a 2 MiB page at either end: refused before any part.
-        match can_unmap(cx, addr, end - addr) {
-            Ok(()) => {}
-            Err(space::UnmapError::OutOfMemory) => return Turn::Done(-ENOMEM),
-            Err(_) => return Turn::Done(-EINVAL),
+        // Part of a 2 MiB page at either end: split before any part changes.
+        if cut_ends(cx, addr, end - addr).is_err() {
+            return Turn::Done(-ENOMEM);
         }
     }
     let mut at = part_start(addr, before.unwrap_or(0));
@@ -2765,7 +2826,6 @@ fn protect_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<
     }
     match space::protect(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr, flags) {
         Ok(()) => Ok(()),
-        Err(space::ProtectError::PartialLargePage(_)) => Err(-EINVAL),
         Err(_) => Err(-ENOMEM),
     }
 }
@@ -2814,11 +2874,7 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F,
                 .pt
                 .translate(cx.mem, at)
                 .map_or(FRAME_SIZE, |t| t.size.bytes());
-            let base = at & !(size - 1);
-            if base < addr || base + size > end {
-                return Err(-EINVAL); // part of a 2 MiB page
-            }
-            at = base + size;
+            at = (at & !(size - 1)) + size;
         }
         if at < end && cx.services.wanted(cell.id) {
             return Ok(Some(parts_from(addr, at)));
@@ -2827,6 +2883,17 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F,
     if before & SECOND == 0 {
         at = addr;
     }
+    // Every page is in memory: split at the ends, also when it goes on, as
+    // in `unmap_parts`.
+    space::cut_ends(
+        &cx.pt,
+        cx.mem,
+        cx.tlb,
+        cx.frames,
+        at,
+        end.saturating_sub(at),
+    )
+    .map_err(|_| -ENOMEM)?;
     while at < end {
         let to = part_end(at, end);
         while at < to {

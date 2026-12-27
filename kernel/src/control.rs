@@ -34,6 +34,7 @@ mod grants;
 mod publish;
 mod signals;
 mod tree;
+mod usage;
 
 use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
@@ -52,7 +53,7 @@ use rhizo_control::{
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
-use rhizo_sched::{PASS_NS, Pace};
+use rhizo_sched::{ASKS_NS, PASS_NS, Pace, Turn};
 use rhizo_snapshot::bundle::BundleError;
 use rhizo_snapshot::{FormatError, Snapshot};
 use rhizo_virtio::vsock::{Ahead, TX_MAX};
@@ -133,6 +134,9 @@ struct Entry {
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
     tracked: u64,
+    /// Its CPU time under the numbers it had before its last suspend, while
+    /// it is counted (design D2 of `show-cell-usage`).
+    counted: Option<cell::Kept>,
     /// The signal that ended it, for its watchers (design D9 of
     /// `add-signals`).
     signal: Option<u8>,
@@ -195,10 +199,58 @@ struct Server {
     stuck: bool,
     /// Connections to cells' published ports (module `publish`).
     inbound: cell::Inbound,
+    /// What reading cells' bytes took and no cell was charged yet: those of
+    /// a frame that did not come whole.
+    unpaid: u64,
     /// What waits in the queue to the host of their bytes.
     ahead: Ahead,
     /// When cells' bytes may move again.
     pace: Pace,
+    /// What requests and transfers took against the cells' slices.
+    asks: Turn,
+    /// The save or load whose bytes move in parts, cells running between
+    /// them (task 2.2 of `speed-up-snapshot-transfers`).
+    moving: Option<Moving>,
+    /// The transfer the request at hand opened, and what a save's cut
+    /// records.
+    opened: Option<(cell::Stream, Option<Cut>)>,
+    /// The bytes of the load at hand: its request is asked again with
+    /// them at its end.
+    arrived: Option<Vec<u8>>,
+    /// Saves and loads asked while one moves, not started: they hold
+    /// nothing yet.
+    waiting: Vec<Waiting>,
+    /// Counts that stopped, freed in parts.
+    old_counts: Option<rhizo_sched::Counts>,
+}
+
+/// Transfers that may wait while one moves, all clients together.
+const WAITING_MAX: usize = 4;
+
+/// A save or load in progress.
+struct Moving {
+    id: u32,
+    /// When it was asked.
+    since: u64,
+    stream: cell::Stream,
+    /// A save's reply and what its cut records; else the load's request.
+    then: Result<(Body, Cut), Request>,
+}
+
+/// What the record of a cut save names.
+struct Cut {
+    target: u32,
+    cell: u32,
+    n: usize,
+    crc: u32,
+}
+
+/// A save or load asked while another moves; `scope` is the root of the
+/// scope that asked (`None`: the operator).
+struct Waiting {
+    id: u32,
+    scope: Option<u32>,
+    request: Request,
 }
 
 /// The control channel: the serial line until the host connects to the
@@ -276,8 +328,15 @@ pub fn serve() {
         scope: None,
         stuck: false,
         inbound: cell::Inbound::new(),
+        unpaid: 0,
         ahead: Ahead::default(),
         pace: Pace::new(),
+        asks: Turn::new(),
+        moving: None,
+        opened: None,
+        arrived: None,
+        waiting: Vec::new(),
+        old_counts: None,
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -294,22 +353,54 @@ pub fn serve() {
     loop {
         // Whether cells' bytes may move now, either way.
         let moves = server.pace.is_due() || !server.host.wants_cpu();
-        let mut moved = server.read(moves);
-        let busy = !server.items.is_empty();
-        for item in core::mem::take(&mut server.items) {
-            let from = item.is_bytes().then(now_ns);
-            let over = server.handle(item);
-            moved += from.map_or(0, |t| now_ns() - t);
-            if over {
-                // The reply to the power off goes out before the VM does.
-                link::finish(server.vsock, FINISH_NS);
-                accel::report();
-                crate::stack::report();
-                return;
+        // Reading them has half of a pass, so that the other way has its
+        // half.
+        let mut reads = if moves { PASS_NS / 2 } else { 0 };
+        let (mut moved, mut busy) = (0, false);
+        // A transfer in parts has half of the requests' time too.
+        let most = ASKS_NS >> u32::from(server.moving.is_some() || !server.waiting.is_empty());
+        let start = now_ns();
+        // Requests one by one, while they may (design D3 of
+        // `requests-leave-the-cpu`), then what else the loop does.
+        while now_ns() - start < most {
+            let from = now_ns();
+            let mut bytes = server.read(reads);
+            server.unpaid += bytes;
+            reads = reads.saturating_sub(bytes);
+            if server.items.is_empty() {
+                moved += bytes;
+                break;
             }
+            busy = true;
+            let mut asked = false;
+            let mut took = server.shares_of_read();
+            for (at, item) in core::mem::take(&mut server.items).into_iter().enumerate() {
+                let from = item.is_bytes().then(now_ns);
+                asked |= from.is_none();
+                let over = server.handle(item);
+                if let Some(from) = from {
+                    took[at].1 += now_ns() - from;
+                }
+                if over {
+                    // The reply to the power off goes out before the VM does.
+                    link::finish(server.vsock, FINISH_NS);
+                    accel::report();
+                    crate::stack::report();
+                    return;
+                }
+            }
+            bytes += server.charge_read(took);
+            if asked {
+                server.asks.moved((now_ns() - from).saturating_sub(bytes));
+            }
+            moved += bytes;
         }
         server.reap();
+        server
+            .host
+            .free_counts(&mut server.old_counts, cell::PART_NS);
         server.expire();
+        let transfer = server.part();
         if moves {
             moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
             server.pace.moved(moved);
@@ -319,7 +410,7 @@ pub fn serve() {
             server.forget();
         }
         let now = now_ns();
-        if busy {
+        if busy || transfer {
             fast_until = now + FAST_FOR_NS;
         }
         let every = if now < fast_until {
@@ -350,12 +441,23 @@ pub fn serve() {
             inbound,
             ahead,
             pace,
+            asks,
+            moving,
             ..
         } = &mut server;
+        let mut end = None;
         let on = *vsock;
         host.look_every(Some(every));
-        host.run_paced(pace, |h, moves| {
-            let waits = cell::frame_waits(decoder, items, &mut |take| link::read(on, take), moves);
+        host.run_paced(pace, asks, |h, moves, asks| {
+            // One that moves does so here while cells run on the other CPUs,
+            // ahead of what may end the run: cells' output does at the end
+            // of a slice, and the next run would begin with another slice.
+            if let Some(m) = moving {
+                end = h.part_meanwhile(&mut m.stream, asks);
+            }
+            let may = h.may_ask(asks);
+            let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(on, take);
+            let waits = cell::frame_waits(decoder, items, link, moves, may);
             if !waits && decoder.in_bytes() {
                 // Nothing is read meanwhile, but what waits to go out goes.
                 crate::vsock::finish(0);
@@ -369,27 +471,43 @@ pub fn serve() {
                         || watched.iter().any(|w| w.has_news(h, inbound, ahead))))
                 || (room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
+                || (transfer && h.moves_alone(asks))
+                || end.is_some()
+                || (transfer && moving.is_none() && may)
         });
+        if let Some(end) = end {
+            server.ended(end);
+            fast_until = now_ns() + FAST_FOR_NS;
+        }
     }
 }
 
 impl Server {
-    /// Reads what the host sent, cells' bytes only if `moves`
-    /// ([`cell::read_frames`]); returns the time those took. A new vsock
+    /// Reads what the host sent up to its next request, cells' bytes for
+    /// `most` ns ([`cell::read_frames`]); returns the time those took. Reads
+    /// nothing while requests may not be answered, but for the rest of
+    /// bytes. A new vsock
     /// connection, even one that replaced another between two looks, is
     /// greeted, and frames go there from then on.
-    fn read(&mut self, moves: bool) -> u64 {
+    fn read(&mut self, most: u64) -> u64 {
         let vsock = link::connection();
         if vsock != self.vsock {
             self.vsock = vsock;
             self.decoder = Decoder::new();
             self.inbound.cut_all(&mut self.host);
+            self.unpaid = 0;
+            // Their replies would be lost with the connection that asked.
+            self.waiting.clear();
+            if let Some(m) = self.moving.take() {
+                cut(m, String::from("its connection ended"));
+            }
             if vsock.is_some() {
                 send(0, &Message::Hello { version: VERSION });
             }
         }
+        let asks = self.host.may_ask(&self.asks);
         let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(self.vsock, take);
-        cell::read_frames(&mut self.decoder, &mut self.items, link, moves)
+        cell::read_frames(&mut self.decoder, &mut self.items, link, most, asks)
     }
 
     /// Answers one frame; returns whether the host asked for the power off.
@@ -402,6 +520,11 @@ impl Server {
             }
             Item::Frame(frame) => (frame.id, Request::decode(&frame)),
         };
+        self.respond(id, request)
+    }
+
+    /// Answers request `id`; returns whether it is the power off.
+    fn respond(&mut self, id: u32, request: Result<Request, Error>) -> bool {
         let t0 = Counter.cycles();
         self.reap();
         // No reply, whatever becomes of it.
@@ -409,17 +532,127 @@ impl Server {
             self.bytes(*connection, piece);
             return false;
         }
+        // Behind those that wait, not past them.
+        if let Some(scope) = request.as_ref().ok().and_then(transfer_of)
+            && (self.moving.is_some() || !self.waiting.is_empty())
+        {
+            if let Ok(request) = request {
+                self.wait(id, scope, request);
+            }
+            return false;
+        }
+        self.start(id, request, t0)
+    }
+
+    /// [`respond`](Self::respond) past the queue: request `id` asked at
+    /// cycle `t0`, a transfer opened if it is one.
+    fn start(&mut self, id: u32, request: Result<Request, Error>, t0: u64) -> bool {
         let shutdown = request == Ok(Request::Shutdown);
+        let since = now_ns();
+        // A load is asked again once its bytes came.
+        let again = request.as_ref().ok().filter(|r| is_load(r)).cloned();
         let outcome = match request {
             Ok(request) => self.execute(id, request),
             Err(error) => refuse(error),
         };
         let ns = timer::cycles_to_ns(Counter.cycles() - t0).unwrap_or(0);
-        match outcome {
-            Ok(body) => send(id, &Message::Done { ns, body }),
-            Err((error, why)) => failed(id, ns, error, why),
+        if let Some((stream, cut)) = self.opened.take() {
+            let then = match (outcome, cut, again) {
+                (Ok(body), Some(cut), _) => Ok((body, cut)),
+                (Ok(_), None, Some(again)) => Err(again),
+                (outcome, ..) => {
+                    // Not reached: a request that opens a transfer ends there.
+                    stream.cut();
+                    reply(id, ns, outcome);
+                    return shutdown;
+                }
+            };
+            self.moving = Some(Moving {
+                id,
+                since,
+                stream,
+                then,
+            });
+            return shutdown;
         }
+        reply(id, ns, outcome);
         shutdown
+    }
+
+    /// Moves the transfer in progress for what is left of the requests'
+    /// time, or [`ASKS_NS`] if no cell wants the CPU; else starts the next
+    /// that waits, one a turn. One in progress moves here only if it
+    /// [`moves_alone`](Host::moves_alone). Returns whether one moves or waits.
+    fn part(&mut self) -> bool {
+        if self.moving.is_none() && self.waiting.is_empty() {
+            return false;
+        }
+        let ns = match self.host.any_ready() {
+            true => self.asks.left_ns(),
+            false => ASKS_NS,
+        };
+        if ns == 0 || self.moving.is_some() && !self.host.moves_alone(&self.asks) {
+            return true;
+        }
+        let from = now_ns();
+        match &mut self.moving {
+            Some(m) => {
+                if let Some(end) = self.host.part(&mut m.stream, from + ns) {
+                    self.ended(end);
+                }
+            }
+            None => {
+                // The operator's first; in the order they came.
+                let at = self.waiting.iter().position(|w| w.scope.is_none());
+                let w = self.waiting.remove(at.unwrap_or(0));
+                self.start(w.id, Ok(w.request), Counter.cycles());
+            }
+        }
+        self.asks.moved(now_ns() - from);
+        self.moving.is_some() || !self.waiting.is_empty()
+    }
+
+    /// Replies to the transfer in progress, whose bytes all moved or which
+    /// failed (`end`): a load is asked again with its bytes, its authority
+    /// and its placement checked anew; nothing is kept if it is refused.
+    fn ended(&mut self, end: Result<(), cell::Transfer>) {
+        let Moving {
+            id,
+            since,
+            stream,
+            then,
+        } = self.moving.take().expect("in progress");
+        let outcome = match (then, end) {
+            (Ok((body, _)), Ok(())) => Ok(body),
+            (Ok((_, cut)), Err(e)) => {
+                record_cut(&cut, stream.sent());
+                Err(transfer(e))
+            }
+            (Err(request), Ok(())) => {
+                self.arrived = Some(stream.bytes());
+                let outcome = self.execute(id, request);
+                self.arrived = None;
+                outcome
+            }
+            (Err(_), Err(e)) => Err(transfer(e)),
+        };
+        reply(id, now_ns() - since, outcome);
+    }
+
+    /// Puts a save or load asked while another moves in the queue: one of
+    /// a scope at most, [`WAITING_MAX`] in all, refused past that. Scoped
+    /// ones never take the operator's last place.
+    fn wait(&mut self, id: u32, scope: Option<u32>, request: Request) {
+        let most = WAITING_MAX - usize::from(scope.is_some());
+        let why = if scope.is_some() && self.waiting.iter().any(|w| w.scope == scope) {
+            "a transfer of this scope waits already"
+        } else if self.waiting.len() >= most {
+            "transfers wait already: ask again later"
+        } else {
+            self.waiting.push(Waiting { id, scope, request });
+            return;
+        };
+        failed(id, 0, Error::Full, String::from(why));
     }
 
     fn entry(&mut self, id: u32) -> Result<&mut Entry, (Error, String)> {
@@ -474,6 +707,8 @@ impl Server {
                     .as_bytes(),
                 )
             }
+            // Audited at its end, when it is asked again.
+            Ok(_) if self.opened.is_some() => {}
             Ok(body) => {
                 if let Some((kind, detail)) = admin {
                     let (cell, detail) = match body {
@@ -558,7 +793,12 @@ impl Server {
                 // operator that looks for what to end needs, and says how
                 // many it leaves out. A whole list cannot say it.
                 let all = match self.adopt_modules(most) {
-                    Err(_) if from.is_some() && *list == Request::List => true,
+                    Err(_)
+                        if from.is_some()
+                            && matches!(list, Request::List | Request::Usage { .. }) =>
+                    {
+                        true
+                    }
                     all => all.map_err(no_memory)?,
                 };
                 if !all {
@@ -570,6 +810,7 @@ impl Server {
                         body: Box::new(match list {
                             Request::List => Body::List(Vec::new()),
                             Request::Grants(_) => Body::Grants(Vec::new()),
+                            Request::Usage { .. } => Body::Usage(Vec::new()),
                             _ => Body::Approvals(Vec::new()),
                         }),
                     });
@@ -583,6 +824,10 @@ impl Server {
                 self.adopt_modules(usize::MAX).map_err(no_memory)?;
             }
             None => {}
+        }
+        // Task 4.2 of `add-volumes` serves them.
+        if request.names_volumes() {
+            return refuse(Error::UnknownKind);
         }
         match request {
             Request::Run(run) => self.run(id, run),
@@ -762,6 +1007,10 @@ impl Server {
             }
             Request::Connect { cell, port } => self.connect(id, cell, port),
             Request::Bytes { .. } => refuse(Error::Invalid), // taken by `handle`
+            Request::Volumes | Request::VolumeCreate { .. } | Request::VolumeRemove(_) => {
+                refuse(Error::UnknownKind)
+            }
+            Request::Usage { from, cell } => self.usage(from, cell, None),
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => Ok(Body::None),
             Request::Input { cell, data } => self.input(cell, Some(&data)),
@@ -812,11 +1061,14 @@ impl Server {
                 placement,
                 bind,
                 bind_accel,
+                bind_volume: _,
             } => {
                 // A bundle is loaded from here, past `load`'s frame: a
                 // debug build's stack holds the deeper path of its members.
                 self.accel_bindable(template, &bind_accel)?;
-                let bytes = self.fetch(size, template, host, &placement, &bind)?;
+                let Some(bytes) = self.fetch(size, template, host, &placement, &bind)? else {
+                    return Ok(Body::Bytes(0)); // replied to at the end
+                };
                 match bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
                     true => self.load_tree(
                         &bytes,
@@ -833,7 +1085,7 @@ impl Server {
                 object,
                 rights,
                 label,
-            } => self.grant(to, object, rights, &label),
+            } => self.grant(to, &object, rights, &label),
             Request::Revoke(grant) => self.revoke(grant),
             Request::Grants(cell) => self.grants(cell, None),
             Request::Accel {
@@ -1006,6 +1258,11 @@ impl Server {
         self.inbound.resumed(self.kernel_of(target), cell);
         let entry = self.entry(target)?;
         (entry.place, entry.cell) = (Place::Live(cell), cell);
+        let counted = entry.counted;
+        if counted.is_some_and(|before| !self.host.count_on(cell, &before)) {
+            self.entry(target)?.counted = None;
+        }
+        let entry = self.entry(target)?;
         let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
@@ -1190,8 +1447,9 @@ impl Server {
             }
         };
         let how = if views { "save --with-views" } else { "save" };
-        self.send(how, target, to, &bytes)?;
-        Ok(Body::Bytes(bytes.len() as u64))
+        let n = bytes.len() as u64;
+        self.send(how, target, to, bytes)?;
+        Ok(Body::Bytes(n))
     }
 
     /// Sends the host the `bytes` of a save (`how`) of host cell `target`,
@@ -1203,7 +1461,7 @@ impl Server {
         how: &str,
         target: u32,
         to: rhizo_control::Host,
-        bytes: &[u8],
+        bytes: Vec<u8>,
     ) -> Result<(), (Error, String)> {
         let cell = self.kernel_of(target);
         let n = bytes.len();
@@ -1228,15 +1486,22 @@ impl Server {
                 String::from("the audit log is full: no save goes unrecorded"),
             ));
         }
-        self.host
-            .send_bytes(to.ip, to.port, to.token, bytes)
-            .map_err(|(e, left)| {
-                let detail = format!(
-                    "save of cell {target} cut: at most {left} of {n} bytes left, crc {crc:08x}"
-                );
-                audit::record(Kind::Saved, cell, 0, detail.as_bytes());
-                transfer(e)
-            })
+        let cut = Cut {
+            target,
+            cell,
+            n,
+            crc,
+        };
+        match cell::Stream::sending(to.ip, to.port, to.token, bytes) {
+            Ok(stream) => {
+                self.opened = Some((stream, Some(cut)));
+                Ok(())
+            }
+            Err(e) => {
+                record_cut(&cut, 0);
+                Err(transfer(e))
+            }
+        }
     }
 
     /// A tracked or diff save of suspended cell `target` (design D2 of
@@ -1301,17 +1566,20 @@ impl Server {
             (true, Some(_)) => "save --track --since",
             (false, _) => "save --since",
         };
-        self.send(how, target, to, &bytes)?;
-        let bytes = bytes.len() as u64;
+        let n = bytes.len() as u64;
+        self.send(how, target, to, bytes)?;
         Ok(match id {
-            Some(export_id) => Body::Saved { bytes, export_id },
-            None => Body::Bytes(bytes),
+            Some(export_id) => Body::Saved {
+                bytes: n,
+                export_id,
+            },
+            None => Body::Bytes(n),
         })
     }
 
-    /// Fetches the `size` bytes of a load from the host, once its
-    /// placement and bindings are checked (design D2 of
-    /// `snapshots-on-disk`).
+    /// Opens the transfer of the `size` bytes of a load from the host, once
+    /// its placement and bindings are checked (design D2 of
+    /// `snapshots-on-disk`); its bytes once they came, checked again.
     fn fetch(
         &mut self,
         size: u64,
@@ -1319,7 +1587,7 @@ impl Server {
         from: rhizo_control::Host,
         placement: &Placement,
         bind: &[rhizo_control::Bind],
-    ) -> Result<Vec<u8>, (Error, String)> {
+    ) -> Result<Option<Vec<u8>>, (Error, String)> {
         // A placement is checked before any byte moves; its parent again
         // when it applies. So are the cells labels are bound to.
         if !placement.is_root() {
@@ -1342,18 +1610,21 @@ impl Server {
         if placement.parent != 0 && !template {
             self.may_wait(placement.parent, size, cap::HOST)?;
         }
+        if let Some(bytes) = self.arrived.take() {
+            self.fetched = bytes
+                .last_chunk()
+                .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
+            return Ok(Some(bytes));
+        }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let mut bytes = Vec::new();
         if !cell::cells_may_take(size as u64) || bytes.try_reserve_exact(size).is_err() {
             return Err((Error::NoMemory, format!("{size} bytes do not fit")));
         }
-        self.host
-            .fetch_bytes(from.ip, from.port, from.token, size, &mut bytes)
+        let stream = cell::Stream::fetching(from.ip, from.port, from.token, size, bytes)
             .map_err(transfer)?;
-        self.fetched = bytes
-            .last_chunk()
-            .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
-        Ok(bytes)
+        self.opened = Some((stream, None));
+        Ok(None)
     }
 
     /// Validates the snapshot `bytes` and makes it a suspended cell or a
@@ -1436,6 +1707,7 @@ impl Server {
             pending,
             tracked: 0,
             signal: None,
+            counted: None,
         });
         if narrowed {
             audit::caused(
@@ -1491,8 +1763,9 @@ impl Server {
             self.cells[k].place = Place::Suspended(s);
         }
         let bytes = bytes.ok_or((Error::NoMemory, String::from("the file does not fit")))?;
-        self.send("save --tree", target, to, &bytes)?;
-        Ok(Body::Bytes(bytes.len() as u64))
+        let n = bytes.len() as u64;
+        self.send("save --tree", target, to, bytes)?;
+        Ok(Body::Bytes(n))
     }
 
     /// Loads `bytes`, a bundle, whole or not at all: its members run under
@@ -1687,6 +1960,7 @@ impl Server {
             pending: None,
             tracked: 0,
             signal: None,
+            counted: None,
         });
         id
     }
@@ -1749,6 +2023,16 @@ impl Server {
                 }
                 self.ports_ended(finished.id, matches!(finished.ending, Ending::Exit(_)));
                 self.end(id, state);
+            }
+        }
+        let mut left = self.host.left_counts();
+        if !left.is_empty() {
+            // Once over the rows, however many cells a subtree has.
+            left.sort_unstable_by_key(|&(cell, _)| cell);
+            for e in &mut self.cells {
+                if let Ok(i) = left.binary_search_by_key(&e.cell, |&(cell, _)| cell) {
+                    e.counted = Some(left[i].1.after(e.counted));
+                }
             }
         }
         if core::mem::take(&mut self.news.0) {
@@ -1890,8 +2174,10 @@ impl Server {
         let mut left_out = None;
         let first = self.cells.partition_point(|e| e.id < self.turn);
         for i in (first..self.cells.len()).chain(0..first) {
-            let over = now_ns() >= end;
+            let from = now_ns();
+            let over = from >= end;
             let entry = &mut self.cells[i];
+            let (cell, had) = (entry.cell, room);
             let mut sends = ports.binary_search(&entry.cell).is_ok();
             if sends && ports_part > ports_room {
                 left_out.get_or_insert(entry.id);
@@ -1914,6 +2200,7 @@ impl Server {
                 ports_room -= n;
             }
             if entry.watchers.is_empty() {
+                self.charge_sent(cell, had - room, from);
                 continue;
             }
             // What waits here goes first; the rest waits in the cell's own
@@ -1942,9 +2229,18 @@ impl Server {
                 let id = entry.id;
                 self.tell_end(id);
             }
+            self.charge_sent(cell, had - room, from);
         }
         if let Some(id) = left_out {
             self.turn = id;
+        }
+    }
+
+    /// Charges kernel cell `cell` the time since `from`, if `n` bytes of its
+    /// went to the host in it.
+    fn charge_sent(&mut self, cell: u32, n: usize, from: u64) {
+        if n > 0 {
+            self.host.charge_moved(cell, now_ns() - from);
         }
     }
 
@@ -2010,6 +2306,7 @@ fn listed(request: &Request) -> Option<(Option<u32>, &Request)> {
         Request::Scoped { request, .. } => listed(request),
         Request::From { from, request } => Some((Some(*from), request)),
         Request::List | Request::Approvals | Request::Grants(_) => Some((None, request)),
+        Request::Usage { from, .. } => Some((Some(*from), request)),
         _ => None,
     }
 }
@@ -2045,6 +2342,10 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Unwatch { .. } => ("unwatch", 0),
         Request::Connect { cell, .. } => ("connect", *cell),
         Request::Bytes { .. } => ("bytes", 0),
+        Request::Usage { cell, .. } => ("usage", *cell),
+        Request::Volumes => ("volumes", 0),
+        Request::VolumeCreate { .. } => ("volume create", 0),
+        Request::VolumeRemove(_) => ("volume rm", 0),
         Request::CloseInput(cell) => ("close input", *cell),
         Request::Freeze(cell) => ("freeze", *cell),
         Request::WriteFile { cell, .. } => ("write file", *cell),
@@ -2218,6 +2519,57 @@ fn rules_text(rules: &[rhizo_control::Rule]) -> String {
         );
     }
     text
+}
+
+/// Ends transfer `m` before its last byte, for `why`.
+fn cut(m: Moving, why: String) {
+    if let Ok((_, cut)) = &m.then {
+        record_cut(cut, m.stream.sent());
+    }
+    m.stream.cut();
+    failed(m.id, 0, Error::Failed, why);
+}
+
+/// Records that a save was cut with at most `left` bytes sent.
+fn record_cut(cut: &Cut, left: usize) {
+    let Cut {
+        target,
+        cell,
+        n,
+        crc,
+    } = cut;
+    let detail =
+        format!("save of cell {target} cut: at most {left} of {n} bytes left, crc {crc:08x}");
+    audit::record(Kind::Saved, *cell, 0, detail.as_bytes());
+}
+
+/// Replies `outcome` to request `id`, which took `ns`.
+fn reply(id: u32, ns: u64, outcome: Outcome) {
+    match outcome {
+        Ok(body) => send(id, &Message::Done { ns, body }),
+        Err((error, why)) => failed(id, ns, error, why),
+    }
+}
+
+/// Whether `request` is a save or a load, and the root of its scope.
+fn transfer_of(request: &Request) -> Option<Option<u32>> {
+    match request {
+        Request::Save { .. }
+        | Request::SaveViews { .. }
+        | Request::SaveTree { .. }
+        | Request::Load { .. } => Some(None),
+        Request::Scoped { root, request, .. } => transfer_of(request).map(|_| Some(*root)),
+        _ => None,
+    }
+}
+
+/// Whether `request` is a load, scoped or not.
+fn is_load(request: &Request) -> bool {
+    match request {
+        Request::Load { .. } => true,
+        Request::Scoped { request, .. } => is_load(request),
+        _ => false,
+    }
 }
 
 fn failed(id: u32, ns: u64, error: Error, why: String) {

@@ -39,15 +39,16 @@ Each task is one pull request. No metric may get worse; `syscall`,
   another maps, and `MAP_FIXED` over memory another thread reads, while the
   host asks for the cell and saves it; code that maps other code over itself; a loaded count before `mprotect` skips
   no check for write-and-execute pages.
-- [ ] 2.2 `munmap` in a cell with a memory limit counts only its own pages
+- [x] 2.2 `munmap` in a cell with a memory limit counts only its own pages
   still in the snapshot (D5). Verify: counted before and after with 33,240
   pages pending.
 
 ## 3. Files
 
-- [ ] 3.1 `read`, `write`, `readv`, `writev` on files in memory, and long
+- [x] 3.1 `read`, `write`, `readv`, `writev` on files in memory, and long
   console writes (instead of 3.1 of `complete-blocking-calls`). Verify: as
   1.2, that task's test, a sibling reading on the same descriptor, and a list that shrinks, grows or
   holds less than was moved between two pieces.
-- [ ] 3.2 Blocks freed in pieces (D5). Verify: as 1.2, with memory counted
-  until it is free.
+- [x] 3.2 Freeing a file's blocks measured, and left whole (D5): under 5 ms for
+  all the files a cell can hold. Verify: the times of 240 MiB on three
+  machines, in D5.
