@@ -189,20 +189,12 @@ fn pci_card(alloc: &mut dyn FnMut() -> Option<u64>) -> Option<(String, Card)> {
     None
 }
 
-/// Longest time the card goes unpolled while cells use it and nothing else
-/// runs (design D4).
-const BUSY_NS: u64 = 20_000;
-
 /// Polls the card and `smoltcp`; returns in how many nanoseconds they want
 /// to be polled again, if there is a card.
 pub fn poll(net: &mut Net, now_ns: u64) -> Option<u64> {
     LINK.with(|l| {
         let link = l.as_mut()?;
         let delay = net.poll_wire(link, now_ns).unwrap_or(u64::MAX);
-        Some(if net.wire_busy() {
-            delay.min(BUSY_NS)
-        } else {
-            delay
-        })
+        Some(delay.min(net.wire_rest().unwrap_or(u64::MAX)))
     })
 }
