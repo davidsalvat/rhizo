@@ -230,7 +230,7 @@ impl Host {
     #[inline(never)]
     fn queue_room(&mut self, more: usize, own: u64) -> Result<(), TreeError> {
         let (n, room) = self.locked(|s| {
-            let live = s.sched.len() + s.running;
+            let live = s.live();
             (live + more, s.sched.room_for())
         });
         if room < n + AHEAD && self.grow_queues(n + AHEAD, 0).is_err() && room < n {

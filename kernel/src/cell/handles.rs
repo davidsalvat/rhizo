@@ -129,6 +129,11 @@ fn lent() -> Option<(&'static TreeCell, &'static GrantsCell)> {
     Some(unsafe { (&*(tree as *const TreeCell), &*(grants as *const GrantsCell)) })
 }
 
+/// The tree lent for the current run: read it only under the sockets' lock.
+pub(super) fn lent_tree() -> Option<&'static Tree> {
+    lent().map(|(tree, _)| tree.get())
+}
+
 /// The kernel's sockets as a system call reaches them: locked the first
 /// time the call uses them, until the call ends (design D1 of
 /// `split-sockets-lock`), with their change count then. Their lock guards
@@ -312,7 +317,7 @@ fn deliver_all(s: &mut Shared, net: &mut Net) {
     for id in ids {
         // Not looked for while it runs: that walks every queue and sleeper.
         if running_on(s, id) == 0
-            && let Some(live) = s.sched.find_mut(id)
+            && let Some(live) = s.find_mut(lent_tree(), id)
         {
             net.take_input(id, &mut Stdin(live));
         }

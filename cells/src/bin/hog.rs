@@ -51,6 +51,12 @@
 //! waits for, it takes memory until refused, prints `took N`, in MiB, and
 //! `exhausted`, and keeps it.
 //!
+//! With `inherits ALL ROUNDS`, it takes ALL MiB, prints `filled` and, once it
+//! has the file `/0`, unmaps them and prints `dropped`; it does so ROUNDS
+//! times, the files' names counting up. Once it has `/end`, whatever it
+//! waits for, it takes memory until refused, prints `took N`, in MiB, and
+//! `exhausted`, and keeps it.
+//!
 //! With `trades WHAT ALL`, it takes ALL MiB and prints `filled`; once it has
 //! the file `/go`, takes memory until refused, gives back as much of the ALL
 //! and starts again, until it is given none or has none to give back; prints

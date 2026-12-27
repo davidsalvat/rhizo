@@ -503,7 +503,9 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     {
         screen::fail(&e);
     }
-    let reply = Client::connect(dir)?.list(&Request::List)?;
+    let mut client = Client::connect(dir)?;
+    let reply = client.list(&Request::List)?;
+    volume::warn_of_full_host(&mut client);
     if let Some(key) = key
         && let Err(e) = register_fake(dir, key)
     {
@@ -1690,6 +1692,7 @@ mod tests {
                 pinned: false,
                 production: false,
                 leave_free: true,
+                store: None,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()

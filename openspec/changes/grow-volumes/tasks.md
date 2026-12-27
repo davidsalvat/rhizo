@@ -27,13 +27,13 @@
 - [x] 2.2 The control protocol, `rhizo volume grow`, `--max-size`, the columns
   of `ls`, the refusal to a scoped client, the default room (D2, D4). Verify: the `control`
   step, with a restart of the VM between growth and reading.
-- [ ] 2.3 A store that gets longer, and the warning about the host's disk (D2,
+- [x] 2.3 A store that gets longer, and the warning about the host's disk (D2,
   D4). Verify: tests of the command line, one with less free than the volumes
   may take.
 
 ## 3. Cost and documents
 
-- [ ] 3.1 `volume.grow_ms` and the longest hold of the lock (D7). Verify: under
+- [x] 3.1 `volume.grow_ms` and the longest hold of the lock (D7). Verify: under
   100 us from 1 to 10 GiB, or the bitmaps are kept in pieces.
-- [ ] 3.2 The user documents: growing, the largest size, and what happens when
+- [x] 3.2 The user documents: growing, the largest size, and what happens when
   the host's disk is full.
