@@ -359,10 +359,11 @@ pub(super) fn run_slice(
                     }
                     ticks += 1;
                     // The end of its slice, or the host waits for it, or
-                    // the disk does.
+                    // the disk does, or a walk stops it.
                     if ticks < cost::ticks_per_slice()
                         && !claimed(live.cell.id)
                         && !volumes::cuts_slice(cpu, now)
+                        && !told_to_leave(cpu, live.cell.id)
                     {
                         if live.cell.signals.is_some() {
                             continue 'thread;
