@@ -307,6 +307,64 @@ fn a_peer_that_never_closes_is_given_up() {
     assert!(!w.net.wire_busy(), "aborted after the linger time");
 }
 
+/// Spec `networking`, "Peers of connections that gave way": it is told, and
+/// so ends its side.
+#[test]
+fn a_peer_given_up_is_told() {
+    let mut w = World::new();
+    let s = w.connect(80);
+    w.peer.closes = false;
+    w.net.release(s);
+    w.run(61_000);
+    let peer = w.peer.sockets.get::<tcp::Socket>(w.peer.tcp);
+    assert_eq!(peer.state(), tcp::State::Listen, "for the next one");
+}
+
+/// Spec `networking`, "Peers of connections that gave way": a peer that was
+/// not told never sees another connection from the same port.
+#[test]
+fn ports_of_connections_that_gave_way_are_not_drawn_again() {
+    let mut w = World::new();
+    let mut ports = Vec::new();
+    for _ in 0..600 {
+        let at = w.peer.tcp;
+        let s = open_in(&mut w, 1, 1);
+        let kept = w.peer.sockets.get::<tcp::Socket>(at);
+        ports.push(kept.remote_endpoint().unwrap().port);
+        w.net.release(s);
+        limit_closing(&mut w, 1, 0);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(ports.len(), 600);
+}
+
+/// Spec `networking`, "Closing connections let the kernel rest": polled as
+/// often as an open one while data is on its way or another is in use, and
+/// seldom once all that is left is the peer's close, which still ends it.
+#[test]
+fn a_connection_that_waits_for_its_peer_to_close_is_polled_seldom() {
+    let mut w = World::new();
+    assert_eq!(w.net.wire_rest(), None);
+    let s = w.connect(80);
+    let busy = w.net.wire_rest().unwrap();
+    w.peer.closes = false;
+    assert_eq!(w.net.send(s, b"last words", None), Ok(10));
+    w.net.release(s);
+    assert_eq!(w.net.wire_rest(), Some(busy), "not acknowledged yet");
+    w.run(20);
+    let quiet = w.net.wire_rest().unwrap();
+    assert!(
+        busy <= 100_000 && quiet >= 10_000_000,
+        "{busy} and {quiet} ns"
+    );
+    let other = w.connect(80);
+    assert_eq!(w.net.wire_rest(), Some(busy), "another is open");
+    w.net.abort(other);
+    w.run(61_000);
+    assert_eq!(w.net.wire_rest(), None);
+}
+
 #[test]
 fn a_connection_cut_short_waits_for_no_peer() {
     let mut w = World::new();
