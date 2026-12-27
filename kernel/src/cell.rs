@@ -76,6 +76,8 @@ mod services;
 mod shares;
 mod signals;
 mod slice;
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
+pub use slice::RESTED;
 mod snapshot;
 mod sockets;
 mod transfer;

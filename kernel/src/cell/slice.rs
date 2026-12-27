@@ -172,12 +172,18 @@ const LOCK_NS: u64 = 1_000_000;
 
 static RESTS: Global<Rests> = Global::new(Rests::new());
 
+/// The rests of threads that locked the bus too often.
+#[cfg(feature = "ktest")]
+pub static RESTED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether thread `tid` of `cell`, which has just locked the bus, rests.
 #[cold]
 #[inline(never)]
 pub(super) fn rests(cell: &mut Cell, tid: u32, now: u64) -> bool {
     let until = RESTS.with(|r| r.next(cell.domain, cell.id, now, LOCK_NS));
     if let Some(until) = until {
+        #[cfg(feature = "ktest")]
+        RESTED.fetch_add(1, Ordering::Relaxed);
         cell.threads.rest(tid, until);
     }
     until.is_some()

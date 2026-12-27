@@ -80,10 +80,12 @@ fn bus_locks_of_cells_are_trapped() {
 }
 
 /// A cell that locks the bus every two milliseconds goes on at once after
-/// each, beside a cell that never stops too: it does not rest, nor lose its
-/// turn (design D3 of `trap-bus-locks`).
+/// each, beside a cell that never stops too: it does not rest, however busy
+/// the host, nor lose its turn (design D3 of `trap-bus-locks`).
 fn rare_bus_locks_cost_a_cell_little() {
-    use crate::cell::{Ending, Host, test_image};
+    use crate::cell::{Ending, Host, RESTED, test_image};
+    use core::sync::atomic::Ordering::Relaxed;
+    let rested = RESTED.load(Relaxed);
     let mut host = Host::new();
     let spin = host.spawn(test_image("spin"), &[b"spin"], false, false);
     let spin = spin.expect("spawn");
@@ -96,6 +98,7 @@ fn rare_bus_locks_cost_a_cell_little() {
         (end.ending, &*end.output),
         (Ending::Exit(0), &b"bus locks ok\n"[..])
     );
+    assert_eq!(RESTED.load(Relaxed), rested, "it rested");
     assert!(host.kill(spin));
 }
 

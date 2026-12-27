@@ -286,18 +286,22 @@ static long now_us(void) {
     return t.tv_sec * 1000000L + t.tv_nsec / 1000;
 }
 
+// Each comes two milliseconds after the last was done, so none is to rest
+// for it. Twelve of the last sixteen take no time: the host may stop the
+// machine at any, and then it goes on, up to 256. If each lost its cell its
+// turn, they would never.
 static void few_bus_locks(void) {
-    int slow = 0;
-    for (int i = 0; i < 16; i++) {
+    unsigned slow = 0xffff;
+    for (int i = 0; __builtin_popcount(slow & 0xffff) > 4; i++) {
+        if (i == 256)
+            fail("few bus locks");
         long start = now_us();
         __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
-        slow += now_us() - start > 500;
-        while (now_us() - start < 2000) {
+        long done = now_us();
+        slow = slow << 1 | (done - start > 500);
+        while (now_us() - done <= 2000) {
         }
     }
-    // The CPU may have gone to another cell at one of them.
-    if (slow > 4)
-        fail("few bus locks");
     printf("bus locks ok\n");
 }
 
