@@ -540,11 +540,27 @@ fn a_record_past_the_logs_end_is_dropped() {
     assert_eq!((end.commit, end.dropped), (9, Some(10)));
 }
 
+/// Applies `change` to `t`, a few blocks at a time.
+fn apply(t: &mut Tree, change: Change<'_>) -> Result<()> {
+    while !t.apply(change, t.touched + 3)? {}
+    Ok(())
+}
+
+/// The map of file `ino` in one piece.
+fn map(t: &Tree, ino: usize) -> Vec<u32> {
+    let mut t = t.clone();
+    while !t.flatten(ino, t.touched + 3) {}
+    match t.nodes[ino].take().map(|n| n.body) {
+        Some(Body::File { blocks, .. }) => blocks.flat,
+        _ => Vec::new(),
+    }
+}
+
 /// Applies `changes` to an empty tree.
 fn tree(changes: &[Change<'_>]) -> Result<Tree> {
     let mut t = Tree::new(SHAPE);
     for &c in changes {
-        t.apply(c)?;
+        apply(&mut t, c)?;
     }
     t.check()?;
     Ok(t)
@@ -589,16 +605,12 @@ fn a_tree_follows_its_changes() {
         held(2, 3, 100, 5),
     ];
     let t = tree(&all).unwrap();
-    let Body::File {
-        size: bytes,
-        blocks,
-    } = &t.nodes[2].as_ref().unwrap().body
-    else {
+    let Body::File { size: bytes, .. } = &t.nodes[2].as_ref().unwrap().body else {
         panic!("a file");
     };
     assert_eq!(*bytes, 20 * BLOCK as u64);
-    let map = [HOLE, HOLE, HOLE, 100, 101, 102, 103, 104];
-    assert_eq!(blocks[..], map);
+    let places = [HOLE, HOLE, HOLE, 100, 101, 102, 103, 104];
+    assert_eq!(map(&t, 2), places);
     assert_eq!((t.span, used(&t)), (8, 5));
 
     // Written again elsewhere, cut, renamed.
@@ -636,6 +648,35 @@ fn a_tree_follows_its_changes() {
     let t = tree(&all).unwrap();
     assert!(t.nodes[1].is_none());
     assert_eq!((t.span, used(&t)), (0, 0));
+}
+
+/// The holes before a block cost next to nothing until the map is put in
+/// one piece.
+#[test]
+fn holes_are_not_gone_through() {
+    const LARGE: u32 = 1 << 20;
+    let mut t = Tree::new(Shape {
+        blocks: LARGE,
+        ..SHAPE
+    });
+    let far = [
+        make(1, false),
+        name(0, 1, b"f"),
+        size(1, LARGE),
+        held(1, LARGE - 1, 7, 1),
+    ];
+    for c in far {
+        apply(&mut t, c).unwrap();
+    }
+    assert_eq!((t.span, used(&t)), (LARGE, 1));
+    let touched = u64::from(LARGE) / 100;
+    assert!(t.touched < touched, "{}", t.touched);
+    let places = map(&t, 1);
+    assert_eq!(
+        places.iter().position(|&p| p != HOLE),
+        Some(places.len() - 1)
+    );
+    assert_eq!((places.len(), places.last()), (LARGE as usize, Some(&7)));
 }
 
 #[test]
@@ -707,6 +748,8 @@ fn forged_trees_are_refused() {
         held(3, most - 10, 50, 1),
     ];
     refused(&more, "more blocks than the volume's");
+    let more = [size(2, most), held(2, 0, 50, most)];
+    refused(&more, "more blocks held than the volume's");
 }
 
 /// Bytes of memory `t` takes, within a few words a node.
@@ -719,7 +762,7 @@ fn memory(t: &Tree) -> usize {
         .map(|n| match &n.body {
             // A map's nodes are at least a third full.
             Body::Dir(e) => e.keys().map(|k| k.capacity() + 3 * 40).sum(),
-            Body::File { blocks, .. } => blocks.capacity() * 4,
+            Body::File { blocks, .. } => blocks.memory(),
         })
         .sum();
     nodes + bodies + t.used.capacity() * 8
@@ -769,18 +812,16 @@ proptest! {
             // A refused change ends an attach; going on after it here
             // reaches more states.
             let before = t.clone();
-            if t.apply(to_change(c)).is_err() {
+            if apply(&mut t, to_change(c)).is_err() {
                 prop_assert!(memory(&t) as u64 <= SHAPE.tree_memory());
                 t = before;
             }
             let _ = t.check();
             prop_assert!(memory(&t) as u64 <= SHAPE.tree_memory());
-            let maps = || t.nodes.iter().flatten().filter_map(|n| match &n.body {
-                Body::File { blocks, .. } => Some(blocks),
-                Body::Dir(_) => None,
-            });
-            let span: usize = maps().map(Vec::len).sum();
-            let mut places: Vec<u32> = maps().flatten().copied().filter(|&p| p != HOLE).collect();
+            let maps: Vec<_> = (0..t.nodes.len()).map(|i| map(&t, i)).collect();
+            let span: usize = maps.iter().map(Vec::len).sum();
+            let mut places = maps.concat();
+            places.retain(|&p| p != HOLE);
             prop_assert_eq!(span, t.span as usize);
             prop_assert_eq!(places.len(), used(&t) as usize);
             places.sort_unstable();
@@ -838,7 +879,7 @@ proptest! {
         for b in &log {
             if let Some(f) = of(3).frame(b) {
                 for c in changes(f.payload) {
-                    let _ = c.and_then(|c| t.apply(c));
+                    let _ = c.and_then(|c| apply(&mut t, c));
                 }
             }
         }
