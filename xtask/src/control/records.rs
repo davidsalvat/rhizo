@@ -446,7 +446,7 @@ pub(super) fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Resul
 }
 
 /// Spec `control-plane`, "Giving a cell a volume": a scoped client lists,
-/// makes, removes and gives none, and each refusal is audited.
+/// makes, grows, removes and gives none, and each refusal is audited.
 pub(super) fn volumes_are_the_hosts(
     vm: &mut Vm,
     cell: u32,
@@ -459,6 +459,12 @@ pub(super) fn volumes_are_the_hosts(
         Request::VolumeCreate {
             name: b"data".to_vec(),
             shape: rhizo_control::VolumeShape::default(),
+            most: None,
+        },
+        Request::VolumeGrow {
+            name: b"data".to_vec(),
+            blocks: 0,
+            files: 0,
         },
         Request::VolumeRemove(b"data".to_vec()),
         Request::Grant {
