@@ -371,8 +371,10 @@ fn files_count_after_a_promotion() {
     let hog = spawn(&mut host, "hog", &[b"again"]);
     parent_of(&mut host, hog);
     until_asleep_with(&mut host, hog, b"full\n");
-    host.fork(hog, 1).expect("fork");
+    // Its fork makes it count a page table more for each 2 MiB page, until
+    // it leaves the family.
     let full = host.charged_frames(hog).expect("live");
+    host.fork(hog, 1).expect("fork");
     host.reparent(hog, HOST, Actor::Host).expect("promoted");
     let now = host.charged_frames(hog).expect("live");
     assert!(

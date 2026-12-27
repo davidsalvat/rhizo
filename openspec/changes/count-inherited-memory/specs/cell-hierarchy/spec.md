@@ -1,0 +1,21 @@
+## MODIFIED Requirements
+
+### Requirement: Pages still in the snapshot count
+The pages of a restored cell that are still in its snapshot SHALL count
+from the resume on, and from the moment a cell without a memory limit gets
+one. Those others share SHALL count then if its family of forks counts them,
+else once nobody shares them. Bringing one back SHALL NOT be refused for the
+limit; unmapping one SHALL take it off the count. A page touched when the
+machine has no frame for it SHALL end the cell.
+
+#### Scenario: Unmapped before it is back
+- **WHEN** a cell that filled its limit is resumed lazily, and unmaps half of a mapping and replaces the other half before their pages are back
+- **THEN** it can write as many bytes more as it unmapped, less what it counts past its limit
+
+#### Scenario: The other holder ends
+- **WHEN** a cell with a memory limit that shares its pages with a copy of it is resumed lazily, and touches those pages after the copy ended
+- **THEN** they count from the resume on, it gets them back, and it has no more room for them
+
+#### Scenario: Limited before its pages are back
+- **WHEN** a cell without a memory limit is resumed lazily and gets a limit before it runs
+- **THEN** what it counts includes the pages still in its snapshot at once

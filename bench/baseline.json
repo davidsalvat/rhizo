@@ -396,7 +396,7 @@
       "boot.time_to_ready_ms/rhizo/qemu-microvm": 41.9547345,
       "boot.time_to_ready_ms/rhizo/qemu-q35": 53.837299,
       "cell.channel_rtt_insns/rhizo/qemu-microvm-icount": 8694.0,
-      "cell.child_spawn_insns/rhizo/qemu-microvm-icount": 59250.0,
+      "cell.child_spawn_insns/rhizo/qemu-microvm-icount": 61939.0,
       "cell.cow_fault_insns/rhizo/qemu-microvm-icount": 1072.0,
       "cell.cow_fault_ns/rhizo/cloud-hypervisor": 430.0,
       "cell.cow_fault_ns/rhizo/firecracker": 347.0,
