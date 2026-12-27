@@ -1,86 +1,49 @@
-name: pairs
+name: pairs-fresh
 on:
   push:
     branches: [probe-pairs]
+    paths: [probe/build]
 permissions:
   contents: read
-concurrency:
-  group: pairs
-  cancel-in-progress: true
 jobs:
   bench:
-    name: build ${{ matrix.c }}
+    name: build ${{ matrix.c }} ${{ matrix.v }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        c: [n1c5298d, n36adbc1, nfbbb813, 65de3d9, 050e3b5~1, 050e3b5, c5463c1, 5daa997~1, 5daa997, fd91bac, 6153675, 4c1cfb6, d4c90eb, 2b4a431, n00b145f]
+        c: [8d7b4d4]
+        v: [o, v2]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - id: at
-        run: |
-          c='${{ matrix.c }}'
-          case "$c" in n*) echo numpy=1 >> "$GITHUB_OUTPUT"; c=${c#n};; esac
-          git checkout --quiet "$c"
-          echo "name=$(echo "$c" | tr '~' '_')" >> "$GITHUB_OUTPUT"
+      - run: cp probe/live_order.py "$RUNNER_TEMP/" && git checkout --quiet ${{ matrix.c }}
       - uses: ./.github/actions/setup
         with:
           sources: "true"
       - name: Build
         run: |
-          mkdir -p "$RUNNER_TEMP/k"
+          sed -i '/Some("build") =>/,/}/s/&\[\]/\&["bench-cell"]/' xtask/src/lib.rs
+          cp kernel/build.rs "$RUNNER_TEMP/build.rs"
           build() {
-            git checkout --quiet xtask/src/lib.rs
-            sed -i "/Some(\"build\") =>/,/}/s/&\[\]/\&[$1]/" xtask/src/lib.rs
-            git diff --stat
             cargo xtask --arch x86_64 build --release | tee out.txt
-            cp "$(grep -E '^/.*' out.txt | tail -1)" "$RUNNER_TEMP/k/$2"
+            mkdir -p "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1"
+            cp "$(grep -E '^/.*' out.txt | tail -1)" "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1/cell"
           }
-          build '"bench-cell"' cell
-          if [ -n "${{ steps.at.outputs.numpy }}" ]; then build '"bench-cell", "packages"' numpy; fi
-          ls -l "$RUNNER_TEMP/k"
+          case ${{ matrix.v }} in
+          v2) python3 -I "$RUNNER_TEMP/live_order.py" v2 ;;
+          esac
+          sed -i 's/^pub(super) fn speed() -> Option<Speed> {/&\n    return None;/' kernel/src/cell/bench/volumes.rs
+          git diff kernel/src/cell
+          for s in 4 5 6 7 8 9; do
+            sed "s|^fn main() {|&\n    println!(\"cargo:rustc-link-arg-bins=--shuffle-sections=.text.*=$s\");|" "$RUNNER_TEMP/build.rs" > kernel/build.rs
+            build r$s
+          done
+          sha256sum "$RUNNER_TEMP"/k/*/cell
       - uses: actions/upload-artifact@v4
         with:
-          name: k-${{ steps.at.outputs.name }}
+          name: k-${{ matrix.c }}-${{ matrix.v }}-all
           path: ${{ runner.temp }}/k
           retention-days: 3
-  time:
-    needs: bench
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    steps:
-      - id: cpu
-        run: |
-          m=$(grep -m1 'model name' /proc/cpuinfo); echo "$m"
-          echo "::notice title=cpu::$m"
-          case "$m" in *6975P*|*8573C*) echo go=1 >> "$GITHUB_OUTPUT";; esac
-          if [ '${{ matrix.n }}' = 1 ]; then echo go=1 >> "$GITHUB_OUTPUT"; fi
-      - if: steps.cpu.outputs.go
-        uses: actions/checkout@v4
-      - if: steps.cpu.outputs.go
-        uses: actions/download-artifact@v4
-        with:
-          path: all
-          pattern: k-*
-      - if: steps.cpu.outputs.go
-        run: |
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
-          sudo chmod 666 /dev/kvm
-          mkdir kernels; for d in all/k-*; do mv "$d" "kernels/${d#all/k-}"; done
-          ls -l kernels/*
-          grep -m1 'model name' /proc/cpuinfo > samples.jsonl.cpu
-          MINUTES=45 python3 probe/run.py
-      - if: always() && steps.cpu.outputs.go
-        uses: actions/upload-artifact@v4
-        with:
-          name: t-${{ matrix.n }}
-          path: samples.jsonl*
-          retention-days: 14
