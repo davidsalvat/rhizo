@@ -45,6 +45,10 @@ debug = false
 [profile.test]
 opt-level = 1
 
+# Dependencies stay as `dev` builds them, so CI finds them in its cache.
+[profile.test.package."*"]
+opt-level = 0
+
 # The ChaCha20 generator runs on every getrandom: optimized in test builds
 # too, which run under emulation (design D1 of add-crypto-random).
 [profile.dev.package.rhizo-core]
