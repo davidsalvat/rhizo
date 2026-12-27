@@ -1388,7 +1388,7 @@ impl Host {
         });
         let mut woken = false;
         for id in holders {
-            let looked = self.locked(|s| {
+            let looked = self.locked_with(|s, tree| {
                 // Not looked for while it runs: that walks every queue and
                 // sleeper.
                 if running_on(s, id) != 0 {
@@ -1398,7 +1398,7 @@ impl Host {
                     s.nudged.insert(id);
                     return false;
                 }
-                let live = s.sched.find_mut(id);
+                let live = s.find_mut(Some(tree), id);
                 live.is_some_and(|l| !l.cell.threads.is_runnable() & l.disk_answered())
             });
             if looked {

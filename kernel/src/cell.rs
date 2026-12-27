@@ -80,6 +80,7 @@ mod slice;
 pub use slice::RESTED;
 mod snapshot;
 mod sockets;
+mod stopped;
 mod transfer;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
@@ -146,6 +147,7 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+use stopped::*;
 #[cfg(feature = "ktest")]
 pub use tree::reserved;
 #[cfg(any(feature = "ktest", feature = "control"))]

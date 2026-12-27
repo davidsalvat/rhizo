@@ -409,6 +409,6 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn live(&self) -> usize {
-        self.shared.with(|s| s.sched.len() + s.running)
+        self.shared.with(|s| s.live())
     }
 }
