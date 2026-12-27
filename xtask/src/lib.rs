@@ -108,7 +108,7 @@ Commands:
                              KVM, such as GitHub's ARM64 runners)
       --cells-only           Only the cell figures, once: fails if one was
                              not measured, whatever its time (pull requests)
-      --workload <laptop|server|node|control>
+      --workload <laptop|server|dataset|node|control>
                              Only this workload (all run by default, after
                              the cell figures; Node.js with RHIZO_NODE;
                              control: the control plane's figures)

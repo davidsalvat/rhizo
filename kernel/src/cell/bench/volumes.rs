@@ -16,7 +16,7 @@ const COPIES: usize = 500;
 const CROWD: usize = 2 * COPIES;
 
 /// Runs a sleeping cell until `stop`: the host's run loop polls the disk.
-fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
+pub(super) fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
     let sleeper = host
         .spawn(test_image("sleeper"), &[b"sleeper", b"20000"], false, false)
         .expect("spawn");
@@ -24,7 +24,7 @@ fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
     assert!(host.kill(sleeper), "over while the cell sleeps");
 }
 
-fn over(host: &mut Host) -> Result<Option<u32>, VolumeError> {
+pub(super) fn over(host: &mut Host) -> Result<Option<u32>, VolumeError> {
     let mut result = None;
     run_until(host, |_| {
         result = result.or_else(volume_result);
@@ -34,14 +34,14 @@ fn over(host: &mut Host) -> Result<Option<u32>, VolumeError> {
 }
 
 /// Grants cell `id` volume `name` at `/v`.
-fn grant(host: &mut Host, name: &[u8], id: u32, write: bool) -> u32 {
+pub(super) fn grant(host: &mut Host, name: &[u8], id: u32, write: bool) -> u32 {
     host.grant_volume(name, id, b"/v", write, b"volume")
         .expect("asked");
     over(host).expect("granted").expect("a grant")
 }
 
 /// Spawns a `volume` cell in the mode `argv` says.
-fn volume_cell(host: &mut Host, argv: &[&[u8]]) -> u32 {
+pub(super) fn volume_cell(host: &mut Host, argv: &[&[u8]]) -> u32 {
     host.spawn(test_image("volume"), argv, true, false)
         .expect("spawn")
 }

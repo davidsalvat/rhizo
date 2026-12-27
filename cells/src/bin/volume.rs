@@ -53,6 +53,14 @@
 //!   how long the file took in nanoseconds (all of it written and read in
 //!   order, then the mean of 256 reads and of 256 writes with an `fsync`, of
 //!   a block each) and sleeps until it is ended.
+//! - `write N`: writes N MiB into `/v/write` in order, calls `fsync` and
+//!   prints how long that took in nanoseconds;
+//! - `dataset`: writes 1 GiB into `/v/dataset`, calls `fsync`, prints
+//!   `written` and sleeps until it is ended;
+//! - `part`: reads the first block of `/v/dataset`, prints `ready` and sleeps
+//!   until it is woken, as its copies are; then reads the hundredth of the
+//!   file that `/part` says, checks every word, prints `read` and sleeps until it is ended;
+//! - `zeros`: as `part`, with no volume and `/dev/zero` for the file.
 //!
 //! `rounds` in a copy prints `only reads` at its first write, having read
 //! what its source wrote there last or since.
@@ -621,8 +629,69 @@ fn speed() {
     sleep_ns(1_000_000_000_000);
 }
 
+#[inline(never)] // its buffer is not for the other modes
+fn write(mib: usize) {
+    let data = [7; LOAD];
+    let fd = made(c"/v/write");
+    let start = now_ns();
+    for at in (0..mib << 20).step_by(LOAD) {
+        check(pwrite(fd, &data, at) == LOAD as isize, "write in order");
+    }
+    check(fsync(fd) == 0, "fsync");
+    field(b"write_ns", (now_ns() - start) as usize);
+    print(b"\n");
+}
+
+/// What one call of the dataset's cells moves, and how many make 1 GiB.
+const LOAD: usize = 128 << 10;
+const LOADS: usize = (1 << 30) / LOAD;
+
+#[inline(never)] // its buffer is not for the other modes
+fn dataset() {
+    let mut data = [0; LOAD];
+    let fd = made(c"/v/dataset");
+    for at in (0..LOADS).map(|i| i * LOAD) {
+        fill(&mut data, at);
+        check(pwrite(fd, &data, at) == LOAD as isize, "a whole write");
+    }
+    check(fsync(fd) == 0, "fsync");
+    print(b"written\n");
+    sleep_ns(1_000_000_000_000);
+}
+
+/// Reads a hundredth of the file at `path`, which `right` checks.
+#[inline(never)]
+fn part(path: &core::ffi::CStr, right: fn(&[u8], usize) -> bool) {
+    let mut data = [1; LOAD];
+    let first = open(path, 0);
+    check(first >= 0, "open");
+    let n = pread(first as usize, &mut data[..BLOCK], 0);
+    check(n == BLOCK as isize, "a whole read");
+    check(right(&data[..BLOCK], 0), "the first block");
+    close(first as usize);
+    print(b"ready\n");
+    sleep_ns(1_000_000_000_000);
+    let mut digits = [0; 2];
+    let which = open(c"/part", 0);
+    check(which >= 0 && read(which as usize, &mut digits) > 0, "part");
+    let which = number(&digits);
+    let fd = open(path, 0);
+    check(fd >= 0, "open");
+    for at in (which * LOADS / 100..(which + 1) * LOADS / 100).map(|i| i * LOAD) {
+        let n = pread(fd as usize, &mut data, at);
+        check(n == LOAD as isize, "a whole read");
+        check(right(&data, at), "what was written");
+    }
+    print(b"read\n");
+    sleep_ns(1_000_000_000_000);
+}
+
 fn main() -> i32 {
     let n = arg(2).map_or(0, number);
+    if arg(1) == Some(b"zeros") {
+        part(c"/dev/zero", |data, _| data.iter().all(|&b| b == 0));
+        return 0;
+    }
     if arg(1) == Some(b"missing") {
         missing();
         return 0;
@@ -679,6 +748,9 @@ fn main() -> i32 {
         Some(b"storm") => storm(),
         Some(b"hits") => hits(),
         Some(b"speed") => speed(),
+        Some(b"write") => write(n),
+        Some(b"dataset") => dataset(),
+        Some(b"part") => part(c"/v/dataset", filled),
         _ => check(false, "a mode"),
     }
     0
