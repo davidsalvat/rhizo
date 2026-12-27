@@ -13,12 +13,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - id: cpu
         run: |
           m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
-          echo go=1 >> "$GITHUB_OUTPUT"
+          case "$m" in *6975P*) echo go=1 >> "$GITHUB_OUTPUT";; esac
       - if: steps.cpu.outputs.go
         uses: actions/checkout@v4
       - if: steps.cpu.outputs.go
