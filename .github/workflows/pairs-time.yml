@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - id: cpu
         run: |
@@ -33,7 +33,7 @@ jobs:
           sudo chmod 666 /dev/kvm
           find all -name cell -o -name numpy | while read -r f; do d=$(basename "$(dirname "$f")"); mkdir -p "kernels/${d#k-}"; mv "$f" "kernels/${d#k-}/"; done
           grep -m1 'model name' /proc/cpuinfo > samples.jsonl.cpu
-          get() { curl -fsSL --retry 3 -o "$1" "$2" && echo "$3  $1" | sha256sum -c; }
+          get() { curl -fsSL --retry 5 --retry-all-errors -o "$1" "$2" && echo "$3  $1" | sha256sum -c; }
           get fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.15.1/firecracker-v1.15.1-x86_64.tgz d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a
           get ch https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static 4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b
           mkdir fcx && tar -xzf fc.tgz -C fcx && mv fcx/release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64 fc

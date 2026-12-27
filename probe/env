@@ -1,3 +1,4 @@
 KERNELS_RUN=52176261787
 MINUTES=45
 PLAN=server=8d7b4d4-o-r4,8d7b4d4-o-r5,8d7b4d4-o-r6,8d7b4d4-o-r7,8d7b4d4-o-r8,8d7b4d4-o-r9,8d7b4d4-v2-r4,8d7b4d4-v2-r5,8d7b4d4-v2-r6,8d7b4d4-v2-r7,8d7b4d4-v2-r8,8d7b4d4-v2-r9 server@fc=8d7b4d4-o-r4,8d7b4d4-o-r5,8d7b4d4-o-r6,8d7b4d4-o-r7,8d7b4d4-o-r8,8d7b4d4-o-r9,8d7b4d4-v2-r4,8d7b4d4-v2-r5,8d7b4d4-v2-r6,8d7b4d4-v2-r7,8d7b4d4-v2-r8,8d7b4d4-v2-r9 server@ch=8d7b4d4-o-r4,8d7b4d4-o-r5,8d7b4d4-o-r6,8d7b4d4-o-r7,8d7b4d4-o-r8,8d7b4d4-o-r9,8d7b4d4-v2-r4,8d7b4d4-v2-r5,8d7b4d4-v2-r6,8d7b4d4-v2-r7,8d7b4d4-v2-r8,8d7b4d4-v2-r9 agent=8d7b4d4-o-r4,8d7b4d4-o-r5,8d7b4d4-o-r6,8d7b4d4-v2-r4,8d7b4d4-v2-r5,8d7b4d4-v2-r6
+ROUND=1
