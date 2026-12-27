@@ -1432,7 +1432,7 @@ fn pause(spins: u32) {
     }
 }
 
-/// Has `admit` take a limit of 24 MiB 100 times, with little free beside
+/// Has `admit` take a limit of 24 MiB at least 100 times, with little free beside
 /// it, while the other CPUs take what they can: at no moment is more set
 /// aside than there is.
 fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host) -> bool) {
@@ -1447,7 +1447,9 @@ fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host)
     }
     let (mut given, mut most) = (0, 0);
     let end = now_ns() + 60_000_000_000;
-    while given < 100 && now_ns() < end {
+    // On until another CPU had its pages in between, or nothing was tried.
+    let tried = || crate::smp::count() == 1 || TAKES.load(Ordering::SeqCst) > 0;
+    while (given < 100 || !tried()) && now_ns() < end {
         given += u32::from(admit(host));
         most = most.max(missing());
         pause(500);
@@ -1456,7 +1458,7 @@ fn admitted_beside_others(what: &str, host: &mut Host, admit: impl Fn(&mut Host)
     let theirs = (1..crate::smp::count()).map(crate::smp::join).max();
     give_back(held);
     let takes = TAKES.load(Ordering::SeqCst);
-    assert_eq!(given, 100, "{what}: taken from it {takes} times");
+    assert!(given >= 100, "{what}: taken from it {takes} times");
     assert!(
         takes > 0 || crate::smp::count() == 1,
         "{what}: nothing taken"
