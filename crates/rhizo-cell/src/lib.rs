@@ -13,6 +13,7 @@ pub mod images;
 pub mod memory;
 pub mod procs;
 pub mod quota;
+pub mod rests;
 pub mod signals;
 pub mod space;
 pub mod threads;
