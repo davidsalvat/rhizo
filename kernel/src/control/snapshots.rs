@@ -567,7 +567,7 @@ impl Server {
                 .load_template(snapshot)
                 .map_err(|_| (Error::NoMemory, String::from("the template does not fit")))?;
             if !placement.is_root() {
-                let skip = self.host.tree().get(t).map_or(0, |n| n.pid());
+                let skip = self.host.tree().pid(t).unwrap_or(0);
                 let placed = self.target(&placement).and_then(|(parent, spec)| {
                     self.host
                         .place(t, parent, spec, skip)

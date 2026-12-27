@@ -778,12 +778,7 @@ fn reach<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     pid: u32,
 ) -> Result<u32, i64> {
     let hs = cx.net.handles().ok_or(-ESRCH)?;
-    let target = hs
-        .tree
-        .iter()
-        .find(|n| n.domain() == cell.domain && n.pid() == pid)
-        .map(rhizo_cap::Node::id)
-        .ok_or(-ESRCH)?;
+    let target = hs.tree.numbered(cell.domain, pid).ok_or(-ESRCH)?;
     let on = Object::Cell(target);
     if hs.tree.is_ancestor(cell.id, target) || hs.grants.holds(cell.id, on, Rights::SIGNAL) {
         Ok(target)
@@ -2231,8 +2226,8 @@ mod tests {
             .add_child(6, 5, spec(half), Actor::Host, &|_| Limits::ZERO)
             .unwrap();
         w.tree.add_root(7, Spec::default(), 0).unwrap();
-        let node = w.tree.get(caller).unwrap();
-        (w.cell.id, w.cell.pid, w.cell.domain) = (caller, node.pid(), node.domain());
+        let node = w.tree.standing(w.tree.get(caller).unwrap());
+        (w.cell.id, w.cell.pid, w.cell.domain) = (caller, node.pid.unwrap(), node.domain);
         w
     }
 
