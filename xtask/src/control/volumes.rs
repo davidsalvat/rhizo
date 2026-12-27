@@ -364,7 +364,8 @@ fn load_cut(vm: &mut Vm, vmm: Vmm, file: &[u8]) -> Result {
     }
 }
 
-/// The same for a load whose request's connection ends.
+/// The same for a load whose request's connection ends, over and over: the
+/// first of a VM leaves tables that grew, which the next ones use.
 fn connection_ends(mut vm: Vm, (vmm, accel): (Vmm, Accel), file: &[u8]) -> Result {
     let (Some(on), Some(secret)) = (vm.vsock, vm.secret()) else {
         if vsock_required(vmm, accel) {
@@ -383,44 +384,31 @@ fn connection_ends(mut vm: Vm, (vmm, accel): (Vmm, Accel), file: &[u8]) -> Resul
         Message::Done { body, .. } => Ok(body),
         other => Err(format!("refused: {other:?}")),
     };
-    // The first load of a VM leaves tables that grew, which later ones use:
-    // one whole, before what is free is compared.
-    let id = vm.submit(&create("spare", SHAPE))?;
-    body(&mut host, id)?;
-    let transfer = Transfer::new(vmm)?;
-    let to = transfer.host;
-    let sent = transfer.send(file.to_vec());
-    let id = vm.submit(&load_with("spare", file.len(), to))?;
-    let Body::Cell(cell) = body(&mut host, id)? else {
-        return Err("the first load gave no cell".into());
-    };
-    sent.join().map_err(|_| "the transfer panicked")??;
-    for request in [Request::Kill(cell), remove("spare")] {
-        let id = vm.submit(&request)?;
+    let mut free = Vec::new();
+    for _ in 0..3 {
+        let id = vm.submit(&create("spare", SHAPE))?;
         body(&mut host, id)?;
+        let transfer = Transfer::new(vmm)?;
+        vm.submit(&load_with("spare", file.len(), transfer.host))?;
+        let mut stream = transfer.accept()?;
+        stream
+            .write_all(&file[..file.len() / 2])
+            .map_err(|e| format!("transfer: {e}"))?;
+        // Both halves of the connection: `vm` holds the one it writes to.
+        vm.stdin.close();
+        drop(host);
+        host = Slow::connect(&vm, on, &secret)?;
+        let id = vm.submit(&remove("spare"))?;
+        body(&mut host, id)?;
+        let id = vm.submit(&Request::Stats)?;
+        match body(&mut host, id)? {
+            Body::Stats(s) => free.push(s.memory_free),
+            other => return Err(format!("`stats` gave {other:?}")),
+        }
     }
-    let id = vm.submit(&create("spare", SHAPE))?;
-    body(&mut host, id)?;
-    let id = vm.submit(&Request::Stats)?;
-    let Body::Stats(before) = body(&mut host, id)? else {
-        return Err("`stats` gave none".into());
-    };
-    let transfer = Transfer::new(vmm)?;
-    vm.submit(&load_with("spare", file.len(), transfer.host))?;
-    let mut stream = transfer.accept()?;
-    stream
-        .write_all(&file[..file.len() / 2])
-        .map_err(|e| format!("transfer: {e}"))?;
-    // Both halves of the connection: `vm` holds the one it writes to.
-    vm.stdin.close();
-    drop(host);
-    let mut host = Slow::connect(&vm, on, &secret)?;
-    let id = vm.submit(&remove("spare"))?;
-    body(&mut host, id)?;
-    let id = vm.submit(&Request::Stats)?;
-    match body(&mut host, id)? {
-        Body::Stats(after) if after.memory_free == before.memory_free => Ok(()),
-        other => Err(format!("{before:?} before the load, {other:?} after")),
+    match free[1..].iter().all(|&f| f == free[0]) {
+        true => Ok(()),
+        false => Err(format!("free after each load cut: {free:?}")),
     }
 }
 
