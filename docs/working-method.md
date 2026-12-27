@@ -30,5 +30,7 @@ that nothing is tried twice or forgotten. It is reviewed weekly, newest first.
 | [Merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | Needs a repository owned by an organization | Not available; `train-*` branches do its work |
 | [Weave](https://github.com/ataraxy-labs/weave), a merge driver by function for several agents (MIT or Apache-2.0) | Not tried | Next review |
 
-**Next:** split the files that collide most, one concern per file, starting
-with `crates/rhizo-abi/src/lib.rs`.
+**Split**, one concern per file, by moving whole functions: the first of the
+list and the next six with more than 700 lines. The largest left are
+`xtask/src/control.rs` (its `check` is one function of 2,600 lines) and
+`crates/rhizo-abi/src/lib.rs` (the dispatch of calls, 1,200).
