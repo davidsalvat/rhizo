@@ -179,10 +179,12 @@ impl Tree {
 
     /// Node `old` is now `new`: its record follows it, in place (no room
     /// needed).
+    #[cold]
     pub(super) fn rekey_lag(&mut self, old: u32, new: u32) {
         if let Some(i) = self.lag_at(old) {
-            self.lags[i].top = new;
-            self.lags.sort_unstable_by_key(|l| l.top);
+            let record = self.lags.remove(i);
+            let at = self.lags.partition_point(|l| l.top < new);
+            self.lags.insert(at, Lag { top: new, ..record });
         }
     }
 

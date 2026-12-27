@@ -372,6 +372,11 @@ impl Node {
     pub fn weight(&self) -> u16 {
         self.policy.weight
     }
+    /// The CPU cap of a root, which waits for no promotion's record; `None`
+    /// for a child, whose cap its tree reads ([`Tree::standing`]).
+    pub fn root_cap(&self) -> Option<u32> {
+        self.is_root().then(|| self.policy.cpu_max)
+    }
     pub fn cpus(&self) -> u64 {
         self.policy.cpus
     }
@@ -1020,7 +1025,8 @@ impl Tree {
     fn height(&self, sub: &[u32]) -> u8 {
         let depth = |c: u32| self.standing(self.node(c)).depth;
         let top = depth(sub[0]);
-        sub.iter().map(|&c| depth(c) - top).max().unwrap_or(0)
+        let below = sub[1..].iter().map(|&c| depth(c) - top);
+        below.max().unwrap_or(0)
     }
 
     /// What a creator would give a cell to make it as cell `id`: its
@@ -1832,9 +1838,9 @@ impl Tree {
     /// kernel identifier); its place and domain stay. A resume is a copy
     /// (design D22): the cell takes a new number in its domain, never its
     /// old one, unless its domain has none left: then it keeps the one it
-    /// had, which no other cell got meanwhile. Returns its node, or `None`
-    /// if `old` was not in the tree or `new` was.
-    pub fn rekey(&mut self, old: u32, new: u32) -> Option<&Node> {
+    /// had, which no other cell got meanwhile. Returns where it stands, or
+    /// `None` if `old` was not in the tree or `new` was.
+    pub fn rekey(&mut self, old: u32, new: u32) -> Option<Standing> {
         if new == HOST {
             return None;
         }
@@ -1875,11 +1881,13 @@ impl Tree {
             n.parent = new;
             c = n.next_sibling;
         }
-        self.rekey_lag(old, new);
+        if !self.lags.is_empty() {
+            self.rekey_lag(old, new);
+        }
         // A cell whose promotion lags is numbered by its walk (D2 of
         // `tree-in-parts`).
         let d = self.domain_at(self.nodes[at].domain);
-        if self.pid(new).is_some()
+        if self.standing(&self.nodes[at]).pid.is_some()
             && let Ok(pid) = self.next_numbers(d.expect("an open domain"), 0, 1)
         {
             self.nodes[at].pid = pid;
@@ -1887,9 +1895,9 @@ impl Tree {
         self.rekey_extra(old, new);
         if self.gone > self.len() {
             self.tidy();
-            return self.get(new);
+            return self.get(new).map(|n| self.standing(n));
         }
-        Some(&self.nodes[at])
+        Some(self.standing(&self.nodes[at]))
     }
 
     /// Moves cell `id` under `to` ([`HOST`]: makes it a root), at `by`'s

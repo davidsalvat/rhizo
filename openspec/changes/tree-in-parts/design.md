@@ -201,6 +201,9 @@ themselves, but for the numbers in a new domain (next).
 with 65,024 cells below it, no cap narrowed: one `Tree::end` takes 14.0
 to 16.6 ms, the step 0.34 to 0.50 ms. Its walk applies the record in 24
 to 25 ms in all, the longest 512 cells in 0.27 to 0.39 ms.
+The step asks whether another walk is open below its top with one pass
+over the nodes, and only when more than one top is sealed: a list of the
+tops would need memory at the seal, which a kill cannot wait for (D5).
 
 **Numbers in a new domain (corrected in task 1.4).** `Tree::end` numbers
 a promoted subtree breadth first, and a look up its parents does not

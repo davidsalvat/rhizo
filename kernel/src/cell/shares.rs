@@ -18,16 +18,16 @@ const AHEAD: usize = 64;
 /// The longest wait before shares left for lack of memory are computed.
 const RETRY_NS: u64 = 1_000_000_000;
 
-/// Whether node `n` of `tree` takes from round robin what its weight gives it: a
+/// Whether node `n` takes from round robin what its weight gives it: a
 /// root (alone in its domain) of the default weight, without a cap.
-fn even(tree: &Tree, n: &Node) -> bool {
-    n.is_root() && n.weight() == WEIGHT_DEFAULT && tree.standing(n).cpu_max == u32::MAX
+fn even(n: &Node) -> bool {
+    n.root_cap() == Some(u32::MAX) && n.weight() == WEIGHT_DEFAULT
 }
 
-/// Whether node `n` of `tree` leaves the scheduler as round robin over every CPU:
+/// Whether node `n` leaves the scheduler as round robin over every CPU:
 /// [`even`], and without an exclusive CPU set.
-fn plain(tree: &Tree, n: &Node) -> bool {
-    even(tree, n) && n.cpus() == 0
+fn plain(n: &Node) -> bool {
+    even(n) && n.cpus() == 0
 }
 
 /// Whether every node of `tree` is plain, or is once cell `id` is a root
@@ -36,7 +36,7 @@ pub(super) fn plain_as_root(tree: &Tree, id: u32) -> bool {
     let alone = |n: &Node| n.children() == 0 && tree.standing(n).cpu_max == u32::MAX;
     tree.iter().all(|n| match n.id() == id {
         true => alone(n) && n.weight() == WEIGHT_DEFAULT,
-        false => plain(tree, n),
+        false => plain(n),
     })
 }
 
@@ -337,8 +337,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn reshare_without(&mut self) {
-        let tree = self.tree.get();
-        if tree.iter().all(|n| plain(tree, n)) {
+        if self.tree.get().iter().all(plain) {
             return self.share_evenly();
         }
         match self.ready_shares(Joins::NONE) {
@@ -451,8 +450,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn reshare_in(&mut self, ready: Box<Ready>) {
-        let tree = self.tree.get();
-        if tree.iter().all(|n| plain(tree, n)) {
+        if self.tree.get().iter().all(plain) {
             return self.share_evenly();
         }
         let Ready {
@@ -471,7 +469,7 @@ impl Host {
         });
         let tree = self.tree.get();
         let nodes = || tree.iter();
-        if nodes().all(|n| even(tree, n)) {
+        if nodes().all(even) {
             self.admit(unweighed);
             return;
         }

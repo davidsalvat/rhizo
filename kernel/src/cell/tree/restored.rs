@@ -69,9 +69,11 @@ impl Host {
         };
         if back
             && let Some(n) = self.tree_mut(|t| {
-                t.rekey(origin, id)?;
-                signals::retarget(origin, id);
-                t.get(id).map(|n| t.standing(n))
+                let n = t.rekey(origin, id);
+                if n.is_some() {
+                    signals::retarget(origin, id);
+                }
+                n
             })
         {
             // Not numbered by its promotion's walk yet: as it was.
