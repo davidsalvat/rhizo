@@ -266,9 +266,9 @@ impl Frames for KernelFrames {
     /// `add-image-cache`), then the blocks under a balloon report are
     /// waited for (design D8 of `park-idle-cells`).
     fn alloc(&mut self) -> Option<u64> {
-        ImageFrames.alloc().or_else(|| {
+        ImageFrames::default().alloc().or_else(|| {
             drop_images();
-            memory::after_report(|| ImageFrames.alloc())
+            memory::after_report(|| ImageFrames::default().alloc())
         })
     }
 
@@ -284,7 +284,7 @@ impl Frames for KernelFrames {
     /// Without dropping images: whoever asks for 2 MiB falls back to
     /// 4 KiB pages, which may.
     fn alloc_large(&mut self) -> Option<u64> {
-        ImageFrames.alloc_large()
+        ImageFrames::default().alloc_large()
     }
 
     fn over_limit(&mut self) {

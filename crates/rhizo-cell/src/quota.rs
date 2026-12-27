@@ -398,6 +398,23 @@ impl Meter {
         self.used.set(used);
     }
 
+    /// Counts `count` frames fewer in a family, `freed` of them free again.
+    /// While others hold the page, what the limit leaves grows by what the
+    /// pot loses: most of what a copy gives back as it ends.
+    #[inline(always)]
+    fn gave_back(&self, count: u64, freed: u64) {
+        let used = self.used();
+        match &self.pot {
+            Some(pot)
+                if freed == 0 && used <= self.limit() && self.limit() < Quota::NONE.frames() =>
+            {
+                pot.0.fetch_sub(count as i64, Ordering::Relaxed);
+                self.used.set(used - count);
+            }
+            _ => self.set_shared(used - count, freed as i64 - count as i64),
+        }
+    }
+
     /// Frames counted.
     #[inline]
     pub fn used(&self) -> u64 {
@@ -909,8 +926,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
                 let count = size.bytes() / FRAME_SIZE;
                 return meter.set_used(used - meter.back(count, freed));
             }
-            let count = count(size);
-            meter.set_shared(used - count, freed as i64 - count as i64);
+            meter.gave_back(count(size), freed);
         });
     }
 
@@ -920,7 +936,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             let used = meter.used();
             match meter.pot {
                 None => meter.set_used(used - meter.back(counted, freed)),
-                Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
+                Some(_) => meter.gave_back(counted, freed),
             }
         });
     }
@@ -959,11 +975,12 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
 
     /// In a family, a snapshot of its cell counted the page until now, and
     /// what it put in the pot for it stays there.
+    #[inline(always)]
     fn adopt(&mut self, phys: u64, size: PageSize) -> bool {
-        let count = match self.meter.is_family() {
-            true if self.frames.is_kept(phys) => return true,
-            true => count(size),
-            false => size.bytes() / FRAME_SIZE,
+        let count = match size {
+            _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
+            _ if self.frames.is_kept(phys) => return true,
+            _ => count(size),
         };
         let used = self.meter.used() + count;
         // One being restored is the cell's already, whatever the limit.

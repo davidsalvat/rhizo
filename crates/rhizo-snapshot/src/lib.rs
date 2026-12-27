@@ -351,7 +351,7 @@ pub type Release = fn(u64, PageSize, Option<&Meter>);
 pub struct Snapshot {
     bytes: Vec<u8>,
     /// Records that refer to a frame.
-    frames: usize,
+    frames: u32,
     release: Release,
     /// Counts the frames it refers to, if its cell was of a family of forks
     /// (design D6 of `count-inherited-memory`); not encoded.
@@ -793,7 +793,7 @@ impl Snapshot {
         b.extend_from_slice(&tree); // with its length
         Self {
             bytes: b,
-            frames: refers.iter().filter(|&&r| r).count(),
+            frames: refers.iter().map(|&r| u32::from(r)).sum(),
             release,
             meter: None,
             records: data_start - pages * RECORD,
@@ -1053,7 +1053,7 @@ impl Snapshot {
                 };
                 (self.release)(u64_at(was, 8), size, self.meter.as_deref());
             }
-            kept += usize::from(is[REFERS]);
+            kept += u32::from(is[REFERS]);
         }
         self.frames = kept;
     }
@@ -2200,7 +2200,7 @@ impl Snapshot {
         for i in run {
             self.bytes[self.records + i * RECORD + REFERS] = GIVEN;
         }
-        self.frames -= ENTRIES;
+        self.frames -= ENTRIES as u32;
         true
     }
 

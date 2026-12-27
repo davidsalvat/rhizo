@@ -201,34 +201,37 @@ impl Lazy {
     /// Restores the page containing `addr` if it is still pending.
     #[inline]
     pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
+        (self.snapshot.find(addr)).is_some_and(|i| self.restore_at(pt, meter, i))
+    }
+
+    /// Restores page `i` of the snapshot if it is still pending.
+    #[inline]
+    fn restore_at(&mut self, pt: &PageTable<Format>, meter: &Meter, i: usize) -> bool {
         match meter.limit() < Quota::NONE.frames() {
             false => {
                 let mut frames = Metered::<_, true> {
                     frames: KernelFrames,
                     meter,
                 };
-                self.restore(pt, &mut frames, addr)
+                self.restore(pt, &mut frames, i)
             }
-            true => self.restore_counted(pt, meter, addr),
+            true => self.restore_counted(pt, meter, i),
         }
     }
 
-    /// [`page_in`](Self::page_in) for a cell with a memory limit, which
+    /// [`restore_at`](Self::restore_at) for a cell with a memory limit, which
     /// counts the page already.
     #[cold]
     #[inline(never)]
-    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
-        let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), addr));
+    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, i: usize) -> bool {
+        let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), i));
         if self.left == 0 {
             meter.expect(0);
         }
         done
     }
 
-    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
-        let Some(i) = self.snapshot.find(addr) else {
-            return false;
-        };
+    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, i: usize) -> bool {
         match self.pending[i] {
             DONE => return false,
             p if p & JOINS == 0 => {}
@@ -398,8 +401,7 @@ impl Lazy {
     pub(super) fn finish(&mut self, pt: &PageTable<Format>, meter: &Meter) -> bool {
         for i in 0..self.pending.len() {
             if self.pending[i] != DONE {
-                let virt = self.snapshot.page(i).virt;
-                self.page_in(pt, meter, virt);
+                self.restore_at(pt, meter, i);
             }
         }
         self.left == 0
