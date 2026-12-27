@@ -13,15 +13,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {c: 43d1b45, v: a}
-          - {c: 5b93b54, v: b}
-          - {c: 43d1b45, v: c}
+        c: [e17b0ee]
+        v: [o, p]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/part.py "$RUNNER_TEMP/" && git checkout --quiet ${{ matrix.c }}
+      - run: cp probe/before.py "$RUNNER_TEMP/" && git checkout --quiet ${{ matrix.c }}
       - uses: ./.github/actions/setup
         with:
           sources: "true"
@@ -34,7 +32,7 @@ jobs:
             mkdir -p "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1"
             cp "$(grep -E '^/.*' out.txt | tail -1)" "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1/cell"
           }
-          python3 -I "$RUNNER_TEMP/part.py" ${{ matrix.v }}
+          [ ${{ matrix.v }} = o ] || python3 -I "$RUNNER_TEMP/before.py"
           git diff kernel/src/cell
           for s in 4 5 6 7 8 9; do
             sed "s|^fn main() {|&\n    println!(\"cargo:rustc-link-arg-bins=--shuffle-sections=.text.*=$s\");|" "$RUNNER_TEMP/build.rs" > kernel/build.rs
