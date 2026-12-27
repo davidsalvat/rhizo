@@ -7,7 +7,7 @@ on:
     inputs:
       arch:
         description: "Kernel architecture (the runner must have that CPU and KVM)"
-        default: "aarch64"
+        default: "x86_64"
         type: choice
         options: [aarch64, x86_64]
 

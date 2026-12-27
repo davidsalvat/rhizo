@@ -145,7 +145,8 @@ Commands:
   help                       Show this message
 
 Global options:
-  --arch <aarch64|x86_64>    Kernel architecture (default aarch64)
+  --arch <aarch64|x86_64>    Kernel architecture (default x86_64;
+                             aarch64 is frozen, not maintained)
   --json                     One JSON object per line on stdout (step,
                              failure, data, summary); other output on stderr
 
@@ -1189,32 +1190,31 @@ fn cmd_check() -> Result {
         "-D",
         "warnings",
     ])?;
-    for arch in [arch::Arch::Aarch64, arch::Arch::X86_64] {
-        step(&format!("clippy (cells, {})", arch.id()));
-        cargo(&[
-            "clippy",
-            "-p",
-            CELLS_PACKAGE,
-            "--target",
-            arch.target(),
-            "--",
-            "-D",
-            "warnings",
-        ])?;
-        step(&format!("clippy (kernel, {})", arch.id()));
-        cargo(&[
-            "clippy",
-            "-p",
-            KERNEL_PACKAGE,
-            "--target",
-            arch.target(),
-            "--features",
-            "ktest",
-            "--",
-            "-D",
-            "warnings",
-        ])?;
-    }
+    let arch = arch::Arch::X86_64;
+    step(&format!("clippy (cells, {})", arch.id()));
+    cargo(&[
+        "clippy",
+        "-p",
+        CELLS_PACKAGE,
+        "--target",
+        arch.target(),
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    step(&format!("clippy (kernel, {})", arch.id()));
+    cargo(&[
+        "clippy",
+        "-p",
+        KERNEL_PACKAGE,
+        "--target",
+        arch.target(),
+        "--features",
+        "ktest",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
     step("host tests");
     cargo(&[
         "test",

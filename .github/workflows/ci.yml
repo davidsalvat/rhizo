@@ -120,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - name: fmt, clippy (both architectures), host tests, dependency rules, workflow files
+      - name: fmt, clippy, host tests, dependency rules, workflow files
         run: cargo xtask check 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
       - name: Report the failure as an annotation
         if: failure()
@@ -286,101 +286,6 @@ jobs:
           [ -f "$log" ] || log=/dev/null
           echo "::error title=ci-log::$(tail -c 3000 "$log" | tr -d '\r' | sed -e 's/%/%25/g' | tr '\n' '|')"
 
-  ci-arm64:
-    # Two runners share the steps of `xtask ci` (`--part`: every step runs
-    # in exactly one part; part 1 also lints). Each runs its in-kernel
-    # tests in two VMs that together run every test once (change
-    # `shard-kernel-tests`).
-    name: AArch64 tests, part ${{ matrix.part }} of 2 (host and QEMU virt)
-    needs: changes
-    if: needs.changes.outputs.class == 'code'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2]
-    env:
-      RHIZO_NODE: "1"
-      RHIZO_SHARDS: "2"
-    steps:
-      - uses: actions/checkout@v4
-      - id: setup
-        uses: ./.github/actions/setup
-        with:
-          qemu: qemu-system-arm
-          sources: "true"
-      - name: Report whether this runner offers KVM
-        run: |
-          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-            echo "::notice title=kvm::/dev/kvm is usable on ubuntu-24.04-arm"
-          elif [ -e /dev/kvm ]; then
-            echo "::notice title=kvm::/dev/kvm exists but is not usable on ubuntu-24.04-arm: $(ls -l /dev/kvm)"
-          else
-            echo "::notice title=kvm::no /dev/kvm on ubuntu-24.04-arm (no hardware virtualization); AArch64 runs are emulated"
-          fi
-      - name: Run all checks
-        run: cargo xtask --arch aarch64 ci --part ${{ matrix.part }}/2 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
-      - name: Save the CPython build
-        if: always() && steps.setup.outputs.cpython-hit != 'true' && hashFiles('target/cpython/*/recipe') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: target/cpython
-          key: cpython-${{ runner.arch }}-${{ hashFiles('xtask/src/cpython.rs', 'xtask/src/packages.rs') }}
-      - name: Report the failure as an annotation
-        if: failure()
-        run: |
-          log=ci.log
-          [ -f "$log" ] || log=/dev/null
-          echo "::error title=ci-log::$(tail -c 3000 "$log" | tr -d '\r' | sed -e 's/%/%25/g' | tr '\n' '|')"
-
-  icount-aarch64:
-    name: AArch64 instruction counts and gate (QEMU virt -icount)
-    needs: changes
-    if: needs.changes.outputs.class == 'code'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    env:
-      RHIZO_NODE: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - id: setup
-        uses: ./.github/actions/setup
-        with:
-          qemu: qemu-system-arm
-          sources: "true"
-      - name: Instruction counts and regression gate
-        # GitHub's ARM64 runners have no KVM (bench/README.md), so AArch64
-        # gets the figures that are exact under emulation: instructions
-        # counted under QEMU -icount, once each, gated in `ci-arm`.
-        run: cargo xtask --arch aarch64 bench --icount-only --env ci-arm --check --output bench-results-aarch64.json 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
-      - name: Save the CPython build
-        if: always() && steps.setup.outputs.cpython-hit != 'true' && hashFiles('target/cpython/*/recipe') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: target/cpython
-          key: cpython-${{ runner.arch }}-${{ hashFiles('xtask/src/cpython.rs', 'xtask/src/packages.rs') }}
-      - name: Publish the instruction counts
-        # Under their own title so the README tools can tell the
-        # architectures apart: the medians, then the compact results in
-        # pieces of 3000 bytes (about 5; GitHub keeps 10 per step).
-        if: always()
-        run: |
-          if [ -f bench-results-aarch64.json ]; then
-            echo "::notice title=bench-aarch64-medians::$(jq -r '.metrics[] | "\(.name)/\(.guest)/\(.vmm // "-")=\(.median)"' bench-results-aarch64.json | tr '\n' ' ')"
-            jq -c . bench-results-aarch64.json | tr -d '\n' | fold -w 3000 | nl -nln -w1 -s' ' > bench-pieces.txt
-            sed -n '1,9p' bench-pieces.txt | while IFS= read -r line; do
-              echo "::notice title=bench-aarch64-results-${line%% *}::${line#* }"
-            done
-            [ "$(wc -l < bench-pieces.txt)" -le 9 ] || echo "::warning title=bench-aarch64::more than 9 pieces; add a publishing step"
-          fi
-      - name: Report the failure as an annotation
-        if: failure()
-        run: |
-          log=ci.log
-          [ -f "$log" ] || log=/dev/null
-          echo "::error title=ci-log::$(tail -c 3000 "$log" | tr -d '\r' | sed -e 's/%/%25/g' | tr '\n' '|')"
-
   miri:
     name: Miri on the heap allocator
     needs: changes
@@ -423,7 +328,7 @@ jobs:
     # leaves that failure in this list, so it cannot pass unnoticed. A draft
     # has no result: it was not tested in full.
     name: ci-ok
-    needs: [changes, docs, quick, policy, control-plane, ci, vmm, icount-x86_64, ci-arm64, icount-aarch64, miri]
+    needs: [changes, docs, quick, policy, control-plane, ci, vmm, icount-x86_64, miri]
     if: always() && needs.changes.outputs.class != 'draft'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
