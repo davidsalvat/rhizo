@@ -322,13 +322,37 @@ jobs:
           cat miri-*.log
           exit "$status"
 
+  busy:
+    # Every night, the in-kernel tests on a machine with more to run than
+    # CPUs: a test that takes the host's pauses for the kernel's fails here,
+    # not in a pull request (change `test-on-busy-machines`).
+    name: x86_64 ${{ matrix.step }} on a busy machine
+    needs: changes
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [ktest, ktest-smp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - name: Run the tests beside six busy loops
+        run: |
+          for _ in 1 2 3 4 5 6; do (while :; do :; done) & done
+          cargo xtask test --only ${{ matrix.step }}
+
   ci-ok:
     # The one required check: every job above succeeded or was skipped on
     # purpose by its class. A job skipped because a job it needs failed
     # leaves that failure in this list, so it cannot pass unnoticed. A draft
     # has no result: it was not tested in full.
     name: ci-ok
-    needs: [changes, docs, quick, policy, control-plane, ci, vmm, icount-x86_64, miri]
+    needs: [changes, docs, quick, policy, control-plane, ci, vmm, icount-x86_64, miri, busy]
     if: always() && needs.changes.outputs.class != 'draft'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

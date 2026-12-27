@@ -27,6 +27,16 @@ Pick the cheapest level that can observe the behavior:
 Test observable behavior through public interfaces. Never weaken, skip or
 delete a test to make it pass; if the spec changed, change the spec first.
 
+A test whose result could depend on time or on several CPUs also runs on a
+busy machine before it is pushed, as every night in CI (job `busy`):
+
+```bash
+(for _ in 1 2 3 4 5 6; do (while :; do :; done) & done; cargo xtask test --only ktest; kill $(jobs -p))
+```
+
+Without KVM, or on a CPU without what the test is about, that shows
+nothing of it: check that the path ran.
+
 Reading a failure: `xtask` prints `FAILED <kind>` with `where`, `expected`,
 `actual`, `hint` and `reproduce`. For an exception, run the `addr2line`
 command from the hint to find the source line.
