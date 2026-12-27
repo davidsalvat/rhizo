@@ -218,6 +218,9 @@ moving anything. That is the better change if the need comes.
 - New: `volume.grow_ms`, from 1 to 10 GiB while attached, and in the same run
   the longest hold of the volume's lock (step 4). Past 100 us, the bitmaps are
   kept in pieces. Reported, not gated.
+- What step 4 copies goes with the size the volume **had**, not with the one it
+  gets: 64 KiB from 1 GiB, 640 KiB from 10 GiB. So a second figure is the hold
+  as it grows on from 10 GiB.
 
 ## Hostile inputs
 
