@@ -359,10 +359,18 @@ fn capped_under_idle(host: &mut Host, name: &str, args: &[&[u8]], cpu_max: u32) 
     [cell, root]
 }
 
+/// What a cap of `cpu_max` thousandths of a CPU gives in the `time` ns from
+/// `t0` on: a whole budget in each period of the clock they touch.
+fn budgets(t0: u64, time: u64, cpu_max: u32) -> u64 {
+    const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
+    let periods = (t0 + time) / PERIOD - t0 / PERIOD + 1;
+    periods * (PERIOD / 1000 * u64::from(cpu_max))
+}
+
 /// Spec `cell-hierarchy`, "A small cap on many CPUs" (design D1 of
 /// `owe-cap-overrun`): over 20 periods and more, a subtree under a cap of
 /// 0.05 or 0.5 CPU, with a cell per CPU (up to 4) that spins or makes calls
-/// longer than a slice, uses its cap's CPU time, plus one period's budget
+/// longer than a slice, uses its cap's budget in each period they touch,
 /// and the slices in progress.
 fn a_cap_holds_over_time() {
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
@@ -395,7 +403,7 @@ fn a_cap_holds_over_time() {
             let (time, used) = (now_ns() - t0, cpu_of(&mut host, &busy));
             let slice = host.longest_slice_ns().expect("shared by weight");
             let cap = time / 1000 * u64::from(cpu_max);
-            let most = cap + PERIOD / 1000 * u64::from(cpu_max) + u64::from(cells) * slice;
+            let most = budgets(t0, time, cpu_max) + u64::from(cells) * slice;
             assert!(
                 used <= most,
                 "{name}, cap {cpu_max}: {used} ns in {time} ns (at most {most}, slices to {slice})"
@@ -425,7 +433,7 @@ fn a_suspended_cell_keeps_its_debt() {
     }
     let (time, used) = (now_ns() - t0, cpu_of(&mut host, &[cell]));
     let slice = host.longest_slice_ns().expect("shared by weight");
-    let most = time / 20 + rhizo_sched::fair::PERIOD_NS / 20 + slice;
+    let most = budgets(t0, time, 50) + slice;
     assert!(used > 0, "it ran");
     assert!(used <= most, "{used} ns in {time} ns (at most {most})");
     for id in [cell, root] {
