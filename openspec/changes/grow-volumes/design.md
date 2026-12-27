@@ -105,8 +105,7 @@ A refusal in steps 1 and 2, and a table that could not be written, give back
 what was taken: the volume was not touched. Nothing is left to fail in step 4.
 Its cells run all the time; they wait for its lock in step 4 only. From 1 to
 10 GiB that copies two bitmaps of 32 KiB into two of 320 KiB, which were
-allocated and cleared before. The time in the kernel is to be measured (D7);
-on a host the copy took 2 us, 14 at most of 200.
+allocated and cleared before. In the kernel it takes 3.3 us (D7).
 
 **A flush that fails meanwhile**, whoever sent it, fails the growth as it fails
 any write of the table (`fail-with-the-disk`): the attached volume keeps its
@@ -218,6 +217,12 @@ moving anything. That is the better change if the need comes.
 - New: `volume.grow_ms`, from 1 to 10 GiB while attached, and in the same run
   the longest hold of the volume's lock (step 4). Past 100 us, the bitmaps are
   kept in pieces. Reported, not gated.
+- What step 4 copies goes with the size the volume **had**, not with the one it
+  gets: 64 KiB from 1 GiB, 640 KiB from 10 GiB. So a second figure is the hold
+  as it grows on from 10 GiB.
+- **Measured** with KVM (QEMU microvm, AMD EPYC 7763, one run): the growth
+  0.66 ms; the hold 3.3 us from 1 to 10 GiB and 27.2 us from 10 to 12. Under
+  100 us, so the bitmaps stay whole.
 
 ## Hostile inputs
 
