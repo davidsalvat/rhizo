@@ -592,7 +592,7 @@ impl Host {
             if aside.is_none() || !may_copy(&parent.cell) {
                 break;
             }
-            let Some(child) = self.child_of(
+            let Some(mut child) = self.child_of(
                 parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
@@ -601,6 +601,11 @@ impl Host {
             ) else {
                 break;
             };
+            // Its calls that wait on descriptors, made again, end when the
+            // source's do (change `keep-fork-deadlines`).
+            if !parent.deadlines.is_empty() {
+                child.deadlines.clone_from(&parent.deadlines);
+            }
             children.push(child);
         }
         if siblings {

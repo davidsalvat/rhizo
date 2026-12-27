@@ -126,6 +126,9 @@ finds the table right and only raises the limits of the attached volume.
 - **After a boot too**, before the first job: a kernel that starts again on a
   host that kept running does not know that a flush failed.
 
+It costs four requests, two of them flushes, at the first job after a boot,
+and nothing at the next ones: the kernel keeps the table.
+
 This matters without growing as well: a volume just made could vanish the same
 way with what it acknowledged. So it is a task of its own, before growing
 (1.0).
@@ -173,7 +176,10 @@ still fit one block (3,456 bytes, seven sectors, as `add-volumes` D2 says).
 
 **This goes into version 1, before #834 lands.** Until then nobody can make a
 store that lasts, so there is no older table to read. At first `create` gives
-room equal to the shape, and `decode` checks that the room is no smaller.
+room equal to the shape, and `decode` checks that the room is no smaller,
+that it ends within the store and that no two rooms overlap. A store whose
+rooms are larger than its shapes is not refused by a kernel that cannot grow a
+volume yet: it finds every part by the room and keeps to the shape.
 
 Alternative: version 2 later, with a step from version 1. Rejected: more to
 write and test, for stores that need not exist. The version is also shared with
