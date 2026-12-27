@@ -940,6 +940,7 @@ impl Server {
             | Request::ModuleRequests
             | Request::Volumes
             | Request::VolumeCreate { .. }
+            | Request::VolumeGrow { .. }
             | Request::VolumeRemove(_) => {
                 return Err((
                     Error::Denied,

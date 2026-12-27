@@ -410,6 +410,12 @@ impl Volume {
         self.with(|t| t.grow_disk(&mut more))
     }
 
+    /// The blocks this volume's files span and how many files and
+    /// directories it has, if it is on disk.
+    pub fn used(&self) -> Option<(u32, u32)> {
+        self.with(|t| t.used())
+    }
+
     /// The last commit a power loss leaves whole.
     pub fn durable(&self) -> Result<u64> {
         self.with(|t| {

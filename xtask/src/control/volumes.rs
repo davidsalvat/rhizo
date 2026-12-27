@@ -73,7 +73,7 @@ fn placed(parent: u32, mib: u64, cells: u32) -> Placement {
     }
 }
 
-/// Runs the program `volume` in `mode`, with the volume named at `/v` from
+/// Runs the program `volume` in `mode`, its arguments after a space, with the volume named at `/v` from
 /// its start, to write there or not; the cell and its watch.
 fn run(vm: &mut Vm, mode: &str, volume: Option<(&str, bool)>) -> Result<(u32, u32)> {
     let id = vm.next_id;
@@ -84,7 +84,7 @@ fn run(vm: &mut Vm, mode: &str, volume: Option<(&str, bool)>) -> Result<(u32, u3
     };
     let request = Request::Run(Run {
         image: b"volume".to_vec(),
-        argv: ["volume", mode].map(|a| a.as_bytes().to_vec()).to_vec(),
+        argv: format!("volume {mode}").split(' ').map(Vec::from).collect(),
         volumes: volume.map(grant).into_iter().collect(),
         watch: true,
         placement: placed(0, 32, 1),
@@ -139,7 +139,65 @@ fn create(name: &str, shape: VolumeShape) -> Request {
     Request::VolumeCreate {
         name: name.into(),
         shape,
+        most: None,
     }
+}
+
+/// Spec `control-plane`, "Growing volumes and the store" and "Room of a new
+/// volume": the replies and the list say how far a volume can grow and what
+/// is used; a cell that filled one writes on once the host grew it.
+fn grows(vm: &mut Vm) -> Result {
+    let made = |vm: &mut Vm, request: &Request| match done(vm, request)?.0 {
+        Body::Volumes(rows) if rows.len() == 1 => Ok(rows[0].clone()),
+        other => Err(format!("{request:?} gave {other:?}")),
+    };
+    let grow = |blocks, files| Request::VolumeGrow {
+        name: b"grows".to_vec(),
+        blocks,
+        files,
+    };
+    let to = |blocks| Request::VolumeCreate {
+        name: b"grows".to_vec(),
+        shape: SHAPE,
+        most: Some(blocks),
+    };
+    // No more than a quarter of a store of 64 MiB, its logs and cache too.
+    let row = made(vm, &create("grows", SHAPE))?;
+    let most = row.room.map(|r| (r.blocks, r.files, r.used));
+    if !matches!(most, Some((3000..4096, 64, None))) || row.shape != SHAPE {
+        return Err(format!("a new volume: {row:?}"));
+    }
+    done(vm, &remove("grows"))?;
+    refused(vm, &to(1 << 20), Error::Failed, "no room")?;
+    refused(vm, &to(SHAPE.blocks - 1), Error::Invalid, "a size")?;
+    let row = made(vm, &to(2048))?;
+    if row.room.map(|r| r.blocks) != Some(2048) {
+        return Err(format!("a volume made to grow to 2,048 blocks: {row:?}"));
+    }
+
+    let (cell, watch) = run(vm, "fills 1", Some(("grows", true)))?;
+    says(vm, watch, " blocks=1024 errno=28")?;
+    refused(vm, &grow(1023, 0), Error::Invalid, "only grows")?;
+    refused(vm, &grow(2049, 0), Error::Invalid, "8 MiB and 64 files")?;
+    refused(vm, &grow(0, 65), Error::Invalid, "8 MiB and 64 files")?;
+    let row = made(vm, &grow(2048, 0))?;
+    let used = row.room.and_then(|r| r.used);
+    // The root and the file.
+    if (row.shape.blocks, row.shape.files, used) != (2048, 64, Some((1024, 2))) {
+        return Err(format!("a volume grown: {row:?}"));
+    }
+    if volumes(vm)? != [row] {
+        return Err("the volume grown is listed otherwise".into());
+    }
+    let go = Request::WriteFile {
+        cell,
+        path: b"/go0".to_vec(),
+        data: Vec::new(),
+    };
+    done(vm, &go)?;
+    says(vm, watch, " blocks=2048 errno=28")?;
+    done(vm, &Request::Kill(cell))?;
+    done(vm, &remove("grows")).map(drop)
 }
 
 /// Loads `file`, under cell `parent` (0: a root), with volume `name` for the
@@ -613,6 +671,34 @@ pub(super) fn commands(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path) -> R
     vm.says(&up, true, "is up")?;
     vm.says(&find, true, "found")?;
 
+    // Grown, filled past its first size, and all there after a restart.
+    let full = "volume create full --size 1M --max-size 3M --files 64 --cache 1M";
+    let full: Vec<&str> = full.split(' ').collect();
+    vm.says(&full, true, "can grow to 3.0 MiB")?;
+    let fills = ["run", "volume", "--volume", "full:/v:rw", "--", "fills"];
+    vm.says(&fills, true, "blocks=256 errno=28")?;
+    let grow = |size| ["volume", "grow", "full", "--size", size];
+    vm.says(&grow("4M"), false, "3 MiB and 64 files at most")?;
+    vm.says(&grow("2M"), true, "volume full holds 2.0 MiB")?;
+    vm.says(&fills, true, "blocks=512 errno=28")?;
+    if !super::vmm_ends_with_its_server(&vm.dir)? {
+        return Err("the VMM outlived its server".into());
+    }
+    vm.says(&up, true, "is up")?;
+    let read = ["run", "volume", "--volume", "full:/v", "--", "full"];
+    vm.says(&read, true, "blocks=512")?;
+    let listed = vm.says(&["volume", "ls"], true, "LARGEST")?;
+    let row = listed.lines().find(|l| l.starts_with("full "));
+    let columns: Vec<_> = row.unwrap_or_default().split_whitespace().collect();
+    if !matches!(
+        columns[..],
+        ["full", "2.0", "MiB", _, _, "3.0", "MiB", ..]
+            | ["full", "2.0", "MiB", "-", "3.0", "MiB", ..]
+    ) {
+        return Err(format!("the volume grown is listed as {listed}"));
+    }
+    vm.says(&["volume", "rm", "full"], true, "removed volume full")?;
+
     // The identifier in `cell N started` and `as suspended cell N`.
     let cell = |said: &str| -> Result<String> {
         let after = said.split("cell ").nth(1).unwrap_or_default();
@@ -661,8 +747,13 @@ fn life(vm: &mut Vm) -> Result {
         name: name.into(),
         shape: SHAPE,
         held: None,
+        room: None,
     };
-    let made = volumes(vm)?;
+    let mut made = volumes(vm)?;
+    // [`grows`] looks at it.
+    if made.iter_mut().any(|v| v.room.take().is_none()) {
+        return Err(format!("how far they can grow is missing: {made:?}"));
+    }
     if made != [info("data"), info("other")] {
         return Err(format!("the volumes made: {made:?}"));
     }
@@ -745,12 +836,17 @@ fn life(vm: &mut Vm) -> Result {
     if !volumes(vm)?.is_empty() {
         return Err("the volumes removed are listed".into());
     }
+    grows(vm)?;
     done(vm, &create("data", SHAPE))?;
     let (_, watch) = run(vm, "keep", Some(("data", true)))?;
     says(vm, watch, "kept")?;
 
     let records = super::records_of(vm, Kind::Volume)?;
-    let expected = ["made", "made", "removed", "removed", "made"];
+    let grown = "volume `grows` grown: 2048 blocks, files as before";
+    let expected = [
+        "made", "made", "removed", "removed", // here, and in `grows`
+        "made", "removed", "made", grown, "removed", "made",
+    ];
     let told = |(r, e): (&String, &&str)| r.contains(e);
     if records.len() != expected.len() || !records.iter().zip(&expected).all(told) {
         return Err(format!("audited {records:?}"));

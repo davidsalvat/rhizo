@@ -1185,6 +1185,12 @@ impl Tables {
         })
     }
 
+    /// [`Volume::used`](crate::Volume::used).
+    pub(crate) fn used(&self) -> Option<(u32, u32)> {
+        let nodes = |d: &Disk| (self.inodes.len() - d.numbers.len()) as u32;
+        self.disk().map(|d| (d.span, nodes(d)))
+    }
+
     /// [`Volume::held`](crate::Volume::held).
     pub fn held(&self) -> u64 {
         let Some(d) = self.disk() else { return 0 };

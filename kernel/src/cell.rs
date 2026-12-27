@@ -167,7 +167,7 @@ pub use volumes::detach_volume;
 use volumes::disk_looked;
 #[cfg(feature = "control")]
 pub use volumes::{
-    Commits, commits_durable, is_volume, record_durable, volume_attached, volume_news,
+    Commits, Made, commits_durable, is_volume, record_durable, volume_attached, volume_news,
     volumes_known, volumes_made,
 };
 #[cfg(any(feature = "ktest", feature = "bench-cell", feature = "control"))]
