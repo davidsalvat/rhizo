@@ -66,6 +66,15 @@ pub enum EpollOp {
     Delete,
 }
 
+/// How long to make the buffer of a pipe holding `data` for `n` bytes more:
+/// twice as long, never past [`PIPE_CAP`].
+pub(crate) fn longer(data: &VecDeque<u8>, n: usize) -> usize {
+    const FIRST: usize = 512;
+    (2 * data.capacity())
+        .max(data.len() + n)
+        .clamp(FIRST, PIPE_CAP)
+}
+
 /// Gives back the memory of an interest list that became much shorter.
 fn trim(list: &mut Vec<Interest>) {
     if list.capacity() > 2 * list.len() + 8 {
@@ -94,14 +103,14 @@ impl Tables {
     // Inlined into the pipe calls whatever else uses them: one pipe round
     // trip costs 12 instructions more otherwise (`cell.pipe_rtt_insns`).
     #[inline(always)]
-    fn object(&self, i: u32) -> &Object {
+    pub(crate) fn object(&self, i: u32) -> &Object {
         self.objects[i as usize]
             .as_deref()
             .expect("objects in use are valid")
     }
 
     #[inline(always)]
-    fn object_mut(&mut self, i: u32) -> &mut Object {
+    pub(crate) fn object_mut(&mut self, i: u32) -> &mut Object {
         Arc::make_mut(
             self.objects[i as usize]
                 .as_mut()
@@ -190,7 +199,8 @@ impl Tables {
     /// Writes `bytes` from the host into the cell's standard input, whole
     /// or not at all: `BadFd` without host input (or once the host closed
     /// it), `Pipe` once the cell closed every read end, `Again` when the
-    /// unread bytes leave less room than `bytes` ([`PIPE_CAP`] in all).
+    /// unread bytes leave less room than `bytes` ([`PIPE_CAP`] in all),
+    /// `NoMemory` when the kernel has none for them.
     pub fn push_input(&mut self, bytes: &[u8]) -> Result<()> {
         let i = self.input.ok_or(Error::BadFd)?;
         let Object::Pipe { data, readers, .. } = self.object(i) else {
@@ -203,10 +213,23 @@ impl Tables {
             return Err(Error::Again);
         }
         self.may_change_object(i)?;
+        self.unasked(|t| t.grow_pipe(i, bytes.len()))?;
         if let Object::Pipe { data, .. } = self.object_mut(i) {
             data.extend(bytes);
         }
         self.changes += 1;
+        Ok(())
+    }
+
+    /// Room in the cell's standard input for [`push_input`](Self::push_input)
+    /// to write `n` bytes, of which its reader leaves room for so many: the
+    /// cell's own copy of the pipe, long enough. Asks for it as a call of the
+    /// cell does.
+    pub fn make_input_room(&mut self, n: usize) -> Result<()> {
+        let i = self.input.ok_or(Error::BadFd)?;
+        self.grow_pipe(i, n)?;
+        self.may_change_object(i)?;
+        self.object_mut(i);
         Ok(())
     }
 
@@ -465,6 +488,11 @@ impl Tables {
             return Err(Error::Again);
         }
         let n = room.min(bytes.len());
+        if let Object::Pipe { data, .. } = self.object(i)
+            && data.capacity() - data.len() < n
+        {
+            self.grow_pipe(i, n)?;
+        }
         self.may_change_object(i)?;
         if let Object::Pipe { data, .. } = self.object_mut(i) {
             data.extend(&bytes[..n]);

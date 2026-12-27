@@ -204,6 +204,18 @@ pub trait Frames {
     fn credit(&mut self, bytes: u64) {
         let _ = bytes;
     }
+    /// [`charge`](Self::charge) of `bytes`, or [`credit`](Self::credit) if
+    /// negative, `queues` of them for queues, which take them only as they
+    /// fill.
+    fn recount(&mut self, bytes: i64, queues: i64) -> bool {
+        let _ = queues;
+        if bytes >= 0 {
+            return self.charge(bytes as u64);
+        }
+        self.credit(bytes.unsigned_abs());
+        true
+    }
+
     /// Counts `frames` more copied of what whoever these frames are for
     /// shares; returns all it copied (0 if they are not metered).
     fn copied(&mut self, frames: u64) -> u64 {

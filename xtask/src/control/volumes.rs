@@ -238,7 +238,11 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
             let disk = format!("{},throttling.{how}", path.display());
             Box::leak(PathBuf::from(disk).into_boxed_path())
         };
-        let slow = on(throttled("iops-total=2"));
+        // Two cells of 96 MiB together, beside a kernel that holds CPython.
+        let slow = vmm::RunOptions {
+            memory_mib: 192,
+            ..on(throttled("iops-total=2"))
+        };
         let mut vm = Vm::start(vmm, kernel, slow, Stdio::null())?;
         load_loses_its_volume(&mut vm, vmm, &tree)?;
         slow_disk(&mut vm, vmm)?;

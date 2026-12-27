@@ -737,6 +737,9 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
         signals::forget_kept(live.cell.id);
+        // Its queues go first: their part of the limit is then free to be
+        // set aside for its parent (`Meter::end`).
+        drop(live.fs);
         let Captured {
             bytes: output,
             lost,

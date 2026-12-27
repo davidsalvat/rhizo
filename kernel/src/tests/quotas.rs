@@ -1,7 +1,10 @@
 //! Quotas (spec `isolation`, change `add-cell-quotas`).
 
 use super::*;
+use crate::cell::Inbound;
+use core::sync::atomic::Ordering;
 use rhizo_cell::quota::Quota;
+use rhizo_control::{End, MAX_PIECE, Piece};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -23,6 +26,13 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kernel_memory_leaves_memory_free),
     ktest_case!(a_limit_is_all_a_cells_own_beside_the_rule),
     ktest_case!(channel_queues_leave_a_limits_memory),
+    ktest_case!(queues_find_the_room_they_count),
+    ktest_case!(a_suspended_cell_comes_back_beside_a_full_machine),
+    ktest_case!(a_cell_is_written_to_beside_a_full_machine),
+    ktest_case!(queues_without_a_limit_leave_the_rest),
+    ktest_case!(card_sockets_find_the_room_they_count),
+    ktest_case!(queues_nobody_counts_leave_the_rest),
+    ktest_case!(reset_connections_give_their_memory_back),
     ktest_case!(a_cell_comes_back_with_more_than_the_rule_allows),
     ktest_case!(copies_that_write_what_they_share_leave_memory_free),
     ktest_case!(a_big_cell_and_its_copies_go_on),
@@ -668,9 +678,10 @@ fn a_limit_is_all_a_cells_own_beside_the_rule() {
 }
 
 /// The queues of channels grow as messages wait, long after the channels
-/// were made, by cells without a limit that live or have ended: they leave a
-/// limited cell all it was promised, the kernel its own memory, and room for
-/// a new cell.
+/// were made, by cells without a limit: they leave a limited cell all it was
+/// promised, the kernel its own memory, and room for a new cell. Once those
+/// cells ended nobody counts them, and they take no message (`EPIPE`, spec
+/// `cell-hierarchy`, "Channels nobody counts any more").
 fn channel_queues_leave_a_limits_memory() {
     use crate::tests::handles::{go, handles_in};
     use rhizo_cap::{Actor, Rights};
@@ -720,8 +731,10 @@ fn channel_queues_leave_a_limits_memory() {
             let free = memory::free_bytes() / rhizo_mm::FRAME_SIZE;
             assert!(free >= kept, "{free} frames free, {kept} kept");
             let full = |&id| {
-                h.output(id)
-                    .is_none_or(|o| o.starts_with(b"made 60\nfull "))
+                h.output(id).is_none_or(|o| match ended_first {
+                    true => o == b"made 60\nfull -32\n",
+                    false => o.starts_with(b"made 60\nfull "),
+                })
             };
             fillers.iter().all(full)
         });
@@ -738,6 +751,246 @@ fn channel_queues_leave_a_limits_memory() {
         let took = free.saturating_sub(memory::free_bytes());
         assert!(took >= quota.memory - 2 * SLACK, "took {took} of its own");
     }
+}
+
+/// The kinds of queue `hog late` fills, how many of them, the MiB of a limit
+/// that counts them all, and the MiB they take once full.
+const QUEUES: [(&[u8], &[u8], u64, u64); 4] = [
+    (b"pipes", b"500", 34, 31),
+    (b"pairs", b"200", 53, 50),
+    (b"tcp", b"200", 53, 50),
+    (b"datagrams", b"200", 53, 43),
+];
+
+/// A cell with a memory limit of `mib` MiB.
+fn limited(host: &mut Host, args: &[&[u8]], mib: u64) -> u32 {
+    let id = spawn(host, "hog", args);
+    let quota = Quota {
+        memory: mib << 20,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota), "a limit of {mib} MiB");
+    id
+}
+
+/// A `hog late` once it made its queues and another cell took all it could,
+/// and a cell promised [`PROMISED`] MiB that waits for them.
+fn late(host: &mut Host, kind: &[u8], n: &[u8], mib: Option<u64>) -> (u32, u32) {
+    let promised = limited(host, &[b"wait", b"hold"], PROMISED);
+    let args = [b"late", kind, n];
+    let id = match mib {
+        Some(mib) => limited(host, &args, mib),
+        None => spawn(host, "hog", &args),
+    };
+    assert!(host.set_egress(id, rhizo_cap::Egress::Full));
+    host.run(|h| h.output(id).is_none_or(|o| o.starts_with(b"made")));
+    assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+    if mib.is_none() {
+        // Nobody writes it a file once the memory is taken.
+        assert!(host.write_file(id, b"/end", b""));
+    }
+    refused_hog(host, &[b"hold"]);
+    (id, promised)
+}
+
+const PROMISED: u64 = 16;
+
+/// Runs `host` until `stop`: the kernel's own reserve stays, and what was
+/// promised to a cell that has not taken it, and nothing is refused that was
+/// counted.
+fn run_short(host: &mut Host, mut stop: impl FnMut(&mut Host) -> bool) {
+    let broken = memory::BROKEN.load(Ordering::Relaxed);
+    host.run(|h| {
+        let free = memory::free_bytes();
+        // The kernel's records are its own.
+        let needs = (8 << 20) + (PROMISED << 20) - SLACK;
+        assert!(free >= needs, "{free} bytes free, {needs} kept");
+        stop(h)
+    });
+    assert_eq!(memory::BROKEN.load(Ordering::Relaxed), broken);
+}
+
+/// `promised` takes what it was promised, and gives it back. Not told by
+/// what it prints, which nobody keeps with so little memory.
+fn takes_its_own(host: &mut Host, promised: u32) {
+    let free = memory::free_bytes();
+    assert!(host.write_file(promised, b"/go", b""));
+    let most = (PROMISED << 20) - 2 * SLACK;
+    host.run(|h| {
+        assert!(h.finished(promised).is_none(), "{:?}", ended(h, promised));
+        free.saturating_sub(memory::free_bytes()) >= most
+    });
+    assert!(host.kill(promised));
+}
+
+/// Fills the queues of a cell with a limit, which take `takes` MiB, and ends
+/// it.
+fn fill_counted(kind: &[u8], n: &[u8], mib: u64, takes: u64) {
+    let mut host = Host::new();
+    let (id, promised) = late(&mut host, kind, n, Some(mib));
+    let free = memory::free_bytes();
+    assert!(host.write_file(id, b"/go", b""));
+    run_short(&mut host, |h| {
+        h.finished(id).is_some() || free - memory::free_bytes() >= takes << 20
+    });
+    takes_its_own(&mut host, promised);
+    assert!(host.write_file(id, b"/end", b""));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id).0, Ending::Exit(0), "none refused");
+    a_new_cell_runs(&mut host);
+}
+
+/// Pipes and sockets count against a limit as they are made and take memory
+/// as they fill: what they counted is there for them although other cells
+/// took all they could meanwhile, and nobody else pays for it (spec
+/// `isolation`, "Queues find the room they count").
+fn queues_find_the_room_they_count() {
+    let held = || {
+        let balance = memory_balance();
+        let aside = &memory::RESERVE;
+        (balance, aside.frames(), aside.promised())
+    };
+    // What the kernel makes on first use stays: a second round adds nothing.
+    let rounds = [(); 2].map(|()| {
+        for (kind, n, mib, takes) in QUEUES {
+            fill_counted(kind, n, mib, takes);
+        }
+        held()
+    });
+    assert_eq!(rounds[1], rounds[0], "all of it back");
+}
+
+/// Every page cells may take, for the caller to free, with nothing left that
+/// the kernel keeps loaded and could drop.
+fn take_all() -> Vec<u64> {
+    crate::cell::drop_images();
+    let mut taken = Vec::with_capacity((free_for_cells() / rhizo_mm::FRAME_SIZE) as usize);
+    while let Some(phys) = memory::alloc_for_cell(1) {
+        taken.push(phys);
+    }
+    taken
+}
+
+/// What a suspended cell's limit sets aside is there for its first page too:
+/// it resumes, and takes all it was promised, though other cells took all they
+/// could and the queues of one filled, which are both taken and set aside
+/// (spec `isolation`, "Queues find the room they count").
+fn a_suspended_cell_comes_back_beside_a_full_machine() {
+    let mut host = Host::new();
+    let (id, promised) = late(&mut host, b"pairs", b"200", Some(53));
+    let free = memory::free_bytes();
+    assert!(host.write_file(id, b"/go", b""));
+    run_short(&mut host, |_| free - memory::free_bytes() >= 50 << 20);
+    let snapshot = host.suspend(promised).expect("suspended");
+    let taken = take_all();
+    let back = host.resume(snapshot, Resume::Lazy, true, false);
+    let back = back.unwrap_or_else(|_| panic!("refused what is set aside for it"));
+    takes_its_own(&mut host, back);
+    memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    assert!(host.kill(id));
+}
+
+/// The pipe of a cell's standard input counts in its limit as its others, so
+/// the host writes to it, and the cell reads and answers, though other cells
+/// took all they could.
+fn a_cell_is_written_to_beside_a_full_machine() {
+    use crate::tests::handles::handles_in;
+    let mut host = Host::new();
+    let id = handles_in(&mut host, &[b"full", b"self", b"0"]);
+    let quota = Quota {
+        memory: PROMISED << 20,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    host.run(|h| h.output(id) == Some(b"made 0\n"));
+    let taken = take_all();
+    assert_eq!(host.input(id, Some(&[b'x'; 40 << 10])), Some(Ok(())));
+    host.run(|h| h.output(id).is_none_or(|o| o.ends_with(b"full 0\n")));
+    memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    assert!(host.finished(id).is_none(), "{:?}", ended(&host, id));
+    assert_eq!(host.output(id), Some(&b"made 0\nfull 0\n"[..]));
+    assert!(host.kill(id));
+}
+
+/// The same queues of a cell without a limit are refused once the rest is
+/// promised or the kernel's (spec `isolation`, "Queues without a limit ask").
+fn queues_without_a_limit_leave_the_rest() {
+    let _rule = LeaveFree::on(); // or the cell has no page for itself
+    for (kind, n, ..) in QUEUES {
+        let mut host = Host::new();
+        let (id, promised) = late(&mut host, kind, n, None);
+        assert!(host.write_file(id, b"/go", b""));
+        run_short(&mut host, |h| h.finished(id).is_some());
+        // `ENOBUFS`; `ENOMEM` for a pipe's buffer.
+        let ending = ended(&host, id).0;
+        let pipe = kind == b"pipes" && ending == Ending::Exit(12);
+        assert!(pipe || ending == Ending::Exit(105), "{ending:?}");
+        takes_its_own(&mut host, promised);
+        a_new_cell_runs(&mut host);
+    }
+}
+
+/// What a cell with a limit sends to connections it never accepts, and
+/// closes, is counted by nobody, so it asks as a cell without one (spec
+/// `isolation`, "Queues nobody counts ask").
+fn queues_nobody_counts_leave_the_rest() {
+    let mut host = Host::new();
+    let (id, promised) = late(&mut host, b"left", b"100", Some(8));
+    let made = host.charged_heap(id);
+    assert!(host.write_file(id, b"/go", b""));
+    // It closes a socket once done.
+    let half = rhizo_net::SOCKET_BYTES / 2;
+    run_short(&mut host, |h| h.charged_heap(id) < made.map(|m| m - half));
+    takes_its_own(&mut host, promised);
+    assert!(host.write_file(id, b"/end", b""));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id).0, Ending::Exit(105), "ENOBUFS");
+    a_new_cell_runs(&mut host);
+}
+
+/// Bytes from outside for a cell with a limit that accepts no connection are
+/// held by what it counts for the kernel's ends. Once the host resets them
+/// that is its own again, and the bytes are gone though the connections
+/// still wait to be accepted (spec `isolation`, "Connections from outside,
+/// reset").
+fn reset_connections_give_their_memory_back() {
+    const CONNECTIONS: u32 = 16;
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let promised = limited(&mut host, &[b"wait", b"hold"], PROMISED);
+    let id = limited(&mut host, &[b"late", b"left", b"0"], 16);
+    host.run(|h| h.output(id).is_none_or(|o| o.starts_with(b"made")));
+    let sockets = crate::cell::open_sockets();
+    let piece = |end, data| Piece {
+        taken: 0,
+        end,
+        data,
+    };
+    for number in 0..CONNECTIONS {
+        assert_eq!(inbound.connect(&mut host, number, id, 7000), Ok(()));
+        for _ in 0..rhizo_net::STREAM_BUF / MAX_PIECE {
+            let full = piece(End::Open, alloc::vec![1; MAX_PIECE]);
+            assert!(!inbound.receive(&mut host, number, &full));
+        }
+    }
+    refused_hog(&mut host, &[b"hold"]);
+    let free = memory::free_bytes();
+    for number in 0..CONNECTIONS {
+        let reset = piece(End::Reset, Vec::new());
+        assert!(!inbound.receive(&mut host, number, &reset));
+    }
+    let held = u64::from(CONNECTIONS) * rhizo_net::STREAM_BUF as u64;
+    assert!(memory::free_bytes() >= free + held - SLACK, "given back");
+    let waiting = crate::cell::open_sockets() - sockets;
+    assert_eq!(waiting, CONNECTIONS as usize, "nobody accepted them");
+    takes_its_own(&mut host, promised);
+    assert!(host.kill(id));
+}
+
+/// Connections on the network card take their buffers from what their sockets
+/// counted, and give them back in time once their cell ends.
+fn card_sockets_find_the_room_they_count() {
+    fill_counted(b"cards", b"64", 24, 8);
+    settle_wire();
 }
 
 /// Spec `cell-hierarchy`, "Back with more than the rule allows": a cell
@@ -995,7 +1248,6 @@ fn copies_given_back_do_not_count() {
 /// runs is kept from the next page and the next question: the last frame
 /// left, the parking watermark and the rule each hold to the frame.
 fn memory_set_aside_counts_at_once() {
-    use core::sync::atomic::Ordering;
     // With all but `left` frames for cells set aside: whether a cell that
     // then holds `holds` gets a page, and whether little is left after it.
     let page = |left: u64, holds: u64| {

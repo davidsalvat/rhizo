@@ -51,11 +51,14 @@ fn start_big(host: &mut Host) -> u32 {
 }
 
 /// Runs `host` until `done`, with calls that give the CPU back so soon that
-/// the load of `/big` is cut on the fastest machine, and a look at each turn.
-fn run_cutting(host: &mut Host, done: impl FnMut(&mut Host) -> bool) {
+/// the load of `/big` is cut on the fastest machine, and a look at each turn:
+/// on this CPU alone, or another could make the whole load between two looks.
+fn run_cutting(host: &mut Host, mut done: impl FnMut(&mut Host) -> bool) {
     CALL_TURN_NS.store(100_000, Ordering::Relaxed);
     host.look_every(Some(50_000));
-    host.run(done);
+    while !done(host) {
+        host.step();
+    }
     host.look_every(None);
     CALL_TURN_NS.store(rhizo_sched::SLICE_NS, Ordering::Relaxed);
 }

@@ -190,9 +190,23 @@ impl CopyFrames<'_> {
             true => 0,
             false => self.meter.copied() + size.bytes() / FRAME_SIZE,
         };
-        let phys = KernelFrames.alloc_unlimited(size, copied)?;
+        let phys = KernelFrames
+            .alloc_unlimited(size, copied)
+            .or_else(|| self.beside_queues(size))?;
         self.meter.set_copied(copied);
         Some(phys)
+    }
+
+    /// For a cell with a memory limit, a frame out of what is set aside: a
+    /// queue that filled is both taken and there, which is no reason to
+    /// refuse the copy.
+    #[cold]
+    #[inline(never)]
+    fn beside_queues(&self, size: PageSize) -> Option<u64> {
+        let limited = self.meter.limit() < Quota::NONE.frames();
+        (limited && size == PageSize::Small)
+            .then(|| cell_frames(&Meter::new(0, 1)).alloc())
+            .flatten()
     }
 
     /// Whether the page written is the page cache's.
@@ -326,6 +340,9 @@ pub(super) fn resolve_write(
     resolved
 }
 
+/// The tables on the way to a page, below the root.
+const TABLES: u64 = 3;
+
 /// [`resolve_write`] again, when it may have found no frame: a copy of a page of the
 /// page cache counts for the cell, so one with a memory limit has a frame
 /// set aside for it. The tables on the way do not count: they are made the
@@ -336,7 +353,12 @@ fn copy_set_aside(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, meter: &Meter, 
     meter.limit() < Quota::NONE.frames()
         && CopyFrames { meter, pt, addr }.copies_kept()
         && pt
-            .unshare_path(&mut DirectMap, &mut KernelFrames, tlb, addr)
+            .unshare_path(
+                &mut DirectMap,
+                &mut cell_frames(&Meter::new(0, TABLES)),
+                tlb,
+                addr,
+            )
             .is_ok()
         && pt.resolve_write(&mut DirectMap, &mut cell_frames(meter), tlb, addr) == Ok(true)
 }

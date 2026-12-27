@@ -102,8 +102,9 @@ impl Deadline {
 }
 
 /// A cell's network budget of its own, its deadline, whom its CPU weight
-/// was taken from when it was promoted ([`HOST`]: nobody) and what its
-/// module children spent, kept while it has any.
+/// was taken from when it was promoted ([`HOST`]: nobody), what its module
+/// children spent, and the memory of its module budget that channels of its
+/// ended modules hold, kept while it has any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Extra {
     id: u32,
@@ -113,11 +114,16 @@ pub(super) struct Extra {
     /// The CPU time of its module budget that is spent, from its first
     /// module child until it ends (design D2 of `spend-module-cpu-time`).
     spent: Option<u64>,
+    rooms: u64,
 }
 
 impl Extra {
     fn is_empty(&self) -> bool {
-        self.net.is_none() && self.deadline.is_none() && self.lender == HOST && self.spent.is_none()
+        self.net.is_none()
+            && self.deadline.is_none()
+            && self.lender == HOST
+            && self.spent.is_none()
+            && self.rooms == 0
     }
 }
 
@@ -139,6 +145,7 @@ impl Tree {
                 deadline: None,
                 lender: HOST,
                 spent: None,
+                rooms: 0,
             },
         };
         f(&mut e);
@@ -199,14 +206,15 @@ impl Tree {
             return; // a fork pays one test
         }
         if let Some(&e) = self.extra(source) {
-            // A copy's weight was taken from nobody, and its module budget
-            // is what its source had left.
+            // A copy's weight was taken from nobody, its module budget
+            // is what its source had left, and it has no channels of modules.
             let (lender, spent) = (HOST, None);
             self.change(id, |x| {
                 *x = Extra {
                     id,
                     lender,
                     spent,
+                    rooms: 0,
                     ..e
                 }
             });
@@ -239,6 +247,23 @@ impl Tree {
         if self.spent(id) != 0 {
             self.change(id, |e| e.spent = Some(0));
         }
+    }
+
+    /// The memory of cell `id`'s module budget that channels of its ended
+    /// modules hold.
+    pub fn module_rooms(&self, id: u32) -> u64 {
+        self.extra(id).map_or(0, |e| e.rooms)
+    }
+
+    /// Channels of the ended modules of cell `id` hold `bytes` of its module
+    /// budget from now on (change `channels-outlive-their-creator`).
+    pub fn set_module_rooms(&mut self, id: u32, bytes: u64) -> Result<(), Error> {
+        self.get(id).ok_or(Error::NotFound)?;
+        if self.module_rooms(id) != bytes {
+            reserve(&mut self.extras, 1)?;
+            self.change(id, |e| e.rooms = bytes);
+        }
+        Ok(())
     }
 
     /// Whom cell `id`'s weight was taken from ([`HOST`]: nobody).

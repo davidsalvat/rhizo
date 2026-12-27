@@ -205,12 +205,15 @@ impl Host {
         }
         let mut cell = cell.clone();
         cell.quota.memory = u64::MAX; // until it is in the tree
-        let (output, echo) = self
-            .with_live(by, |l| (l.output.is_some(), l.echo))
+        let (out, limited) = self
+            .with_live(by, |l| {
+                let limited = l.cell.quota.memory != u64::MAX;
+                ((l.output.is_some(), l.echo), limited)
+            })
             .ok_or(ENOENT)?;
         let aside = hold_for_copies(&fs, false, 1).ok_or(ENOMEM)?;
         let mut child = self
-            .child_of(cell, fs, wx, (output, echo), false)
+            .child_of(cell, fs, wx, out, (false, limited))
             .ok_or(ENOMEM)?;
         drop(aside);
         child.expire_timers();
@@ -408,6 +411,7 @@ impl Host {
     pub(super) fn abandon(&mut self, child: &Live) {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
+        shut_channels(&[id]);
         Self::discard(child);
         self.leave_child(child);
     }

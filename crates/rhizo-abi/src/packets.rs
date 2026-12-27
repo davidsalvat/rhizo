@@ -436,22 +436,22 @@ pub(crate) fn recvmsg_rights<
                     let bytes = rhizo_net::SOCKET_BYTES;
                     let counted = mine
                         && fds.len() < room
-                        && cx.frames.charge(bytes)
+                        && cx.frames.recount(bytes as i64, bytes as i64)
                         && (reserved
                             || {
                                 let holds = cx.frames.metered().map_or(0, |(used, _)| used);
                                 cx.services.can_store(bytes, holds)
                             }
                             || {
-                                cx.frames.credit(bytes);
+                                cx.frames.recount(-(bytes as i64), -(bytes as i64));
                                 false
                             });
                     let new = match counted {
                         true => cx.fs.socket_fd(id, false, cloexec).ok(),
                         false => None,
                     };
-                    if counted && new.is_none() {
-                        cx.frames.credit(bytes);
+                    if new.is_none() && counted {
+                        cx.frames.recount(-(bytes as i64), -(bytes as i64));
                     }
                     match new {
                         Some(f) => {
@@ -601,7 +601,7 @@ fn connect_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
     g: u32,
     label: &[u8],
 ) -> Result<Handle, i64> {
-    if !cx.store(rhizo_cap::ROOM) {
+    if !cx.store_queue(rhizo_cap::ROOM) {
         return Err(-ENOMEM);
     }
     let limited = cx.limit_left().is_some();
@@ -651,7 +651,7 @@ fn connect_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
         s0.map_err(net_err)
     })();
     if made.is_err() && !created {
-        cx.frames.credit(rhizo_cap::ROOM);
+        cx.credit_queue(rhizo_cap::ROOM);
     }
     made
 }
@@ -674,7 +674,7 @@ fn open_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, 
     let pick = |on, r| if on { r } else { Rights::NONE };
     let want = pick(observe, Rights::OBSERVE) | pick(input, Rights::INPUT);
     let rights = pick(observe, Rights::RECEIVE) | pick(input, Rights::SEND);
-    if !cx.store(rhizo_cap::ROOM) {
+    if !cx.store_queue(rhizo_cap::ROOM) {
         return Err(-ENOMEM);
     }
     let limited = cx.limit_left().is_some();
@@ -723,7 +723,7 @@ fn open_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, 
         s.map_err(net_err)
     })();
     match made {
-        Err(_) if !created => cx.frames.credit(rhizo_cap::ROOM),
+        Err(_) if !created => cx.credit_queue(rhizo_cap::ROOM),
         Ok(_) if observe => cx.net.observing(),
         _ => {}
     }
@@ -754,7 +754,7 @@ fn open_session<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M,
     g: u32,
     label: &[u8],
 ) -> Result<Handle, i64> {
-    if !cx.store(rhizo_cap::ROOM) {
+    if !cx.store_queue(rhizo_cap::ROOM) {
         return Err(-ENOMEM);
     }
     let limited = cx.limit_left().is_some();
@@ -811,7 +811,7 @@ fn open_session<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M,
         s.map_err(net_err)
     })();
     if made.is_err() && !created {
-        cx.frames.credit(rhizo_cap::ROOM);
+        cx.credit_queue(rhizo_cap::ROOM);
     }
     made
 }
@@ -855,12 +855,12 @@ pub(crate) fn open<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
     // Its descriptor counts as a socket's against the cell's memory
     // (design D4 of `add-cell-hierarchy`).
     let before = cx.held();
-    if !cx.store(rhizo_net::SOCKET_BYTES) {
+    if !cx.store_queue(rhizo_net::SOCKET_BYTES) {
         cx.net.net().release(e);
         return -ENOMEM;
     }
     let opened = crate::sockets::socket_fd(cx, e, nonblock, cloexec);
-    cx.settle(rhizo_net::SOCKET_BYTES, before);
+    cx.settle_queue(rhizo_net::SOCKET_BYTES, before);
     match opened {
         Ok(fd) => fd.into(),
         Err(x) => {

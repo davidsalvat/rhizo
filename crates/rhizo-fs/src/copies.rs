@@ -106,6 +106,9 @@ pub struct Copies {
     /// How many of `bytes` a memory limit counts, as far as it leaves room,
     /// until nobody else holds what is copied ([`Fs::lend`]).
     pub lent: u64,
+    /// How many of `bytes` are the longer buffer of a pipe, counted against
+    /// the cell's memory with the pipe.
+    pub queue: u64,
 }
 
 impl Copies {
@@ -301,12 +304,14 @@ impl Fs {
                 names,
                 list: rest,
                 lent: 0,
+                queue: 0,
             },
             _ => Copies {
                 bytes: bytes - rest + Lent::counts(rest),
                 names,
                 list: 0,
                 lent: Lent::counts(rest),
+                queue: 0,
             },
         }
     }
@@ -579,6 +584,7 @@ impl Tables {
             names: 0,
             list: moved + list(grown),
             lent,
+            queue: 0,
         };
         let mut sharing = self.no_sharing();
         sharing.push((Held::Inode(ino), lent));
@@ -646,6 +652,12 @@ impl Tables {
     }
 
     fn ask_objects(&mut self, objects: &[u32]) -> Result<()> {
+        let (c, sharing) = self.objects_copied(objects);
+        self.ask(c, sharing)
+    }
+
+    /// What the cell's own copies of `objects` take, and what they lend.
+    fn objects_copied(&mut self, objects: &[u32]) -> (Copies, Vec<(Held, u64)>) {
         let mut c = Copies::default();
         let mut sharing = self.no_sharing();
         for &i in objects {
@@ -658,10 +670,11 @@ impl Tables {
                     sharing.push((Held::Object(i), lent));
                     (c.bytes, c.lent) = (c.bytes + lent, c.lent + lent);
                 }
-                _ => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
+                Holders::Lender => (c.bytes, c.list) = (c.bytes + RECORD, c.list + RECORD),
+                Holders::Us => {}
             }
         }
-        self.ask(c, sharing)
+        (c, sharing)
     }
 
     /// As [`may_change`](Self::may_change), for object `i`.
@@ -671,6 +684,29 @@ impl Tables {
             Some(o) if holders(o) != Holders::Us => self.ask_objects(&[i]),
             _ => Ok(()),
         }
+    }
+
+    /// Room for `n` more bytes in pipe `i`, which the caller has made sure
+    /// [`PIPE_CAP`](io::PIPE_CAP) leaves: its own copy of the pipe, and a
+    /// longer buffer, asked for together.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_pipe(&mut self, i: u32, n: usize) -> Result<()> {
+        let io::Object::Pipe { data, .. } = self.object(i) else {
+            return Ok(());
+        };
+        if data.capacity() - data.len() >= n {
+            return Ok(());
+        }
+        let want = io::longer(data, n);
+        let (mut c, sharing) = self.objects_copied(&[i]);
+        (c.bytes, c.queue) = (c.bytes + want as u64, want as u64);
+        self.ask(c, sharing)?;
+        if let io::Object::Pipe { data, .. } = self.object_mut(i) {
+            data.try_reserve_exact(want - data.len())
+                .map_err(|_| Error::NoMemory)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn record(&self, ino: Ino) -> &Arc<Inode> {

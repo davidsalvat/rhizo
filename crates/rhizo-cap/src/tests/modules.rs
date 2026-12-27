@@ -422,6 +422,60 @@ fn module_children_after_a_number() {
     assert_eq!(after(&t, 6, None), []);
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Spec `cell-modules`, "Channels of modules that ended": what is left of
+    /// the module budget, what living modules took and what channels of those
+    /// that ended hold add up to the budget, under each number the agent has;
+    /// its own memory stays, and a copy has none of those channels.
+    #[test]
+    fn channels_of_ended_modules_take_from_the_budget(
+        ops in prop::collection::vec((0u8..4, 1u64..200), 1..40),
+    ) {
+        let mut t = agent_tree();
+        let (mut agent, mut next) = (1, 10);
+        let (mut living, mut rooms) = (Vec::new(), 0);
+        for (op, n) in ops {
+            next += 1;
+            let left = 768 * MIB - rooms - living.iter().map(|m: &(u32, u64)| m.1).sum::<u64>();
+            match op {
+                0 | 1 => {
+                    let memory = n * MIB;
+                    let added =
+                        t.add_module(next, agent, spec(limits(memory, 0)), Actor::Cell(agent));
+                    prop_assert!(added.is_err() || memory <= left);
+                    prop_assert!(added.is_ok() || memory > left || living.len() == 4);
+                    if added.is_ok() {
+                        living.push((next, memory));
+                    }
+                }
+                // One ends, and its channels hold part of what it had.
+                2 if !living.is_empty() => {
+                    let (id, memory) = living.remove(n as usize % living.len());
+                    t.end(id, 0, &mut || 1000).unwrap();
+                    rooms += memory * (n % 3) / 2;
+                    prop_assert_eq!(t.set_module_rooms(agent, rooms), Ok(()));
+                }
+                2 => {
+                    rooms = 0;
+                    prop_assert_eq!(t.set_module_rooms(agent, 0), Ok(()));
+                }
+                _ => {
+                    t.rekey(agent, next).unwrap();
+                    agent = next;
+                }
+            }
+            let took: u64 = living.iter().map(|m| m.1).sum();
+            prop_assert_eq!(t.module_rooms(agent), rooms);
+            prop_assert_eq!(t.modules_left(agent).unwrap().memory, 768 * MIB - rooms - took);
+            let (own, aside) = t.own_with_modules(agent).unwrap();
+            prop_assert_eq!((own.memory, aside), (256 * MIB, 768 * MIB - took));
+            t.check().unwrap();
+        }
+    }
+}
+
 /// Design D3: the module budget is carved from the agent's limits when it
 /// is given, module children are carved from it alone, and an ended
 /// module gives its part back.

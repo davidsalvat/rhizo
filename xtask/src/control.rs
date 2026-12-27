@@ -2906,9 +2906,12 @@ fn vmm_ends_with_its_server(state: &Path) -> Result<bool> {
     unsafe { libc::kill(server, libc::SIGKILL) };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        // Ended, whether or not anyone waited for it (`Z`).
+        // Ended, whether or not anyone waited for it (`Z`), and with it every
+        // thread: until the last one its files are open, the store's among
+        // them, which is locked.
         let stat = std::fs::read_to_string(format!("/proc/{vmm}/stat"));
-        if stat.is_ok_and(|s| !s.contains(") Z ")) {
+        let threads = std::fs::read_dir(format!("/proc/{vmm}/task")).map_or(0, Iterator::count);
+        if threads > 1 || stat.is_ok_and(|s| !s.contains(") Z ")) {
             if Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
                 continue;

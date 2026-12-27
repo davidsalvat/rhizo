@@ -430,6 +430,22 @@ pub fn cell_may_hold(bytes: u64, holds: u64) -> bool {
     with_frames(|f| leaves_plenty(f, count) || leaves_enough(f, count, holds)).unwrap_or(false)
 }
 
+/// Sets `bytes` aside in [`RESERVE`] for a root or a volume, under one hold of
+/// the allocator's lock, if cells may take them: no other CPU takes them
+/// between the check and what counts them.
+#[cfg(feature = "cells")]
+pub fn admit(bytes: u64) -> bool {
+    let count = bytes.div_ceil(FRAME_SIZE);
+    with_frames(|f| {
+        let fits = leaves_plenty(f, count) || leaves_enough(f, count, 0);
+        if fits {
+            RESERVE.hold(count);
+        }
+        fits
+    })
+    .unwrap_or(false)
+}
+
 /// Frames each CPU holds in [`RESERVE`] for a copy it is making
 /// ([`set_aside`]), less those the kernel heap took for it since.
 #[cfg(feature = "cells")]
@@ -441,11 +457,22 @@ static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// that is about to count them: no other CPU sees them free, until this one
 /// takes them for its heap or calls [`release_aside`]. One at a time on a
 /// CPU.
+///
+/// `counted` alone is refused only where it would take half of the kernel's
+/// reserve: what a cell holds beyond its count must not end in an
+/// allocation of the kernel that cannot fail.
 #[cfg(feature = "cells")]
 pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
     let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
     with_frames(|f| {
-        let fits = bytes == 0 || leaves_plenty(f, bytes) || leaves_enough(f, bytes, holds);
+        let fits = match bytes {
+            0 if (f.free_frames() as u64) < counted + reserve_frames(f) as u64 / 2 => {
+                BROKEN.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            0 => true,
+            _ => leaves_plenty(f, bytes) || leaves_enough(f, bytes, holds),
+        };
         if fits {
             RESERVE.hold(bytes + counted);
             let held = ASIDE[cpu::index()].swap(bytes + counted, Ordering::Relaxed);
@@ -455,6 +482,12 @@ pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
     })
     .unwrap_or(false)
 }
+
+/// Times what was counted, and so set aside, was refused all the same
+/// ([`set_aside`]): the kernel's reserve was short of what cells hold beyond
+/// their counts.
+#[cfg(feature = "cells")]
+pub static BROKEN: AtomicU64 = AtomicU64::new(0);
 
 /// The copy this CPU [set memory aside](set_aside) for is made, or not:
 /// what it did not take goes back.
@@ -600,12 +633,14 @@ pub fn alloc_spare(holds: u64) -> Option<u64> {
 #[cfg(feature = "cells")]
 pub fn alloc_set_aside(count: usize, aside: &AtomicU64, keep: bool) -> Option<u64> {
     with_frames(|f| {
-        // The `count` frames are among those kept.
-        let (free, kept) = (f.free_frames() as u64, kept_frames(f));
+        // The `count` frames are among those kept. Queues that filled are
+        // both taken and kept: they refuse nothing here.
+        let promised = RESERVE.promised();
+        let (free, kept) = (f.free_frames() as u64, reserve_frames(f) as u64 + promised);
         if free < kept + WATERMARK {
             LOW.store(true, Ordering::Relaxed);
         }
-        if free < if keep { kept } else { RESERVE.frames() } {
+        if free < if keep { kept } else { promised } {
             return None;
         }
         let phys = match count {

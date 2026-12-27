@@ -567,6 +567,9 @@ pub fn fill_memory() -> Oom {
         .is_some_and(|f| f.ending == Ending::Exit(0) && f.output == b"exhausted\n");
     drop(host);
     drop(cells);
+    // Executables stay loaded until a cell is short of memory: `hog`'s stays,
+    // where it maps more of it than its end would free.
+    crate::cell::drop_images();
     let (after, live_after) = balance();
     assert_eq!(
         live_after, live_before,
