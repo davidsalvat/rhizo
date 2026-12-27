@@ -102,3 +102,44 @@ demo only where the host has the cells' architecture, as it packs the
 distribution's programs: CI's AArch64 runners build their own, and elsewhere
 the compiled program's tests say that they did not run. The build with a JIT
 is packed on any host.
+
+## D6. Part of a 2 MiB page
+
+A compiled program makes 16 KiB of its memory read only. The kernel gave that
+memory in 2 MiB pages and refused to change part of one with `EINVAL`; on
+Linux page sizes do not show. `munmap`, `mprotect` and `mmap` with `MAP_FIXED`
+now split such a page into 512 pages of 4 KiB first, then work as before.
+
+- **Before anything changes.** Only the pages at the two ends of a range can
+  lie partly outside it, so a call splits at most two. Each split takes one
+  table, counted to the cell, and asks for it first. Without it the call is
+  `ENOMEM`: no byte, permission or mapping has changed, though the page at
+  the start may be split already, which a cell cannot see.
+- **Permissions never widen.** The 512 entries have the whole page's frame,
+  permissions and marks (copy-on-write, write-or-execute, clean, kept). The
+  large entry goes invalid, its 2 MiB are flushed on every CPU that runs the
+  cell, then the table takes its place. A thread that touches the page
+  meanwhile faults and waits for the cell's lock. The parts then change as
+  any 4 KiB page does, flushed before the call returns, and a frame is given
+  back only after its flush.
+- **Never whole again over a change.** The new table carries the count that
+  `promote` leaves alone (`COPIES_FULL`), which a fork copies with the table.
+  Where the count is lost, in a template's copy or a resume, a page is made
+  whole only if its 512 parts are all present with the same permissions.
+- **Shared pages.** A fork or template that holds the page keeps it whole,
+  with its bytes and permissions. The frames are then counted one by one, so
+  each goes back, and counts back against the limit, once: with its
+  `munmap` or at the end of its last holder.
+- **A call that goes on.** A cut call (change `bound-long-calls`) looks at
+  its ends again each turn, since the cell may have been resumed between two
+  turns with the page at the end whole.
+- **Time.** One split takes 4,907 instructions on x86_64 and 3,440 on
+  AArch64, 8,704 and 8,000 when a fork shares the page. The kernel's first
+  split of all adds some 100,000: its list of split pages grows, as it did
+  for copy-on-write. An `mprotect` of 2 MiB across two pages, both splits
+  included, takes 61,289 and 53,904. All are far below the 1.5 M between two
+  looks of `bound-long-calls`.
+
+`madvise(MADV_DONTNEED)` does not meet this: it is ignored, as all advice but
+the wipe marks, so the memory keeps its bytes where Linux gives zeros. The
+wipe marks still refuse part of a whole 2 MiB page.

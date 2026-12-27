@@ -9,7 +9,9 @@ use rhizo_fs::{Device, DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence
 /// `AT_FDCWD`, as the low 32 bits of the argument.
 const AT_FDCWD: i32 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
-const AT_EMPTY_PATH: u64 = 0x1000;
+pub(crate) const AT_EMPTY_PATH: u64 = 0x1000;
+/// Nothing here is a link: it changes nothing.
+pub(crate) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const RENAME_NOREPLACE: u64 = 1;
 pub(crate) const O_ACCMODE: u64 = 3;
 pub(crate) const O_CREAT: u64 = 0x40;
@@ -21,14 +23,14 @@ const O_NONBLOCK: u64 = 0x800;
 pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
 const O_SYNC: u64 = 0x10_1000;
-const PATH_MAX: usize = 4096;
+pub(crate) const PATH_MAX: usize = 4096;
 const ERANGE: i64 = 34;
 pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
 /// side): asked of [`Services::can_store`] before one is made, so names
 /// count against memory like file data (spec `isolation`).
 const NAME_BYTES: u64 = 512;
-/// A file block: the most a write piece adds to what the files hold.
+/// A file block: the most data a write piece adds.
 pub(crate) const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
 /// Largest `getdents64` answer built at once (a caller asking for more gets
 /// fewer entries per call, as Linux allows).
@@ -71,7 +73,7 @@ impl Arch {
 }
 
 /// The directory a `*at` call starts from (`None`: the working directory).
-fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
+pub(crate) fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
     let fd = raw as i32;
     match fd {
         AT_FDCWD => Ok(None),
@@ -82,7 +84,7 @@ fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
 
 /// Copies the NUL-terminated path at `addr` (at most `PATH_MAX` bytes with
 /// its NUL) without reading past the page that holds the NUL.
-fn path<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+pub(crate) fn path<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<Vec<u8>, i64> {
@@ -589,13 +591,14 @@ fn generation<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         return Err(-EROFS);
     }
     let before = cx.held();
-    if !cx.store(FILE_BLOCK) {
+    let most = FILE_BLOCK + rhizo_fs::SLOT_COST;
+    if !cx.store(most) {
         return Err(-ENOSPC);
     }
     let opened = cx
         .fs
         .open_data(&cell.generation.to_le_bytes(), (flags & O_PATH) as u32);
-    cx.settle(FILE_BLOCK, before);
+    cx.settle(most, before);
     let fd = opened.map_err(err)?;
     if flags & O_CLOEXEC != 0 {
         let _ = cx.fs.cloexec(fd, Some(true));

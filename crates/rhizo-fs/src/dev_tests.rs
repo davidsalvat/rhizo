@@ -196,3 +196,22 @@ fn a_device_is_no_regular_file() {
     let ep = fs.epoll_create(false).unwrap();
     assert_eq!(fs.epoll_ctl(ep, EpollOp::Add, null, 1, 0), Err(Error::Perm));
 }
+
+/// The devices take no memory of a cell, so nothing done to them asks for
+/// any: one with none left opens them emptied, as `> /dev/null` does.
+#[test]
+fn a_cell_without_room_uses_its_devices() {
+    let mut fs = Fs::new();
+    fs.own();
+    let cut = OpenFlags {
+        create: true,
+        truncate: true,
+        ..RW
+    };
+    for name in ["full", "null", "random", "urandom", "zero"] {
+        let path = ["/dev/", name].concat();
+        fs.open(None, path.as_bytes(), cut, 2).unwrap();
+        let removed = fs.unlink(None, path.as_bytes(), false);
+        assert_eq!(removed, Err(Error::ReadOnly));
+    }
+}

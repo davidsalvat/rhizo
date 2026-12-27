@@ -3,71 +3,124 @@
 //! do, so the memory is asked for first and a change without it is refused.
 
 use super::*;
-use rhizo_fs::{Error, Result};
+use rhizo_fs::{Copies, Error, Result};
 
 /// Times a change is tried while other cells take the memory it was given.
 const TRIES: usize = 4;
 
-/// Counts `counted` bytes against the cell's memory and has `aside` set
-/// memory aside for a copy of `bytes`, `list` of them out of the room a
-/// memory limit leaves, as a cell's call does (`rhizo_abi`'s `take_copy`).
-fn take(
-    live: &Live,
-    (bytes, counted, list): (u64, u64, u64),
-    aside: impl Fn(u64, u64, u64) -> bool,
-) -> bool {
-    let (used, limit) = (live.frames.used(), live.frames.limit());
-    let (own, holds) = match limit < Quota::NONE.frames() {
+/// Counts `c` against the cell's memory and has `aside` set the memory for
+/// it aside, as a cell's call does (`rhizo_abi`'s `take_copy`); returns as
+/// much.
+fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Option<u64> {
+    let left = |live: &Live| {
+        let left = live.frames.limit().saturating_sub(live.frames.used());
+        left.saturating_mul(FRAME_SIZE)
+    };
+    if live
+        .fs
+        .may_have_back(left(live) < c.names + c.lent + c.list)
+    {
+        live.frames.credit(live.fs.lent_back());
+    }
+    if limited(live) && !live.fs.may_lend(&c) {
+        return None;
+    }
+    let bytes = c.bytes;
+    let (counted, own, holds) = match limited(live) {
         true => {
-            let left = limit.saturating_sub(used).saturating_mul(FRAME_SIZE);
-            let spare = list.min(left.saturating_sub(counted));
-            ((counted + spare).min(bytes), 0)
+            let (counted, list) = c.paid(left(live));
+            (counted, (counted + list).min(bytes), 0)
         }
-        false => (0, used + counted.div_ceil(FRAME_SIZE)),
+        false => {
+            let holds = live.frames.used() + c.names.div_ceil(FRAME_SIZE);
+            (c.names, 0, holds)
+        }
     };
     let held = bytes == 0 || aside(bytes - own, own, holds);
     let taken = held && live.frames.charge(counted);
     if held && !taken {
         memory::release_aside();
     }
-    taken
+    taken.then_some(counted - c.names)
 }
 
 /// Runs `op`, a change to the files of `live`, held by this CPU: once more
 /// with room if it would copy what other cells share. `NoMemory` without the
-/// memory `aside` was asked for, and nothing changed.
+/// memory `aside` was asked for, and nothing changed. `adds` says what `op`
+/// adds at most, the memory and what of it is counted, for a change that
+/// counts against the cell's memory as its own calls do.
 fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64) -> bool,
+    adds: impl Fn(&Fs) -> Option<(u64, u64)>,
     mut op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
-        let (bytes, counted) = live.fs.own_cost();
-        if !take(live, (bytes, counted, 0), &aside) {
-            return Err(Error::NoMemory);
-        }
-        live.fs.own();
+        let lent = take(live, live.fs.own_copies(), &aside).ok_or(Error::NoMemory)?;
+        live.fs.own_lent(lent);
         memory::release_aside();
     }
-    let mut done = op(live);
-    // A volume's tables come first, then what is in them.
-    while matches!(done, Err(Error::NoMemory)) {
-        let c = live.fs.copies();
-        if !take(live, (c.bytes, c.names, c.list), &aside) {
-            break;
+    let mut copies: Option<Copies> = None;
+    loop {
+        let more = adds(&live.fs);
+        let (bytes, counted) = match more {
+            // What others hold is not given back by writing over it.
+            Some((bytes, _)) if !limited(live) => (bytes, bytes),
+            more => more.unwrap_or_default(),
+        };
+        let mut need = copies.unwrap_or_default();
+        need.bytes += bytes;
+        need.names += counted;
+        let asked = copies.is_some() || bytes > 0;
+        let lent = match asked {
+            true => take(live, need, &aside).ok_or(Error::NoMemory)?,
+            false => 0,
+        };
+        let before = holds(live);
+        if copies.is_some() {
+            live.fs.grant();
+            live.fs.lend(lent);
         }
-        live.fs.grant();
-        done = op(live);
-        live.fs.end_grant();
-        memory::release_aside();
+        let done = op(live);
+        if copies.is_some() {
+            live.fs.end_grant();
+            live.frames.credit(live.fs.end_lend());
+        }
+        if asked {
+            memory::release_aside();
+        }
+        if more.is_some() {
+            let after = holds(live);
+            live.frames.credit(counted + before.saturating_sub(after));
+            live.frames.bring(after.saturating_sub(before));
+        }
+        // A volume's tables come first, then what is in them.
+        match done {
+            Err(Error::NoMemory) => {
+                copies = Some(live.fs.copies());
+            }
+            done => return done,
+        }
     }
-    done
+}
+
+/// Whether `live` has a memory limit.
+fn limited(live: &Live) -> bool {
+    live.frames.limit() < Quota::NONE.frames()
+}
+
+/// What the files of `live` count against its memory: without a limit, also
+/// what they gave back that others hold, which freed nothing (as a call of
+/// the cell counts it, design D3 of `finite-default-limits`).
+fn holds(live: &Live) -> u64 {
+    let kept = if limited(live) { 0 } else { live.fs.kept() };
+    rhizo_abi::files_hold(&live.fs) + kept
 }
 
 /// [`change_with`] for a cell no other CPU knows yet, or taken out of the
 /// scheduler: kept images are dropped if that is what it takes.
 pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>) -> Result<R> {
-    change_with(live, image::set_aside, op)
+    change_with(live, image::set_aside, |_| None, op)
 }
 
 /// Sets memory aside for what `n` copies of `fs` take of their own as they
@@ -121,6 +174,17 @@ impl Host {
     pub(super) fn change_files<R>(
         &mut self,
         id: u32,
+        op: impl FnMut(&mut Live) -> Result<R>,
+    ) -> Option<Result<R>> {
+        self.change_counted(id, |_| None, op)
+    }
+
+    /// [`change_files`](Self::change_files) for a change that counts against
+    /// the cell's memory, which adds at most what `adds` says.
+    pub(super) fn change_counted<R>(
+        &mut self,
+        id: u32,
+        adds: impl Fn(&Fs) -> Option<(u64, u64)>,
         mut op: impl FnMut(&mut Live) -> Result<R>,
     ) -> Option<Result<R>> {
         for _ in 0..TRIES {
@@ -132,7 +196,7 @@ impl Host {
                 }
                 held
             };
-            let done = self.with_live(id, |l| change_with(l, aside, &mut op))?;
+            let done = self.with_live(id, |l| change_with(l, aside, &adds, &mut op))?;
             match lacked.get() {
                 Some((bytes, own, holds)) if image::set_aside(bytes, own, holds) => {
                     memory::release_aside()

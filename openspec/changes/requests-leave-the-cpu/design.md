@@ -76,11 +76,26 @@ burst of 64 requests would take 64 slices, 0.64 s. **Considered: only a limit
 in the server.** It is a tool of the host, and the wait would then depend on
 how fast the host refills the queue (D4).
 
+**What the host pays.** Measured on KVM before and after, with one cell that
+computes on one CPU, in ms (median / worst; Firecracker, then Cloud
+Hypervisor):
+
+| | before | after |
+|---|---|---|
+| longest wait of the cell, 64 `list` always on their way | 978 / 4,020; 642 / 2,264 | 2.1 / 2.2; 2.2 / 5.3 |
+| one `list` at a time | 20 / 21; 20 / 24 | 20 / 22; 20 / 23 |
+| one of 64 `list` always on their way | 1.1 / 21; 1.6 / 25 | 19 / 39; 20 / 61 |
+
+One request at a time waits as long as before. One of many waits for the
+slices between those ahead of it, so it can take several slices, and such a
+host is answered about a tenth as often. With no cell ready nothing changes
+(0.11 ms).
+
 ## D3. Its place in the loop
 
 - `rhizo_sched` has `Pace` for bytes: a time owed to the cells, paid by the
-  time they ran. The rule is the same with another reason to start, so it
-  gets a second one, not new code. Requests of less than 2 ms add up, and
+  time they ran. Requests get a type of their own, `Turn`: what they owe does
+  not grow with their time. Requests of less than 2 ms add up, and
   cells are owed a slice once the 2 ms are reached: one slice, however long
   the last request was, as the formula of D2 says.
 - Requests are answered as they are read, one by one, instead of read all
@@ -88,7 +103,12 @@ how fast the host refills the queue (D4).
 - While cells are owed, a request that waits is no reason to end their run.
   What ends it is that they had their time, or that none is ready.
 - `bytes` of connections keep their own pace. Behind a request that waits,
-  they wait too, as the stream is one.
+  they wait too, as the stream is one: while cells are owed, the kernel ends
+  the frame of bytes it is at and begins no other, whatever it is.
+- **A transfer in parts** spends the same 2 ms. While one moves, requests have
+  half of them, or a host that never stops asking would keep it from moving.
+- With no cell ready the loop does its other work (ends of cells, output, the
+  audit log) at least after each 2 ms of requests.
 - A cell with CPUs of its own needs the boot CPU to leave the loop, not a
   slice there: the boot CPU idles for that time, and looks as it does now.
 
@@ -96,7 +116,8 @@ What the kernel does on the boot CPU between two requests (ends of cells,
 deadlines, audit) stays outside the rule: it does not grow with requests.
 
 This needs one question more of the scheduler ("is a cell ready on any CPU"),
-in the file #774 changes, so the code comes after it.
+`Host::any_ready`. It is not `wants_cpu`, which asks for this CPU only: while
+the boot CPU answers, the other CPUs run no cell either.
 
 ## D4. What is not known
 
@@ -157,9 +178,12 @@ ends a volume's last grant replies before the last commit is for 4.2 to say.
 
 A turn comes only when a place is free, so 16 late replies of one scope would
 stop the others. **One scope holds at most 8 of the 16.** Two scopes that both
-hold 8 late ones still stop a third. All of the list are transfers, and one
-`rhizo scope` runs 4 at once at most, so that takes four of them; a change
-that adds other late replies has to look at this again.
+hold 8 late ones would still stop a third.
+Transfers cannot do it: the kernel moves one, lets one of each scope wait,
+three at most, and refuses the others at once, so they hold 4 places at most
+whatever they take. The `control` step shows it: with 16 loads of two scopes
+whose host sends nothing, a third scope's `list` is answered. A change that
+adds other late replies has to look at this again.
 
 **The operator** is who sends requests without a scope. They take no place
 and wait for no turn. On its way into the kernel's stream such a request
@@ -173,14 +197,12 @@ each 2 ms of requests, and 16 at most. With `list` and `fork` of one copy and
 no cell ready that is the 0.1 to 0.6 ms above; with cells that compute, up to
 one slice and one pass more.
 
-**`r` is large for a transfer.** `load`, and `save` where the scope may, are
-answered when the last byte moved, and no cell runs meanwhile. The kernel ends
-one only if it moves less than 1 MiB in 10 s, so its time depends on the
-client's end and not on the kernel. For transfers neither this formula nor
-that of D2 is a useful bound. No number of places changes that: the transfer
-has to leave the request (`speed-up-snapshot-transfers` 2.2). The heaviest of
-the others may be a `fork` of 1,024 copies; it is not measured, and task 2.3
-does it.
+**Transfers are not in `r`.** `load`, and `save` where the scope may, move
+their bytes in parts (`speed-up-snapshot-transfers` 2.2), whose time counts
+as that of requests (D3), and a scoped client's descriptor does not set their
+pace (`take-transfers-first`). What such a request does before its first part
+and after its last is in `r`. The heaviest of the others may be a `fork` of
+1,024 copies; it is not measured, and task 2.3 does it.
 
 **Connections.** `rhizo scope` serves 64 at once. Each costs a thread there
 and one in the server. One more gets an error with the reason. A scope that

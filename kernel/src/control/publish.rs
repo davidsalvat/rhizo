@@ -13,7 +13,7 @@ use crate::cell::{Host, Inbound, Refusal, now_ns};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rhizo_control::{End, Message, Piece};
+use rhizo_control::{End, Item, Message, Piece};
 use rhizo_virtio::vsock::Ahead;
 
 /// A cell the control loop looks for something to send of, while cells run.
@@ -84,6 +84,42 @@ impl Server {
             }
             Err(Refusal::Net(e)) => Err((Error::Failed, format!("port {port}: {e:?}"))),
         }
+    }
+
+    /// For each item read, the kernel cell its bytes are for (0: none) and
+    /// its part, by the frames' sizes, of the time reading bytes took.
+    pub(super) fn shares_of_read(&mut self) -> Vec<(u32, u64)> {
+        let size = |item: &Item| match item {
+            Item::Frame(f) if item.is_bytes() => (FRAMES + f.payload.len()) as u64,
+            _ => 0,
+        };
+        let all: u64 = self.items.iter().map(size).sum();
+        let unpaid = match all {
+            0 => 0, // the frame is still to come
+            _ => core::mem::take(&mut self.unpaid),
+        };
+        let share = |item: &Item| match item {
+            Item::Frame(f) if item.is_bytes() => {
+                let cell = self.inbound.cell(f.id).unwrap_or(0);
+                (cell, unpaid * size(item) / all)
+            }
+            _ => (0, 0),
+        };
+        self.items.iter().map(share).collect()
+    }
+
+    /// Charges each cell once what reading and handling its bytes `took`;
+    /// returns how long handling them all and this took.
+    pub(super) fn charge_read(&mut self, mut took: Vec<(u32, u64)>) -> u64 {
+        let from = now_ns();
+        took.sort_unstable_by_key(|t| t.0);
+        for of in took.chunk_by(|a, b| a.0 == b.0) {
+            if of[0].0 != 0 {
+                let ns = of.iter().map(|t| t.1).sum();
+                self.host.charge_moved(of[0].0, ns);
+            }
+        }
+        now_ns() - from
     }
 
     /// Takes `piece`, sent on connection `number`.

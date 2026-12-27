@@ -187,20 +187,25 @@ own CPU time, and a CPU limit counts it.
 3. Build the new space: segments, interpreter, stack. Everything that can fail
    is done here, and every failure returns its errno (`ENOENT`, `EACCES` for
    what is no regular file, `ENOEXEC`, `ENOMEM`, `E2BIG`) with the partial space
-   given back. Files have fixed modes, so no execute bit is looked at. Last, the
+   given back. Files keep no mode (`stat` says 0644 of each), so no execute bit is
+   looked at: a text file is `ENOEXEC` where Linux says `EACCES`. Last, the
    call asks for what closing the descriptors needs (below).
 4. **The change**, which cannot fail and asks for no memory: the cell gets the
    new page table and registers, close-on-exec descriptors close, handlers go
    back to default, the alternate stack goes, and so does what described the old
    space (write-or-execute and wipe-on-fork ranges, what a lazy resume had still
-   to bring in, the deadlines of waits).
+   to bring in, the deadlines of waits). `/proc/self/exe` is the new
+   program's file from then on, told by the file the load held and not by its
+   path: the call may have named a descriptor, and the host may have written the
+   file meanwhile. The old one is let go.
 5. **The kernel lets go of the old space** and frees it as it does an ending
    cell's: today in one go, and in steps of 512 references once
-   `free-in-pieces` 2.1 is in. The new program has not run yet.
+   `free-in-pieces` 2.5 is in. Until then a cell with much memory holds the CPU for
+   it, as one that ends does. The new program has not run yet.
 
 **The change of address space.** The cell keeps its tag (PCID or ASID), so old
 entries under it must go. The slice does it, in an arm of its own for a new
-`Outcome::Replaced`, in this order:
+`Outcome::Replace`, in this order:
 
 1. `release_user`: the CPU leaves the old tables before they are freed. Without
    KPTI an x86_64 kernel runs on them. On AArch64 this also drops the ASID's
@@ -651,16 +656,27 @@ Format version 24 adds:
 - to the lead's snapshot, the process records (D7) and the shared half of the
   files (D5), once;
 - to each process, its descriptor numbers naming those descriptions, and a
-  `vfork` parent's wait with the child's number.
+  `vfork` parent's wait with the child's number;
+- with the shared files, the ranges members hold with `F_SETLK` (`add-file-locks`,
+  which leaves them out of version 22: a cell alone excludes nobody with them):
+  file, first and last byte, shared or exclusive, and the member;
+- to each cell, a process or not, the inode of its executable, which
+  `/proc/self/exe` names, or none. The program may have been removed, or written
+  over since it started: the file is then saved as one without a name, with the
+  bytes it had, and its blocks are stored once with those of other files that are
+  equal.
 
 A pending fork is served before a snapshot, and an `execve` in the middle is made
 again (D3, D4), so neither is recorded. The upgrade from version 23 writes no
-flag, mode `reserved` and no records.
+flag, mode `reserved`, no records, no ranges and no executable: `/proc/self/exe` is then
+`ENOENT`, as in a cell loaded from bytes before.
 
 Decoding refuses: a process without its lead in the same bundle, a parent or
 group that is no member, more members than the lead's limit, a descriptor of a
 description that is not there, a description nobody refers to, two members with
-one number, a `vfork` wait for a number that is no live child.
+one number, a locked range of no member, of no regular file, past the bounds on
+ranges, or over another member's where one of the two is exclusive, a `vfork` wait for a number that is no live child, an executable that is no
+regular file of the snapshot.
 
 Control protocol version 18 carries `procs` in `run`, the mark and the parent in
 `ps`, and the limits taken in the answer to `run`. The cells' `spawn` frame gets
@@ -702,7 +718,7 @@ open there.
   - `proc.shell_us`: `bash -c 'true | true'` from a warm shell, where `bash` is
     packed.
 - `execve` alone, before there is a `fork`, is timed by `proc.exec_us`: a static
-  program that replaces itself by one that ends at once.
+  program that starts itself again in its own place, 10 times over, per time.
 
 ## D15. Workloads checked against Linux
 
@@ -744,6 +760,8 @@ packed tree (the differential check):
 12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
     a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for
     processes; Ctrl-C goes to the attached cell's group.
+13. **Format 24 names each cell's executable** (D12), for `/proc/self/exe` after a
+    load.
 
 ## Open questions
 
