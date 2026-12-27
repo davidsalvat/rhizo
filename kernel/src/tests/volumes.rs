@@ -401,12 +401,19 @@ fn volume_fails_with_a_flush_of_others() {
         let busy = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
         grant(&mut host, b"small", busy, true).expect("granted");
         run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
-        hold_in_fsync(&mut host, busy);
-        // Its writes are answered, and nobody sends its flush.
-        hold_volume_sends(true);
-        disk::hold_answers(false);
-        settle_disk();
-        assert!(volume_commits(b"small"), "half way");
+        // Its writes are answered, and nobody sends its flush. If that was
+        // sent already, the commit is over: the same with the next one.
+        loop {
+            hold_in_fsync(&mut host, busy);
+            hold_volume_sends(true);
+            disk::hold_answers(false);
+            settle_disk();
+            if volume_commits(b"small") {
+                break;
+            }
+            hold_volume_sends(false);
+            host.poll_disk(crate::cell::now_ns()); // wakes the cell
+        }
         hold_volume_sends(!own);
         if own {
             disk::hold_answers(true);
@@ -458,7 +465,7 @@ fn volume_grows_under_its_cells() {
     have(b"grows", FEW);
     let before = taken();
     let mut host = Host::new();
-    let writer = spawn(&mut host, "volume", &[b"fills"]);
+    let writer = spawn(&mut host, "volume", &[b"fills", b"2"]);
     grant(&mut host, b"grows", writer, true).expect("granted");
     let mut said = String::from(" blocks=512 errno=28\n");
     run_until(&mut host, |h| h.output(writer) == Some(said.as_bytes()));
@@ -495,8 +502,7 @@ fn volume_grows_under_its_cells() {
     // Not attached, it grows too.
     assert_eq!(grow(&mut host, b"grows", Some(1100), None), Ok(()));
     assert_eq!(memory::RESERVE.frames(), before.0);
-    let again = spawn(&mut host, "volume", &[b"watch"]);
-    assert!(host.write_file(again, b"/go", b""));
+    let again = spawn(&mut host, "volume", &[b"full"]);
     grant(&mut host, b"grows", again, false).expect("granted again");
     run_until(&mut host, |h| h.finished(again).is_some());
     let all = " blocks=1024\n".into();

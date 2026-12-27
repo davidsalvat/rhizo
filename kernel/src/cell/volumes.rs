@@ -1023,8 +1023,8 @@ impl Host {
     /// `files`, where given. Its cells go on meanwhile. Refused, or if the
     /// disk fails the store's table, it holds what it did.
     #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "used by the control kernel from task 2.2 on")
+        not(any(feature = "ktest", feature = "control")),
+        expect(dead_code, reason = "the benchmark of task 3.1 is its next user")
     )]
     pub fn grow_volume(
         &mut self,
@@ -1147,15 +1147,28 @@ fn free_to_remove(name: &[u8]) -> Result<(), VolumeError> {
     })
 }
 
-/// The volumes of the store as last read, each with the live view cells
-/// hold it by.
+/// A volume of the store.
 #[cfg(feature = "control")]
-pub fn volumes_made() -> Vec<(Vec<u8>, Shape, Option<u32>)> {
+pub struct Made {
+    pub entry: Entry,
+    /// The live view cells hold it by.
+    pub view: Option<u32>,
+    /// [`Volume::used`], while it is attached.
+    pub used: Option<(u32, u32)>,
+}
+
+/// The volumes of the store as last read.
+#[cfg(feature = "control")]
+pub fn volumes_made() -> Vec<Made> {
     STORE.with(|s| {
         let made = s.table.as_ref().map_or(&[][..], |t| &t.volumes[..]);
         let row = |v: &Entry| {
-            let held = s.attached.iter().find(|a| a.name == v.name);
-            (v.name.clone(), v.shape, held.and_then(|a| a.view))
+            let attached = s.attached.iter().find(|a| a.id == v.id);
+            Made {
+                entry: v.clone(),
+                view: attached.and_then(|a| a.view),
+                used: attached.and_then(|a| a.volume.used()),
+            }
         };
         made.iter().map(row).collect()
     })
