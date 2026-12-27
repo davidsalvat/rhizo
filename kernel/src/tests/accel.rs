@@ -231,7 +231,8 @@ fn a_turn_waits_for_the_brokers_proof() {
 /// Spec `accelerators`, "A turn without an address": the card lost its
 /// lease as a cell sent the first turn of a link, before the connection
 /// to the broker or before the broker proved itself on it. The turn waits
-/// for the next lease and is answered.
+/// for the next lease and is answered, also when the lease is back before
+/// the link was looked at.
 fn a_turn_waits_for_the_cards_address() {
     if crate::wire::options().accel.is_none() {
         arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
@@ -239,8 +240,9 @@ fn a_turn_waits_for_the_cards_address() {
     }
     let (mut host, terms) = fake_host();
     let expected = opened_alone(&mut host, terms);
-    for hold in [Host::hold_accel_link, Host::hold_accel_replies] {
-        let Some(id) = turn_without_address(&mut host, terms, hold) else {
+    let holds = [Host::hold_accel_link, Host::hold_accel_replies];
+    for (hold, back) in [(holds[0], false), (holds[1], false), (holds[1], true)] {
+        let Some(id) = turn_without_address(&mut host, terms, hold, back) else {
             arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
             return;
         };
@@ -261,7 +263,7 @@ fn a_turn_without_an_address_ends() {
     let (mut host, terms) = fake_host();
     // Less than a poll of the card takes: no lease comes in time.
     Host::set_address_deadline(0);
-    let id = turn_without_address(&mut host, terms, Host::hold_accel_link);
+    let id = turn_without_address(&mut host, terms, Host::hold_accel_link, false);
     if id.is_some() {
         host.run(|_| false);
     }
@@ -342,7 +344,12 @@ fn a_cell_waiting_for_an_address_suspends_at_once() {
 /// An `accel opened` cell whose first turn meets a card that lost its
 /// lease: at the next poll, before the link does what `hold` kept it from.
 /// `None` if the card's address is not from a lease.
-fn turn_without_address(host: &mut Host, terms: AccelTerms, hold: fn(bool)) -> Option<u32> {
+fn turn_without_address(
+    host: &mut Host,
+    terms: AccelTerms,
+    hold: fn(bool),
+    back: bool,
+) -> Option<u32> {
     let id = mode_cell(host, terms, b"opened");
     host.run(|h| h.output(id) == Some(b"open\n"));
     // No session has sent a turn: the link closes.
@@ -351,6 +358,11 @@ fn turn_without_address(host: &mut Host, terms: AccelTerms, hold: fn(bool)) -> O
     go(host, id);
     pass(host);
     let lost = Host::lose_lease();
+    if back {
+        Host::hold_accel_link(true);
+        assert!(host.wire_address(10_000_000_000).is_some(), "no new lease");
+        Host::hold_accel_link(false);
+    }
     hold(false);
     if !lost {
         host.run(|_| false);
