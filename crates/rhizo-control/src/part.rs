@@ -2,7 +2,7 @@
 //! of a listing, and how it finds the host's numbers of the cells its rows
 //! name.
 
-use super::{Body, CellInfo, Error, GrantInfo, Writer, cell::Approval};
+use super::{Body, CellInfo, Error, GrantInfo, UsageInfo, Writer, cell::Approval};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -64,6 +64,15 @@ impl Row for (u32, Approval) {
     }
     fn body(rows: Vec<Self>) -> Body {
         Body::Approvals(rows)
+    }
+}
+
+impl Row for UsageInfo {
+    fn write(&self, w: &mut Writer) {
+        UsageInfo::write(self, w);
+    }
+    fn body(rows: Vec<Self>) -> Body {
+        Body::Usage(rows)
     }
 }
 
@@ -139,6 +148,11 @@ impl<T: Row> Part<T> {
         self.rows.extend(row);
         self.next = id.saturating_add(1);
         Ok(true)
+    }
+
+    /// Leaves what is left for the next part, as its time is over.
+    pub fn stop(&mut self) {
+        self.full = true;
     }
 
     /// Whether memory holds one more row, with `heap` bytes of its own, and

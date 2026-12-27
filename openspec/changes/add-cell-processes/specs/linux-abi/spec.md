@@ -18,6 +18,24 @@ pending and ignored signals and timer; handlers SHALL return to default.
 - **WHEN** one of the four threads of a cell calls `execve` with success
 - **THEN** the other three end and the new program runs with one thread
 
+### Requirement: No execute permission
+Files keep no permission bits, so `execve` SHALL look at none: a file that is no
+program SHALL give `ENOEXEC`, also where Linux gives `EACCES` for one nobody may
+execute.
+
+#### Scenario: A file that is no program
+- **WHEN** a cell calls `execve` of a text file without a `#!` line
+- **THEN** the call returns `ENOEXEC`
+
+### Requirement: The new program's own file
+After `execve`, `/proc/self/exe` SHALL be the file the new program was loaded
+from, held as the first one was, and none if that file changed during the load
+or a descriptor may write to it.
+
+#### Scenario: The program's own file
+- **WHEN** a cell starts another program and that one opens `/proc/self/exe`
+- **THEN** it reads the new program's file, which cannot be written, and the old program's file can
+
 ### Requirement: Nothing of the old program is left
 A program started by `execve` SHALL find its registers, vector and x87 state,
 flags and thread pointer as in a new cell, and no address SHALL read what the

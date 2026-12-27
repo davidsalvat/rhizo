@@ -54,6 +54,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(an_answer_no_message_carries_is_refused),
     ktest_case!(a_copy_of_a_failing_turn_goes_on),
     ktest_case!(loaded_sessions_need_a_binding),
+    ktest_case!(a_row_says_the_sessions_of_a_cell),
     ktest_case!(a_late_answer_reaches_no_other_session),
     ktest_case!(late_replies_miss_a_session_not_used_yet),
     ktest_case!(a_session_not_used_yet_is_saved_empty),
@@ -1073,6 +1074,30 @@ fn fake_host() -> (Host, AccelTerms) {
 /// Time for the kernel to take the turns waiting and send them.
 fn pass(host: &mut Host) {
     host.run_until(now_ns() + 50_000_000, |_| false);
+}
+
+/// Spec `control-plane`, "What cells use": the row of a cell says its model
+/// sessions and the tokens of their contexts, another cell's has none.
+fn a_row_says_the_sessions_of_a_cell() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let idle = spawn(&mut host, "idle", &[]);
+    let id = waiting_cell(&mut host, terms);
+    host.run(|h| h.output(id) == Some(b"ready\n"));
+    let of = |host: &mut Host, id| {
+        let open = super::usage::row(host, id).open.expect("it runs");
+        (open.sessions, open.tokens)
+    };
+    let (sessions, tokens) = of(&mut host, id);
+    assert_eq!(sessions, 1);
+    assert!(tokens.is_some_and(|t| t > 0), "{tokens:?}");
+    assert_eq!(of(&mut host, idle), (0, Some(0)));
+    for id in [id, idle] {
+        assert!(host.kill(id));
+    }
 }
 
 /// A cell ends with a turn in flight at the broker, and a cell of another

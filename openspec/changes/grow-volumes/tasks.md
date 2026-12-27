@@ -2,12 +2,12 @@
 
 ## 1. The store (library)
 
-- [ ] 1.0 The table written once more, with the same bytes, before the first job
+- [x] 1.0 The table written once more, with the same bytes, before the first job
   after a boot or after a failed write of it (D3). Verify: a flush of the table
   fails and the disk goes on showing it; a volume it names is attached, written
   and `fsync`ed; the power is cut and what the disk never wrote is gone; the
   volume attaches with what it acknowledged.
-- [ ] 1.1 The room in the table's entry, the layout by the room and the limits
+- [x] 1.1 The room in the table's entry, the layout by the room and the limits
   by the shape; `create` gives room equal to the shape (D1, D5). Before #834.
   Verify: a volume made with room attaches and reads only the log of its
   shape; no two volumes overlap by their rooms; the fuzzer covers a shape over

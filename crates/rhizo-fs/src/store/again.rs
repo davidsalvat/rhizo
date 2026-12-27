@@ -107,13 +107,13 @@ impl Again {
 
     /// The place on disk of the record's next block.
     fn record(&self) -> u64 {
-        self.entry.start + self.entry.shape.log_at(self.generation % 2) + self.at
+        self.entry.start + self.entry.room.log_at(self.generation % 2) + self.at
     }
 
     /// The place on disk of the next blocks of data, and how many.
     fn data(&self) -> (u64, usize) {
         let (first, count) = run(&self.sums);
-        let at = self.entry.start + self.entry.shape.data_at() + u64::from(first);
+        let at = self.entry.start + self.entry.room.data_at() + u64::from(first);
         (at, count)
     }
 

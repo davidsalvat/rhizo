@@ -58,7 +58,9 @@ pub const FD_MAX: usize = 1024;
 /// Sockets a cell may hold until the kernel sets its quota
 /// (`rhizo_cell::quota::SOCKETS_DEFAULT`, finding S21).
 pub const SOCKETS_DEFAULT: usize = 256;
-/// Most file data a cell may hold, and the largest file size (bytes).
+/// Most file data a cell may hold, and the largest file size (bytes). One
+/// call frees it whole: raising this makes the longest call longer (design D5
+/// of `bound-long-calls`).
 pub const DATA_MAX: u64 = 256 << 20;
 /// Most files and directories a cell may have (the root included): bounds
 /// the kernel memory its names take, and so how deep a path can nest.
@@ -240,7 +242,7 @@ pub struct PageName {
 /// A regular file held as it was when taken ([`Fs::held_file`]): a write to
 /// the file, or its end, changes nothing here.
 #[derive(Debug, Clone)]
-pub struct HeldFile(Arc<Inode>);
+pub struct HeldFile(Arc<Inode>, Ino);
 
 impl HeldFile {
     fn file(&self) -> &File {
@@ -823,15 +825,25 @@ impl Tables {
     /// with its parent's. The volumes of its live views it owns count too
     /// (design D11), and views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let own = self.used * BLOCK as u64
-            + (self.used + self.holes) * SLOT_COST
-            + self.names
-            + self.interests * INTEREST_COST
-            + self.place_bytes;
+        let own = self.charged_apart();
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(Tables::charged),
         }
+    }
+
+    /// [`charged`](Self::charged) without its volumes', which takes no lock.
+    pub fn charged_apart(&self) -> u64 {
+        self.used * BLOCK as u64
+            + (self.used + self.holes) * SLOT_COST
+            + self.names
+            + self.interests * INTEREST_COST
+            + self.place_bytes
+    }
+
+    /// Descriptors open.
+    pub fn descriptor_count(&self) -> usize {
+        self.fds.iter().flatten().count()
     }
 
     /// Bytes of file data these tables dropped so far whose memory nobody
@@ -1106,7 +1118,9 @@ impl Tables {
             return Err(Error::TextBusy);
         }
         if flags.truncate && flags.write {
-            self.may_replace(ino)?;
+            if matches!(self.inode(ino).node, Node::File(_)) {
+                self.may_replace(ino)?;
+            }
             let Inode { links, node } = self.inode(ino);
             match node {
                 Node::File(_) => {
@@ -1177,6 +1191,11 @@ impl Tables {
             }
         }
         Ok(())
+    }
+
+    /// Whether a descriptor is marked close-on-exec.
+    pub fn has_cloexec(&self) -> bool {
+        self.fds.iter().flatten().any(|&(_, cloexec)| cloexec)
     }
 
     /// Descriptor `fd`, of description `d` and in no `epoll` list, is no more.
@@ -1659,12 +1678,21 @@ impl Tables {
 
     /// The regular file `path` names, and its size.
     pub fn file_at(&self, path: &[u8]) -> Result<(Ino, u64)> {
-        if let Route::View { .. } = self.route(None, path)? {
-            return Err(Error::NoDevice); // nor started
+        let ino = self.program(None, path)?;
+        Ok((ino, self.hold(ino)?.size()))
+    }
+
+    /// What `path` names from `dir`, if a program can start from there.
+    fn program(&self, dir: Option<Fd>, path: &[u8]) -> Result<Ino> {
+        match self.route(dir, path)? {
+            Route::View { .. } => Err(Error::NoDevice),
+            _ => self.lookup(dir, path),
         }
-        let ino = self.lookup(None, path)?;
+    }
+
+    fn hold(&self, ino: Ino) -> Result<HeldFile> {
         match &self.inode(ino).node {
-            Node::File(f) => Ok((ino, f.size)),
+            Node::File(_) => Ok(HeldFile(self.record(ino).clone(), ino)),
             Node::Dir { .. } => Err(Error::IsDir),
             Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
                 Err(Error::NoDevice)
@@ -1672,11 +1700,18 @@ impl Tables {
         }
     }
 
-    /// The regular file `path` names, held as it is now (to start a program
-    /// from it).
-    pub fn held_file(&self, path: &[u8]) -> Result<HeldFile> {
-        let (ino, _) = self.file_at(path)?;
-        Ok(HeldFile(self.record(ino).clone()))
+    /// The regular file `path` names, from directory `dir`, held as it is
+    /// now (to start a program from it).
+    pub fn held_file(&self, dir: Option<Fd>, path: &[u8]) -> Result<HeldFile> {
+        self.hold(self.program(dir, path)?)
+    }
+
+    /// The regular file open as `fd`, as [`held_file`](Self::held_file).
+    pub fn held_fd(&self, fd: Fd) -> Result<HeldFile> {
+        match self.desc(fd)?.target {
+            Target::Inode(ino) => self.hold(ino),
+            _ => Err(Error::NoDevice),
+        }
     }
 
     /// Page `index` (of [`BLOCK`] bytes) of regular file `ino`, as it is
