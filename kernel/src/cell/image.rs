@@ -172,13 +172,14 @@ pub(crate) fn cell_may_hold(bytes: u64, holds: u64) -> bool {
 
 /// A space of its own holding the segments of the executable `data`, parsed
 /// as `image` (design D2 of `add-image-cache`): a copy of the space kept
-/// for it, loaded first if it is not kept yet.
+/// for it, loaded first if it is not kept yet. `used` counts what is its own.
 pub(super) fn image_space(
     data: &'static [u8],
     image: &Image,
+    used: &Meter,
 ) -> Result<PageTable<Format>, ElfError> {
     let key = (data.as_ptr() as u64, data.len() as u64);
-    if let Some(pt) = IMAGES.with(|images| copy_image(images, key, image)) {
+    if let Some(pt) = IMAGES.with(|images| copy_image(images, key, image, used)) {
         return Ok(pt);
     }
     // Loaded outside the lock: loading may drop the images kept.
@@ -197,7 +198,7 @@ pub(super) fn image_space(
                 );
             }
             NEXT_LOOK.store(0, Ordering::Relaxed);
-            copy_image(images, key, image)
+            copy_image(images, key, image, used)
         })
         .ok_or(ElfError::OutOfMemory)
 }
@@ -210,9 +211,14 @@ fn copy_image(
     images: &mut Images<KEPT_IMAGES>,
     key: images::Key,
     image: &Image,
+    used: &Meter,
 ) -> Option<PageTable<Format>> {
     let kept = PageTable::<Format>::from_root(images.get(key)?);
-    if let Ok(copy) = kept.clone_lower_half(&mut DirectMap, &mut ImageFrames, image.span()) {
+    let mut frames = Metered::<_> {
+        frames: ImageFrames,
+        meter: used,
+    };
+    if let Ok(copy) = kept.clone_lower_half(&mut DirectMap, &mut frames, image.span()) {
         return Some(copy);
     }
     images.remove(key);

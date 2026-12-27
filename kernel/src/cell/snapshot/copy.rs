@@ -6,7 +6,8 @@ impl Host {
     /// Puts `live`, which never runs again, among the templates. What a
     /// child's memory limit leaves stays set aside, for its parent gets the
     /// limit back once the template goes; a root's pages are the host's and
-    /// its limit nobody's (design D3 of `count-inherited-memory`).
+    /// its limit nobody's (design D3 of `count-inherited-memory`), unless a
+    /// fork of it still counts them: it stays a member of its family.
     pub(super) fn keep_template(&mut self, live: Live) {
         let Live {
             cell,
@@ -15,7 +16,19 @@ impl Host {
             frames,
             ..
         } = live;
-        if frames.limit() < Quota::NONE.frames() && !self.is_root(cell.id) {
+        let keeps = match self.is_root(cell.id) {
+            true => {
+                let pt = PageTable::<Format>::from_root(cell.root);
+                frames.is_family()
+                    && !sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames))
+            }
+            false => frames.is_family() || frames.limit() < Quota::NONE.frames(),
+        };
+        if keeps {
+            if self.is_root(cell.id) {
+                let none = Quota::NONE.frames();
+                memory::RESERVE.add(frames.move_limit(none) + frames.move_budget(0, 0));
+            }
             self.held_aside.push((cell.id, frames));
         }
         self.templates.push((cell, fs, demand.wx));
@@ -36,7 +49,7 @@ impl Host {
             wake,
             limited,
             aside,
-        } = self.copies(id, n, true)?;
+        } = self.copies(id, n, None)?;
         if !self.enter_copies(id, &mut children) {
             // All or nothing: the children made so far never ran.
             self.put_aside(0);
@@ -47,6 +60,9 @@ impl Host {
         }
         if limited && !self.copies_entered(id, &mut children) {
             return None;
+        }
+        if !limited && self.admitted != 0 {
+            self.put_aside(0); // copies of a member without a limit
         }
         if any_handles() {
             self.copy_handles(id, &ends, &mut children);
@@ -66,15 +82,24 @@ impl Host {
     /// `n` copies of live cell `id`, sharing its memory copy-on-write, in
     /// no tree and not yet run ([`Copies`]); the cell goes back to the
     /// scheduler. All or none: `None` if the frames run short
-    /// or, for `siblings` (copies placed beside it), the kernel cannot
-    /// take them.
+    /// or, for siblings (copies placed beside it), the kernel cannot
+    /// take them. Its own copy, with a limit of `own` bytes, is refused if
+    /// it starts with more counted (design D4 of `count-inherited-memory`).
+    /// What copies of a cell with a memory limit inherit is set aside with
+    /// their limits, at the next [`put_aside`](Self::put_aside).
     #[inline(always)]
-    pub(in crate::cell) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
+    pub(in crate::cell) fn copies(
+        &mut self,
+        id: u32,
+        n: usize,
+        own: Option<u64>,
+    ) -> Option<Copies> {
+        let siblings = own.is_none();
         let (mut parent, wake) = self.take_cell(id)?;
         let memory = parent.cell.quota.memory;
         let limited = memory != u64::MAX;
-        if limited {
-            if siblings && !self.admits_copies(id, n) {
+        if limited || parent.frames.is_family() {
+            if siblings && !self.admits_copies(id, n, over(&parent.frames, memory)) {
                 self.requeue(parent, wake);
                 return None;
             }
@@ -108,12 +133,20 @@ impl Host {
             if aside.is_none() || !may_copy(&parent.cell) {
                 break;
             }
+            let meter = match limited || parent.frames.is_family() {
+                true => match self.fork_meter(&mut parent, own) {
+                    None => break,
+                    meter => meter,
+                },
+                false => None,
+            };
             let Some(mut child) = self.child_of(
                 parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 (parent.output.is_some(), parent.echo),
                 (siblings && !limited, limited),
+                meter,
             ) else {
                 break;
             };
@@ -169,7 +202,8 @@ impl Host {
     /// `add-cell-hierarchy`): its generation is one more, and its wipe
     /// ranges read as zero, the only work done for cells that have some;
     /// without `wipe`, once the caller has its limit in the tree
-    /// ([`wipe_copy`]).
+    /// ([`wipe_copy`]). `meter` counts what it inherits, but its root, if
+    /// `cell` is of a family of forks.
     pub(in crate::cell) fn child_of(
         &mut self,
         mut cell: Cell,
@@ -177,6 +211,7 @@ impl Host {
         wx: WxRanges,
         (capture, echo): (bool, bool),
         (wipe, limited): (bool, bool),
+        meter: Option<Meter>,
     ) -> Option<Box<Live>> {
         let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
@@ -201,6 +236,10 @@ impl Host {
             signals::copied(&mut live);
         }
         live.shares = true;
+        if let Some(meter) = meter {
+            meter.set_used(meter.used() + 1);
+            live.frames = meter;
+        }
         // One check for a cell without ranges, as most: `live` has none yet.
         if !wx.is_empty() {
             live.demand.wx = wx;
@@ -278,6 +317,14 @@ impl Host {
         if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
             return None;
         }
+        let family = (self.held_aside.iter())
+            .find(|h| h.0 == id && h.1.is_family())
+            .map(|h| &h.1);
+        if let Some(meter) = family
+            && !own_tables(cell.root, meter)
+        {
+            return None;
+        }
         let (files, sockets) = export_sockets(fs, id);
         let mut snapshot = sharing(true, || {
             Snapshot::capture::<Format>(
@@ -295,6 +342,10 @@ impl Host {
                 false,
             )
         });
+        if let Some(meter) = family {
+            let counts = meter.refer(snapshot.counts(is_kept));
+            counts.into_iter().for_each(|m| snapshot.count_by(m));
+        }
         let profile = cell.cpu;
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, profile);
@@ -381,7 +432,8 @@ impl Host {
         }
         // One check for most copies. It names all that a copy may hold and
         // memory is asked for: a memory limit, handles and sockets.
-        match cell.quota.memory == u64::MAX && !any_handles() && !fs.has_sockets() {
+        let plain = cell.quota.memory == u64::MAX && self.aside_family(id).is_none();
+        match plain && !any_handles() && !fs.has_sockets() {
             true => self.copy_template(id, index, false, (capture, echo)),
             false => self.copy_held(id, index, (capture, echo)),
         }
@@ -392,8 +444,10 @@ impl Host {
     /// (design D3 of `bound-file-copies`).
     #[inline(never)]
     pub(super) fn copy_held(&mut self, id: u32, index: usize, out: (bool, bool)) -> Option<u32> {
-        let limited = self.templates[index].0.quota.memory != u64::MAX;
-        if limited && !self.admits_copies(id, 1) {
+        let memory = self.templates[index].0.quota.memory;
+        let limited = memory != u64::MAX;
+        let over = self.aside_family(id).map_or(0, |m| over(m, memory));
+        if (limited || over != 0) && !self.admits_copies(id, 1, over) {
             return None;
         }
         let handles = any_handles() && self.holds_handles(id);
@@ -427,7 +481,11 @@ impl Host {
         if limited {
             cell.quota.memory = u64::MAX; // until it is in the tree
         }
-        let mut child = self.child_of(cell, fs, wx, out, (!limited, limited))?;
+        let meter = match held {
+            true => self.fork_aside(id),
+            false => None,
+        };
+        let mut child = self.child_of(cell, fs, wx, out, (!limited, limited), meter)?;
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
@@ -447,6 +505,62 @@ impl Host {
         self.admit(|s| file(s, None, child));
         Some(child_id)
     }
+}
+
+impl Host {
+    /// The meter of template `id`, if it stays a member of a family.
+    pub(in crate::cell) fn aside_family(&self, id: u32) -> Option<&Meter> {
+        let of = self.held_aside.iter().find(|h| h.0 == id);
+        of.map(|h| &h.1).filter(|m| m.is_family())
+    }
+
+    /// The meter of a copy of template `id`, if that is of a family.
+    pub(in crate::cell) fn fork_aside(&mut self, id: u32) -> Option<Meter> {
+        let (meter, more) = self.aside_family(id)?.fork()?;
+        self.admitted -= more;
+        Some(meter)
+    }
+
+    /// The meter of a copy of `live`, whose first copy makes it the first of
+    /// a family (design D2 of `count-inherited-memory`). `None` if the
+    /// copy's limit of `own` bytes is less than it starts with.
+    #[cold]
+    #[inline(never)]
+    fn fork_meter(&mut self, live: &mut Live, own: Option<u64>) -> Option<Meter> {
+        if !live.frames.is_family() {
+            let pt = PageTable::<Format>::from_root(live.cell.root);
+            sharing(live.shares, || {
+                live.frames.start_family(&pt, &DirectMap, &mut KernelFrames)
+            });
+        }
+        if own.is_some_and(|limit| live.frames.used() * FRAME_SIZE > limit) {
+            return None;
+        }
+        // In what is set aside by now for its limit, or in its source's.
+        let (meter, more) = live.frames.fork()?;
+        self.admitted -= more;
+        Some(meter)
+    }
+}
+
+/// The frames that a copy of the cell of `meter` with a limit of `limit`
+/// bytes needs besides that: what it starts with past its limit, or all of
+/// it without one.
+fn over(meter: &Meter, limit: u64) -> u64 {
+    match (meter.is_family(), limit) {
+        (false, _) => 0,
+        (true, u64::MAX) => meter.used(),
+        (true, limit) => meter.used().saturating_sub(limit / FRAME_SIZE),
+    }
+}
+
+/// Makes the tables at `root` their cell's own, as a capture needs them, by
+/// its `meter`, of a family of forks. Its limit does not refuse them: they go
+/// back at once.
+pub(super) fn own_tables(root: u64, meter: &Meter) -> bool {
+    let pt = PageTable::<Format>::from_root(root);
+    let own = || pt.unshare_tables(&mut DirectMap, &mut cell_frames(meter));
+    sharing(true, || meter.restoring(own)).is_ok()
 }
 
 /// Copies of a live cell, made by [`Host::copies`].

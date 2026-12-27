@@ -111,7 +111,7 @@ fn snapshot_of(
         0,
         &mut mem,
         &mut frames,
-        |_, _| unreachable!("nothing shared"),
+        |_, _, _| unreachable!("nothing shared"),
         false,
     );
     (snapshot, mem)
@@ -377,7 +377,7 @@ fn signals_restored_take_the_room_said() {
         0,
         &mut mem,
         &mut frames,
-        |_, _| unreachable!("nothing shared"),
+        |_, _, _| unreachable!("nothing shared"),
         false,
     );
     let start = HELD.get().0;

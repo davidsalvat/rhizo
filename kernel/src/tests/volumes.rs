@@ -1124,7 +1124,7 @@ fn bind(name: &[u8], write: bool) -> VolumeBind {
 }
 
 /// What a load refused gives back, and why.
-type Refusal = (Snapshot, VolumeError);
+type Refusal = alloc::boxed::Box<(Snapshot, VolumeError)>;
 
 /// Resumes `file` with `volumes`, attached first: the cell and which of them
 /// are newer than it, or why one is refused.
@@ -1149,7 +1149,7 @@ fn load(
         Err(file) => {
             let (label, why) = binds.volume_refused.expect("a volume refused");
             assert_eq!(label, volumes[0].label);
-            Err((file, why))
+            Err((file, why).into())
         }
     }
 }

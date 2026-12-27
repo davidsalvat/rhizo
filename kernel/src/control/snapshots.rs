@@ -253,6 +253,7 @@ impl Server {
                 ),
             )),
             Err(cell::Refused::NoTemplate) => refuse(Error::NoCell),
+            Err(cell::Refused::NoMemory) => refuse(Error::NoMemory),
         }
     }
 

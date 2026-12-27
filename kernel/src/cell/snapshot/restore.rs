@@ -293,6 +293,10 @@ impl Host {
         if limit != u64::MAX || back && !self.held_aside.is_empty() {
             self.limit_resumed(&mut live, limit, if back { origin } else { id });
         }
+        if let Some(meter) = lazy.snapshot().meter() {
+            live.frames.join(meter);
+            live.shares = true;
+        }
         if mode == Resume::Eager {
             // Short of frames, what is left stays pending, restored lazily.
             // Its limit refuses none of them: it held them before.
@@ -374,6 +378,9 @@ impl Host {
                 &mut cell_frames(&live.frames),
             )
         });
+        if live.frames.is_family() {
+            live.frames.end(); // what it counted below tables others share
+        }
     }
 
     /// Puts back a cell taken out of the scheduler: asleep until `wake`, or

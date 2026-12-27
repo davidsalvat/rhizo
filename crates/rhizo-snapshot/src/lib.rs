@@ -108,7 +108,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rhizo_cell::elf::Machine;
-use rhizo_cell::quota::Quota;
+use rhizo_cell::quota::{self, Meter, Quota};
 use rhizo_cell::signals::{Notice, Signals};
 use rhizo_cell::space::{Frames, WxRanges};
 use rhizo_cell::threads::{Thread, Threads, Wait};
@@ -342,8 +342,9 @@ fn restore_in_small_pages<F: EntryFormat>(
     result
 }
 
-/// Drops one reference to a frame a snapshot refers to.
-pub type Release = fn(u64, PageSize);
+/// Drops one reference to a frame a snapshot refers to, which the meter
+/// counts if the snapshot has one ([`Snapshot::count_by`]).
+pub type Release = fn(u64, PageSize, Option<&Meter>);
 
 /// A validated snapshot, in its encoded form.
 #[derive(Debug)]
@@ -352,6 +353,9 @@ pub struct Snapshot {
     /// Records that refer to a frame.
     frames: usize,
     release: Release,
+    /// Counts the frames it refers to, if its cell was of a family of forks
+    /// (design D6 of `count-inherited-memory`); not encoded.
+    meter: Option<Box<Meter>>,
     /// Where the page records start (after the threads and ranges), read
     /// once: every page lookup needs it.
     records: usize,
@@ -409,7 +413,7 @@ impl Drop for Snapshot {
                     1 => PageSize::Large,
                     _ => PageSize::Small,
                 };
-                (self.release)(u64_at(r, 8), size);
+                (self.release)(u64_at(r, 8), size, self.meter.as_deref());
             }
         }
     }
@@ -791,6 +795,7 @@ impl Snapshot {
             bytes: b,
             frames: refers.iter().filter(|&&r| r).count(),
             release,
+            meter: None,
             records: data_start - pages * RECORD,
             origin: cell.id,
             domain: cell.domain,
@@ -802,6 +807,27 @@ impl Snapshot {
             tracked: cell.tracked,
             program: files.named_program(),
         }
+    }
+
+    /// What the frames it refers to count in a family of forks, but for
+    /// those `is_kept` says count for nobody.
+    pub fn counts(&self, is_kept: impl Fn(u64) -> bool) -> u64 {
+        (0..self.page_count())
+            .map(|i| self.page(i))
+            .filter(|p| matches!(p.data, Data::Frame(phys) if !is_kept(phys)))
+            .map(|p| quota::count(p.size))
+            .sum()
+    }
+
+    /// Counts the frames it refers to by `meter`, which counts them already
+    /// ([`Meter::refer`]), until it gives them back.
+    pub fn count_by(&mut self, meter: Meter) {
+        self.meter = Some(Box::new(meter));
+    }
+
+    /// The meter that counts the frames it refers to, if one does.
+    pub fn meter(&self) -> Option<&Meter> {
+        self.meter.as_deref()
     }
 
     /// The snapshot as bytes that stand alone, to leave the kernel: the
@@ -1025,7 +1051,7 @@ impl Snapshot {
                     1 => PageSize::Large,
                     _ => PageSize::Small,
                 };
-                (self.release)(u64_at(was, 8), size);
+                (self.release)(u64_at(was, 8), size, self.meter.as_deref());
             }
             kept += usize::from(is[REFERS]);
         }
@@ -1105,7 +1131,7 @@ impl Snapshot {
     /// everything it holds. A delta file is refused (`NoBase`): it loads
     /// only against its base ([`from_bytes_on`](Self::from_bytes_on)).
     pub fn from_bytes(bytes: Vec<u8>, machine: Machine, crc: Crc32c) -> Result<Self, FormatError> {
-        Self::from_bytes_on(bytes, machine, crc, |_| None::<&Snapshot>, |_, _| {})
+        Self::from_bytes_on(bytes, machine, crc, |_| None::<&Snapshot>, |_, _, _| {})
     }
 
     /// [`from_bytes`](Self::from_bytes) for a file that may be a delta
@@ -1156,6 +1182,7 @@ impl Snapshot {
         let mut snapshot = Self {
             bytes,
             frames: 0,
+            meter: None,
             release,
             records: 0,
             origin: 0,
@@ -2015,11 +2042,13 @@ impl Snapshot {
                 page.size,
                 flags,
             ) {
-                // Not adopted after all: one more reference and its free
-                // give back the count, the snapshot keeping its own.
-                frames.share(phys, page.size);
-                frames.free(phys, page.size);
+                frames.unadopt(phys, page.size);
                 return Err(e);
+            }
+            if let Some(meter) = &self.meter
+                && !frames.is_kept(phys)
+            {
+                meter.hand_over(quota::count(page.size), 0);
             }
             let at = self.records + index * RECORD + REFERS;
             self.bytes[at] = GIVEN;
@@ -2161,13 +2190,12 @@ impl Snapshot {
             )
             .is_err()
         {
-            // Not adopted after all: one more reference to each frame and
-            // its free give back the count, the snapshot keeping its own.
-            for k in 0..ENTRIES as u64 {
-                frames.share(phys + k * FRAME_SIZE, PageSize::Small);
-                frames.free(phys + k * FRAME_SIZE, PageSize::Small);
-            }
+            frames.unadopt(phys, PageSize::Large);
             return false;
+        }
+        if let Some(meter) = &self.meter {
+            // Its table's frame is the cell's now, set aside in the pot.
+            meter.hand_over(ENTRIES as u64, 1);
         }
         for i in run {
             self.bytes[self.records + i * RECORD + REFERS] = GIVEN;
@@ -2566,6 +2594,8 @@ mod base_tests;
 mod cpu_tests;
 #[cfg(test)]
 mod diff_tests;
+#[cfg(test)]
+mod family_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]

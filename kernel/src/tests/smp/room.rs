@@ -133,7 +133,8 @@ pub(super) fn take_and_give_back(rounds: u64) -> u64 {
     let mut frames = cell_frames(&cell);
     let root = frames.alloc().expect("its first frame");
     let shared = frames.alloc().expect("its second");
-    let copy = cell.fork(8).expect("of a family");
+    let (copy, more) = cell.fork().expect("of a family");
+    memory::RESERVE.add(more + copy.move_limit(8));
     frames.share(shared, PageSize::Small);
     wait_for_step(1);
     let mut left = rounds;

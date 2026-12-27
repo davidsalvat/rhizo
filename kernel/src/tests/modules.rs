@@ -102,7 +102,8 @@ fn greedy(host: &mut Host) -> u32 {
 
 /// Spec `cell-hierarchy`, "Reserved roots": the limits of the reserved
 /// roots, less what their cells use, are set aside whole after each way a
-/// module budget comes, changes and goes.
+/// module budget comes, changes and goes, and what copies of them count
+/// twice besides (change `count-inherited-memory`).
 fn module_budgets_are_set_aside() {
     let mut host = Host::new();
     let host = &mut host;
@@ -112,7 +113,8 @@ fn module_budgets_are_set_aside() {
     let whole = |host: &mut Host, mib: u64, cells: &[u32], more: u64, when: &str| {
         let used = |&c: &u32| host.charged_frames(c).expect("live");
         let used: u64 = cells.iter().map(used).sum::<u64>() + more;
-        let set = memory::RESERVE.promised();
+        let twice = hierarchy::counted_twice(host, cells.iter().copied());
+        let set = memory::RESERVE.promised() - twice;
         assert_eq!(set + used, mib * MIB / FRAME_SIZE, "{when}");
     };
     let (agent, echo) = agent_with_a_budget(host);
@@ -185,8 +187,11 @@ fn module_budgets_are_set_aside() {
     );
     let copy = host.fork(agent, 1).expect("a copy")[0];
     whole(host, 48, &[agent, copy], 0, "copied");
-    let used = host.charged_frames(copy).expect("live");
+    let was = host.charged_frames(copy).expect("live");
     let snapshot = host.suspend(copy).expect("suspended");
+    // A copy counts what it shares until its page tables are gone.
+    let used = host.charged_frames(copy).expect("suspended");
+    assert!((was - 8..was).contains(&used), "{used} of {was}");
     whole(host, 48, &[agent], used, "suspended");
     host.set_modules(copy, budget(12)).expect("another budget");
     whole(host, 48, &[agent], used, "changed while suspended");

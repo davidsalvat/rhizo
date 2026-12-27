@@ -527,9 +527,13 @@ pub(super) fn sharing<R>(shares: bool, f: impl FnOnce() -> R) -> R {
 /// Drops a snapshot's reference to a frame it shares (design D1 of
 /// `add-shared-snapshots`). Only a count goes down, so no lock of shared
 /// tables is needed: a cell that sees the frame no longer shared owns it.
+/// `meter` counts it, if the snapshot is of a cell of a family of forks.
 #[inline(never)]
-pub(super) fn release_frame(phys: u64, size: PageSize) {
-    KernelFrames.free(phys, size);
+pub(super) fn release_frame(phys: u64, size: PageSize, meter: Option<&Meter>) {
+    match meter {
+        None => KernelFrames.free(phys, size),
+        Some(meter) => cell_frames(meter).free(phys, size),
+    }
 }
 
 /// A 2 MiB page split after its other holder went (a snapshot's reference

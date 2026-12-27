@@ -45,6 +45,13 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_set_aside_counts_at_once),
     ktest_case!(groups_stop_at_the_low_mark),
     ktest_case!(what_the_host_writes_into_files_counts),
+    ktest_case!(memory_a_copy_still_holds_is_not_set_aside),
+    ktest_case!(a_cell_that_forks_itself_stays_within_its_limit),
+    ktest_case!(ended_forks_give_the_guarantee_back),
+    ktest_case!(a_limit_removed_and_set_again_adds_nothing),
+    ktest_case!(a_child_too_small_is_refused),
+    ktest_case!(a_fork_at_its_limit_splits_without_a_free_block),
+    ktest_case!(a_family_writes_its_pages_beside_a_hog),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1358,4 +1365,210 @@ fn waits_for_a_report() {
         assert!(room, "kernel memory once they are back ({of})");
         assert_eq!(frame.is_some(), page, "a page once they are back ({of})");
     }
+}
+
+/// What is set aside for cells is free, whatever they did so far.
+fn aside_is_free() {
+    let (aside, free) = (memory::RESERVE.promised(), memory::free_bytes());
+    assert!(aside * FRAME_SIZE <= free, "{aside} frames of {free} bytes");
+}
+
+/// Runs `host` until cell `id` printed `line` last.
+fn until_said(host: &mut Host, id: u32, line: &[u8]) {
+    host.run(|h| {
+        aside_is_free();
+        h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(line))
+    });
+    assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+}
+
+/// A reserved root of 32 MiB that waits, takes all of them as it is told to.
+fn takes_32_mib(host: &mut Host, promised: u32) {
+    assert!(host.write_file(promised, b"/go", b""));
+    until_said(host, promised, b"exhausted\n");
+    let takes = host.charged_frames(promised).expect("live") * FRAME_SIZE;
+    assert!(takes >= (32 << 20) - SLACK, "{takes} bytes");
+}
+
+/// Spec `isolation`, "A page a copy still holds": beside a cell that took all
+/// it could, a root unmaps what its fork still holds; both then take all they
+/// may, and another root still takes all of its limit.
+fn memory_a_copy_still_holds_is_not_set_aside() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let root = limited(&mut host, &[b"inherits", b"24", b"1"], 32);
+    until_said(&mut host, root, b"filled\n");
+    let copy = host.fork(root, 1).expect("a copy")[0];
+    refused_hog(&mut host, &[b"hold"]);
+    let broken = memory::BROKEN.load(Ordering::Relaxed);
+    assert!(host.write_file(root, b"/0", b""));
+    until_said(&mut host, root, b"dropped\n");
+    for id in [root, copy] {
+        assert!(host.write_file(id, b"/end", b""));
+        until_said(&mut host, id, b"exhausted\n");
+    }
+    takes_32_mib(&mut host, promised);
+    assert_eq!(memory::BROKEN.load(Ordering::Relaxed), broken);
+}
+
+/// An `asker inherits` with a limit of `mib` MiB and room for descendants.
+fn inheriting(host: &mut Host, args: [&[u8]; 3], mib: u64) -> u32 {
+    let id = spawn(host, "asker", &[b"inherits", args[0], args[1], args[2]]);
+    let quota = Quota {
+        memory: mib << 20,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, quota, 8));
+    host.grant_kernel(id, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    id
+}
+
+/// Spec `isolation`, "A cell that forks itself": its children take all they
+/// may beside what they inherit, and the subtree holds no more than its
+/// root's limit; a root of another domain still takes all of its own. The
+/// scenario's sizes less a sixth, for what the VM has left by now.
+fn a_cell_that_forks_itself_stays_within_its_limit() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let root = inheriting(&mut host, [b"32", b"40", b"4"], 80);
+    let free = memory::free_bytes();
+    assert!(host.write_file(root, b"/go", b""));
+    host.run(|h| {
+        aside_is_free();
+        let cells = h.tree().subtree(root).expect("live");
+        let done = |&c: &u32| h.output(c).is_some_and(|o| o.ends_with(b"done\n"));
+        cells.iter().all(done)
+    });
+    assert!(host.tree().children(root).count() > 0, "one at least");
+    let held = free.saturating_sub(memory::free_bytes());
+    assert!(held <= (80 << 20) + SLACK, "{held} bytes");
+    refused_hog(&mut host, &[b"hold"]);
+    takes_32_mib(&mut host, promised);
+}
+
+/// Spec `isolation`, "Forks that ended": ten forks of a root that unmaps
+/// what they hold, and then a cell without a limit that takes all it can,
+/// leave the root all of its limit.
+fn ended_forks_give_the_guarantee_back() {
+    let mut host = Host::new();
+    let root = limited(&mut host, &[b"inherits", b"24", b"10"], 32);
+    for round in b'0'..=b'9' {
+        until_said(&mut host, root, b"filled\n");
+        let copy = host.fork(root, 1).expect("a copy")[0];
+        assert!(host.write_file(root, &[b'/', round], b""));
+        let dropped = usize::from(round - b'0') + 1;
+        host.run(|h| {
+            let said = h.output(root).expect("live");
+            said.windows(8).filter(|w| *w == b"dropped\n").count() == dropped
+        });
+        assert!(host.kill(copy));
+    }
+    refused_hog(&mut host, &[b"hold"]);
+    assert!(host.write_file(root, b"/end", b""));
+    until_said(&mut host, root, b"exhausted\n");
+    let takes = host.charged_frames(root).expect("live") * FRAME_SIZE;
+    assert!(takes >= (32 << 20) - 2 * SLACK, "{takes} bytes");
+}
+
+/// Spec `isolation`, "A limit removed and set again": ten times for a forked
+/// root, which adds nothing to what is set aside, then or as both end.
+fn a_limit_removed_and_set_again_adds_nothing() {
+    let mut host = Host::new();
+    let round = |host: &mut Host| {
+        let root = limited(host, &[b"inherits", b"8", b"1"], 32);
+        until_said(host, root, b"filled\n");
+        let copy = host.fork(root, 1).expect("a copy")[0];
+        let aside = memory::RESERVE.frames();
+        let quota = Quota {
+            memory: 32 << 20,
+            ..Quota::NONE
+        };
+        for _ in 0..10 {
+            assert!(host.set_quota(root, Quota::NONE));
+            assert!(host.set_quota(root, quota));
+            assert_eq!(memory::RESERVE.frames(), aside);
+        }
+        assert!(host.kill(root) && host.kill(copy));
+        (memory::RESERVE.frames(), memory::free_for_cells())
+    };
+    // What the kernel makes on first use stays.
+    round(&mut host);
+    let before = (memory::RESERVE.frames(), memory::free_for_cells());
+    assert_eq!(round(&mut host), before);
+}
+
+/// Spec `isolation`, "A child too small": a cell that counts 24 MiB is
+/// refused a copy of itself with a limit of 4 MiB, which makes nothing.
+fn a_child_too_small_is_refused() {
+    let mut host = Host::new();
+    let root = inheriting(&mut host, [b"24", b"4", b"1"], 64);
+    assert!(host.write_file(root, b"/go", b""));
+    until_said(&mut host, root, b"done\n");
+    assert_eq!(host.output(root), Some(&b"fork 12\ndone\n"[..]));
+    assert_eq!(host.tree().children(root).count(), 0);
+    let left = memory::RESERVE.frames() * FRAME_SIZE;
+    assert!(
+        ((39 << 20)..=(40 << 20)).contains(&left),
+        "{left} bytes set aside: its own limit less what it holds"
+    );
+}
+
+/// Spec `isolation`, "At its limit, no 2 MiB block free": a root whose
+/// 2 MiB pages fill its limit is forked, and it and then its copy write
+/// each of them.
+fn a_fork_at_its_limit_splits_without_a_free_block() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "ballast", &[b"write", b"16", b"hold"]);
+    until_said(&mut host, root, b"filled\n");
+    let held = host.charged_frames(root).expect("live");
+    // With the page table each of them may need.
+    let limit = held + 16 / 2;
+    let quota = Quota {
+        memory: limit * FRAME_SIZE,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(root, quota));
+    let copy = host.fork(root, 1).expect("a copy")[0];
+    let mut taken = Vec::new();
+    while let Some(run) = memory::with_frames(|f| f.alloc_contiguous(512)).flatten() {
+        // All but the first frame of a block stays free.
+        let first = run.next_multiple_of(rhizo_mm::LARGE_PAGE_SIZE);
+        let before = ((first - run) / FRAME_SIZE) as usize;
+        memory::with_frames(|f| {
+            f.free_contiguous(run, before);
+            f.free_contiguous(first + FRAME_SIZE, 511 - before);
+        });
+        taken.push(first);
+    }
+    for id in [root, copy] {
+        assert!(host.wake(id));
+        // It writes one page after another, and ends once it checked them.
+        let mut counts = 0;
+        host.run(|h| {
+            counts = h.charged_frames(id).unwrap_or(counts);
+            h.finished(id).is_some()
+        });
+        assert_eq!(ended(&host, id).0, Ending::Exit(0));
+        assert!(counts.abs_diff(limit) <= 2, "{counts} of {limit}");
+    }
+    memory::with_frames(|f| taken.iter().for_each(|&p| f.free_contiguous(p, 1)));
+}
+
+/// Spec `isolation`, "A forked cell beside a full machine": a root and its
+/// fork each write every page they share, though another cell took all it
+/// could, and a root of another domain still takes all of its limit.
+fn a_family_writes_its_pages_beside_a_hog() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let root = limited(&mut host, &[b"shares", b"24", b"24"], 32);
+    until_said(&mut host, root, b"filled\n");
+    let copy = host.fork(root, 1).expect("a copy")[0];
+    refused_hog(&mut host, &[b"hold"]);
+    for id in [root, copy] {
+        assert!(host.write_file(id, b"/go", b""));
+        until_said(&mut host, id, b"exhausted\n");
+    }
+    takes_32_mib(&mut host, promised);
 }

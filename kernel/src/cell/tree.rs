@@ -131,7 +131,7 @@ impl Host {
             child.frames.move_limit(q.frames()) + child.frames.move_budget(budget / FRAME_SIZE, 0);
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         self.reshare(ready);
         Ok(())
     }
@@ -151,7 +151,7 @@ impl Host {
     pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
         let more = child.frames.move_limit(u64::MAX) + child.frames.move_budget(0, 0);
         let more = more + self.sync_up(parent);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
     }
 
     /// Frames left of cell `id`'s module budget, which its meter sets

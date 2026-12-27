@@ -154,6 +154,15 @@ pub(super) struct Lazy {
     pub(super) left: usize,
 }
 
+/// The frames a page of `size` counts for a cell, `member` of a family of
+/// forks or not.
+fn counts(size: PageSize, member: bool) -> u64 {
+    match member {
+        true => rhizo_cell::quota::count(size),
+        false => size.bytes() / FRAME_SIZE,
+    }
+}
+
 impl Lazy {
     pub(super) fn new(snapshot: Snapshot) -> Self {
         let pages = snapshot.pages();
@@ -284,7 +293,9 @@ impl Lazy {
     /// Frames the pages still pending take as they are restored: theirs,
     /// but for those others share, and their page tables. For a meter to
     /// count: [`unmapped`](Self::unmapped) takes from it what it finds here.
+    /// A cell of a family of forks counts those it shares as well.
     pub(super) fn needs(&mut self) -> u64 {
+        let member = self.snapshot.meter().is_some();
         let mut frames = 0;
         let mut last = [u64::MAX; 3];
         for i in 0..self.pending.len() {
@@ -293,13 +304,14 @@ impl Lazy {
             }
             let page = self.snapshot.page(i);
             let shared = match page.data {
+                Data::Frame(phys) if member => is_kept(phys),
                 Data::Frame(phys) => KernelFrames.is_shared(phys, page.size),
                 Data::Bytes(_) => false,
             };
             self.pending[i] &= !COUNTED;
             if !shared {
                 self.pending[i] |= COUNTED;
-                frames += page.size.bytes() / FRAME_SIZE;
+                frames += counts(page.size, member);
             }
             // A table of each level but the root, which is there; a 2 MiB
             // page needs none of the last.
@@ -334,6 +346,7 @@ impl Lazy {
             return self.discard(addr, len);
         }
         let first = self.snapshot.first_from(addr);
+        let member = self.snapshot.meter().is_some();
         let mut end = first;
         let (mut frames, mut whole) = (0, true);
         while end < self.pending.len() {
@@ -342,7 +355,7 @@ impl Lazy {
                 break;
             }
             if self.pending[end] & COUNTED != 0 {
-                frames += page.size.bytes() / FRAME_SIZE;
+                frames += counts(page.size, member);
             }
             whole &= self.pending[end] != DONE;
             end += 1;

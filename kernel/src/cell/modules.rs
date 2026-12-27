@@ -585,10 +585,11 @@ impl Host {
                 ..Spec::default()
             },
         );
-        let made = self.taking_id(by, |h| h.template_copy(by, template));
+        let made = self.taking_id(by, |h| h.template_copy(by, template, limits.memory));
         let mut child = made.map_err(cap_errno)??;
         if let Err(e) = self.enter_child(&mut child, by, spec, false, true) {
             Self::discard(&child);
+            self.put_aside(0);
             return Err(cap_errno(e).into());
         }
         // Handles move on it both ways: the agent passes its module what

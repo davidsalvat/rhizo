@@ -247,15 +247,15 @@ impl Host {
     /// Whether the kernel can take `n` copies of cell `source`: each copy
     /// of a reserved root is a reserved root holding its limits, admitted
     /// against the kernel's memory, sockets and cell table (design D4).
-    /// Copies of other cells take nothing more of the kernel's. Out of
-    /// line: only cells with a memory limit come here.
+    /// Copies of other cells take nothing more of the kernel's, but for the
+    /// `over` frames each inherits past its limit. Out of
+    /// line: only cells with a memory limit, or that had one, come here.
     #[cold]
     #[inline(never)]
-    pub(in crate::cell) fn admits_copies(&mut self, source: u32, n: usize) -> bool {
-        let Some(node) = self.tree.get().get(source).filter(|n| n.is_root()) else {
-            return true;
-        };
-        let one = node.limits().reservation();
+    pub(in crate::cell) fn admits_copies(&mut self, source: u32, n: usize, over: u64) -> bool {
+        let root = self.tree.get().get(source).filter(|n| n.is_root());
+        let mut one = root.map_or(Limits::ZERO, |n| n.limits().reservation());
+        one.memory += over * FRAME_SIZE;
         if one == Limits::ZERO {
             return true;
         }
