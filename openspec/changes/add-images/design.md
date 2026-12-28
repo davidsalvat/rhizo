@@ -134,9 +134,18 @@ owner too.
 not which links that cell made or moved. So the refusal holds for every link
 that leads out, the owner's own too, and stays when the view is revoked, as
 the links stay. Knowing it per link needs a mark in each, kept through
-renames of the directories above it. A cell with an image that shares `/usr`
-to write, or that shares it to read and is then forked, must use links that
-stay inside.
+renames of the directories above it.
+
+An agent with a Debian image that shares `/usr` to read and is then forked
+meets it: `/usr/bin/awk` leads to `/etc/alternatives/awk`, so from then on
+`awk` does not start in the agent nor in the fork. Neither do `which`, `pager`,
+`nawk` and `rmt`, and in the Python image the four links of `/usr/lib/ssl`
+into `/etc/ssl` fail too. The error is `EXDEV` each time, whether the target
+exists or not: never that of a missing file. These are all the links that
+lead out of `/usr` and matter to a program: `debian:13-slim` has 6 of 143,
+`python:3.13-slim` 10 of 172, all absolute (the sixth and the tenth are of a
+time zone). `/bin` and `/lib` are links into `/usr`. Task 3.3 mends this before
+images come from a registry.
 
 Alternatives:
 

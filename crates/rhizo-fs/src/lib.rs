@@ -210,10 +210,10 @@ fn leave(block: Shared) -> bool {
 /// Lets go of the blocks of `record`, if it is a file; how many of them
 /// others still hold.
 fn leave_record(record: Arc<Inode>) -> u64 {
-    let held = match &record.node {
-        Node::File(f) => f.held().0,
-        _ => 0,
+    let Node::File(f) = &record.node else {
+        return 0;
     };
+    let held = f.held().0;
     match Arc::into_inner(record).map(|i| i.node) {
         None => held,
         Some(Node::File(f)) => (f.blocks.into_iter().flatten())

@@ -24,6 +24,7 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 
 - [ ] 3.1 `run` from the files of a loaded template (D7). Verify: control tests of two commands of one image, of a cell's writes not reaching the other, and of a template of another domain.
 - [ ] 3.2 A benchmark of a start from a loaded image, in `bench/README.md`. Verify: the metric in a `bench` run.
+- [ ] 3.3 A cell that shares a directory and is then forked keeps its own links out of it (D2, "The limit of that"). The design is agreed before any code. Verify: host tests that the links the cell had before another could write still lead out, and that none does after the other renames it, or a directory above it, to where it would lead elsewhere.
 
 ## 4. From a registry
 
