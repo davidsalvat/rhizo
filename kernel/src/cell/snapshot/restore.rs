@@ -247,7 +247,7 @@ impl Host {
         // `add-cell-hierarchy`). One comparison otherwise, the snapshot
         // where it is.
         if cell.domain != lazy.snapshot().domain() {
-            if !self.moved(lazy.snapshot_mut(), &cell, room, limited) {
+            if !self.moved(lazy.snapshot_mut(), &cell, room) {
                 space::destroy(pt, &mut DirectMap, &mut KernelFrames);
                 return Err(lazy.into_snapshot());
             }

@@ -623,17 +623,10 @@ impl Host {
     /// of `add-cell-hierarchy`): it keeps referring only to public frames.
     /// `false`, with `cell` taken out of the tree again, if memory cannot
     /// hold the contents of the others beside the snapshot, which is written
-    /// anew, and the `room` its restore holds already. A cell suspended here
-    /// with a memory limit is `limited`.
+    /// anew, and the `room` its restore holds already.
     #[cold]
     #[inline(never)]
-    pub(super) fn moved(
-        &mut self,
-        snapshot: &mut Snapshot,
-        cell: &Cell,
-        room: u64,
-        limited: bool,
-    ) -> bool {
+    pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell, room: u64) -> bool {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
@@ -647,21 +640,18 @@ impl Host {
         let admitted = u64::try_from(self.admitted).unwrap_or(0);
         let held = self.aside(snapshot.origin()) + self.aside(cell.id);
         let aside = ((held + admitted) * FRAME_SIZE).saturating_sub(room);
-        let bytes = match copied {
-            0 => 0, // nothing is written
-            _ => copied + snapshot.heap_bytes() as u64,
-        };
-        let own = match limited || aside > 0 {
-            true => Some(aside),
-            false => None,
-        };
-        let done = memory::beside(|| {
-            let held = hold_own(bytes, own);
-            if held.is_some() {
-                snapshot.move_to(cell.domain, &DirectMap, &mut keep);
-            }
-            held.is_some()
-        });
+        // Its pages come out of that; the rest of the snapshot, written anew,
+        // is asked for beside it.
+        let own = copied.min(aside);
+        let bytes = copied - own + snapshot.heap_bytes() as u64;
+        let done = copied == 0
+            || memory::beside(|| {
+                let held = hold_beside(bytes, own);
+                if held.is_some() {
+                    snapshot.move_to(cell.domain, &DirectMap, &mut keep);
+                }
+                held.is_some()
+            });
         if !done {
             self.leave_restored(cell, snapshot.origin());
         }

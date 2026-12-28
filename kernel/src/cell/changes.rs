@@ -164,8 +164,13 @@ pub(super) fn hold_own(bytes: u64, left: Option<u64>) -> Option<Aside> {
     let own = left.map_or(0, |left| bytes.min(left + SPARE));
     match bytes {
         0 => Some(Aside::NONE),
-        _ => image::set_aside(bytes - own, own, 0).then_some(Aside(true)),
+        _ => hold_beside(bytes - own, own),
     }
+}
+
+/// [`hold`] of `bytes`, and of `own` that are set aside for a cell already.
+pub(super) fn hold_beside(bytes: u64, own: u64) -> Option<Aside> {
+    image::set_aside(bytes, own, 0).then_some(Aside(true))
 }
 
 /// `snapshot` as bytes that stand alone; `None` without the memory for them.

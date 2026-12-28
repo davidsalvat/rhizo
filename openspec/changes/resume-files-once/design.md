@@ -25,7 +25,7 @@ cell's files, a view taken from another) does so beside the reservation.
 | Path | Before it decodes or writes |
 |---|---|
 | resume, lazy or eager | sets aside what the sections take decoded (D1); eager also looks for its pages, as before: short of them they stay pending |
-| resume of a cell moved to another domain | sets aside the snapshot written anew, too |
+| resume of a cell moved to another domain | sets aside the snapshot written anew, too; what a limit set aside for the cell is for its pages alone |
 | resume of a subtree | each cell as above; the first refused ends it, and those before it stay resumed, as today |
 | a template loaded | as an eager resume |
 | a bundle loaded | asks for the whole of it, with no other CPU running cells; then each member as an eager resume |
@@ -50,6 +50,8 @@ data. The sections after them end the same buffer. Two ways to let them go:
 What is shortened is the resumed cell's own snapshot. One that a save still
 reads is another, and stays whole.
 
-The second: less code, and nothing for the cells without files. A buffer is
-never shortened below one page, so that it stays a block of whole pages and
+The second: less code, and nothing for the cells without files. The tree
+section stays: a page restored later asks it which ranges a fork wipes. Under
+64 KiB of sections are kept until the last page is back: giving them back
+takes longer than it is worth. A buffer is never shortened below one page, so that it stays a block of whole pages and
 nothing is allocated.

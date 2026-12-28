@@ -108,7 +108,8 @@ fn snapshot_of(
         Machine::Aarch64,
         &cell,
         &[],
-        &WxRanges::default(),
+        // Beside its page: what a fork wipes is in the tree section.
+        &(WxRanges::default().with_wiped(vec![(0x70_0000, 0x70_1000)])).unwrap(),
         files,
         sockets,
         handles,
@@ -711,13 +712,18 @@ fn pages_come_back_without_the_sections() {
         let of = |p: rhizo_snapshot::Page<'_>| (p.virt, p.flags, format!("{:?}", p.data));
         (0..s.pages()).map(|i| of(s.page(i))).collect()
     };
-    let was = pages(&snapshot);
+    let (was, tree) = (pages(&snapshot), snapshot.tree());
     let held = HELD.get().0;
     snapshot.forget_sections();
     let freed = held - HELD.get().0;
     assert!(freed >= 4 << 20, "{freed} bytes");
     assert_eq!(pages(&snapshot), was);
     assert_eq!(snapshot.find(0x60_0010), Some(0));
+    assert!(!tree.wiped.is_empty());
+    assert_eq!(snapshot.tree(), tree, "pages still ask what is wiped");
+    assert_eq!(snapshot.files_bytes(), []);
+    assert_eq!((snapshot.sockets(), snapshot.handles()), Default::default());
+    assert!(!snapshot.has_sockets() && !snapshot.has_handles() && !snapshot.has_signals());
     snapshot.forget_sections(); // once more changes nothing
     assert_eq!(pages(&snapshot), was);
 }

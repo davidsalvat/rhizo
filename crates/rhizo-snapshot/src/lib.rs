@@ -133,6 +133,10 @@ pub use base::{
 pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 
+/// Fewer bytes are kept until the last page is restored: giving them back
+/// takes longer than it is worth.
+const WORTH_FORGETTING: usize = 16 * FRAME_SIZE as usize;
+
 /// The first bytes of a snapshot file.
 pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// The copy generation of a cell loaded from a version-10 file, which does
@@ -2055,17 +2059,28 @@ impl Snapshot {
         self.program
     }
 
-    /// Its cell has all but its pages by now: gives back what follows them,
-    /// which nothing may ask for any more, only the pages and their count
-    /// (design D3 of `resume-files-once`).
+    /// Its cell has all but its pages by now: gives back its files, sockets,
+    /// handles and signals, which read as none from then on, if that is
+    /// worth its cost (design D3 of `resume-files-once`). The tree section
+    /// stays: pages still to restore ask it what is wiped.
     pub fn forget_sections(&mut self) {
+        /// Their four lengths, and the counts, 0, in the sockets' and the
+        /// handles'.
+        const NONE: usize = 8 + (8 + 4) + (8 + 8) + 8;
+        let (files, tree) = (self.files, self.tree);
+        if tree - files < WORTH_FORGETTING {
+            return;
+        }
+        self.bytes.copy_within(tree.., files + NONE);
+        self.bytes[files..files + NONE].fill(0);
+        self.bytes[files + 8] = 4;
+        self.bytes[files + 20] = 8;
+        self.bytes
+            .truncate(self.bytes.len() - (tree - files - NONE));
+        (self.signals, self.tree) = (files + NONE - 8, files + NONE);
         // At least a page, so that a block of whole pages stays one, which
         // the kernel's heap shortens in place.
-        let keep = self.files.max(FRAME_SIZE as usize);
-        if self.bytes.len() > keep {
-            self.bytes.truncate(keep);
-            self.bytes.shrink_to_fit();
-        }
+        self.bytes.shrink_to(FRAME_SIZE as usize);
     }
 
     /// Number of pages.
