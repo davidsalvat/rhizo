@@ -216,6 +216,8 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
         "icount",
         &[
             ktest_case!(usage::a_cell_alone_counts_all_the_time),
+            ktest_case!(usage::five_parts_end_within_a_second),
+            ktest_case!(usage::one_part_passes_over_cells_that_ended),
             ktest_case!(shares::two_cells_count_all_the_time),
             ktest_case!(modules::the_shortest_modules_spend_their_cpu_time),
         ],

@@ -654,22 +654,25 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
         ));
     }
     if let (true, Some(kernel)) = (icount, &ktest_kernel) {
-        jobs.push(Job::vm(
-            args.vmm,
-            "CPU time against a clock that counts instructions".into(),
-            kernel.clone(),
-            RunOptions {
-                accel: Accel::Icount,
-                memory_mib: KTEST_MEMORY_MIB,
-                selfcheck: Some("icount"),
-                ..opts
-            },
-            Check::Ktest {
-                cpus: 1,
-                egress: false,
-            },
-            args.reproduce("ktest-icount"),
-        ));
+        for cpus in [1, SMP_CPUS] {
+            jobs.push(Job::vm(
+                args.vmm,
+                format!("CPU time against a clock that counts instructions, CPUs: {cpus}"),
+                kernel.clone(),
+                RunOptions {
+                    cpus,
+                    accel: Accel::Icount,
+                    memory_mib: KTEST_MEMORY_MIB,
+                    selfcheck: Some("icount"),
+                    ..opts
+                },
+                Check::Ktest {
+                    cpus,
+                    egress: false,
+                },
+                args.reproduce("ktest-icount"),
+            ));
+        }
     }
     if let (true, Some(kernel)) = (no_smap, &ktest_kernel) {
         for cpus in [1, SMP_CPUS] {
