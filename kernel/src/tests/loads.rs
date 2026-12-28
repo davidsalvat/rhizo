@@ -175,10 +175,12 @@ fn a_load_goes_back_after_any_part() {
 
 /// Spec `control-plane`, "One page short": with a limit one page below what
 /// it takes, and with just that, a cell whose file was read in parts does as
-/// one whose file was read whole.
+/// one whose file was read whole. Once it ends, nothing stays set aside for
+/// it.
 fn a_loaded_cell_has_the_same_limit() {
     let mut host = Host::new();
     let [file, _] = files(&mut host);
+    let aside = memory::RESERVE.promised();
     let mut run = |parts: bool, how, limit: Option<u64>| {
         let mut snapshot = match parts {
             true => host.read_snapshot(&file),
@@ -195,6 +197,7 @@ fn a_loaded_cell_has_the_same_limit() {
         // Those the snapshot holds already are fewer to set aside, not to count.
         let counted = host.counted_frames(id)?;
         host.run(|_| false);
+        assert_eq!(memory::RESERVE.promised(), aside, "{how:?}, {limit:?}");
         let (ending, out) = ended(&host, id);
         Some((counted, ending, out))
     };

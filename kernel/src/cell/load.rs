@@ -48,6 +48,10 @@ enum Read {
     Bundle(Reader),
 }
 
+#[cfg_attr(
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+)]
 impl Load {
     /// Room for a file of `size` bytes; `None` if cells may not take it.
     pub fn new(size: u64) -> Option<Self> {
@@ -142,7 +146,7 @@ impl Load {
     not(feature = "control"),
     allow(dead_code, reason = "used by the control kernel")
 )]
-impl Stream {
+impl transfer::Stream {
     /// What a load that is over held, with its file's size and CRC-32C.
     pub fn loaded(&mut self) -> Option<(Loaded, usize, u32)> {
         let load = self.load()?;

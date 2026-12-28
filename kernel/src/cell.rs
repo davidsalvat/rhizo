@@ -132,7 +132,9 @@ pub use inbound::{Inbound, Refusal};
 #[cfg(feature = "control")]
 pub use live::Short;
 use live::*;
-pub use load::{Load, Loaded, Members};
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use load::Loaded;
+pub use load::{Load, Members};
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use pace::{frame_waits, read_frames};
 pub use pages::*;
