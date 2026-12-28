@@ -18,8 +18,8 @@ jobs:
       - id: cpu
         run: |
           m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
-          case "$m" in *8573C*|*6973P*|*8370C*) echo go=1 >> "$GITHUB_OUTPUT";;
-            *7763*|*9V74*|*9V45*|*6975P*) [ ${{ matrix.n }} -gt 6 ] || { echo go=1; echo agent=1; } >> "$GITHUB_OUTPUT";; esac
+          case "$m" in *6975P*) echo go=1 >> "$GITHUB_OUTPUT";;
+            *) [ ${{ matrix.n }} -gt 3 ] || echo go=1 >> "$GITHUB_OUTPUT";; esac
           echo "::notice title=cpu::$m"
       - if: steps.cpu.outputs.go
         uses: actions/checkout@v4
