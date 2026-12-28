@@ -78,6 +78,9 @@ const USED_F_NO_NOTIFY: u16 = 1;
 /// which stay above [`RX_MIN_OFFERED`] while up to 31 frames wait to be
 /// taken.
 pub const QUEUE_SIZE: u16 = 64;
+/// Buffers the network card is told of at once, at most: each time costs an
+/// exit of the VM, more than sending the frame does.
+const TOLD_AT_ONCE: u16 = 16;
 /// Bytes per buffer: a header and a full Ethernet frame fit.
 const BUF: u64 = 2048;
 /// `struct virtio_net_hdr` with `VIRTIO_F_VERSION_1`.
@@ -280,6 +283,8 @@ struct Queue {
     frame: u64,
     /// Next index of the available ring (ours).
     avail: u16,
+    /// Buffers offered since the last [`publish`](Queue::publish).
+    untold: u16,
     /// Next index of the used ring to read.
     used: u16,
     /// Buffers offered and not handed back: bit `id` of the first
@@ -338,12 +343,15 @@ impl Queue {
         let slot = self.frame + AVAIL_AT + 4 + u64::from(self.avail & (self.size - 1)) * 2;
         mem.write_bytes(slot, &id.to_le_bytes());
         self.avail = self.avail.wrapping_add(1);
+        self.untold += 1;
         self.in_flight |= 1 << id;
     }
 
     /// Publishes the offered descriptors and tells the device, unless it
-    /// asked not to be told.
-    fn publish<R: DeviceRegisters>(&self, mem: &mut impl PhysicalMemory, t: &mut Transport<R>) {
+    /// asked not to be told: it takes that back before it looks at the index
+    /// a last time, so either it sees this index or this sees that.
+    fn publish<R: DeviceRegisters>(&mut self, mem: &mut impl PhysicalMemory, t: &mut Transport<R>) {
+        self.untold = 0;
         t.barrier();
         mem.write_bytes(self.frame + AVAIL_AT + 2, &self.avail.to_le_bytes());
         t.barrier();
@@ -557,6 +565,7 @@ fn ring<R: DeviceRegisters, M: PhysicalMemory>(
         size,
         frame: ring,
         avail: 0,
+        untold: 0,
         used: 0,
         in_flight: 0,
         bufs: Vec::new(),
@@ -580,7 +589,9 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
         self.tx
             .describe(&mut self.mem, id, (HDR + frame.len()) as u32, 0, false);
         self.tx.offer(&mut self.mem, id);
-        self.tx.publish(&mut self.mem, &mut self.regs);
+        if self.tx.untold == TOLD_AT_ONCE {
+            self.tx.publish(&mut self.mem, &mut self.regs);
+        }
         true
     }
 
@@ -593,9 +604,19 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
         self.mem.read_bytes(buf + HDR as u64, &mut self.frame[..n]);
         // The buffer goes back to the device before the frame is handed on.
         self.rx.offer(&mut self.mem, id);
-        self.rx.publish(&mut self.mem, &mut self.regs);
+        if self.rx.untold == TOLD_AT_ONCE {
+            self.rx.publish(&mut self.mem, &mut self.regs);
+        }
         take(&self.frame[..n]);
         true
+    }
+
+    fn flush(&mut self) {
+        for queue in [&mut self.rx, &mut self.tx] {
+            if queue.untold > 0 {
+                queue.publish(&mut self.mem, &mut self.regs);
+            }
+        }
     }
 }
 

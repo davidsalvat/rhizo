@@ -411,3 +411,46 @@ and `--with-views`, which decodes a first export to change it.
   frame in a kill as in a resume, for a snapshot that is dropped right after.
 - **The save a member from its start:** every saved cell would stay in a
   family for the rest of its life, and pay for it at each copied page.
+
+## D8. The card is told once for many buffers (task 3.1e)
+
+Telling the card of a buffer is an exit of the VM. The driver did it for every
+frame sent and every buffer given back, and that, not the copies, was most of
+the time of a poll beside a save.
+
+**When it is told.** At the 16th buffer of a queue, and at the end of every use
+of the card. The second is in one place: all sending and receiving goes through
+`smoltcp`'s view of the card (`Phy`), and dropping that tells the card of what
+is left. So a poll that ends early, meets a full queue or serves a connection
+that is cut needs no care of its own, and no CPU idles or enters a cell with a
+frame the card does not know of. A lone frame waits for the end of its poll,
+not for 15 more.
+
+**No frame is lost to a card that asks not to be told.** The driver shows the
+index of what it published, then a full barrier, then reads the card's
+`NO_NOTIFY`, once per telling. The card takes `NO_NOTIFY` back before it looks
+at the index a last time. So if the driver still reads it, the card's last look
+comes after the index was shown. What is published after that read goes through
+a telling of its own, with its own read.
+
+**Why 16.** Main, 8, 16 and 32 were run in turn under KVM on six machines
+(four EPYC 7763, Xeon 8370C and 6975P-C; agent of 128 MiB; the lowest and the
+highest of the machines' medians):
+
+| | Main | 8 | 16 | 32 |
+|---|---|---|---|---|
+| Bytes of a save, ms | 1,125 to 1,505 | 375 to 757 | 359 to 738 | 364 to 717 |
+| Save beside a cell that computes, s | 10.1 to 12.3 | 3.7 to 6.9 | 3.6 to 7.2 | 3.8 to 7.2 |
+| Bytes of a load, ms | 859 to 1,148 | 326 to 389 | 257 to 372 | 226 to 378 |
+| Load beside a cell that computes, s | 9.9 to 12.1 | 4.9 to 6.4 | 4.4 to 6.0 | 4.4 to 5.5 |
+| Longest wait beside a save, ms | 2.8 to 3.1 | 2.2 | 2.1 to 2.2 | 2.1 to 2.2 |
+
+8 is behind on loads on every machine. 32 is ahead on loads beside a cell, by
+1 to 9 %, and behind on saves beside one on five of the six. There is little
+left past 16: a save of 128 MiB told the card 136,000 times before and 12,000
+now, a load 98,000 and 13,000. Showing the index at each buffer, and only
+telling at the 16th, gave the same figures, so the index is shown with the
+telling.
+
+**The other queues are as they were:** the socket, the disk and the balloon
+tell the device at each publish, as each of theirs is waited for.
