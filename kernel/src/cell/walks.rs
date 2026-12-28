@@ -84,9 +84,13 @@ impl Walks {
         self.above.push(end);
     }
 
-    /// The frames set aside for dead cell `id`, which go with its node.
+    /// The frames set aside for cell `id`, which ended and whose node waits
+    /// for a walk over it or below it: they go with the node.
     pub(super) fn aside_of(&mut self, id: u32) -> Option<&mut u64> {
-        self.dead.get_mut(&id).map(|d| &mut d.1)
+        let above = self.above.iter_mut().find(|e| e.id == id);
+        above
+            .map(|e| &mut e.aside)
+            .or_else(|| self.dead.get_mut(&id).map(|d| &mut d.1))
     }
 
     /// The host goes: every end not applied to the tree.

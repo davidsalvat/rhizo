@@ -113,7 +113,8 @@ it, its children still under it), and:
 - its finished record goes out at once, as today;
 - its charges stay on its parent until the node is removed, and so does
   what the host had set aside for it (kept by the host per dead cell);
-  a parent that is dead too takes over what is left of its child's;
+  a parent that ended too, dead or waiting for a walk below it (D5),
+  takes over what is left of its child's;
 - its policy for its children applies when the walk reaches the node
   (D2), not before.
 

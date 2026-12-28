@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(other_domains_keep_their_slices_during_a_kill),
     ktest_case!(a_forking_cell_under_a_killed_top),
     ktest_case!(a_kill_gives_back_what_its_cells_had),
+    ktest_case!(a_cell_that_ends_above_two_kills_keeps_what_they_give_back),
     ktest_case!(a_kill_reaches_a_cell_that_just_ended),
     ktest_case!(a_kill_without_memory_for_its_table_goes_on),
     ktest_case!(kills_take_turns),
@@ -614,6 +615,67 @@ fn a_kill_gives_back_what_its_cells_had() {
     assert_eq!(memory::RESERVE.frames(), aside, "what was set aside");
     drop(snapshot);
     assert!(host.kill(root));
+}
+
+/// A cell ends above two kills: until both are over, what the first one
+/// gives back stays set aside for the cell's own parent, which lives.
+fn a_cell_that_ends_above_two_kills_keeps_what_they_give_back() {
+    let mut host = looking_host();
+    let [parent, ends] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    let quota = Quota {
+        memory: 72 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 128));
+    let tops: [Vec<u32>; 2] = [2, 4].map(|parts| {
+        let cells = 0..=parts * PART_CELLS;
+        cells.map(|_| spawn(&mut host, "idle", &[])).collect()
+    });
+    let all: Vec<u32> = tops.iter().flatten().copied().chain([ends]).collect();
+    run_until(&mut host, "they sleep", |h| {
+        all.iter().chain([&parent]).all(|&id| h.waits(id))
+    });
+    let (own, aside) = (host.tree().own(parent), memory::RESERVE.frames());
+    let mut below = |id, parent, mib: u64, cells| {
+        let limits = Limits {
+            memory: mib << 20,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        };
+        let spec = Spec {
+            limits,
+            ..Spec::default()
+        };
+        host.adopt(id, parent, spec, Actor::Host).expect("placed");
+    };
+    below(ends, parent, 64, 100);
+    for cells in &tops {
+        below(cells[0], ends, cells.len() as u64 + 4, 40);
+        for &id in &cells[1..] {
+            below(id, cells[0], 1, 0);
+        }
+    }
+    for cells in &tops {
+        assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    }
+    assert!(host.kill(ends));
+    let ns = WALK_NS.swap(u64::MAX, Ordering::Relaxed);
+    let mut held = memory::RESERVE.frames();
+    let mut one_over = false;
+    while part(&mut host) {
+        host.tree().check().expect("consistent");
+        let now = memory::RESERVE.frames();
+        assert!(now >= held, "{} frames given away", held - now);
+        held = now;
+        one_over |= left(&host, &[tops[0][0], tops[1][0]]) == 1;
+    }
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert!(one_over, "parts between the ends of the two");
+    assert_eq!(left(&host, &all), 0);
+    assert_eq!(host.tree().own(parent), own, "its budget");
+    assert_eq!(memory::RESERVE.frames(), aside, "what was set aside");
+    assert!(host.kill(parent));
 }
 
 /// A walk comes to a cell that ended on another CPU, which the host was not
