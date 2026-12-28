@@ -13,16 +13,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - id: cpu
         run: |
           m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
-          echo go=1 >> "$GITHUB_OUTPUT"
+          case "$m" in *8573C*|*6973P*|*8370C*) echo go=1 >> "$GITHUB_OUTPUT";;
+            *7763*|*9V74*) [ ${{ matrix.n }} -gt 4 ] || { echo go=1; echo agent=1; } >> "$GITHUB_OUTPUT";; esac
       - if: steps.cpu.outputs.go
         uses: actions/checkout@v4
       - if: steps.cpu.outputs.go
-        run: cat probe/env >> "$GITHUB_ENV"
+        run: |
+          cat probe/env >> "$GITHUB_ENV"
+          [ -z "${{ steps.cpu.outputs.agent }}" ] || { echo MINUTES=25; echo "PLAN=$(grep -o 'agent=.*' probe/env)"; } >> "$GITHUB_ENV"
       - if: steps.cpu.outputs.go
         env:
           GH_TOKEN: ${{ github.token }}
