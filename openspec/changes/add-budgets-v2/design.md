@@ -488,7 +488,7 @@ Tasks 1.1, 1.2 and 1.3 run in parallel and share no file.
 - While any cell has a budget, the tree notes each cell that comes or
   goes, and each whose parent, identifier or budget changes
   (`Tree::take_touched`). It notes "all" instead at the first budget,
-  past 256 cells, or without memory for the note.
+  past 32 cells, or without memory for the note.
 
 **In the sockets.**
 

@@ -373,13 +373,21 @@ print cannot keep a save from being recorded.
 | Bytes go | what the socket takes, 256 KiB at most |
 | The end gives frames back | 4,096 frames |
 
-The metrics are `file_save_load_cell_wait_us` at 128 MiB, for all steps
+The metrics are `file_save_cell_wait_us` at 128 MiB, for all steps
 beside a cell that computes, and the longest step of a save of the CPython
-cell, for the first row: thousands of files, pages of 4 KiB. Both under
-5 ms. `file_save_until_connect_us` now holds the whole first pass, which runs
-in steps. It, the whole save and `file_save_busy_us` must be no worse than
-main's in paired rounds, also against the first save of a VM, whose buffer
-the host has to back.
+cell, for the first row: thousands of files, pages of 4 KiB. Both should be
+under 5 ms. The second is. The first is in the median, but not in every round
+(task 3.1e). `file_save_until_connect_us` now holds the whole first pass, which runs
+in steps. It must be no worse than main's in paired rounds, also against the first save
+of a VM, whose buffer the host has to back. The whole save and
+`file_save_busy_us` pay for the second reading, a small part of the save. That
+is accepted: a file is never sent under a checksum that is not of what was
+sent.
+
+**The first load after a save costs more.** Main's save left its buffer, memory
+the host had backed, and the next load took it. Now that load takes memory the
+host has to back first, 220 to 280 ms at 128 MiB. Later loads cost the same as
+before.
 
 **A known limit.** A load reads two kinds of file in one piece (D6), a diff
 and one of the previous version. The cell of such a file has pages in the

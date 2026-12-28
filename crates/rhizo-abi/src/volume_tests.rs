@@ -8,7 +8,9 @@ use rhizo_fs::store::attach::Attach;
 use rhizo_fs::store::format::{CACHE_MIN, Entry, Shape, Table};
 use rhizo_fs::store::{Op, Request};
 use rhizo_fs::{BLOCK as FILE_BLOCK, Fs, Lock, Tables, Volume};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 // AArch64 call numbers and flags.
@@ -64,12 +66,23 @@ fn data(len: usize) -> Vec<u8> {
 
 struct Alone(Mutex<Tables>);
 
+std::thread_local! {
+    /// A reader on another CPU, who looks each time the volume is let go.
+    static READER: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
 impl Lock for Alone {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
         let mut tables = self.0.lock().unwrap();
         crate::tests::VOLUME_HELD.set(true);
         f(&mut tables);
         crate::tests::VOLUME_HELD.set(false);
+        drop(tables);
+        // Taken, so that it does not see its own looks.
+        if let Some(mut reader) = READER.take() {
+            reader();
+            READER.set(Some(reader));
+        }
     }
 }
 
@@ -700,6 +713,90 @@ fn pages_are_brought_in_with_the_volume_unlocked() {
     assert!(r.w.peek(TO_SNAPSHOT, 100) == want[PAGE..]);
     assert_eq!(r.call(PREAD, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
     assert_eq!(r.call(PWRITE, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
+}
+
+/// Spec `files`, "Blocks are written whole": from memory that is not
+/// aligned to the file's blocks, with the second page still to be brought
+/// in. Whenever another cell looks, the file ends where a block does, and a
+/// block written over is all old or all new.
+#[test]
+fn another_cell_sees_blocks_whole() {
+    const FROM_SNAPSHOT: u64 = 0x300_0000;
+    const TWO: usize = 2 * FILE_BLOCK;
+    let mut r = Rig::new();
+    let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    let page = FRAME_SIZE as usize;
+    r.w.map(FROM_SNAPSHOT, FRAME_SIZE, rw);
+    r.w.map(FROM_SNAPSHOT + 2 * FRAME_SIZE, FRAME_SIZE, rw);
+    let at = page - 344;
+    r.w.poke(FROM_SNAPSHOT + at as u64, &[7; 344]);
+    r.w.poke(FROM_SNAPSHOT + 2 * FRAME_SIZE, &[7; FILE_BLOCK]);
+    let fd = r.open("/v/f", O_CREAT);
+
+    let mut other = Fs::new();
+    other.mount_live(b"/v", &r.volume, false).unwrap();
+    let how = rhizo_fs::OpenFlags {
+        read: true,
+        ..Default::default()
+    };
+    let theirs = other.open(None, b"/v/f", how, 0).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let looks = seen.clone();
+    READER.set(Some(Box::new(move || {
+        let mut blocks = Vec::new();
+        let end = loop {
+            let at = blocks.len() * FILE_BLOCK;
+            let mut same = None;
+            let n = other
+                .read_with(theirs, at as u64, FILE_BLOCK, |b| {
+                    same = b.iter().all(|&x| x == b[0]).then_some(b[0]);
+                    true
+                })
+                .unwrap();
+            match n {
+                Some(FILE_BLOCK) => blocks.push(same.expect("a block half written")),
+                n => break n,
+            }
+        };
+        assert_eq!(end, Some(0), "the file ends in block {}", blocks.len());
+        looks.borrow_mut().push(blocks);
+    })));
+    let frame = r.w.frames.alloc().unwrap();
+    r.w.mem.write_bytes(frame, &[7; FILE_BLOCK]);
+    r.w.pager.pending = Some((FROM_SNAPSHOT + FRAME_SIZE, PageSize::Small, frame));
+    let from = FROM_SNAPSHOT + at as u64;
+    assert_eq!(r.call(PWRITE, &[fd, from, TWO as u64, 0]), TWO as i64);
+    r.w.poke(from, &[8; TWO]);
+    assert_eq!(r.call(PWRITE, &[fd, from, TWO as u64, 0]), TWO as i64);
+    drop(READER.take());
+    let mut seen = seen.take();
+    seen.dedup();
+    let steps: [&[u8]; 5] = [&[], &[7], &[7, 7], &[8, 7], &[8, 8]];
+    assert_eq!(seen, steps);
+}
+
+/// A block written from two pages, the second of which the cell does not
+/// have: what the first holds is written and counted, as on Linux, and the
+/// rest of the block is as it was. The same in a file of its own.
+#[test]
+fn a_block_with_a_page_missing_is_written_up_to_it() {
+    for path in ["/v/f", "/f"] {
+        let mut r = Rig::new();
+        let fd = r.open(path, O_CREAT);
+        let block = FILE_BLOCK as u64;
+        assert_eq!(r.call(PWRITE, &[fd, FROM, block, 0]), block as i64);
+        let last = FROM + align_up(BIG as u64, FRAME_SIZE) - 344;
+        r.w.poke(last, &[9; 344]);
+        assert_eq!(r.call(PWRITE, &[fd, last, block, 0]), 344, "{path}");
+        assert_eq!(r.call(PWRITE, &[fd, last + 344, block, 0]), -EFAULT);
+        assert_eq!(r.call(PREAD, &[fd, TO, 2 * block, 0]), block as i64);
+        let mut want = data(FILE_BLOCK);
+        want[..344].fill(9);
+        assert!(r.w.peek(TO, FILE_BLOCK) == want, "{path}");
+        // And past the end of the file.
+        assert_eq!(r.call(PWRITE, &[fd, last, block, block]), 344, "{path}");
+        assert_eq!(r.call(PREAD, &[fd, TO, block, block]), 344, "{path}");
+    }
 }
 
 /// A thread waits for the disk in the middle of its call, and another gives

@@ -58,6 +58,30 @@ fn for_each_piece<F: EntryFormat, M: PhysicalMemory>(
     Ok(())
 }
 
+/// Copies `out.len()` bytes, more than none and at most a page, from cell
+/// address `addr`, looking at both pages before it copies from the first: a
+/// fault leaves `out` as it was.
+pub fn copy_whole<F: EntryFormat>(
+    pt: &PageTable<F>,
+    mem: &impl PhysicalMemory,
+    addr: u64,
+    out: &mut [u8],
+) -> Result<(), Fault> {
+    let last = addr
+        .checked_add(out.len() as u64 - 1)
+        .filter(|&last| last < USER_END)
+        .ok_or(Fault(addr.max(USER_END)))?;
+    let (phys, room) = user_phys(pt, mem, addr, false)?;
+    let first = (room as usize).min(out.len());
+    let (first, second) = out.split_at_mut(first);
+    if !second.is_empty() {
+        let (phys, _) = user_phys(pt, mem, last & !0xfff, false)?;
+        mem.read_bytes(phys, second);
+    }
+    mem.read_bytes(phys, first);
+    Ok(())
+}
+
 /// Copies `out.len()` bytes from cell address `addr`.
 pub fn copy_from<F: EntryFormat>(
     pt: &PageTable<F>,
@@ -342,6 +366,25 @@ mod tests {
         assert_eq!(two, [0, 0]);
     }
 
+    #[test]
+    fn a_whole_copy_looks_at_both_pages_first() {
+        let (pt, mut mem) = setup();
+        copy_to(&pt, &mut mem, 0x1000, b"page").unwrap();
+        copy_to(&pt, &mut mem, 0x1ffe, b"en").unwrap();
+        let mut one = [0u8; 4];
+        copy_whole(&pt, &mem, 0x1000, &mut one).unwrap();
+        assert_eq!(&one, b"page");
+        // The next page can be read, not written.
+        copy_whole(&pt, &mem, 0x1ffe, &mut one).unwrap();
+        let mut second = [0u8; 2];
+        copy_from(&pt, &mem, 0x2000, &mut second).unwrap();
+        assert_eq!((&one[..2], &one[2..]), (&b"en"[..], &second[..]));
+        // The one after is the kernel's: nothing is copied.
+        let mut kept = [7u8; 4];
+        let fault = copy_whole(&pt, &mem, 0x2ffe, &mut kept);
+        assert_eq!((fault, kept), (Err(Fault(0x3000)), [7; 4]));
+    }
+
     /// A write within one page, as most system calls make, is checked as a
     /// longer one: refused on a page the cell may not write, at the top
     /// of the user half and past it.
@@ -404,6 +447,10 @@ mod tests {
             let past = addr.checked_add(len as u64).is_none_or(|end| end > USER_END);
             let read = copy_from(&pt, &mem, addr, &mut buf);
             let wrote = copy_to(&pt, &mut mem, addr, &buf);
+            let whole = copy_whole(&pt, &mem, addr, &mut buf[..len.min(0x1000)]);
+            if addr.checked_add(len.min(0x1000) as u64).is_none_or(|end| end > USER_END) {
+                proptest::prop_assert_eq!(whole, Err(Fault(addr.max(USER_END))));
+            }
             if past {
                 proptest::prop_assert_eq!(read, Err(Fault(addr.max(USER_END))));
                 proptest::prop_assert_eq!(wrote, Err(Fault(addr.max(USER_END))));
