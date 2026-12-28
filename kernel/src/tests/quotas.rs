@@ -64,6 +64,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_a_copy_still_holds_are_not_set_aside),
     ktest_case!(files_copies_write_are_theirs),
     ktest_case!(files_of_a_suspended_copy_are_its_own),
+    ktest_case!(a_resume_without_room_for_its_files_is_refused),
+    ktest_case!(a_template_without_room_for_its_files_is_refused),
+    ktest_case!(a_suspend_without_room_for_its_files_is_refused),
+    ktest_case!(a_resumed_cell_holds_its_files_once),
     ktest_case!(a_cell_that_never_forks_is_never_refused),
 ];
 
@@ -2064,4 +2068,107 @@ fn files_of_a_suspended_copy_are_its_own() {
         assert!(host.kill(id));
     }
     assert_eq!(memory::RESERVE.frames(), before, "nothing stays set aside");
+}
+
+/// The files of the cells below, in MiB: half in each of two.
+const FILES: u64 = 24;
+
+/// A cell with a limit that waits, with [`FILES`] MiB of files.
+fn with_files(host: &mut Host) -> u32 {
+    let id = limited(host, &[b"wait", b"hold"], FILES + 4);
+    let data = alloc::vec![7; (FILES << 19) as usize];
+    assert!(host.write_file(id, b"/a", &data) && host.write_file(id, b"/b", &data));
+    id
+}
+
+/// Whether cell `id` has the files of [`with_files`].
+fn has_files(host: &mut Host, id: u32) -> bool {
+    let whole = |d: &[u8]| d.len() as u64 == FILES << 19 && d.iter().all(|&b| b == 7);
+    let mut has = |path| matches!(host.read_file(id, path), Some(Ok(d)) if whole(&d));
+    has(b"/a") && has(b"/b")
+}
+
+/// A cell that takes all it can, and the memory set aside then.
+fn hog(host: &mut Host) -> (u32, u64) {
+    let hog = refused_hog(host, &[b"hold"]);
+    (hog, memory::RESERVE.frames())
+}
+
+/// Spec `snapshots`, "Resumed without room": refused beside a cell that took
+/// all it could, with nothing changed, and resumed once that one ended.
+fn a_resume_without_room_for_its_files_is_refused() {
+    let before = memory_balance();
+    for mode in [Resume::Lazy, Resume::Eager] {
+        let mut host = Host::new();
+        let id = with_files(&mut host);
+        let snapshot = host.suspend(id).expect("suspended");
+        let (hog, aside) = hog(&mut host);
+        let refused = host.resume(snapshot, mode, true, false);
+        aside_is_free();
+        let snapshot = refused.expect_err("no room for its files");
+        assert_eq!(memory::RESERVE.frames(), aside, "as it was");
+        assert!(host.kill(hog));
+        let resumed = host.resume(snapshot, mode, true, false);
+        let id = resumed.unwrap_or_else(|_| panic!("room for its files"));
+        aside_is_free();
+        assert!(has_files(&mut host, id));
+        takes(&mut host, id, FILES + 4);
+        assert!(host.kill(id));
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `snapshots`, "Loaded as a template without room".
+fn a_template_without_room_for_its_files_is_refused() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = with_files(&mut host);
+    let snapshot = host.suspend(id).expect("suspended");
+    let (hog, aside) = hog(&mut host);
+    let refused = host.load_template(snapshot);
+    aside_is_free();
+    let snapshot = refused.expect_err("no room for its files");
+    assert_eq!(memory::RESERVE.frames(), aside, "as it was");
+    assert!(host.kill(hog));
+    let template = host.load_template(snapshot);
+    let template = template.unwrap_or_else(|_| panic!("room for its files"));
+    let copy = host.spawn_from_template(template, true, false);
+    assert!(has_files(&mut host, copy.expect("a copy")));
+    host.kill(copy.expect("a copy"));
+    assert!(host.drop_template(template));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `snapshots`, "Room for what a snapshot brings back": a cell whose
+/// files there is no room to write goes on, and is suspended later.
+fn a_suspend_without_room_for_its_files_is_refused() {
+    let mut host = Host::new();
+    let id = with_files(&mut host);
+    let (hog, aside) = hog(&mut host);
+    assert!(host.suspend(id).is_none(), "no room for its files");
+    aside_is_free();
+    assert_eq!(memory::RESERVE.frames(), aside, "as it was");
+    assert!(host.kill(hog));
+    assert!(has_files(&mut host, id));
+    assert!(host.suspend(id).is_some(), "room for its files");
+}
+
+/// Spec `snapshots`, "Files of a cell with pages pending".
+fn a_resumed_cell_holds_its_files_once() {
+    let mut host = Host::new();
+    let id = with_files(&mut host);
+    let snapshot = host.suspend(id).expect("suspended");
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&memory::DirectMap, crc);
+    drop(snapshot);
+    let before = crate::heap::stats().pages as u64;
+    let snapshot = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+    let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+    let id = resumed.unwrap_or_else(|_| panic!("room for its files"));
+    assert!(host.pending_pages(id) > Some(0), "some are pending");
+    let held = (crate::heap::stats().pages as u64).saturating_sub(before) * FRAME_SIZE;
+    assert!(held < 1 << 20, "{held} bytes more than the file it is from");
+    assert!(has_files(&mut host, id));
+    takes(&mut host, id, FILES + 4);
 }
