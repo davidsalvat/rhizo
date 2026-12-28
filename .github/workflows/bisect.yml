@@ -32,7 +32,7 @@ jobs:
           cs=$(cat probe/bisect | tail -1); mkdir -p "$RUNNER_TEMP/w" out
           grep -m1 'model name' /proc/cpuinfo > out/host.txt
           one() { (cd "$RUNNER_TEMP/w/$1" && timeout 400 cargo xtask --arch x86_64 bench --workload control --vmm microvm,q35 --accel kvm 2>&1); }
-          for c in $cs; do git worktree add -q --detach "$RUNNER_TEMP/w/$c" $c; s=$(date +%s); one $c > out/first-$c.txt || true; echo "$c first $(( $(date +%s) - s )) s"; grep -a roundtrip_us out/first-$c.txt || tail -3 out/first-$c.txt; done
+          for c in $cs; do git worktree add -q --detach "$RUNNER_TEMP/w/$c" ${c%%-*}; case $c in *-*) (cd "$RUNNER_TEMP/w/$c" && python3 -I "$GITHUB_WORKSPACE/probe/dbg.py" ${c#*-} && git diff --stat) ;; esac; s=$(date +%s); one $c > out/first-$c.txt || true; echo "$c first $(( $(date +%s) - s )) s"; grep -a roundtrip_us out/first-$c.txt || tail -3 out/first-$c.txt; done
           end=$(( $(date +%s) + 1500 ))
           while [ $(date +%s) -lt $end ]; do for c in $(shuf -e $cs); do s=$(date +%s); one $c > o.txt || true; grep -a '^control.roundtrip_us\|idle_roundtrip' o.txt | sed "s/^/R $c $s /" | tee -a out/r.txt; done; done
       - uses: actions/upload-artifact@v4
