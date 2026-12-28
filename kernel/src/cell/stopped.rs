@@ -19,6 +19,10 @@ use rhizo_sched::Stopped;
 )]
 const PUTS: usize = if cfg!(feature = "ktest") { 8 } else { 512 };
 
+/// How many tables to refuse, as without memory (in-kernel tests).
+#[cfg(feature = "ktest")]
+pub static REFUSED_TABLES: AtomicU32 = AtomicU32::new(0);
+
 /// The cell each CPU was told to leave as a walk marked its subtree (0:
 /// none): written under the host's lock, under which a CPU also takes or
 /// joins a cell, so none enters it untold. A CPU that left it by a system
@@ -175,26 +179,40 @@ impl Host {
     /// table; both change nothing.
     pub fn stop_tree(&mut self, top: u32) -> Result<(), TreeError> {
         let (tree, shared) = (self.tree.get(), &self.shared);
-        let domain = tree.domain(top).ok_or(TreeError::NotFound)?;
         let below = |s: &mut Shared| s.closing.0.iter().any(|w| tree.is_ancestor(top, w.top));
         if tree.closing_top(top).is_some() || shared.with(below) {
             return Err(TreeError::Closing);
         }
         self.tree_mut(|t| t.seal(top))?;
-        let marked = self.mark(domain, top);
+        let marked = self.count(top).and_then(|room| self.mark(top, room));
         if marked.is_err() {
             self.tree_mut(|t| t.clear(top)).expect("just sealed");
         }
         marked
     }
 
-    pub(super) fn mark(&mut self, domain: u32, top: u32) -> Result<(), TreeError> {
+    /// The live cells of `top`'s subtree.
+    pub(super) fn count(&self, top: u32) -> Result<usize, TreeError> {
         let tree = self.tree.get();
         let mut walk = Walk::new(tree, top, Kind::Suspend).ok_or(TreeError::NotFound)?;
         let mut room = 0;
         while let Some(act) = walk.next(tree) {
             room += usize::from(matches!(act, Act::Suspend(_)));
         }
+        Ok(room)
+    }
+
+    /// Marks sealed `top`: its cells, `room` live ones at most, stop.
+    /// `NoMemory` for their table changes nothing.
+    pub(super) fn mark(&mut self, top: u32, room: usize) -> Result<(), TreeError> {
+        #[cfg(feature = "ktest")]
+        if REFUSED_TABLES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(TreeError::NoMemory);
+        }
+        let domain = self.tree.get().domain(top).ok_or(TreeError::NotFound)?;
         let bytes = Stopped::<Box<Live>>::bytes(room) + size_of::<Stops>();
         if !cells_may_take(bytes as u64) {
             return Err(TreeError::NoMemory);
@@ -248,13 +266,26 @@ impl Host {
                 })
             });
         }
+        self.free_stopped(top);
+        self.tree_mut(|t| t.clear(top)).expect("its own seal");
+        self.ask_again();
+    }
+
+    /// Frees the table, empty, of the walk that marked `top`, if one did.
+    pub(super) fn free_stopped(&mut self, top: u32) {
         let gone = self.locked(|s| {
-            let gone = s.closing.0.remove(find(s)?);
+            let at = s.closing.0.iter().position(|w| w.top == top)?;
+            let gone = s.closing.0.remove(at);
             s.closing.1 -= usize::from(gone.promoted);
             Some(gone)
         });
         debug_assert!(gone.is_none_or(|w| w.table.is_empty()), "a cell left");
-        self.tree_mut(|t| t.clear(top)).expect("its own seal");
+    }
+
+    /// Whether a cell ended on a CPU and the host has not looked yet.
+    #[cfg(feature = "ktest")]
+    pub fn ends_unseen(&self) -> bool {
+        self.shared.with(|s| !s.ended.is_empty())
     }
 
     /// The CPUs that run cell `id`.

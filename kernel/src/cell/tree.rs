@@ -215,16 +215,27 @@ impl Host {
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
             let now = super::budgets::clock();
             let ended = self.tree_mut(|t| t.end(id, now, &mut fresh_domain));
-            // Under a walk (design D1 of `tree-in-parts`) its node stays, and
-            // its charges on its parent: what is set aside for it has to stay
-            // too, for whoever opens walks. Nobody does yet.
-            debug_assert!(
+            if self.tree.get().is_walked() {
+                let end = End {
+                    id,
+                    cpu_ns: used,
+                    aside,
+                };
                 match &ended {
-                    Ok(_) => aside == 0 || self.tree.get().get(id).is_none(),
-                    Err(e) => *e != TreeError::Closing,
-                },
-                "a walk's cell gives nothing back yet"
-            );
+                    // Its node stays, and its charges on its parent, until
+                    // its walk comes (design D1 of `tree-in-parts`).
+                    Ok(_) if self.tree.get().get(id).is_some() => {
+                        self.walks.died(&end);
+                        continue;
+                    }
+                    // A walk is open below it, which ends first (D5).
+                    Err(TreeError::Closing) => {
+                        self.walks.wait_above(end);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let Ok(ended) = ended else {
                 shut_channels(&[id]);
                 memory::RESERVE.release(aside);
@@ -321,10 +332,13 @@ impl Host {
             };
             // A parent that ended too got nothing: its own end, whose record
             // `sync_up` found, gives all of it to the next one up.
-            if aside != 0
-                && let Some(end) = self.ends.iter_mut().find(|e| e.id == parent)
-            {
-                end.aside += core::mem::take(&mut aside);
+            if aside != 0 {
+                let end = self.ends.iter_mut().find(|e| e.id == parent);
+                if let Some(kept) =
+                    end.map_or_else(|| self.walks.aside_of(parent), |e| Some(&mut e.aside))
+                {
+                    *kept += core::mem::take(&mut aside);
+                }
             }
             memory::RESERVE.add(more - aside as i64);
             #[cfg(feature = "ktest")]
@@ -412,8 +426,8 @@ impl Host {
         let more = self.sync_up(above);
         memory::RESERVE.add(more);
         self.settle();
-        let domain = self.tree.get().domain(top).expect("promoted");
-        self.mark(domain, top).expect("stopped");
+        let room = self.count(top).expect("promoted");
+        self.mark(top, room).expect("stopped");
     }
 
     /// The walk over promoted top `top` does its bookkeeping, and its cells
