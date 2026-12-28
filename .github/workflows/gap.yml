@@ -12,8 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        accel: [kvm, tcg]
-        load: [0, 12]
+        accel: [tcg]
+        load: [12, 40]
     steps:
       - uses: actions/checkout@v4
         with:

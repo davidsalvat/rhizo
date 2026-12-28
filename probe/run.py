@@ -80,6 +80,7 @@ BASE = ["qemu-system-x86_64", "-machine", "mem-merge=off", "-cpu", "max", "-node
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-debugcon", "stdio", "-serial", "none"]
 
 def boot(kind, kernel, vmm="qemu"):
+    disk, kind = kind == "disk", "agent" if kind == "disk" else kind
     args = "console=e9 exit=debug-exit leave-free"
     machine = "microvm,rtc=off,pit=off,pic=off,isa-serial=on"
     if kind == "server":
@@ -95,6 +96,11 @@ def boot(kind, kernel, vmm="qemu"):
     else:
         cmd = ["-M", machine, "-m", "1024M"]
         last = "rhizo-numpy "
+    if disk:
+        with open("disk.img", "wb") as f:
+            f.truncate(16 << 30)
+        cmd += ["-drive", "file=disk.img,if=none,id=d0,format=raw,cache=writeback", "-device", "virtio-blk-device,drive=d0"]
+        last = "rhizo-volume-speed "
     cmd = BASE + cmd + ["-kernel", kernel, "-append", args]
     if vmm == "fc":
         args = "console=serial exit=i8042 leave-free bench=server cells=10000 secs=3"

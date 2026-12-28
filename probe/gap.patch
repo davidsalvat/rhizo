@@ -11,14 +11,14 @@ index 8a16789..e466078 100644
  pub use services::Captured;
  use services::*;
 diff --git a/kernel/src/cell/sched.rs b/kernel/src/cell/sched.rs
-index 81c8fe8..73eced8 100644
+index 81c8fe8..0299531 100644
 --- a/kernel/src/cell/sched.rs
 +++ b/kernel/src/cell/sched.rs
 @@ -135,6 +135,12 @@ fn slice_apart(cpu: usize, taken: u64, before: u64) -> (u64, u64) {
          true => slice_start(!before, taken),
          false => taken,
      };
-+    if counted(before) {
++    if counted(before) && GAPS[5].load(Ordering::Relaxed) != 0 {
 +        let lost = start - !before;
 +        GAPS[0].fetch_add(lost, Ordering::Relaxed);
 +        GAPS[1].fetch_add(1, Ordering::Relaxed);
@@ -27,21 +27,23 @@ index 81c8fe8..73eced8 100644
      BEFORE[cpu].store(!start, Ordering::Relaxed);
      end_slice(cpu, start)
  }
-@@ -143,6 +149,8 @@ fn slice_apart(cpu: usize, taken: u64, before: u64) -> (u64, u64) {
+@@ -143,6 +149,10 @@ fn slice_apart(cpu: usize, taken: u64, before: u64) -> (u64, u64) {
  #[inline(always)]
  fn end_slice(cpu: usize, start: u64) -> (u64, u64) {
      let end = now_ns();
 +    GAPS[3].fetch_add(1, Ordering::Relaxed);
 +    GAPS[4].fetch_add(end - start, Ordering::Relaxed);
++    let _ = GAPS[5].compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
++    GAPS[6].store(end, Ordering::Relaxed);
      TAKEN[cpu].store(!end, Ordering::Relaxed);
      (end.wrapping_sub(start), end)
  }
-@@ -941,3 +949,5 @@ pub(super) fn idle_until(wake: u64) {
+@@ -941,3 +951,5 @@ pub(super) fn idle_until(wake: u64) {
          }
      }
  }
 +
-+pub static GAPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++pub static GAPS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 diff --git a/kernel/src/tests.rs b/kernel/src/tests.rs
 index 867f9d4..95fa944 100644
 --- a/kernel/src/tests.rs
@@ -96,21 +98,23 @@ index 867f9d4..95fa944 100644
  
  /// The regular suite: the tests of every area, area after area. In the
 diff --git a/kernel/src/tests/usage.rs b/kernel/src/tests/usage.rs
-index ae9a195..ca58912 100644
+index ae9a195..edbc4cc 100644
 --- a/kernel/src/tests/usage.rs
 +++ b/kernel/src/tests/usage.rs
-@@ -108,6 +108,44 @@ fn a_suspended_cell_keeps_its_time() {
+@@ -108,6 +108,46 @@ fn a_suspended_cell_keeps_its_time() {
              host.step();
          }
      };
 +    let gaps = || crate::cell::GAPS.each_ref().map(|g| g.swap(0, core::sync::atomic::Ordering::Relaxed));
-+    let show = |round: u32, what: &str, window: u64, charged: u64, g: [u64; 5]| {
-+        if charged < RUN / 100 * 95 || round % 25 == 0 {
++    let show = |round: u32, what: &str, (t0, t1): (u64, u64), charged: u64, g: [u64; 7]| {
++        let whole = t1 - t0 == charged + g[0] + (g[5] - t0) + (t1 - g[6]);
++        if charged < RUN / 100 * 95 || round % 25 == 0 || !whole {
 +            use core::fmt::Write;
 +            let _ = write!(
 +                rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
-+                "GAPS {round} {what} window={window} charged={charged} lost={} gaps={} longest={} slices={}\n",
-+                g[0], g[1], g[2], g[3]
++                "GAPS {round} {what} window={} charged={charged} lost={} gaps={} longest={} slices={} ran={} head={} tail={}\n",
++                t1 - t0,
++                g[0], g[1], g[2], g[3], g[4], g[5] - t0, t1 - g[6]
 +            );
 +        }
 +    };
@@ -127,7 +131,7 @@ index ae9a195..ca58912 100644
 +        let kept = host.left_counts()[0].1;
 +        let suspended = Asked { suspended: Some(snapshot.held_bytes()), before: Some(kept), ..live(id) };
 +        let first = ask(&mut host, suspended).cpu.expect("counted").ns;
-+        show(round, "first", t1 - t0, first, g);
++        show(round, "first", (t0, t1), first, g);
 +        let new = host.resume(snapshot, Resume::Lazy, true, false).expect("resume");
 +        assert!(host.count_on(new, &kept));
 +        gaps();
@@ -137,7 +141,7 @@ index ae9a195..ca58912 100644
 +        let g = gaps();
 +        let asked = Asked { before: Some(kept), ..live(new) };
 +        let both = ask(&mut host, asked).cpu.expect("counted").ns;
-+        show(round, "resumed", t1 - t0, both - first, g);
++        show(round, "resumed", (t0, t1), both - first, g);
 +        assert!(host.kill(new));
 +    }
 +    assert!(gaps()[0] == u64::MAX, "show the console");
