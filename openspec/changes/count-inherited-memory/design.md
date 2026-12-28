@@ -69,7 +69,7 @@ holder follows the rule:
 | Page cache | its pages count for nobody |
 | Cell without a limit | no member; pages it shares are the host's before another holder counts them (below) |
 | Member whose limit is removed | stays a member (below) |
-| KV index | drops its reference with the last cell's, under its lock, so it never holds a page alone. A block it finds counts for one cell more: `+1` to a pot of the index, `-1` when a cell that is not the last gives it back |
+| KV index | drops its reference with the last cell's, under its lock, so it never holds a page alone. A block it finds counts for one cell more: `+1` to `RESERVE`, `-1` when a cell that is not the last gives it back. A resumed cell gives its KV back once its sessions have read it |
 | File blocks | a pot of their own (D7) |
 
 **A cell's first limit.** Cells without a limit share pages nobody counts.

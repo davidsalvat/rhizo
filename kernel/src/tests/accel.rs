@@ -14,6 +14,7 @@ use alloc::format;
 use alloc::string::String;
 use rhizo_accel::greet::{Key, TEST_KEY};
 use rhizo_cap::{AccelBudget, AccelTerms, Actor, Object, Rights};
+use rhizo_cell::quota::Quota;
 use rhizo_snapshot::Session;
 
 /// This area's tests, in execution order.
@@ -63,6 +64,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_turn_of_max_0_appends_only),
     ktest_case!(ten_forks_one_cache_write),
     ktest_case!(kv_frames_shared_within_a_domain),
+    ktest_case!(kv_frames_shared_are_set_aside),
     ktest_case!(kv_frames_never_shared_across_domains),
 ];
 
@@ -1400,6 +1402,50 @@ fn kv_frames_shared_within_a_domain() {
     drop_all(&mut host, [a, b]);
     assert_eq!(Host::kv_kept_frames(), kept, "freed with the last holder");
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Memory shared by forks": the KV frames that
+/// suspended cells with a memory limit share count in full for each, and are
+/// set aside for each but one until it goes. A cell resumed lazily lets go of
+/// them at once, as it counts them no more.
+fn kv_frames_shared_are_set_aside() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let promised = || crate::memory::RESERVE.promised();
+    let kept = Host::kv_kept_frames();
+    let mut host = Host::new();
+    let [source, alone] = kv_cells(&mut host);
+    let limit = Quota {
+        memory: 16 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(source, limit) && host.set_quota(alone, limit));
+    let copies = host.fork(source, 2).expect("fork");
+    let [a, b, c] = suspend_all(&mut host, [source, copies[0], copies[1]]);
+    let kv = kv_frames(&a).len() as u64;
+    assert_ne!(kv, 0);
+    let lazily = |host: &mut Host, snapshot| {
+        host.resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"))
+    };
+    let c = lazily(&mut host, c);
+    let left = hierarchy::left(&mut host, None);
+    assert_eq!(promised(), left + kv, "two hold them");
+    drop_all(&mut host, [a]);
+    assert_eq!(promised(), hierarchy::left(&mut host, None), "one");
+    drop_all(&mut host, [b]);
+    assert_eq!(promised(), hierarchy::left(&mut host, None), "none");
+    assert_eq!(Host::kv_kept_frames(), kept, "freed with the last");
+
+    let [snapshot] = suspend_all(&mut host, [alone]);
+    assert_eq!(Host::kv_kept_frames() - kept, kv_frames(&snapshot).len());
+    let alone = lazily(&mut host, snapshot);
+    assert_eq!(Host::kv_kept_frames(), kept, "let go of at the resume");
+    assert_eq!(promised(), hierarchy::left(&mut host, None), "resumed");
+    assert!(host.kill(c) && host.kill(alone));
+    assert_eq!(promised(), 0, "all of it back");
 }
 
 /// Spec `accelerators`, "Same prompt in two domains" (task 2.3, design
