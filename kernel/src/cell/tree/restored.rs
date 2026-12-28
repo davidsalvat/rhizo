@@ -227,14 +227,15 @@ impl Host {
         }
     }
 
-    /// Suspended cell `self.suspended[at]` ends: its handles go as a live
-    /// cell's do (the tree names a cell without children in no
-    /// [`Ended::gone`](rhizo_cap::Ended)), and its node ends at the
-    /// next [`settle`](Self::settle).
+    /// Suspended cell `self.suspended[at]` ends: its handles and its
+    /// network go as a live cell's do (the tree names a cell without
+    /// children in no [`Ended::gone`](rhizo_cap::Ended)), and its node ends
+    /// at the next [`settle`](Self::settle).
     pub(super) fn end_suspended(&mut self, at: usize) {
         let id = self.suspended[at].id;
         let (cpu_ns, aside) = self.drop_waiting(at);
         self.forget_signals(id);
+        forget_network(id);
         self.cell_left(id, Ending::Killed);
         self.ends.push(End { id, cpu_ns, aside });
     }

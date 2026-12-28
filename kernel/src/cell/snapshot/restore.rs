@@ -230,13 +230,11 @@ impl Host {
         // Only a suspend with sessions open maps it, and they stay open
         // while the cell is suspended; a snapshot from bytes may hold
         // anything there (change `kv-range-stays-empty`).
-        if (origin == 0 || accel::any_session() && lazy.snapshot().has_handles())
-            && accel::has_kv_pages(lazy.snapshot())
-        {
-            lazy.discard(
-                rhizo_cell::KV_BASE,
-                rhizo_cell::KV_END - rhizo_cell::KV_BASE,
-            );
+        let kv_len = rhizo_cell::KV_END - rhizo_cell::KV_BASE;
+        let has_kv = (origin == 0 || accel::any_session() && lazy.snapshot().has_handles())
+            && accel::has_kv_pages(lazy.snapshot());
+        if has_kv {
+            lazy.discard(rhizo_cell::KV_BASE, kv_len);
         }
         // Resumed into another domain than it was taken in (a suspended
         // cell moved meanwhile, a copy of a template's snapshot), it first
@@ -346,6 +344,10 @@ impl Host {
         }
         // Not `then_some`, which copies it once more.
         if lazy.left > 0 {
+            if has_kv {
+                // Its sessions have read it, and it counts for nobody now.
+                lazy.give_up(rhizo_cell::KV_BASE, kv_len);
+            }
             live.demand.lazy = Some(lazy);
         }
         live.demand.wx = wx;

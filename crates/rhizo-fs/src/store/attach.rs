@@ -241,8 +241,14 @@ impl Last {
     };
 }
 
+/// Blocks of files that one call of [`Attach::done`] goes through at most,
+/// give or take a part of a map. With more left, the next request reads
+/// again what comes next.
+pub(super) const TOUCHED_MAX: u64 = 1 << 18;
+
 /// Reads a volume from its region, a request at a time, and checks all of
-/// it. Writes nothing.
+/// it. Writes nothing. What it does grows with the blocks of the volume and
+/// of its log.
 #[derive(Debug)]
 pub struct Attach {
     crc: Checksum,
@@ -264,16 +270,26 @@ enum Stage {
         scan: Box<Scan>,
     },
     /// The last record, for the CRCs of the blocks it wrote: its next
-    /// block, the blocks to look at before that, and the chain before it.
+    /// block, the blocks to look at before that and how many there were so
+    /// far, and the chain before it.
     Check {
         at: u64,
         end: End,
         sums: Vec<(u32, u32)>,
+        wrote: usize,
         chain: u32,
     },
-    /// The log up to its end, for the tree.
+    /// The log up to its end, for the tree: the next block, and how many of
+    /// its changes were applied.
     Apply {
         at: u64,
+        changes: usize,
+        end: End,
+        tree: Box<Tree>,
+    },
+    /// The files' maps, each in one piece: the next node.
+    Maps {
+        ino: usize,
         end: End,
         tree: Box<Tree>,
     },
@@ -319,6 +335,8 @@ impl Attach {
                 (room.data_at() + u64::from(first), count)
             }
             Stage::Apply { at, end, .. } => log(*at, end.blocks),
+            // It needs nothing of the disk but its answer, to go on then.
+            Stage::Maps { .. } => (0, 1),
             Stage::Over { .. } => return None,
         };
         Some((self.entry.start + at, count))
@@ -366,6 +384,7 @@ impl Attach {
                         at: end.last_at,
                         end,
                         sums: Vec::new(),
+                        wrote: 0,
                         chain: 0,
                     };
                 }
@@ -374,6 +393,7 @@ impl Attach {
                 at,
                 end,
                 sums,
+                wrote,
                 chain,
             } => {
                 if sums.is_empty() {
@@ -385,6 +405,10 @@ impl Attach {
                         again::written(frame.payload, &shape, sums)?;
                     }
                     *at += count as u64;
+                    // A commit's blocks were all in the cache as it began.
+                    *wrote += sums.len();
+                    let most = shape.cache as usize;
+                    format::check(*wrote <= most, "a commit larger than the cache")?;
                 } else {
                     let mut looked = sums.iter().zip(&blocks);
                     let whole = looked.all(|((_, sum), b)| (self.crc)(&b[..]) == *sum);
@@ -413,24 +437,51 @@ impl Attach {
                     self.stage = apply(*end, shape);
                 }
             }
-            Stage::Apply { at, end, tree } => {
+            Stage::Apply {
+                at,
+                changes,
+                end,
+                tree,
+            } => {
+                let until = tree.touched + TOUCHED_MAX;
                 for b in &blocks {
                     let frame = log.frame(b).ok_or(CHANGED)?;
-                    for change in format::changes(frame.payload) {
-                        tree.apply(change?)?;
+                    for change in format::changes(frame.payload).skip(*changes) {
+                        if tree.touched >= until || !tree.apply(change?, until)? {
+                            return Ok(());
+                        }
+                        *changes += 1;
                     }
+                    *at += 1;
+                    *changes = 0;
                 }
-                *at += count as u64;
                 if *at == end.blocks {
                     tree.check()?;
                     let empty = Box::new(Tree::new(shape));
                     let tree = core::mem::replace(tree, empty);
-                    self.stage = Stage::Over { end: *end, tree };
+                    self.stage = maps(0, *end, tree, until);
                 }
+            }
+            Stage::Maps { ino, end, tree } => {
+                let until = tree.touched + TOUCHED_MAX;
+                let empty = Box::new(Tree::new(shape));
+                let tree = core::mem::replace(tree, empty);
+                self.stage = maps(*ino, *end, tree, until);
             }
             Stage::Over { .. } => {}
         }
         Ok(())
+    }
+
+    /// Blocks of files it went through so far, for tests.
+    #[cfg(test)]
+    pub(super) fn touched(&self) -> u64 {
+        match &self.stage {
+            Stage::Apply { tree, .. } | Stage::Maps { tree, .. } | Stage::Over { tree, .. } => {
+                tree.touched
+            }
+            _ => 0,
+        }
     }
 
     /// The commit that was dropped, if the last one did not check: the
@@ -464,7 +515,10 @@ impl Attach {
                     t.names += view::names_of(&entries);
                     Node::Dir { entries, parent }
                 }
-                Body::File { size, blocks } => Node::Stored(Stored { size, map: blocks }),
+                Body::File { size, blocks } => Node::Stored(Stored {
+                    size,
+                    map: blocks.flat,
+                }),
             };
             t.inodes.push(Some(Arc::new(Inode { links: 1, node })));
         }
@@ -489,6 +543,21 @@ const ACKNOWLEDGED: &str = "a commit that was acknowledged";
 const CHANGED: Refused = Refused::Corrupt("a log that changes");
 
 fn apply(end: End, shape: Shape) -> Stage {
-    let tree = Box::new(Tree::new(shape));
-    Stage::Apply { at: 0, end, tree }
+    Stage::Apply {
+        at: 0,
+        changes: 0,
+        end,
+        tree: Box::new(Tree::new(shape)),
+    }
+}
+
+/// Puts the maps of `tree` in one piece each, from node `ino` on.
+fn maps(mut ino: usize, end: End, mut tree: Box<Tree>, until: u64) -> Stage {
+    while ino < tree.nodes.len() {
+        if !tree.flatten(ino, until) {
+            return Stage::Maps { ino, end, tree };
+        }
+        ino += 1;
+    }
+    Stage::Over { end, tree }
 }
