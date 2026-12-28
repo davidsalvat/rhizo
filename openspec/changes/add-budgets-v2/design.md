@@ -88,8 +88,7 @@ its own.
   cell's budgeted descendants to the cell, or back to its owner. The
   check runs on the result: every owner's carved budgets must fit it.
   `reparent` runs the same check under the new parent. `end` gives
-  everything back, since nothing is stored and the sums are made when
-  asked (the tree's rule today).
+  everything back. What is left of each budget is kept beside it (D11).
 - **Copies.** `add_copies` and a live fork give each copy its source's
   `net`. A copy that has its own budget is carved again from the owner,
   and the copies are refused if they do not fit.
@@ -142,11 +141,9 @@ number):
 - the limit of connections;
 - a `starved` bit per direction.
 
-Each network that charges a bucket maps to it in a sorted table.
-`Net::set_budgets(rows)` sets the whole table, each network with its
-owner and the owner's budget, keeping the tokens of the buckets that
-stay. `drop_network` and `rename_network` keep the table as
-they keep policies today.
+A network charges the nearest bucket at or above its cell. The sockets
+keep each network's parent in a sorted table and follow the tree's
+changes (D11), keeping the tokens of the buckets that stay.
 
 **Charged, only for sockets through the card:**
 - `send` on a `State::Wire` socket writes at most the out tokens, and
@@ -477,6 +474,60 @@ Tasks 1.1, 1.2 and 1.3 run in parallel and share no file.
 - **The budget is not a secret:** a cell sees its own budget only
   through `EAGAIN` and `ENOBUFS`.
 
+## D11. A change updates only the budgets it touches
+
+**In the tree.**
+
+- Each budget keeps what is left of it beside what is carved from it.
+  A part with no limit stays without one. A cell that comes, goes or
+  changes its budget changes what is left of one budget: its owner's.
+- Setting a cell's first budget needs the sum of those below it. That
+  walk stops at the first budget down each branch. If it passes many
+  more cells than there are budgets, one pass over the budgets takes its
+  place.
+- While any cell has a budget, the tree notes each cell that comes or
+  goes, and each whose parent, identifier or budget changes
+  (`Tree::take_touched`). It notes "all" instead at the first budget,
+  past 256 cells, or without memory for the note.
+
+**In the sockets.**
+
+- `Net::follow_budgets` follows the cells noted: each has its parent and
+  its bucket set, or is dropped. For "all" it makes one pass over the
+  tree, in the order of both tables.
+- The table holds each network's parent, not its owner. A budget set
+  high up is then one bucket, however many cells are below it, and a
+  subtree moved is one row. Nothing here has to go in parts.
+- A charge looks for the nearest bucket from its own network up: one
+  look for a cell with its own budget, and at most `DEPTH_MAX` steps for
+  one that shares its owner's.
+- The tree alone says when a budget goes. `drop_network` and
+  `rename_network` no longer touch the table: a cell that ended under a
+  walk (`tree-in-parts`) keeps its budget over the cells below it until
+  its node goes.
+
+**When a new budget holds.** The buckets follow under the sockets' lock,
+in the same hold as the change of the tree. No system call finds the new
+tree with an old budget. A lowered budget keeps no more tokens than its
+new depth.
+
+**The next deadline.** `NEXT_DEADLINE` takes the lesser of itself and
+each clock set. It is computed again only when a deadline is due. A
+deadline removed, or stopped by a suspend, may leave it early: that
+costs one look, never a late action.
+
+**Verified against the whole tree.** Two property tests hold the notes,
+and what each network charges, against the walk over the whole tree
+after any changes. That walk is in the tests only.
+
+**Alternatives that lost:**
+
+- **A row with each network's owner.** A budget set high up changes the
+  row of every cell below. That would have to go in parts, with the old,
+  wider budget still charged between them.
+- **No table, the tree read at each charge.** The card is polled by the
+  host while no tree is lent to the system calls.
+
 ## As built
 
 Tasks 2.1 and 2.2:
@@ -484,15 +535,14 @@ Tasks 2.1 and 2.2:
 - **The hook is in `tree_mut`, not in `sync`: decided by the
   coordinator.** Every tree change goes through `tree_mut`, and copies,
   a resume's rekey and endings change networks as well as limits. Once a
-  budget or deadline was ever set, each change gives the sockets the
-  whole table (`Net::set_budgets`) and `NEXT_DEADLINE` the next
-  deadline. Before that, it costs one relaxed load.
+  budget or deadline was ever set, the sockets follow each change
+  (`Net::follow_budgets`) and `NEXT_DEADLINE` the clocks set (D11).
+  Before that, it costs one relaxed load.
 - **`ANY` and `NEXT_DEADLINE` are statics: decided by the
   coordinator.** A control kernel has one host. In tests, a stale `true`
   costs work, never correctness.
-- **`Net::set_budget` (one row) is removed in 3.x: decided by the
-  coordinator** (rule 10). Only tests used it. Its tests set the table
-  with `set_budgets` and keep every assertion.
+- **`Net::set_budget` gives one network a bucket with no tree:** the
+  benchmarks and the tests of the bucket itself use it.
 
 Tasks 3.1 and 3.2:
 
@@ -524,9 +574,9 @@ Tasks 6.1 and 6.2:
   kernel's benchmarks, as `net.egress_check_insns` does through
   `Net::allows`. Their code is unchanged.
 - **`net.tcp_rtt_budget_us` gives the bucket to the sockets directly**
-  (`Net::set_budgets` with one row), not through `Host::set_budgets`.
-  That would set `ANY` for the rest of the boot, so every tree change
-  after it would resync the buckets. The counts of the later passes
+  (`Net::set_budget`), not through `Host::set_budgets`.
+  That would set `ANY` for the rest of the boot, so the sockets would
+  follow every tree change after it. The counts of the later passes
   (the PMU's, which win under `-icount`) would then move. The card path
   it measures is the same.
 - **`cell.snapshot_bytes` +24 comes with task 4.2**, which adds the

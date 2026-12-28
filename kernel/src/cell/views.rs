@@ -416,13 +416,14 @@ impl Host {
             Ok(done) => return Some(done),
             Err(bytes) => bytes,
         };
-        if !image::set_aside(bytes, 0, 0) {
-            VIEWS.with(|t| t.to_end.push(holder));
-            return None;
-        }
-        let done = on_files(self, true);
-        memory::release_aside();
-        done?.ok()
+        // A cell that lost it while it is restored holds memory already.
+        memory::beside(|| {
+            let Some(_aside) = hold(bytes) else {
+                VIEWS.with(|t| t.to_end.push(holder));
+                return None;
+            };
+            on_files(self, true)?.ok()
+        })
     }
 
     /// Ends the cells and templates that lost a view without the memory for
@@ -661,19 +662,17 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Option<Vec<u8>> {
-        let crc = crate::arch::mem::crc32c;
-        // A first export, and what is decoded from it.
+        // A first export, and what is decoded from it: checked, then read.
         let held = snapshot.held_bytes();
-        if !cells_may_take(held) {
-            return None;
-        }
-        let bytes = snapshot.export(&DirectMap, crc);
-        if !cells_may_take(Snapshot::decode_room(&bytes)) {
-            return None;
-        }
-        let mut out = Snapshot::from_bytes(bytes, user::MACHINE, crc).ok()?;
+        let bytes = exported(snapshot)?;
+        let mut out = {
+            let _aside = hold(Snapshot::decode_room(&bytes))?;
+            Snapshot::from_bytes(bytes, user::MACHINE, crate::arch::mem::crc32c).ok()?
+        };
+        let aside = hold(out.restore_room())?;
         let mut handles = out.handles();
         let mut fs = out.files();
+        drop(aside);
         let points = fs.detached();
         let stored = |h: &rhizo_snapshot::Handle| {
             let volume = matches!(h.kind, HandleKind::Volume { .. });
@@ -705,9 +704,7 @@ impl Host {
         });
         // Then the export grows by the volumes, and is exported again.
         let volumes: u64 = named.iter().map(|(_, v)| v.charged()).sum();
-        if !cells_may_take(held + 2 * volumes) {
-            return None;
-        }
+        let aside = hold(held + 2 * volumes)?;
         for (at, volume) in named {
             let Some((path, _, false)) = points.get(at) else {
                 continue; // its own volume: its files are there already
@@ -722,8 +719,8 @@ impl Host {
                 h.socket = kept.binary_search(&at).ok().map(|at| at as u32);
             }
         }
-        let set =
-            out.set_files(&fs) && out.set_handles(&handles) && cells_may_take(out.held_bytes());
-        set.then(|| out.export(&DirectMap, crc))
+        let set = out.set_files(&fs) && out.set_handles(&handles);
+        drop(aside);
+        set.then(|| exported(&out))?
     }
 }

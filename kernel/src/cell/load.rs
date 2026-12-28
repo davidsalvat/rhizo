@@ -17,7 +17,7 @@ const PIECES: usize = 64;
 
 const LIMITS: Limits = Limits {
     machine: user::MACHINE,
-    may: cells_may_take,
+    may: changes::hold_next,
     crc: crc32c,
     on: crc32c_on,
     release: release_frame,
@@ -55,9 +55,7 @@ enum Read {
 impl Load {
     /// Room for a file of `size` bytes; `None` if cells may not take it.
     pub fn new(size: u64) -> Option<Self> {
-        if !cells_may_take(size) {
-            return None;
-        }
+        let _aside = hold(size)?;
         let size = usize::try_from(size).ok()?;
         Some(Self {
             size,
@@ -86,6 +84,7 @@ impl Load {
     /// Reads a part of the file, all of which came; returns whether there is
     /// more to read. `host` has the module a diff is against.
     pub(super) fn part(&mut self, host: &Host) -> Result<bool, Transfer> {
+        let _aside = changes::Aside::of_steps();
         let Self {
             size,
             pieces,

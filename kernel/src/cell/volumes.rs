@@ -1246,7 +1246,9 @@ pub fn record_durable(snapshot: &mut Snapshot) -> bool {
     if !snapshot.has_handles() {
         return true;
     }
-    let mut handles = snapshot.handles();
+    let Some(mut handles) = recorded_handles(snapshot) else {
+        return false;
+    };
     let mut any = false;
     for h in &mut handles.handles {
         if let HandleKind::Volume { id, commit } = &mut h.kind {

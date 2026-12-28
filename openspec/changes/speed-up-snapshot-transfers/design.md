@@ -163,8 +163,8 @@ the export and the record, and `file_load_until_reply_us`, which holds
 `load`), at 128 MiB under KVM before this change: about 19.5 ms and 18
 ms. Both pass 5 ms, so each is a task of its own (3.1, 3.2), not cut
 here. The rate beside a busy cell and the longest wait of that cell are
-the breakdown lines `file_save_busy_us`, `file_load_busy_us` and
-`file_save_load_cell_wait_us`.
+the breakdown lines `file_save_busy_us`, `file_load_busy_us`,
+`file_save_cell_wait_us` and `file_load_cell_wait_us`.
 
 One transfer moves at a time, and how long it lasts depends on the host at
 its other end: only the minimum rate ends it. Other saves and loads wait

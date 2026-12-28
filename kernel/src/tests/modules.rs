@@ -687,8 +687,9 @@ fn resumes() {
     let copy = host.fork(agent, 1).expect("a fork")[0];
     wake(&mut host, copy);
     adds(&mut host, copy, own);
+    // Not woken: a template's copy starts with its sleep over, if it slept.
+    host.run(|h| h.asleep(copy));
     assert!(host.freeze(copy));
-    // Not woken: a template's copy starts with its sleep over.
     let second = host.spawn_from_template(copy, true, true).expect("a copy");
     adds(&mut host, second, own);
     assert!(host.kill(second) && host.drop_template(copy));

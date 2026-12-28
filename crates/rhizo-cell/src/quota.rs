@@ -100,14 +100,13 @@ pub struct Meter {
     /// Those of `ahead` that exist: the snapshot holds them, so nothing is
     /// set aside for them (design D6 of `count-inherited-memory`).
     there: Counter<u64>,
-    /// Those of `there` the page being restored has.
+    /// Those of `there` the page being restored has, and
+    /// [`RESTORING`](Self::RESTORING) while frames are taken for one.
     coming: Counter<u64>,
     /// What `used` may reach: the limit less `ahead`.
     cap: Counter<u64>,
     /// The limit less `there`: what it leaves above `used` is set aside.
     room: Counter<u64>,
-    /// Whether frames are taken for a page that is being restored.
-    restoring: Counter<bool>,
     /// Frames, page tables included, a cell without a limit took to copy
     /// what it shares since the host last forked it (design D3 of
     /// `finite-default-limits`). A copy unmapped later still counts: nothing
@@ -124,6 +123,8 @@ pub struct Meter {
     queues: Counter<u64>,
     /// The pot of its family.
     pot: Option<Arc<Pot>>,
+    /// The pot of the file data it shares with its copies, or its source.
+    files: Option<Arc<FilePot>>,
 }
 
 /// Frames the cells of one family of forks count and have not taken: what
@@ -135,6 +136,61 @@ pub struct Meter {
 /// other holder goes meanwhile.
 #[derive(Debug, Default)]
 struct Pot(AtomicI64);
+
+/// Frames set aside in [`RESERVE`] for blocks of files that several cells of
+/// a family of forks count (design D7 of `count-inherited-memory`): a block
+/// `n` of them count is there `n - 1` times. Not exact, as a block nobody
+/// counts looks the same, so it never goes below zero: once it is empty,
+/// what others hold is not given back. What is left goes with the family.
+///
+/// Cells change it on several CPUs, with no lock between them: each lets go
+/// of a block before it takes its frame here. A copy of a block takes its
+/// frame first, and puts it back if it turns out that nobody else held the
+/// block by then. While one does so (from bit 48), a pot that looks short
+/// may not be: others wait for it, a few microseconds at most.
+#[derive(Debug, Default)]
+struct FilePot(AtomicU64);
+
+impl FilePot {
+    const COPYING: u64 = 1 << 48;
+
+    /// Takes `blocks` out, or all there are; returns how many.
+    fn take(&self, blocks: u64) -> u64 {
+        loop {
+            let was = self.0.load(Ordering::Acquire);
+            let had = was % Self::COPYING;
+            if had < blocks && was >= Self::COPYING {
+                core::hint::spin_loop();
+                continue;
+            }
+            let (taken, order) = (blocks.min(had), Ordering::AcqRel);
+            let set = (self.0).compare_exchange(was, was - taken, order, Ordering::Relaxed);
+            if set.is_ok() {
+                return taken;
+            }
+        }
+    }
+
+    /// Takes one for a copy to be made, until [`end_copy`](Self::end_copy);
+    /// if there is none, whether one may be put back.
+    fn start_copy(&self) -> Result<(), bool> {
+        let start =
+            |was: u64| (!was.is_multiple_of(Self::COPYING)).then(|| was - 1 + Self::COPYING);
+        let started = (self.0).fetch_update(Ordering::AcqRel, Ordering::Acquire, start);
+        started.map(|_| ()).map_err(|was| was >= Self::COPYING)
+    }
+
+    fn end_copy(&self, made: bool) {
+        let done = Self::COPYING - u64::from(!made);
+        self.0.fetch_sub(done, Ordering::AcqRel);
+    }
+}
+
+impl Drop for FilePot {
+    fn drop(&mut self) {
+        RESERVE.shift(*self.0.get_mut() % Self::COPYING, 0);
+    }
+}
 
 /// Frames a 2 MiB page counts in a family: its own, and the page table a
 /// split needs, so that a cell at its limit can always split one.
@@ -211,12 +267,12 @@ impl Meter {
             coming: Counter::new(0),
             cap: Counter::new(limit),
             room: Counter::new(limit),
-            restoring: Counter::new(false),
             copied: Counter::new(0),
             budget: Counter::new(0),
             rooms: Counter::new(0),
             queues: Counter::new(0),
             pot: None,
+            files: None,
         }
     }
 
@@ -251,6 +307,72 @@ impl Meter {
     pub fn fork(&self) -> Option<(Self, i64)> {
         let shared = self.pages() - 1;
         self.member(shared).map(|m| (m, shared as i64))
+    }
+
+    /// Has `copy`, a [fork](Self::fork) of this meter, count the file blocks
+    /// this one counts, of the `blocks` its cell has (design D7 of
+    /// `count-inherited-memory`). Returns how many the pot got for them, for
+    /// the caller to add to the [`RESERVE`] as [`fork`](Self::fork)'s.
+    #[must_use]
+    pub fn fork_files(&mut self, copy: &mut Self, blocks: u64) -> i64 {
+        let count = blocks.min((self.heap.get() - self.queues.get()) / FRAME_SIZE);
+        if count == 0 {
+            return 0;
+        }
+        let pot = self.files.get_or_insert_default();
+        pot.0.fetch_add(count, Ordering::Relaxed);
+        copy.files = Some(pot.clone());
+        copy.heap.set(count * FRAME_SIZE);
+        copy.used.set(copy.used() + count);
+        count as i64
+    }
+
+    /// Whether the cell counts file data that other cells may count too.
+    #[inline(always)]
+    pub fn shares_files(&self) -> bool {
+        self.files.is_some()
+    }
+
+    /// Counts `blocks` of file data fewer, which the cell gave up and others
+    /// still hold: as many as the pot has.
+    pub fn gave_up_files(&self, blocks: u64) {
+        let taken = self.files.as_ref().map_or(0, |pot| pot.take(blocks));
+        // What the limit leaves first: no frame looks free in between.
+        self.credit(taken * FRAME_SIZE);
+        RESERVE.shift(taken, 0);
+    }
+
+    /// Takes the frame of the cell's own copy of a counted block, which
+    /// others hold, out of the pot, for the kernel to take next and until
+    /// [`end_file_copy`](Self::end_file_copy). If there is none, whether to
+    /// look again: another cell may be about to put one back, or to let go of
+    /// the block.
+    pub fn start_file_copy(&self) -> Result<(), bool> {
+        self.files.as_ref().ok_or(false)?.start_copy()?;
+        RESERVE.shift(1, 0);
+        Ok(())
+    }
+
+    /// That copy is made, or was not: others let go of the block before the
+    /// cell did. Comes before anything else is taken out of the pot.
+    pub fn end_file_copy(&self, made: bool) {
+        if let Some(pot) = &self.files {
+            RESERVE.shift(0, u64::from(!made));
+            pot.end_copy(made);
+        }
+    }
+
+    /// The cell goes on as `to`, whose files then are the cell's.
+    pub fn hand_files(&mut self, to: &mut Self) {
+        to.files = self.files.take();
+    }
+
+    /// The cell's files are gone, and others hold `blocks` of them: what the pot
+    /// had for those, for the caller to take from the [`RESERVE`] once the
+    /// meter has [ended](Self::end).
+    #[must_use]
+    pub fn leave_files(&mut self, blocks: u64) -> u64 {
+        self.files.take().map_or(0, |pot| pot.take(blocks))
     }
 
     /// A meter without a limit for `pages` of the pages this one counts,
@@ -613,6 +735,21 @@ impl Meter {
         }
     }
 
+    /// The bit of `coming`, above any count, that says so.
+    const RESTORING: u64 = 1 << 63;
+
+    /// Whether frames are taken for a page that is being restored.
+    #[inline(always)]
+    fn is_restoring(&self) -> bool {
+        self.coming.get() & Self::RESTORING != 0
+    }
+
+    /// Frames the snapshot holds of the page being restored.
+    #[inline(always)]
+    fn coming(&self) -> u64 {
+        self.coming.get() & !Self::RESTORING
+    }
+
     /// Whether the cell may take nothing more.
     #[inline]
     pub fn is_full(&self) -> bool {
@@ -650,11 +787,9 @@ impl Meter {
     /// holds, for the cell to adopt.
     pub fn restoring<R>(&self, there: u64, restore: impl FnOnce() -> R) -> R {
         let (was, ahead) = (self.used(), self.ahead.get());
-        self.restoring.set(true);
-        self.coming.set(there);
+        self.coming.set(there | Self::RESTORING);
         let r = restore();
         self.coming.set(0);
-        self.restoring.set(false);
         let taken = self.used().saturating_sub(was);
         let left = ahead.saturating_sub(taken);
         if left != self.ahead.get() {
@@ -667,7 +802,7 @@ impl Meter {
     /// from now on, or no longer (`back`). What was
     /// [expected](Self::expect) of them stays out of what is set aside.
     fn take_over(&self, count: u64, back: bool) {
-        let coming = self.coming.get();
+        let coming = self.coming();
         // All three move alike for a page the snapshot held: what is set
         // aside stays, and this runs for each page of a resume.
         let was = (count != coming).then(|| self.held());
@@ -938,7 +1073,7 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
     #[inline(never)]
     fn take_expected(&mut self, size: PageSize, used: u64) -> Option<u64> {
         let meter = self.meter;
-        if !meter.restoring.get() {
+        if !meter.is_restoring() {
             self.frames.over_limit();
             return None;
         }
@@ -1125,9 +1260,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         };
         let used = self.meter.used() + count;
         // One being restored is the cell's already, whatever the limit.
-        let fits = used <= self.meter.cap.get() || self.meter.restoring.get();
+        let fits = used <= self.meter.cap.get() || self.meter.is_restoring();
         match fits {
-            true if self.meter.coming.get() != 0 => self.meter.take_over(count, false),
+            true if self.meter.coming() != 0 => self.meter.take_over(count, false),
             true => self.meter.set_used(used),
             false => {}
         }
@@ -1135,7 +1270,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     }
 
     fn unadopt(&mut self, phys: u64, size: PageSize) {
-        if self.meter.coming.get() != 0 {
+        if self.meter.coming() != 0 {
             let count = match self.meter.is_family() {
                 _ if self.frames.is_kept(phys) => return,
                 true => count(size),
@@ -1167,6 +1302,22 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.meter.recount(bytes, queues)
     }
 
+    fn shares_files(&self) -> bool {
+        self.meter.shares_files()
+    }
+
+    fn gave_up_files(&mut self, blocks: u64) {
+        self.meter.gave_up_files(blocks);
+    }
+
+    fn start_file_copy(&mut self) -> Result<(), bool> {
+        self.meter.start_file_copy()
+    }
+
+    fn end_file_copy(&mut self, made: bool) {
+        self.meter.end_file_copy(made);
+    }
+
     fn copied(&mut self, frames: u64) -> u64 {
         let copied = self.meter.copied() + frames;
         self.meter.set_copied(copied);
@@ -1176,6 +1327,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
 
 #[cfg(test)]
 mod family_tests;
+
+#[cfg(test)]
+mod file_tests;
 
 #[cfg(test)]
 mod queue_tests;

@@ -77,7 +77,7 @@ pub(super) fn change_with<R>(
             true => take(live, need, &aside).ok_or(Error::NoMemory)?,
             false => 0,
         };
-        let before = holds(live);
+        let (before, gave) = (holds(live), kept(live));
         if copies.is_some() {
             live.fs.grant();
             live.fs.lend(lent);
@@ -92,6 +92,7 @@ pub(super) fn change_with<R>(
         }
         if more.is_some() {
             let after = holds(live);
+            (live.frames).gave_up_files((kept(live) - gave) / FRAME_SIZE);
             live.frames.credit(counted + before.saturating_sub(after));
             live.frames.bring(after.saturating_sub(before));
         }
@@ -114,14 +115,20 @@ fn limited(live: &Live) -> bool {
 /// what they gave back that others hold, which freed nothing (as a call of
 /// the cell counts it, design D3 of `finite-default-limits`).
 fn holds(live: &Live) -> u64 {
-    let kept = if limited(live) { 0 } else { live.fs.kept() };
-    rhizo_abi::files_hold(&live.fs) + kept
+    rhizo_abi::files_hold(&live.fs) + kept(live)
+}
+
+fn kept(live: &Live) -> u64 {
+    match limited(live) && !live.frames.shares_files() {
+        true => 0,
+        false => live.fs.kept(),
+    }
 }
 
 /// [`change_with`] for a cell no other CPU knows yet, or taken out of the
 /// scheduler: kept images are dropped if that is what it takes.
 pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>) -> Result<R> {
-    change_with(live, image::set_aside, |_| None, op)
+    memory::beside(|| change_with(live, image::set_aside, |_| None, op))
 }
 
 /// Sets memory aside for what `n` copies of `fs` take of their own as they
@@ -139,16 +146,80 @@ pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside>
     }
 }
 
-fn hold(bytes: u64) -> Option<Aside> {
+/// Sets `bytes` aside for what the kernel is about to make, until what this
+/// returns is dropped; `None` without the memory.
+pub(crate) fn hold(bytes: u64) -> Option<Aside> {
     image::set_aside(bytes, 0, 0).then_some(Aside(true))
 }
 
+/// [`hold`] of `bytes` for the next thing a step makes, in place of what it
+/// held for the last one and did not take; whether there is the memory. A
+/// step that asks so keeps an [`Aside::of_steps`].
+pub(super) fn hold_next(bytes: u64) -> bool {
+    memory::release_aside();
+    image::set_aside(bytes, 0, 0)
+}
+
+/// What a cell with a memory limit is suspended or restored with beyond what
+/// the limit leaves it, out of the kernel's reserve: at its limit it still
+/// is, beside a cell that took all it could (design D1 of
+/// `resume-files-once`).
+const SPARE: u64 = 64 << 10;
+
+/// [`hold`] for a cell for which a memory limit has `left` bytes set aside,
+/// `None` without one.
+pub(super) fn hold_own(bytes: u64, left: Option<u64>) -> Option<Aside> {
+    let own = left.map_or(0, |left| bytes.min(left + SPARE));
+    match bytes {
+        0 => Some(Aside::NONE),
+        _ => hold_beside(bytes - own, own),
+    }
+}
+
+/// [`hold`] of `bytes`, and of `own` that are set aside for a cell already.
+pub(super) fn hold_beside(bytes: u64, own: u64) -> Option<Aside> {
+    image::set_aside(bytes, own, 0).then_some(Aside(true))
+}
+
+/// `snapshot` as bytes that stand alone; `None` without the memory for them.
+#[cfg_attr(
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+)]
+pub(crate) fn exported(snapshot: &Snapshot) -> Option<Vec<u8>> {
+    let _aside = hold(export_room(snapshot))?;
+    Some(snapshot.export(&DirectMap, crate::arch::mem::crc32c))
+}
+
+/// What writing `snapshot` as a file takes: the file, and a note of each page.
+pub(crate) fn export_room(snapshot: &Snapshot) -> u64 {
+    snapshot.held_bytes() + snapshot.pages() as u64 + 4
+}
+
+/// The handles `snapshot` records; `None` without the memory for them.
+#[cfg_attr(
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+)]
+pub(crate) fn recorded_handles(snapshot: &Snapshot) -> Option<rhizo_snapshot::Handles> {
+    if !snapshot.has_handles() {
+        return Some(rhizo_snapshot::Handles::default());
+    }
+    let _aside = hold(snapshot.handles_room())?;
+    Some(snapshot.handles())
+}
+
 /// Memory this CPU holds for copies, if any ([`memory::set_aside`]).
-pub(super) struct Aside(bool);
+pub(crate) struct Aside(bool);
 
 impl Aside {
     /// None held.
     pub(super) const NONE: Self = Self(false);
+
+    /// What this CPU [holds next](hold_next) goes back when this is dropped.
+    pub(super) fn of_steps() -> Self {
+        Self(true)
+    }
 }
 
 impl Drop for Aside {

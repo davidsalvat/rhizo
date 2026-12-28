@@ -514,9 +514,9 @@ impl Host {
             let (number, bytes) = both
                 .filter_map(|end| net.channels().queued(end))
                 .fold((0, 0), |sum, q| (sum.0 + q.0, sum.1 + q.1));
-            if !cells_may_take(Handles::messages_room(number, bytes)) {
+            let Some(_aside) = hold(Handles::messages_room(number, bytes)) else {
                 return false;
-            }
+            };
             let mut queued: Vec<u32> = Vec::new();
             for &(k, i, end) in &ends {
                 let Some(n) = channels.iter().position(|&c| c == end >> 1) else {
@@ -545,16 +545,19 @@ impl Host {
             if linked && !snapshot.set_handles(&handles[k]) {
                 return None;
             }
-            let export = cells_may_take(snapshot.held_bytes())
-                .then(|| snapshot.export(&DirectMap, crate::arch::mem::crc32c));
+            let export = exported(snapshot);
             if let Some(recorded) = recorded {
                 let back = snapshot.set_handles(&recorded);
                 assert!(back, "no longer than with the links: no memory asked for");
             }
             out.push((parent, export?));
         }
-        cells_may_take(out.iter().map(|m| m.1.len() as u64).sum())
-            .then(|| bundle::encode(user::MACHINE, &out, crate::arch::mem::crc32c))
+        let _aside = hold(out.iter().map(|m| m.1.len() as u64).sum())?;
+        Some(bundle::encode(
+            user::MACHINE,
+            &out,
+            crate::arch::mem::crc32c,
+        ))
     }
 
     /// Loads `members`, a bundle's (design D13, subtree snapshots): each

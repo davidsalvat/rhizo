@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_save_outlives_its_cell_and_its_template),
     ktest_case!(every_way_out_gives_back_what_was_set_aside),
     ktest_case!(a_resume_refused_leaves_the_save_and_the_cell),
+    ktest_case!(a_resume_asks_for_the_files_the_save_has),
     ktest_case!(a_saved_cell_changes_domain_without_a_copy),
 ];
 
@@ -299,6 +300,51 @@ fn a_resume_refused_leaves_the_save_and_the_cell() {
     assert!(sent(&mut saved, None) == file, "the file is of before");
     freed(saved);
     drop((host, file));
+    assert_eq!(RESERVE.frames(), aside, "nothing set aside");
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Spec `snapshots`, "Resumed without room", during a save: the files that
+/// the resume decodes are in the snapshot the save has, of a cell loaded from
+/// bytes, where nobody noted their size. Refused, neither changes; resumed
+/// later, with pages still to restore, the save reads those files on.
+fn a_resume_asks_for_the_files_the_save_has() {
+    let before = memory_balance();
+    let aside = RESERVE.frames();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    host.run(|h| h.output(id) == Some(b"idle\n"));
+    let data = alloc::vec![7; 8 << 20];
+    assert!(host.write_file(id, b"/a", &data));
+    let snapshot = host.suspend(id).expect("live");
+    let file = whole(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let crc = crate::arch::mem::crc32c;
+    let mut snapshot =
+        Snapshot::from_bytes(file.clone(), crate::arch::user::MACHINE, crc).expect("valid");
+    snapshot.cap_quota(rhizo_cell::quota::Quota::DEFAULT); // as the control kernel does
+    let mut saved = begun(&mut snapshot, false);
+    // Another cell takes all but room for the rest of the snapshot.
+    let room = alloc::vec![1_u8; 4 << 20];
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
+    drop(room);
+    let held = RESERVE.frames();
+    let own = host.beside(&mut saved, snapshot).expect("both fit");
+    let refused = host.resume(own, Resume::Lazy, true, false);
+    let own = refused.expect_err("no room for its files");
+    let snapshot = host.take_lent().expect("lent");
+    saved.undo(own, &snapshot);
+    assert_eq!(RESERVE.frames(), held, "as it was");
+    assert!(host.kill(hog));
+    let id = resumed(&mut host, &mut saved, snapshot, Resume::Lazy);
+    assert!(host.pending_pages(id).is_some_and(|n| n > 0), "pending");
+    assert!(sent(&mut saved, None) == file, "the file is of before");
+    freed(saved);
+    assert!(matches!(host.read_file(id, b"/a"), Some(Ok(d)) if d == data));
+    assert!(host.kill(id));
+    drop((host, file, data));
     assert_eq!(RESERVE.frames(), aside, "nothing set aside");
     assert_eq!(memory_balance(), before, "every frame back");
 }
