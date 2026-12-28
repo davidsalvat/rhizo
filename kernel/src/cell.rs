@@ -89,6 +89,7 @@ mod tree;
 mod usage;
 mod views;
 mod volumes;
+mod walks;
 
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use accel::AccelBind;
@@ -147,6 +148,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use stopped::REFUSED_TABLES;
 use stopped::*;
 #[cfg(feature = "ktest")]
 pub use tree::reserved;
@@ -178,6 +181,9 @@ pub use volumes::{VolumeError, volume_result};
 pub use volumes::{hold_volume_sends, volume_asked, volume_number, volumes_served};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use volumes::{volume_commits, volumes_change};
+use walks::Walks;
+#[cfg(feature = "ktest")]
+pub use walks::{PART_CELLS, WALK_NS};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
