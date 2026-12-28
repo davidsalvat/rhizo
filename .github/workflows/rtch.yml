@@ -1,0 +1,63 @@
+name: pairs-rtch
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/rtch]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: cp probe/rtch.patch "$RUNNER_TEMP/" && git checkout --quiet c00719c && git apply "$RUNNER_TEMP/rtch.patch"
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          mkdir out
+          cargo xtask --arch x86_64 build --release | tee o.txt; cp "$(grep -E '^/.*' o.txt | tail -1)" out/hlt
+          cp target/debug/xtask out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: out
+          retention-days: 3
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: out
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm; sudo modprobe vhost_vsock || true; chmod +x out/*
+          { cat /proc/cpuinfo | grep -m1 'model name'; uname -r; grep . /sys/module/kvm/parameters/* /sys/module/kvm_*/parameters/* /sys/devices/system/cpu/cpuidle/* /sys/module/haltpoll/parameters/* 2>/dev/null; nproc; } > host.txt || true
+          run() { RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt out/xtask --arch x86_64 bench --workload control --vmm cloud-hypervisor --accel kvm > "$2" 2>&1 || true; }
+          curl -fsSL --retry 5 --retry-all-errors -o cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static && echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  cloud-hypervisor" | sha256sum -c && chmod +x cloud-hypervisor && sudo mv cloud-hypervisor /usr/local/bin/; sudo sysctl -w kernel.sched_schedstats=1; lscpu -e | tee -a host.txt; run 10 traced.txt; cp -r /tmp/traces . || true; head -c 600 traced.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rtch-${{ matrix.n }}
+          path: |
+            host.txt
+            traced.txt
+            traces
+          retention-days: 7

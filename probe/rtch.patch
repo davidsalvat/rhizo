@@ -1,0 +1,230 @@
+diff --git a/kernel/src/arch/x86_64/irq.rs b/kernel/src/arch/x86_64/irq.rs
+index f18534a..84e7236 100644
+--- a/kernel/src/arch/x86_64/irq.rs
++++ b/kernel/src/arch/x86_64/irq.rs
+@@ -312,10 +312,25 @@ pub fn wait_ns(ns: u64) {
+         write(reg, value); // one-shot for the wait
+     }
+     super::user::clear_before_halt();
+-    // SAFETY: `sti; hlt` enables interrupts only for the halt (the
+-    // instruction after `sti` runs before any interrupt), and the stub for
+-    // vectors 32 and 255 in ring 0 just returns.
+-    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+-    acknowledge();
++    use core::sync::atomic::Ordering::Relaxed;
++    use rhizo_hal::CycleCounter;
++    let c = super::timer::Counter;
++    let from = c.cycles();
++    if option_env!("RT_SPIN").is_some() {
++        let end = crate::cell::now_ns() + ns;
++        while crate::cell::now_ns() < end {}
++        stop_tick();
++    } else {
++        // SAFETY: `sti; hlt` enables interrupts only for the halt (the
++        // instruction after `sti` runs before any interrupt), and the stub for
++        // vectors 32 and 255 in ring 0 just returns.
++        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
++        acknowledge();
++    }
++    RT[0].store(from, Relaxed);
++    RT[1].store(c.cycles(), Relaxed);
++    RT[2].store(ns, Relaxed);
++    RT[3].fetch_add(1, Relaxed);
+     tick();
+ }
++pub static RT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+diff --git a/kernel/src/control.rs b/kernel/src/control.rs
+index 5cd5369..ffd1027 100644
+--- a/kernel/src/control.rs
++++ b/kernel/src/control.rs
+@@ -321,6 +321,7 @@ mod link {
+     }
+ }
+ 
++static RTS: crate::sync::Global<Vec<[u64; 6]>> = crate::sync::Global::new(Vec::new());
+ /// A request's outcome.
+ type Outcome = Result<Body, (Error, String)>;
+ 
+@@ -409,6 +410,12 @@ pub fn serve() {
+                     link::finish(server.vsock, FINISH_NS);
+                     accel::report();
+                     crate::stack::report();
++                    RTS.with(|v| {
++                        for r in v.iter() {
++                            use core::fmt::Write;
++                            let _ = core::writeln!(rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole), "rt {} {} {} {} {} {}", r[0], r[1], r[2], r[3], r[4], r[5]);
++                        }
++                    });
+                     return;
+                 }
+             }
+@@ -569,6 +576,14 @@ impl Server {
+             }
+             return false;
+         }
++        if request == Ok(Request::List) {
++            use core::sync::atomic::Ordering::Relaxed;
++            let w = crate::arch::irq::RT.each_ref().map(|a| a.load(Relaxed));
++            let over = self.start(id, request, t0);
++            let now = Counter.cycles();
++            RTS.with(|v| v.push([w[0], w[1], w[2], w[3], t0, now]));
++            return over;
++        }
+         self.start(id, request, t0)
+     }
+ 
+diff --git a/xtask/src/control/link.rs b/xtask/src/control/link.rs
+index 297da21..e7efeec 100644
+--- a/xtask/src/control/link.rs
++++ b/xtask/src/control/link.rs
+@@ -230,6 +230,7 @@ pub(super) fn read_frames(
+         if n == 0 {
+             break;
+         }
++        READ.store(tsc(), std::sync::atomic::Ordering::Relaxed);
+         let mut text = Vec::new();
+         for &byte in &buf[..n] {
+             match decoder.push(byte) {
+@@ -681,3 +682,8 @@ mod tests {
+         });
+     }
+ }
++
++pub static READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++pub fn tsc() -> u64 {
++    unsafe { core::arch::x86_64::_rdtsc() }
++}
+diff --git a/xtask/src/control/timing.rs b/xtask/src/control/timing.rs
+index 6245aa6..5017533 100644
+--- a/xtask/src/control/timing.rs
++++ b/xtask/src/control/timing.rs
+@@ -70,6 +70,9 @@ pub fn measure(
+     metrics: &mut Vec<Metric>,
+     skipped: &mut Vec<(String, String)>,
+ ) -> Result {
++    if let Some(kernels) = std::env::var_os("RT_KERNELS") {
++        return rt(vmms, kernels.to_str().unwrap(), accel);
++    }
+     let kernel = build_kernel(Profile::Release, &["control"])?;
+     for &vmm in vmms {
+         if vmm.unavailable_reason(accel).is_some() {
+@@ -499,3 +502,106 @@ pub(super) fn chat_line(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>) -> Result
+         }
+     }
+ }
++
++fn sh(script: &str) -> String {
++    let out = Command::new("sudo").args(["-n", "sh", "-c", script]).output().unwrap();
++    String::from_utf8_lossy(&out.stdout).replace('\n', " ")
++}
++/// Probe: round trips with both sides' time stamps.
++fn rt(vmms: &[Vmm], kernels: &str, accel: Accel) -> Result {
++    use super::link::{READ, tsc};
++    let end = Instant::now() + Duration::from_secs(60 * std::env::var("RT_MINUTES").unwrap().parse::<u64>().unwrap());
++    let mut boot = 0;
++    while boot == 0 || Instant::now() < end {
++        for &vmm in vmms {
++            for kernel in kernels.split(',') {
++                let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
++                let mut vm = Vm::start(vmm, Path::new(kernel), opts, Stdio::null())?;
++                let pid = vm.child.id();
++                boot += 1;
++                let name = Path::new(kernel).file_name().unwrap().to_str().unwrap();
++                println!("BOOT {boot} {} {name}", vmm.id());
++                let stats = format!("cd /sys/kernel/debug/kvm/{pid}-* && for f in vcpu0/tsc-offset vcpu0/lapic_timer_advance_ns exits halt_exits halt_attempted_poll halt_successful_poll halt_poll_invalid halt_wakeup halt_poll_success_ns halt_poll_fail_ns halt_wait_ns irq_injections; do echo $f=$(cat $f vcpu0/$f 2>/dev/null | head -1); done");
++                println!("KVM0 {}", sh(&stats));
++                // Every other round pinned: the vCPU alone on CPU 3.
++                let me = std::process::id();
++                let place = 0;
++                let (pinned, (vm_cpu, others)) = (place, [("0-3", "0-3"), ("3", "2"), ("3", "0-1")][place]);
++                let vcpu = sh(&format!("ps -Lo tid=,time=,cputimes=,comm= -p {pid} >/dev/null; for t in /proc/{pid}/task/*; do echo $(cut -d' ' -f1 $t/schedstat) $(basename $t); done | sort -rn | head -1 | cut -d' ' -f2")).trim().to_string();
++                sh(&format!("for t in $(ls /proc/{pid}/task) $(ls /proc/{me}/task) $(pgrep -f vhost-{pid}); do taskset -pc {others} $t; done; taskset -pc {vm_cpu} {vcpu}"));
++                let delays = format!("for t in {vcpu} $(ls /proc/{pid}/task) $(ls /proc/{me}/task); do echo $t:$(cat /proc/$t/comm | tr ' ' _):$(tr ' ' : < /proc/$t/schedstat); done; grep '^cpu ' /proc/stat | tr ' ' :");
++                println!("PIN {pinned} vcpu={vcpu}");
++                println!("D0 {}", sh(&delays));
++                let mut rows = Vec::new();
++                let threads: Vec<(String, String)> = std::fs::read_dir(format!("/proc/{pid}/task"))?
++                    .flatten()
++                    .map(|t| {
++                        let t = t.path().display().to_string();
++                        let name = std::fs::read_to_string(format!("{t}/comm")).unwrap_or_default();
++                        (name.trim().replace(' ', "_"), t)
++                    })
++                    .chain([("me".to_string(), format!("/proc/{me}"))])
++                    .collect();
++                // ns run, ns waited for a CPU while ready, slices; the CPU last run on.
++                let look = || -> Vec<[u64; 4]> {
++                    threads
++                        .iter()
++                        .map(|(_, t)| {
++                            let read = |f: &str| std::fs::read_to_string(format!("{t}/{f}")).unwrap_or_default();
++                            let a: Vec<u64> = read("schedstat").split_whitespace().filter_map(|x| x.parse().ok()).collect();
++                            let cpu = read("stat").rsplit(") ").next().and_then(|r| r.split(' ').nth(36)?.parse().ok()).unwrap_or(99);
++                            if a.len() < 3 { return [0, 0, 0, 98]; }
++                            [a[0], a[1], a[2], cpu]
++                        })
++                        .collect()
++                };
++                let forced = || std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").unwrap_or_default().lines().find_map(|l| l.strip_prefix("core_sched.force_idle_usec ")?.parse::<i64>().ok()).unwrap_or(-1);
++                println!("T {}", threads.iter().map(|(n, t)| format!("{n}/{}", t.rsplit('/').next().unwrap())).collect::<Vec<_>>().join(" "));
++                sh("cd /sys/kernel/tracing && echo 0 > tracing_on && echo > trace && echo x86-tsc > trace_clock && echo 16384 > buffer_size_kb && echo 1 > events/sched/sched_switch/enable && echo 1 > events/sched/sched_waking/enable && echo 1 > tracing_on");
++                let mut seen = Vec::new();
++                for _ in 0..ROUND_TRIPS {
++                    let (f0, a) = (forced(), look());
++                    let t0 = tsc();
++                    let id = vm.submit(&Request::List)?;
++                    let t1 = tsc();
++                    loop {
++                        match vm.next(Duration::from_secs(60)) {
++                            Some(Event::Frame(f)) if f.id == id => break,
++                            None => return Err("no reply".into()),
++                            _ => {}
++                        }
++                    }
++                    rows.push((t0, t1, READ.load(std::sync::atomic::Ordering::Relaxed), tsc()));
++                    let b = look();
++                    seen.push((forced() - f0, a.iter().zip(&b).map(|(a, b)| format!("{}:{}:{}:{}>{}", b[0] - a[0], b[1] - a[1], b[2] - a[2], a[3], b[3])).collect::<Vec<_>>().join(" ")));
++                }
++                sh("echo 0 > /sys/kernel/tracing/tracing_on");
++                // About 0.4 ms or more on every machine; the first trips of a boot aside.
++                if rows[5..].iter().any(|r| r.3 - r.0 > 1_000_000) {
++                    sh(&format!("[ $(ls /tmp/traces 2>/dev/null | wc -l) -ge 10 ] || {{ mkdir -p /tmp/traces; gzip < /sys/kernel/tracing/trace > /tmp/traces/{boot}.gz; chmod -R a+rX /tmp/traces; }}"));
++                }
++                println!("D1 {}", sh(&delays));
++                println!("KVM1 {}", sh(&stats));
++                let cpu = unsafe { libc::sched_getcpu() };
++                println!("CPUS me={cpu} {}", sh(&format!("ps -eLo pid,psr,pcpu,comm | awk '$1=={pid} || /vhost/' ; ps -Lo psr,comm {}", std::process::id())));
++                for ((a, b, c, d), (f, s)) in rows.into_iter().zip(seen) {
++                    println!("H {a} {b} {c} {d} | {f} | {s}");
++                }
++                let _ = vm.submit(&Request::Shutdown);
++                let mut text = std::mem::take(&mut vm.console);
++                loop {
++                    match vm.next(Duration::from_secs(10)) {
++                        Some(Event::Text(t)) => text.extend(t),
++                        Some(Event::Exited) | None => break,
++                        _ => {}
++                    }
++                }
++                let _ = vm.child.wait();
++                for l in String::from_utf8_lossy(&text).lines().filter(|l| l.starts_with("rt ")) {
++                    println!("G {}", &l[3..]);
++                }
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/xtask/src/lib.rs b/xtask/src/lib.rs
+index 5106e68..3723271 100644
+--- a/xtask/src/lib.rs
++++ b/xtask/src/lib.rs
+@@ -186,7 +186,7 @@ pub fn main() -> ExitCode {
+     let result = match args.first().map(String::as_str) {
+         Some("check") => cmd_check(),
+         Some("build") => {
+-            build_kernel(Profile::from_args(rest), &[]).map(|path| println!("{}", path.display()))
++            build_kernel(Profile::from_args(rest), &["control"]).map(|path| println!("{}", path.display()))
+         }
+         Some("run") => RunArgs::parse(rest).and_then(|a| cmd_run(&a)),
+         Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a, false)),
