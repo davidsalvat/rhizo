@@ -1076,3 +1076,26 @@ a destination the deny floor holds, which the cell's one rule opens for it.
 #### Scenario: Metric present
 - **WHEN** `cargo xtask bench --icount-only` runs
 - **THEN** the results contain `net.egress_opened_insns` beside `net.egress_check_insns`
+
+### Requirement: Volume metrics
+`cargo xtask bench` SHALL report `volume.hit_insns` (a cached 4 KiB
+read), `volume.read_us` (one from disk), `volume.fsync_us` (a 4 KiB write
+and `fsync`), `volume.read_mib_s` and `volume.write_mib_s` (64 MiB in
+order) and `volume.attach_ms`, on both architectures.
+
+#### Scenario: Metrics present
+- **WHEN** `cargo xtask bench` runs a `bench-cell` kernel with a disk
+- **THEN** the results contain these metrics, and no gated metric of boot, system calls, switches, files in memory or forks regressed
+
+### Requirement: Timed cell benchmarks run on pull requests
+Every pull request that changes code SHALL run the timed cell benchmarks once
+with KVM on one VMM (`cargo xtask bench --cells-only`), and SHALL fail when a
+figure is not measured. It SHALL NOT compare the times with anything.
+
+#### Scenario: Benchmark that no longer ends
+- **WHEN** a pull request makes a benchmark that only timed runs reach panic
+- **THEN** the CI run for that pull request fails, naming the figures that were not measured and showing the kernel's output
+
+#### Scenario: Slow runner
+- **WHEN** every figure is measured, at any speed
+- **THEN** `cargo xtask bench --cells-only` succeeds

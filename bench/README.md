@@ -279,6 +279,20 @@ where a relative threshold means nothing; the in-kernel test
 its median on every VMM. `accel.token_rtt_us` is gated: its `ci` defaults
 are the medians of four main runs on `intel-xeon-6975p-c`, and each class
 with entries of its own has its own medians.
+The timings of the 64 MiB file in a volume (task 5.2 of `add-volumes`)
+have the medians of main's runs on `intel-xeon-6975p-c` as their defaults,
+with three exceptions. `volume.write_mib_s` has the medians of three slower
+runner classes, whose disks write at a quarter of the speed, and both known
+classes hold their own. `amd-epyc-7763` holds its own `volume.fsync_us`,
+twice as slow there. On Cloud Hypervisor, `volume.read_us` and
+`volume.attach_ms` fall in one of two bands from run to run, and the
+default is the slow one. `volume.grow_*` and `volume.dataset_*` have too few
+runs on one class for a baseline yet, as have `volume.write_cached_mib_s`
+and `volume.write_small_cache_mib_s`.
+`volume.load_us` rose slowly over the six runs its defaults come from,
+52087707124 to 52210029097: 77.1, 76.9, 78.4, 80.0, 80.1 and 81.5 us,
+geometric means over the VMMs. The rise has no known cause, so the defaults
+are the medians of all six and not the last figures.
 `density.oom_heap_kept_bytes` has no baseline for the same reason (0 on
 every VMM, where the spec allows up to 2 MiB; the in-kernel test
 `memory_full_of_cells_is_refused_cleanly` checks that bound).

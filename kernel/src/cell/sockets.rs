@@ -379,6 +379,12 @@ pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
     }
 }
 
+/// How many networks have an egress policy other than `None`.
+#[cfg(feature = "ktest")]
+pub fn network_policies() -> usize {
+    with_net(|net| net.policies())
+}
+
 /// Whether a network has an egress policy other than `None`.
 pub(super) fn has_policies() -> bool {
     POLICIES.load(Ordering::Acquire)
