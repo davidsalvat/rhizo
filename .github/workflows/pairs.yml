@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         c: [b86bd61, b859459, c00719c]
-        v: [c, t]
+        v: [c, x, y]
     steps:
       - uses: actions/checkout@v4
         with:
