@@ -806,6 +806,52 @@ impl Scan {
     }
 }
 
+/// Blocks a part of a [`Map`] is for.
+const PART: usize = 1024;
+
+/// The place of each block of a file up to the last one written, or
+/// [`HOLE`], while its log is read: in parts, each up to its last block
+/// written, so that holes cost next to nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Map {
+    parts: Vec<Vec<u32>>,
+    /// The map in one piece, once the log is read ([`Tree::flatten`]).
+    pub flat: Vec<u32>,
+}
+
+impl Map {
+    /// Blocks up to the last one written.
+    fn len(&self) -> usize {
+        let last = self.parts.last().map_or(0, Vec::len);
+        self.parts.len().saturating_sub(1) * PART + last
+    }
+
+    /// Bytes it takes, for tests.
+    #[cfg(test)]
+    fn memory(&self) -> usize {
+        let parts = self.parts.iter().map(|p| p.capacity() * 4);
+        parts.sum::<usize>() + self.parts.capacity() * size_of::<Vec<u32>>()
+    }
+
+    /// The places of the blocks from `first` on, `count` or up to the end of
+    /// their part, and the entries touched to make them.
+    fn places(&mut self, first: usize, count: usize) -> (&mut [u32], usize) {
+        let (i, first) = (first / PART, first % PART);
+        let end = PART.min(first + count);
+        let parts = &mut self.parts;
+        let more = (i + 1).saturating_sub(parts.len());
+        if parts.capacity() <= i {
+            let room = (i + 1).max(parts.len() + parts.len() / 8);
+            parts.reserve_exact(room - parts.len());
+        }
+        parts.resize_with(parts.len() + more, Vec::new);
+        let part = &mut parts[i];
+        let holes = first.saturating_sub(part.len());
+        grow(part, end);
+        (&mut part[first..end], more + holes + end - first)
+    }
+}
+
 /// A file or directory of a [`Tree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -819,11 +865,10 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
     Dir(BTreeMap<Vec<u8>, u32>),
-    /// Its size in bytes and the place of each block up to the last one
-    /// written, or [`HOLE`].
+    /// Its size in bytes and its blocks.
     File {
         size: u64,
-        blocks: Vec<u32>,
+        blocks: Map,
     },
 }
 
@@ -838,6 +883,12 @@ pub struct Tree {
     pub span: u32,
     /// Blocks of the data in use, one bit each.
     pub used: Vec<u64>,
+    /// Entries of maps looked at so far: the time all this took.
+    pub touched: u64,
+    /// Blocks that [`Change::Held`] named so far.
+    held: u64,
+    /// Blocks placed of a change that is not over.
+    placed: u32,
 }
 
 impl Tree {
@@ -853,6 +904,9 @@ impl Tree {
             nodes: vec![Some(root)],
             span: 0,
             used: vec![0; shape.data().div_ceil(64) as usize],
+            touched: 0,
+            held: 0,
+            placed: 0,
         }
     }
 
@@ -870,8 +924,11 @@ impl Tree {
         }
     }
 
-    /// Applies one change of a record.
-    pub fn apply(&mut self, change: Change<'_>) -> Result<()> {
+    /// Applies one change of a record; `false` if it stopped half way as
+    /// [`touched`](Self::touched) reached `until`: the same change, given
+    /// again, goes on. So what comes before a stop is only what can be done
+    /// twice, and the change counts as it ends.
+    pub fn apply(&mut self, change: Change<'_>, until: u64) -> Result<bool> {
         match change {
             Change::Make { ino, dir, made } => {
                 check(ino < self.shape.files, "a node's number")?;
@@ -885,7 +942,7 @@ impl Tree {
                 } else {
                     Body::File {
                         size: 0,
-                        blocks: Vec::new(),
+                        blocks: Map::default(),
                     }
                 };
                 self.nodes[i] = Some(Node {
@@ -899,7 +956,11 @@ impl Tree {
                 check(node.parent.is_none(), "a named node freed")?;
                 match &node.body {
                     Body::Dir(entries) => check(entries.is_empty(), "a full directory freed")?,
-                    Body::File { .. } => self.cut(ino, 0)?,
+                    Body::File { .. } => {
+                        if !self.cut(ino, 0, until)? {
+                            return Ok(false);
+                        }
+                    }
                 }
                 self.nodes[ino as usize] = None;
             }
@@ -925,7 +986,9 @@ impl Tree {
             Change::Size { ino, size } => {
                 let most = u64::from(self.shape.blocks) * BLOCK as u64;
                 check(size <= most, "a file's size")?;
-                self.cut(ino, size.div_ceil(BLOCK as u64) as usize)?;
+                if !self.cut(ino, size.div_ceil(BLOCK as u64) as usize, until)? {
+                    return Ok(false);
+                }
                 if let Body::File { size: s, .. } = &mut self.node(ino)?.body {
                     *s = size;
                 }
@@ -935,15 +998,30 @@ impl Tree {
                 first,
                 at,
                 sums,
-            } => self.place(ino, first, at, (sums.len() / 4) as u32)?,
+            } => {
+                if !self.place(ino, first, at, (sums.len() / 4) as u32, until)? {
+                    return Ok(false);
+                }
+            }
             Change::Held {
                 ino,
                 first,
                 at,
                 count,
-            } => self.place(ino, first, at, count)?,
+            } => {
+                // Only the tree that begins a log has these, and it names
+                // each block of its files once.
+                let held = self.held + u64::from(count);
+                let most = self.shape.blocks.into();
+                check(held <= most, "more blocks held than the volume's")?;
+                if !self.place(ino, first, at, count, until)? {
+                    return Ok(false);
+                }
+                self.held = held;
+            }
         }
-        Ok(())
+        self.touched += 1;
+        Ok(true)
     }
 
     /// Marks block `at` of the data as used or free; whether it was not so.
@@ -958,59 +1036,129 @@ impl Tree {
         was != used
     }
 
-    /// Drops the blocks of file `ino` from `len` on, and holes at the new
-    /// end.
-    fn cut(&mut self, ino: u32, len: usize) -> Result<()> {
-        let Body::File { blocks, .. } = &mut self.node(ino)?.body else {
-            return Err(Refused::Corrupt("a directory's blocks"));
-        };
-        let mut map = core::mem::take(blocks);
-        let before = map.len();
-        for &at in map.get(len..).unwrap_or(&[]) {
-            if at != HOLE {
-                self.mark(at, false);
-            }
+    /// The map of file `ino`, taken out of the tree.
+    fn take_map(&mut self, ino: u32) -> Result<Map> {
+        match &mut self.node(ino)?.body {
+            Body::File { blocks, .. } => Ok(core::mem::take(blocks)),
+            Body::Dir(_) => Err(Refused::Corrupt("a directory's blocks")),
         }
-        map.truncate(len);
-        while map.last() == Some(&HOLE) {
-            map.pop();
-        }
-        map.shrink_to(map.len() + map.len() / 8);
-        self.span -= (before - map.len()) as u32;
+    }
+
+    /// Puts it back, `before` blocks long when it was taken.
+    fn put_map(&mut self, ino: u32, map: Map, before: usize) -> Result<()> {
+        self.span = self.span - before as u32 + map.len() as u32;
         if let Body::File { blocks, .. } = &mut self.node(ino)?.body {
             *blocks = map;
         }
         Ok(())
     }
 
-    /// Puts `count` blocks of file `ino` from `first` at `at`.
-    fn place(&mut self, ino: u32, first: u32, at: u32, count: u32) -> Result<()> {
+    /// Drops the blocks of file `ino` from `len` on, and holes at the new
+    /// end; `false` if it stopped before, as [`apply`](Self::apply) says.
+    fn cut(&mut self, ino: u32, len: usize, until: u64) -> Result<bool> {
+        let mut map = self.take_map(ino)?;
+        let before = map.len();
+        let mut over = false;
+        while let Some(i) = map.parts.len().checked_sub(1) {
+            let part = &mut map.parts[i];
+            let keep = len.saturating_sub(i * PART);
+            if part.len() <= keep && part.last().is_some_and(|&at| at != HOLE) {
+                break;
+            }
+            if self.touched >= until {
+                self.put_map(ino, map, before)?;
+                return Ok(false);
+            }
+            self.touched += 1 + part.len() as u64;
+            for &at in part.get(keep..).unwrap_or(&[]) {
+                if at != HOLE {
+                    self.mark(at, false);
+                }
+            }
+            part.truncate(keep);
+            while part.last() == Some(&HOLE) {
+                part.pop();
+            }
+            part.shrink_to(part.len() + part.len() / 8);
+            if part.is_empty() {
+                map.parts.pop();
+            }
+            over = true;
+        }
+        if over {
+            map.parts.shrink_to(map.parts.len() + map.parts.len() / 8);
+        }
+        self.put_map(ino, map, before)?;
+        Ok(true)
+    }
+
+    /// Puts `count` blocks of file `ino` from `first` at `at`; `false` if it
+    /// stopped before the last, as [`apply`](Self::apply) says.
+    fn place(&mut self, ino: u32, first: u32, at: u32, count: u32, until: u64) -> Result<bool> {
         let data = self.shape.data();
         let in_data = at.checked_add(count).is_some_and(|end| end <= data);
-        check(count > 0 && in_data, "a block's place")?;
+        check(self.placed < count && in_data, "a block's place")?;
         let room = self.shape.blocks - self.span;
-        let Body::File { size, blocks } = &mut self.node(ino)?.body else {
+        let Body::File { size, blocks } = &self.node(ino)?.body else {
             return Err(Refused::Corrupt("a directory's blocks"));
         };
         let end = u64::from(first) + u64::from(count);
         check(end <= size.div_ceil(BLOCK as u64), "a block past the end")?;
         let more = end.saturating_sub(blocks.len() as u64);
         check(more <= room.into(), "more blocks than the volume's")?;
-        let mut map = core::mem::take(blocks);
-        grow(&mut map, end as usize);
+        let mut map = self.take_map(ino)?;
+        let before = map.len();
         let mut free = true;
-        for (slot, at) in map[first as usize..end as usize].iter_mut().zip(at..) {
-            free &= self.mark(at, true);
-            let old = core::mem::replace(slot, at);
-            if old != HOLE {
-                self.mark(old, false);
+        while free && self.placed < count && self.touched < until {
+            let first = (first + self.placed) as usize;
+            let (slots, touched) = map.places(first, (count - self.placed) as usize);
+            for (slot, at) in slots.iter_mut().zip(at + self.placed..) {
+                free &= self.mark(at, true);
+                let old = core::mem::replace(slot, at);
+                if old != HOLE {
+                    self.mark(old, false);
+                }
             }
+            self.placed += slots.len() as u32;
+            self.touched += touched as u64;
         }
-        self.span += more as u32;
-        if let Body::File { blocks, .. } = &mut self.node(ino)?.body {
-            *blocks = map;
+        self.put_map(ino, map, before)?;
+        check(free, "a block in two places")?;
+        let over = self.placed == count;
+        if over {
+            self.placed = 0;
         }
-        check(free, "a block in two places")
+        Ok(over)
+    }
+
+    /// Puts the map of node `ino`, if it is a file, in one piece, once the
+    /// log is read; `false` if it stopped before, as for
+    /// [`apply`](Self::apply).
+    pub fn flatten(&mut self, ino: usize, until: u64) -> bool {
+        let Some(Body::File { blocks: map, .. }) = self.nodes[ino].as_mut().map(|n| &mut n.body)
+        else {
+            self.touched += 1;
+            return true;
+        };
+        if map.flat.is_empty() {
+            map.flat.reserve_exact(map.len());
+        }
+        while !map.parts.is_empty() {
+            if self.touched >= until {
+                return false;
+            }
+            let i = map.flat.len() / PART;
+            let part = core::mem::take(&mut map.parts[i]);
+            map.flat.extend_from_slice(&part);
+            if i + 1 == map.parts.len() {
+                map.parts = Vec::new();
+            } else {
+                map.flat.resize((i + 1) * PART, HOLE);
+            }
+            self.touched += PART as u64;
+        }
+        self.touched += 1;
+        true
     }
 
     /// Whether the tree is whole once a commit was applied: every node has

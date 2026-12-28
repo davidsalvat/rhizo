@@ -114,6 +114,20 @@ started; it SHALL NOT write a volume that is only read.
 - **WHEN** a flush fails, the host still shows the blocks it dropped, the VM starts again, a cell's `fsync` succeeds and the host loses power
 - **THEN** the next attach finds the volume as at that `fsync` or later
 
+### Requirement: Volumes attach in bounded parts
+The kernel SHALL attach a volume in parts, each of bounded work whatever
+the volume's size, and cells and requests SHALL go on between them. All
+parts together SHALL take time that grows with the volume's blocks and its
+log's.
+
+#### Scenario: A large volume with a long log
+- **WHEN** a large volume with many commits in its log is attached
+- **THEN** the work is at most in proportion to its blocks and its log's together
+
+#### Scenario: A file as large as the volume
+- **WHEN** a volume with a file as large as itself is attached
+- **THEN** no part goes through all its blocks
+
 ### Requirement: The store
 The kernel SHALL keep its volumes on one virtio block device, in regions
 apart from each other, and SHALL format a store only when its first four
