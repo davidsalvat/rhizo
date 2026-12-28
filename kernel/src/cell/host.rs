@@ -365,7 +365,7 @@ impl Host {
     /// [`working`](Self::working), with the tree, as
     /// [`locked_with`](Self::locked_with).
     #[inline(always)]
-    fn working_with<R>(&mut self, f: impl FnOnce(&mut Shared, &Tree) -> R) -> R {
+    pub(super) fn working_with<R>(&mut self, f: impl FnOnce(&mut Shared, &Tree) -> R) -> R {
         if self.others && self.looks_after {
             self.hand_over();
         }

@@ -38,6 +38,22 @@ pub fn bench(console: &mut impl Console) {
     use core::fmt::Write;
     #[cfg(feature = "profile")]
     return profiled(console);
+    if crate::smp::count() == 1 {
+        for _ in 0..3 {
+            for (what, real, fill, capped, net, others) in [
+                ("A", 1024, 0, false, false, 0),
+                ("B", 1024, 0, false, false, 8),
+                ("C", 1024, 0, false, true, 0),
+                ("D", 1000, 0, true, false, 0),
+                ("E", 1024, 55, false, false, 0),
+                ("F", 1024, 50, false, false, 8),
+                ("G", 1024, 55, false, true, 0),
+            ] {
+                Host::new().times(what, real, fill, capped, net, others);
+            }
+        }
+        return;
+    }
     // The Node.js kernel measures Node.js only (its VM has the memory).
     if cfg!(feature = "node") {
         let _ = match node(false) {

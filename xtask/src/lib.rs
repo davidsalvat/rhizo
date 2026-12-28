@@ -382,7 +382,7 @@ impl RunArgs {
             cpus: 1,
             pin: false,
             clear_buffers: false,
-            memory_mib: vmm::DEFAULT_MEMORY_MIB,
+            memory_mib: 1024,
             bench: None,
             shard: None,
             selfcheck: None,
@@ -396,7 +396,7 @@ impl RunArgs {
 }
 
 fn cmd_run(args: &RunArgs) -> Result {
-    let kernel = build_kernel(args.profile, &[])?;
+    let kernel = build_kernel(args.profile, &["bench-cell"])?;
     if args.gdb {
         report::text("QEMU is waiting for gdb on localhost:1234");
     }
