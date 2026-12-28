@@ -42,20 +42,25 @@ pub(super) fn told_to_leave(cpu: usize, id: u32) -> bool {
 
 /// A walk that stops the cells below its top, and those it stopped.
 #[derive(Debug)]
-struct Stops {
+pub(super) struct Stops {
     /// The domain of the top, which stays there until the walk ends.
     domain: u32,
     top: u32,
     /// Cells still stop: not once the walk puts them back.
     marked: bool,
-    /// Another walk's end promoted the top: until this one applies them,
-    /// the cells' own records ([`Live`]'s) name the domain they left.
-    promoted: bool,
+    /// Every cell of the walk was acted on: the table stays for those of
+    /// the tops it promoted.
+    done: bool,
+    /// The tops promoted out of its subtree whose own walk is not over:
+    /// their cells stop here too. Until that walk comes to them, the cells'
+    /// own records ([`Live`]'s) name the domain they left.
+    pub(super) promoted: usize,
     table: Stopped<Box<Live>>,
 }
 
 /// The open walks that stop cells, sorted by domain, then top: disjoint
-/// subtrees, so a cell has one table at most. And how many tops were promoted.
+/// subtrees, so a cell has one table at most. And how many of them promoted
+/// tops.
 #[derive(Debug)]
 pub(super) struct Closing(Vec<Stops>, usize);
 
@@ -80,17 +85,23 @@ impl Closing {
             ..self.0.partition_point(|w| w.domain <= domain)
     }
 
-    /// The walk whose subtree holds cell `id`: at most `DEPTH_MAX` looks up
-    /// the tree, however many walks are open.
+    /// The walk in whose table cell `id` stops, and the top above it, the
+    /// walk's or one promoted out of its subtree: at most `DEPTH_MAX` looks
+    /// up the tree, however many walks are open.
     #[cold]
     #[inline(never)]
-    fn over(&self, tree: &Tree, id: u32) -> Option<usize> {
+    fn over(&self, tree: &Tree, id: u32) -> Option<(usize, u32)> {
         let of = self.of(tree.domain(id)?);
         let walks = &self.0[of.clone()];
         let mut at = id;
-        while !walks.is_empty() && at != HOST {
+        while (!walks.is_empty() || self.1 != 0) && at != HOST {
             if let Ok(i) = walks.binary_search_by_key(&at, |w| w.top) {
-                return Some(of.start + i);
+                return Some((of.start + i, at));
+            }
+            if self.1 != 0
+                && let Some(from) = tree.promoted_from(at)
+            {
+                return Some((self.0.iter().position(|w| w.top == from)?, at));
             }
             at = tree.get(at)?.parent();
         }
@@ -103,7 +114,7 @@ impl Closing {
         if self.is_empty() {
             return None;
         }
-        let at = self.over(tree, id)?;
+        let (at, _) = self.over(tree, id)?;
         self.0[at].table.find_mut(id)
     }
 
@@ -114,7 +125,7 @@ impl Closing {
         if self.is_empty() {
             return None;
         }
-        let at = self.over(tree, id)?;
+        let (at, _) = self.over(tree, id)?;
         self.0[at].table.take(id)
     }
 
@@ -130,8 +141,12 @@ impl Closing {
     #[cold]
     #[inline(never)]
     fn stopping(&self, id: u32) -> Option<usize> {
-        let over = NET.with(|_| self.over(lent_tree()?, id));
-        over.filter(|&at| self.0[at].marked)
+        NET.with(|_| {
+            let tree = lent_tree()?;
+            let (at, top) = self.over(tree, id)?;
+            let stops = self.0[at].marked && tree.get(top).is_some_and(Node::is_closing);
+            stops.then_some(at)
+        })
     }
 
     /// The host goes: every stopped cell joins `sched`, no walk is open.
@@ -151,8 +166,8 @@ impl Closing {
 #[inline(never)]
 pub(super) fn stop(s: &mut Shared, mut live: Box<Live>) -> Option<Box<Live>> {
     let id = live.cell.id;
-    // Other domains' cells pay a search, no lock. Below a
-    // promoted top only the tree knows a cell's domain (design D3 of `tree-in-parts`).
+    // Other domains' cells pay a search, no lock. Below a promoted top only
+    // the tree knows a cell's domain (design D3 of `tree-in-parts`).
     if s.closing.1 == 0 && s.closing.of(live.cell.domain).is_empty() {
         return Some(live);
     }
@@ -222,8 +237,6 @@ impl Host {
         let table = Stopped::reserve(room, u64::from_le_bytes(mix)).ok_or(TreeError::NoMemory)?;
         self.locked(|s| s.closing.0.try_reserve(1))
             .map_err(|_| TreeError::NoMemory)?;
-        // Marked already: the end that promoted it did (design D2).
-        let promoted = self.tree.get().get(top).is_some_and(Node::is_closing);
         self.tree_mut(|t| t.mark(top)).expect("sealed");
         let running = self.locked_with(|s, tree| {
             let at = (s.closing.0).partition_point(|w| (w.domain, w.top) < (domain, top));
@@ -231,13 +244,16 @@ impl Host {
                 domain,
                 top,
                 marked: true,
-                promoted,
+                done: false,
+                promoted: 0,
                 table,
             };
-            s.closing.1 += usize::from(stops.promoted);
             s.closing.0.insert(at, stops);
             // What runs there leaves at its next interrupt: now.
-            let under = |&cpu: &usize| s.closing.over(tree, s.on_cpu[cpu]) == Some(at);
+            let under = |&cpu: &usize| {
+                let over = s.closing.over(tree, s.on_cpu[cpu]);
+                over.is_some_and(|(w, _)| w == at)
+            };
             (0..MAX_CPUS).filter(under).fold(0, |mask, cpu| {
                 LEAVE[cpu].store(s.on_cpu[cpu], Ordering::Relaxed);
                 mask | 1 << cpu
@@ -271,15 +287,42 @@ impl Host {
         self.ask_again();
     }
 
-    /// Frees the table, empty, of the walk that marked `top`, if one did.
+    /// The walk that marked `top`, if one did, has acted on every cell: its
+    /// table, empty, is freed, or once the last top it promoted needs it no
+    /// more.
     pub(super) fn free_stopped(&mut self, top: u32) {
+        self.promoted_out(top, |w| {
+            w.done = true;
+            w.promoted
+        });
+    }
+
+    /// Sets how many promoted tops' cells stop in the table of `top`'s
+    /// walk, if it has one. From the first on every pick looks for its
+    /// cell's top, so it is set before the tree promotes them (design D2 of
+    /// `tree-in-parts`).
+    pub(super) fn promoted_out(&mut self, top: u32, set: impl FnOnce(&mut Stops) -> usize) {
         let gone = self.locked(|s| {
             let at = s.closing.0.iter().position(|w| w.top == top)?;
-            let gone = s.closing.0.remove(at);
-            s.closing.1 -= usize::from(gone.promoted);
-            Some(gone)
+            let w = &mut s.closing.0[at];
+            let was = w.promoted;
+            w.promoted = set(w);
+            s.closing.1 += usize::from(w.promoted != 0);
+            s.closing.1 -= usize::from(was != 0);
+            (w.done && w.promoted == 0).then(|| s.closing.0.remove(at))
         });
         debug_assert!(gone.is_none_or(|w| w.table.is_empty()), "a cell left");
+    }
+
+    /// Cell `id`, whose mark was cleared, runs again if it had stopped.
+    pub(super) fn put_back(&mut self, id: u32) {
+        let idle = self.working_with(|s, tree| {
+            if let Some(live) = s.closing.take(tree, id) {
+                s.sched.place(live);
+            }
+            left_by_host(s)
+        });
+        wake_cpus(idle);
     }
 
     /// Whether a cell ended on a CPU and the host has not looked yet.
