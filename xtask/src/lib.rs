@@ -382,7 +382,7 @@ impl RunArgs {
             cpus: 1,
             pin: false,
             clear_buffers: false,
-            memory_mib: 1024,
+            memory_mib: 2560,
             bench: None,
             shard: None,
             selfcheck: None,

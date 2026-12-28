@@ -185,9 +185,13 @@ impl Host {
         if !self.enters(ids.len(), true) {
             return self.add_copies_ready(source, ids, parent, used, placed);
         }
-        self.tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+        let a = now_ns();
+        let r = self
+            .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
             .inspect_err(|e| told(*e, source))
-            .is_ok()
+            .is_ok();
+        super::walks::PARTS[0].fetch_max(now_ns() - a, Ordering::Relaxed);
+        r
     }
 
     /// After copies of cell `source`, which has a memory limit, entered
@@ -416,10 +420,12 @@ impl Host {
         let Ok(ready) = self.ready_for(joins) else {
             return false;
         };
+        let a = now_ns();
         let entered = self
             .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
             .inspect_err(|e| told(*e, source))
             .is_ok();
+        super::walks::PARTS[0].fetch_max(now_ns() - a, Ordering::Relaxed);
         if entered {
             self.reshare(ready);
         }

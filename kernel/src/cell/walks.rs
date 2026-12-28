@@ -19,6 +19,7 @@ use rhizo_cap::{Actor, Error as TreeError, HOST, Kept, OnParentEnd};
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
 /// When, and how long, the parts measured here ran.
+pub static PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static TIMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub const PART_CELLS: usize = if cfg!(feature = "ktest") { 8 } else { 512 };
@@ -468,6 +469,95 @@ impl Host {
                 unkept: Unkept::All,
             });
         }
+    }
+
+    /// One measured case of the other kind.
+    #[cfg(feature = "bench-cell")]
+    pub fn comes(&mut self, what: &str, fill: u32) {
+        use rhizo_cap::{Limits, Spec};
+        let s = |memory: u64, cells| Spec {
+            limits: Limits {
+                memory,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells,
+            },
+            weight: 10_000,
+            ..Spec::default()
+        };
+        let none = |_: u32| Limits::ZERO;
+        let top = fresh_domain();
+        let mids: Vec<u32> = (0..2 + fill).map(|_| fresh_domain()).collect();
+        self.tree_mut(|t| {
+            t.add_root(top, s(1 << 44, 1 << 19), 0).expect("top");
+            for &mid in &mids {
+                t.add_child(mid, top, s(1 << 36, 2000), Actor::Host, &none)
+                    .expect("mid");
+            }
+            for &mid in &mids[2..] {
+                for _ in 0..1015 {
+                    t.add_child(fresh_domain(), mid, s(1 << 20, 0), Actor::Host, &none)
+                        .expect("filled");
+                }
+            }
+        });
+        let mut come = |host: &mut Self, how: &str, n: usize, f: &mut dyn FnMut(&mut Self)| {
+            for p in &PARTS {
+                p.store(0, Ordering::Relaxed);
+            }
+            let a = now_ns();
+            f(host);
+            let all = now_ns() - a;
+            let p = |n: usize| PARTS[n].load(Ordering::Relaxed);
+            let _ = core::fmt::Write::write_fmt(
+                &mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+                format_args!(
+                    "times {what}{how}: kept {n} all {all} add {} admit {} shares {} ready {}\n",
+                    p(0),
+                    p(1),
+                    p(2),
+                    p(3),
+                ),
+            );
+        };
+        let cell = |h: &mut Self| {
+            let id = h
+                .spawn(test_image("idle"), &[b"idle"], false, false)
+                .expect("spawned");
+            while !h.waits(id) {
+                h.step();
+            }
+            id
+        };
+        let mut all = Vec::new();
+        let (source, last) = (cell(self), cell(self));
+        come(self, "x", 1, &mut |h| {
+            h.adopt(source, mids[0], s(512 << 10, 0), Actor::Host)
+                .expect("adopted");
+        });
+        all.push(source);
+        for n in [1, 240, 240, 240, 240] {
+            come(self, "y", n, &mut |h| {
+                all.extend(h.fork(source, n).expect("copies"))
+            });
+        }
+        all.push(last);
+        come(self, "z", 1, &mut |h| {
+            h.adopt(last, mids[0], s(512 << 10, 0), Actor::Host)
+                .expect("adopted");
+        });
+        for id in all {
+            self.kill(id);
+        }
+        let left: Vec<u32> = self.tree.get().iter().map(|n| n.id()).collect();
+        for id in left {
+            self.ends.push(End {
+                id,
+                cpu_ns: 0,
+                aside: 0,
+            });
+        }
+        self.settle();
     }
 
     /// One measured case.

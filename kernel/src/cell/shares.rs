@@ -220,7 +220,10 @@ impl Host {
         if !self.by_weight && joins.plain {
             return Ok(None);
         }
-        self.ready_shares(joins).map(Some)
+        let a = now_ns();
+        let r = self.ready_shares(joins).map(Some);
+        super::walks::PARTS[3].fetch_max(now_ns() - a, Ordering::Relaxed);
+        r
     }
 
     /// Room for `more` live cells in every CPU's queue and among the
@@ -453,6 +456,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn reshare_in(&mut self, ready: Box<Ready>) {
+        let begun = now_ns();
         if self.tree.get().iter().all(plain) {
             return self.share_evenly();
         }
@@ -512,6 +516,8 @@ impl Host {
             f.retain(|id| flat.at(id).is_some());
             s.sched.unhold();
         });
+        super::walks::PARTS[1].fetch_max(now_ns() - now, Ordering::Relaxed);
+        super::walks::PARTS[2].fetch_max(now_ns() - begun, Ordering::Relaxed);
     }
 
     /// The exclusive CPU sets of the tree's cells (design D17): each cell
