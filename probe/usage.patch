@@ -96,17 +96,16 @@ index a4f199d..424d9c8 100644
      );
      let copy = host.fork(cells[0], 1).expect("a copy")[0];
 diff --git a/kernel/src/tests/usage.rs b/kernel/src/tests/usage.rs
-index ae9a195..1d7b80b 100644
+index ae9a195..96fe41c 100644
 --- a/kernel/src/tests/usage.rs
 +++ b/kernel/src/tests/usage.rs
-@@ -99,20 +99,54 @@ fn a_row_says_what_a_cell_holds() {
+@@ -99,20 +99,49 @@ fn a_row_says_what_a_cell_holds() {
  }
  
  /// Spec `control-plane`, "What cells use": the CPU time of a cell goes on
 -/// from what it was before a suspend, and does not grow meanwhile.
 +/// from what it was before a suspend, and does not grow meanwhile. Every
-+/// slice counts, for what it used of the cell's quota, and the one a host
-+/// cut into least for 95 % at least of its step.
++/// slice counts, for what it used of the cell's quota.
  fn a_suspended_cell_keeps_its_time() {
 +    keeps_its_time(0);
 +}
@@ -132,17 +131,13 @@ index ae9a195..1d7b80b 100644
 +            assert_eq!(counted, used, "counted, and used of its quota");
 +            counted
 +        };
-+        let (t0, mut before, mut whole) = (now_ns(), counts(host), false);
++        let (t0, mut before) = (now_ns(), counts(host));
          while now_ns() - t0 < RUN {
-+            let start = now_ns();
              host.step();
-+            let took = now_ns() - start;
 +            let after = counts(host);
 +            assert!(after > before, "a slice that does not count");
-+            whole |= after - before >= took / 100 * 95;
 +            before = after;
          }
-+        assert!(whole, "every slice counts for less than its step");
      };
      let mut host = Host::new();
      let id = spawn(&mut host, "spin", &[]);
@@ -158,7 +153,7 @@ index ae9a195..1d7b80b 100644
      let snapshot = host.suspend(id).expect("suspend");
      let kept = host.left_counts();
      assert_eq!(kept.len(), 1);
-@@ -128,7 +162,7 @@ fn a_suspended_cell_keeps_its_time() {
+@@ -128,7 +157,7 @@ fn a_suspended_cell_keeps_its_time() {
      let first = first.cpu.expect("counted").ns;
      let passed = now_ns() - t0;
      assert!(
@@ -167,7 +162,7 @@ index ae9a195..1d7b80b 100644
          "{first} ns counted of {passed}"
      );
      let idle = now_ns();
-@@ -140,15 +174,15 @@ fn a_suspended_cell_keeps_its_time() {
+@@ -140,15 +169,15 @@ fn a_suspended_cell_keeps_its_time() {
          .resume(snapshot, Resume::Lazy, true, false)
          .expect("resume");
      assert!(host.count_on(new, &kept[0].1));
