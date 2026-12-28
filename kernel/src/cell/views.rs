@@ -669,7 +669,7 @@ impl Host {
             let _aside = hold(Snapshot::decode_room(&bytes))?;
             Snapshot::from_bytes(bytes, user::MACHINE, crate::arch::mem::crc32c).ok()?
         };
-        let aside = hold(out.restore_room(out.files_room()))?;
+        let aside = hold(out.restore_room())?;
         let mut handles = out.handles();
         let mut fs = out.files();
         drop(aside);

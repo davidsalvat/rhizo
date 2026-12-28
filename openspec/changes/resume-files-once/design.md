@@ -2,10 +2,12 @@
 
 ## D1. One reservation for all that is decoded
 
-`Snapshot::restore_room` (`files_room` for the files) says what decoding the sections takes in the
+`Snapshot::restore_room` says what decoding the sections takes in the
 kernel's memory: blocks and records, not their encoded length. It is counted
 by the walks that `decode_room` makes of a file, which allocate nothing;
-sockets and handles count twice, as they are decoded more than once. It is 0
+sockets and handles count twice, as they are decoded more than once. The
+files' part is noted as the snapshot is taken, which goes through all of them
+anyway, and a resume only reads it. It is 0
 for a cell with the files every cell starts with, no socket, handle or
 signal state, and at most 64 threads.
 

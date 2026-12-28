@@ -177,9 +177,7 @@ impl Host {
         }
         // Files never changed: its resume shares them again without
         // comparing their bytes.
-        if files.shares_with(&no_files()) {
-            snapshot.mark_plain_files();
-        }
+        snapshot.mark_files(files.shares_with(&no_files()));
         // The snapshot stays a member of the cell's family with the pages it
         // refers to, whose count its record keeps; the cell gives back what
         // it maps as it ends (design D6 of `count-inherited-memory`).

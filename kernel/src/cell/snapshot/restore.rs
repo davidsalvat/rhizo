@@ -167,7 +167,7 @@ impl Host {
         // All that is decoded below, asked for before any of it is (design D1
         // of `resume-files-once`); what is not taken goes back as this
         // returns.
-        let room = snapshot.restore_room(snapshot.files_room());
+        let room = snapshot.restore_room();
         let Some(_aside) = hold_own(room, left) else {
             return Err(snapshot);
         };

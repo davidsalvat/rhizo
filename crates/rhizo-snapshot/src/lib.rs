@@ -133,6 +133,14 @@ pub use base::{
 pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 
+/// The sockets, handles and signals sections with nothing in them: their
+/// lengths, and the counts of the first two.
+const NO_SECTIONS: usize = (8 + 4) + (8 + 8) + 8;
+
+/// Files whose size decoded nobody noted, or that take as many pages or
+/// more, next to which counting them again is nothing.
+const UNNOTED: u16 = u16::MAX;
+
 /// Fewer bytes are kept until the last page is restored: giving them back
 /// takes longer than it is worth.
 const WORTH_FORGETTING: usize = 16 * FRAME_SIZE as usize;
@@ -388,10 +396,11 @@ pub struct Snapshot {
     /// Where the tree section starts (its length), found once: every
     /// resume reads it.
     tree: usize,
-    /// Its files are the tree every cell given none starts with, as the
-    /// kernel says ([`mark_plain_files`](Self::mark_plain_files)); not
-    /// encoded.
-    plain_files: bool,
+    /// The pages its files take decoded, noted as it was taken: 0 for the
+    /// tree every cell given none starts with, which is shared, and
+    /// [`UNNOTED`] if nobody noted them ([`mark_files`](Self::mark_files));
+    /// not encoded.
+    file_pages: u16,
     /// Restoring it gives back the frames it alone holds
     /// ([`give_back`](Self::give_back)); not encoded.
     gives: bool,
@@ -811,7 +820,7 @@ impl Snapshot {
             files: data_end,
             signals,
             tree: tail,
-            plain_files: false,
+            file_pages: UNNOTED,
             gives: false,
             tracked: cell.tracked,
             program: files.named_program(),
@@ -1126,26 +1135,27 @@ impl Snapshot {
         }
     }
 
-    /// The bytes its files take decoded at most, 0 for
-    /// [`plain_files`](Self::plain_files). Allocates nothing.
-    pub fn files_room(&self) -> u64 {
-        match self.plain_files {
+    /// The bytes restoring its cell takes in memory at most, besides its
+    /// pages: all its sections decoded, sockets and handles twice, as they are for
+    /// more than one step. 0 for a cell with no files of its own, socket,
+    /// handle or signal state, and [`FEW_THREADS`] at most. Allocates nothing.
+    #[inline]
+    pub fn restore_room(&self) -> u64 {
+        // Read first, and alone for most cells: 0 is no files of its own.
+        let bare = self.file_pages == 0 && self.tree - self.sockets_at() == NO_SECTIONS;
+        match bare && self.thread_count() <= FEW_THREADS {
             true => 0,
-            false => Fs::decode_room(self.files_bytes()),
+            false => self.sections_taken(),
         }
     }
 
-    /// The bytes restoring its cell takes in memory at most, besides its
-    /// pages, with files that take `files` ([`files_room`](Self::files_room)):
-    /// all its sections decoded, sockets and handles twice, as they are for
-    /// more than one step. 0 for a cell with no files of its own, socket,
-    /// handle or signal state, and [`FEW_THREADS`] at most. Allocates nothing.
-    pub fn restore_room(&self, files: u64) -> u64 {
+    #[inline(never)]
+    fn sections_taken(&self) -> u64 {
         let threads = self.thread_count();
-        let bare = files == 0 && !self.has_sockets() && !self.has_handles();
-        if bare && !self.has_signals() && threads <= FEW_THREADS {
-            return 0;
-        }
+        let files = match self.file_pages {
+            UNNOTED => Fs::decode_room(self.files_bytes()),
+            pages => u64::from(pages) * FRAME_SIZE,
+        };
         // Copied once as they are checked.
         let threads = 2 * threads * size_of::<Thread>();
         let tree = tree::decode_room(&self.bytes[self.tree_at() + 8..]);
@@ -1313,7 +1323,7 @@ impl Snapshot {
             files: 0,
             signals: 0,
             tree: 0,
-            plain_files: false,
+            file_pages: UNNOTED,
             gives: false,
             tracked: false,
             program: None,
@@ -1735,17 +1745,22 @@ impl Snapshot {
         self.files
     }
 
-    /// The kernel notes that the files captured are the tree every cell
-    /// given none starts with, unchanged: a resume shares that tree
-    /// without reading [`files_bytes`](Self::files_bytes). Lost with the
+    /// The kernel notes whether the files captured are the tree every cell
+    /// given none starts with, unchanged, `plain`: a resume shares that tree
+    /// without reading [`files_bytes`](Self::files_bytes); of others, what
+    /// they take decoded ([`restore_room`](Self::restore_room)). Lost with the
     /// bytes: a snapshot read from bytes compares them.
-    pub fn mark_plain_files(&mut self) {
-        self.plain_files = true;
+    pub fn mark_files(&mut self, plain: bool) {
+        let pages = match plain {
+            true => 0,
+            false => Fs::decode_room(self.files_bytes()).div_ceil(FRAME_SIZE),
+        };
+        self.file_pages = u16::try_from(pages).unwrap_or(UNNOTED);
     }
 
-    /// Whether [`mark_plain_files`](Self::mark_plain_files) was called.
+    /// Whether [`mark_files`](Self::mark_files) said `plain`.
     pub fn plain_files(&self) -> bool {
-        self.plain_files
+        self.file_pages == 0
     }
 
     /// The encoded file system (after the page data and its length).
@@ -1913,7 +1928,9 @@ impl Snapshot {
             let written = (b.len() - at - 8) as u64;
             b[at..at + 8].copy_from_slice(&written.to_le_bytes());
         });
-        self.plain_files &= !done;
+        if done {
+            self.file_pages = UNNOTED;
+        }
         done
     }
 
@@ -2064,9 +2081,7 @@ impl Snapshot {
     /// worth its cost (design D3 of `resume-files-once`). The tree section
     /// stays: pages still to restore ask it what is wiped.
     pub fn forget_sections(&mut self) {
-        /// Their four lengths, and the counts, 0, in the sockets' and the
-        /// handles'.
-        const NONE: usize = 8 + (8 + 4) + (8 + 8) + 8;
+        const NONE: usize = 8 + NO_SECTIONS;
         let (files, tree) = (self.files, self.tree);
         if tree - files < WORTH_FORGETTING {
             return;

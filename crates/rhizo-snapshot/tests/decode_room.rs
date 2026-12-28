@@ -593,7 +593,7 @@ fn most<R>(op: impl FnOnce() -> R) -> (u64, R) {
 /// [`Snapshot::restore_room`] says.
 #[track_caller]
 fn restores(what: &str, snapshot: &Snapshot) {
-    let (walk, room) = most(|| snapshot.restore_room(snapshot.files_room()));
+    let (walk, room) = most(|| snapshot.restore_room());
     assert_eq!(walk, 0, "the walk allocates nothing");
     let (took, _) = most(|| {
         let once = (snapshot.handles(), snapshot.sockets());
@@ -627,17 +627,12 @@ fn restoring_takes_what_was_said() {
         let (snapshot, _mem) = snapshot(&files_of(mib, names), &[], &Handles::default());
         restores(&format!("{mib} MiB, {names} names"), &snapshot);
         assert!(
-            snapshot.restore_room(snapshot.files_room())
-                < ((mib as u64) << 20) * 5 / 4 + (names as u64 + 32) * 2048
+            snapshot.restore_room() < ((mib as u64) << 20) * 5 / 4 + (names as u64 + 32) * 2048
         );
     }
     let (mut plain, _mem) = snapshot(&Fs::new(), &[], &Handles::default());
-    plain.mark_plain_files();
-    assert_eq!(
-        plain.restore_room(plain.files_room()),
-        0,
-        "nothing of its own"
-    );
+    plain.mark_files(true);
+    assert_eq!(plain.restore_room(), 0, "nothing of its own");
 }
 
 /// A capture takes no more than was asked for: its records, files, sockets,
