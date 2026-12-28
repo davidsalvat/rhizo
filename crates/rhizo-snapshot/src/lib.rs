@@ -2029,11 +2029,18 @@ impl Snapshot {
             true => page.flags | PageFlags::KEPT,
             false => page.flags,
         };
+        // One a family counts goes from the snapshot to the cell with its
+        // reference, shared or not: counted once at any time.
         if let Data::Frame(phys) = page.data
             && self.gives
-            && !frames.is_shared(phys, page.size)
+            && let shared = frames.is_shared(phys, page.size)
+            && (!shared || self.meter.is_some())
             && frames.adopt(phys, page.size)
         {
+            let flags = match shared && flags.is_writable() {
+                true => flags | PageFlags::COPY_ON_WRITE,
+                false => flags,
+            };
             if let Err(e) = pt.map(
                 mem,
                 &mut || frames.alloc(),
@@ -2093,6 +2100,21 @@ impl Snapshot {
             flags,
         )
         .inspect_err(|_| frames.free(phys, page.size))
+    }
+
+    /// Lets go of page `index`, which is not to be restored: its frame is
+    /// free again if nobody else holds it, and refused to
+    /// [`restore_page`](Self::restore_page).
+    pub fn give_up(&mut self, index: usize) {
+        let page = self.page(index);
+        let size = page.size;
+        if let Data::Frame(phys) = page.data
+            && self.gives
+        {
+            self.bytes[self.records + index * RECORD + REFERS] = GIVEN;
+            self.frames -= 1;
+            (self.release)(phys, size, self.meter.as_deref());
+        }
     }
 
     /// Whether any record may be restored with others as one 2 MiB page

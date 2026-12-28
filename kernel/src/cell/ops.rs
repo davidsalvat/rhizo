@@ -289,6 +289,13 @@ impl Host {
         live.or_else(|| suspended().map(|s| s.frames))
     }
 
+    /// Frames the snapshot live cell `id` is resumed from still holds for it,
+    /// if it has a limit: in use, and not charged yet.
+    #[cfg(feature = "ktest")]
+    pub fn frames_to_come(&mut self, id: u32) -> u64 {
+        self.with_live(id, |live| live.frames.there()).unwrap_or(0)
+    }
+
     /// Frames live cell `id` counts: those charged and those its pages not
     /// restored yet will take.
     #[cfg(feature = "ktest")]

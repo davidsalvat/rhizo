@@ -55,6 +55,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_limited_copy_counts_what_it_writes),
     ktest_case!(running_copies_leave_memory_free_beside_a_limited_one),
     ktest_case!(a_childs_template_gives_its_limit_back),
+    ktest_case!(a_reserved_root_resumes_beside_a_hog),
+    ktest_case!(a_page_shared_as_it_comes_back_counts),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1722,4 +1724,77 @@ fn a_childs_template_gives_its_limit_back() {
     assert!(host.write_file(copy, b"/go", b""));
     until_said(&mut host, copy, b"exhausted\n");
     takes(&mut host, promised, 32);
+}
+
+/// Suspends cell `id`, has another cell take all the memory it can, and
+/// resumes it.
+fn resumed_beside_a_hog(host: &mut Host, id: u32, mode: Resume) -> u32 {
+    let snapshot = host.suspend(id).expect("suspended");
+    aside_is_free();
+    refused_hog(host, &[b"hold"]);
+    let back = host.resume(snapshot, mode, true, false);
+    let back = back.unwrap_or_else(|_| panic!("refused what is set aside for it"));
+    aside_is_free();
+    back
+}
+
+/// Spec `isolation`, "Resumed beside a full machine", of a root alone and of
+/// one that a fork shares its pages with.
+fn a_reserved_root_resumes_beside_a_hog() {
+    for mode in [Resume::Lazy, Resume::Eager] {
+        for forked in [false, true] {
+            let mut host = Host::new();
+            let none = memory::RESERVE.frames();
+            let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+            let root = limited(&mut host, &[b"shares", b"24", b"24"], 32);
+            until_said(&mut host, root, b"filled\n");
+            let copy = forked.then(|| host.fork(root, 1).expect("a copy")[0]);
+            let broken = memory::BROKEN.load(Ordering::Relaxed);
+            let back = resumed_beside_a_hog(&mut host, root, mode);
+            if !forked {
+                // Of both limits, beside the program's own pages.
+                let aside = (memory::RESERVE.frames() - none) * FRAME_SIZE;
+                assert!(aside <= (32 + 8) << 20, "{aside} bytes set aside");
+            }
+            for id in [Some(back), copy].into_iter().flatten() {
+                assert!(host.write_file(id, b"/go", b""));
+                until_said(&mut host, id, b"exhausted\n");
+            }
+            takes(&mut host, promised, 32);
+            assert_eq!(memory::BROKEN.load(Ordering::Relaxed), broken);
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "The other holder ends": what a resumed root shares
+/// with its fork counts from the resume on, whether the fork ends before or
+/// after the root touches it.
+fn a_page_shared_as_it_comes_back_counts() {
+    for touched in [true, false] {
+        let mut host = Host::new();
+        let root = limited(&mut host, &[b"shares", b"24", b"24"], 32);
+        until_said(&mut host, root, b"filled\n");
+        let held = host.charged_frames(root).expect("live");
+        let copy = host.fork(root, 1).expect("a copy")[0];
+        let snapshot = host.suspend(root).expect("suspended");
+        let back = host.resume(snapshot, Resume::Lazy, true, false);
+        let back = back.unwrap_or_else(|_| panic!("resumed"));
+        let counts = |host: &mut Host, when: &str| {
+            let now = host.counted_frames(back).expect("live");
+            // A 2 MiB page counts its page table too in a family.
+            assert!(now.abs_diff(held) <= 24, "{when}: {now} frames of {held}");
+        };
+        counts(&mut host, "resumed");
+        for end in [!touched, touched] {
+            if end {
+                assert!(host.kill(copy));
+                counts(&mut host, "the copy ended");
+            } else {
+                assert!(host.write_file(back, b"/go", b""));
+                until_said(&mut host, back, b"exhausted\n");
+                counts(&mut host, "touched");
+            }
+        }
+        aside_is_free();
+    }
 }

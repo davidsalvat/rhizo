@@ -97,8 +97,15 @@ pub struct Meter {
     /// Frames the pages still in its snapshot take as they are restored,
     /// for a cell with a limit: counted from its resume on.
     ahead: Counter<u64>,
+    /// Those of `ahead` that exist: the snapshot holds them, so nothing is
+    /// set aside for them (design D6 of `count-inherited-memory`).
+    there: Counter<u64>,
+    /// Those of `there` the page being restored has.
+    coming: Counter<u64>,
     /// What `used` may reach: the limit less `ahead`.
     cap: Counter<u64>,
+    /// The limit less `there`: what it leaves above `used` is set aside.
+    room: Counter<u64>,
     /// Whether frames are taken for a page that is being restored.
     restoring: Counter<bool>,
     /// Frames, page tables included, a cell without a limit took to copy
@@ -177,7 +184,10 @@ impl Meter {
             limit: Counter::new(limit),
             heap: Counter::new(0),
             ahead: Counter::new(0),
+            there: Counter::new(0),
+            coming: Counter::new(0),
             cap: Counter::new(limit),
+            room: Counter::new(limit),
             restoring: Counter::new(false),
             copied: Counter::new(0),
             budget: Counter::new(0),
@@ -363,7 +373,7 @@ impl Meter {
     /// Counts nothing and has no limit left, with `shared` frames less in
     /// the pot. Returns the change of the [`RESERVE`] this makes.
     fn give_up(&self, shared: u64) -> i64 {
-        let mut less = held(self.used(), self.limit()) + self.budget.get();
+        let mut less = self.held() + self.budget.get();
         let queued = Reserve::queued(self.queued(self.limit()) as i64);
         let queued = queued + Reserve::marked(self.rooms.get() as i64);
         self.budget.set(0);
@@ -376,6 +386,7 @@ impl Meter {
         self.used.set(0);
         self.heap.set(0);
         self.ahead.set(0);
+        self.there.set(0);
         self.put_limit(0);
         -(less as i64) - queued
     }
@@ -392,10 +403,10 @@ impl Meter {
     #[inline(never)]
     fn set_shared(&self, used: u64, pot: i64) {
         let Some(own) = &self.pot else { return };
-        let limit = self.limit();
         own.0.fetch_add(pot, Ordering::Relaxed);
-        RESERVE.add(held(used, limit) as i64 - held(self.used(), limit) as i64 + pot);
+        let was = self.held();
         self.used.set(used);
+        RESERVE.add(self.held() as i64 - was as i64 + pot);
     }
 
     /// Counts `count` frames fewer in a family, `freed` of them free again.
@@ -406,7 +417,7 @@ impl Meter {
         let used = self.used();
         match &self.pot {
             Some(pot)
-                if freed == 0 && used <= self.limit() && self.limit() < Quota::NONE.frames() =>
+                if freed == 0 && used <= self.room.get() && self.limit() < Quota::NONE.frames() =>
             {
                 pot.0.fetch_sub(count as i64, Ordering::Relaxed);
                 self.used.set(used - count);
@@ -425,10 +436,9 @@ impl Meter {
     #[inline]
     pub fn set_used(&self, used: u64) {
         // Without a limit (most cells), one comparison.
-        let limit = self.limit.get();
-        if limit < Quota::NONE.frames() {
-            let was = self.used.get();
-            RESERVE.shift(limit.saturating_sub(was), limit.saturating_sub(used));
+        if self.limit.get() < Quota::NONE.frames() {
+            let (was, room) = (self.used.get(), self.room.get());
+            RESERVE.shift(room.saturating_sub(was), room.saturating_sub(used));
         }
         self.used.set(used);
     }
@@ -452,10 +462,15 @@ impl Meter {
     #[inline]
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
-        let was = held(self.used(), self.limit());
+        let was = self.held();
         let queued = self.queued(limit) as i64 - self.queued(self.limit()) as i64;
+        if limit >= Quota::NONE.frames() {
+            // Its pages are counted as they are restored.
+            self.ahead.set(0);
+            self.there.set(0);
+        }
         self.put_limit(limit);
-        held(self.used(), limit) as i64 - was as i64 + Reserve::queued(queued)
+        self.held() as i64 - was as i64 + Reserve::queued(queued)
     }
 
     /// Frames set aside for the cell's modules.
@@ -488,11 +503,26 @@ impl Meter {
     fn put_limit(&self, limit: u64) {
         self.limit.set(limit);
         self.cap.set(limit.saturating_sub(self.ahead.get()));
+        self.room.set(limit.saturating_sub(self.there.get()));
+    }
+
+    /// The frames of the limit set aside now.
+    #[inline(always)]
+    fn held(&self) -> u64 {
+        match self.limit() < Quota::NONE.frames() {
+            true => self.room.get().saturating_sub(self.used()),
+            false => 0,
+        }
     }
 
     /// Frames counted, those of the pages not restored yet included.
     pub fn counted(&self) -> u64 {
         self.used() + self.ahead.get()
+    }
+
+    /// Frames counted that the cell's snapshot still holds for it.
+    pub fn there(&self) -> u64 {
+        self.there.get()
     }
 
     /// Frames a cell without a limit took to copy what it shares.
@@ -528,30 +558,60 @@ impl Meter {
     }
 
     /// Counts `frames` for the pages not restored yet, whatever the limit:
-    /// they are the cell's already.
-    pub fn expect(&self, frames: u64) {
+    /// they are the cell's already. The snapshot holds `there` of them.
+    pub fn expect(&self, frames: u64, there: u64) {
+        let was = self.held();
         self.ahead.set(frames);
+        self.there.set(there);
         self.put_limit(self.limit());
+        RESERVE.shift(was, self.held());
     }
 
-    /// Counts `frames` fewer of those [expected](Self::expect): the cell gave
-    /// up pages not restored yet.
-    pub fn expect_less(&self, frames: u64) {
-        self.expect(self.ahead.get().saturating_sub(frames));
+    /// Counts `frames` fewer of those [expected](Self::expect), `there` of
+    /// them free again: the cell gave up pages not restored yet.
+    pub fn expect_less(&self, frames: u64, there: u64) {
+        self.expect(
+            self.ahead.get().saturating_sub(frames),
+            self.there.get().saturating_sub(there),
+        );
+    }
+
+    /// Expects `frames` more, which the snapshot holds: of pages nobody else
+    /// shares any more.
+    pub fn expect_more(&self, frames: u64) {
+        self.expect(self.ahead.get() + frames, self.there.get() + frames);
     }
 
     /// Restores a page with `restore`, which takes its frames from those
     /// [expected](Self::expect), and the limit refuses none: the count stays
-    /// as it is, or grows once none is expected (a page others shared then
-    /// and no longer do).
-    pub fn restoring<R>(&self, restore: impl FnOnce() -> R) -> R {
+    /// as it is, or grows once none is expected. `there` of them the snapshot
+    /// holds, for the cell to adopt.
+    pub fn restoring<R>(&self, there: u64, restore: impl FnOnce() -> R) -> R {
         let was = self.used();
         self.restoring.set(true);
+        self.coming.set(there);
         let r = restore();
+        self.coming.set(0);
         self.restoring.set(false);
         let taken = self.used().saturating_sub(was);
-        self.expect(self.ahead.get().saturating_sub(taken));
+        self.ahead.set(self.ahead.get().saturating_sub(taken));
+        self.put_limit(self.limit());
         r
+    }
+
+    /// Counts the `count` frames of a page the cell has from its snapshot
+    /// from now on, or no longer (`back`). What was
+    /// [expected](Self::expect) of them stays out of what is set aside.
+    fn take_over(&self, count: u64, back: bool) {
+        let (was, coming) = (self.held(), self.coming.get());
+        let (used, there) = match back {
+            false => (self.used() + count, self.there.get().saturating_sub(coming)),
+            true => (self.used() - count, self.there.get() + coming),
+        };
+        self.used.set(used);
+        self.there.set(there);
+        self.put_limit(self.limit());
+        RESERVE.shift(was, self.held());
     }
 
     /// Bytes of kernel memory counted besides frames.
@@ -630,14 +690,14 @@ impl Meter {
     /// [`RESERVE`].
     fn move_heap(&self, bytes: u64, queues: i64) -> i64 {
         let limit = self.limit();
-        let was = (held(self.used(), limit), self.queued(limit));
+        let was = (self.held(), self.queued(limit));
         let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
         self.heap.set(bytes);
         self.used.set(used);
         self.queues
             .set(self.queues.get().saturating_add_signed(queues));
         let queued = self.queued(limit) as i64 - was.1 as i64;
-        held(used, limit) as i64 - was.0 as i64 + Reserve::queued(queued)
+        self.held() as i64 - was.0 as i64 + Reserve::queued(queued)
     }
 
     /// [`charge`](Self::charge) of `bytes` for a queue.
@@ -671,7 +731,7 @@ impl Drop for Meter {
     fn drop(&mut self) {
         match self.pot {
             None if self.queues.get() == 0 && self.rooms.get() == 0 => {
-                RESERVE.shift(held(self.used(), self.limit()) + self.budget.get(), 0)
+                RESERVE.shift(self.held() + self.budget.get(), 0)
             }
             _ => RESERVE.add(self.leave()),
         }
@@ -807,7 +867,7 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
             self.frames.over_limit();
             return None;
         }
-        if used <= meter.limit() {
+        if used <= meter.room.get() {
             let phys = self.frames.alloc_set_aside(size, &RESERVE.0)?;
             meter.used.set(used);
             return Some(phys);
@@ -985,13 +1045,23 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         let used = self.meter.used() + count;
         // One being restored is the cell's already, whatever the limit.
         let fits = used <= self.meter.cap.get() || self.meter.restoring.get();
-        if fits {
-            self.meter.set_used(used);
+        match fits {
+            true if self.meter.coming.get() != 0 => self.meter.take_over(count, false),
+            true => self.meter.set_used(used),
+            false => {}
         }
         fits
     }
 
     fn unadopt(&mut self, phys: u64, size: PageSize) {
+        if self.meter.coming.get() != 0 {
+            let count = match self.meter.is_family() {
+                _ if self.frames.is_kept(phys) => return,
+                true => count(size),
+                false => size.bytes() / FRAME_SIZE,
+            };
+            return self.meter.take_over(count, true);
+        }
         if !self.meter.is_family() {
             self.frames.share(phys, size);
             self.free(phys, size);
@@ -1389,7 +1459,7 @@ mod tests {
         let _serial = serial();
         let used = Meter::new(1, 8);
         used.bring(FRAME_SIZE + 1);
-        used.expect(5);
+        used.expect(5, 0);
         assert_eq!((used.counted(), RESERVE.frames()), (8, 5));
         let mut m = Metered::<_> {
             frames: CountingFrames::new(64),
@@ -1398,14 +1468,14 @@ mod tests {
         assert!(m.alloc().is_none() && !m.charge(FRAME_SIZE), "no room");
         assert_eq!(m.metered(), Some((8, 8)));
         for left in (0..5).rev() {
-            used.restoring(|| m.alloc()).expect("its own");
+            used.restoring(0, || m.alloc()).expect("its own");
             assert_eq!((used.counted(), RESERVE.frames()), (8, left));
         }
         assert!(m.alloc().is_none(), "still full");
         // Past its limit it gets its page back, and nothing else.
         used.bring(FRAME_SIZE);
-        used.expect(1);
-        let page = used.restoring(|| m.alloc()).expect("its own");
+        used.expect(1, 0);
+        let page = used.restoring(0, || m.alloc()).expect("its own");
         assert_eq!((used.counted(), RESERVE.frames()), (10, 0));
         m.free(page, PageSize::Small);
         used.credit(2 * FRAME_SIZE);
@@ -1413,7 +1483,7 @@ mod tests {
         let page = m.alloc().expect("room again");
         // A page given back is the cell's too, expected or not.
         assert!(!m.adopt(page, PageSize::Small), "full");
-        assert!(used.restoring(|| m.adopt(page, PageSize::Small)));
+        assert!(used.restoring(0, || m.adopt(page, PageSize::Small)));
         assert_eq!((used.counted(), RESERVE.frames()), (9, 0));
     }
 
@@ -1447,5 +1517,48 @@ mod tests {
                 ..Quota::NONE
             }
         );
+    }
+
+    /// What is set aside for a resumed cell is what its limit leaves beside
+    /// the frames its snapshot holds: the same before, while and after it
+    /// adopts them, and more only once it gives them up.
+    #[test]
+    fn frames_in_the_snapshot_are_not_set_aside() {
+        let _serial = serial();
+        let before = RESERVE.frames();
+        let aside = || RESERVE.frames() - before;
+        let used = Meter::new(1, u64::MAX);
+        used.expect(8, 6); // two page tables beside six pages
+        RESERVE.add(used.move_limit(20));
+        assert_eq!((aside(), used.counted()), (13, 9));
+        let mut m = Metered::<_> {
+            frames: CountingFrames::new(64),
+            meter: &used,
+        };
+        let page = m.frames.alloc().expect("the snapshot's");
+        assert!(used.restoring(1, || m.adopt(page, PageSize::Small)));
+        assert_eq!((aside(), used.counted()), (13, 9), "adopted");
+        used.restoring(1, || {
+            assert!(m.adopt(page, PageSize::Small));
+            m.unadopt(page, PageSize::Small);
+        });
+        assert_eq!((aside(), used.counted()), (13, 9), "adopted for nothing");
+        used.restoring(0, || m.alloc()).expect("a table");
+        assert_eq!((aside(), used.counted()), (12, 9), "a table is a new frame");
+        used.expect_less(2, 2);
+        assert_eq!((aside(), used.counted()), (14, 7), "given up");
+        RESERVE.add(used.move_limit(Quota::NONE.frames()));
+        assert_eq!(
+            (aside(), used.counted()),
+            (0, 3),
+            "no limit, nothing expected"
+        );
+        used.expect(3, 3);
+        RESERVE.add(used.move_limit(20));
+        assert_eq!(aside(), 14, "limited again");
+        assert_eq!(used.end(), 20);
+        assert_eq!(aside(), 20, "for its parent");
+        RESERVE.release(20);
+        assert_eq!(aside(), 0);
     }
 }

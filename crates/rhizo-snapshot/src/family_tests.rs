@@ -84,6 +84,8 @@ enum Op {
     Resume(bool),
     /// Restores one page more, or drops the snapshot when none is left.
     PageIn(usize),
+    /// Unmaps a page not restored yet.
+    GiveUp(usize),
     /// A suspended cell is killed.
     Drop,
     /// Snapshots of suspended cells take copies of what others hold.
@@ -101,6 +103,7 @@ fn op() -> impl Strategy<Value = Op> {
         3 => Just(Op::Suspend),
         3 => any::<bool>().prop_map(Op::Resume),
         4 => any::<usize>().prop_map(Op::PageIn),
+        2 => any::<usize>().prop_map(Op::GiveUp),
         1 => Just(Op::Drop),
         1 => Just(Op::Move),
         1 => Just(Op::End),
@@ -127,25 +130,37 @@ impl Machine {
         m
     }
 
-    fn page_in(&mut self, c: usize, at: usize) {
+    fn page_in(&mut self, c: usize, at: usize, restores: bool) {
         let Live { pt, meter, from } = &mut self.live[c];
         let Some((snapshot, pending)) = from else {
             return;
         };
         if !pending.is_empty() {
             let i = pending.swap_remove(at % pending.len());
+            let page = snapshot.page(i);
+            let there = match page.data {
+                Data::Frame(_) => quota::count(page.size),
+                Data::Bytes(_) => 0,
+            };
             let mem = &mut self.mem;
-            let done = meter.restoring(|| snapshot.restore_page(i, pt, mem, &mut metered(meter)));
-            done.expect("its limit held them");
+            if restores {
+                let frames = &mut metered(meter);
+                let done = meter.restoring(there, || snapshot.restore_page(i, pt, mem, frames));
+                done.expect("its limit held them");
+            } else {
+                snapshot.give_up(i);
+                meter.expect_less(there, there);
+            }
         }
         if pending.is_empty() {
+            meter.expect(0, 0);
             *from = None;
         }
     }
 
     fn finish(&mut self, c: usize) {
         while self.live[c].from.is_some() {
-            self.page_in(c, 0);
+            self.page_in(c, 0, true);
         }
     }
 
@@ -179,13 +194,16 @@ impl Machine {
                 let from = Some((snapshot, pending));
                 self.live.push(Live { pt, meter, from });
                 let c = self.live.len() - 1;
-                self.live[c].meter.expect(1000);
+                let Live { meter, from, .. } = &self.live[c];
+                let there = from.as_ref().and_then(|f| f.0.meter()).unwrap().used();
+                meter.expect(1000, there);
                 if whole {
                     self.finish(c);
                 }
             }
             _ if self.live.is_empty() => {}
-            Op::PageIn(at) => self.page_in(c, at),
+            Op::PageIn(at) => self.page_in(c, at, true),
+            Op::GiveUp(at) => self.page_in(c, at, false),
             Op::End => self.end(c),
             Op::Fork(room) if self.live.len() + self.waiting.len() < 5 => {
                 self.finish(c);
@@ -254,19 +272,22 @@ impl Machine {
         }
     }
 
-    /// What is set aside is what the limits leave, and one frame less than
-    /// each frame is counted.
+    /// What is set aside is what the limits leave beside what the cells'
+    /// snapshots still hold for them, and one frame less than each frame is
+    /// counted.
     fn check(&self) {
-        let rest = |m: &Meter| m.limit() as i64 - m.used().min(m.limit()) as i64;
+        let rest = |m: &Meter, there| m.limit().saturating_sub(m.used() + there) as i64;
         let live = self.live.iter().map(|l| &l.meter);
-        let limits = live.clone().chain(self.waiting.iter().map(|w| &w.1));
+        let there = |l: &Live| l.from.as_ref().map_or(0, |f| f.0.meter().unwrap().used());
+        let limits = (self.live.iter().map(|l| rest(&l.meter, there(l))))
+            .chain(self.waiting.iter().map(|w| rest(&w.1, 0)));
         let snapshots = (self.live.iter())
             .filter_map(|l| l.from.as_ref().map(|f| &f.0))
             .chain(self.waiting.iter().map(|w| &w.0));
         let counts = live.chain(snapshots.filter_map(|s| s.meter()));
         let counted: u64 = counts.map(Meter::used).sum();
         let pot = counted as i64 - RAM.with_borrow(|r| r.frames()) as i64;
-        let aside: i64 = limits.map(rest).sum();
+        let aside: i64 = limits.sum();
         assert_eq!(RESERVE.frames() as i64, aside + pot);
         for Waiting(snapshot, record) in &self.waiting {
             let holds = snapshot.meter().unwrap().used();
