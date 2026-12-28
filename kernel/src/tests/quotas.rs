@@ -35,9 +35,9 @@ fn probe_first_limit() {
                 let alone = now();
                 let _copy = host.fork(id, 1).expect("a copy");
                 let forked = now();
-                first_limit(&mut host, id, (mib + 64) * 256);
+                first_limit(&mut host, id, 64 * 256);
                 let first = now();
-                first_limit(&mut host, id, (mib + 65) * 256);
+                first_limit(&mut host, id, 65 * 256);
                 let second = now();
                 say(&alloc::format!("note: walk small={small} mib={mib} round={round} frames={frames} fork_ns={} first_ns={} second_ns={}\n",
                     forked - alone, first - forked, second - first));
