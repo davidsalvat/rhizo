@@ -102,6 +102,9 @@ def boot(kind, kernel, vmm="qemu"):
                    "drives": [], "network-interfaces": [],
                    "machine-config": {"vcpu_count": 1, "mem_size_mib": 1024}}, open("fc.json", "w"))
         cmd = ["./fc", "--no-api", "--config-file", "fc.json", "--level", "Error"]
+    elif vmm == "ch" and kind == "agent":
+        cmd = ["./ch", "--cpus", "boot=1", "--memory", "size=256M", "--console", "off", "--kernel", kernel,
+               "--cmdline", "console=e9 exit=ch-acpi leave-free", "--serial", "off", "--debug-console", "tty"]
     elif vmm == "ch":
         args = "console=e9 exit=ch-acpi leave-free bench=server cells=10000 secs=3"
         cmd = ["./ch", "--cpus", "boot=1", "--memory", "size=1024M", "--console", "off",
@@ -110,13 +113,19 @@ def boot(kind, kernel, vmm="qemu"):
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     timer = threading.Timer(120, p.kill)
     timer.start()
-    lines = []
+    lines, backing = [], {}
     for raw in p.stdout:
         lines.append(raw.decode("utf-8", "replace").strip())
+        if os.environ.get("BACKING") and "switch_untagged_ns=" in lines[-1]:
+            t = subprocess.run(["sudo", "sh", "-c", f"cat /proc/{p.pid}/smaps_rollup; cd /sys/kernel/debug/kvm/{p.pid}-* && grep . pages_*"], capture_output=True, text=True).stdout
+            for l in t.splitlines():
+                w = l.replace(":", " ").split()
+                if len(w) > 1 and w[1].isdigit():
+                    backing["back." + w[0]] = int(w[1])
         if lines[-1].startswith(last):
             break
     p.kill(); p.wait(); timer.cancel()
-    found = {}
+    found = dict(backing)
     for l in lines:
         if not l.startswith("rhizo-"):
             continue

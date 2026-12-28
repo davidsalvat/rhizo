@@ -95,7 +95,7 @@ index 297da21..e7efeec 100644
 +    unsafe { core::arch::x86_64::_rdtsc() }
 +}
 diff --git a/xtask/src/control/timing.rs b/xtask/src/control/timing.rs
-index 6245aa6..1e07198 100644
+index 6245aa6..64bbae3 100644
 --- a/xtask/src/control/timing.rs
 +++ b/xtask/src/control/timing.rs
 @@ -70,6 +70,9 @@ pub fn measure(
@@ -108,7 +108,7 @@ index 6245aa6..1e07198 100644
      let kernel = build_kernel(Profile::Release, &["control"])?;
      for &vmm in vmms {
          if vmm.unavailable_reason(accel).is_some() {
-@@ -499,3 +502,62 @@ pub(super) fn chat_line(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>) -> Result
+@@ -499,3 +502,75 @@ pub(super) fn chat_line(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>) -> Result
          }
      }
  }
@@ -133,6 +133,11 @@ index 6245aa6..1e07198 100644
 +                println!("BOOT {boot} {} {name}", vmm.id());
 +                let stats = format!("cd /sys/kernel/debug/kvm/{pid}-* && for f in vcpu0/tsc-offset vcpu0/lapic_timer_advance_ns exits halt_exits halt_attempted_poll halt_successful_poll halt_poll_invalid halt_wakeup halt_poll_success_ns halt_poll_fail_ns halt_wait_ns irq_injections; do echo $f=$(cat $f vcpu0/$f 2>/dev/null | head -1); done");
 +                println!("KVM0 {}", sh(&stats));
++                let tr = "/sys/kernel/tracing";
++                let trace = std::env::var_os("RT_TRACE").is_some();
++                if trace {
++                    sh(&format!("cd {tr}; echo 0 > tracing_on; echo > trace; echo 8192 > buffer_size_kb; echo x86-tsc > trace_clock; for e in sched_switch sched_waking sched_wakeup sched_migrate_task; do echo 1 > events/sched/$e/enable; done; for e in kvm_exit kvm_entry kvm_vcpu_wakeup; do echo 1 > events/kvm/$e/enable; done; echo 1 > tracing_on"));
++                }
 +                let mut rows = Vec::new();
 +                for _ in 0..ROUND_TRIPS {
 +                    let t0 = tsc();
@@ -146,6 +151,14 @@ index 6245aa6..1e07198 100644
 +                        }
 +                    }
 +                    rows.push((t0, t1, READ.load(std::sync::atomic::Ordering::Relaxed), tsc()));
++                }
++                if trace {
++                    sh(&format!("echo 0 > {tr}/tracing_on"));
++                    let slow = rows.iter().filter(|r: &&(u64, u64, u64, u64)| r.3 - r.0 > 390_000).count();
++                    println!("SLOW {slow}");
++                    if slow > 60 {
++                        sh(&format!("cat {tr}/trace | gzip > {}/trace-{boot}.gz", std::env::current_dir().unwrap().display()));
++                    }
 +                }
 +                println!("KVM1 {}", sh(&stats));
 +                let cpu = unsafe { libc::sched_getcpu() };

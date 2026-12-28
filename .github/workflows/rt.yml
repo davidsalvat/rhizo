@@ -5,6 +5,7 @@ on:
     paths: [probe/rt]
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -41,27 +42,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: git checkout --quiet e63c508
       - uses: actions/download-artifact@v4
         with:
           name: out
           path: out
-      - run: |
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
           sudo chmod 666 /dev/kvm; sudo modprobe vhost_vsock || true; chmod +x out/*
           { cat /proc/cpuinfo | grep -m1 'model name'; uname -r; grep . /sys/module/kvm/parameters/* /sys/module/kvm_*/parameters/* /sys/devices/system/cpu/cpuidle/* /sys/module/haltpoll/parameters/* 2>/dev/null; nproc; } > host.txt || true
-          run() { RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt,$PWD/out/spin out/xtask --arch x86_64 bench --workload control --vmm microvm,q35,fc,ch --accel kvm > "$2" 2>&1 || true; }
-          run 7 plain.txt
-          for i in $(seq "$(nproc)"); do chrt -i 0 sh -c 'while :; do :; done' & echo $! >> pids; done
-          run 5 busy.txt
-          xargs kill < pids
-          head -c 600 plain.txt; grep -c BOOT plain.txt busy.txt; tail -5 plain.txt
+          run() { RT_TRACE=1 RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt out/xtask --arch x86_64 bench --workload control --vmm microvm,q35 --accel kvm > "$2" 2>&1 || true; }
+          grep -q AMD /proc/cpuinfo || exit 0
+          run 5 traced.txt; grep SLOW traced.txt | sort | uniq -c | sort -rn | head; ls -la trace-* || true
+          gh run download 52202052255 -R "$GITHUB_REPOSITORY" -p 'k-*' -D all
+          for v in o p; do d=$(find all -type d -name "k-e63c508-$v-r1"); mkdir -p "kernels/e63c508-$v-r1"; mv "$d/cell" "kernels/e63c508-$v-r1/"; done
+          curl -fsSL --retry 5 --retry-all-errors -o ch https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static
+          echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  ch" | sha256sum -c; chmod +x ch
+          BACKING=1 MINUTES=8 PLAN="agent@ch=e63c508-o-r1 agent=e63c508-o-r1 small-agent@ch=e63c508-o-r1" python3 probe/run.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: rt-${{ matrix.n }}
           path: |
             host.txt
-            plain.txt
-            busy.txt
+            traced.txt
+            trace-*
+            samples.jsonl
           retention-days: 7
