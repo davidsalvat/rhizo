@@ -303,6 +303,28 @@ pub(super) fn egress_check() -> u64 {
     egress_checks(&rules, [192, 0, 2, 15])
 }
 
+/// Nanoseconds to narrow the policies of `n` networks at once, each with
+/// one of its own (design D3 of `share-narrowed-policies`,
+/// `net.narrow_500_insns` and `net.narrow_4000_insns`).
+pub(super) fn narrow_networks(n: u32) -> u64 {
+    use rhizo_net::{Egress, Proto, Rule};
+    let to = |prefix| {
+        let rule = Rule::new(Proto::Tcp, [192, 0, 2, 0], prefix, 443, 443);
+        Egress::rules(&[rule.expect("a rule")]).unwrap_or_default()
+    };
+    // Networks no cell has: cells' identifiers count up from 1.
+    let nets: Vec<u32> = (0..n).map(|i| u32::MAX - n + i).collect();
+    let narrow = to(32);
+    with_net(|net| {
+        net.set_egresses(&nets, |_| Some(to(24)));
+        let t0 = bench_clock();
+        net.set_egresses(&nets, |_| Some(narrow.clone()));
+        let ns = bench_ns(bench_clock() - t0).unwrap_or(0);
+        net.set_egresses(&nets, |_| Some(Egress::None));
+        ns
+    })
+}
+
 /// [`egress_check`] of a destination the floor holds, opened for this
 /// policy's one rule (design D7 of `floor-openings-per-cell`,
 /// `net.egress_opened_insns`): an agent's way to its model.
@@ -466,38 +488,35 @@ fn wire_rtt(
 /// heap and frames, change `incremental-suspend`); then the snapshot
 /// exported to bytes with its checksum, and those bytes checked and decoded
 /// (what saving and loading a snapshot file cost in the kernel, change
-/// `fast-mem-primitives`); last, the 90th percentile of the 14 suspends,
-/// the boot's first included (design D8 of `incremental-suspend`).
-pub(super) fn suspend_resume() -> [u64; 8] {
+/// `fast-mem-primitives`); then the 90th percentile of the 14 suspends,
+/// the boot's first included (design D8 of `incremental-suspend`); last,
+/// the suspend after the boot's first export.
+///
+/// The exports come after the 14 suspends: the first writes 8 MiB of memory
+/// that the host may not have backed yet, and the suspend that follows it is
+/// slower for it.
+pub(super) fn suspend_resume() -> [u64; 9] {
     const ROUNDS: usize = 7;
     let image = test_image("ballast");
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut samples: [Vec<u64>; 6] = Default::default();
     let mut bytes = 0;
     let mut host = Host::new();
+    let suspended = |host: &mut Host| {
+        let id = host
+            .spawn(image, &[b"ballast"], true, false)
+            .expect("spawn ballast");
+        while host.output(id) != Some(b"filled\n") {
+            host.step();
+        }
+        let t0 = bench_clock();
+        let snapshot = host.suspend(id).expect("live");
+        (snapshot, ns(t0, bench_clock()))
+    };
     for _ in 0..ROUNDS {
         for (eager, slot) in [(false, 1), (true, 2)] {
-            let id = host
-                .spawn(image, &[b"ballast"], true, false)
-                .expect("spawn ballast");
-            while host.output(id) != Some(b"filled\n") {
-                host.step();
-            }
-            let t0 = bench_clock();
-            let snapshot = host.suspend(id).expect("live");
-            let t1 = bench_clock();
+            let (snapshot, took) = suspended(&mut host);
             bytes = snapshot.held_bytes();
-            if eager {
-                let crc = crate::arch::mem::crc32c;
-                let t0 = bench_clock();
-                let exported = snapshot.export(&DirectMap, crc);
-                let t1 = bench_clock();
-                let decoded = Snapshot::from_bytes(exported, user::MACHINE, crc).expect("valid");
-                let t2 = bench_clock();
-                drop(decoded);
-                samples[4].push(ns(t0, t1));
-                samples[5].push(ns(t1, t2));
-            }
             let mode = if eager { Resume::Eager } else { Resume::Lazy };
             let t2 = bench_clock();
             let id = host.resume(snapshot, mode, true, false).expect("resume");
@@ -505,14 +524,31 @@ pub(super) fn suspend_resume() -> [u64; 8] {
             host.run(|h| h.finished(id).is_some());
             let t4 = bench_clock();
             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
-            samples[0].push(ns(t0, t1));
+            samples[0].push(took);
             samples[slot].push(ns(t2, t3));
             if !eager {
                 samples[3].push(ns(t2, t4));
             }
         }
     }
-    let mut out = [0u64; 8];
+    let mut after_export = 0;
+    for round in 0..ROUNDS {
+        let (snapshot, took) = suspended(&mut host);
+        if round == 1 {
+            after_export = took;
+        }
+        let crc = crate::arch::mem::crc32c;
+        let t0 = bench_clock();
+        let exported = snapshot.export(&DirectMap, crc);
+        let t1 = bench_clock();
+        let decoded = Snapshot::from_bytes(exported, user::MACHINE, crc).expect("valid");
+        let t2 = bench_clock();
+        drop(decoded);
+        samples[4].push(ns(t0, t1));
+        samples[5].push(ns(t1, t2));
+        host.drop_snapshot(&snapshot);
+    }
+    let mut out = [0u64; 9];
     for (o, s) in out.iter_mut().zip(&mut samples) {
         s.sort_unstable();
         *o = s[s.len() / 2];
@@ -522,6 +558,7 @@ pub(super) fn suspend_resume() -> [u64; 8] {
     // Nearest rank, as the host summarizes samples.
     let suspends = &samples[0];
     out[7] = suspends[(suspends.len() * 9).div_ceil(10) - 1];
+    out[8] = after_export;
     out
 }
 

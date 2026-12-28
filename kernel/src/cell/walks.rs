@@ -10,7 +10,7 @@
     )
 )]
 
-use super::tree::{fresh_domain, tell_kept, tell_unkept};
+use super::tree::{by_steps, fresh_domain, tell_kept, tell_unkept};
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_cap::walk::{Act, Kind, Walk};
@@ -25,6 +25,8 @@ const WALK_NS: u64 = 5_000_000;
 /// The same, which in-kernel tests set, not to depend on the host's speed.
 #[cfg(feature = "ktest")]
 pub static WALK_NS: AtomicU64 = AtomicU64::new(5_000_000);
+/// The walk over a promoted subtree goes from its leaves up.
+const BELOW_FIRST: &str = "applied below first";
 /// Nodes counted between two looks at the clock.
 const COUNTED: usize = 64;
 
@@ -422,7 +424,9 @@ impl Host {
         }
         self.promoted_out(top, |_| 1);
         let now = super::budgets::clock();
-        let ended = self.tree_mut(|t| t.promote_below(top, now, &mut fresh_domain, kept));
+        let ended = by_steps(|room| {
+            self.tree_mut(|t| t.promote_below(top, now, &mut fresh_domain, kept, room))
+        });
         let promoted = ended.as_ref().map_or(0, |e| e.promoted.len());
         self.promoted_out(top, |_| promoted);
         let Ok(mut ended) = ended else {
@@ -500,7 +504,10 @@ impl Host {
                         true
                     }
                     _ if p.admitted => self.move_promoted(id, &p),
-                    _ => self.end_promoted(id, &p),
+                    _ => {
+                        self.end_promoted(id, &p);
+                        true
+                    }
                 };
                 if !done {
                     return false; // it is asked again
@@ -555,11 +562,11 @@ impl Host {
     /// the tree gives it, and private copies of what it shared in the
     /// domain it left (design D21 of `add-cell-hierarchy`), or ends, with
     /// those below it once they may run. `false` if it must be asked again:
-    /// without memory for its policy, or for its copies while what ends
-    /// with its former parent still frees some.
+    /// without memory for its copies while what ends with its former parent
+    /// still frees some.
     fn move_promoted(&mut self, id: u32, p: &Promoted) -> bool {
-        if id != p.top && self.tree_mut(|t| t.apply_lag(id)).is_err() {
-            return false;
+        if id != p.top {
+            self.tree_mut(|t| t.apply_lag(id)).expect(BELOW_FIRST);
         }
         let more = self.sync(id);
         memory::RESERVE.add(more);
@@ -581,9 +588,8 @@ impl Host {
     }
 
     /// Ends cell `id` of the subtree of `p`, promoted but not admitted; its
-    /// top's node dies once its record is gone. `false` without memory for
-    /// its policy.
-    fn end_promoted(&mut self, id: u32, p: &Promoted) -> bool {
+    /// top's node dies once its record is gone.
+    fn end_promoted(&mut self, id: u32, p: &Promoted) {
         if self.walks.ending != p.top {
             self.walks.ending = p.top;
             self.ask_again();
@@ -591,13 +597,10 @@ impl Host {
         if id == p.top {
             self.end_node(id);
             self.settle();
-            return true;
+            return;
         }
-        if self.tree_mut(|t| t.apply_lag(id)).is_err() {
-            return false;
-        }
+        self.tree_mut(|t| t.apply_lag(id)).expect(BELOW_FIRST);
         self.end_under_walk(id);
-        true
     }
 
     /// Marks sealed `top`, `left` live cells below it at most, if there is

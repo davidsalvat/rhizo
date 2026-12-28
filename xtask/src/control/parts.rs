@@ -19,6 +19,10 @@ const WAIT: Duration = Duration::from_secs(60);
 const GONE_WAIT: Duration = Duration::from_secs(1);
 /// How long free memory stays the same once it is all back.
 const STILL: Duration = Duration::from_millis(300);
+/// Saves after which free memory must be the same, one after the other, and
+/// how many may be made to get there.
+const SAME: usize = 3;
+const SAVES: usize = 8;
 /// The ballast a saved cell fills, in MiB: far more than the network holds
 /// while the host reads nothing.
 const BALLAST_MIB: &str = "16";
@@ -35,16 +39,7 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         let opts = run_options(accel, cpus, MEMORY_MIB);
         let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
         let on = |e: String| format!("{cpus} CPUs: {e}");
-        // Once for what a first one leaves loaded.
-        save_in_parts(vm, vmm).map_err(on)?;
-        let before = settled(vm).map_err(on)?;
-        save_in_parts(vm, vmm).map_err(on)?;
-        let after = settled(vm).map_err(on)?;
-        if after != before {
-            return Err(on(format!(
-                "{after} bytes free after the saves, {before} before"
-            )));
-        }
+        saves_lose_no_memory(vm, vmm).map_err(on)?;
         queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
         if cpus > 1 {
@@ -52,6 +47,27 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         }
     }
     Ok(())
+}
+
+/// Free memory ends up the same after [`SAME`] saves in a row, which a save
+/// that loses a page never lets happen. Not after the first ones: the
+/// kernel's heap keeps the pages its small blocks needed at their most, and
+/// the timing of a save decides which one needs most. Less than a page lost
+/// shows in the kernel's own tests of saves, which count every block.
+fn saves_lose_no_memory(vm: &mut Vm, vmm: Vmm) -> Result {
+    let mut seen = Vec::new();
+    while seen.len() < SAVES {
+        save_in_parts(vm, vmm)?;
+        seen.push(settled(vm)?);
+        if let Some(last) = seen.last_chunk::<SAME>()
+            && last.iter().all(|free| *free == last[0])
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "bytes free after each save, never settled: {seen:?}"
+    ))
 }
 
 /// A cell of `ballast` that filled its memory, under `parent` (0: a root

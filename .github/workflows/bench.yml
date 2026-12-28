@@ -4,7 +4,8 @@ name: bench
 # every metric in full, the timing ones gated at the wide `ci` thresholds,
 # after pushes to main and every night. Pull requests are gated on
 # instruction counts only (ci.yml). A failing gate opens or updates an issue
-# naming the metrics, the run and the commits since the last green run. The
+# naming the metrics, the run and the merges between which each metric went
+# over its limit (.github/scripts/red-range.py). The
 # README's tables come from this workflow's `bench-results` artifact.
 on:
   push:
@@ -32,6 +33,7 @@ jobs:
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
+      slow: ${{ steps.slow.outputs.metrics }}
     env:
       # Downloads and packs the pinned Node.js build (xtask/src/tools.rs)
       # and runs its tests and benchmarks (change `add-node-workload`).
@@ -81,6 +83,13 @@ jobs:
           machine=$(jq -r '.runner // empty | "class `\(.class)` (\(.model_name); family \(.cpu_family) model \(.model) stepping \(.stepping) microcode \(.microcode); \(.cores) CPUs; KVM: \(.kvm); guest PMU: \(if .guest_pmu == null then "unknown" else .guest_pmu end); TSC: \(if .tsc_mhz then "\(.tsc_mhz) MHz" else "unknown" end); memory latency: \(if .mem_latency_ns then "\(.mem_latency_ns) ns" else "unknown" end))"' bench-results.json 2>/dev/null || true)
           echo "runner=${machine:-not recorded}${compared:+; $compared}" >> "$GITHUB_OUTPUT"
 
+      - name: Name the metrics most boots of which were slow
+        # Those gated on their lowest boot (change `gate-lowest-boot`).
+        id: slow
+        if: always()
+        run: |
+          echo "metrics=$(grep -oE 'most boots over the limit: [^ ]+' bench.log 2>/dev/null | sort -u | tr '\n' ';' || true)" >> "$GITHUB_OUTPUT"
+
       - name: Save the CPython build
         # Also when a later check failed: the build itself is done once its
         # recipe stamp exists.
@@ -114,12 +123,39 @@ jobs:
             echo "::notice title=bench-runner::$(jq -c '.runner' bench-results.json)"
           fi
 
+  range:
+    # A job of its own: the benchmarks leave no time for it in theirs.
+    name: Name the merges each red timing began between
+    needs: bench
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (contains(needs.bench.outputs.failed, 'regression:') || needs.bench.outputs.slow != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      range: ${{ steps.range.outputs.range }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the gate
+        run: cargo build --package xtask
+      - name: Work the ranges out from the stored results
+        id: range
+        env:
+          GH_TOKEN: ${{ github.token }}
+          METRICS: ${{ needs.bench.outputs.failed }};${{ needs.bench.outputs.slow }}
+        run: |
+          python3 .github/scripts/red-range.py "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" target/debug/xtask "$METRICS" > range.md
+          if [ -s range.md ]; then
+            { echo "range<<END-OF-RANGE"; head -c 50000 range.md; echo; echo "END-OF-RANGE"; } >> "$GITHUB_OUTPUT"
+          fi
+
   report:
     # The only job with write access, and only to issues: it runs no code
     # from the repository, only `gh api` on the failed run's metadata.
     name: Open or update the timing-gate issue
-    needs: bench
-    if: failure() && github.ref == 'refs/heads/main'
+    needs: [bench, range]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.bench.result == 'failure' || needs.range.outputs.range != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -133,12 +169,16 @@ jobs:
           SHA: ${{ github.sha }}
           METRICS: ${{ needs.bench.outputs.failed }}
           RUNNER: ${{ needs.bench.outputs.runner }}
+          RANGE: ${{ needs.range.outputs.range }}
+          RESULT: ${{ needs.bench.result }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EVENT: ${{ github.event_name }}
         run: |
           title="bench: timing gate failing on main"
           good=$(gh api "repos/$REPO/actions/workflows/bench.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
-          if [ -n "$good" ]; then
+          if [ -n "$RANGE" ]; then
+            commits=$RANGE since="Where each began:"$'\n'
+          elif [ -n "$good" ]; then
             commits=$(gh api "repos/$REPO/compare/$good...$SHA" --jq '.commits[] | "- \(.sha[0:7]) \(.commit.message | split("\n")[0])"' | tail -n 50)
             since="Commits since the last green timing run ($good):"
           else
@@ -147,6 +187,10 @@ jobs:
           # shellcheck disable=SC2016 # backticks in printf formats are Markdown
           body=$(printf 'The timing gate failed on `%s` (%s, %s).\n\nRunner: %s\n\nMetrics:\n%s\n\n%s\n%s\n\nReproduce: `cargo xtask --arch x86_64 bench --env ci --check`. A real regression is fixed or justified with a baseline update (rule 8); runner noise is noted here and the gate rerun.\n' \
             "${SHA:0:7}" "$EVENT" "$RUN" "${RUNNER:-not recorded}" "$(tr ';' '\n' <<< "$METRICS" | sed '/^$/d; s/^/- /')" "$since" "$commits")
+          if [ "$RESULT" != failure ]; then
+            # shellcheck disable=SC2016 # backticks in printf formats are Markdown
+            body=$(printf 'The timing gate passed on `%s` (%s, %s), on the lowest boot of these figures:\n\n%s\n' "${SHA:0:7}" "$EVENT" "$RUN" "$RANGE")
+          fi
           number=$(gh api "repos/$REPO/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number" | head -n 1)
           if [ -n "$number" ]; then
             gh api "repos/$REPO/issues/$number/comments" -f body="$body" --jq .html_url

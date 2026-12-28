@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Bytes the steps of one request may ask of [`memory::spare`]'s part, in
+/// all: what a small one takes.
+const SPARE: u64 = 1 << 20;
+
+/// `plan`, a part of a change of the tree, with memory set aside for each
+/// of its steps in turn, or refused: another CPU never takes it in between.
+/// What this CPU holds already stays held.
+pub(in crate::cell) fn by_steps<R>(plan: impl FnOnce(rhizo_cap::Room) -> R) -> R {
+    memory::beside(|| {
+        let mut spare = SPARE;
+        let planned = plan(&mut |bytes| {
+            memory::release_aside();
+            let bytes = bytes as u64;
+            if memory::set_aside_step(bytes, false) {
+                return true;
+            }
+            let left = spare.checked_sub(bytes);
+            spare = left.unwrap_or(spare);
+            left.is_some() && memory::set_aside_step(bytes, true)
+        });
+        memory::release_aside();
+        planned
+    })
+}
+
 impl Host {
     /// Places cell `id`, which the host just made and which has no
     /// children, under `parent` (`HOST`: as the root of a new domain) with
@@ -238,13 +263,15 @@ impl Host {
         // changes, and egresses only shrink, so whatever held holds. A
         // parent can always cut its child's network.
         let lowered = ceiling == *n.ceiling() && egress.within(n.egress());
-        let change = self.tree.get().plan_egress(id, egress, ceiling, by)?;
+        let tree = self.tree.get();
+        let mut change = by_steps(|room| tree.plan_egress(id, egress, ceiling, by, room))?;
         if !lowered {
             self.handles_admit_change(&change)?;
         }
-        let sub = self.tree_mut(|t| t.make(change));
+        let changed = self.tree.get().repoliced(&mut change);
+        self.tree_mut(|t| t.make(change));
         // Enforced from now on (design D7): narrowed connections reset.
-        self.sync_networks_of(&sub);
+        self.sync_networks_of(&changed);
         Ok(())
     }
 
@@ -300,7 +327,9 @@ impl Host {
         };
         let now = crate::cell::budgets::clock();
         let plan = |h: &mut Self| {
-            h.tree_room(|t| t.plan_reparent(id, to, by, &usage, now, &mut fresh_domain))
+            by_steps(|room| {
+                h.tree_room(|t| t.plan_reparent(id, to, by, &usage, now, &mut fresh_domain, room))
+            })
         };
         // A cell's move to a root is refused as its children are.
         let planned = match asked {
@@ -325,7 +354,8 @@ impl Host {
         }
         let mut change = planned.inspect_err(|e| told(*e, to))?;
         if cpus != 0 {
-            self.tree.get().plan_cpus(&mut change, cpus)?;
+            let tree = self.tree.get();
+            by_steps(|room| tree.plan_cpus(&mut change, cpus, room))?;
         }
         self.handles_admit_change(&change)?;
         let left = match to {
@@ -379,6 +409,7 @@ impl Host {
             }
         };
         // What changed is listed already: nothing to allocate for it.
+        let changed = self.tree.get().repoliced(&mut change);
         let sub = self.tree_mut(|t| t.make(change));
         if !sub.is_empty() {
             // Before the quotas, which fall by as much: a cell that runs
@@ -399,7 +430,7 @@ impl Host {
         for &cell in &sub {
             more += self.sync(cell);
         }
-        self.sync_networks_of(&sub);
+        self.sync_networks_of(&changed);
         more += self.sync_up(old);
         more += self.sync_up(to);
         self.put_aside(more);
