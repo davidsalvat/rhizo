@@ -548,7 +548,8 @@ impl Host {
             .find(|(c, ..)| c.id == id)?
             .1
             .blocks();
-        let of = self.held_aside.iter_mut().find(|h| h.0 == id)?;
+        let mut of = self.held_aside.iter_mut();
+        let of = of.find(|h| h.0 == id && h.1.is_family())?;
         let (mut meter, more) = of.1.fork()?;
         self.admitted -= more + of.1.fork_files(&mut meter, blocks);
         Some(meter)
