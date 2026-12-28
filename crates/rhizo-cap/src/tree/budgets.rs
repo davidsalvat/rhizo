@@ -4,9 +4,10 @@
 //! A cell's network budget is carved from its *owner above*: the nearest
 //! ancestor with a budget of its own. A cell without one charges its
 //! owner's, itself included ([`Tree::owner`]); with no owner it is
-//! unlimited on the card. Nothing is stored about carvings: they are
-//! summed when asked, by a walk that stops at each cell with a budget of
-//! its own.
+//! unlimited on the card. Each budget keeps what is left of it beside what
+//! is carved from it, so that a change touches the owners above it alone;
+//! and the tree notes the cells whose parent or budget changed, for the
+//! sockets to follow ([`Tree::take_touched`]).
 //!
 //! A deadline's clock runs while its cell is live and stops while it is
 //! suspended or a template ([`Tree::pause`], [`Tree::resume`]). Time is
@@ -64,6 +65,60 @@ impl NetBudget {
     }
 }
 
+/// A cell's budget of its own, and what is left of it for the cells that
+/// charge it, beside the budgets carved from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Own {
+    all: NetBudget,
+    left: NetBudget,
+}
+
+impl Own {
+    /// `all`, with `carved` taken from it.
+    fn new(all: NetBudget, carved: NetBudget) -> Self {
+        let left = all.left(carved);
+        Self { all, left }
+    }
+}
+
+/// Most cells noted one by one: following more costs as much as following
+/// the whole tree, in one pass over it.
+const TOUCHED_MAX: usize = 256;
+
+/// The cells whose parent or network budget changed.
+#[derive(Debug, Clone, Default)]
+pub struct Touched {
+    /// Each at least once, in no order; one may be gone.
+    pub cells: Vec<u32>,
+    /// Any other may have changed too: the first budget was set, or there
+    /// were too many to note, or no memory to.
+    pub all: bool,
+}
+
+/// What the sockets did not follow yet: no part of what the tree is.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Unseen {
+    touched: Touched,
+    /// The earliest a clock was set to go off.
+    clock: Option<u64>,
+}
+
+impl Unseen {
+    fn clock_set(&mut self, clock: Clock) {
+        if let Clock::At(at) = clock {
+            self.clock = Some(self.clock.map_or(at, |c| c.min(at)));
+        }
+    }
+}
+
+impl PartialEq for Unseen {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Unseen {}
+
 /// A budget of a cell's own with no limit on either part is no budget:
 /// one form each.
 fn normal(net: Option<NetBudget>) -> Option<NetBudget> {
@@ -108,7 +163,7 @@ impl Deadline {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Extra {
     id: u32,
-    net: Option<NetBudget>,
+    net: Option<Own>,
     deadline: Option<Deadline>,
     lender: u32,
     /// The CPU time of its module budget that is spent, from its first
@@ -153,8 +208,20 @@ impl Tree {
             Ok(i) => self.extras[i],
             Err(_) => Extra::none(id),
         };
+        let was = (e.net, e.deadline);
         f(&mut e);
         let keep = !e.is_empty();
+        if e.net != was.0 {
+            let one = self.nets;
+            self.nets = one + u32::from(e.net.is_some()) - u32::from(was.0.is_some());
+            self.unseen.touched.all |= one == 0;
+            self.touch(id);
+        }
+        if e.deadline != was.1
+            && let Some(Deadline { clock, .. }) = e.deadline
+        {
+            self.unseen.clock_set(clock);
+        }
         match (at, keep) {
             (Ok(i), true) => self.extras[i] = e,
             (Ok(i), false) => {
@@ -180,7 +247,9 @@ impl Tree {
     pub(super) fn drop_extras(&mut self, gone: &[u32]) {
         if !self.extras.is_empty() {
             let gone = |c: u32| gone.binary_search_by(|g| c.cmp(g)).is_ok();
+            let nets = &mut self.nets;
             self.extras.retain_mut(|e| {
+                *nets -= u32::from(e.net.is_some() && gone(e.id));
                 if gone(e.lender) {
                     e.lender = HOST;
                 }
@@ -203,27 +272,47 @@ impl Tree {
             let at = self.extras.partition_point(|x| x.id < new);
             self.extras.insert(at, e); // the room `old` left
         }
+        self.touch(old);
+        self.touch(new);
+        let mut c = self.node(new).first_child;
+        while self.nets != 0 && c != HOST {
+            self.touch(c);
+            c = self.node(c).next_sibling;
+        }
     }
 
     /// Copy `id` of cell `source` gets its extra (room made beforehand).
+    #[inline(always)]
     pub(super) fn copy_extra(&mut self, source: u32, id: u32) {
-        if self.extras.is_empty() {
-            return; // a fork pays one test
+        if !self.extras.is_empty() {
+            self.copied(source, id); // a fork pays one test
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copied(&mut self, source: u32, id: u32) {
         if let Some(&e) = self.extra(source) {
             // A copy's weight was taken from nobody, its module budget
             // is what its source had left, and it has no channels of modules.
             let (lender, spent) = (HOST, None);
+            // Nor any cell below it.
+            let net = e.net.map(|n| Own::new(n.all, NetBudget::ZERO));
             self.change(id, |x| {
                 *x = Extra {
                     id,
+                    net,
                     lender,
                     spent,
                     rooms: 0,
                     ..e
                 }
             });
+            if let Some(net) = net {
+                self.carve(self.owner_above(id), net.all, NetBudget::ZERO);
+            }
         }
+        self.touch(id);
     }
 
     /// The CPU time of cell `id`'s module budget that is spent.
@@ -323,7 +412,7 @@ impl Tree {
 
     /// Cell `id`'s network budget of its own, if any.
     pub fn net(&self, id: u32) -> Option<NetBudget> {
-        self.extra(id)?.net
+        Some(self.extra(id)?.net?.all)
     }
 
     /// Cell `id`'s deadline as the time left at `now` (0 if past) and its
@@ -335,7 +424,7 @@ impl Tree {
     /// The nearest of cell `id` and its ancestors with a network budget of
     /// its own, whose budget `id` charges; `None`: unlimited on the card.
     pub fn owner(&self, id: u32) -> Option<u32> {
-        if self.extras.is_empty() {
+        if self.nets == 0 {
             return None;
         }
         let mut at = id;
@@ -357,18 +446,133 @@ impl Tree {
 
     /// The sum of the budgets carved from what charges cell `id`'s
     /// budget: each branch below it down to its first cell with a budget
-    /// of its own.
+    /// of its own. The walk down to them gives up past an eighth as many
+    /// nodes as there are budgets, each of which is then looked at, in one
+    /// pass over the tree.
     fn carved(&self, id: u32) -> NetBudget {
-        if self.extras.is_empty() {
+        if self.nets == 0 {
             return NetBudget::ZERO;
         }
+        let mut nodes = 8 + self.nets / 8;
+        self.carved_within(id, &mut nodes).unwrap_or_else(|| {
+            let mut sum = NetBudget::ZERO;
+            // Both by identifier; siblings often follow one another.
+            let (mut nodes, mut last) = (self.iter(), (HOST, false));
+            for e in self.extras.iter().filter(|e| e.id != id) {
+                let Some(net) = e.net else {
+                    continue;
+                };
+                let n = nodes.find(|n| n.id == e.id).expect("a cell of the tree");
+                if last.0 != n.parent {
+                    let mut at = n.parent;
+                    while at != id && at != HOST && self.net(at).is_none() {
+                        at = self.node(at).parent;
+                    }
+                    last = (n.parent, at == id);
+                }
+                if last.1 {
+                    sum = sum.add(net.all);
+                }
+            }
+            sum
+        })
+    }
+
+    /// [`carved`](Self::carved), `None` past `nodes` more nodes.
+    fn carved_within(&self, id: u32, nodes: &mut u32) -> Option<NetBudget> {
         let mut sum = NetBudget::ZERO;
-        let mut at = self.node(id).first_child;
-        while at != HOST {
-            sum = sum.add(self.taken(at));
-            at = self.node(at).next_sibling;
+        for c in self.children(id) {
+            *nodes = nodes.checked_sub(1)?;
+            sum = sum.add(match self.net(c) {
+                Some(net) => net,
+                None => self.carved_within(c, nodes)?,
+            });
         }
-        sum
+        Some(sum)
+    }
+
+    /// Owner `owner`, if any, has `more` carved from it, and `back` no more.
+    fn carve(&mut self, owner: Option<u32>, more: NetBudget, back: NetBudget) {
+        if let Some(owner) = owner {
+            self.change(owner, |e| {
+                e.net = e.net.map(|n| Own {
+                    left: n.left.add(back).left(more),
+                    ..n
+                });
+            });
+        }
+    }
+
+    /// Cell `id` leaves its place with its subtree, or ends: the owner above
+    /// gets back what they took. Returns that, for where they go.
+    #[inline(always)]
+    pub(super) fn uncarve(&mut self, id: u32) -> NetBudget {
+        match self.nets {
+            0 => NetBudget::ZERO,
+            _ => self.uncarved(id),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn uncarved(&mut self, id: u32) -> NetBudget {
+        let taken = self.taken(id);
+        self.carve(self.owner_above(id), NetBudget::ZERO, taken);
+        taken
+    }
+
+    /// Cell `id` came to its place with its subtree, which `takes` as much
+    /// from the owner above.
+    pub(super) fn carve_for(&mut self, id: u32, takes: NetBudget) {
+        if self.nets != 0 {
+            self.carve(self.owner_above(id), takes, NetBudget::ZERO);
+        }
+    }
+
+    /// Notes that cell `id` came, went, or has another parent or budget;
+    /// nothing while no cell has a budget: then there is nothing to follow,
+    /// and the first one is followed whole.
+    #[inline(always)]
+    pub(super) fn touch(&mut self, id: u32) {
+        if self.nets != 0 {
+            self.note(id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note(&mut self, id: u32) {
+        let t = &mut self.unseen.touched;
+        if t.all {
+            return;
+        }
+        t.all = t.cells.len() == TOUCHED_MAX || reserve(&mut t.cells, 1).is_err();
+        match t.all {
+            true => t.cells = Vec::new(),
+            false => t.cells.push(id),
+        }
+    }
+
+    /// Whether a cell has a network budget of its own.
+    pub fn has_nets(&self) -> bool {
+        self.nets != 0
+    }
+
+    /// The cells touched since the last call, for the sockets to follow.
+    pub fn take_touched(&mut self) -> Touched {
+        core::mem::take(&mut self.unseen.touched)
+    }
+
+    /// The earliest time a deadline's clock was set to go off since the last
+    /// call: none that runs is earlier than the least of them all.
+    pub fn take_clock(&mut self) -> Option<u64> {
+        self.unseen.clock.take()
+    }
+
+    /// Every cell with a network budget of its own, by identifier, with
+    /// [`own_net`](Self::own_net).
+    pub fn own_nets(&self) -> impl Iterator<Item = (u32, NetBudget)> {
+        (self.extras.iter()).filter_map(|e| Some((e.id, e.net?.left)))
     }
 
     /// What cell `id`'s subtree takes from the owner above it: its own
@@ -380,16 +584,13 @@ impl Tree {
     /// What is left for the cells charging owner `id`'s budget, beside the
     /// budgets carved from it; `None` if `id` has no budget of its own.
     pub fn own_net(&self, id: u32) -> Option<NetBudget> {
-        Some(self.net(id)?.left(self.carved(id)))
+        Some(self.extra(id)?.net?.left)
     }
 
     /// Whether `owner` (if any) holds what is carved from it now, less
     /// `back`, plus `more`.
     fn holds(&self, owner: Option<u32>, more: NetBudget, back: NetBudget) -> bool {
-        owner.is_none_or(|o| {
-            let carved = self.carved(o).left(back).add(more);
-            carved.fits(self.net(o).expect("an owner"))
-        })
+        owner.is_none_or(|o| more.fits(self.own_net(o).expect("an owner").add(back)))
     }
 
     /// Sets cell `id`'s network budget of its own (`None`: none, so it
@@ -403,16 +604,20 @@ impl Tree {
         self.get(id).ok_or(Error::NotFound)?;
         self.unsealed(id)?;
         let net = normal(net);
-        let below = self.carved(id);
+        let old = self.extra(id).and_then(|e| e.net);
+        // A part with no limit does not say what is carved from it.
+        let known = old.filter(|n| n.all.bps != u64::MAX && n.all.conns != u32::MAX);
+        let below = known.map_or_else(|| self.carved(id), |n| n.all.left(n.left));
         // The subtree's share of the owner above, before and after.
-        let (before, after) = (self.taken(id), net.unwrap_or(below));
+        let (before, after) = (old.map_or(below, |n| n.all), net.unwrap_or(below));
         if net.is_some_and(|b| !below.fits(b)) || !self.holds(self.owner_above(id), after, before) {
             return Err(Error::Budget);
         }
         if net.is_some() && self.extra(id).is_none() {
             reserve(&mut self.extras, 1)?;
         }
-        self.change(id, |e| e.net = net);
+        self.change(id, |e| e.net = net.map(|net| Own::new(net, below)));
+        self.carve(self.owner_above(id), after, before);
         Ok(())
     }
 
@@ -445,13 +650,20 @@ impl Tree {
         };
         loop {
             let above = self.owner_above(owner);
-            self.change(owner, |e| e.net = e.net.map(|b| b.left(took)));
+            // What is left of it stays.
+            self.change(owner, |e| {
+                e.net = e.net.map(|n| Own {
+                    all: n.all.left(took),
+                    ..n
+                });
+            });
             match above {
                 Some(o) if Some(o) != stays => owner = o,
                 _ => break,
             }
         }
-        self.change(id, |e| e.net = normal(Some(took)));
+        let new = normal(Some(took)).map(|took| Own::new(took, took));
+        self.change(id, |e| e.net = e.net.or(new));
     }
 
     /// Cell `id` leaves its ancestors below `to`, by promotion: of its
@@ -495,12 +707,28 @@ impl Tree {
             if self.get(e.id).is_none() {
                 return Err("an extra of a cell not in the tree");
             }
-            if normal(e.net) != e.net || e.is_empty() {
+            let net = e.net.map(|n| n.all);
+            if normal(net) != net || e.is_empty() {
                 return Err("an extra in more than one form");
             }
-            if e.net.is_some_and(|b| !self.carved(e.id).fits(b)) {
-                return Err("carved more than a network budget");
+            if let Some(n) = e.net {
+                let mut nodes = u32::MAX;
+                let carved = self.carved_within(e.id, &mut nodes);
+                let carved = carved.expect("fewer nodes");
+                if carved != self.carved(e.id) {
+                    return Err("two sums of what is carved");
+                }
+                if !carved.fits(n.all) {
+                    return Err("carved more than a network budget");
+                }
+                if n != Own::new(n.all, carved) {
+                    return Err("another network budget left than there is");
+                }
             }
+        }
+        let nets = self.extras.iter().filter(|e| e.net.is_some()).count();
+        if nets != self.nets as usize {
+            return Err("a wrong count of network budgets");
         }
         Ok(())
     }
@@ -586,6 +814,8 @@ impl Tree {
             && let Clock::Left(left) = *c
         {
             *c = Clock::At(now.saturating_add(left));
+            let clock = *c;
+            self.unseen.clock_set(clock);
         }
     }
 
