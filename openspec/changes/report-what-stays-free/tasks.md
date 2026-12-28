@@ -15,3 +15,4 @@ Starts after #507 and task 3.2 of `park-idle-cells` (D3 needs its harness).
 ## 3. What stays free
 
 - [x] 3.1 The kernel heap's runs of several pages from the top of memory, within a bounded window (D4); verify a host property test against a plain search, the window's fallback, `density.returned_bytes` over four rounds on TCG, and the instruction counts of `fork`, `spawn_from_template`, `crowded_*` and `cow_fault` unchanged on both architectures
+- [ ] 3.2 The 14 suspends timed before the boot's first export, and the one after it as `breakdown.suspend.after_export_us` (D5); verify a bench run on main prints it per VMM, and that the baselines of `cell.suspend_us`, `cell.suspend_p90_us` and the resumes come from runs of this order

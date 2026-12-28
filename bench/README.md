@@ -33,7 +33,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.pt_frames` | deterministic | Page-table frames of the `hello` cell's own half |
 | `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags (ASID/PCID) |
 | `cell.suspend_us/rhizo/<vmm>` | timing | Suspending the `ballast` cell (8 MiB written) into a snapshot, its frames moved into it (change `incremental-suspend`), median of 14 |
-| `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
+| `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`). The snapshots exported for `cell.snapshot_export_us` are taken after them |
+| `breakdown.suspend.after_export_us/rhizo/<vmm>` | timing, not gated | The same suspend, right after the boot's first export: that one writes 8 MiB at the top of memory, which the host may not have backed yet, and the next suspend pays for it (design D5 of `report-what-stays-free`) |
 | `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
 | `cell.suspend_diff_bytes` | deterministic | That second snapshot's diff size: its heap bytes, which hold the pages it copied |
 | `cell.save_diff_us/rhizo/<vmm>` | timing | A diff save of the comparison's agent with 8 MiB of state (task 4.1 of `diff-save`): saved with tracking, then resumed, sent one request, suspended and saved as a diff of the save before, the kernel's export alone (the file laid out, sealed and its pages marked clean, not sent), median of 7 |

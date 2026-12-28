@@ -64,6 +64,23 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 - **Not done.** Taking the heap's single pages first in blocks partly in use (`alloc_high`) was measured too and left out: the runs alone reach the target.
 - **Figures** (x86_64 microvm, TCG, four rounds of 1,000 forks killed and reported in one boot). Free memory after each round against before the first: 240,468 KiB before; 240,276, 240,220, 240,108 and 240,108 after. So at least 98 % of the 20 MiB each round's forks took came back. On main, from the second round on, 71 % was reported (14.0 of 19.5 MiB), with 5.5 MiB freed into blocks partly in use. The whole free blocks stay as they were (116 → 115), against 115 → 112 on main.
 
+## D5. What the heap's runs at the top cost a suspend
+
+The first large run lands on memory the host has not backed yet. In the
+benchmark that run was the export of the second suspend's snapshot (8 MiB):
+it wrote no new frame before D4 and 1,626 after it, and the suspend that
+followed took 3 to 9 us longer on Firecracker, on three classes. With no
+export in between, or with the run written beforehand, the difference is
+gone. No suspend writes a new frame itself.
+
+A user sees one slower suspend after the first large copy in a VM. The
+kernel stays as it is: runs from memory used before would go back into the
+blocks cells free, which D4 ended; a run kept ready would hold 8 MiB for
+one use; writing it on an idle CPU would make the host back memory nobody
+asked for. The benchmark times its suspends before its exports, so that
+they say what a suspend costs, and prints the one after the first export
+beside them, without a gate.
+
 ## Alternatives
 
 - **Report on the running path only past a fraction of free memory.** That needs a threshold to size per VM, and it still reports the gap between two rounds.
