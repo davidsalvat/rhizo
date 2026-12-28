@@ -77,3 +77,21 @@ A copy takes its policy from the tree, never from its source's network. A new
 child's network gets its policy before the child first runs: this order comes
 from reading the code, as 300 children that sent at once on 4 CPUs did not
 tell it from the other.
+
+## D4. The CPU cap is in the node
+
+A cell's CPU cap was part of its policies, so lowering it gave the cell a
+record of its own. A promotion or a move under a cap lowers the cap of a
+whole subtree, and what is left to do then must not fail. The cap is now in
+the cell's `Node`, where lowering it takes no memory: `apply_lag` cannot be
+refused for memory, and cells with other caps can share one policy record.
+
+`Node` stays at its 64 bytes: its depth (at most `DEPTH_MAX`, 16) and what
+happens to it when its parent ends share a byte, read and written through its
+accessors only, which check the bound where a depth is written. The snapshot
+format and the control protocol carry the cap as before.
+
+What a promotion by a walk still makes, a policy with the new weight of each
+top and the lists of those promoted, is asked for in one piece before any of
+them is promoted. Refused, none is, and they end with the rest, told "no
+memory to keep it", as D2 of `tree-in-parts` has it.

@@ -1357,6 +1357,45 @@ fn policies_narrowed_without_room_change_nothing() {
     }
 }
 
+/// Moved under a cell with a CPU cap, each cell of a subtree gets the
+/// smaller of its own cap and that one, without room for any policy, and
+/// keeps what happens to it when its parent ends.
+#[test]
+fn a_lower_cap_takes_no_policy() {
+    let none = |_: u32| Limits::ZERO;
+    let mut t = Tree::new();
+    let with = |mib, cells, cpu_max| Spec {
+        cpu_max,
+        ..spec(limits(mib * MIB, cells))
+    };
+    t.add_root(1, with(64, 64, u32::MAX), 0).unwrap();
+    for (id, parent, mib, cells, cap) in [
+        (2, 1, 32, 32, u32::MAX),
+        (3, 1, 16, 16, 500),
+        (4, 2, 4, 1, u32::MAX),
+        (5, 4, 1, 0, 200),
+    ] {
+        let s = with(mib, cells, cap);
+        t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+    }
+    t.set_on_parent_end(5, OnParentEnd::Promote, Actor::Host)
+        .unwrap();
+    // Room for the list of the cells alone.
+    let mut hold = |bytes| bytes < 64;
+    let change = t
+        .plan_reparent(4, 3, Actor::Cell(1), &none, 0, &mut || 999, &mut hold)
+        .expect("no policy to make");
+    t.make(change);
+    let of = |id| {
+        let n = t.get(id).unwrap();
+        let s = t.standing(n);
+        (s.depth, s.cpu_max, n.on_parent_end())
+    };
+    assert_eq!(of(4), (3, 500, OnParentEnd::Cascade));
+    assert_eq!(of(5), (4, 200, OnParentEnd::Promote), "the smaller stays");
+    t.check().unwrap();
+}
+
 /// Copies share their policies, and the narrowed ones: a hundred take no
 /// more steps that make one than one does, narrowed or moved, with a cell
 /// of other policies among them.
