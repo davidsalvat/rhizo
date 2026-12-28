@@ -27,7 +27,7 @@ jobs:
             (cd ../T && git checkout -q -f "$k" && git clean -qfd)
             python3 probe/order.py ../T only; python3 probe/xt.py ../T
             (cd ../T && cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
-            cp "$(grep -E '^/.*' o.txt | head -1)" "out/$k"; echo "$k $(sha256sum "out/$k" | cut -c1-12) $SECONDS"
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$k"; echo "$k $(sha256sum "out/$k" | cut -c1-12) $SECONDS"
           done
           (cd ../T && git checkout -q -f 6f2de8f && git clean -qfd)
           for k in $(cat probe/points); do echo "RUN 1 $k $SECONDS"
