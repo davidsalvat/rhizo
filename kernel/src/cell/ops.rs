@@ -296,6 +296,29 @@ impl Host {
         self.with_live(id, |live| live.frames.there()).unwrap_or(0)
     }
 
+    /// Frames live cell `id` alone holds that are not the host's, page tables
+    /// included, and one more for each 2 MiB page: what its meter counts
+    /// besides kernel memory.
+    #[cfg(feature = "ktest")]
+    pub fn held_frames(&mut self, id: u32) -> Option<u64> {
+        self.with_live(id, |live| {
+            let mut held = 0;
+            let mut see = |_: &mut KernelFrames, phys, size, shared| {
+                held += if shared || is_kept(phys) {
+                    0
+                } else {
+                    rhizo_cell::quota::count(size)
+                };
+            };
+            PageTable::<Format>::from_root(live.cell.root).for_each_held(
+                &DirectMap,
+                &mut KernelFrames,
+                &mut see,
+            );
+            held
+        })
+    }
+
     /// Frames live cell `id` counts: those charged and those its pages not
     /// restored yet will take.
     #[cfg(feature = "ktest")]
