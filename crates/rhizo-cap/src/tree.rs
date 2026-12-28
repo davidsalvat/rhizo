@@ -1,7 +1,9 @@
 //! The ownership tree (design D1 to D4 of `add-cell-hierarchy`).
 
-use crate::limits::{CHILDREN_MAX, DEPTH_MAX, LABEL_MAX, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN};
-use crate::{Egress, Error, alloc_point, modules, reserve};
+use crate::limits::{
+    CHILDREN_MAX, DEPTH_MAX, LABEL_MAX, RULES_MAX, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN,
+};
+use crate::{Egress, Error, Rule, alloc_point, modules, reserve};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
@@ -537,9 +539,10 @@ impl Change {
 }
 
 /// `sub` sorted with each one's place in it, if `policies` change.
-fn places(sub: &[u32], policies: &[Arc<Policy>]) -> Result<Vec<(u32, u32)>, Error> {
+fn places(sub: &[u32], policies: &[Arc<Policy>], hold: Room) -> Result<Vec<(u32, u32)>, Error> {
     let mut places = Vec::new();
     if !policies.is_empty() {
+        ask(hold, sub.len() * size_of::<(u32, u32)>())?;
         reserve(&mut places, sub.len())?;
         places.extend(sub.iter().enumerate().map(|(k, &c)| (c, k as u32)));
         places.sort_unstable();
@@ -821,6 +824,25 @@ impl Default for Tree {
 pub type Fresh<'a> = &'a mut dyn FnMut() -> u32;
 /// What a cell uses itself, as limits (descendants: 0).
 pub type Usage<'a> = &'a dyn Fn(u32) -> Limits;
+/// Asked before each step of a change that allocates, with the most bytes
+/// it takes: whether they are there for it. What was held for the step
+/// before is let go of then.
+pub type Room<'a> = &'a mut dyn FnMut(usize) -> bool;
+
+/// The most the narrowed policies of one cell take of an allocator that
+/// serves pages: a policy, a rule list for its egress and one for its
+/// ceiling, and the two they are made in, each on a page of its own.
+const NARROWED: usize = 5 << 12;
+const _: () = assert!(RULES_MAX * size_of::<Rule>() + 16 <= 1 << 12);
+const _: () = assert!(size_of::<Policy>() + 16 <= 1 << 12);
+
+/// What `hold` gives for `bytes`, or [`Error::NoMemory`].
+fn ask(hold: Room, bytes: usize) -> Result<(), Error> {
+    match hold(bytes) {
+        true => Ok(()),
+        false => Err(Error::NoMemory),
+    }
+}
 
 /// The whole of a domain's CPU time ([`Tree::part`]): parts are rounded up,
 /// an error far below what the least weight takes.
@@ -1416,6 +1438,12 @@ impl Tree {
         self.set_top(id, CLOSING, true)
     }
 
+    /// Unmarks closing cell `id`, still sealed: its cells may run again,
+    /// and its walk puts them back.
+    pub fn unmark(&mut self, id: u32) -> Result<(), Error> {
+        self.set_top(id, CLOSING, false)
+    }
+
     /// Sets `pending` on cell `id`: a kill or an end waits there for memory
     /// for its walk, and seals what it refuses (design D5).
     pub fn pend(&mut self, id: u32) -> Result<(), Error> {
@@ -1681,6 +1709,27 @@ impl Tree {
         })
     }
 
+    /// `node`'s policies below a cell with `egress`, `ceiling` and `cap`:
+    /// their intersection, made within what `hold` gives.
+    fn narrowed_by(
+        &self,
+        node: &Node,
+        egress: &Egress,
+        ceiling: &Egress,
+        cap: u32,
+        hold: Room,
+    ) -> Result<Arc<Policy>, Error> {
+        let p = &node.policy;
+        let closed = p.egress == Egress::None && p.ceiling == Egress::None;
+        if closed && p.cpu_max <= cap && p.cpus == 0 {
+            return Ok(p.clone());
+        }
+        ask(hold, NARROWED)?;
+        let egress = p.egress.intersect(egress)?;
+        let ceiling = p.ceiling.intersect(ceiling)?;
+        self.narrowed(node, egress, ceiling, p.cpu_max.min(cap))
+    }
+
     /// Where `id` goes in the nodes, with room for it.
     fn insert_at(&mut self, id: u32) -> Result<usize, Error> {
         let at = self.find(id).err().ok_or(Error::Exists)?;
@@ -1937,14 +1986,16 @@ impl Tree {
         now: u64,
         fresh: Fresh,
     ) -> Result<(), Error> {
-        let change = self.plan_reparent(id, to, by, usage, now, fresh)?;
+        let change = self.plan_reparent(id, to, by, usage, now, fresh, &mut |_| true)?;
         self.make(change);
         Ok(())
     }
 
     /// [`reparent`](Self::reparent) checked whole, not yet made: the
     /// tree's contents are as they were (only its room for the move
-    /// grew).
+    /// grew). The policies that change are made within what `hold` gives:
+    /// refused (`NoMemory`), nothing has changed.
+    #[allow(clippy::too_many_arguments, reason = "one request, and its room")]
     pub fn plan_reparent(
         &mut self,
         id: u32,
@@ -1953,6 +2004,7 @@ impl Tree {
         usage: Usage,
         now: u64,
         fresh: Fresh,
+        hold: Room,
     ) -> Result<Change, Error> {
         if to == HOST {
             reserve(&mut self.domains, 1)?; // room for its new domain
@@ -1999,18 +2051,6 @@ impl Tree {
         if to == HOST && by != Actor::Host && self.cpu_holder(n.parent).is_some() {
             return Err(Error::Denied);
         }
-        // Promoted at a cell's request, it takes its part of its root's
-        // weight (design D5 of `bound-promotion`).
-        let mut split = None;
-        if to == HOST && by != Actor::Host {
-            let root = self.root_of(id).expect("a cell's root");
-            let w = self.weight_part(id);
-            if w == 0 {
-                return Err(Error::Budget);
-            }
-            let rest = self.node(root).weight() - w;
-            split = Some((root, self.weighing(id, w)?, self.weighing(root, rest)?));
-        }
         let sub = self.subtree(id)?;
         let depth = if to == HOST {
             1
@@ -2020,10 +2060,24 @@ impl Tree {
         if depth + self.height(&sub) > DEPTH_MAX {
             return Err(Error::TooDeep);
         }
+        // Promoted at a cell's request, it takes its part of its root's
+        // weight (design D5 of `bound-promotion`).
+        let mut split = None;
+        if to == HOST && by != Actor::Host {
+            let root = self.root_of(id).expect("a cell's root");
+            let w = self.weight_part(id);
+            if w == 0 {
+                return Err(Error::Budget);
+            }
+            ask(hold, NARROWED)?;
+            let rest = self.node(root).weight() - w;
+            split = Some((root, self.weighing(id, w)?, self.weighing(root, rest)?));
+        }
         // What its subtree used is paid for where it used it: it moves with
         // what is left.
         let mut used = Vec::new();
         if sub.iter().any(|&c| usage(c).cpu_ns != 0) {
+            ask(hold, sub.len() * size_of::<u64>())?;
             reserve(&mut used, sub.len())?;
             used.extend(sub.iter().map(|&c| usage(c).cpu_ns));
         }
@@ -2042,24 +2096,17 @@ impl Tree {
             if !charge.fits(room) || !self.net_moves(id, to) {
                 return Err(Error::Budget);
             }
+            // Below a module child, every cell cascades.
+            let promotes = |&c: &u32| self.node(c).on_parent_end == OnParentEnd::Promote;
+            if self.in_module(to) && sub.iter().any(promotes) {
+                return Err(Error::Denied);
+            }
             let top = p.policy.clone();
+            ask(hold, sub.len() * size_of::<Arc<Policy>>())?;
             reserve(&mut narrowed, sub.len())?;
-            let mut promote = false;
             for &c in &sub {
                 let c = self.node(c);
-                promote |= c.on_parent_end == OnParentEnd::Promote;
-                let egress = c.egress().intersect(&top.egress)?;
-                let ceiling = c.ceiling().intersect(&top.ceiling)?;
-                narrowed.push(self.narrowed(
-                    c,
-                    egress,
-                    ceiling,
-                    c.policy.cpu_max.min(top.cpu_max),
-                )?);
-            }
-            // Below a module child, every cell cascades.
-            if promote && self.in_module(to) {
-                return Err(Error::Denied);
+                narrowed.push(self.narrowed_by(c, &top.egress, &top.ceiling, top.cpu_max, hold)?);
             }
         }
         let domain = if to == HOST {
@@ -2073,7 +2120,7 @@ impl Tree {
         if to != HOST && domain.is_some_and(|d| self.numbers_left(d) < sub.len() as u32) {
             return Err(Error::NoNumber);
         }
-        let places = places(&sub, &narrowed)?;
+        let places = places(&sub, &narrowed, hold)?;
         Ok(Change {
             top: id,
             sub,
@@ -2094,8 +2141,9 @@ impl Tree {
 
     /// Gives `change`, a move of a cell to the host's, the exclusive CPU
     /// set `set` for the root it makes, as [`set_cpus`](Self::set_cpus)
-    /// would once made: `Invalid` unless the cell is a root then.
-    pub fn plan_cpus(&self, change: &mut Change, set: u64) -> Result<(), Error> {
+    /// would once made: `Invalid` unless the cell is a root then,
+    /// `NoMemory` unless `hold` gives the room for its policy.
+    pub fn plan_cpus(&self, change: &mut Change, set: u64, hold: Room) -> Result<(), Error> {
         let n = self.get(change.top).ok_or(Error::NotFound)?;
         self.unsealed(change.top)?;
         let root = change.moved.as_ref().map_or(n.is_root(), |m| m.to == HOST);
@@ -2103,6 +2151,7 @@ impl Tree {
             return Err(Error::Invalid); // exclusive sets go to roots
         }
         if n.policy.cpus != set {
+            ask(hold, NARROWED)?;
             change.cpus = Some(self.shared(Policy {
                 cpus: set,
                 ..Policy::clone(&n.policy)
@@ -2790,18 +2839,21 @@ impl Tree {
         ceiling: Egress,
         by: Actor,
     ) -> Result<(), Error> {
-        let change = self.plan_egress(id, egress, ceiling, by)?;
+        let change = self.plan_egress(id, egress, ceiling, by, &mut |_| true)?;
         self.make(change);
         Ok(())
     }
 
-    /// [`set_egress`](Self::set_egress) checked whole, not yet made.
+    /// [`set_egress`](Self::set_egress) checked whole, not yet made. The
+    /// policies that change are made within what `hold` gives: refused
+    /// (`NoMemory`), nothing has changed.
     pub fn plan_egress(
         &self,
         id: u32,
         egress: Egress,
         ceiling: Egress,
         by: Actor,
+        hold: Room,
     ) -> Result<Change, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         self.unsealed(id)?;
@@ -2822,23 +2874,25 @@ impl Tree {
             {
                 return Err(Error::Denied);
             }
-            Some(from) => egress.opened_by(from.egress())?,
+            Some(from) => {
+                ask(hold, NARROWED)?;
+                egress.opened_by(from.egress())?
+            }
         };
+        ask(hold, NARROWED)?;
         let ceiling = ceiling.unopened()?;
         let sub = self.subtree(id)?;
         let mut narrowed = Vec::new();
+        ask(hold, sub.len() * size_of::<Arc<Policy>>())?;
         reserve(&mut narrowed, sub.len())?;
         for &c in &sub[1..] {
             let c = self.node(c);
-            let (e, ce) = (
-                c.egress().intersect(&egress)?,
-                c.ceiling().intersect(&ceiling)?,
-            );
-            narrowed.push(self.narrowed(c, e, ce, c.policy.cpu_max)?);
+            narrowed.push(self.narrowed_by(c, &egress, &ceiling, u32::MAX, hold)?);
         }
+        ask(hold, NARROWED)?;
         narrowed.push(self.narrowed(n, egress, ceiling, n.policy.cpu_max)?);
         narrowed.rotate_right(1); // in the subtree's order, its top first
-        let places = places(&sub, &narrowed)?;
+        let places = places(&sub, &narrowed, hold)?;
         Ok(Change {
             top: id,
             sub,

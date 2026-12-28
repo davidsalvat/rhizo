@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// `plan`, a part of a change of the tree, with memory set aside for each
+/// of its steps in turn, or refused: another CPU never takes it in between.
+fn by_steps<R>(plan: impl FnOnce(rhizo_cap::Room) -> R) -> R {
+    let planned = plan(&mut |bytes| {
+        memory::release_aside();
+        memory::set_aside_spare(bytes as u64)
+    });
+    memory::release_aside();
+    planned
+}
+
 impl Host {
     /// Places cell `id`, which the host just made and which has no
     /// children, under `parent` (`HOST`: as the root of a new domain) with
@@ -238,7 +249,8 @@ impl Host {
         // changes, and egresses only shrink, so whatever held holds. A
         // parent can always cut its child's network.
         let lowered = ceiling == *n.ceiling() && egress.within(n.egress());
-        let change = self.tree.get().plan_egress(id, egress, ceiling, by)?;
+        let tree = self.tree.get();
+        let change = by_steps(|room| tree.plan_egress(id, egress, ceiling, by, room))?;
         if !lowered {
             self.handles_admit_change(&change)?;
         }
@@ -300,7 +312,9 @@ impl Host {
         };
         let now = crate::cell::budgets::clock();
         let plan = |h: &mut Self| {
-            h.tree_room(|t| t.plan_reparent(id, to, by, &usage, now, &mut fresh_domain))
+            by_steps(|room| {
+                h.tree_room(|t| t.plan_reparent(id, to, by, &usage, now, &mut fresh_domain, room))
+            })
         };
         // A cell's move to a root is refused as its children are.
         let planned = match asked {
@@ -325,7 +339,8 @@ impl Host {
         }
         let mut change = planned.inspect_err(|e| told(*e, to))?;
         if cpus != 0 {
-            self.tree.get().plan_cpus(&mut change, cpus)?;
+            let tree = self.tree.get();
+            by_steps(|room| tree.plan_cpus(&mut change, cpus, room))?;
         }
         self.handles_admit_change(&change)?;
         let left = match to {
