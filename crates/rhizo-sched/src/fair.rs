@@ -170,9 +170,13 @@ impl Room {
 /// A cell's CPU time used, divided by its share of its domain.
 #[derive(Debug, Clone, Copy)]
 struct Account {
+    share: u64,
     /// `2^64 / weight`: a charge multiplies, never divides.
     inv: u64,
     vtime: u128,
+    /// How far behind its domain's clock it was when it last left the
+    /// queue, a slice at most: what it waited for and did not get.
+    owed: u128,
     /// What a full slice adds to [`vtime`](Self::vtime).
     slice: u128,
 }
@@ -182,21 +186,42 @@ impl Account {
         let weight = weight.max(1);
         let inv = reciprocal(weight);
         Self {
+            share: weight,
             inv,
             vtime: 0,
+            owed: 0,
             slice: scaled(crate::SLICE_NS, inv),
         }
     }
 
-    fn set_weight(&mut self, weight: u64) {
-        *self = Self {
-            vtime: self.vtime,
-            ..Self::new(weight)
-        };
+    /// Sets its share: the CPU time it is ahead of `clock` by, or behind,
+    /// stays the same.
+    fn reweigh(&mut self, share: u64, clock: u128) {
+        let share = share.max(1);
+        if share != self.share {
+            let scale = |v: u128| v * u128::from(self.share) / u128::from(share);
+            let off = scale(self.vtime.abs_diff(clock));
+            let vtime = match self.vtime < clock {
+                true => clock.saturating_sub(off),
+                false => clock + off,
+            };
+            *self = Self {
+                vtime,
+                owed: scale(self.owed),
+                ..Self::new(share)
+            };
+        }
     }
 
     fn charge(&mut self, ns: u64) {
         self.vtime += scaled(ns, self.inv);
+    }
+
+    /// It leaves the queue, or its slice, as its domain's clock reads `clock`.
+    #[inline]
+    fn leave(&mut self, clock: u128) {
+        self.owed = clock.saturating_sub(self.vtime).min(self.slice);
+        self.vtime = self.vtime.max(clock - self.owed);
     }
 
     /// Its virtual time at the end of a full slice from now.
@@ -284,6 +309,9 @@ struct Member {
     domain: u32,
     /// Its domain's index in [`Fair::domains`] (valid while not dirty).
     dom: u32,
+    /// The CPU whose [`Lane::clock`] its virtual time goes by, where it was
+    /// last queued; `None` before it is queued in its domain.
+    home: Option<u32>,
     account: Account,
     capped: Vec<u32>,
 }
@@ -317,9 +345,27 @@ struct Lane {
     /// Its domain's virtual time on this CPU's clock, less
     /// [`Paced::vtime`]: the clocks of the CPUs drift apart.
     ahead: u64,
+    /// The virtual time of a cell of its domain that always had work here:
+    /// where one that comes starts.
+    clock: u128,
+    /// The shares of its queued cells.
+    queued: u64,
+    /// The shares [`clock`](Self::clock) last went by and their
+    /// [`reciprocal`].
+    rate: (u64, u64),
 }
 
 impl Lane {
+    /// A cell of `share` taken from here ran for `ns`, beside those queued.
+    #[inline]
+    fn pass(&mut self, ns: u64, share: u64) {
+        let busy = self.queued.saturating_add(share);
+        if busy != self.rate.0 {
+            self.rate = (busy, reciprocal(busy));
+        }
+        self.clock += scaled(ns, self.rate.1);
+    }
+
     #[inline]
     fn push(&mut self, slot: Slot) {
         self.heap.push(slot);
@@ -681,6 +727,9 @@ pub struct Fair {
     /// What the clock of the CPU of the last pick over several queues read
     /// then.
     across: u64,
+    /// Whether the last pick was over several queues: a domain's clocks on
+    /// them go on as one.
+    joint: bool,
     stamp: u32,
     /// Queued cells [`Share::dequeued`] walked past since the queues were
     /// last learnt.
@@ -700,6 +749,7 @@ impl Share for Fair {
             spent: Vec::new(),
             sooner: Vec::new(),
             across: 0,
+            joint: false,
             stamp: 0,
             passed: 0,
         }
@@ -725,6 +775,7 @@ impl Share for Fair {
             d.lanes.resize_with(cpus, Lane::default);
             for lane in &mut d.lanes {
                 lane.heap.clear();
+                lane.queued = 0;
                 lane.listed = false;
             }
         }
@@ -734,7 +785,13 @@ impl Share for Fair {
         }
         (self.dirty, self.passed) = (false, 0);
         for (cpu, arrival, key) in entries {
-            self.queued(cpu, key, arrival);
+            match self.cell_at(key) {
+                // It waits since before, and keeps its place.
+                Some(i) if self.cells[i].home == Some(cpu as u32) => {
+                    self.queue_at(i, cpu, key, arrival);
+                }
+                _ => self.queued(cpu, key, arrival),
+            }
         }
     }
 
@@ -748,23 +805,16 @@ impl Share for Fair {
     }
 
     /// A domain that was idle on `cpu` starts at the CPU's virtual time, or
-    /// as far past it as it is past its home's, and a cell at the virtual
-    /// time of its domain's next cell there: time it did not use goes to the
-    /// others and is not owed back. That cell's is the least of them, or past
-    /// it by less than a slice of the cell that has the least.
+    /// as far past it as it is past its home's: time it did not use goes to
+    /// the others and is not owed back. [`move_to`](Fair::move_to) says where
+    /// the cell starts in its domain.
     fn arrive(&mut self, cpu: usize, key: u32) {
         let Some(i) = self.cell_at(key) else {
             return;
         };
         let dom = &mut self.domains[self.cells[i].dom as usize];
-        match dom.lanes[cpu].heap.first() {
-            None => dom.settle(cpu, &self.clocks),
-            Some(next) => {
-                crate::looked();
-                let vtime = self.cells[next.cell as usize].account.vtime;
-                let account = &mut self.cells[i].account;
-                account.vtime = account.vtime.max(vtime);
-            }
+        if dom.lanes[cpu].heap.is_empty() {
+            dom.settle(cpu, &self.clocks);
         }
     }
 
@@ -777,6 +827,7 @@ impl Share for Fair {
             self.clocks[cpu].strays.push((arrival, key));
             return;
         };
+        self.move_to(i, cpu);
         self.queue_at(i, cpu, key, arrival);
     }
 
@@ -796,6 +847,9 @@ impl Share for Fair {
         });
         if let Some(at) = at {
             lane.remove(at);
+            let account = &mut self.cells[i].account;
+            lane.queued -= account.share;
+            account.leave(lane.clock);
             // Many leave at once (a subtree that ends): learning the queues
             // again, at the next pick, costs less than walking for each.
             self.passed += at;
@@ -817,7 +871,8 @@ impl Share for Fair {
     /// The earliest arrival on ties: round robin between equals.
     #[inline]
     fn pick(&mut self, cpu: usize, queues: Range<usize>) -> Option<(usize, u64)> {
-        if queues.len() == 1 {
+        self.joint = queues.len() > 1;
+        if !self.joint {
             let q = queues.start;
             return self.pick_in(cpu, q).map(|arrival| (q, arrival));
         }
@@ -876,6 +931,9 @@ impl Share for Fair {
         }
         self.charge_at(i, cpu, ns);
         if !self.dirty {
+            if self.cells[i].home != Some(to as u32) {
+                self.move_to(i, to);
+            }
             self.queue_at(i, to, key, arrival);
         }
         true
@@ -992,6 +1050,7 @@ impl Fair {
                     key,
                     domain,
                     dom: 0,
+                    home: None,
                     account: Account::new(share),
                     capped: Vec::new(),
                 };
@@ -1012,11 +1071,21 @@ impl Fair {
             }
         }
         let member = &mut self.cells[at];
-        if member.domain != domain {
-            member.account.vtime = 0;
+        if (member.domain, member.account.share) == (domain, share.max(1)) {
+            (member.capped, self.dirty) = (capped, true);
+            return;
+        }
+        let home = member.home.filter(|_| member.domain == domain);
+        let clock = home.and_then(|q| {
+            let dom = self.domains.binary_search_by_key(&domain, |d| d.id);
+            Some(self.domains[dom.ok()?].lanes[q as usize].clock)
+        });
+        let member = &mut self.cells[at];
+        match clock {
+            Some(clock) => member.account.reweigh(share, clock),
+            None => (member.home, member.account) = (None, Account::new(share)),
         }
         member.domain = domain;
-        member.account.set_weight(share);
         member.capped = capped;
         self.dirty = true;
     }
@@ -1216,6 +1285,7 @@ impl Fair {
         let dom = &mut self.domains[d];
         dom.home = q as u32;
         let slot = dom.lanes[q].remove(0);
+        dom.lanes[q].queued -= self.cells[slot.cell as usize].account.share;
         self.clocks[cpu].last = Some((slot.key, slot.cell));
         slot.arrival
     }
@@ -1322,7 +1392,11 @@ impl Fair {
         let lanes = &self.domains[d].lanes;
         let q = queues
             .filter(|&q| !lanes[q].heap.is_empty())
-            .min_by_key(|&q| (lanes[q].heap[0].finish, lanes[q].heap[0].arrival))?;
+            .min_by_key(|&q| {
+                let first = &lanes[q].heap[0];
+                let left = first.finish.wrapping_sub(lanes[q].clock);
+                (left as i128, first.arrival)
+            })?;
         Some((q, self.take(d, cpu, q)))
     }
 
@@ -1341,6 +1415,22 @@ impl Fair {
         m.account.charge(ns);
         if let Some(d) = self.domains.get_mut(m.dom as usize) {
             d.account.charge(ns);
+            if let Some(q) = m.home {
+                let share = m.account.share;
+                if self.joint {
+                    let all: u64 = d.lanes.iter().map(|l| l.queued).sum();
+                    let pass = |l: &mut Lane| l.pass(ns, all - l.queued + share);
+                    d.lanes.iter_mut().for_each(pass);
+                } else {
+                    d.lanes[q as usize].pass(ns, share);
+                }
+                let lane = &d.lanes[q as usize];
+                // No further ahead than this slice, or a nominal one: it ran
+                // on because no other could, or because others came as it did.
+                let most = scaled(ns, m.account.inv).max(m.account.slice);
+                m.account.vtime = m.account.vtime.min(lane.clock + most);
+                m.account.leave(lane.clock);
+            }
             #[cfg(any(test, feature = "ktest"))]
             {
                 d.charged += ns;
@@ -1348,11 +1438,28 @@ impl Fair {
         }
     }
 
+    /// The cell at `i` comes to `cpu`, not from its queue: it starts at its
+    /// domain's clock there, or as far from it as it was from its home's.
+    /// It is ahead by what it used and has not waited for yet, and behind by
+    /// what it was [`owed`](Account::owed) at most: not by the time it was
+    /// away.
+    #[inline]
+    fn move_to(&mut self, i: usize, cpu: usize) {
+        let m = &mut self.cells[i];
+        let lanes = &self.domains[m.dom as usize].lanes;
+        let to = lanes[cpu].clock;
+        let from = m.home.map_or(m.account.vtime, |q| lanes[q as usize].clock);
+        let vtime = (to + m.account.vtime).saturating_sub(from);
+        m.account.vtime = vtime.max(to.saturating_sub(m.account.owed));
+        m.home = Some(cpu as u32);
+    }
+
     /// Queues the cell at `i`, known by `key`, on `cpu` with number
     /// `arrival`.
     #[inline(always)]
     fn queue_at(&mut self, i: usize, cpu: usize, key: u32, arrival: u64) {
         let m = &self.cells[i];
+        let share = m.account.share;
         let slot = Slot {
             finish: m.account.finish(),
             arrival,
@@ -1370,6 +1477,7 @@ impl Fair {
             self.clocks[cpu].present.push(d);
         }
         dom.lanes[cpu].push(slot);
+        dom.lanes[cpu].queued += share;
     }
 
     /// A slice of `ns`, longer than any charged before: the domains'
@@ -2363,5 +2471,381 @@ mod fair_shares {
             s.place(key);
         });
         assert!(LOOKS.get() <= CELLS as usize, "{} looks", LOOKS.get());
+    }
+
+    /// What the children of cell 3 do in [`beside`], each until it leaves.
+    #[derive(Debug, Clone, Copy)]
+    enum Way {
+        /// Runs so many slices and ends.
+        Ends(u32),
+        /// Is suspended after each slice, and resumed as a new cell.
+        Resumes,
+        /// Makes a child that runs one slice, after which both end.
+        Grandchild,
+        /// Moves between the parents 4 and 5, children of 3, after each slice.
+        Moves,
+        /// Weighs 1 when it is charged and queued, and more as it waits.
+        Reweighed,
+        /// Sleeps while its twin runs, by turns.
+        Turns,
+    }
+
+    /// A child: the cell that runs, the other cell of [`Way::Grandchild`] or
+    /// [`Way::Turns`], what it does and how many slices it ran.
+    struct Child {
+        key: u32,
+        other: u32,
+        way: Way,
+        ran: u32,
+    }
+
+    /// The cells of one domain, whose root 1 waits, and their scheduler.
+    struct Family {
+        s: Scheduler<u32, Fair>,
+        nodes: BTreeMap<u32, Node>,
+        next: u32,
+    }
+
+    impl Family {
+        /// Adds a cell: `key`, or a new one if that is 0.
+        fn add(&mut self, key: u32, parent: u32, weight: u32) -> u32 {
+            self.next += 1;
+            let key = if key == 0 { self.next } else { key };
+            let node = Node {
+                key,
+                parent: (parent != 0).then_some(parent),
+                weight,
+                cap_ns: None,
+            };
+            self.nodes.insert(key, node);
+            key
+        }
+
+        fn flat(&self) -> Flat {
+            let mut flat = Flat::with_room(self.nodes.len()).unwrap();
+            flat.fill(self.nodes.values().copied());
+            flat
+        }
+
+        /// Tells the scheduler the shares, as the kernel does.
+        fn tell(&mut self) {
+            let flat = self.flat();
+            for (i, &key) in self.nodes.keys().enumerate() {
+                let share = flat.place(i, &mut Vec::new());
+                self.s.shares().set_cell(key, 1, share, Vec::new());
+            }
+            self.s.shares().retain(|key| flat.at(key).is_some());
+        }
+
+        fn enter(&mut self, way: Way, weight: u32) -> Child {
+            let mut key = self.add(0, 3, weight);
+            let other = match way {
+                Way::Grandchild => {
+                    let runs = self.add(0, key, weight);
+                    core::mem::replace(&mut key, runs)
+                }
+                Way::Turns => self.add(0, 3, weight),
+                _ => key,
+            };
+            self.tell();
+            self.s.place(key);
+            Child {
+                key,
+                other,
+                way,
+                ran: 0,
+            }
+        }
+
+        /// `child` ran a slice on `cpu` and was charged; `None` once it ended.
+        fn ran(&mut self, cpu: usize, mut child: Child, weight: u32) -> Option<Child> {
+            let Child { key, other, .. } = child;
+            child.ran += 1;
+            match child.way {
+                Way::Ends(slices) if child.ran < slices => {
+                    self.s.requeue(cpu, key);
+                }
+                Way::Ends(_) | Way::Grandchild => {
+                    self.nodes.retain(|&k, _| k != key && k != other);
+                    self.tell();
+                    return None;
+                }
+                Way::Resumes => {
+                    let node = self.nodes.remove(&key).expect("there");
+                    child.key = self.add(0, node.parent.unwrap_or(0), weight);
+                    self.tell();
+                    self.s.place(child.key);
+                }
+                Way::Moves => {
+                    self.add(key, 4 + child.ran % 2, weight);
+                    self.tell();
+                    self.s.requeue(cpu, key);
+                }
+                Way::Reweighed => {
+                    self.add(key, 3, 1);
+                    self.tell();
+                    self.s.requeue(cpu, key);
+                    self.add(key, 3, weight);
+                    self.tell();
+                }
+                Way::Turns => {
+                    (child.key, child.other) = (other, key);
+                    self.s.place(other);
+                }
+            }
+            Some(child)
+        }
+    }
+
+    /// `busy` cells of weight 100, each with `idle` children, always have
+    /// work on `cpus` CPUs (0: one that steps through two queues), beside
+    /// cell 3, whose children do as `ways` says, `at_once` at a time, for
+    /// `rounds` slices. However long that is, the busy cells get their part
+    /// of the time as if the children that can run at each moment were there
+    /// for good: on one CPU, to within a slice for each cell that can run,
+    /// and two; on several, where a CPU runs what its own queue holds, at
+    /// least half of it. And no busy cell waits longer, at its share, than a
+    /// slice for each cell that can run, and two more for each of several
+    /// CPUs: it may come to one whose clock it is a slice ahead of.
+    fn beside(
+        (cpus, busy, idle): (usize, u32, u32),
+        (makers, weight, rounds): (u32, u32, u64),
+        (ways, at_once): (&[Way], usize),
+    ) -> Result<(), TestCaseError> {
+        // No CPU: one steps through the queues of two.
+        let stepping = cpus == 0;
+        let cpus = cpus.max(1);
+        let mut f = Family {
+            s: Scheduler::fair(if stepping { 2 } else { cpus }),
+            nodes: BTreeMap::new(),
+            next: 1000,
+        };
+        f.add(1, 0, 100);
+        f.add(3, 1, makers);
+        f.add(4, 3, 1);
+        f.add(5, 3, 1);
+        for b in 100..100 + busy {
+            f.add(b, 1, 100);
+            (0..idle).for_each(|_| _ = f.add(0, b, 100));
+        }
+        f.s.shares().set_domain(1, 100);
+        f.tell();
+        (100..100 + busy).for_each(|b| _ = f.s.place(b));
+        let mut ways = ways.iter().copied().cycle();
+        let mut children: Vec<Child> = Vec::new();
+        let (mut got, mut due) = (0.0, 0.0);
+        let mut waited = alloc::vec![0.0; busy as usize];
+        let cells = f64::from(busy) + at_once as f64;
+        let longest = if cpus == 1 {
+            cells
+        } else {
+            cells + 2.0 * cpus as f64
+        };
+        for round in 0..rounds {
+            while children.len() < at_once {
+                let child = f.enter(ways.next().expect("some"), weight);
+                children.push(child);
+            }
+            let flat = f.flat();
+            let share = |key| flat.place(flat.at(key).expect("there"), &mut Vec::new()) as f64;
+            let theirs: f64 = children.iter().map(|c| share(c.key)).sum();
+            // The busy cells are alike.
+            let part = share(100) / (theirs + share(100) * f64::from(busy));
+            let part = (part * cpus as f64).min(1.0);
+            due += part * f64::from(busy);
+            let now = round * SLICE_NS;
+            let ran: Vec<u32> = match stepping {
+                true => f.s.next_oldest(now).into_iter().collect(),
+                false => (0..cpus).filter_map(|c| f.s.next(c, now)).collect(),
+            };
+            prop_assert_eq!(ran.len(), cpus, "enough can run");
+            for (waited, key) in waited.iter_mut().zip(100..) {
+                *waited = if ran.contains(&key) {
+                    0.0
+                } else {
+                    *waited + part
+                };
+                prop_assert!(*waited <= longest, "{} waits {} slices", key, waited);
+            }
+            for (cpu, key) in ran.into_iter().enumerate() {
+                f.s.charge(cpu, key, SLICE_NS, now + SLICE_NS);
+                if key < 1000 {
+                    got += 1.0;
+                    f.s.requeue(cpu, key);
+                    continue;
+                }
+                let at = children.iter().position(|c| c.key == key);
+                let child = children.swap_remove(at.expect("a child"));
+                children.extend(f.ran(cpu, child, weight));
+            }
+        }
+        let least = if cpus == 1 { due } else { due / 2.0 };
+        prop_assert!(got >= least - cells, "got {} slices, due {}", got, due);
+        let most = due + cells + 2.0;
+        prop_assert!(cpus > 1 || got <= most, "got {}, due {}", got, due);
+        Ok(())
+    }
+
+    /// [`beside`] children that all do the same.
+    #[test]
+    fn cells_that_come_and_go_get_no_more() {
+        let ways = [
+            Way::Ends(1),
+            Way::Ends(3),
+            Way::Resumes,
+            Way::Grandchild,
+            Way::Moves,
+            Way::Reweighed,
+            Way::Turns,
+        ];
+        for way in ways {
+            for (idle, makers, weight) in [(3, 100, 100), (0, 1000, 10_000), (0, 50, 1)] {
+                for at_once in [1, 3] {
+                    for (cpus, busy) in [(0, 1), (1, 1), (4, 6)] {
+                        let cells = (cpus, busy, idle);
+                        let ran = beside(cells, (makers, weight, 600), (&[way], at_once));
+                        ran.unwrap_or_else(|e| panic!("{way:?} {cells:?} {weight} {at_once}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cell that slept while the one other cell of its domain with work ran
+    /// takes turns with it from then on, even if it wakes as that one runs.
+    #[test]
+    fn a_cell_is_not_paid_for_its_sleep() {
+        let mut s = Scheduler::fair(1);
+        domains(&mut s, &[100], &[2]);
+        assert_eq!(s.next(0, 0), Some(0));
+        s.requeue(0, 0);
+        assert_eq!(s.next(0, 0), Some(1)); // which sleeps
+        let mut now = 0;
+        run(&mut s, 500, &mut now, |_| SLICE_NS);
+        let key = s.next(0, now).expect("runnable");
+        s.place(1);
+        now += SLICE_NS;
+        s.charge(0, key, SLICE_NS, now);
+        s.requeue(0, key);
+        let got = run(&mut s, 100, &mut now, |_| SLICE_NS);
+        assert_eq!((got[&0], got[&1]), (50 * SLICE_NS, 50 * SLICE_NS));
+    }
+
+    /// A cell that runs for less than a slice, then blocks for less than one,
+    /// beside others that always have work, gets its part, or as much as it
+    /// can use if it waits for one slice of theirs each time.
+    #[test]
+    fn a_cell_that_blocks_briefly_gets_its_part() {
+        const MS: u64 = 1_000_000;
+        let bursts = [MS, 3 * MS, SLICE_NS - 1];
+        for (others, part) in [(1, 2), (1, 10), (3, 4), (3, 50)] {
+            for (burst, pause) in bursts.map(|b| [(b, MS / 10), (b, MS)]).concat() {
+                let mut s: Scheduler<u32, Fair> = Scheduler::fair(1);
+                s.shares().set_domain(0, 100);
+                let rest = (WHOLE - WHOLE / part) / others;
+                s.shares().set_cell(0, 0, WHOLE / part, Vec::new());
+                (1..=others as u32).for_each(|k| s.shares().set_cell(k, 0, rest, Vec::new()));
+                (0..=others as u32).for_each(|k| _ = s.place(k));
+                let (mut now, mut got, mut wakes) = (0, 0, u64::MAX);
+                while now < 3000 * SLICE_NS {
+                    let key = s.next(0, now).expect("some have work");
+                    let ns = if key == 0 { burst } else { SLICE_NS };
+                    now += ns;
+                    if wakes < now {
+                        s.place(0);
+                        wakes = u64::MAX;
+                    }
+                    s.charge(0, key, ns, now);
+                    if key == 0 {
+                        (got, wakes) = (got + ns, now + pause);
+                    } else {
+                        s.requeue(0, key);
+                    }
+                }
+                let got = got as f64 / now as f64;
+                let most = burst as f64 / (burst + SLICE_NS) as f64;
+                let due = most.min(1.0 / part as f64);
+                assert!(got > 0.95 * due, "1/{part}, {burst} ns: {got} of {due}");
+            }
+        }
+    }
+
+    /// Two CPUs, one of which ran a cell of a small share for long and the
+    /// other two cells of large ones, so that their clocks are far apart. A
+    /// cell that goes from one to the other, taken from its queue there or not,
+    /// takes turns with one there from then on.
+    #[test]
+    fn clocks_far_apart_make_no_difference() {
+        for (home, stolen) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut s: Scheduler<u32, Fair> = Scheduler::fair(2);
+            s.shares().set_domain(0, 100);
+            for (key, share) in [(0, WHOLE / 1000), (1, WHOLE / 3), (2, WHOLE / 3)] {
+                s.shares().set_cell(key, 0, share, Vec::new());
+            }
+            let mut now = 0;
+            let slice = |s: &mut Scheduler<u32, Fair>, cpu, now: &mut u64| {
+                let key = s.next(cpu, *now).expect("has work");
+                *now += SLICE_NS;
+                s.charge(cpu, key, SLICE_NS, *now);
+                key
+            };
+            // Cell 0 alone on CPU 0, cell 1 on CPU 1.
+            (0..2).for_each(|k| _ = s.place(k));
+            for _ in 0..500 {
+                for cpu in 0..2 {
+                    let key = slice(&mut s, cpu, &mut now);
+                    assert_eq!(key, cpu as u32);
+                    s.requeue(cpu, key);
+                }
+            }
+            // From now on all weigh the same, on the CPU that is not `home`.
+            (0..3).for_each(|k| s.shares().set_cell(k, 0, WHOLE / 3, Vec::new()));
+            let (moves, stays, cpu) = (home as u32, 1 - home as u32, 1 - home);
+            if stolen {
+                // Taken from its queue by the other CPU, which was idle.
+                assert_eq!(slice(&mut s, cpu, &mut now), stays);
+                assert_eq!(slice(&mut s, cpu, &mut now), moves);
+            } else {
+                assert_eq!(slice(&mut s, home, &mut now), moves);
+                assert_eq!(slice(&mut s, cpu, &mut now), stays);
+            }
+            // Cell 2 waits on `home`, so that the others both go to `cpu`.
+            for (to, key) in [(home, 2), (cpu, stays), (cpu, moves)] {
+                assert_eq!(s.requeue(to, key), to);
+            }
+            let mut got = [0u32; 3];
+            for _ in 0..100 {
+                let key = slice(&mut s, cpu, &mut now);
+                got[key as usize] += 1;
+                s.requeue(cpu, key);
+            }
+            assert!(got[0].abs_diff(got[1]) <= 2, "{home} {stolen}: {got:?}");
+        }
+    }
+
+    fn way() -> impl Strategy<Value = Way> {
+        prop_oneof![
+            (1..4u32).prop_map(Way::Ends),
+            Just(Way::Resumes),
+            Just(Way::Grandchild),
+            Just(Way::Moves),
+            Just(Way::Reweighed),
+            Just(Way::Turns),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn cells_that_come_and_go_get_no_more_in_any_mix(
+            (cpus, busy) in prop_oneof![(0..2usize, 1..7u32), (Just(2), 2..7u32), (Just(4), 4..7u32)],
+            idle in 0..4u32,
+            makers in prop_oneof![Just(1), Just(10_000), 1..=1000u32],
+            weight in prop_oneof![Just(1), Just(10_000), 1..=10_000u32],
+            rounds in prop_oneof![Just(100), Just(600), Just(3000u64)],
+            ways in proptest::collection::vec(way(), 1..6),
+            at_once in 1..9usize,
+        ) {
+            beside((cpus, busy, idle), (makers, weight, rounds), (&ways, at_once))?;
+        }
     }
 }
