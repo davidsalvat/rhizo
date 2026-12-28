@@ -1336,6 +1336,12 @@ impl Tree {
         }
     }
 
+    /// Whether a walk is open anywhere.
+    #[inline]
+    pub fn is_walked(&self) -> bool {
+        self.tops != 0
+    }
+
     /// [`closing_top`](Self::closing_top) while a walk is open: out of the
     /// way of the paths that run without one.
     #[cold]
