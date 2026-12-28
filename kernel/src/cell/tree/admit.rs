@@ -288,14 +288,28 @@ impl Host {
         // Its old limit is whole already, in use or set aside for it, its
         // modules and its children; without one, only what it uses is, and
         // its queues are not until they fill.
-        let (used, queues) = match self.held_by(id) {
+        let (used, queues, tables) = match self.held_by(id) {
             Some(held) => held,
-            None => (self.with_live(id, |live| (live.frames.used(), live.frames.queues())))
+            None => self
+                .with_live(id, |live| {
+                    if new.memory != 0 {
+                        count_first(live);
+                    }
+                    let tables = match live.frames.limit() < Quota::NONE.frames() {
+                        true => 0,
+                        false => park::tables(live),
+                    };
+                    let used = (live.frames.used()).saturating_sub(park::counted_tables(live));
+                    (used, live.frames.queues(), tables)
+                })
                 .unwrap_or_default(),
         };
         let used = used - queues.div_ceil(FRAME_SIZE);
         let has = used.max(old.memory / FRAME_SIZE);
-        let more = (new.memory / FRAME_SIZE).saturating_sub(has);
+        let mut more = (new.memory / FRAME_SIZE).saturating_sub(has);
+        if new.memory != 0 {
+            more = more.max(tables);
+        }
         // A root without a memory limit leaves the count of those as it
         // takes its reservation.
         let was = self.tree.get().get(id).is_some_and(|n| n.is_root()) && old == Limits::ZERO;
@@ -345,11 +359,14 @@ impl Host {
         of.map_or(0, |(_, m)| m.held())
     }
 
-    /// The frames counted for suspended cell `id`, and the bytes of them
-    /// for its queues.
-    pub(super) fn held_by(&self, id: u32) -> Option<(u64, u64)> {
+    /// The frames a limit counts for suspended cell `id`, the bytes of them
+    /// for its queues, and the page tables a first limit sets aside besides.
+    pub(super) fn held_by(&self, id: u32) -> Option<(u64, u64, u64)> {
         let s = self.suspended.iter().find(|s| s.id == id)?;
-        Some((s.frames, s.queues))
+        Some(match self.held_aside.iter().any(|h| h.0 == id) {
+            true => (s.frames, s.queues, 0),
+            false => (s.first.0, s.queues, s.first.1),
+        })
     }
 
     /// The cell `suspended[at]` is gone. Returns the CPU time it had used

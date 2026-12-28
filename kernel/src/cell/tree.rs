@@ -500,7 +500,7 @@ impl Host {
             Some((0, 0, n.is_root()))
         } else if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
-            Some((s.frames, s.queues, false))
+            Some((s.first.0, s.queues, false))
         } else {
             None
         };
@@ -511,6 +511,10 @@ impl Host {
                 None if limit < Quota::NONE.frames() && !root_template => {
                     let meter = Meter::new(used, u64::MAX);
                     meter.bring_queues(0, queues);
+                    if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+                        s.frames = used;
+                        meter.expect(s.first.1, 0);
+                    }
                     let more = meter.move_limit(limit) + meter.move_budget(budget, held);
                     self.held_aside.push((id, meter));
                     more
@@ -531,7 +535,7 @@ impl Host {
                 _ => moved,
             };
         }
-        let bundling = self.bundling;
+        let (bundling, n_root) = (self.bundling, n.is_root());
         self.with_live(id, |live| {
             if !bundling
                 && live.cell.domain != domain
@@ -549,8 +553,23 @@ impl Host {
                 // Its first limit counts the pages not restored yet.
                 lazy.count_in(&live.frames);
             }
+            if limited(q.frames()) && !n_root {
+                count_first(live); // a root's admission did
+            }
+            // A parked cell's tables are free: a limit sets them aside.
+            let counted = park::counted_tables(live);
+            if limited(q.frames()) && !limited(live.frames.limit()) {
+                live.frames
+                    .set_used(live.frames.used().saturating_sub(counted));
+                live.frames.expect_tables(park::tables(live));
+            }
             let mut more =
                 live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
+            if counted == 0 {
+                // Its limit went: as if it had been parked without one.
+                live.frames
+                    .set_used(live.frames.used() + park::counted_tables(live));
+            }
             match rooms() {
                 0 => {}
                 bytes => more += live.frames.take_on(bytes),
