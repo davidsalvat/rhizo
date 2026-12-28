@@ -14,8 +14,8 @@
 //! Snapshots leave and enter as bytes (change `snapshots-on-disk`): a
 //! save sends a suspended cell's or a template's exported snapshot to the
 //! host over TCP through the network card, and a load fetches one the same
-//! way, then validates it as the untrusted input it is
-//! (`Snapshot::from_bytes`).
+//! way, then reads it as the untrusted input it is, in parts
+//! (`cell::Load`).
 //!
 //! Protocol version 4 places the cells the host makes in the cell tree and
 //! operates on it (`tree`, design D14 of `add-cell-hierarchy`), and sends
@@ -228,9 +228,10 @@ struct Server {
     moving: Option<Moving>,
     /// The transfer the request at hand opened.
     opened: Option<Work>,
-    /// The bytes of the load at hand: its request is asked again with
-    /// them at its end.
-    arrived: Option<Vec<u8>>,
+    /// What the file of the load at hand held, and the file's size and
+    /// CRC-32C: its request is asked again with it at its end, and leaves
+    /// it here if it is refused.
+    arrived: Option<(cell::Loaded, usize, u32)>,
     /// Saves and loads asked while one moves, not started: they hold
     /// nothing yet.
     waiting: Vec<Waiting>,
@@ -243,7 +244,8 @@ const WAITING_MAX: usize = 4;
 
 /// A save or load in progress.
 struct Moving {
-    id: u32,
+    /// The request to reply to; `None` once nobody waits for its reply.
+    id: Option<u32>,
     /// When it was asked.
     since: u64,
     work: Work,
@@ -254,8 +256,10 @@ enum Work {
     Save(Box<saves::Save>),
     /// A save whose file is in memory, its reply and what its cut records.
     Whole(cell::Stream, Body, Cut),
-    /// A load, and its request.
+    /// A load, and its request, asked again at its end.
     Load(cell::Stream, Option<Box<Request>>),
+    /// A load refused so; what it held goes back first.
+    Refused(cell::Stream, Outcome),
 }
 
 impl Moving {
@@ -277,7 +281,9 @@ impl Moving {
     ) -> Option<Result<(), cell::Transfer>> {
         match &mut self.work {
             Work::Save(save) => save.part(host, cells, until_ns),
-            Work::Whole(stream, ..) | Work::Load(stream, _) => host.part(stream, until_ns),
+            Work::Whole(stream, ..) | Work::Load(stream, _) | Work::Refused(stream, _) => {
+                host.part(stream, until_ns)
+            }
         }
     }
 }
@@ -626,7 +632,7 @@ impl Server {
                 *request = again.map(Box::new);
             }
             self.moving = Some(Moving {
-                id,
+                id: Some(id),
                 since: now_ns().saturating_sub(ns),
                 work,
             });
@@ -671,8 +677,9 @@ impl Server {
     }
 
     /// Replies to the transfer in progress, whose bytes all moved or which
-    /// failed (`end`), unless it is a save with more to do: a load is asked again with its bytes, its authority
-    /// and its placement checked anew; nothing is kept if it is refused.
+    /// failed (`end`), unless it is a save with more to do: a load is asked
+    /// again with what its file held, its authority and its placement checked
+    /// anew. Refused, that goes back in parts before the reply.
     fn ended(&mut self, end: Result<(), cell::Transfer>) {
         let m = self.moving.take().expect("in progress");
         let names = m.names(self);
@@ -684,18 +691,27 @@ impl Server {
                 record_cut(&cut, stream.sent());
                 Err(transfer(e))
             }
-            (Work::Load(stream, Some(request)), Ok(())) => {
-                self.arrived = Some(stream.bytes());
-                let outcome = self.execute(id, *request);
-                self.arrived = None;
+            (Work::Load(mut stream, Some(request)), Ok(())) => {
+                self.arrived = stream.loaded();
+                let outcome = self.execute(id.unwrap_or(0), *request);
+                if let Some((loaded, ..)) = self.arrived.take() {
+                    self.release_all(&names);
+                    stream.take_back(loaded);
+                    let work = Work::Refused(stream, outcome);
+                    self.moving = Some(Moving { id, since, work });
+                    return;
+                }
                 outcome
             }
             (Work::Load(..), Err(e)) => Err(transfer(e)),
             // Not reached: `begin` gives a load its request.
             (Work::Load(_, None), Ok(())) => refuse(Error::Failed),
+            (Work::Refused(_, outcome), _) => outcome,
         };
         self.release_all(&names);
-        reply(id, now_ns() - since, outcome);
+        if let Some(id) = id {
+            reply(id, now_ns() - since, outcome);
+        }
     }
 
     /// Puts a save or load asked while another moves in the queue: one of

@@ -143,8 +143,9 @@ fn a_save_is_of_the_cell_as_it_was_suspended() {
     assert_eq!(memory_balance(), before, "every frame back");
 }
 
-/// As above for pages kept in the kernel heap, of a cell loaded and never
-/// resumed, one in the KV range among them, which the cell never has.
+/// As above for pages kept in the kernel heap, of a cell whose file was read
+/// in one piece and that never resumed, one in the KV range among them, which
+/// the cell never has.
 fn a_save_keeps_pages_only_the_file_holds() {
     let crc = crate::arch::mem::crc32c;
     for summed in WHEN {

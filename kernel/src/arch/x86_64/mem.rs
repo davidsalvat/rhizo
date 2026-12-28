@@ -74,7 +74,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_on(0, bytes)
 }
 
-/// The CRC-32C of bytes whose CRC-32C is `sum`, and then `bytes`.
+/// The CRC-32C of `bytes` after others whose own is `sum`.
 #[cfg(feature = "cells")]
 pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
     if !has_crc32() {

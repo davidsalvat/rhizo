@@ -155,7 +155,7 @@ impl Pieces {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub machine: Machine,
-    /// Whether that many bytes more may be taken.
+    /// Whether that many bytes more may be taken, by what is made next.
     pub may: fn(u64) -> bool,
     /// The checksum of a file of an older version, once it is upgraded.
     pub crc: Crc32c,
@@ -382,7 +382,7 @@ impl Reading {
     }
 
     /// Whether [`together`](Self::together) is over.
-    pub(crate) fn is_checked(&self) -> bool {
+    pub fn is_checked(&self) -> bool {
         matches!(self.stage, Stage::Pages { .. })
     }
 
