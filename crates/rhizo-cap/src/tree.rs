@@ -383,7 +383,7 @@ impl Node {
         self.place = place(depth, self.on_parent_end());
     }
     fn is_gone(&self) -> bool {
-        self.level() == GONE
+        self.place == GONE // [`Tree::bury`] leaves no other bit
     }
     pub fn egress(&self) -> &Egress {
         &self.policy.egress
