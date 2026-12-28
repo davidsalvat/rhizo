@@ -388,6 +388,53 @@ impl Host {
         }
     }
 
+    /// Cell `parent` ends as at the end of a walk over it (task 3.2 of
+    /// `tree-in-parts`): `top`, which it promotes, is left marked, stopped
+    /// and with its bookkeeping to do, the tree's too if `lagging`.
+    #[cfg(feature = "ktest")]
+    pub fn end_promoting(&mut self, parent: u32, top: u32, lagging: bool) {
+        let above = self.tree.get().get(parent).expect("live").parent();
+        self.tree_mut(|t| t.seal(parent)).expect("no walk there");
+        // Its end is settled once its node is gone: that gives back what is
+        // set aside for it.
+        self.settling = true;
+        assert!(self.kill(parent));
+        self.settling = false;
+        let cells = self.tree.get().subtree(top).expect("live").len() as u32;
+        let mut end = |lagging| {
+            self.tree_mut(|t| match lagging {
+                true => t.end_lagging(parent, now_ns(), &mut fresh_domain, &[(top, cells)]),
+                false => t.end(parent, now_ns(), &mut fresh_domain),
+            })
+        };
+        end(false).expect("dead under its seal");
+        assert_eq!(end(lagging).expect("it goes last").promoted, [top]);
+        let more = self.sync_up(above);
+        memory::RESERVE.add(more);
+        self.settle();
+        let domain = self.tree.get().domain(top).expect("promoted");
+        self.mark(domain, top).expect("stopped");
+    }
+
+    /// The walk over promoted top `top` does its bookkeeping, and its cells
+    /// go on.
+    #[cfg(feature = "ktest")]
+    pub fn end_promotion(&mut self, top: u32, lagging: bool) {
+        let cells = self.tree.get().subtree(top).expect("promoted");
+        for &cell in cells.iter().rev() {
+            if lagging && cell != top {
+                self.tree_mut(|t| t.apply_lag(cell)).expect("in order");
+            }
+            let more = self.sync(cell);
+            memory::RESERVE.add(more);
+            assert!(self.unshare(cell));
+        }
+        if lagging {
+            self.tree_mut(|t| t.end_lag(top)).expect("all applied");
+        }
+        self.let_go_on(top);
+    }
+
     /// Gives cell `id` (live or a template) what its node says: its number,
     /// domain, and as its quotas what it may use itself (its limits less its
     /// children's reservations). A suspended one gets them at its resume;

@@ -205,6 +205,7 @@ impl Host {
             return Err(ENOMEM);
         }
         let mut cell = cell.clone();
+        let template = cell.root;
         cell.quota.memory = u64::MAX; // until it is in the tree
         let (out, limited) = self
             .with_live(by, |l| {
@@ -213,6 +214,9 @@ impl Host {
             })
             .ok_or(ENOENT)?;
         let aside = hold_for_copies(&fs, false, 1).ok_or(ENOMEM)?;
+        if limit / FRAME_SIZE < Quota::NONE.frames() {
+            self.give_pages(t, template);
+        }
         let meter = match self.aside_family(t) {
             Some(m) if m.counted() * FRAME_SIZE > limit => return Err(ENOMEM),
             Some(_) => self.fork_aside(t),
