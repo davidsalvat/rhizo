@@ -8,25 +8,19 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        load: [0, 12]
-        n: [1, 2]
+        step: [ktest, ktest-smp]
+        accel: [auto, tcg]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/grew.patch "$RUNNER_TEMP/" && git checkout --quiet 081cc9b && git apply "$RUNNER_TEMP/grew.patch"
+      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 081cc9b && git apply "$RUNNER_TEMP/usage.patch" && git diff --stat
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
-      - run: |
-          grep -m1 "model name" /proc/cpuinfo
-          sudo chmod 666 /dev/kvm
-          export RHIZO_JOBS=1
-          cargo xtask --arch x86_64 test --only ktest-smp --accel auto | tail -2
-          for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
-          for i in $(seq 25); do timeout 300 cargo xtask --arch x86_64 test --only ktest-smp --accel auto > out.txt 2>&1 && echo "RUN ok" || echo "RUN fail"; grep -a GREW out.txt; done
+      - run: sudo chmod 666 /dev/kvm; cargo xtask --arch x86_64 test --only ${{ matrix.step }} --accel ${{ matrix.accel }}

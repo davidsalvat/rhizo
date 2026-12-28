@@ -81,6 +81,19 @@ index 3c98749..1f5f211 100644
      let second = host.spawn_from_template(copy, true, true).expect("a copy");
      adds(&mut host, second, own);
      assert!(host.kill(second) && host.drop_template(copy));
+diff --git a/kernel/src/tests/net.rs b/kernel/src/tests/net.rs
+index 1eb3e40..d235008 100644
+--- a/kernel/src/tests/net.rs
++++ b/kernel/src/tests/net.rs
+@@ -1135,6 +1135,8 @@ fn a_loaded_file_opens_nothing() {
+     let source = spawn(&mut host, "reach", &[b"asked", at.as_bytes()]);
+     assert!(host.set_egress(source, policy(opening)));
+     assert_eq!(next_letter(&mut host, source), b'C');
++    // Its copies ask again as their sleep is over, if it slept.
++    host.run(|h| h.asleep(source));
+     let snapshot = host.suspend(source).expect("live");
+     let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+     host.drop_snapshot(&snapshot);
 diff --git a/kernel/src/tests/shares.rs b/kernel/src/tests/shares.rs
 index 424d9c8..4cf66d1 100644
 --- a/kernel/src/tests/shares.rs
