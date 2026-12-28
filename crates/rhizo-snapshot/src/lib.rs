@@ -2338,7 +2338,7 @@ impl Snapshot {
     /// one 2 MiB page in order, all with the same flags, writable and
     /// neither executable nor write-or-execute, none in a wipe range, and
     /// no frame of it shared (a fork or a volume may have taken one since
-    /// the save). Only after [`give_back`](Self::give_back). Returns
+    /// the save), all of them [kept](Frames::keep) or none. Only after [`give_back`](Self::give_back). Returns
     /// whether it did. Otherwise no page is mapped, the frames are counted
     /// as before and every record is still to restore, even when the
     /// frames are refused as one page or a table is short (change
