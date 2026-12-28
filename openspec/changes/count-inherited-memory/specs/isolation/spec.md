@@ -63,12 +63,16 @@ cell counts SHALL be refused with `ENOMEM`, and SHALL make nothing.
 ### Requirement: A first limit counts what the cell alone holds
 A cell that gets its first memory limit from the host SHALL count the pages
 it alone holds, and those it shares with other cells only as it writes them.
-A suspended one SHALL have what its limit leaves set aside, and the page
-tables it is resumed with.
+A suspended or parked one SHALL have what its limit leaves set aside, and the
+page tables it runs again with.
 
 #### Scenario: First limit beside a copy
 - **WHEN** a cell without a limit is forked, gets a limit of 32 MiB, and unmaps 24 MiB its copy still holds, next to a cell without a limit that took memory until refused
 - **THEN** a reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: First limit while parked
+- **WHEN** a parked cell a notice waits for, alone or sharing its pages with a copy, gets its first memory limit
+- **THEN** it counts what the same cell not parked would, and wakes with all the memory cells may take in use
 
 #### Scenario: First limit while suspended
 - **WHEN** a suspended cell without a limit, alone or sharing its pages with a copy, gets a limit of what it uses, and is resumed next to a cell without a limit that took memory until refused

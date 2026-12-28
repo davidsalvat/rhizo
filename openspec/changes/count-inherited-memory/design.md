@@ -84,6 +84,12 @@ the cell alone holds. A cell that never shared pages is not walked, nor is a
 copy of a template whose pages are the host's, so a module's start does not
 pay for this.
 
+A parked cell is not unparked for this: its list has the same pages, sizes
+and references. The tables its unpark builds follow from the addresses in the
+list. They are free meanwhile, so whenever a parked cell has a limit they are
+left out of its count and set aside, as a suspended cell's are, and the
+unpark takes them from there.
+
 A suspended cell has no tables to walk. The control kernel, which holds its
 snapshot, has the host read it just before the limit: the frames it alone
 holds are counted, and the page tables its resume takes are set aside, also
@@ -96,7 +102,7 @@ shares.
 *Cost.* 98 instructions for each 4 KiB page (x86_64, `-icount`): 202,734 for
 8 MiB, so about 3.2 million for 128 MiB. The same 8 MiB with 2 MiB pages takes
 28,686, and each more 2 MiB page about 150, so about 40,000 for 128 MiB. The
-walk runs whole, in one request of the host. At one instruction a cycle and
+walk runs whole, in one request of the host (4.3 looks at larger cells). At one instruction a cycle and
 3 GHz that is about 1 ms for 128 MiB in 4 KiB pages, and 5 ms for 600 MiB: an
 estimate, not measured on a real machine. It happens once in the life of a
 cell, and only to one that was forked without a limit before.

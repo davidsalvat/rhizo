@@ -172,6 +172,29 @@ fn held(used: u64, limit: u64) -> u64 {
     }
 }
 
+/// What a cell alone holds of the pages and page tables it maps, of 4 KiB and
+/// of 2 MiB.
+#[derive(Debug, Default)]
+pub struct Own {
+    pub pages: u64,
+    pub large: u64,
+}
+
+impl Own {
+    /// Counts one of them ([`PageTable::for_each_held`]), or makes it the
+    /// host's if another cell shares it.
+    pub fn see(&mut self, frames: &mut impl Frames, phys: u64, size: PageSize, shared: bool) {
+        if frames.is_kept(phys) {
+            return;
+        }
+        match size {
+            _ if shared => frames.keep(phys, size),
+            PageSize::Small => self.pages += 1,
+            _ => self.large += 1,
+        }
+    }
+}
+
 impl Meter {
     /// A meter with `used` frames counted and a limit of `limit` frames.
     pub fn new(used: u64, limit: u64) -> Self {
@@ -327,44 +350,26 @@ impl Meter {
         mem: &impl PhysicalMemory,
         frames: &mut impl Frames,
     ) {
-        let (pages, large) = Self::own(pt, mem, frames);
+        let mut own = Own::default();
+        pt.for_each_held(mem, frames, &mut |f, phys, size, shared| {
+            own.see(f, phys, size, shared);
+        });
+        let Own { pages, large } = own;
         self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
         let heap = self.heap.get().div_ceil(FRAME_SIZE);
         self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);
     }
 
-    /// Before the first limit of a cell of no family, whose memory is `pt`
-    /// (design D2 of `count-inherited-memory`): what it shares becomes the
-    /// host's, and it counts what it alone holds, as if it had never forked.
-    pub fn count_own<F: EntryFormat>(
-        &self,
-        pt: &PageTable<F>,
-        mem: &impl PhysicalMemory,
-        frames: &mut impl Frames,
-    ) {
-        let (pages, large) = Self::own(pt, mem, frames);
-        self.set_pages(pages + large * (LARGE_COUNT - 1));
+    /// Before the first limit of a cell of no family (design D2 of
+    /// `count-inherited-memory`): it counts `own`, as if it had never forked.
+    pub fn count_own(&self, own: &Own) {
+        self.set_pages(own.pages + own.large * (LARGE_COUNT - 1));
     }
 
-    /// Makes the pages and page tables of `pt` that another cell shares the
-    /// host's. Returns how many of the rest there are, of 4 KiB and of 2 MiB.
-    fn own<F: EntryFormat>(
-        pt: &PageTable<F>,
-        mem: &impl PhysicalMemory,
-        frames: &mut impl Frames,
-    ) -> (u64, u64) {
-        let (mut pages, mut large) = (0, 0);
-        pt.for_each_held(mem, frames, &mut |frames, phys, size, shared| {
-            if frames.is_kept(phys) {
-                return;
-            }
-            match size {
-                _ if shared => frames.keep(phys, size),
-                PageSize::Small => pages += 1,
-                _ => large += 1,
-            }
-        });
-        (pages, large)
+    /// The host parked the cell, which has a limit, and freed `tables` page
+    /// tables it is to take again: they are [expected](Self::expect).
+    pub fn expect_tables(&self, tables: u64) {
+        self.expect(self.ahead.get() + tables, self.there.get());
     }
 
     /// Ends the meter of a cell whose memory went back through it: its whole

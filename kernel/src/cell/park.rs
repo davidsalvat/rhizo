@@ -101,7 +101,8 @@ pub(super) fn park(live: &mut Live) -> bool {
     // them once freed; the next entry loads the cell's new root.
     user::leave_user();
     let pt = PageTable::<Format>::from_root(live.cell.root);
-    let list = match live.frames.is_family() {
+    let limited = live.frames.limit() < Quota::NONE.frames();
+    let list = match live.frames.is_family() || limited {
         // Its end takes what it still counts for pages others hold.
         true => pt.park(&mut DirectMap, &mut cell_frames(&live.frames)),
         false => pt.park(&mut DirectMap, &mut KernelFrames),
@@ -112,7 +113,25 @@ pub(super) fn park(live: &mut Live) -> bool {
     live.cell.root = 0;
     live.clean = 0;
     live.parked = Some(list);
+    if limited {
+        live.frames.expect_tables(tables(live));
+    }
     true
+}
+
+/// The page tables `live` takes as it is unparked, if it is parked.
+pub(super) fn tables(live: &Live) -> u64 {
+    live.parked.as_ref().map_or(0, |list| list.tables())
+}
+
+/// Those of them that `live` counts already: without a limit its tables are
+/// not credited as it is parked, nor counted as it is unparked. One with a
+/// limit has them set aside, and a family counts them only as they are taken.
+pub(super) fn counted_tables(live: &Live) -> u64 {
+    match live.frames.is_family() || live.frames.limit() < Quota::NONE.frames() {
+        true => 0,
+        false => tables(live),
+    }
 }
 
 /// What [`unpark`] did.
@@ -138,6 +157,10 @@ pub(super) fn unpark(live: &mut Live) -> Unparked {
     };
     let half = user::cell_kernel_half();
     let built = match live.frames.is_family() {
+        // Those set aside for it.
+        _ if live.frames.limit() < Quota::NONE.frames() => live.frames.restoring(0, || {
+            list.unpark(&mut DirectMap, &mut cell_frames(&live.frames), &half)
+        }),
         true => list.unpark(&mut DirectMap, &mut cell_frames(&live.frames), &half),
         false => list.unpark(&mut DirectMap, &mut KernelFrames, &half),
     };
@@ -159,6 +182,7 @@ pub(super) fn unpark(live: &mut Live) -> Unparked {
 /// [`unpark`] for a look at `live`'s memory under the scheduler's lock,
 /// where kept notices cannot be posted: `false`, leaving it parked, if
 /// any wait for it, or if its tables do not fit.
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub(super) fn unpark_to_look(live: &mut Live) -> bool {
     !(live.parked.is_some() && signals::has_kept(live.cell.id)) && unpark(live) == Unparked::Back
 }

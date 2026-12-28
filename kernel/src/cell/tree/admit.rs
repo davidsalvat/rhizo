@@ -295,7 +295,12 @@ impl Host {
                     if new.memory != 0 {
                         count_first(live);
                     }
-                    (live.frames.used(), live.frames.queues(), 0)
+                    let tables = match live.frames.limit() < Quota::NONE.frames() {
+                        true => 0,
+                        false => park::tables(live),
+                    };
+                    let used = (live.frames.used()).saturating_sub(park::counted_tables(live));
+                    (used, live.frames.queues(), tables)
                 })
                 .unwrap_or_default(),
         };

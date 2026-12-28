@@ -259,15 +259,19 @@ pub(super) fn count_first(live: &mut Live) {
     if !live.shares || live.frames.is_family() || live.frames.limit() < Quota::NONE.frames() {
         return;
     }
-    if !park::unpark_to_look(live) {
-        // Short of memory for its tables: it counts none of its pages, and
-        // so adds nothing to what is set aside as it gives them back.
-        return live.frames.set_pages(0);
-    }
-    let pt = PageTable::<Format>::from_root(live.cell.root);
-    sharing(true, || {
-        live.frames.count_own(&pt, &DirectMap, &mut KernelFrames)
+    let mut own = rhizo_cell::quota::Own::default();
+    let mut see = |f: &mut KernelFrames, phys, size, shared| own.see(f, phys, size, shared);
+    let tables = park::tables(live);
+    sharing(true, || match &live.parked {
+        Some(list) => list.for_each_held::<Format, _>(&DirectMap, &mut KernelFrames, &mut see),
+        None => PageTable::<Format>::from_root(live.cell.root).for_each_held(
+            &DirectMap,
+            &mut KernelFrames,
+            &mut see,
+        ),
     });
+    own.pages += tables;
+    live.frames.count_own(&own);
 }
 
 impl Lazy {

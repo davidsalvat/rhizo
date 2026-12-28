@@ -546,8 +546,20 @@ impl Host {
             if limited(q.frames()) && !n_root {
                 count_first(live); // a root's admission did
             }
+            // A parked cell's tables are free: a limit sets them aside.
+            let counted = park::counted_tables(live);
+            if limited(q.frames()) && !limited(live.frames.limit()) {
+                live.frames
+                    .set_used(live.frames.used().saturating_sub(counted));
+                live.frames.expect_tables(park::tables(live));
+            }
             let mut more =
                 live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
+            if counted == 0 {
+                // Its limit went: as if it had been parked without one.
+                live.frames
+                    .set_used(live.frames.used() + park::counted_tables(live));
+            }
             match rooms() {
                 0 => {}
                 bytes => more += live.frames.take_on(bytes),
