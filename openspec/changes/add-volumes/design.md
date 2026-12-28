@@ -858,8 +858,12 @@ gives an error or lost data, never a wild access, a panic or a wait.
 
 - **Names in memory** limit a volume to files in the hundreds of
   thousands. The B-tree of D2 is the way out if a workload needs more.
-- **A flush per half cache** limits writing in order on slow disks;
-  `--cache` raises it and `volume.write_mib_s` shows it.
+- **A flush per half cache** limits writing in order on slow disks, as
+  `volume.write_mib_s` shows. A larger `--cache` may raise it or not: with
+  KVM, 96 MiB against 8 MiB wrote 1.4 to 1.5 times as fast on one class of
+  machine, the same on another and 0.65 times on a third
+  (`volume.write_cached_mib_s`, `volume.write_small_cache_mib_s`; one or
+  two runs each).
 - **Damage by the host's disk** to the last commit drops it, with a report
   that cannot tell it from a power loss (D4). Damage to older file data is
   not detected at all: keeping data at rest whole is the host's job.
