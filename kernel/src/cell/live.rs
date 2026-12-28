@@ -490,6 +490,16 @@ impl Lazy {
         }
     }
 
+    /// Lets go of the frames of the pages inside `addr..addr + len`, all
+    /// [discarded](Self::discard).
+    #[cold]
+    pub(super) fn give_up(&mut self, addr: u64, len: u64) {
+        let first = self.snapshot.first_from(addr);
+        for i in first..self.snapshot.first_from(addr + len) {
+            self.snapshot.give_up(i);
+        }
+    }
+
     /// Restores every page still pending; returns whether none is left.
     /// Short of frames, those it could not restore stay pending: dropped,
     /// they would read as zeros.
