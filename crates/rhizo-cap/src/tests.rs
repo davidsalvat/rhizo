@@ -1394,19 +1394,27 @@ fn cells_that_share_a_policy_share_the_narrowed_one() {
             asked[0] += 1;
             true
         });
-        narrowed.make(change.unwrap());
+        let mut change = change.unwrap();
+        // The networks that follow: not that of 5, narrower already.
+        let changed: Vec<u32> = [2, 4].into_iter().chain(10..10 + copies).collect();
+        assert_eq!(narrowed.repoliced(&mut change), changed);
+        narrowed.make(change);
         // Nothing below has more left to lose: no list of the cells.
         let e = narrow.clone();
         let again = narrowed.plan_egress(2, e.clone(), e, Actor::Cell(1), &mut |bytes| {
             asked[2] += bytes;
             true
         });
-        narrowed.make(again.unwrap());
+        let mut again = again.unwrap();
+        assert_eq!(narrowed.repoliced(&mut again), [], "no network to reach");
+        narrowed.make(again);
         let change = t.plan_reparent(2, 3, Actor::Cell(1), &none, 0, &mut || 999, &mut |_| {
             asked[1] += 1;
             true
         });
-        t.make(change.unwrap());
+        let mut change = change.unwrap();
+        assert_eq!(t.repoliced(&mut change), changed, "moved");
+        t.make(change);
         for t in [narrowed, t] {
             for &id in ids.iter().chain(&[2, 4]) {
                 assert_eq!(t.get(id).unwrap().egress(), &narrow);

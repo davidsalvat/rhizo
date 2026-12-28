@@ -519,7 +519,8 @@ pub struct Net {
     /// Waiters taken off the wait queues of sockets that changed, for the
     /// caller to wake ([`drain_woken`](Self::drain_woken)).
     woken: Vec<u32>,
-    /// The egress policies of the networks that have one but `None`.
+    /// The egress policies of the networks that have one but `None`, by
+    /// network.
     policies: Vec<(u32, Egress)>,
     /// The network budgets on the card (module `budget`).
     budgets: Budgets,
@@ -728,17 +729,43 @@ impl Net {
     /// reset (each reports `ECONNRESET` at its next call), and datagrams
     /// waiting from sources it does not allow are dropped.
     pub fn set_egress(&mut self, net: u32, egress: Egress) {
-        self.policies.retain(|(n, _)| *n != net);
-        if egress != Egress::None {
-            self.policies.push((net, egress));
+        let mut egress = Some(egress);
+        self.set_egresses(&[net], |_| egress.take());
+    }
+
+    /// [`set_egress`](Self::set_egress) of each of `nets`, in ascending
+    /// order, to what `egress` gives; those it gives none keep theirs. One
+    /// pass over the policies and the sockets, however many `nets` are
+    /// (design D3 of `share-narrowed-policies`).
+    pub fn set_egresses(&mut self, nets: &[u32], mut egress: impl FnMut(u32) -> Option<Egress>) {
+        debug_assert!(nets.is_sorted());
+        let mut closed = false;
+        for &net in nets {
+            let Some(egress) = egress(net) else { continue };
+            closed |= egress == Egress::None;
+            match self.policy_at(net) {
+                Ok(at) => self.policies[at].1 = egress,
+                Err(at) if egress != Egress::None => self.policies.insert(at, (net, egress)),
+                Err(_) => {}
+            }
         }
-        self.enforce(Some(net));
+        if closed {
+            self.policies.retain(|(_, egress)| *egress != Egress::None);
+        }
+        self.enforce(Some(nets));
+    }
+
+    /// Where the policy of network `net` is, or would go.
+    fn policy_at(&self, net: u32) -> core::result::Result<usize, usize> {
+        self.policies.binary_search_by_key(&net, |(n, _)| *n)
     }
 
     /// Network `net` is gone (its cell ended, or its snapshot was dropped):
     /// its policy goes.
     pub fn drop_network(&mut self, net: u32) {
-        self.policies.retain(|(n, _)| *n != net);
+        if let Ok(at) = self.policy_at(net) {
+            self.policies.remove(at);
+        }
         self.builders.retain(|&n| n != net);
         self.wire_orphan(net);
     }
@@ -748,18 +775,26 @@ impl Net {
     pub fn rename_network(&mut self, old: u32, new: u32) {
         let builder = self.builders.contains(&old);
         self.builders.retain(|&n| n != old);
-        if let Some((n, _)) = self.policies.iter_mut().find(|(n, _)| *n == old) {
-            *n = new;
+        if let Ok(at) = self.policy_at(old) {
+            let (_, egress) = self.policies.remove(at);
+            let at = self.policy_at(new).unwrap_or_else(|at| at);
+            self.policies.insert(at, (new, egress)); // in the room just left
         }
         if builder {
             // What only a builder reaches is no longer its to keep.
-            self.enforce(Some(new));
+            self.enforce(Some(&[new]));
         }
     }
 
     /// How many networks have a policy other than `None`.
     pub fn policies(&self) -> usize {
         self.policies.len()
+    }
+
+    /// The networks that have a policy other than `None`, in ascending
+    /// order, each with it.
+    pub fn policed(&self) -> impl Iterator<Item = &(u32, Egress)> {
+        self.policies.iter()
     }
 
     /// Whether a network has a policy other than `None`.
@@ -817,9 +852,10 @@ impl Net {
         if net == 0 {
             return true;
         }
-        let Some((_, egress)) = self.policies.iter().find(|(n, _)| *n == net) else {
+        let Ok(at) = self.policy_at(net) else {
             return false;
         };
+        let egress = &self.policies[at].1;
         match self.floored(net, proto, ip, port) {
             true => egress.opens(proto, ip, port),
             false => egress.allows(proto, ip, port),
@@ -842,17 +878,18 @@ impl Net {
             && !(self.builders.contains(&net) && holds(&self.index))
     }
 
-    /// Resets the connections through the card of network `net` (every
-    /// network, as the floor changed: `None`) that their policy no longer
+    /// Resets the connections through the card of the networks `nets`, in
+    /// ascending order (every network, as the floor changed: `None`), that
+    /// their policy no longer
     /// allows, those the cells closed too, and drops the datagrams waiting
     /// from sources it does not allow.
-    fn enforce(&mut self, net: Option<u32>) {
-        self.deny_closing(net);
+    fn enforce(&mut self, nets: Option<&[u32]>) {
+        self.deny_closing(nets);
         for h in 0..self.sockets.len() as Handle {
             let Some(s) = self.sockets[h as usize].as_ref() else {
                 continue;
             };
-            if net.is_some_and(|n| n != s.net) {
+            if nets.is_some_and(|nets| nets.binary_search(&s.net).is_err()) {
                 continue;
             }
             self.reset_denied(h);

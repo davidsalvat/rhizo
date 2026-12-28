@@ -250,10 +250,12 @@ fn benchmarks(console: &mut impl Console) {
     let egress = egress_check();
     let opened = egress_opened();
     let budget = budget_check();
+    let [few, many] = [500, 4000].map(narrow_networks);
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget}"
+         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget} \
+         narrow_500_ns={few} narrow_4000_ns={many}"
     );
     // What a poll of the card pays for accelerator sessions open and idle.
     if let Some(look) = super::accel::look_ns() {
