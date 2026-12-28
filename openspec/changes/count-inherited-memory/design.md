@@ -352,17 +352,27 @@ A fork shares its source's file blocks. A source that deletes a file is
 credited for blocks the copy still holds, the same double promise (found
 by reading; task 3.1 tests it).
 
-- The bytes counted for the source are counted for the child, and go into
-  a second pot of the family, in whole frames. It is apart from the pages'
-  because it is not exact: a block from a template looks like one from a
-  cell. An error there can refuse a file write, never a write to memory.
-- The file system says, with the change of what it holds, how many bytes of
-  that another holder keeps (`Arc::strong_count` of the block) and how many
-  a write copied. Those go through the pot. When it is empty nothing more
-  is set aside.
+- The blocks counted for the source are counted for the child, and go into
+  a second pot, in whole frames, made at the first fork that shares some. It
+  is an object of its own: a cell that leaves the family of its pages (a move
+  into another domain copies them) still shares its file blocks.
+- It is not exact: a block from a template looks like one from a cell. So it
+  never goes below zero. An error there can refuse a file write, never a
+  write to memory. What is left in it goes with its last member.
+- The file system says how many blocks a change gave up that another holder
+  keeps (`Arc::strong_count` of the block; `Fs::kept`, which cells without a
+  limit use already), and whether a write copies one. What was given up is
+  credited as far as the pot has it, which loses as much. The frame of a copy
+  comes out of the pot, and with an empty pot the copy counts as a new block.
+- A cell that ends, is suspended (its snapshot has file data of its own) or
+  becomes a root's template leaves: the pot loses the blocks others hold. That
+  is one look for a copy that never changed its files, else one at each block
+  of the files it changed.
 - Bytes no copy can hold (thread records, queued signals, channel rooms,
   lockfiles) and blocks nobody shares are credited as today, at once. A
   cell that never forks sees no difference.
+- A limited cell that never forked, made from a template, copies its blocks
+  uncounted as before (known gaps of `bound-file-copies`).
 
 What stays open is in the proposal: blocks inherited from a template and
 from a cell look alike.

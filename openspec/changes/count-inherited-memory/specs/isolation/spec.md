@@ -48,6 +48,14 @@ NOT add to what is set aside.
 - **WHEN** the host removes and sets again the memory limit of a forked root ten times, and the root and its fork end
 - **THEN** the memory cells can take is what it was before the root started
 
+#### Scenario: A file a copy still holds
+- **WHEN** a cell with a memory limit is forked and empties the files its copy still holds, next to a cell without a limit that took memory until refused
+- **THEN** no memory is set aside that is not free, and a reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: Files written after a fork
+- **WHEN** a cell with a memory limit and its copy each write the whole file they share again, next to a cell without a limit that took memory until refused
+- **THEN** no write is refused, and a reserved root of 32 MiB still takes all of its 32 MiB
+
 #### Scenario: A cell that never forks
 - **WHEN** a cell with a memory limit writes and deletes files, and makes and closes pipes, many times its limit in all, next to a cell without a limit that took memory until refused
 - **THEN** none of its calls is refused for memory

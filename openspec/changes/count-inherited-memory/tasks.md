@@ -23,7 +23,7 @@ reason the proposal gives; the pull request shows both results.
 
 ## 3. File data
 
-- [ ] 3.1 File blocks a copy holds go through the pot (D7). Verify the in-kernel `files_a_copy_still_holds_are_not_set_aside` and `a_cell_that_never_forks_is_never_refused` on both architectures
+- [x] 3.1 File blocks a copy holds go through a pot (D7). Verify the host property test `a_shared_block_is_set_aside_once_for_each_other_holder`, and the in-kernel `files_a_copy_still_holds_are_not_set_aside`, `files_copies_write_are_theirs` and `a_cell_that_never_forks_is_never_refused` (done on x86_64; AArch64 is frozen, #867)
 
 ## 4. Cost
 

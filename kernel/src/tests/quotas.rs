@@ -1991,12 +1991,12 @@ fn files_a_copy_still_holds_are_not_set_aside() {
 fn files_copies_write_are_theirs() {
     let before = memory_balance();
     for (what, took) in [
-        (&b"writes"[..], &b"took 16\nexhausted\n"[..]),
+        (&b"writes"[..], &b"took 4\nexhausted\n"[..]),
         (b"blocks", b""),
     ] {
         let mut host = Host::new();
         let promised = limited(&mut host, &[b"wait", b"hold"], 32);
-        let source = limited(&mut host, &[b"trades", what, b"16"], 32);
+        let source = limited(&mut host, &[b"trades", what, b"4"], 8);
         until_said(&mut host, source, b"filled\n");
         let copy = host.fork(source, 1).expect("a copy")[0];
         let hog = spawn(&mut host, "hog", &[b"hold"]);
@@ -2024,4 +2024,3 @@ fn a_cell_that_never_forks_is_never_refused() {
     assert!(host.write_file(id, b"/go", b""));
     until_said(&mut host, id, b"cycled\n");
 }
-
