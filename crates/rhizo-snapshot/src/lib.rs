@@ -2004,12 +2004,16 @@ impl Snapshot {
     /// mapping's (design D3 of `incremental-suspend`). A frame another
     /// holder shares when it is mapped (as one uncounted past the quota)
     /// is shared once more, copy-on-write if the page is writable, so no
-    /// write of the restored cell reaches the other holder. Any other page
+    /// write of the restored cell reaches the other holder. If a family of
+    /// forks counts it, it goes to the cell with the snapshot's reference
+    /// instead, copy-on-write as well. Any other page
     /// goes into a fresh frame holding its contents (as does a shared one
     /// whose count is full). A 2 MiB page comes back as 512 pages of 4 KiB
     /// when no 2 MiB run of frames is free (as when it was first mapped),
     /// all of them or none: a part left mapped would keep the rest out for
-    /// good. A page is restored once.
+    /// good. A page is restored once: one whose frame was given back or
+    /// [given up](Self::give_up) is refused as mapped already, for the frame
+    /// is not the snapshot's any more.
     pub fn restore_page<F: EntryFormat>(
         &mut self,
         index: usize,
@@ -2029,6 +2033,9 @@ impl Snapshot {
             true => page.flags | PageFlags::KEPT,
             false => page.flags,
         };
+        if self.gives && self.bytes[self.records + index * RECORD + REFERS] == GIVEN {
+            return Err(MapError::AlreadyMapped(page.virt));
+        }
         // One a family counts goes from the snapshot to the cell with its
         // reference, shared or not: counted once at any time.
         if let Data::Frame(phys) = page.data
@@ -2103,8 +2110,8 @@ impl Snapshot {
     }
 
     /// Lets go of page `index`, which is not to be restored: its frame is
-    /// free again if nobody else holds it, and refused to
-    /// [`restore_page`](Self::restore_page).
+    /// free again if nobody else holds it, and
+    /// [`restore_page`](Self::restore_page) refuses it.
     pub fn give_up(&mut self, index: usize) {
         let page = self.page(index);
         let size = page.size;

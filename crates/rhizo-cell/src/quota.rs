@@ -506,13 +506,20 @@ impl Meter {
         self.room.set(limit.saturating_sub(self.there.get()));
     }
 
-    /// The frames of the limit set aside now.
+    /// The frames set aside for the cell's limit now: what it leaves, and at
+    /// least those that pages not restored yet take anew, also past it.
     #[inline(always)]
-    fn held(&self) -> u64 {
+    pub fn held(&self) -> u64 {
         match self.limit() < Quota::NONE.frames() {
-            true => self.room.get().saturating_sub(self.used()),
+            true => (self.room.get().saturating_sub(self.used())).max(self.anew()),
             false => 0,
         }
+    }
+
+    /// Frames [expected](Self::expect) that nobody holds yet.
+    #[inline(always)]
+    fn anew(&self) -> u64 {
+        self.ahead.get().saturating_sub(self.there.get())
     }
 
     /// Frames counted, those of the pages not restored yet included.
@@ -587,15 +594,17 @@ impl Meter {
     /// as it is, or grows once none is expected. `there` of them the snapshot
     /// holds, for the cell to adopt.
     pub fn restoring<R>(&self, there: u64, restore: impl FnOnce() -> R) -> R {
-        let was = self.used();
+        let (was, ahead) = (self.used(), self.ahead.get());
         self.restoring.set(true);
         self.coming.set(there);
         let r = restore();
         self.coming.set(0);
         self.restoring.set(false);
         let taken = self.used().saturating_sub(was);
-        self.ahead.set(self.ahead.get().saturating_sub(taken));
-        self.put_limit(self.limit());
+        let left = ahead.saturating_sub(taken);
+        if left != self.ahead.get() {
+            self.expect(left, self.there.get());
+        }
         r
     }
 
@@ -603,15 +612,26 @@ impl Meter {
     /// from now on, or no longer (`back`). What was
     /// [expected](Self::expect) of them stays out of what is set aside.
     fn take_over(&self, count: u64, back: bool) {
-        let (was, coming) = (self.held(), self.coming.get());
-        let (used, there) = match back {
-            false => (self.used() + count, self.there.get().saturating_sub(coming)),
-            true => (self.used() - count, self.there.get() + coming),
+        let coming = self.coming.get();
+        // All three move alike for a page the snapshot held: what is set
+        // aside stays, and this runs for each page of a resume.
+        let was = (count != coming).then(|| self.held());
+        let (used, there, ahead) = (self.used(), self.there.get(), self.ahead.get());
+        let (used, there, ahead) = match back {
+            false => (
+                used + count,
+                there.saturating_sub(coming),
+                ahead.saturating_sub(count),
+            ),
+            true => (used - count, there + coming, ahead + count),
         };
         self.used.set(used);
         self.there.set(there);
+        self.ahead.set(ahead);
         self.put_limit(self.limit());
-        RESERVE.shift(was, self.held());
+        if let Some(was) = was {
+            RESERVE.shift(was, self.held());
+        }
     }
 
     /// Bytes of kernel memory counted besides frames.
@@ -867,9 +887,12 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
             self.frames.over_limit();
             return None;
         }
-        if used <= meter.room.get() {
+        let count = used - meter.used();
+        if used <= meter.room.get() || count <= meter.anew() {
             let phys = self.frames.alloc_set_aside(size, &RESERVE.0)?;
             meter.used.set(used);
+            meter.ahead.set(meter.ahead.get().saturating_sub(count));
+            meter.put_limit(meter.limit());
             return Some(phys);
         }
         let phys = match size {

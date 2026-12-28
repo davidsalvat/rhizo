@@ -1270,6 +1270,9 @@ fn what_is_set_aside_is_what_a_family_leaves() {
     let (_, twice) = host.pot(grand).expect("a family");
     let counts = host.charged_frames(grand).expect("live");
     assert_eq!(twice as u64 + 1, counts);
+    host.reparent(copy, HOST, Actor::Host).expect("promoted");
+    assert_eq!(host.pot(grand).expect("a family").1, 0, "nothing shared");
+    aside_is_what_is_left(&mut host, None, "the copy promoted");
     assert!(host.kill(copy));
     aside_is_what_is_left(&mut host, None, "the copy ended");
     assert!(host.kill(kid));
