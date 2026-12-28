@@ -743,6 +743,7 @@ impl Tables {
     /// `bind` of a Unix socket: creates a file of type socket at `path`
     /// holding `name` (`Exists` if the path exists).
     pub fn bind_name(&mut self, dirfd: Option<Fd>, path: &[u8], name: u64) -> Result<()> {
+        let path = &*self.plain(dirfd, path, false)?;
         if let view::Route::View { .. } = self.route(dirfd, path)? {
             return Err(Error::Perm); // a volume holds files and directories only
         }
@@ -769,6 +770,7 @@ impl Tables {
     /// The name number of the Unix socket file at `path` (`Refused` if
     /// the file is not a socket).
     pub fn socket_name(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<u64> {
+        let path = &*self.plain(dirfd, path, true)?;
         if let view::Route::View { .. } = self.route(dirfd, path)? {
             return Err(Error::Refused);
         }

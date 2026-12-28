@@ -356,6 +356,7 @@ impl Tables {
 
     /// What `path` names from `dir`, if a program can start from there.
     pub(super) fn program(&self, dir: Option<Fd>, path: &[u8]) -> Result<Ino> {
+        let path = &*self.plain(dir, path, true)?;
         match self.route(dir, path)? {
             Route::View { .. } => Err(Error::NoDevice),
             _ => self.lookup(dir, path),
@@ -366,7 +367,7 @@ impl Tables {
         match &self.inode(ino).node {
             Node::File(_) => Ok(HeldFile(self.record(ino).clone(), ino)),
             Node::Dir { .. } => Err(Error::IsDir),
-            Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
+            Node::Stored(_) | Node::Socket(_) | Node::Link(_) | Node::Kept(_) | Node::Device(_) => {
                 Err(Error::NoDevice)
             }
         }
@@ -435,6 +436,7 @@ impl Tables {
     /// `NoMemory`, with nothing changed, without room for the directory and
     /// the file it would copy.
     pub fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
+        let path = &*self.plain(None, path, true)?;
         let mut changed = [ROOT; 2];
         for part in path.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
             let dir = changed[0];
@@ -464,6 +466,10 @@ impl Tables {
     /// back, but memory only for those nothing else holds. Through a view it
     /// may add less.
     pub fn write_file_cost(&self, path: &[u8], len: usize) -> (u64, u64) {
+        // One that cannot be followed is refused, and adds nothing.
+        let Ok(path) = self.plain(None, path, true) else {
+            return (0, 0);
+        };
         let mut parts = path.split(|&b| b == b'/').filter(|p| !p.is_empty());
         let (mut dir, mut names, mut old) = (ROOT, 0, None);
         while let Some(part) = parts.next() {
