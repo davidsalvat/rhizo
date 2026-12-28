@@ -2692,6 +2692,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 arch::Arch::Aarch64 => 62,
             };
             foreign[12..14].copy_from_slice(&other.to_le_bytes());
+            // The header alone changed: damaged, whatever it says.
+            let header = foreign.clone();
+            let end = foreign.len() - 4;
+            let sum = crc32c(&foreign[..end]);
+            foreign[end..].copy_from_slice(&sum.to_le_bytes());
+            let before = ok(&["ps"])?.lines().count();
             for (name, contents, reason) in [
                 ("damaged", damaged, "checksum mismatch"),
                 (
@@ -2699,6 +2705,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     bytes[..bytes.len() / 2].to_vec(),
                     "checksum mismatch",
                 ),
+                ("damaged header", header, "checksum mismatch"),
                 ("foreign", foreign, "taken on "),
             ] {
                 let file = files.join(format!("{name}.rhz"));
@@ -2710,6 +2717,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     reason,
                 )?;
             }
+            must(
+                ok(&["ps"])?.lines().count() == before,
+                "a refused file loads no cell",
+                "as many cells in `rhizo ps` as before",
+            )?;
             ok(&["kill", &loaded])?;
         } else {
             report::text("[xtask] control: CPython not built, the agent part did not run");
@@ -2895,3 +2907,13 @@ fn answers_right(turn: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// The CRC-32C a snapshot file ends in, of all before it.
+fn crc32c(bytes: &[u8]) -> u32 {
+    let table: [u32; 256] = std::array::from_fn(|i| {
+        (0..8).fold(i as u32, |c, _| {
+            (c >> 1) ^ (0x82f6_3b78 & (c & 1).wrapping_neg())
+        })
+    });
+    !(bytes.iter()).fold(!0, |c, &b| (c >> 8) ^ table[usize::from(c as u8 ^ b)])
+}

@@ -200,7 +200,10 @@ and a subtree's load, which maps every page. What passes 5 ms is
 cut in a pull request of its own.
 
 **Nothing is read before the checksum.** No byte of the file is looked at,
-its header included, before the checksum of all of it was right.
+its header included, before the checksum of all of it was right. This
+changes the scenario "Refused files": a file whose header alone was changed
+is refused as damaged, not as one of another architecture. The host's tools,
+which decode a file whole, still look at the header first.
 
 **Who holds the memory.** The transfer alone, between any two steps. No
 table of cells, templates or modules names the load, so no cell and no other
