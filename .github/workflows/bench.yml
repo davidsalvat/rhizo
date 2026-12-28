@@ -3,7 +3,8 @@ name: bench
 # Probe only, never merged. The longest times a cell that computes is away
 # from its CPU beside a save of 128 MiB, and what the kernel did in them, on
 # the saves in steps (task 3.1e of speed-up-snapshot-transfers) and with the
-# clock read after a turn of the transfer instead of before it.
+# clock read after a turn of the transfer (`fixed`), and one notification to
+# the card per batch of frames as well (`batch`).
 on:
   workflow_dispatch:
 
@@ -31,10 +32,10 @@ jobs:
       - run: grep -m1 "model name" /proc/cpuinfo; nproc
       - name: The builds in turn
         run: |
-          order=(asis fixed)
+          order=(fixed batch)
           for round in 1 2 3 4; do
             for b in "${order[@]}"; do
-              git checkout -q -- kernel xtask
+              git checkout -q -- kernel xtask crates
               python3 probe/away.py $b
               cargo xtask --arch x86_64 compare --vmm firecracker --mib 128 --runs 1 --output out.json > log 2>&1 || { echo "$b failed: $?"; tail -5 log; }
               grep -aE 'PROBE|^FAILED|^error' log | cut -c1-260 | sed "s/^/$b-$round /" || true
