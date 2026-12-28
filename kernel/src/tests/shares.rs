@@ -1766,6 +1766,12 @@ fn loud_cells_leave_room_for_a_move() {
         })
         .collect();
     host.run(|h| loud.iter().all(|&id| h.asleep(id)));
+    // What a cell prints counts twice until the kernel has said it took the
+    // memory: the others may have ended refused meanwhile, with room left.
+    // Now none prints, and what more is captured gets that.
+    let piece = alloc::vec![b'x'; 64 << 10];
+    let more = || Some(crate::cell::captured(&piece)).filter(|c| !c.is_empty());
+    let printed: Vec<Vec<u8>> = core::iter::from_fn(more).collect();
     let rest = Full::new(true);
     assert!(!memory::spare(MIB, 2), "less than a growth is left of it");
     // What the last refused growths left of the loud cells' half.
@@ -1778,6 +1784,7 @@ fn loud_cells_leave_room_for_a_move() {
         host.reparent(moved, to, Actor::Cell(owner))
             .expect("with memory of its limit left");
     }
+    drop(printed);
     rest.free();
     full.free();
     assert!(loud.into_iter().all(|id| host.kill(id)));
