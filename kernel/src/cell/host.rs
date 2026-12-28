@@ -162,6 +162,8 @@ pub struct Host {
     /// Cells that ended, their end not yet applied to the tree, and the CPU
     /// time each used.
     pub(super) ends: Vec<End>,
+    /// The walks open over subtrees (module `walks`).
+    pub(super) walks: Walks,
     /// Ends are being applied (not again from inside).
     pub(super) settling: bool,
     /// What this host's reserved roots hold of the kernel's sockets and
@@ -252,6 +254,7 @@ impl Host {
             grants: GrantsCell::new(),
             suspended: Vec::new(),
             ends: Vec::new(),
+            walks: Walks::new(),
             settling: false,
             reserved: rhizo_cap::Limits::ZERO,
             admitted: 0,
@@ -968,7 +971,7 @@ impl Drop for Host {
         *self.tree.get_mut() = rhizo_cap::Tree::new();
         self.refresh_reserved();
         self.held_aside.clear();
-        for end in self.ends.drain(..) {
+        for end in self.ends.drain(..).chain(self.walks.drain()) {
             shut_channels(&[end.id]);
             memory::RESERVE.release(end.aside);
         }
