@@ -190,8 +190,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `control.loud_port_wait_us/rhizo/<vmm>` | timing | The longest a cell that computes for a second waits for the CPU beside a connection its cell sends on without pause |
 | `control.busy_host_wait_us/rhizo/<vmm>`, `control.busy_scope_wait_us/rhizo/<vmm>` | timing, not gated | The longest a cell that computes for a second waits for the CPU while 64 `list` requests are always on their way: from the host itself, and from a client of `rhizo scope` whose subtree the cell is outside of, through `rhizo up` in a VM of its own (median of 5 each; change `requests-leave-the-cpu`) |
 | `breakdown.control.idle_roundtrip_us/rhizo/<vmm>` | timing, not gated | A `list` after 300 ms of quiet, when the kernel looks at its channel every 2 ms instead of every 50 µs (median of 10). `--workload control` measures every `control.` figure alone |
-| `chat.turn_us/rhizo/<vmm>` | timing | The Rhizo side of one interactive turn (change `add-interactive-chat`): on the same boot, when CPython is built, the chat agent (`cells/python/agent_chat.py`) against the host's fake model with no delay; each turn timed by the host from writing the `input` request (one line) to the VMM's standard input until it reads the agent's end-of-turn line back, less the time the agent waited for the model (its requests sent until their answers were read). What is left: the request on the control channel, waking the agent's read, CPython's work (JSON, one `run_python` snippet, printing), the answer's output and the channel back. Median of 20 turns; `rhizo chat` prints the same split after every turn. On Cloud Hypervisor some boots on `amd-epyc-7763-64-core-processor` have most turns 1 to 1.5 ms slower (7 of 34 runs of main), the extra time in `breakdown.chat.channel_us`: probably the wait of `control.roundtrip_us`, not shown (issue #259) |
-| `breakdown.chat.channel_us`, `agent_us` | timing, not gated | Each `chat.turn_us` turn split in two, medians of the same 20 turns: the host's time less the time the agent reports for the turn (the control channel both ways and waking the agent), and the agent's time less its wait for the model (its own work). On Cloud Hypervisor some boots have every turn about 1 ms slower (design D5 of `steady-workload-timings`): the part that holds it says where |
+| `chat.turn_us/rhizo/<vmm>` | timing | The Rhizo side of one interactive turn (change `add-interactive-chat`): on the same boot, when CPython is built, the chat agent (`cells/python/agent_chat.py`) against the host's fake model with no delay; each turn timed by the host from writing the `input` request (one line) to the VMM's standard input until it reads the agent's end-of-turn line back, less the time the agent waited for the model (its requests sent until their answers were read). What is left: the request on the control channel, waking the agent's read, CPython's work (JSON, one `run_python` snippet, printing), the answer's output and the channel back. 20 turns a boot; `rhizo chat` prints the same split after every turn. Median of all turns of three boots, one of them in the VM of the other figures; the gate compares the lowest boot's median ("Figures with two levels") |
+| `breakdown.chat.channel_us`, `agent_us` | timing, not gated | Each `chat.turn_us` turn split in two, medians of the first boot's 20 turns: the host's time less the time the agent reports for the turn (the control channel both ways and waking the agent), and the agent's time less its wait for the model (its own work). On Cloud Hypervisor some boots have every second turn 1.4 ms slower, all of it in `channel_us` ("Figures with two levels") |
 | `chat.static_turn_us/rhizo/<vmm>` | timing | `chat.turn_us` for the static chat agent (`cells/c/chat.c`, the default of `rhizo chat`; task 5.1 of `add-cell-modules`) with the module policy and limits `rhizo chat` gives it, on the same boot after module `python` was loaded as `rhizo chat` loads it (the kernel's CPython serving `repl:python`, frozen at `warm`): the same turns, byte for byte the same requests; its first turn's snippet adds module `python`, the others reuse it |
 | `snapshot.save_us/rhizo/<vmm>` | timing | Snapshot files (change `snapshots-on-disk`), QEMU VMMs only, when CPython is built, not gated: the chat agent frozen into a template after one turn, saved (`save` request: the kernel sends the file over TCP through the network card to a listener of the host), timed by the host from the request to its reply, sent once the host has every byte; one run |
 | `snapshot.file_bytes/rhizo/<vmm>` | size | The size of that file in bytes: the template's pages (the interpreter image's included), files and sockets, and the checksum |
@@ -641,6 +641,24 @@ runs, as the default stores a median; the threshold is the default's.
 faster since the suspends come before the exports (design D5 of
 `report-what-stays-free`). Everything else on that class gates against
 the default.
+
+### Figures with two levels (change `gate-lowest-boot`)
+
+A boot can sit on one of two levels for a reason outside the kernel. The
+median of a run's boots then falls on either level, or between them. The
+gate compares the lowest boot instead, on every VMM alike, and the baseline
+holds that value too. A loss in the kernel is in every boot, so the lowest
+one shows it. A metric is on this list (`LOWEST_OF_BOOTS` in
+`xtask/src/bench.rs`) only when its cause has been shown, never for noise:
+
+| Metric | Boots | Why it has two levels |
+|---|---|---|
+| `cell.switch_untagged_ns` | 5 | Cloud Hypervisor gives its vCPU a core of its own, so the vCPU waits while anything else of the host runs on the sibling CPU. 17 % of the boots on `amd-epyc-7763` and `9V74` read 900 ns or more, the others about 260 to 350 (issue #259) |
+| `chat.turn_us` | 3 | The same, the other way round: when the client's thread sits on the sibling CPU, it waits until the vCPU stops: 1.67 ms, every second turn, in 16 % of the boots on `amd-epyc-7763` (issue #259). A user's client on such a host meets the same |
+
+`--check` prints what every boot read and how many are over the limit. When
+most of them are, in two finished runs in a row of a class, the
+timing-gate issue gets a comment, though the gate passed.
 
 ## Where the gates run (change `faster-ci`)
 

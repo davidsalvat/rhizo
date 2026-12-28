@@ -33,6 +33,7 @@ jobs:
     outputs:
       failed: ${{ steps.failed.outputs.metrics }}
       runner: ${{ steps.failed.outputs.runner }}
+      slow: ${{ steps.slow.outputs.metrics }}
     env:
       # Downloads and packs the pinned Node.js build (xtask/src/tools.rs)
       # and runs its tests and benchmarks (change `add-node-workload`).
@@ -82,6 +83,13 @@ jobs:
           machine=$(jq -r '.runner // empty | "class `\(.class)` (\(.model_name); family \(.cpu_family) model \(.model) stepping \(.stepping) microcode \(.microcode); \(.cores) CPUs; KVM: \(.kvm); guest PMU: \(if .guest_pmu == null then "unknown" else .guest_pmu end); TSC: \(if .tsc_mhz then "\(.tsc_mhz) MHz" else "unknown" end); memory latency: \(if .mem_latency_ns then "\(.mem_latency_ns) ns" else "unknown" end))"' bench-results.json 2>/dev/null || true)
           echo "runner=${machine:-not recorded}${compared:+; $compared}" >> "$GITHUB_OUTPUT"
 
+      - name: Name the metrics most boots of which were slow
+        # Those gated on their lowest boot (change `gate-lowest-boot`).
+        id: slow
+        if: always()
+        run: |
+          echo "metrics=$(grep -oE 'most boots over the limit: [^ ]+' bench.log 2>/dev/null | sort -u | tr '\n' ';' || true)" >> "$GITHUB_OUTPUT"
+
       - name: Save the CPython build
         # Also when a later check failed: the build itself is done once its
         # recipe stamp exists.
@@ -119,7 +127,7 @@ jobs:
     # A job of its own: the benchmarks leave no time for it in theirs.
     name: Name the merges each red timing began between
     needs: bench
-    if: failure() && github.ref == 'refs/heads/main' && contains(needs.bench.outputs.failed, 'regression:')
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (contains(needs.bench.outputs.failed, 'regression:') || needs.bench.outputs.slow != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -135,17 +143,19 @@ jobs:
         id: range
         env:
           GH_TOKEN: ${{ github.token }}
-          METRICS: ${{ needs.bench.outputs.failed }}
+          METRICS: ${{ needs.bench.outputs.failed }};${{ needs.bench.outputs.slow }}
         run: |
           python3 .github/scripts/red-range.py "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" target/debug/xtask "$METRICS" > range.md
-          { echo "range<<END-OF-RANGE"; head -c 50000 range.md; echo; echo "END-OF-RANGE"; } >> "$GITHUB_OUTPUT"
+          if [ -s range.md ]; then
+            { echo "range<<END-OF-RANGE"; head -c 50000 range.md; echo; echo "END-OF-RANGE"; } >> "$GITHUB_OUTPUT"
+          fi
 
   report:
     # The only job with write access, and only to issues: it runs no code
     # from the repository, only `gh api` on the failed run's metadata.
     name: Open or update the timing-gate issue
     needs: [bench, range]
-    if: failure() && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.bench.result == 'failure' || needs.range.outputs.range != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -160,6 +170,7 @@ jobs:
           METRICS: ${{ needs.bench.outputs.failed }}
           RUNNER: ${{ needs.bench.outputs.runner }}
           RANGE: ${{ needs.range.outputs.range }}
+          RESULT: ${{ needs.bench.result }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EVENT: ${{ github.event_name }}
         run: |
@@ -176,6 +187,10 @@ jobs:
           # shellcheck disable=SC2016 # backticks in printf formats are Markdown
           body=$(printf 'The timing gate failed on `%s` (%s, %s).\n\nRunner: %s\n\nMetrics:\n%s\n\n%s\n%s\n\nReproduce: `cargo xtask --arch x86_64 bench --env ci --check`. A real regression is fixed or justified with a baseline update (rule 8); runner noise is noted here and the gate rerun.\n' \
             "${SHA:0:7}" "$EVENT" "$RUN" "${RUNNER:-not recorded}" "$(tr ';' '\n' <<< "$METRICS" | sed '/^$/d; s/^/- /')" "$since" "$commits")
+          if [ "$RESULT" != failure ]; then
+            # shellcheck disable=SC2016 # backticks in printf formats are Markdown
+            body=$(printf 'The timing gate passed on `%s` (%s, %s), on the lowest boot of these figures:\n\n%s\n' "${SHA:0:7}" "$EVENT" "$RUN" "$RANGE")
+          fi
           number=$(gh api "repos/$REPO/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number" | head -n 1)
           if [ -n "$number" ]; then
             gh api "repos/$REPO/issues/$number/comments" -f body="$body" --jq .html_url
