@@ -13,10 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {step: ktest, load: 0}
-          - {step: ktest-smp, load: 0}
-          - {step: ktest-icount, load: 0}
-          - {step: usage, load: 40}
+          - {step: usage, load: 40, run: ktest}
+          - {step: usage, load: 40, run: ktest-smp}
+          - {step: usage, load: 12, run: ktest}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,4 +38,5 @@ jobs:
         run: |
           cargo xtask --arch x86_64 test --only ktest --accel tcg | tail -2
           for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
-          for i in $(seq 30); do for s in ktest ktest-smp ktest-icount; do a=tcg; [ $s = ktest-icount ] && a=auto; timeout 300 cargo xtask --arch x86_64 test --only $s --accel $a > out.txt 2>&1 && echo "RUN $s ok" || { echo "RUN $s fail"; grep -a "  actual" out.txt; }; done; done
+          end=$(($(date +%s) + 1200))
+          while [ $(date +%s) -lt $end ]; do timeout 400 cargo xtask --arch x86_64 test --only ${{ matrix.run }} --accel tcg > out.txt 2>&1 && echo "RUN ok" || { echo "RUN fail"; grep -a -B12 -A14 "FAILED" out.txt | cut -c1-240 | sed 's/^/LOG /'; }; done
