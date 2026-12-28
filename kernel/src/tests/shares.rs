@@ -1544,6 +1544,8 @@ fn shares_without_memory_are_refused() {
     };
     part("refused");
     moves_with_nothing_left_are_refused();
+    part("uncopied");
+    a_move_the_scheduler_has_no_room_for_copies_nothing();
     part("asked");
     a_cell_moves_its_children_beside_a_full_machine();
     part("full");
@@ -1587,6 +1589,43 @@ fn moves_with_nothing_left_are_refused() {
     full.free();
     assert_eq!(refused, [Err(TreeError::NoMemory); 2]);
     assert_eq!(*host.tree(), before, "a refused move changes nothing");
+    host.kill_tree(asker, Actor::Host).expect("ended");
+    host.crowd(0);
+}
+
+/// A cell with nothing left of its limit, and no memory free but what is set
+/// aside for its child's copies, promotes that child: the scheduler has no
+/// room for the move, which is refused before the child copies anything.
+fn a_move_the_scheduler_has_no_room_for_copies_nothing() {
+    let copied = || crate::cell::COPIED.load(core::sync::atomic::Ordering::Relaxed);
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "idle", &[]);
+    parent(&mut host, asker, 3);
+    let source = spawn(&mut host, "scoped", &[b"write", b"2"]);
+    let spec = child(8, 1 << 50, 0, u32::MAX);
+    host.adopt(source, asker, spec, Actor::Host)
+        .expect("placed");
+    host.run(|h| h.output(source) == Some(b"ready\n") && h.asleep(source));
+    let moved = host.fork(source, 1).expect("fork")[0];
+    let own = host.tree().own(asker).expect("live").memory;
+    let given = Quota {
+        memory: 20 * MIB - own,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, given, 3), "nothing left of its own");
+    host.crowd(CROWD);
+    let (tree, was) = (host.tree().clone(), copied());
+    crate::cell::drop_images();
+    let full = Full::new(true);
+    let refused = host.reparent(moved, HOST, Actor::Cell(asker));
+    full.free();
+    assert_eq!(refused, Err(TreeError::NoMemory));
+    assert_eq!(copied(), was, "refused before any copy");
+    assert_eq!(*host.tree(), tree, "a refused move changes nothing");
+    assert_eq!(host.reparent(moved, HOST, Actor::Cell(asker)), Ok(()));
+    assert!(copied() > was, "its copies, with memory");
+    assert!(host.kill(moved));
     host.kill_tree(asker, Actor::Host).expect("ended");
     host.crowd(0);
 }

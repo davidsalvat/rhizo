@@ -320,6 +320,57 @@ pub(super) fn copies_beside_others(what: &str, copy: impl FnOnce(&mut Host, Quot
     assert_eq!(memory::RESERVE.frames(), before, "{what}: given back");
 }
 
+/// Once more than `aside` and a copy's room is set aside, takes every frame
+/// cells may take, again and again, until the step is 1. Returns how many.
+fn take_the_rest(aside: u64) -> u64 {
+    let (mut held, mut taken) = (0, 0);
+    while STEP.load(Ordering::SeqCst) == 0 && memory::RESERVE.frames() < aside + 256 {
+        core::hint::spin_loop();
+    }
+    while STEP.load(Ordering::SeqCst) == 0 {
+        if let Some(frame) = memory::alloc_for_cell(1) {
+            chain(&mut held, frame);
+            taken += 1;
+        }
+    }
+    give_back(held);
+    taken
+}
+
+/// A family moves into another domain in the room of one copy, which stays
+/// set aside from each cell to the next (spec `cell-hierarchy`, "A family that
+/// shares only within itself"): the other CPUs take every frame that is free
+/// meanwhile, and all of it is copied.
+pub(super) fn a_move_keeps_its_room_while_others_take_the_rest() {
+    use rhizo_cap::{Actor, HOST};
+    for round in 0..5 {
+        let mut host = Host::new();
+        let (parent, top, template, copies) = super::super::sharing::template_family(&mut host);
+        let mut held = 0;
+        while memory::free_for_cells() > (4 << 20) / FRAME_SIZE {
+            chain(&mut held, memory::alloc_for_cell(1).expect("free"));
+        }
+        let (aside, free) = (memory::RESERVE.frames(), memory::free_for_cells());
+        STEP.store(0, Ordering::SeqCst);
+        for cpu in 1..crate::smp::count() {
+            crate::smp::post(cpu, take_the_rest, aside);
+        }
+        let moved = host.reparent(top, HOST, Actor::Cell(parent));
+        STEP.store(1, Ordering::SeqCst);
+        let taken: u64 = (1..crate::smp::count()).map(crate::smp::join).sum();
+        let now = memory::free_for_cells();
+        give_back(held);
+        assert_eq!(moved, Ok(()), "round {round}, {taken} frames taken");
+        assert!(super::super::sharing::apart(&mut host, &copies), "copied");
+        assert!(taken > 256, "round {round}: only {taken} frames taken");
+        assert!(now.abs_diff(free) < 32, "{free} free for cells, then {now}");
+        for id in [top, parent] {
+            host.kill_tree(id, Actor::Host).expect("ended");
+        }
+        host.drop_template(template);
+    }
+}
+
 /// The limit of a copy comes out of its parent's (spec `cell-hierarchy`,
 /// budgets), so it is set aside once at every moment, not only once the copy
 /// is made: for copies a cell asks for of itself and of a template, for a

@@ -1593,6 +1593,7 @@ fn full_copy_shares_only_kept_pages<F: EntryFormat>() {
     // The source shares its tables and pages with a fork.
     let source = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
     assert!(source.shares(&w.mem, &w.frames, &mut skip), "with the fork");
+    let needs = source.copy_needs(&w.mem, &w.frames, &mut skip);
     let source_leaves = w.leaves(&source);
     let live = w.frames.live();
 
@@ -1606,6 +1607,12 @@ fn full_copy_shares_only_kept_pages<F: EntryFormat>() {
         live + copy.lower_half_tables(&w.mem) + 3,
         "own tables and every page but the public one"
     );
+    // A 2 MiB page, one allocation here, is its frames and a table.
+    let large = pages.iter().filter(|p| p.2 == PageSize::Large).count();
+    let took = (w.frames.live() - live + large * ENTRIES as usize) as u64;
+    assert!(large > 0 && needs == (true, took), "{needs:?}, took {took}");
+    let alone = copy.copy_needs(&w.mem, &w.frames, &mut skip);
+    assert_eq!(alone, (false, took), "nothing shared");
     for ((virt, phys, size, flags), source) in pages.iter().zip(&source_leaves) {
         assert_eq!(
             (*virt, *size, *flags),
