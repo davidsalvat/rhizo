@@ -13,13 +13,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - id: cpu
         run: |
           m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
           case "$m" in *8573C*|*6973P*|*8370C*) echo go=1 >> "$GITHUB_OUTPUT";;
-            *7763*|*9V74*) [ ${{ matrix.n }} -gt 4 ] || { echo go=1; echo agent=1; } >> "$GITHUB_OUTPUT";; esac
+            *7763*|*9V74*|*9V45*|*6975P*) [ ${{ matrix.n }} -gt 5 ] || { echo go=1; echo agent=1; } >> "$GITHUB_OUTPUT";; esac
+          echo "::notice title=cpu::$m"
       - if: steps.cpu.outputs.go
         uses: actions/checkout@v4
       - if: steps.cpu.outputs.go
