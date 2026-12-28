@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        c: [35b0199, c516bf3, b1ea8a0, af413aa, b0733d5, 4aabdf8, b3f0e71, 4234bff, 50b6b4f, aee093a, b86bd61, b859459, d98294e]
+        c: [1b78f3d, e2c20a3, 8861c2e, 05cf58d, 5f49180, dcc4f89, a32df55, cc8fec0, 829a3bf, 0a00683, 9623b56, 6fbed33, 904583d, ad01fe2, 2280713]
         v: [s]
     steps:
       - uses: actions/checkout@v4

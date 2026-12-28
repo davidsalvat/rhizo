@@ -110,7 +110,7 @@ def boot(kind, kernel, vmm="qemu"):
     if vmm == "fc" and kind == "agent":
         json.dump({"boot-source": {"kernel_image_path": os.path.abspath(kernel), "boot_args": "console=serial exit=i8042 leave-free"},
                    "drives": [], "network-interfaces": [], "machine-config": {"vcpu_count": 1, "mem_size_mib": 256},
-                   "balloon": {"amount_mib": 0, "deflate_on_oom": False, "free_page_reporting": True}}, open("fc.json", "w"))
+                   } | ({} if bare else {"balloon": {"amount_mib": 0, "deflate_on_oom": False, "free_page_reporting": True}}), open("fc.json", "w"))
         cmd = ["./fc", "--no-api", "--config-file", "fc.json", "--level", "Error"]
     elif vmm == "fc":
         args = "console=serial exit=i8042 leave-free bench=server cells=10000 secs=3"
