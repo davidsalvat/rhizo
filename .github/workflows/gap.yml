@@ -12,25 +12,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        load: [0, 40]
-        v: [old, new]
+        load: [0, 12, 40, 100]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: |
-          cp probe/usage.patch "$RUNNER_TEMP/"; git checkout --quiet 8492276e58cdeb608d1ac31563a9a6732f09ff71
-          [ ${{ matrix.v }} = old ] || git apply "$RUNNER_TEMP/usage.patch"
-          python3 -I - <<'P'
-          p='kernel/src/tests.rs'; s=open(p).read()
-          i=s.index('    libc::ALL,'); st=s.rindex('= &[',0,i)+4; e=s.index('\n];',i)
-          open(p,'w').write(s[:st]+'\n    usage::ALL,'+s[e:])
-          P
+      - run: cp probe/best.patch "$RUNNER_TEMP/" && git checkout --quiet 7e522c9d03bedc6379bf75e636084d4e8eeec0f1 && git apply "$RUNNER_TEMP/best.patch"
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
       - run: |
-          cargo xtask --arch x86_64 test --only ktest-smp --accel tcg | tail -2
+          cargo xtask --arch x86_64 test --only ktest --accel tcg | tail -2 || true
           for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
-          for i in $(seq 60); do cargo xtask --arch x86_64 test --only ktest-smp --accel tcg > out.txt 2>&1 && echo "RUN ok" || { echo "RUN fail"; grep -a "  actual" out.txt; }; done
+          for s in ktest ktest-smp; do for a in tcg kvm; do cargo xtask --arch x86_64 test --only $s --accel $a > out.txt 2>&1 || true; echo "== $s $a"; grep -a "BEST" out.txt | sed 's/.*BEST/BEST/' | sort -t' ' -k2n | awk '{print; n++} END {print "N", n}' | sed -n '1,8p;$p'; grep -a "  actual" out.txt; done; done
