@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_hog_is_refused_and_others_run),
     ktest_case!(fresh_memory_never_holds_another_cells_data, 32),
     ktest_case!(names_cannot_fill_kernel_memory, 91),
+    ktest_case!(long_working_paths_are_refused),
     ktest_case!(output_cannot_fill_kernel_memory),
     ktest_case!(output_not_kept_is_counted),
     ktest_case!(growths_at_once_share_what_is_spare),
@@ -209,6 +210,26 @@ fn names_cannot_fill_kernel_memory() {
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
     run_expected("hello");
+}
+
+/// Spec `linux-abi`, "A path too long to give": cells whose working
+/// directory has one ask for it.
+fn long_working_paths_are_refused() {
+    let mut host = Host::new();
+    let ids = [(); 8].map(|()| spawn(&mut host, "namer", &[b"deep"]));
+    let own = rhizo_cell::quota::Quota {
+        memory: 2400 << 10,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(ids.iter().all(|&id| host.set_quota(id, own)));
+    host.run(|h| ids.iter().all(|&id| h.asleep(id)));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog).is_some_and(|o| !o.is_empty()));
+    assert!(ids.iter().all(|&id| host.wake(id)));
+    host.run(|h| ids.iter().all(|&id| h.finished(id).is_some()));
+    for id in ids {
+        assert_eq!(ended(&host, id), (Ending::Exit(0), "names full\n".into()));
+    }
 }
 
 /// Hostile (spec `isolation`, "Loud cells with no memory left"): beside a
