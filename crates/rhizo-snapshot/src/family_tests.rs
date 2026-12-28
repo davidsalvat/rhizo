@@ -15,6 +15,8 @@ const RW: PageFlags = PageFlags::USER
     .union(PageFlags::NO_EXECUTE);
 
 thread_local! {
+    /// How often a frame may be shared before its count is full.
+    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     static RAM: RefCell<CountingFrames> = RefCell::new(CountingFrames::new(0));
 }
 
@@ -46,7 +48,24 @@ impl Frames for Ram {
     fn split(&mut self, phys: u64) -> bool {
         RAM.with_borrow_mut(|r| r.split(phys))
     }
+    fn is_kept(&self, phys: u64) -> bool {
+        RAM.with_borrow(|r| r.is_kept(phys))
+    }
+    fn keep(&mut self, phys: u64, _: PageSize) {
+        RAM.with_borrow_mut(|r| r.kept.push(phys));
+    }
+    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
+        let most = MOST.get();
+        MOST.set(most.saturating_sub(1));
+        if most > 0 {
+            self.share(phys, size);
+        }
+        most > 0
+    }
 }
+
+/// [`RESERVE`] is of one test at a time.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn metered(meter: &Meter) -> Metered<'_, Ram> {
     Metered { frames: Ram, meter }
@@ -74,6 +93,10 @@ struct Live {
 /// A suspended cell's snapshot and the meter that keeps its limit.
 struct Waiting(Snapshot, Meter);
 
+/// A snapshot a save reads while its cell goes on, what its pages held, and
+/// below which page it still has its frames.
+struct Saved(Snapshot, Vec<u64>, usize);
+
 #[derive(Debug, Clone)]
 enum Op {
     Fork(u64),
@@ -86,6 +109,11 @@ enum Op {
     PageIn(usize),
     /// Unmaps a page not restored yet.
     GiveUp(usize),
+    /// A suspended cell gets a snapshot of its own beside the one a save
+    /// reads, unless a frame can take no more holders.
+    Save(Option<usize>),
+    /// A save gives back frames of so many pages.
+    LetGo(usize),
     /// A suspended cell is killed.
     Drop,
     /// Snapshots of suspended cells take copies of what others hold.
@@ -104,6 +132,8 @@ fn op() -> impl Strategy<Value = Op> {
         3 => any::<bool>().prop_map(Op::Resume),
         4 => any::<usize>().prop_map(Op::PageIn),
         2 => any::<usize>().prop_map(Op::GiveUp),
+        2 => proptest::option::weighted(0.2, 0..4usize).prop_map(Op::Save),
+        2 => (1..4usize).prop_map(Op::LetGo),
         1 => Just(Op::Drop),
         1 => Just(Op::Move),
         1 => Just(Op::End),
@@ -116,18 +146,27 @@ struct Machine {
     mem: FakePhysicalMemory,
     live: Vec<Live>,
     waiting: Vec<Waiting>,
+    saved: Vec<Saved>,
+    written: u64,
 }
 
 impl Machine {
-    fn root(limit: u64) -> Self {
+    fn root(meter: Meter) -> Self {
         RAM.set(CountingFrames::new(0x10_0000));
         let mut m = Self::default();
-        let meter = Meter::family(limit);
         let pt = PageTable::new(&mut m.mem, &mut || metered(&meter).alloc()).unwrap();
         let from = None;
         m.live.push(Live { pt, meter, from });
         (0..PAGES.len()).for_each(|p| m.step(0, &Op::Map(p)));
         m
+    }
+
+    /// Suspends the first cell, of no family, has a save read its snapshot,
+    /// and resumes it from its own.
+    fn save_lone(&mut self) {
+        self.step(0, &Op::Suspend);
+        self.step(0, &Op::Save(None));
+        self.step(0, &Op::Resume(false));
     }
 
     fn page_in(&mut self, c: usize, at: usize, restores: bool) {
@@ -179,6 +218,37 @@ impl Machine {
         match *op {
             Op::NoLarge(none) => RAM.with_borrow_mut(|r| r.no_large = none),
             Op::Drop => drop(self.waiting.pop()),
+            Op::Save(full) => {
+                let Some(Waiting(mut whole, aside)) = self.waiting.pop() else {
+                    return;
+                };
+                let set_aside = whole.second_takes(&Ram);
+                RESERVE.hold(set_aside);
+                MOST.set(full.unwrap_or(usize::MAX));
+                let own = whole.second(&mut Ram, set_aside);
+                MOST.set(usize::MAX);
+                let Some(own) = own else {
+                    assert!(full.is_some());
+                    RESERVE.release(set_aside);
+                    return self.waiting.push(Waiting(whole, aside));
+                };
+                let rest = |s: &Snapshot| s.bytes[s.sockets_at()..].to_vec();
+                assert!(rest(&own) == rest(&whole) && own.tree() == whole.tree());
+                assert_eq!(own.signals_bytes(), whole.signals_bytes());
+                assert_eq!(own.files_bytes(), []);
+                self.waiting.push(Waiting(own, aside));
+                let held = self.words(&whole);
+                let pages = whole.pages();
+                self.saved.push(Saved(whole, held, pages));
+            }
+            Op::LetGo(most) => {
+                if let Some(Saved(whole, _, below)) = self.saved.last_mut() {
+                    *below = whole.let_go(*below, most);
+                    if *below == 0 {
+                        self.saved.pop();
+                    }
+                }
+            }
             Op::Move => {
                 if let Some(Waiting(snapshot, _)) = self.waiting.last_mut() {
                     let alone = &mut |phys, size| !Ram.is_shared(phys, size);
@@ -240,10 +310,14 @@ impl Machine {
                     true,
                 );
                 let pages = snapshot.counts(|_| false);
-                let (counts, mapped) = meter.suspend(pages).unwrap();
-                snapshot.count_by(counts);
-                space::destroy(pt, &mut self.mem, &mut metered(&mapped));
-                assert_eq!(mapped.used(), 0);
+                match meter.suspend(pages) {
+                    Some((counts, mapped)) => {
+                        snapshot.count_by(counts);
+                        space::destroy(pt, &mut self.mem, &mut metered(&mapped));
+                        assert_eq!(mapped.used(), 0);
+                    }
+                    None => space::destroy(pt, &mut self.mem, &mut metered(&meter)),
+                }
                 self.waiting.push(Waiting(snapshot, meter));
             }
             Op::Write(p, i) => {
@@ -255,6 +329,9 @@ impl Machine {
                     let frames = &mut metered(meter);
                     let done = pt.resolve_write(&mut self.mem, frames, tlb, at);
                     assert_eq!(done, Ok(true), "a copy comes out of the pot");
+                    self.written += 1;
+                    let phys = pt.translate(&self.mem, at).unwrap().phys;
+                    self.mem.write_u64(phys, self.written);
                 }
             }
             Op::Map(p) => {
@@ -276,6 +353,28 @@ impl Machine {
         }
     }
 
+    /// A word of each 4 KiB of the pages `of` holds.
+    fn words(&self, of: &Snapshot) -> Vec<u64> {
+        let word = |i| match of.page(i).data {
+            Data::Bytes(b) => (b.chunks(FRAME_SIZE as usize))
+                .map(|b| u64_at(b, 0))
+                .collect::<Vec<_>>(),
+            Data::Frame(phys) => (0..of.page(i).size.bytes() / FRAME_SIZE)
+                .map(|f| self.mem.read_u64(phys + f * FRAME_SIZE))
+                .collect(),
+        };
+        (0..of.pages()).flat_map(word).collect()
+    }
+
+    /// What a save still reads is what its cell held as it was asked.
+    fn check_saved(&self) {
+        for Saved(whole, held, below) in &self.saved {
+            if *below == whole.pages() {
+                assert!(self.words(whole) == *held, "a page of a save changed");
+            }
+        }
+    }
+
     /// What is set aside is what the limits leave beside what the cells'
     /// snapshots still hold for them, at least what they take anew as they
     /// come back, and one frame less than each frame is
@@ -291,7 +390,8 @@ impl Machine {
             .chain(self.waiting.iter().map(|w| rest(&w.1, 0)));
         let snapshots = (self.live.iter())
             .filter_map(|l| l.from.as_ref().map(|f| &f.0))
-            .chain(self.waiting.iter().map(|w| &w.0));
+            .chain(self.waiting.iter().map(|w| &w.0))
+            .chain(self.saved.iter().map(|s| &s.0));
         let counts = live.chain(snapshots.filter_map(|s| s.meter()));
         let counted: u64 = counts.map(Meter::used).sum();
         let pot = counted as i64 - RAM.with_borrow(|r| r.frames()) as i64;
@@ -313,20 +413,51 @@ proptest! {
     #[test]
     fn a_suspended_member_counts_what_its_snapshot_holds(
         ops in proptest::collection::vec((any::<usize>(), op()), 1..60),
+        lone in any::<bool>(),
     ) {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         // Whatever a failed case left, also below zero.
         RESERVE.add(1 << 20);
         RESERVE.add(-(RESERVE.frames() as i64));
-        let mut m = Machine::root(1200);
+        let mut m = Machine::root(if lone { Meter::new(0, 1200) } else { Meter::family(1200) });
+        if lone {
+            m.save_lone();
+        }
         m.check();
         for (c, op) in &ops {
             m.step(*c, op);
             m.check();
+            m.check_saved();
         }
         m.waiting.clear();
+        m.saved.clear();
         while !m.live.is_empty() {
             m.end(0);
         }
         prop_assert_eq!((RESERVE.frames(), RAM.with_borrow(|r| r.frames())), (0, 0));
+    }
+}
+
+/// A page that a cell of no family shares with another one is the host's
+/// from its save on: neither snapshot counts it, as when a family starts.
+#[test]
+fn a_page_shared_before_a_save_counts_for_nobody() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = Machine::root(Meter::new(0, 1200));
+    m.step(0, &Op::Suspend);
+    let Some(Waiting(mut whole, _)) = m.waiting.pop() else {
+        panic!("it is suspended");
+    };
+    let counted: u64 = PAGES.iter().map(|p| p.1 / FRAME_SIZE).sum::<u64>() + 1;
+    let Data::Frame(phys) = whole.page(1).data else {
+        panic!("the page is in a frame");
+    };
+    Ram.share(phys, PageSize::Small);
+    let aside = whole.second_takes(&Ram);
+    RESERVE.hold(aside);
+    let own = whole.second(&mut Ram, aside).expect("it fits");
+    assert!(Ram.is_kept(phys));
+    for snapshot in [&whole, &own] {
+        assert_eq!(snapshot.meter().map(Meter::used), Some(counted - 1));
     }
 }

@@ -385,6 +385,31 @@ impl Meter {
         Some(snapshot)
     }
 
+    /// [`refer`](Self::refer), for a second snapshot, with the `aside` frames
+    /// that the caller set aside for it.
+    #[must_use]
+    pub fn second(&self, pages: u64, aside: u64) -> Option<Self> {
+        let second = self.member(pages)?;
+        RESERVE.add(pages as i64 - aside as i64);
+        Some(second)
+    }
+
+    /// The meters, without a limit, of two snapshots of a cell of no family
+    /// that refer to the same frames, `large` of them 2 MiB pages: the first
+    /// of a family, each counting `pages`. Out of the `aside` frames that the
+    /// caller set aside for them.
+    #[must_use]
+    pub fn pair(pages: u64, large: u64, aside: u64) -> (Self, Self) {
+        let pot = Arc::new(Pot(AtomicI64::new((pages + large) as i64)));
+        let one = || {
+            let mut one = Self::new(pages, Quota::NONE.frames());
+            one.pot = Some(pot.clone());
+            one
+        };
+        RESERVE.add((pages + large) as i64 - aside as i64);
+        (one(), one())
+    }
+
     /// Splits the meter of a cell that is suspended, whose snapshot refers
     /// to `pages` of its pages: a meter for the snapshot, and one for what
     /// the cell maps until its tables are gone. This one keeps the limit, the

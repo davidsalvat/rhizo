@@ -1067,7 +1067,7 @@ fn a_joined_run_refused_comes_back_page_by_page() {
 
 /// Resumes `keeper`'s `snapshot` `how`, lets it check its pages and runs
 /// it to its end.
-fn keeper_end(host: &mut Host, snapshot: Snapshot, how: Resume) {
+pub(super) fn keeper_end(host: &mut Host, snapshot: Snapshot, how: Resume) {
     let id = host.resume(snapshot, how, true, false).expect("resume");
     assert!(host.write_file(id, b"/check", b""));
     while host.finished(id).is_none() {
@@ -1294,7 +1294,7 @@ fn names_with_no_room_to_decode_are_refused() {
 }
 
 /// `file` with a page of ones at the start of the KV range, sealed again.
-fn with_kv_page(file: &[u8]) -> Vec<u8> {
+pub(super) fn with_kv_page(file: &[u8]) -> Vec<u8> {
     let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
     let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().expect("8 bytes"));
     let ranges = usize::from(u16::from_le_bytes([file[14], file[15]]));

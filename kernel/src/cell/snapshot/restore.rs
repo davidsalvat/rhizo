@@ -166,8 +166,8 @@ impl Host {
         let left = limited.then(|| self.aside(origin) * FRAME_SIZE);
         // All that is decoded below, asked for before any of it is (design D1
         // of `resume-files-once`); what is not taken goes back as this
-        // returns.
-        let room = snapshot.restore_room();
+        // returns. The files of a cell a save reads are in the save's.
+        let room = snapshot.restore_room_beside(&self.lent);
         let Some(_aside) = hold_own(room, left) else {
             return Err(snapshot);
         };
@@ -273,7 +273,7 @@ impl Host {
         lazy.give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
-        let (mut fs, tables) = files_of(snapshot);
+        let (mut fs, tables) = files_of(snapshot, &self.lent);
         heap += tables;
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()

@@ -24,15 +24,16 @@ pub fn no_files() -> Fs {
     with_no_files(rhizo_fs::Base::files)
 }
 
-/// The file system a snapshot holds, shared with [`NO_FILES`] when it has
+/// The file system a snapshot holds, or `whole` if it is there
+/// ([`Host::beside`]), shared with [`NO_FILES`] when it has
 /// no files, and the bytes of its tables if they are its own: they count for
 /// the cell, which counts shared ones at its first change
 /// (`bound-file-copies`).
 #[inline(always)]
-pub(super) fn files_of(snapshot: &Snapshot) -> (Fs, u64) {
+pub(super) fn files_of(snapshot: &Snapshot, whole: &Option<Snapshot>) -> (Fs, u64) {
     match snapshot.plain_files() {
         true => (no_files(), 0),
-        false => decoded_files(snapshot),
+        false => decoded_files(whole.as_ref().unwrap_or(snapshot)),
     }
 }
 
