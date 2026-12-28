@@ -23,7 +23,7 @@ reason the proposal gives; the pull request shows both results.
 
 ## 3. File data
 
-- [x] 3.1 File blocks a copy holds go through a pot (D7). Verify the host property test `a_shared_block_is_set_aside_once_for_each_other_holder`, and the in-kernel `files_a_copy_still_holds_are_not_set_aside`, `files_copies_write_are_theirs`, `files_of_a_suspended_copy_are_its_own` and `a_cell_that_never_forks_is_never_refused` (done on x86_64; AArch64 is frozen, #867)
+- [x] 3.1 File blocks a copy holds go through a pot (D7). Verify the host tests `a_shared_block_is_set_aside_once_for_each_other_holder` (a property), `two_at_once_take_a_shared_block_once`, `a_block_two_give_up_at_once_is_kept_once` and `a_block_two_write_at_once_is_copied_once`, and the in-kernel `files_a_copy_still_holds_are_not_set_aside`, `files_copies_write_are_theirs`, `files_of_a_suspended_copy_are_its_own` and `a_cell_that_never_forks_is_never_refused` (done on x86_64; AArch64 is frozen, #867)
 
 ## 4. Cost
 

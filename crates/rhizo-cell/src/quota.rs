@@ -142,23 +142,53 @@ struct Pot(AtomicI64);
 /// `n` of them count is there `n - 1` times. Not exact, as a block nobody
 /// counts looks the same, so it never goes below zero: once it is empty,
 /// what others hold is not given back. What is left goes with the family.
+///
+/// Cells change it on several CPUs, with no lock between them: each lets go
+/// of a block before it takes its frame here. A copy of a block takes its
+/// frame first, and puts it back if it turns out that nobody else held the
+/// block by then. While one does so (from bit 48), a pot that looks short
+/// may not be: others wait for it, a few microseconds at most.
 #[derive(Debug, Default)]
 struct FilePot(AtomicU64);
 
 impl FilePot {
+    const COPYING: u64 = 1 << 48;
+
     /// Takes `blocks` out, or all there are; returns how many.
     fn take(&self, blocks: u64) -> u64 {
-        let less = |n: u64| Some(n - n.min(blocks));
-        let had = self
-            .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
-        had.unwrap_or_default().min(blocks)
+        loop {
+            let was = self.0.load(Ordering::Acquire);
+            let had = was % Self::COPYING;
+            if had < blocks && was >= Self::COPYING {
+                core::hint::spin_loop();
+                continue;
+            }
+            let (taken, order) = (blocks.min(had), Ordering::AcqRel);
+            let set = (self.0).compare_exchange(was, was - taken, order, Ordering::Relaxed);
+            if set.is_ok() {
+                return taken;
+            }
+        }
+    }
+
+    /// Takes one for a copy to be made, until [`end_copy`](Self::end_copy);
+    /// if there is none, whether one may be put back.
+    fn start_copy(&self) -> Result<(), bool> {
+        let start =
+            |was: u64| (!was.is_multiple_of(Self::COPYING)).then(|| was - 1 + Self::COPYING);
+        let started = (self.0).fetch_update(Ordering::AcqRel, Ordering::Acquire, start);
+        started.map(|_| ()).map_err(|was| was >= Self::COPYING)
+    }
+
+    fn end_copy(&self, made: bool) {
+        let done = Self::COPYING - u64::from(!made);
+        self.0.fetch_sub(done, Ordering::AcqRel);
     }
 }
 
 impl Drop for FilePot {
     fn drop(&mut self) {
-        RESERVE.shift(*self.0.get_mut(), 0);
+        RESERVE.shift(*self.0.get_mut() % Self::COPYING, 0);
     }
 }
 
@@ -312,23 +342,32 @@ impl Meter {
         RESERVE.shift(taken, 0);
     }
 
-    /// Takes the frame of the cell's own copy of a counted block out of the
-    /// pot, for the kernel to take next; `false` if there is none.
-    pub fn copy_file_block(&self) -> bool {
-        let taken = self.files.as_ref().is_some_and(|pot| pot.take(1) == 1);
-        RESERVE.shift(u64::from(taken), 0);
-        taken
+    /// Takes the frame of the cell's own copy of a counted block, which
+    /// others hold, out of the pot, for the kernel to take next and until
+    /// [`end_file_copy`](Self::end_file_copy). If there is none, whether to
+    /// look again: another cell may be about to put one back, or to let go of
+    /// the block.
+    pub fn start_file_copy(&self) -> Result<(), bool> {
+        self.files.as_ref().ok_or(false)?.start_copy()?;
+        RESERVE.shift(1, 0);
+        Ok(())
     }
 
-    /// The copy was not made after all.
-    pub fn undo_file_copy(&self) {
+    /// That copy is made, or was not: others let go of the block before the
+    /// cell did. Comes before anything else is taken out of the pot.
+    pub fn end_file_copy(&self, made: bool) {
         if let Some(pot) = &self.files {
-            pot.0.fetch_add(1, Ordering::Relaxed);
-            RESERVE.shift(0, 1);
+            RESERVE.shift(0, u64::from(!made));
+            pot.end_copy(made);
         }
     }
 
-    /// The cell's files go, and others hold `blocks` of them: what the pot
+    /// The cell goes on as `to`, whose files then are the cell's.
+    pub fn hand_files(&mut self, to: &mut Self) {
+        to.files = self.files.take();
+    }
+
+    /// The cell's files are gone, and others hold `blocks` of them: what the pot
     /// had for those, for the caller to take from the [`RESERVE`] once the
     /// meter has [ended](Self::end).
     #[must_use]
@@ -1246,12 +1285,12 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         self.meter.gave_up_files(blocks);
     }
 
-    fn copy_file_block(&mut self) -> bool {
-        self.meter.copy_file_block()
+    fn start_file_copy(&mut self) -> Result<(), bool> {
+        self.meter.start_file_copy()
     }
 
-    fn undo_file_copy(&mut self) {
-        self.meter.undo_file_copy();
+    fn end_file_copy(&mut self, made: bool) {
+        self.meter.end_file_copy(made);
     }
 
     fn copied(&mut self, frames: u64) -> u64 {

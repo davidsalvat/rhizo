@@ -331,9 +331,10 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         // `add-cell-hierarchy`).
         let (most, copies) = cx.fs.write_cost(fd, start.wrapping_add(done));
         let before = cx.held();
-        let copy = cx.copy_shared(copies);
+        let shared = |fs: &rhizo_fs::Fs| fs.write_cost(fd, start.wrapping_add(done)).1;
+        let copy = if copies { cx.start_copy(shared) } else { None };
         let room = match (most, copies) {
-            _ if copy.is_some() => copy != Some(crate::count::Room::None),
+            _ if let Some(copy) = copy => copy.has_room(),
             (0, true) if !cx.reserved() => cx.copy_block(),
             (0, _) => cx.has_counted(n as u64),
             _ => cx.store(most),
@@ -350,12 +351,8 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
                 memory::copy_from(pt, mem, at, dst).is_ok()
             })
         });
+        cx.end_copy(copy);
         cx.settle(most, before);
-        if let Some(copy) = copy
-            && cx.fs.write_cost(fd, start.wrapping_add(done)).1
-        {
-            cx.undo_copy(copy);
-        }
         match wrote {
             Ok(Some(n)) => (done, faults) = (done + n as u64, 0),
             Ok(None)
@@ -690,22 +687,19 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     match cx.fs.kind(fd as u32) {
         Err(e) => err(e),
         Ok(Kind::File) if (len as i64) >= 0 => {
-            let shares = cx.frames.shares_files();
-            let copies = (shares || !cx.reserved()) && cx.fs.truncate_copies(fd as u32, len);
-            let copy = cx.copy_shared(copies);
-            if copy == Some(crate::count::Room::None)
-                || copies && copy.is_none() && !cx.copy_block()
-            {
+            let shared = |fs: &rhizo_fs::Fs| fs.truncate_copies(fd as u32, len);
+            let copy = cx.start_copy(shared);
+            let room = match copy {
+                Some(copy) => copy.has_room(),
+                None => cx.reserved() || !shared(cx.fs) || cx.copy_block(),
+            };
+            if !room {
                 return -ENOSPC;
             }
             let before = cx.held();
             let cut = cx.copying(|cx| cx.fs.truncate(fd as u32, len));
+            cx.end_copy(copy);
             cx.settle(0, before);
-            if let Some(copy) = copy
-                && cx.fs.truncate_copies(fd as u32, len)
-            {
-                cx.undo_copy(copy);
-            }
             match cut {
                 Ok(()) => 0,
                 // As a write without memory.

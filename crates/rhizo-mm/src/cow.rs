@@ -232,13 +232,17 @@ pub trait Frames {
     fn gave_up_files(&mut self, blocks: u64) {
         let _ = blocks;
     }
-    /// Whether the frame for their own copy of a block of it is set aside
-    /// for them; it is free to take now.
-    fn copy_file_block(&mut self) -> bool {
-        false
+    /// Takes the frame set aside for their own copy of a block of it, until
+    /// [`end_file_copy`](Self::end_file_copy); if there is none, whether to
+    /// look again, at the block too.
+    fn start_file_copy(&mut self) -> Result<(), bool> {
+        Err(false)
     }
-    /// That copy was not made.
-    fn undo_file_copy(&mut self) {}
+    /// That copy is made, or was not. Before
+    /// [`gave_up_files`](Self::gave_up_files).
+    fn end_file_copy(&mut self, made: bool) {
+        let _ = made;
+    }
 
     /// Counts `frames` more copied of what whoever these frames are for
     /// shares; returns all it copied (0 if they are not metered).

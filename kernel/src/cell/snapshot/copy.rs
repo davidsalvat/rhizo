@@ -24,7 +24,14 @@ impl Host {
             let pt = PageTable::<Format>::from_root(cell.root);
             keeps = !(root && sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames)));
             if !keeps {
-                memory::RESERVE.shift(sched::leave_files(&mut frames, &fs), 0);
+                // It keeps them, no longer counted. What a copy gives up
+                // meanwhile may be taken twice, as far as the pot has it.
+                let blocks = if frames.shares_files() {
+                    fs.blocks_shared()
+                } else {
+                    0
+                };
+                memory::RESERVE.shift(frames.leave_files(blocks), 0);
             }
             if keeps && !frames.is_family() {
                 sharing(true, || {
@@ -430,8 +437,8 @@ impl Host {
         let mut meter = self.take_aside(template.id);
         self.end_template_memory(template.id, template.root, meter.as_ref());
         release_sockets(&fs, template.id, true);
-        let files = (meter.as_mut()).map_or(0, |m| sched::leave_files(m, &fs));
-        drop(fs); // what it has open on volumes, while they are attached
+        // What it has open on volumes goes while they are attached.
+        let files = (meter.as_mut()).map_or(0, |m| sched::leave_files(m, fs));
         self.cell_left(template.id, Ending::Killed);
         let aside = meter.map_or(0, |m| m.end());
         memory::RESERVE.shift(files, 0);

@@ -55,6 +55,9 @@
 //! ALL MiB, empties it, and makes, fills and closes 16 pipes; it does so
 //! ROUNDS times, prints `cycled` and waits. A refused call ends it.
 //!
+//! With `rewrites ALL`, it writes a file of ALL MiB, prints `filled` and
+//! sleeps; woken, it writes the file again and exits.
+//!
 //! With `trades WHAT ALL`, it takes ALL MiB and prints `filled`; once it has
 //! the file `/go`, takes memory until refused, gives back as much of the ALL
 //! and starts again, until it is given none or has none to give back; prints
@@ -626,6 +629,20 @@ fn main() -> i32 {
         }
         wait_for(c"/end");
         return hold(b"took", take(usize::MAX));
+    }
+    if arg(1) == Some(b"rewrites") {
+        let fd = one_byte_file();
+        for pass in 0..2 {
+            for at in (0..arg(2).map_or(0, number) << 20).step_by(CHUNK.len()) {
+                let n = [fd, CHUNK.as_ptr() as usize, CHUNK.len(), at, 0, 0];
+                check(syscall(nr::PWRITE64, n) == CHUNK.len() as isize, "write");
+            }
+            if pass == 0 {
+                print(b"filled\n");
+                sleep_ns(3_600_000_000_000);
+            }
+        }
+        return 0;
     }
     if arg(1) == Some(b"cycles") {
         wait_for(c"/go");

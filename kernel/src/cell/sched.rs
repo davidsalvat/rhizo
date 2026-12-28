@@ -805,8 +805,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
         signals::forget_kept(live.cell.id);
         // Its queues go first: their part of the limit is then free to be
         // set aside for its parent (`Meter::end`).
-        let files = leave_files(&mut live.frames, &live.fs);
-        drop(live.fs);
+        let files = leave_files(&mut live.frames, live.fs);
         let Captured {
             bytes: output,
             lost,
@@ -833,12 +832,12 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
     ended
 }
 
-/// The frames set aside for the blocks of `fs` that others hold, as they stop
-/// counting for the cell of `meter` ([`Meter::leave_files`]).
+/// Drops the files `fs` of the cell of `meter`; the frames that were set
+/// aside for its blocks others still hold ([`Meter::leave_files`]).
 #[inline(always)]
-pub(super) fn leave_files(meter: &mut Meter, fs: &Fs) -> u64 {
+pub(super) fn leave_files(meter: &mut Meter, fs: Fs) -> u64 {
     match meter.shares_files() {
-        true => meter.leave_files(fs.blocks_shared()),
+        true => meter.leave_files(fs.leave()),
         false => 0,
     }
 }

@@ -460,3 +460,85 @@ fn restored_tables_are_counted_once() {
     assert_eq!(back.own_cost(), (tables, 0));
     assert_eq!(copy.own_cost(), (tables, tables));
 }
+
+/// Runs `a` and `b` on two threads that start as closely as they can.
+fn at_once<R: Send>(a: impl FnOnce() -> R + Send, b: impl FnOnce() -> R + Send) -> (R, R) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let ready = AtomicU32::new(0);
+    let start = || {
+        ready.fetch_add(1, Ordering::SeqCst);
+        while ready.load(Ordering::SeqCst) < 2 {
+            std::hint::spin_loop();
+        }
+    };
+    std::thread::scope(|s| {
+        let other = s.spawn(|| {
+            start();
+            b()
+        });
+        start();
+        (a(), other.join().unwrap())
+    })
+}
+
+/// Two copies on two CPUs give up the same blocks at once, each its own way:
+/// for each block just one of them leaves it to the other, who frees it.
+#[test]
+fn a_block_two_give_up_at_once_is_kept_once() {
+    const BLOCKS: u64 = 64;
+    fn cut(fs: &mut Fs) {
+        let fd = fs.unasked(|t| t.open(None, b"/f", RW, 1)).unwrap();
+        fs.unasked(|t| t.truncate(fd, 0)).unwrap();
+    }
+    fn unlink(fs: &mut Fs) {
+        fs.unasked(|t| t.unlink(None, b"/f", false)).unwrap();
+    }
+    let empty = |fs: &mut Fs| fs.put_file(b"/f", b"").unwrap();
+    let ways: [fn(&mut Fs); 4] = [cut, unlink, empty, |_| {}];
+    for round in 0..600 {
+        let mut a = Fs::new();
+        a.put_file(b"/f", &[7; BLOCKS as usize * BLOCK]).unwrap();
+        let mut b = a.clone();
+        a.own();
+        b.own();
+        let run = |mut fs: Fs, way: fn(&mut Fs)| {
+            move || {
+                way(&mut fs);
+                fs.kept() / BLOCK as u64 + fs.leave()
+            }
+        };
+        let (one, two) = at_once(run(a, ways[round % 4]), run(b, ways[round / 4 % 4]));
+        assert_eq!(one + two, BLOCKS, "round {round}");
+    }
+}
+
+/// Two copies write the same blocks again at once: for each block one copies
+/// it while the other holds the old one, and the other has that to itself.
+#[test]
+fn a_block_two_write_at_once_is_copied_once() {
+    const BLOCKS: usize = 16;
+    for round in 0..600 {
+        let mut a = Fs::new();
+        a.put_file(b"/f", &[7; BLOCKS * BLOCK]).unwrap();
+        let mut b = a.clone();
+        a.own();
+        b.own();
+        let run = |mut fs: Fs| {
+            move || {
+                let fd = fs.unasked(|t| t.open(None, b"/f", RW, 1)).unwrap();
+                for at in 0..BLOCKS as u64 {
+                    let wrote = fs.unasked(|t| {
+                        t.write_with(fd, at * BLOCK as u64, 8, |b| {
+                            b.fill(1);
+                            true
+                        })
+                    });
+                    assert_eq!(wrote, Ok(Some(8)));
+                }
+                fs.copied()
+            }
+        };
+        let (one, two) = at_once(run(a), run(b));
+        assert_eq!(one + two, BLOCKS as u64, "round {round}");
+    }
+}
