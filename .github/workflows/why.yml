@@ -1,0 +1,75 @@
+name: why
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/why]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      RHIZO_NODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          set -e
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          mkdir out; git worktree add -f ../T 6f2de8f; mkdir -p ../T/target; cp -r target/cpython target/tools ../T/target/ 2>/dev/null || true
+          (cd ../T && git checkout -q -f 6f2de8f && git clean -qfd); python3 probe/xt.py ../T x; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask out/xtB
+          for k in $(cat probe/why-variants); do
+            (cd ../T && git checkout -q -f 6f2de8f && git clean -qfd)
+            python3 probe/order.py ../T only; python3 probe/xt.py ../T; python3 probe/why.py ../T $(echo "${k#M}" | tr '-' ' ')
+            (cd ../T && cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$k"; echo "$k $(sha256sum "out/$k" | cut -c1-12) $SECONDS"
+          done
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = $(( $(wc -w < probe/why-variants) + 1 ))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: why-out
+          path: out
+          retention-days: 7
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    steps:
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: why-out
+          path: out
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T 6f2de8f
+          grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
+          all=($(cat probe/why-variants)); n=${#all[@]}
+          for i in $(seq 40); do for j in $(seq 0 $((n-1))); do
+              k=${all[$(( (j * (i % 2 ? 1 : n-1) + i * 3) % n ))]}
+              [ $SECONDS -gt 5400 ] && continue
+              echo "RUN $i $k $SECONDS" >> out.txt
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xtB" --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
+              grep -a '^PROBE' one.log >> out.txt || tail -30 one.log | tee -a out.txt
+          done; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: why-${{ matrix.n }}
+          path: |
+            host.txt
+            out.txt
+            one.log
+          retention-days: 7
