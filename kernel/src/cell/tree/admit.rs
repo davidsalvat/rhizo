@@ -342,7 +342,7 @@ impl Host {
         let of = self.held_aside.iter().find(|h| h.0 == id);
         // A template's is not its copies'.
         let of = of.filter(|_| self.templates.iter().all(|(c, ..)| c.id != id));
-        of.map_or(0, |(_, m)| m.limit().saturating_sub(m.used()))
+        of.map_or(0, |(_, m)| m.held())
     }
 
     /// The frames counted for suspended cell `id`, and the bytes of them

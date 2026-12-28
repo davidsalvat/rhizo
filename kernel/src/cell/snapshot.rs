@@ -163,6 +163,8 @@ impl Host {
         // What its limit leaves stays set aside for it (design D4).
         if limit < Quota::NONE.frames() {
             let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
+            // Its tables' frames too, also past the limit.
+            meter.expect(tables_of(&snapshot), 0);
             self.held_aside.push((id, meter));
         }
         if let Some(mapped) = mapped {

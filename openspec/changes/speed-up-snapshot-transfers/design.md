@@ -165,3 +165,98 @@ ms. Both pass 5 ms, so each is a task of its own (3.1, 3.2), not cut
 here. The rate beside a busy cell and the longest wait of that cell are
 the breakdown lines `file_save_busy_us`, `file_load_busy_us` and
 `file_save_load_cell_wait_us`.
+
+One transfer moves at a time, and how long it lasts depends on the host at
+its other end: only the minimum rate ends it. Other saves and loads wait
+that long. Cells do not.
+
+## D6. A load's file is read in parts (task 3.2)
+
+Today a file comes into one run of memory. Its end then decodes it whole
+in one request, with its pages still in the kernel's heap, and the resume
+copies them into frames. From this change on the file comes in pieces of
+256 KiB, its pages move into frames while cells run, and the request at the
+end gets a snapshot that is ready.
+
+**What a step does at most.** The parts of a load go on after its last
+byte, at the pace of D5. A step copies or sums at most 256 KiB, whatever
+it copies: page records, sections, 4 KiB pages, or a piece of a 2 MiB page.
+A 2 MiB page is never copied in one step, since frames that the host has
+not backed yet take several times longer.
+
+| Step | Work at most |
+|---|---|
+| Bytes come | what the socket holds; the checksum is taken as they come |
+| Records and sections are put together | 256 KiB |
+| Records and sections are checked | one step: grows with the pages' records and the files, not with the pages' contents |
+| Pages move into frames | 256 KiB |
+| A load that ended gives its memory back | 64 pieces or 4,096 frames |
+| The load is asked again | as today, without decoding |
+
+The check is the step that may still be too long. It is measured with the
+CPython cell, which has thousands of files, and so is the end of a template's
+and a subtree's load, which maps every page. What passes 5 ms is
+cut in a pull request of its own.
+
+**Nothing is read before the checksum.** No byte of the file is looked at,
+its header included, before the checksum of all of it was right.
+
+**Who holds the memory.** The transfer alone, between any two steps. No
+table of cells, templates or modules names the load, so no cell and no other
+request can reach it.
+
+- A piece goes back as soon as all it holds is in its place.
+- A frame is written into its page's record when it is taken, before it is
+  filled. Whatever ends the load finds it there and gives it back once.
+- A frame not filled yet may hold what its last owner left. Nobody can map
+  it: the snapshot leaves the transfer only once every page is whole.
+
+**Memory.** A load is admitted at its start for the size of its file, as
+today. While pages move, the pieces and the frames together hold the file's
+size and at most one piece, one step and the 2 MiB page at hand more. Its
+records and sections, copied out of the pieces and checked, come on top. Each
+step asks `cells_may_take` for what it takes, so it never uses what is set
+aside for cells with a limit, nor the kernel's reserve.
+
+**If memory runs out half way.** The memory a piece gives back can go to a
+cell that runs. If a step is then refused, the load ends with `NoMemory`, as
+one refused at its start. No cell ends for it, and nothing of the load
+stays. A 2 MiB page with no free run of frames goes into 512 frames of
+4 KiB, as a resume maps it.
+
+**A load that ends early** (cut by the host, stalled, malformed, short of
+memory, refused when it is asked again) keeps nothing. Its pieces and frames
+go back in steps as well. Then the reply is sent, so that a request made
+after it finds the memory free, and the next transfer starts. A power off
+gives them back at once.
+
+**Limits and domains.** The rules of `count-inherited-memory` hold without
+a new case:
+
+- **While it is read** its frames count for no cell, like the file's bytes
+  today. They are the host's request, admitted above.
+- **They have no meter.** No fork shares them, so the snapshot is no member
+  of a family (its D2).
+- **At the resume** all its pages count against the cell's limit, as today.
+  Those already in frames are left out of what the limit sets aside, as for
+  a cell suspended here (its D6, `Meter::expect`). So a limit admits and
+  refuses the same loads as before.
+- **Their domain is none**, 0, until the resume gives them the cell's.
+  `Host::moved` then keeps every frame the snapshot alone holds and copies
+  none. Between the two nobody else can hold one.
+- A template's pages become the host's as those of any template (its D3).
+
+**Read in one piece as before:** a diff, whose pages stay in its bytes and
+whose base pages are its module's; and a file of the previous version,
+which its upgrade moves whole. Their bytes are put together in steps, but
+the upgrade is one hold. `rhizo snapshot upgrade` on the host avoids it.
+
+**One decoder.** `Snapshot::from_bytes` and the reader in parts check a file
+with the same code, given the records and sections and how many bytes of
+pages lie between them. The host's tools keep using `from_bytes`.
+
+The save (task 3.1) gets a design of its own before its code. A save in
+parts holds the frames of a suspended cell while that cell may resume or
+end. By D2 of `count-inherited-memory` a save is no holder today, so that
+rule has to be settled first. The record that names the checksum leaves
+before any byte, as now.

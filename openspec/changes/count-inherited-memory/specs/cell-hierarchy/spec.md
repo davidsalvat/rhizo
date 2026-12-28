@@ -2,11 +2,16 @@
 
 ### Requirement: Nothing set aside for pages that are there
 What is set aside for a cell with a memory limit SHALL NOT include the pages
-its snapshot still holds for it after a resume.
+its snapshot still holds for it after a resume. It SHALL include the page
+tables the cell needs to be resumed, also past its limit.
 
 #### Scenario: Set aside while its pages come back
 - **WHEN** a reserved root of 32 MiB holding 24 MiB is suspended and resumed lazily
 - **THEN** no more than the 8 MiB it has unused is set aside for it, before and after it touches its pages
+
+#### Scenario: A full copy of a template
+- **WHEN** a copy of a template with nothing left of its limit is suspended, a cell without a limit takes all the memory it can, and the copy is resumed
+- **THEN** it reads all its memory as it was
 
 ## MODIFIED Requirements
 
