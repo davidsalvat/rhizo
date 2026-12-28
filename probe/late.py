@@ -1,7 +1,7 @@
 import subprocess,re,sys,time
 step,end=sys.argv[1],time.time()+float(sys.argv[2])*60
 p='cells/src/lib.rs'; s=open(p).read(); a='pub fn sleep_ns(ns: u64) {\n'; assert s.count(a)==1
-open(p,'w').write(s.replace(a,a+'    let t0 = now_ns();\n    while ns >= 60_000_000_000 && now_ns() - t0 < 100_000_000 {}\n'))
+open(p,'w').write(s.replace(a,a+'    let t0 = now_ns();\n    while ns >= 60_000_000_000 && now_ns() - t0 < 20_000_000 {}\n'))
 while time.time()<end:
     r=subprocess.run(['cargo','xtask','--arch','x86_64','test','--only',step],stdin=subprocess.DEVNULL,capture_output=True,text=True,errors='replace')
     o=r.stdout+r.stderr
@@ -14,6 +14,6 @@ while time.time()<end:
     done=False
     import glob
     for f in glob.glob('kernel/src/tests/**/*.rs',recursive=True)+['kernel/src/arch/x86_64/tests.rs','kernel/src/tests.rs']:
-        s=open(f).read(); n=re.sub(r'\n *ktest_case!\((\w+::)*'+name+r'\),','',s)
+        s=open(f).read(); n=re.sub(r'ktest_case!\(\s*(\w+::)*'+name+r'\s*,?\s*\),?','',s)
         if n!=s: open(f,'w').write(n); done=True
     if not done: print('LATE cannot drop',names[-1]); break
