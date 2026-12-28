@@ -238,7 +238,7 @@ impl Tables {
             return Ok(());
         }
         for path in [&b"/run"[..], b"/run/rhizo"] {
-            match self.unasked(|t| t.mkdir(None, path)) {
+            match self.unasked(|t| t.mkdir_plain(None, path)) {
                 Ok(()) | Err(Error::Exists) => {}
                 Err(e) => return Err(e),
             }
@@ -415,6 +415,7 @@ impl Tables {
     /// What the `/run/rhizo` entry `path` stands for, to open or connect
     /// it; `Refused` if `path` names something else.
     pub fn rhizo_entry(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Kept> {
+        let path = &*self.plain(dirfd, path, true)?;
         match self.inode(self.lookup(dirfd, path)?).node {
             Node::Kept(k) => Ok(k),
             _ => Err(Error::Refused),

@@ -962,7 +962,7 @@ impl Tables {
     /// Runs `f` on the volume of live mount `m`: `ReadOnly` for a change
     /// through a read-only view, `NoSpace` if `grow` bytes more would pass
     /// the volume's limit, `NoMemory` without room for what it copies.
-    fn in_volume<R>(
+    pub(crate) fn in_volume<R>(
         &mut self,
         m: u32,
         change: bool,
@@ -1048,6 +1048,7 @@ impl Tables {
         let volume = self.live(m).volume.clone();
         let limit = &volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
+            let rest = &*t.plain(base, rest, !(flags.create && flags.exclusive))?;
             if !write {
                 t.makes_no_dir(base, rest, flags)?;
                 t.without_change(base, rest, flags)?;
@@ -1082,7 +1083,9 @@ impl Tables {
                 exclusive: true,
                 ..OpenFlags::default()
             };
-            return self.read_volume(m, |t| t.without_change(base, rest, new));
+            return self.read_volume(m, |t| {
+                t.without_change(base, &t.plain(base, rest, false)?, new)
+            });
         }
         self.in_volume(m, true, NAME_COST, |t| t.mkdir(base, rest))
     }
@@ -1330,8 +1333,9 @@ impl Tables {
     /// Unix socket names are left out, and a live mount inside is its empty
     /// mount point. `Busy` for a subtree holding `/run/rhizo`.
     pub fn snapshot(&self, path: &[u8]) -> Result<Subtree> {
+        let path = &*self.plain(None, path, true)?;
         if let Route::View { mount, base, rest } = self.route(None, path)? {
-            return self.read_volume(mount, |t| t.snapshot_in(base, rest));
+            return self.read_volume(mount, |t| t.snapshot_in(base, &t.plain(base, rest, true)?));
         }
         self.snapshot_in(None, path)
     }
@@ -1362,7 +1366,8 @@ impl Tables {
             };
             let mut copied = BTreeMap::new();
             for (name, &child) in entries {
-                if matches!(self.inode(child).node, Node::Dir { .. } | Node::File(_)) {
+                let node = &self.inode(child).node;
+                if matches!(node, Node::Dir { .. } | Node::File(_) | Node::Link(_)) {
                     copied.insert(name.clone(), queue.len() as Ino);
                     queue.push((child, number));
                 }
@@ -1465,7 +1470,10 @@ impl Tables {
                         },
                     })
                 }
-                _ => Arc::clone(record),
+                node => {
+                    self.targets += links::target_of(node);
+                    Arc::clone(record)
+                }
             };
             self.inodes[numbers[i] as usize] = Some(record);
         }
@@ -1491,6 +1499,7 @@ impl Tables {
         path: &[u8],
         lock: impl FnOnce(Tables) -> Box<dyn Lock>,
     ) -> Result<Volume> {
+        let path = &*self.plain(None, path, true)?;
         let root = match self.route(None, path)? {
             Route::View { mount, rest, .. } => {
                 let views = self.views.as_mut().expect("routed to a live view");
@@ -1527,7 +1536,7 @@ impl Tables {
                         moved.push(child);
                     }
                 }
-                Node::File(_) => {}
+                Node::File(_) | Node::Link(_) => {}
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {
                     return Err(Error::Invalid);
                 }
@@ -1578,6 +1587,7 @@ impl Tables {
                         tree.used += held;
                         tree.holes += holes;
                     }
+                    tree.targets += links::target_of(node);
                     Arc::clone(held)
                 }
             };
@@ -1610,6 +1620,7 @@ impl Tables {
                 self.used -= held;
                 self.holes -= holes;
             }
+            self.targets -= links::target_of(&self.inode(ino).node);
             self.inodes[ino as usize] = None;
         }
         if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
@@ -2005,6 +2016,7 @@ impl Tables {
                     self.used -= held;
                     self.holes -= holes;
                 }
+                Node::Link(target) => self.targets -= target.len() as u64,
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {}
             }
             if ino != root {

@@ -339,6 +339,7 @@ fn encode_node(out: &mut impl Sink, links: u32, node: &Node) {
         Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
         Node::Stored(_) => unreachable!("no cell owns a volume on disk"),
         Node::Device(_) => unreachable!("/dev is in no table"),
+        Node::Link(_) => unreachable!("no call makes a link before the format holds them"),
         Node::Kept(kept) => {
             out.push(3);
             out.extend_from_slice(&links.to_le_bytes());
@@ -939,6 +940,7 @@ impl Tables {
             place_bytes: 0,
             locks: Vec::new(),
             changes: 0,
+            targets: 0,
             owed: 0,
             own_bytes: 0,
             room: u64::MAX,
@@ -1109,9 +1111,11 @@ impl Tables {
                     n => n == 1,
                 },
                 Node::Device(_) => false,
-                Node::File(_) | Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {
-                    !root && inode.links <= 1
-                }
+                Node::File(_)
+                | Node::Stored(_)
+                | Node::Socket(_)
+                | Node::Link(_)
+                | Node::Kept(_) => !root && inode.links <= 1,
             };
             if names[ino] != expected || !links_ok || (names[ino] == 0 && !root && !open[ino]) {
                 return false;
