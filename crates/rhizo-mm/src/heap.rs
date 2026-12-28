@@ -205,6 +205,31 @@ impl<S: PageSource> Heap<S> {
         }
     }
 
+    /// Gives back the last pages of the block at `ptr`, whose first `size`
+    /// bytes stay where they are; `false`, changing nothing, unless both it
+    /// and what stays are whole pages.
+    ///
+    /// # Safety
+    /// As for [`dealloc`](Self::dealloc); with `true`, the block has the
+    /// layout of `size` bytes from now on, and no more of it is used.
+    pub unsafe fn shrink(&mut self, ptr: *mut u8, layout: Layout, size: usize) -> bool {
+        let to = Layout::from_size_align(size, layout.align()).ok();
+        let (Some(Plan::Pages(had)), Some(Some(Plan::Pages(keeps)))) = (plan(layout), to.map(plan))
+        else {
+            return false;
+        };
+        if keeps < had {
+            // SAFETY: the caller guarantees `had` pages at `ptr`, of which
+            // those from `keeps` on are used no more.
+            unsafe {
+                let rest = NonNull::new_unchecked(ptr.add(keeps * PAGE_SIZE));
+                self.source.free_pages(rest, had - keeps);
+            }
+            self.stats.pages -= had - keeps;
+        }
+        keeps <= had
+    }
+
     fn alloc_block(&mut self, class: usize) -> *mut u8 {
         if self.free[class].is_none() && !self.refill(class) {
             return ptr::null_mut();
@@ -439,7 +464,11 @@ mod tests {
 
         unsafe fn free_pages(&mut self, ptr: NonNull<u8>, count: usize) {
             self.outstanding -= count;
-            self.lent.retain(|&(p, _)| p != ptr);
+            let whole = self.lent.iter().position(|&l| l == (ptr, count));
+            let Some(whole) = whole else {
+                return; // part of a block: returned with it, as this drops
+            };
+            self.lent.swap_remove(whole);
             let layout = Layout::from_size_align(count * PAGE_SIZE, PAGE_SIZE).unwrap();
             // SAFETY: same layout as the allocation.
             unsafe { dealloc(ptr.as_ptr(), layout) };
@@ -539,6 +568,36 @@ mod tests {
         let b = heap.alloc(l);
         assert_eq!(a, b);
         assert_eq!(heap.stats().pages, pages);
+    }
+
+    /// The last pages of a large block go back, and the rest stays as it was
+    /// where it was; a block that would not stay whole pages is left alone.
+    #[test]
+    fn a_large_block_shrinks_in_place() {
+        let mut heap = Heap::new(HostPages::default());
+        // SAFETY: `p` is a live block of `l`, used only up to `size` after.
+        let shrink = |heap: &mut Heap<_>, p, l, size| unsafe { heap.shrink(p, l, size) };
+        let l = layout(8 * PAGE_SIZE, 1);
+        let p = heap.alloc(l);
+        fill(p, 7, l.size());
+        assert!(!shrink(&mut heap, p, l, 100), "a class block");
+        assert!(!shrink(&mut heap, p, l, l.size() + 1), "longer");
+        assert_eq!((heap.stats().pages, heap.source.outstanding), (8, 8));
+        let to = layout(2 * PAGE_SIZE + 1, 1);
+        assert!(shrink(&mut heap, p, l, to.size()));
+        assert_eq!((heap.stats().pages, heap.source.outstanding), (3, 3));
+        assert!((0..to.size()).all(|k| byte(p, k) == 7));
+        assert!(
+            shrink(&mut heap, p, to, 2 * PAGE_SIZE + 9),
+            "the same pages"
+        );
+        free(&mut heap, p, layout(2 * PAGE_SIZE + 9, 1));
+        assert_eq!(heap.stats(), HeapStats { pages: 0, live: 0 });
+        assert_eq!(heap.source.outstanding, 0);
+        let small = layout(100, 1);
+        let p = heap.alloc(small);
+        assert!(!shrink(&mut heap, p, small, 50));
+        free(&mut heap, p, small);
     }
 
     #[test]

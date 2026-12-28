@@ -81,8 +81,8 @@ impl Host {
         echo: bool,
         binds: &mut Binds<'_>,
     ) -> Result<u32, Snapshot> {
-        let recorded =
-            binds.volumes.is_empty() || Self::volumes_recorded(&[snapshot.handles()], binds);
+        let recorded = binds.volumes.is_empty()
+            || recorded_handles(&snapshot).is_some_and(|h| Self::volumes_recorded(&[h], binds));
         let resumed = match recorded {
             true => self.resume_with(snapshot, mode, (capture, echo), Some(binds)),
             false => Err(snapshot),
@@ -158,6 +158,19 @@ impl Host {
                 self.suspended.swap(at, last);
             }
         }
+        // One suspended here with a memory limit takes what it needs out of
+        // what is set aside for it, as a copy does
+        // ([`child_of`](Self::child_of)): others that took all they could are
+        // no reason to refuse it.
+        let limited = back && self.held_aside.iter().any(|h| h.0 == origin);
+        let left = limited.then(|| self.aside(origin) * FRAME_SIZE);
+        // All that is decoded below, asked for before any of it is (design D1
+        // of `resume-files-once`); what is not taken goes back as this
+        // returns.
+        let room = snapshot.restore_room();
+        let Some(_aside) = hold_own(room, left) else {
+            return Err(snapshot);
+        };
         // A profile this CPU cannot keep makes nothing (design D5 of
         // `add-cpu-profile`).
         let Ok(profile) = cpu::kept(&snapshot, back) else {
@@ -172,7 +185,7 @@ impl Host {
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
-            let aside = self.aside(origin) * FRAME_SIZE;
+            let aside = (self.aside(origin) * FRAME_SIZE).saturating_sub(room);
             if bytes > aside && !cells_may_take(bytes - aside) {
                 return Err(snapshot);
             }
@@ -180,10 +193,6 @@ impl Host {
         let Some(id) = new_id() else {
             return Err(snapshot);
         };
-        // One suspended here with a memory limit takes its root out of what
-        // is set aside, as a copy does ([`child_of`](Self::child_of)): others
-        // that took all they could are no reason to refuse it.
-        let limited = back && self.held_aside.iter().any(|h| h.0 == origin);
         let mut root = || {
             KernelFrames
                 .alloc()
@@ -214,11 +223,7 @@ impl Host {
         // would then copy all of it.
         let mut signals = None;
         if snapshot.has_signals() {
-            signals = signals::recorded(&snapshot, now);
-            if signals.is_none() {
-                space::destroy(pt, &mut DirectMap, &mut KernelFrames);
-                return Err(snapshot);
-            }
+            signals = Some(snapshot.signal_state(now));
         }
         if !self.enter_restored(&mut cell, &snapshot, back) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
@@ -242,7 +247,7 @@ impl Host {
         // `add-cell-hierarchy`). One comparison otherwise, the snapshot
         // where it is.
         if cell.domain != lazy.snapshot().domain() {
-            if !self.moved(lazy.snapshot_mut(), &cell) {
+            if !self.moved(lazy.snapshot_mut(), &cell, room) {
                 space::destroy(pt, &mut DirectMap, &mut KernelFrames);
                 return Err(lazy.into_snapshot());
             }
@@ -348,6 +353,7 @@ impl Host {
                 // Its sessions have read it, and it counts for nobody now.
                 lazy.give_up(rhizo_cell::KV_BASE, kv_len);
             }
+            lazy.snapshot_mut().forget_sections();
             live.demand.lazy = Some(lazy);
         }
         live.demand.wx = wx;
@@ -425,9 +431,7 @@ pub(super) fn loaded_generation(saved: u64) -> u64 {
     }
 }
 
-/// Threads a copy takes without asking: their table (under 60 KiB) fits
-/// in what the kernel keeps free for itself.
-pub(super) const FEW_THREADS: usize = 64;
+pub(super) use rhizo_snapshot::FEW_THREADS;
 
 #[cold]
 #[inline(never)]

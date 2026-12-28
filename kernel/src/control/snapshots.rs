@@ -109,11 +109,15 @@ impl Server {
             return Err((Error::Failed, why));
         }
         // The labels it may be bound under: what its snapshot records.
-        let recorded = entry
-            .pending
-            .as_ref()
-            .filter(|p| !p.bind.is_empty())
-            .map(|_| snapshot.handles());
+        let recorded = match entry.pending.as_ref().is_some_and(|p| !p.bind.is_empty()) {
+            true => cell::recorded_handles(&snapshot),
+            false => Some(rhizo_snapshot::Handles::default()),
+        };
+        let full = || (Error::NoMemory, String::from("the cell does not fit"));
+        let Some(recorded) = recorded else {
+            entry.place = Place::Suspended(snapshot);
+            return Err(full());
+        };
         let mut bound = cell::Binds {
             accels: &binds,
             volumes: &volumes,
@@ -129,7 +133,6 @@ impl Server {
             Ok(cell) => cell,
             Err(snapshot) => {
                 self.entry(target)?.place = Place::Suspended(snapshot);
-                let full = || (Error::NoMemory, String::from("the cell does not fit"));
                 return Err(volumes::refused_volume(&bound).unwrap_or_else(full));
             }
         };
@@ -161,7 +164,6 @@ impl Server {
                 return Err((error, format!("{why}; the cell is {left}")));
             }
         }
-        let recorded = recorded.unwrap_or_default();
         if let Err((error, why)) = self.bind(target, cell, &recorded, &pending.bind) {
             self.unbind_volumes(cell);
             let left = self.suspend_again(target, cell)?;
@@ -318,14 +320,11 @@ impl Server {
                 if !self.host.record_signals(snapshot, cell) {
                     return Err(full());
                 }
-                let size = snapshot.held_bytes();
-                if !cell::cells_may_take(size) {
-                    return Err(full());
-                }
                 match views {
-                    true => self.host.export_with_views(snapshot).ok_or_else(full)?,
-                    false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+                    true => self.host.export_with_views(snapshot),
+                    false => cell::exported(snapshot),
                 }
+                .ok_or_else(full)?
             }
             &mut Place::Template(template) => {
                 let mut snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
@@ -333,9 +332,10 @@ impl Server {
                     return Err(full());
                 }
                 match views {
-                    true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
-                    false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+                    true => self.host.export_with_views(&snapshot),
+                    false => cell::exported(&snapshot),
                 }
+                .ok_or_else(full)?
             }
             _ => {
                 return Err((
@@ -447,9 +447,7 @@ impl Server {
         if !self.host.record_signals(snapshot, *cell) {
             return Err(full());
         }
-        if !cell::cells_may_take(snapshot.held_bytes()) {
-            return Err(full());
-        }
+        let aside = cell::hold(cell::export_room(snapshot)).ok_or_else(full)?;
         let id = track.then(|| {
             let mut id = [0; 8];
             while id == [0; 8] {
@@ -459,6 +457,7 @@ impl Server {
         });
         let (mem, crc) = (&crate::memory::DirectMap, crate::arch::mem::crc32c);
         let bytes = snapshot.export_tracked(mem, crc, id, since);
+        drop(aside);
         // Its pages are clean from this save on, whether the host gets it
         // or not: an id the host never got is never named.
         if let Some(id) = id {
@@ -562,7 +561,8 @@ impl Server {
         let source = snapshot.tree().pid;
         let binds = !bind.is_empty() || !bind_accel.is_empty() || !bind_volume.is_empty();
         if binds {
-            let handles = snapshot.handles();
+            let handles = cell::recorded_handles(&snapshot)
+                .ok_or_else(|| refused(rhizo_snapshot::FormatError::NoMemory))?;
             grants::recorded(&handles, &bind)?;
             accel::recorded(&handles, &bind_accel)?;
             volumes::recorded(&handles, &bind_volume)?;

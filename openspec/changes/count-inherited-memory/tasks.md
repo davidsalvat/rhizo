@@ -30,3 +30,7 @@ reason the proposal gives; the pull request shows both results.
 - [ ] 4.1 `cargo xtask bench --icount-only` on both architectures before and after, with `cell.fork_insns`, `cell.cow_fault` and `cell.fork_touch` in the pull request, and throwaway counts, with a limit and without, of a frame given back, a fork, the end of a cell and `freeze`. No baseline is raised
 - [ ] 4.2 Count the tables of shared frames from the start of RAM, not from address 0. On AArch64 Firecracker RAM starts at 2 GiB, so 2 MiB of each VM's tables are never used and the host backs them from the first shared page. The price is a subtraction on the fork and fault paths: measure `cell.fork_insns`, `cell.cow_fault` and `cell.resume_insns` on both architectures, and decide by them
 - [ ] 4.3 The walk at a first limit (D2) in parts, so that other cells of the CPU run between them, or its time on a real machine for the largest cell without a limit a VM can hold in 4 KiB pages, showing that it is not needed. 5 ms at about 600 MiB is an estimate from instruction counts
+
+## 5. After this change
+
+- [ ] 5.1 A change of its own, with its own design: a suspended cell's snapshot keeps the file blocks themselves, encoded only when it is exported. Since `resume-files-once` a resume is refused when memory lacks the room to hold file data encoded and decoded at once, although the cell's limit covers that data once: the limit promised room that is not there when the cell comes back

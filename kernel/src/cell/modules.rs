@@ -301,9 +301,7 @@ impl Host {
         allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
     pub fn read_snapshot(&self, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
-        if !cells_may_take(Snapshot::decode_room(&bytes)) {
-            return Err(FormatError::NoMemory);
-        }
+        let _aside = hold(Snapshot::decode_room(&bytes)).ok_or(FormatError::NoMemory)?;
         let base = |digest: &[u8; 64]| {
             let m = self.modules.iter().find(|m| {
                 m.digest == *digest && m.template != 0 && self.is_published(m.template)
