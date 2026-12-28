@@ -23,7 +23,7 @@ and the cell SHALL go on as it was.
 
 #### Scenario: Suspended without room
 - **WHEN** a cell with files is suspended while another cell holds all the memory cells may take, and again once that cell ended
-- **THEN** the first suspend is refused and the cell goes on, the second gives its snapshot, and its files are whole after a resume
+- **THEN** the first suspend is refused and the cell goes on with its files, and the second gives its snapshot
 
 ### Requirement: File data held once after a resume
 A cell resumed lazily SHALL hold the data of its files once, whether or not
