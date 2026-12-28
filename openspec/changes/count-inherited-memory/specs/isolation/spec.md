@@ -57,8 +57,8 @@ NOT add to what is set aside.
 - **THEN** no write is refused, and a reserved root of 32 MiB still takes all of its 32 MiB
 
 #### Scenario: A copy with files is suspended
-- **WHEN** a copy that shares files with a cell with a memory limit is suspended, resumed, forked and ended, next to a cell without a limit that took memory until refused
-- **THEN** no memory is set aside that is not free, and none stays set aside once all of them end
+- **WHEN** one of two copies that share files with a cell with a memory limit is suspended next to a cell without a limit that took memory until refused, and then the others empty those files and end
+- **THEN** no memory is set aside that is not free, and none stays set aside once the suspended copy was resumed and ended
 
 #### Scenario: A cell that never forks
 - **WHEN** a cell with a memory limit writes and deletes files, and makes and closes pipes, many times its limit in all, next to a cell without a limit that took memory until refused

@@ -2027,30 +2027,36 @@ fn a_cell_that_never_forks_is_never_refused() {
 }
 
 /// Spec `isolation`, "A copy with files is suspended": beside a cell that took
-/// all it could, a copy that shares files is suspended, resumed and ended, and
-/// its source after it; nothing is set aside twice, or stays so.
+/// all it could, one of two copies is suspended and the files all three share
+/// go; then it is resumed, and copied again. Nothing is set aside twice, or
+/// stays so.
 fn files_of_a_suspended_copy_are_its_own() {
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let source = limited(&mut host, &[b"wait", b"hold"], 32);
     assert!(host.write_file(source, b"/a", &alloc::vec![7; 8 << 20]));
     let copies = host.fork(source, 2).expect("copies");
-    let (copy, next) = (copies[0], copies[1]);
     let hog = spawn(&mut host, "hog", &[b"hold"]);
     until_said(&mut host, hog, b"exhausted\n");
-    let snapshot = host.suspend(copy).expect("suspended");
+    let snapshot = host.suspend(copies[0]).expect("suspended");
     aside_is_free();
-    let copy = host
-        .resume(snapshot, Resume::Eager, true, false)
-        .unwrap_or_else(|_| panic!("not resumed"));
-    aside_is_free();
-    for id in [copy, next] {
+    for id in [source, copies[1]] {
         assert!(host.write_file(id, b"/a", b""));
         aside_is_free();
     }
-    for id in [copy, source, next, hog] {
+    for id in [source, copies[1], hog] {
         assert!(host.kill(id));
         aside_is_free();
+    }
+    let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+    let id = resumed.unwrap_or_else(|_| panic!("not resumed"));
+    let next = host.fork(id, 1).expect("a copy of the copy")[0];
+    for id in [id, next] {
+        assert!(host.write_file(id, b"/a", b""));
+        aside_is_free();
+    }
+    for id in [next, id] {
+        assert!(host.kill(id));
     }
     assert_eq!(memory::RESERVE.frames(), before, "nothing stays set aside");
 }
