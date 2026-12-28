@@ -1,3 +1,13 @@
+## ADDED Requirements
+
+### Requirement: Nothing set aside for pages that are there
+What is set aside for a cell with a memory limit SHALL NOT include the pages
+its snapshot still holds for it after a resume.
+
+#### Scenario: Set aside while its pages come back
+- **WHEN** a reserved root of 32 MiB holding 24 MiB is suspended and resumed lazily
+- **THEN** no more than the 8 MiB it has unused is set aside for it, before and after it touches its pages
+
 ## MODIFIED Requirements
 
 ### Requirement: Pages still in the snapshot count

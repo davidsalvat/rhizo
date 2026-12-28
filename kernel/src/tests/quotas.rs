@@ -1744,12 +1744,18 @@ fn a_reserved_root_resumes_beside_a_hog() {
     for mode in [Resume::Lazy, Resume::Eager] {
         for forked in [false, true] {
             let mut host = Host::new();
+            let none = memory::RESERVE.frames();
             let promised = limited(&mut host, &[b"wait", b"hold"], 32);
             let root = limited(&mut host, &[b"shares", b"24", b"24"], 32);
             until_said(&mut host, root, b"filled\n");
             let copy = forked.then(|| host.fork(root, 1).expect("a copy")[0]);
             let broken = memory::BROKEN.load(Ordering::Relaxed);
             let back = resumed_beside_a_hog(&mut host, root, mode);
+            if !forked {
+                // Of both limits, beside the program's own pages.
+                let aside = (memory::RESERVE.frames() - none) * FRAME_SIZE;
+                assert!(aside <= (32 + 8) << 20, "{aside} bytes set aside");
+            }
             for id in [Some(back), copy].into_iter().flatten() {
                 assert!(host.write_file(id, b"/go", b""));
                 until_said(&mut host, id, b"exhausted\n");

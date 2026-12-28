@@ -520,6 +520,11 @@ impl Meter {
         self.used() + self.ahead.get()
     }
 
+    /// Frames counted that the cell's snapshot still holds for it.
+    pub fn there(&self) -> u64 {
+        self.there.get()
+    }
+
     /// Frames a cell without a limit took to copy what it shares.
     #[inline]
     pub fn copied(&self) -> u64 {
