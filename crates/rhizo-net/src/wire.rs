@@ -187,6 +187,14 @@ impl<'a> Phy<'a> {
     }
 }
 
+/// The one place that tells the card, for all that uses it: nothing sends or
+/// takes a frame but through this.
+impl Drop for Phy<'_> {
+    fn drop(&mut self) {
+        self.link.flush();
+    }
+}
+
 pub(crate) struct Rx<'a>(&'a [u8]);
 pub(crate) struct Tx<'a>(&'a mut dyn NetLink);
 

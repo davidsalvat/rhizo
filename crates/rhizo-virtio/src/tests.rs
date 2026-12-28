@@ -2,6 +2,7 @@
 //! writes the rings in fake physical memory, as a VMM would.
 
 use super::*;
+use proptest::prelude::*;
 use rhizo_hal::testing::FakePhysicalMemory;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -38,6 +39,23 @@ struct Device {
     /// it.
     seen: [Cell<u16>; 2],
     unordered: Cell<bool>,
+    /// What it does with its transmit queue on a CPU of its own: up to
+    /// three steps at each barrier of the driver, the last two bits of
+    /// `pace`, which turns, and one whenever a test says. `None`: it sends
+    /// all there is as it is told.
+    worker: Option<Worker>,
+    pace: u64,
+}
+
+/// A device that asks not to be told while it works.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Worker {
+    /// It waits to be told.
+    Asleep,
+    /// It asked not to be told, and sends a frame at each step.
+    Sending,
+    /// It asked to be told again, and looks a last time before it sleeps.
+    Leaving,
 }
 
 impl Device {
@@ -58,6 +76,8 @@ impl Device {
             notify_step: 1,
             seen: Default::default(),
             unordered: Cell::new(false),
+            worker: None,
+            pace: 0x5555_5555_5555_5555,
         }
     }
 
@@ -96,14 +116,46 @@ impl Device {
     /// Queue `q` was notified: the transmit queue sends everything offered.
     fn notify(&mut self, q: usize) {
         self.notifies[q] += 1;
-        while q == 1
-            && let Some((id, addr, len)) = self.next_buffer(1)
-        {
-            let mut frame = vec![0u8; len as usize - HDR];
-            self.mem.read_bytes(addr + HDR as u64, &mut frame);
-            self.sent.push(frame);
-            self.give_back(1, id, 0);
+        match &mut self.worker {
+            Some(worker) if q == 1 => {
+                if *worker == Worker::Asleep {
+                    *worker = Worker::Leaving; // it looks first
+                }
+            }
+            _ => while q == 1 && self.send_one() {},
         }
+    }
+
+    /// Sends the next frame offered, if there is one.
+    fn send_one(&mut self) -> bool {
+        let Some((id, addr, len)) = self.next_buffer(1) else {
+            return false;
+        };
+        let mut frame = vec![0u8; len as usize - HDR];
+        self.mem.read_bytes(addr + HDR as u64, &mut frame);
+        self.sent.push(frame);
+        self.give_back(1, id, 0);
+        true
+    }
+
+    /// One step of its [`Worker`], if it has one.
+    fn work(&mut self) {
+        let Some(worker) = self.worker.filter(|w| *w != Worker::Asleep) else {
+            return;
+        };
+        let next = match (self.send_one(), worker) {
+            (true, _) => Worker::Sending,
+            (false, Worker::Sending) => Worker::Leaving,
+            (false, _) => Worker::Asleep,
+        };
+        let quiet = if next == Worker::Sending {
+            USED_F_NO_NOTIFY
+        } else {
+            0
+        };
+        self.mem
+            .write_bytes(self.queues[1].used, &quiet.to_le_bytes());
+        self.worker = Some(next);
     }
 
     /// Takes a status write: FEATURES_OK only sticks if the driver took
@@ -214,7 +266,12 @@ impl DeviceRegisters for Regs {
     }
 
     fn barrier(&mut self) {
-        self.0.borrow_mut().unordered.set(false);
+        let mut d = self.0.borrow_mut();
+        d.unordered.set(false);
+        d.pace = d.pace.rotate_right(2);
+        for _ in 0..d.pace & 3 {
+            d.work();
+        }
     }
 }
 
@@ -436,6 +493,7 @@ fn frames_go_out_and_descriptors_come_back() {
     for i in 0..100u8 {
         assert!(card.send(&[i; 60]));
     }
+    card.flush();
     let d = dev.borrow();
     assert_eq!(d.sent.len(), 100, "more frames than descriptors");
     assert_eq!(d.sent[99], [99; 60]);
@@ -455,6 +513,7 @@ fn used_entries_are_read_after_their_index() {
         assert!(card.send(&[i; 60]));
         assert!(dev.borrow_mut().deliver(&[i; 60]));
         assert!(card.recv(&mut |f| got += f.len()));
+        card.flush();
     }
     assert_eq!((got, dev.borrow().sent.len()), (180, 3));
 }
@@ -521,6 +580,7 @@ fn a_pci_card_negotiates_sends_and_receives() {
     for i in 0..40u8 {
         assert!(card.send(&[i; 60]));
     }
+    card.flush();
     assert_eq!(dev.borrow().sent.len(), 40);
     assert!(dev.borrow_mut().deliver(&[7; 64]));
     let mut got = Vec::new();
@@ -552,6 +612,7 @@ fn firecracker_gets_enough_receive_buffers() {
             assert_eq!(f, [7; 60]);
             got += 1;
         }) {}
+        card.flush();
     }
     assert_eq!(got, sent, "every frame delivered is received");
 }
@@ -561,6 +622,7 @@ fn a_descriptor_given_back_twice_is_free_once() {
     let (card, dev) = card(Device::new());
     let mut card = card.unwrap();
     assert!(card.send(b"one"));
+    card.flush();
     {
         let mut d = dev.borrow_mut();
         let q = d.queues[1];
@@ -631,5 +693,142 @@ fn a_queue_notified_outside_the_registers_is_refused() {
         let (card, enabled) = probe(step, len, multiplier);
         assert_eq!(card.err(), outside, "{step} * {multiplier} in {len}");
         assert_eq!(enabled, 0, "never enabled");
+    }
+}
+
+/// What a card was told: frames sent, and times told of each queue since
+/// the probe.
+fn told(dev: &RefCell<Device>) -> (usize, [usize; 2]) {
+    let d = dev.borrow();
+    (d.sent.len(), [d.notifies[0] - 1, d.notifies[1]])
+}
+
+/// The card is told of a lone frame, or a lone buffer given back, at the
+/// flush that ends the poll, of a burst once for each [`TOLD_AT_ONCE`] and
+/// for the rest, and of nothing when there is nothing.
+#[test]
+fn a_card_is_told_once_for_many_frames() {
+    let (card, dev) = card(Device::new());
+    let mut card = card.unwrap();
+    card.flush();
+    assert_eq!(told(&dev), (0, [0, 0]));
+    assert!(card.send(b"lone"));
+    card.flush();
+    assert_eq!(told(&dev), (1, [0, 1]));
+    card.flush();
+    assert_eq!(told(&dev), (1, [0, 1]));
+    for _ in 0..40 {
+        assert!(card.send(b"burst"));
+    }
+    card.flush();
+    assert_eq!(
+        told(&dev),
+        (41, [0, 1 + 40usize.div_ceil(TOLD_AT_ONCE.into())])
+    );
+    assert!(dev.borrow_mut().deliver(b"in"));
+    assert!(card.recv(&mut |_| ()));
+    card.flush();
+    assert_eq!(told(&dev).1[0], 1);
+    assert!(!card.recv(&mut |_| ()));
+    card.flush();
+    assert_eq!(told(&dev).1[0], 1);
+}
+
+/// A frame the full queue refuses, or one too large, leaves those before it
+/// to be told of.
+#[test]
+fn a_refused_frame_leaves_the_others_to_be_told_of() {
+    let (card, dev) = card(Device::new());
+    let mut card = card.unwrap();
+    dev.borrow_mut().worker = Some(Worker::Asleep);
+    assert!(card.send(b"0"));
+    assert!(!card.send(&[0; FRAME_MAX + 1]));
+    card.flush();
+    assert_eq!(told(&dev).1, [0, 1]);
+    dev.borrow_mut().worker = Some(Worker::Asleep); // too slow for a burst
+    let slow = |_: &u16| {
+        let sent = card.send(b"next");
+        dev.borrow_mut().worker = Some(Worker::Asleep);
+        sent
+    };
+    assert_eq!((0..QUEUE_SIZE).take_while(slow).count(), 63);
+    card.flush();
+    while dev.borrow().worker != Some(Worker::Asleep) {
+        dev.borrow_mut().work();
+    }
+    assert_eq!(dev.borrow().sent.len(), 64);
+}
+
+/// A device that stops asking to be told just as the last frame is offered:
+/// wherever it is with those before, and however far it gets between any two
+/// looks of the driver, it sends that frame too.
+#[test]
+fn a_frame_offered_as_the_device_falls_asleep_is_sent() {
+    for (ahead, pace) in (0..20).flat_map(|n| (0..1 << 10).map(move |p| (n, p))) {
+        let (card, dev) = card(Device::new());
+        let mut card = card.unwrap();
+        dev.borrow_mut().worker = Some(Worker::Asleep);
+        dev.borrow_mut().pace = 0;
+        for _ in 0..TOLD_AT_ONCE {
+            assert!(card.send(b"first"));
+        }
+        for _ in 0..ahead {
+            dev.borrow_mut().work();
+        }
+        dev.borrow_mut().pace = pace;
+        assert!(card.send(b"last"));
+        card.flush();
+        while dev.borrow().worker != Some(Worker::Asleep) {
+            dev.borrow_mut().work();
+        }
+        let sent = dev.borrow().sent.len();
+        assert_eq!(sent, 17, "{ahead} steps ahead, pace {pace:#b}");
+    }
+}
+
+proptest! {
+    /// Whatever is sent and taken before a flush, and however far the
+    /// device is with what it was given, it is told of all of it: it sends
+    /// every frame the card took, in order, before it sleeps, and has every
+    /// receive buffer not holding a frame.
+    #[test]
+    fn no_frame_waits_unannounced(
+        polls in prop::collection::vec(
+            prop::collection::vec((0u8..4, 1usize..40), 0..6),
+            1..12,
+        ),
+        pace: u64,
+    ) {
+        let (card, dev) = card(Device::new());
+        let mut card = card.unwrap();
+        dev.borrow_mut().worker = Some(Worker::Asleep);
+        dev.borrow_mut().pace = pace;
+        let (mut taken, mut number) = (Vec::new(), 0u32);
+        let mut waiting = 0;
+        for poll in polls {
+            for (what, times) in poll {
+                for _ in 0..times {
+                    match what {
+                        0 => {
+                            number += 1;
+                            if card.send(&number.to_le_bytes()) {
+                                taken.push(number.to_le_bytes().to_vec());
+                            }
+                        }
+                        1 => waiting += usize::from(dev.borrow_mut().deliver(b"in")),
+                        2 => waiting -= usize::from(card.recv(&mut |_| ())),
+                        _ => dev.borrow_mut().work(),
+                    }
+                }
+            }
+            card.flush();
+            while dev.borrow().worker != Some(Worker::Asleep) {
+                dev.borrow_mut().work();
+            }
+            let d = dev.borrow();
+            prop_assert_eq!(&d.sent, &taken);
+            let free = u64::from(QUEUE_SIZE) - waiting as u64;
+            prop_assert_eq!(d.rx_offered(), free * BUF);
+        }
     }
 }
