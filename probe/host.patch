@@ -1,0 +1,160 @@
+diff --git a/xtask/src/versus/files.rs b/xtask/src/versus/files.rs
+index 733b1b8..646bc75 100644
+--- a/xtask/src/versus/files.rs
++++ b/xtask/src/versus/files.rs
+@@ -98,12 +98,19 @@ fn round(
+     check(expected, ask(vm, cell, &mut out)?)?;
+ 
+     let whole = dir.join("whole.rhz");
++    let before = rss(vm.pid());
+     let t0 = Instant::now();
+     done(vm, &Request::Suspend(cell))?;
+     let suspended = Instant::now();
+     let (bytes, export_id, parts) = save(vm, vmm, cell, None)?;
+     let saved = Instant::now();
+     write(&whole, &bytes)?;
++    let (large, small) = pages(&bytes);
++    eprintln!(
++        "PROBE save: {large} pages of 2 MiB, {small} of 4 KiB; until_connect {} us; VMM {before} MiB before, {} at the connection",
++        parts.connected.duration_since(suspended).as_micros(),
++        parts.at_connect
++    );
+     add(samples, "file_suspend_us", "us", micros(t0));
+     // Where the whole save's time goes, as the host sees it (not in the
+     // table: the design D17 figures are the ones above).
+@@ -141,14 +148,22 @@ fn round(
+     let bytes =
+         std::fs::read(&whole).map_err(|e| format!("cannot read {}: {e}", whole.display()))?;
+     let read = Instant::now();
++    let before = rss(vm.pid());
+     let (loaded, sent) = load(vm, vmm, bytes)?;
+     let replied = Instant::now();
++    let after = rss(vm.pid());
+     done(vm, &Request::Resume(loaded))?;
+     done(vm, &Request::Output(loaded))?;
+     let resumed = Instant::now();
+     let mut out = Vec::new();
+     check(expected, ask(vm, loaded, &mut out)?)?;
+     add(samples, "file_resume_us", "us", micros(t0));
++    eprintln!(
++        "PROBE load: bytes {} us, answer {} us; VMM {before} MiB before, {after} at the reply, {} at the answer",
++        sent.1.duration_since(sent.0).as_micros(),
++        resumed.elapsed().as_micros(),
++        rss(vm.pid())
++    );
+     for (name, value) in [
+         ("file_load_disk_us", gap(t0, read)),
+         ("file_load_until_connect_us", gap(read, sent.0)),
+@@ -280,8 +295,15 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
+     let ms = (3_000 + 250 * u32::from(mib)).to_string();
+     let spinner = run(vm, &[b"spin", b"gap", ms.as_bytes()], false)?;
+     done(vm, &Request::Output(spinner))?;
++    let before = rss(vm.pid());
+     let t0 = Instant::now();
+-    let (bytes, _, _) = save(vm, vmm, agent, None)?;
++    let (bytes, _, parts) = save(vm, vmm, agent, None)?;
++    let (large, small) = pages(&bytes);
++    eprintln!(
++        "PROBE save beside a cell: {large} pages of 2 MiB, {small} of 4 KiB; until_connect {} us; VMM {before} MiB before, {} at the connection",
++        parts.connected.duration_since(t0).as_micros(),
++        parts.at_connect
++    );
+     add(samples, "file_save_busy_us", "us", micros(t0));
+     let t0 = Instant::now();
+     let (copy, _) = load(vm, vmm, bytes)?;
+@@ -314,6 +336,7 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
+ /// When the bytes of a save reached the host: the guest's connection
+ /// admitted, its first byte and its last.
+ struct Arrival {
++    at_connect: u64,
+     connected: Instant,
+     first: Instant,
+     last: Instant,
+@@ -326,6 +349,7 @@ fn save(vm: &mut Vm, vmm: Vmm, cell: u32, since: Option<u64>) -> Result<(Vec<u8>
+     let transfer = Transfer::new(vmm)?;
+     let host = transfer.host;
+     let most = u64::from(MEMORY_MIB) << 20;
++    let pid = vm.pid();
+     let received = thread::spawn(move || -> Result<(Vec<u8>, Arrival)> {
+         let deadline = Instant::now() + STEP;
+         let mut stream = loop {
+@@ -338,6 +362,7 @@ fn save(vm: &mut Vm, vmm: Vmm, cell: u32, since: Option<u64>) -> Result<(Vec<u8>
+             thread::sleep(Duration::from_micros(100));
+         };
+         let connected = Instant::now();
++        let at_connect = rss(pid);
+         stream
+             .set_read_timeout(Some(STEP))
+             .map_err(|e| e.to_string())?;
+@@ -362,6 +387,7 @@ fn save(vm: &mut Vm, vmm: Vmm, cell: u32, since: Option<u64>) -> Result<(Vec<u8>
+         Ok((
+             bytes,
+             Arrival {
++                at_connect,
+                 connected,
+                 first,
+                 last,
+@@ -431,3 +457,38 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>) -> Result<(u32, (Instant, Instant
+ fn write(path: &Path, bytes: &[u8]) -> Result {
+     std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+ }
++
++/// Probe: resident MiB of the VMM `pid` and its children.
++fn rss(pid: u32) -> u64 {
++    let one = |pid: u32| {
++        let s = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
++        s.split(' ')
++            .nth(1)
++            .and_then(|n| n.parse::<u64>().ok())
++            .unwrap_or(0)
++            * 4096
++            >> 20
++    };
++    let kids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
++    let kids = kids.unwrap_or_default();
++    one(pid)
++        + kids
++            .split_whitespace()
++            .filter_map(|k| k.parse().ok())
++            .map(one)
++            .sum::<u64>()
++}
++
++/// Probe: 2 MiB and 4 KiB pages a snapshot file holds.
++fn pages(b: &[u8]) -> (usize, usize) {
++    let (at, n) = {
++        let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("four")) as usize;
++        let ranges = u16::from_le_bytes([b[14], b[15]]) as usize;
++        (
++            24 + 64 + word(20) * (6 + 35 + 66) * 8 + ranges * 16,
++            word(16),
++        )
++    };
++    let large = (0..n).filter(|i| b[at + i * 24 + 16] == 1).count();
++    (large, n - large)
++}
+diff --git a/xtask/src/vmm.rs b/xtask/src/vmm.rs
+index 3665cd4..aa713ef 100644
+--- a/xtask/src/vmm.rs
++++ b/xtask/src/vmm.rs
+@@ -737,7 +737,7 @@ fn qemu_vsock(cmd: &mut Command, vmm: Vmm, opts: &RunOptions) {
+ /// `park-idle-cells`), for in-kernel tests and cell benchmarks (the VMs
+ /// with a network card): virtio-pci on `q35`, virtio-mmio elsewhere.
+ fn qemu_balloon(cmd: &mut Command, vmm: Vmm, opts: &RunOptions) {
+-    if !opts.network {
++    if !opts.network || std::env::var_os("PROBE_NO_BALLOON").is_some() {
+         return;
+     }
+     if vmm == Vmm::QemuQ35 {
+@@ -829,7 +829,10 @@ fn firecracker_config(guest: &Guest, opts: &RunOptions, disk: Option<&Path>) ->
+         None => String::new(),
+     };
+     // As on QEMU (`qemu_balloon`).
+-    let balloon = if opts.network && matches!(guest, Guest::Rhizo(_)) {
++    let balloon = if opts.network
++        && std::env::var_os("PROBE_NO_BALLOON").is_none()
++        && matches!(guest, Guest::Rhizo(_))
++    {
+         ", \"balloon\": {\"amount_mib\": 0, \"deflate_on_oom\": false, \"free_page_reporting\": true}"
+     } else {
+         ""
