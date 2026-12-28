@@ -108,6 +108,8 @@ pub use barrier::domain_changes;
 pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
+#[cfg(feature = "ktest")]
+pub use budgets::{charged, next_deadline};
 use changes::*;
 #[cfg(feature = "control")]
 pub(crate) use changes::{export_room, exported, hold, recorded_handles};

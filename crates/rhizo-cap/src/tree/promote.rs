@@ -379,6 +379,7 @@ impl Tree {
             if to != HOST {
                 self.link(f.id, to);
             }
+            self.touch(f.id);
             debug_assert!(
                 !unreserved(self.node(f.id)),
                 "it fitted its parent's memory"

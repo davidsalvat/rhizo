@@ -4,7 +4,7 @@
 //! a first budget or deadline, every hook here is one relaxed load.
 
 use super::*;
-use rhizo_cap::{Error as TreeError, NetBudget, OnDeadline};
+use rhizo_cap::{Error as TreeError, NetBudget, OnDeadline, Tree};
 
 /// A budget or a deadline was ever set: only then do tree changes reach
 /// the sockets' buckets. A static, not a field of the host: a control
@@ -14,7 +14,7 @@ static ANY: AtomicBool = AtomicBool::new(false);
 
 /// The earliest running deadline, in the monotonic nanoseconds of
 /// [`now_ns`]; `u64::MAX` while there is none. It may be early (its cell
-/// ended), never late. A static for the same reason as [`ANY`].
+/// ended or was suspended), never late. A static for the same reason as [`ANY`].
 static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Whether a deadline is due (design D4): one relaxed load, and the clock
@@ -35,10 +35,13 @@ pub(super) fn clock() -> u64 {
     if any() { now_ns() } else { 0 }
 }
 
-fn budget(b: NetBudget) -> rhizo_net::Budget {
-    rhizo_net::Budget {
-        bps: b.bps,
-        conns: b.conns,
+/// `tree` changed: the sockets' buckets follow (design D2), under the
+/// lock the change was made under, so that no system call finds the new
+/// tree with an old budget; and [`deadline_due`] the clocks set.
+pub(super) fn follow(net: &mut Net, tree: &mut Tree) {
+    net.follow_budgets(tree);
+    if let Some(clock) = tree.take_clock() {
+        NEXT_DEADLINE.fetch_min(clock, Ordering::Relaxed);
     }
 }
 
@@ -90,29 +93,10 @@ impl Host {
         if !any() {
             return Vec::new();
         }
-        self.tree_mut(|t| t.take_expired(now)).unwrap_or_default()
-    }
-
-    /// The tree changed: gives every network the bucket its cell charges
-    /// (design D2), and the next deadline to [`deadline_due`]. Called by
-    /// `tree_mut` once a budget or deadline was set.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn budgets_changed(&mut self) {
-        let tree = self.tree.get();
-        let mut rows = Vec::new();
-        for n in tree.iter() {
-            let id = n.id();
-            if let Some(owner) = tree.owner(id)
-                && let Some(b) = tree.own_net(owner)
-            {
-                rows.push((id, owner, budget(b)));
-            }
-        }
-        rows.sort_unstable_by_key(|&(n, ..)| n);
-        let next = tree.next_deadline().unwrap_or(u64::MAX);
+        let due = self.tree_mut(|t| t.take_expired(now)).unwrap_or_default();
+        let next = self.tree.get().next_deadline().unwrap_or(u64::MAX);
         NEXT_DEADLINE.store(next, Ordering::Relaxed);
-        with_net(|net| net.set_budgets(&rows));
+        due
     }
 
     /// Cell `id` is suspended or made a template: its deadline's clock
@@ -145,4 +129,18 @@ impl Host {
             self.tree_mut(|t| t.resume(id, now));
         }
     }
+}
+
+/// The cell whose budget cell `id`'s sockets charge, and what is left of it.
+#[cfg(feature = "ktest")]
+pub fn charged(id: u32) -> Option<(u32, NetBudget)> {
+    let (owner, b) = with_net(|net| net.charged(id))?;
+    let (bps, conns) = (b.bps, b.conns);
+    Some((owner, NetBudget { bps, conns }))
+}
+
+/// When [`deadline_due`] looks again.
+#[cfg(feature = "ktest")]
+pub fn next_deadline() -> u64 {
+    NEXT_DEADLINE.load(Ordering::Relaxed)
 }

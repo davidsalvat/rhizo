@@ -310,12 +310,15 @@ proptest! {
             // Promoted itself at its own request, where nothing caps it.
             let _ = t.reparent(TOP, HOST, Actor::Cell(1), &none, 0, &mut || 900);
         }
+        let mut followed = crate::tests::Followed::default();
+        followed.follow(&mut t);
         let mut today = t.clone();
         let want = today.end(TOP, 0, &mut fresh()).unwrap();
         let (_, got) = run_seen(&mut t, Does::End, &[], |t| offers_at_most(t, &today));
         for (_, to, _) in &got.owed {
             prop_assert!(got.promoted.contains(to), "{} was not kept", to);
         }
+        followed.follow(&mut t);
         prop_assert_eq!(told(got.clone()), told(want));
         let asked = |t: &Tree| t.asked_most().map(|a| (a.most, a.all));
         prop_assert_eq!(asked(&t), asked(&today));
