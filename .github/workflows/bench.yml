@@ -1,11 +1,11 @@
 name: bench
 
-# Probe only, never merged. Saves of the 128 MiB agent and of CPython on
-# three builds taken in turn on one machine: main, the saves in steps (task
-# 3.1b of speed-up-snapshot-transfers), and those with the loads in parts.
-# Rows "idle" are a VM's saves with no other cell, the first one apart in the
-# first PROBE line of each log; rows "busy" are a VM whose first save goes on
-# beside a cell that computes.
+# Probe only, never merged. The longest wait of a cell that computes beside a
+# save alone and beside a load alone, of the 128 MiB agent, on three builds
+# taken in turn on one machine: main, the saves in steps (task 3.1b of
+# speed-up-snapshot-transfers), and those with the loads in parts. Also a
+# load in a fresh VM and after saves, and what the control loop did in its
+# longest passes.
 on:
   workflow_dispatch:
 
@@ -14,17 +14,17 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: main:de806a024ce3a5d65b253869d1a3a04d84304b26 saves:fff682b3293183da87556b59d4dae7a24cbab28f both:2bcf3ce7c6798517e7b418c7283158f314e45ad8
+  BUILDS: main:bb271770bae62af3ecac6cd0d7141244dcc83b6e saves:8d86c7479b899eca05b0769c0559aaa26ee90858 both:2bcf3ce7c6798517e7b418c7283158f314e45ad8
 
 jobs:
   agent:
-    name: Saves of the agent, machine ${{ matrix.machine }}
+    name: Waits beside a save, machine ${{ matrix.machine }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2]
+        machine: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,20 +37,18 @@ jobs:
         run: grep -m1 "model name" /proc/cpuinfo; nproc; ls -l /dev/kvm
       - name: The builds in turn
         run: |
-          mkdir -p out
-          cp probe/host.patch /tmp/host.patch
+          mkdir -p out /tmp/probe
+          cp probe/files.rs probe/kernel.py /tmp/probe/
           order=($BUILDS)
           for round in 1 2 3 4; do
             for b in "${order[@]}"; do
-              label=${b%%:*}; ref=${b#*:}
-              git checkout -q "$ref" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
-              git apply /tmp/host.patch
-              for first in idle busy; do
-                name="$label-$first-$round"
-                if [ "$first" = busy ]; then export PROBE_BUSY_FIRST=1; else unset PROBE_BUSY_FIRST; fi
-                cargo xtask --arch x86_64 compare --vmm firecracker --mib 128 --runs 1 --output "out/$name.json" > "out/$name.log" 2>&1 || echo "$name failed: $?"
-                grep -aE 'PROBE|file_|^FAILED|skipped' "out/$name.log" | cut -c1-220 | sed "s/^/$name /" || true
-              done
+              name="${b%%:*}-$round"
+              git reset -q --hard
+              git checkout -q "${b#*:}" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
+              cp /tmp/probe/files.rs xtask/src/versus/files.rs
+              python3 /tmp/probe/kernel.py
+              cargo xtask --arch x86_64 compare --vmm firecracker --mib 128 --runs 1 --output "out/$name.json" > "out/$name.log" 2>&1 || { echo "$name failed: $?"; tail -5 "out/$name.log"; }
+              grep -aE 'PROBE|^FAILED|[Ss]kipped' "out/$name.log" | cut -c1-220 | sed "s/^/$name /" || true
             done
             # Another build is the first of the next round.
             order=("${order[@]:1}" "${order[0]}")
@@ -58,35 +56,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-saves-${{ matrix.machine }}
-          path: out/
-  cpython:
-    name: What a save of CPython holds its CPU for
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup
-        with:
-          qemu: qemu-system-x86
-          sources: "true"
-      - name: The machine
-        run: grep -m1 "model name" /proc/cpuinfo; nproc; ls -l /dev/kvm
-      - name: The metrics, five boots of each build
-        run: |
-          mkdir -p out
-          for i in 1 2 3 4 5; do
-            for b in $BUILDS; do
-              name="${b%%:*}-$i"
-              git checkout -q "${b#*:}" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
-              cargo xtask --arch x86_64 bench --cells-only --vmm firecracker --output "out/$name.json" > "out/$name.log" 2>&1 || { echo "$name failed: $?"; tail -5 "out/$name.log"; }
-              grep -aE 'cpython_(save|load)|rhizo-save|cell\.(resume|suspend|kill|fork)|^FAILED' "out/$name.log" | cut -c1-220 | sed "s/^/$name /" || true
-            done
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: probe-cpython-saves
+          name: probe-waits-${{ matrix.machine }}
           path: out/
