@@ -1633,6 +1633,7 @@ fn a_cell_with_nothing_left_is_refused() {
         "only the reserve is left"
     );
     let (ids, counted) = (crate::cell::next_id(), asked(&host));
+    while crate::audit::take().is_some() {}
     assert!(host.wake(asker));
     let refused = "\nfull\nreparent 12\npromote 12\nasked\n";
     host.run(|h| said(h, asker, "\nasked\n") && h.asleep(asker));
@@ -1642,6 +1643,14 @@ fn a_cell_with_nothing_left_is_refused() {
     let took = u64::from(crate::cell::next_id() - ids);
     assert_eq!(asked(&host) - counted, took, "what the refused ones took");
     assert_eq!(after, before, "a refused move changes nothing");
+    let told: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.kind == crate::audit::Kind::Tree && r.cell == asker)
+        .map(|r| r.detail)
+        .collect();
+    assert_eq!(
+        told,
+        [&b"reparent refused: ENOMEM"[..], b"promote refused: ENOMEM"]
+    );
     assert!(host.wake(asker));
     let done = "\nasked\nreparent 0\npromote 0\nasked\n";
     host.run(|h| said(h, asker, "\nasked\nreparent") && h.asleep(asker));

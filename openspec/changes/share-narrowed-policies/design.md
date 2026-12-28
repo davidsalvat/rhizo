@@ -20,6 +20,11 @@ ends with `NoMemory`: what was made is dropped, and the tree is as it was.
   move's shares already follows: a parent can cut its child's network then
   too.
 
+A narrowing that is refused has not happened: the cell keeps the wider
+policy it had, and runs under it. So the refusal reaches the asker as an
+error of its own (`ENOMEM`), never as done in part, and one asked by a cell
+is an audit record, like the requests refused with `EACCES`.
+
 ## D2. One narrowed policy for the cells that share one
 
 Task 1.2 writes this part before its code.
