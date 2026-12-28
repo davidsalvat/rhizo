@@ -1438,6 +1438,12 @@ impl Tree {
         self.set_top(id, CLOSING, true)
     }
 
+    /// Unmarks closing cell `id`, still sealed: its cells may run again,
+    /// and its walk puts them back.
+    pub fn unmark(&mut self, id: u32) -> Result<(), Error> {
+        self.set_top(id, CLOSING, false)
+    }
+
     /// Sets `pending` on cell `id`: a kill or an end waits there for memory
     /// for its walk, and seals what it refuses (design D5).
     pub fn pend(&mut self, id: u32) -> Result<(), Error> {

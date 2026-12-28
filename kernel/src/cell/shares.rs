@@ -326,11 +326,14 @@ impl Host {
     /// cells share by weight. Without memory for that, the cells that
     /// ended go from them, which takes none, and the others keep theirs, a
     /// promoted cell its part of the domain it left and the caps above it
-    /// there, until [`reshare_late`](Self::reshare_late) finds some.
+    /// there, until [`reshare_late`](Self::reshare_late) finds some. In a
+    /// part of a walk it waits for the walk's end.
     #[inline(always)]
     pub(super) fn reshare_ended(&mut self) {
-        if self.by_weight {
-            self.reshare_without();
+        match self.by_weight {
+            true if self.walks.in_part => self.walks.unshared = true,
+            true => self.reshare_without(),
+            false => {}
         }
     }
 

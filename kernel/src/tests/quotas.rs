@@ -61,6 +61,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_while_parked),
+    ktest_case!(a_first_limit_while_copies_run),
     ktest_case!(files_a_copy_still_holds_are_not_set_aside),
     ktest_case!(files_copies_write_are_theirs),
     ktest_case!(files_of_a_suspended_copy_are_its_own),
@@ -1968,6 +1969,43 @@ fn a_first_limit_while_parked() {
         let [live, parked] = counts;
         assert!(parked <= live && live - parked <= 4, "{parked} of {live}");
     }
+}
+
+/// Spec `isolation`, "First limit beside a copy", while its copies write and
+/// end on other CPUs, if there are any: whatever they do meanwhile, nothing is
+/// set aside that is not there, and the cell keeps its place, asleep or not.
+fn a_first_limit_while_copies_run() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+    until_said(&mut host, id, b"filled\n");
+    let copies = host.fork(id, 3).expect("copies");
+    for &copy in &copies {
+        assert!(host.write_file(copy, b"/go", b""));
+    }
+    // Set and lifted again and again: each limit is a first one.
+    let (limit, mut sets) = (32 * (1 << 20) / FRAME_SIZE, 0);
+    host.run_until(crate::cell::now_ns() + 20_000_000_000, |h| {
+        first_limit(h, id, if sets % 2 == 0 { limit } else { u64::MAX });
+        sets += 1;
+        if sets == 20 {
+            assert!(h.kill(copies[0]));
+        }
+        sets == 41
+    });
+    assert_eq!(sets, 41, "in time");
+    for &copy in &copies[1..] {
+        assert!(host.kill(copy));
+    }
+    aside_is_free();
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    for (file, said) in [(&b"/go"[..], &b"exhausted\n"[..]), (b"/back", b"gone\n")] {
+        assert!(host.write_file(id, file, b""));
+        until_said(&mut host, id, said);
+        aside_is_free();
+    }
+    takes(&mut host, promised, 32);
 }
 
 /// Spec `isolation`, "A file a copy still holds": beside a cell that took all

@@ -36,7 +36,7 @@ pub use counts::{Count, Counts, KEEP_NS};
 pub use fair::{Fair, Share};
 pub use gangs::Gangs;
 pub use idle::IdleTimer;
-pub use pace::{ASKS_NS, PASS_NS, Pace, Turn};
+pub use pace::{ASKS_NS, PASS_NS, Pace, Turn, steps};
 pub use sets::Sets;
 pub use stopped::Stopped;
 
