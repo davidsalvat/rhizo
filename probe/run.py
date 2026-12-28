@@ -1,3 +1,5 @@
+import ctypes
+LIBC = ctypes.CDLL(None, use_errno=True)
 """Alternates kernels of several commits on one machine; one JSON line per boot."""
 import glob, json, os, random, socket, subprocess, sys, threading, time
 
@@ -108,8 +110,8 @@ def boot(kind, kernel, vmm="qemu"):
                    "drives": [], "network-interfaces": [],
                    "machine-config": {"vcpu_count": 1, "mem_size_mib": 1024}}, open("fc.json", "w"))
         cmd = ["./fc", "--no-api", "--config-file", "fc.json", "--level", "Error"]
-    elif vmm == "ch" and kind == "agent":
-        cmd = ["./ch", "--cpus", "boot=1", "--memory", "size=256M", "--console", "off", "--kernel", kernel,
+    elif vmm in ("ch", "choff") and kind == "agent":
+        cmd = ["./ch", "--cpus", "boot=1" + (",core_scheduling=off" if vmm == "choff" else ""), "--memory", "size=256M", "--console", "off", "--kernel", kernel,
                "--cmdline", "console=e9 exit=ch-acpi leave-free", "--serial", "off", "--debug-console", "tty"]
     elif vmm == "ch":
         args = "console=e9 exit=ch-acpi leave-free bench=server cells=10000 secs=3"
@@ -129,6 +131,9 @@ def boot(kind, kernel, vmm="qemu"):
             for t in os.listdir(f"/proc/{p.pid}/task"):
                 if open(f"/proc/{p.pid}/task/{t}/comm").read().strip() == "vcpu0":
                     vcpu = int(t); os.sched_setaffinity(vcpu, {3} if pin else {0, 1, 2, 3})
+                    c = ctypes.c_ulong(0)
+                    rc = LIBC.prctl(62, 0, ctypes.c_ulong(vcpu), 0, ctypes.byref(c))
+                    backing |= {"cookie": int(c.value != 0) if rc == 0 else -1}
         if vcpu:
             ran, waited, _ = map(int, open(f"/proc/{p.pid}/task/{vcpu}/schedstat").read().split())
             st = [int(x) for x in open("/proc/stat").readline().split()[1:]]
@@ -162,7 +167,7 @@ while time.time() < end:
     for name, commit in todo:
         if time.time() > end + 60:
             break
-        os.environ["PINNED"] = str(r % 2)
+        os.environ["PINNED"] = str(r % 2) if os.environ.get("ALWAYS_FREE") != "1" else "0"
         small, kind = name.startswith("small-"), name.removeprefix("small-")
         if small:
             thp("never")
