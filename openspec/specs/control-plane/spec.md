@@ -1198,3 +1198,87 @@ of its own, or more of it, `--mem`.
 #### Scenario: Ended by its own limit
 - **WHEN** a cell with `--mem` ends because a page it needs is past that limit
 - **THEN** `rhizo run` gives the limit and names a larger `--mem`
+
+### Requirement: Volume commands
+`rhizo up --store FILE` SHALL give the VM a store, making the file if it
+is missing and refusing one another VM uses. `rhizo volume create`, `ls`
+and `rm` SHALL make, list and remove volumes while the VM runs; removing
+one that a cell holds SHALL be refused.
+
+#### Scenario: Volume life
+- **WHEN** a volume is created, granted, removed while held, revoked and removed again
+- **THEN** the first removal is refused, the second succeeds, and `rhizo volume ls` no longer shows it
+
+#### Scenario: Store in use
+- **WHEN** a second `rhizo up` names the store of a running VM
+- **THEN** it is refused before a VM starts
+
+### Requirement: Giving a cell a volume
+`rhizo run --volume NAME:PATH[:rw]` SHALL grant the volume before the
+cell's first instruction, `rhizo grant volume` SHALL grant it to a
+running cell, both read-only unless write is asked for, and
+`rhizo load --bind-volume LABEL=NAME[:rw]` SHALL bind it to a loaded cell,
+telling the user when the volume changed since the save. A scoped client
+SHALL be refused all of them.
+
+#### Scenario: Read-only by default
+- **WHEN** a cell is run with `--volume data:/data` and another with `--volume data:/data:rw`
+- **THEN** the first cannot write under `/data` and the second can
+
+#### Scenario: Scoped client
+- **WHEN** a client of a scoped socket asks to grant a volume to a cell of its subtree
+- **THEN** it is refused and the refusal is audited
+
+### Requirement: Volumes in the control protocol
+Volume requests, and volumes in `run` and `load`, SHALL be part of a
+control protocol version of their own; a request that names a volume
+SHALL NOT be sent to a kernel of an earlier version.
+
+#### Scenario: Older kernel
+- **WHEN** `rhizo` speaking to a kernel of an earlier protocol version is asked to run a cell with a volume
+- **THEN** it reports that the kernel is too old and starts nothing
+
+### Requirement: Growing volumes and the store
+`rhizo volume grow` SHALL raise a volume's size or files while the VM runs, and
+`rhizo volume create --max-size` SHALL say how far it can grow.
+`rhizo volume ls` SHALL show each volume's size, the largest it can be and,
+while the kernel has it attached, what is used of it. `rhizo up --store-size` larger than an existing store SHALL make it
+larger, and a smaller one SHALL be refused. A scoped client SHALL be refused a
+growth, and the refusal SHALL be audited.
+
+#### Scenario: Grown over a restart
+- **WHEN** a volume is grown, filled past its first size, and the VM is stopped and started again
+- **THEN** a cell reads all of it and `rhizo volume ls` shows the new size
+
+#### Scenario: Larger store
+- **WHEN** `rhizo up` names an existing store of 1 GiB with `--store-size 2G`
+- **THEN** its volumes are as they were and there is room for a new one that did not fit before
+
+#### Scenario: Scoped client asks for a growth
+- **WHEN** a client of a scoped socket asks to grow a volume
+- **THEN** it is refused, the refusal is audited and the volume is as it was
+
+### Requirement: Room of a new volume
+Without `--max-size` a volume SHALL be able to grow to four times its size, but
+to no more than a quarter of the largest hole in the store, or to its size if
+that is more. With `--max-size` it SHALL get that room or be refused. The reply
+SHALL say how far it can grow. Its number of files SHALL be able to grow to the
+most a volume can have if the largest hole holds two such volumes, and SHALL
+stay as made otherwise.
+
+#### Scenario: Two of a size
+- **WHEN** a volume of 4 GiB is made in a new store of the default size without `--max-size`, and then another
+- **THEN** both are made
+
+#### Scenario: Largest size that does not fit
+- **WHEN** a volume is made with a `--max-size` larger than any hole in the store
+- **THEN** it is refused and the store is as it was
+
+### Requirement: Warning of a full host
+`rhizo up`, `rhizo volume create` and `rhizo volume grow` SHALL warn when what
+all volumes of the store may still take is more than its file system has free,
+and SHALL go on.
+
+#### Scenario: More than there is
+- **WHEN** a volume larger than the free space of the store's file system is made
+- **THEN** it is made, and the command says how much is free and how much the volumes may take
