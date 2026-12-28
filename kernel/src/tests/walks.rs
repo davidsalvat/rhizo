@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_promoted_cell_gives_back_what_ended_channels_held),
     ktest_case!(a_promoted_cell_owes_its_part_of_a_cap),
     ktest_case!(a_promoted_subtree_keeps_some_cells_and_ends_others_for_memory),
+    ktest_case!(a_small_end_says_which_cell_it_does_not_keep),
     ktest_case!(children_not_kept_end_by_parts_and_say_why),
     ktest_case!(other_domains_keep_their_slices_during_a_kill),
     ktest_case!(a_forking_cell_under_a_killed_top),
@@ -913,6 +914,43 @@ fn a_promoted_subtree_keeps_some_cells_and_ends_others_for_memory() {
     let mut want = [top, source];
     want.sort_unstable();
     assert_eq!(kept, want);
+    assert!(host.wake(source));
+    until_printed(&mut host, source, "ready\nwritten\n");
+    for id in [source, top] {
+        assert!(host.kill(id));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// The same at an end so small that it is done in one step: the cell whose
+/// limit cannot hold its private copies ends, audited with why, and its
+/// sibling is kept.
+fn a_small_end_says_which_cell_it_does_not_keep() {
+    let mut host = looking_host();
+    let parent = root_for_many(&mut host);
+    let top = spawn(&mut host, "idle", &[]);
+    let source = spawn(&mut host, "scoped", &[b"write", b"2"]);
+    until_printed(&mut host, source, "ready\n");
+    place_kept(&mut host, top, parent, limits(32, 8));
+    let spec = Spec {
+        limits: limits(8, 1),
+        ..Spec::default()
+    };
+    host.adopt(source, top, spec, Actor::Host).expect("placed");
+    let sibling = host.fork(source, 1).expect("fork")[0];
+    let quota = Quota {
+        memory: (1 << 20) + (1 << 19),
+        sockets: 0,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(sibling, quota, 0), "less than it holds");
+    crate::audit::forget();
+    host.take_finished();
+    assert!(host.kill(parent));
+    let ended = host.finished(sibling).map(|f| f.ending);
+    assert_eq!(ended, Some(Ending::Killed), "in one step");
+    let why = b"no memory for its own copies".to_vec();
+    assert_eq!(told_unkept(), [(sibling, why)]);
     assert!(host.wake(source));
     until_printed(&mut host, source, "ready\nwritten\n");
     for id in [source, top] {
