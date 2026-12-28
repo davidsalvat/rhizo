@@ -289,11 +289,12 @@ fn joined_stays_in_the_kernel<F: EntryFormat>() {
 
 /// The run is checked at the resume, whatever the bit says: not one page
 /// (two frames swapped), a page of other flags, a frame shared since the
-/// save, a wipe range over a page, or a page already restored. Each time
+/// save or kept for nobody, a wipe range over a page, or a page already
+/// restored. Each time
 /// the pages come back one by one, holding what they held.
 fn the_resume_checks_the_run<F: EntryFormat>() {
     type Spoil = fn(&mut Snapshot, &mut ByFrame, u64);
-    let cases: [(&str, bool, Spoil); 6] = [
+    let cases: [(&str, bool, Spoil); 7] = [
         ("in order", false, |_, _, _| {}),
         ("swapped", true, |_, _, _| {}),
         ("flags", false, |s, _, _| {
@@ -302,6 +303,9 @@ fn the_resume_checks_the_run<F: EntryFormat>() {
         }),
         ("shared", false, |_, f, page| {
             f.share(page + 100 * FRAME_SIZE, PageSize::Small)
+        }),
+        ("kept", false, |_, f, page| {
+            f.0.kept.push(page + 100 * FRAME_SIZE)
         }),
         ("wiped", false, |s, _, _| {
             let mut state = s.tree();
