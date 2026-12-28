@@ -224,11 +224,41 @@ impl Lazy {
     #[cold]
     #[inline(never)]
     fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, i: usize) -> bool {
-        let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), i));
+        let mut done = false;
+        if self.pending[i] & JOINS != 0 {
+            let run = self.snapshot.joined(i).unwrap_or(i..i + 1);
+            let there = run.map(|i| self.there(meter, i)).sum();
+            done = meter.restoring(there, || {
+                self.restore_joined(i, pt, &mut cell_frames(meter))
+            });
+        }
+        if !done && self.pending[i] != DONE {
+            let there = self.there(meter, i);
+            done = meter.restoring(there, || self.restore(pt, &mut cell_frames(meter), i));
+        }
         if self.left == 0 {
-            meter.expect(0);
+            meter.expect(0, 0);
         }
         done
+    }
+
+    /// Frames of page `i`, not restored yet, that `meter` expects and the
+    /// snapshot holds. One others shared as it was counted, and no longer do,
+    /// is expected from now on.
+    fn there(&mut self, meter: &Meter, i: usize) -> u64 {
+        let page = self.snapshot.page(i);
+        let Data::Frame(phys) = page.data else {
+            return 0;
+        };
+        let count = counts(page.size, self.snapshot.meter().is_some());
+        if self.pending[i] & COUNTED == 0 {
+            if is_kept(phys) || KernelFrames.is_shared(phys, page.size) {
+                return 0;
+            }
+            self.pending[i] |= COUNTED;
+            meter.expect_more(count);
+        }
+        count
     }
 
     fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, i: usize) -> bool {
@@ -293,13 +323,13 @@ impl Lazy {
         false
     }
 
-    /// Frames the pages still pending take as they are restored: theirs,
-    /// but for those others share, and their page tables. For a meter to
-    /// count: [`unmapped`](Self::unmapped) takes from it what it finds here.
+    /// Has `meter` count the frames the pages still pending take as they are
+    /// restored: theirs, but for those others share, and their page tables.
+    /// [`unmapped`](Self::unmapped) takes from it what it finds here.
     /// A cell of a family of forks counts those it shares as well.
-    pub(super) fn needs(&mut self) -> u64 {
+    pub(super) fn count_in(&mut self, meter: &Meter) {
         let member = self.snapshot.meter().is_some();
-        let mut frames = 0;
+        let (mut frames, mut there) = (0, 0);
         let mut last = [u64::MAX; 3];
         for i in 0..self.pending.len() {
             if self.pending[i] == DONE {
@@ -315,6 +345,9 @@ impl Lazy {
             if !shared {
                 self.pending[i] |= COUNTED;
                 frames += counts(page.size, member);
+                if let Data::Frame(_) = page.data {
+                    there += counts(page.size, member);
+                }
             }
             // A table of each level but the root, which is there; a 2 MiB
             // page needs none of the last.
@@ -325,7 +358,7 @@ impl Lazy {
                 *last = table;
             }
         }
-        frames
+        meter.expect(frames, there);
     }
 
     /// Bytes of the pages still pending that need frames of their own (not
@@ -351,7 +384,7 @@ impl Lazy {
         let first = self.snapshot.first_from(addr);
         let member = self.snapshot.meter().is_some();
         let mut end = first;
-        let (mut frames, mut whole) = (0, true);
+        let (mut frames, mut there, mut whole) = (0, 0, true);
         while end < self.pending.len() {
             let page = self.snapshot.page(end);
             if page.virt + page.size.bytes() > addr + len {
@@ -359,6 +392,9 @@ impl Lazy {
             }
             if self.pending[end] & COUNTED != 0 {
                 frames += counts(page.size, member);
+                if let Data::Frame(_) = page.data {
+                    there += counts(page.size, member);
+                }
             }
             whole &= self.pending[end] != DONE;
             end += 1;
@@ -374,10 +410,16 @@ impl Lazy {
         {
             frames += 1;
         }
+        // Their frames are the cell's to take again.
+        for i in first..end {
+            if self.pending[i] != DONE {
+                self.snapshot.give_up(i);
+            }
+        }
         self.discard(addr, len);
-        meter.expect_less(frames);
+        meter.expect_less(frames, there);
         if self.left == 0 {
-            meter.expect(0);
+            meter.expect(0, 0);
         }
     }
 

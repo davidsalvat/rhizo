@@ -111,7 +111,8 @@ fn module_budgets_are_set_aside() {
     // by a suspended one. What their queues count stays set aside besides
     // (change `keep-room-for-queues`), so it is left out here.
     let whole = |host: &mut Host, mib: u64, cells: &[u32], more: u64, when: &str| {
-        let used = |&c: &u32| host.charged_frames(c).expect("live");
+        // What a snapshot still holds of a resumed one is in use too.
+        let used = |&c: &u32| host.charged_frames(c).expect("live") + host.frames_to_come(c);
         let used: u64 = cells.iter().map(used).sum::<u64>() + more;
         let twice = hierarchy::counted_twice(host, cells.iter().copied());
         let set = memory::RESERVE.promised() - twice;
