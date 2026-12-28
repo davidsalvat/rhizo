@@ -914,7 +914,7 @@ fn calls_a_file_makes_up_harm_only_its_cell() {
 /// Cell `id`, a `peers target` resumed or loaded, ran its handler once, for
 /// a `SIGTERM` with `code` and no sender, and ended by itself. (Under its
 /// new number it then tries to signal cell 1.)
-fn one_sigterm(host: &Host, id: u32, code: i32) {
+pub(super) fn one_sigterm(host: &Host, id: u32, code: i32) {
     let (ending, out) = ended(host, id);
     assert_eq!(ending, Ending::Exit(0));
     let handled: Vec<&str> = out.lines().filter(|l| l.contains("SIGTERM")).collect();
@@ -943,7 +943,7 @@ fn a_notice_filed_before_a_resume_follows_the_cell() {
 const THROUGH: &str = "read: -1 errno 9\nobserve: -1 errno 13\ninput: -1 errno 13\n";
 
 /// A `peers target` root, once its handler is in.
-fn target_root(host: &mut Host) -> u32 {
+pub(super) fn target_root(host: &mut Host) -> u32 {
     let target = spawn(host, "peers", &[b"target"]);
     while host.output(target) != Some(b"ready\n") {
         host.step();

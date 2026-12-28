@@ -225,7 +225,10 @@ fn a_transfer_moves_beside_a_cell_on_another_cpu() {
             turn.moved(ASKS_NS);
         }
         let from = now_ns();
-        assert_eq!(h.part_meanwhile(&mut stream, turn), None);
+        assert_eq!(
+            h.meanwhile(turn, |h, until| h.part(&mut stream, until)),
+            None
+        );
         moved += now_ns() - from;
         turns > TURNS
     });
@@ -257,7 +260,7 @@ fn a_transfer_leaves_cells_their_slices() {
         let mut stream =
             Stream::fetching([0; 4], 0, 1, Load::new(1).expect("room")).expect("a socket");
         let due = running && turn.is_due();
-        match h.part_meanwhile(&mut stream, turn) {
+        match h.meanwhile(turn, |h, until| h.part(&mut stream, until)) {
             Some(end) => {
                 assert!(due && end.is_err(), "{end:?}");
                 turns += 1;

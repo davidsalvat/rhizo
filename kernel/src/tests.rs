@@ -57,6 +57,7 @@ mod packages;
 mod prof;
 mod quotas;
 mod requests;
+mod saves;
 mod shares;
 mod sharing;
 mod signals;
@@ -87,6 +88,7 @@ const AREAS: &[&[TestCase]] = &[
     images::ALL,
     snapshots::ALL,
     loads::ALL,
+    saves::ALL,
     fork::ALL,
     stack::ALL,
     libc::ALL,

@@ -107,6 +107,17 @@ impl Host {
     /// that failed until all it held went back. Its socket is released when
     /// no more moves over it; one let go before is [`cut`](Stream::cut).
     pub fn part(&mut self, stream: &mut Stream, until_ns: u64) -> Option<Result<(), Transfer>> {
+        self.part_of(stream, None, until_ns)
+    }
+
+    /// [`part`](Self::part) of a stream that sends the file of a save
+    /// (`from`), read from the snapshot beside it while its cell has that.
+    pub fn part_of(
+        &mut self,
+        stream: &mut Stream,
+        mut from: Option<(&mut saves::Saved, Option<&Snapshot>)>,
+        until_ns: u64,
+    ) -> Option<Result<(), Transfer>> {
         let end = loop {
             let now = now_ns();
             if let Some(e) = stream.ended {
@@ -114,7 +125,7 @@ impl Host {
                     break Err(e);
                 }
             } else {
-                match self.turn(stream, now) {
+                match self.turn(stream, &mut from, now) {
                     Ok(true) => break Ok(()),
                     Ok(false) => {}
                     Err(e) => {
@@ -135,7 +146,12 @@ impl Host {
     /// One turn of `stream`: the card polled, then the connection, the
     /// token or its bytes moved. Returns whether it is done; fails once
     /// fewer than [`TRANSFER_STEP`] bytes moved in [`TRANSFER_STALL_NS`].
-    fn turn(&mut self, stream: &mut Stream, now: u64) -> Result<bool, Transfer> {
+    fn turn(
+        &mut self,
+        stream: &mut Stream,
+        from: &mut Option<(&mut saves::Saved, Option<&Snapshot>)>,
+        now: u64,
+    ) -> Result<bool, Transfer> {
         use rhizo_net::Error;
         let Some(h) = stream.socket else {
             // Out of the lock that cells' own calls take.
@@ -170,7 +186,7 @@ impl Host {
                     Err(e) => Err(Transfer::Net(e)),
                 };
             }
-            stream.way.step(net, h)
+            stream.way.step(net, h, from)
         })?;
         let Some(n) = moved else {
             stream.release();
@@ -221,6 +237,18 @@ impl Stream {
             sent: 0,
             shut: false,
         };
+        Self::open(ip, port, token.to_le_bytes().to_vec(), way)
+    }
+
+    /// Opens a transfer that sends the file of a save as
+    /// [`sending`](Self::sending) does, read as it goes
+    /// ([`part_of`](Host::part_of)).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn file(ip: [u8; 4], port: u16, token: u64) -> Result<Self, Transfer> {
+        let way = Way::File { shut: false };
         Self::open(ip, port, token.to_le_bytes().to_vec(), way)
     }
 
@@ -354,6 +382,12 @@ enum Way {
         sent: usize,
         shut: bool,
     },
+    /// The file of a save out, as [`Out`](Self::Out).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    File { shut: bool },
     /// A load's file in.
     #[cfg_attr(
         not(feature = "control"),
@@ -369,9 +403,30 @@ enum Way {
     Ask { shut: bool, answer: Vec<u8> },
 }
 
+/// The end of a send, every byte given to the socket of `h`: `None` when the
+/// host, having read everything, closes.
+fn ended(net: &mut Net, h: rhizo_net::Handle, shut: &mut bool) -> Result<Option<usize>, Transfer> {
+    use rhizo_net::{Error, Shutdown};
+    if !*shut {
+        *shut = true;
+        net.shutdown(h, Shutdown::Write).map_err(Transfer::Net)?;
+        return Ok(Some(TRANSFER_STEP)); // as long again to end
+    }
+    match net.recv(h, 1, false, &mut |_| true) {
+        Ok(r) if r.len == 0 => Ok(None),
+        Ok(_) | Err(Error::Again) => Ok(Some(0)),
+        Err(e) => Err(Transfer::Net(e)),
+    }
+}
+
 impl Way {
     /// Moves what it can: `None` once done, else how many bytes moved.
-    fn step(&mut self, net: &mut Net, h: rhizo_net::Handle) -> Result<Option<usize>, Transfer> {
+    fn step(
+        &mut self,
+        net: &mut Net,
+        h: rhizo_net::Handle,
+        from: &mut Option<(&mut saves::Saved, Option<&Snapshot>)>,
+    ) -> Result<Option<usize>, Transfer> {
         use rhizo_net::{Error, Received, Shutdown};
         let read = |r: Result<Received, Error>, at_end| match r {
             Ok(r) if r.len == 0 => at_end,
@@ -391,13 +446,25 @@ impl Way {
                         Err(e) => Err(Transfer::Net(e)),
                     };
                 }
-                if !*shut {
-                    *shut = true;
-                    net.shutdown(h, Shutdown::Write).map_err(Transfer::Net)?;
-                    return Ok(Some(TRANSFER_STEP)); // as long again to end
+                ended(net, h, shut)
+            }
+            Way::File { shut } => {
+                let (saved, theirs) = from.as_mut().ok_or(Transfer::Changed)?;
+                if saved.sent() == saved.len() {
+                    return ended(net, h, shut);
                 }
-                // Done when the host, having read everything, closes.
-                read(net.recv(h, 1, false, &mut |_| true), Ok(None)).map(|n| n.map(|_| 0))
+                let mut failed = None;
+                let sent = saved.send(*theirs, &mut |b| match b.is_empty() {
+                    true => 0,
+                    false => net.send(h, b, None).unwrap_or_else(|e| {
+                        failed = (e != Error::Again).then_some(e);
+                        0
+                    }),
+                });
+                match failed {
+                    Some(e) => Err(Transfer::Net(e)),
+                    None => sent.map(Some).map_err(|_| Transfer::Changed),
+                }
             }
             Way::In(load) => {
                 let left = load.left();

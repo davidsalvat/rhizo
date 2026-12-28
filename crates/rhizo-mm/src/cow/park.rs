@@ -10,7 +10,7 @@
 //! the same entry words back: the same frames, permissions and marks, and
 //! the same references. Nothing is copied.
 
-use super::{ENTRIES, Frames, drop_entry, index};
+use super::{ENTRIES, Frames, drop_entry, held, index};
 use crate::FRAME_SIZE;
 use crate::paging::{EntryFormat, MapError, PageSize, PageTable};
 use alloc::vec::Vec;
@@ -50,6 +50,33 @@ impl Parked {
         self.entries
             .iter()
             .map(|&(at, e)| (at & !LEVEL_BITS, (at & LEVEL_BITS) as u32, e))
+    }
+
+    /// The page tables [`unpark`](Self::unpark) builds, its root included.
+    pub fn tables(&self) -> u64 {
+        let mut last = [u64::MAX; 3];
+        let mut count = 1;
+        for (virt, level, _) in self.entries() {
+            // The one that holds the entry, and those above it.
+            for l in level..3 {
+                let table = virt >> (21 + 9 * l);
+                count += u64::from(last[l as usize] != table);
+                last[l as usize] = table;
+            }
+        }
+        count
+    }
+
+    /// [`PageTable::for_each_held`] of what the list holds.
+    pub fn for_each_held<F: EntryFormat, A: Frames>(
+        &self,
+        mem: &impl PhysicalMemory,
+        frames: &mut A,
+        f: &mut impl FnMut(&mut A, u64, PageSize, bool),
+    ) {
+        for (_, level, entry) in self.entries() {
+            held::<F, A>(mem, frames, f, entry, level, false);
+        }
     }
 
     /// Drops every reference the list holds, as destroying the parked
