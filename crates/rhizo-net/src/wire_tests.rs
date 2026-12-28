@@ -1300,6 +1300,64 @@ fn egress_narrowing_resets_connections() {
     );
 }
 
+/// Many networks narrowed at once, in whatever order they got their
+/// policies: each connection they no longer allow is reset, closing ones
+/// too, and what the networks beside them have goes on.
+#[test]
+fn networks_narrowed_together_are_as_narrowed_alone() {
+    let to = |port| Egress::rules(&[tcp_rule(PEER, port)]).unwrap();
+    let policy = |net: u32| match net % 4 {
+        0 => Some(Egress::None),
+        1 => Some(to(81)),
+        2 => Some(to(80)),
+        _ => None, // not named: it keeps its own
+    };
+    let world = |narrow: &dyn Fn(&mut Net)| {
+        let mut w = World::new();
+        for net in [7, 3, 9, 1, 8, 2, 6, 5, 4] {
+            w.net.set_egress(net, Egress::Full);
+        }
+        w.net.drop_network(5);
+        w.net.rename_network(9, 11);
+        narrow(&mut w.net);
+        let allows = |net, port| w.net.allows(net, Proto::Tcp, PEER, port);
+        let seen: Vec<_> = (1..12)
+            .map(|n| (allows(n, 80), allows(n, 81), allows(n, 82)))
+            .collect();
+        (seen, w.net.policies())
+    };
+    let nets: Vec<u32> = (1..12).collect();
+    let together = world(&|net| net.set_egresses(&nets, policy));
+    let alone = world(&|net| {
+        for &n in nets.iter().rev() {
+            if let Some(egress) = policy(n) {
+                net.set_egress(n, egress);
+            }
+        }
+    });
+    assert_eq!(together, alone);
+    let of = |n: usize| together.0[n - 1];
+    assert_eq!(
+        (of(4), of(8)),
+        ((false, false, false), (false, false, false))
+    );
+    assert_eq!((of(1), of(2)), ((false, true, false), (true, false, false)));
+    assert_eq!((of(3), of(11)), ((true, true, true), (true, true, true)));
+
+    let mut w = World::new();
+    let open = |w: &mut World, net| {
+        w.net.set_egress(net, Egress::Full);
+        let s = w.socket_in(net, Type::Stream);
+        assert_eq!(w.net.connect(s, &peer_at(80)), Err(Error::InProgress));
+        w.run(20);
+        s
+    };
+    let [kept, reset] = [4, 3].map(|net| open(&mut w, net));
+    w.net.set_egresses(&[1, 2, 3], |_| Some(to(81)));
+    assert_eq!(drain(&mut w.net, reset), Err(Error::ConnReset));
+    assert_eq!(w.net.send(kept, b"hi", None), Ok(2));
+}
+
 /// Change `deny-closing-connections`: what a cell wrote before it closed a
 /// connection does not leave once its policy, or the floor, denies the
 /// peer; a connection still allowed ends as before, and so does one of a
@@ -1332,6 +1390,8 @@ fn closing_connections_follow_the_policy() {
     let peer = tcp_rule(PEER, 80);
     assert_eq!(sent(&|_| {}), data.len());
     assert_eq!(sent(&|w| w.net.set_egress(4, Egress::None)), data.len());
+    let together = |w: &mut World| w.net.set_egresses(&[1, 3], |_| Some(Egress::None));
+    assert_eq!(sent(&together), 0, "narrowed with another");
     assert_eq!(sent(&|w| w.net.drop_network(3)), data.len());
     assert_eq!(sent(&|w| w.net.set_egress(3, Egress::None)), 0, "policy");
     let floor = |w: &mut World| w.net.set_floor(&[peer], &[lan()]).unwrap();

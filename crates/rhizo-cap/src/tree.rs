@@ -2209,6 +2209,17 @@ impl Tree {
         Ok(())
     }
 
+    /// The cells `change` gives another egress policy, in ascending order:
+    /// taken from it before it is made, their networks follow it.
+    pub fn repoliced(&self, change: &mut Change) -> Vec<u32> {
+        let mut cells = core::mem::take(&mut change.places);
+        cells.retain(|&(c, k)| {
+            let (old, new) = (&self.node(c).policy, &change.policies[k as usize]);
+            !Arc::ptr_eq(old, new) && old.egress != new.egress
+        });
+        cells.into_iter().map(|(c, _)| c).collect()
+    }
+
     /// Makes `change`, planned on this tree as it is: nothing fails and
     /// nothing is allocated. Returns the cells whose ancestors or policies
     /// changed ([`Change::cells`]).
