@@ -146,23 +146,34 @@ under the seal, in parts, and looks for a `promote` cell below its top:
 - **none**: the top's node dies under its seal, and the walk goes on as
   a kill's (3.1): marked, each cell ended and each node removed.
 - **one or more**: they are promoted first, in one step, and the rest
-  goes as a kill's (below, task 3.2b). Until the kernel does so, the seal
-  is lifted and the end applied whole, as before this change.
+  goes as a kill's (below, task 3.2b). The kill's cursor is set after the
+  step: the first cell it would come to may be one that leaves.
 
-**While it counts, the cells below still run**, though their parent has
-ended and was reported so; without the walk they stop in the same turn.
-Visiting 65,000 nodes took 14 to 22 ms on the host, so three to five
-parts of 5 ms, with as long for cells between them: some 45 ms at most by
-that figure, not measured in the kernel, and longer by the turns of the
-other walks open. Meanwhile nothing is made, moved or copied below the
-top, nor moved out of it (D1). The top's node still looks alive, and its
-end holds the CPU time it used and what was set aside for it.
+**While it counts, the cells below stand still (decided by the
+coordinator in task 3.2b2).** An earlier version let them run until the
+count was over, below a parent that had ended and was reported so. How
+long depended on the other walks open. Now the end seals and marks its
+top in one act, before the count, so no cell runs below an ended parent
+past the slice it is in (D3). The price is that promoted cells stand still
+for the count too. They miss nothing: what wakes a stopped cell finds it
+where it lies (D3), its sleep ends and its deadline runs meanwhile, and
+standing still is no CPU time.
+
+- **The table comes before the count**, so its room is a bound: the limit
+  of cells below the top, and the top, or all the cells that live if those
+  are fewer. The seal keeps the subtree within its limit.
+- **Without memory for that table** they run until the count, which asks
+  for a table of the exact size, as a kill does (D3). Without that one
+  either, the end promotes none (below).
+
+Meanwhile nothing is made, moved or copied below the top, nor moved out of
+it (D1). The top's node still looks alive, and its end holds the CPU time
+it used and what was set aside for it.
 
 **An end below a top that counts waits** as one above a walk does: were
 its node dead, the end above could not be applied whole. It is asked again
-as soon as the count is over, before the mark, or with the end applied
-whole. A cell refused a child meanwhile (`EAGAIN`) can ask again if it
-is promoted. If there is no memory for the walk's record, the end is
+as soon as the count is over. A cell refused a child meanwhile (`EAGAIN`)
+can ask again if it is promoted. If there is no memory for the walk's record, the end is
 applied whole.
 
 The tree has `parent`, `first_child` and `next_sibling`. A post-order
@@ -229,8 +240,9 @@ refuses a new `on_parent_end` and a new network budget there.
 - **It changes nothing without memory.** The end is not refused: the
   cells that were to be promoted then end with the rest, with "no memory
   to keep it" as their reason. The same if the count has no memory for
-  its notes. Waiting for memory instead would leave the cells below
-  running for as long as others hold it.
+  its notes, or there is no table for its cells to stop in. Waiting for
+  memory instead would leave the cells below standing still, or running,
+  for as long as others hold it.
 - **It seals and marks each promoted top** itself, so none of its cells
   runs between the step and its walk.
 
@@ -243,13 +255,11 @@ rounds), beside 64 groups of 1,015 cells:
 | 6,400 | none: no weight left | 0.16 to 0.20 ms |
 | 64,960 | none: no weight left | 1.3 to 1.7 ms |
 | 2,000, under a capped ancestor | 1,024 (`CHILDREN_MAX`) | 0.43 to 0.48 ms |
-| the same, a network budget above | 1,024 | 1.5 to 1.6 ms |
-| 10,000, to the host | 10,000 (`WEIGHT_MAX`) | 5.2 to 6.1 ms |
-| the same, a network budget above | 10,000 | 9.9 to 10.2 ms |
+| 1,024 real cells in the kernel, to the host | 1,024 | 0.3 to 0.4 ms |
+| the same, a network budget above | 1,024 | 0.7 to 1.1 ms |
 
-The last two pass a part's 5 ms: they need a root with the largest weight
-whose end leaves 10,000 cells a weight of 1 each. The count took 7 to
-10 ms in all, in parts.
+The step grows with the number promoted. Task 3.2b3 cuts it into batches.
+The count took 7 to 10 ms in all, in parts.
 
 What the step does for each promoted cell:
 
@@ -326,10 +336,43 @@ removed once the record is dropped: a child that one of them promoted
 before that, under a capped ancestor inside the subtree, would have the
 record applied to it twice.
 
-**How long promoted cells stand still.** They run while the end counts,
-and are stopped from the step until their own walk passes them. An
-in-kernel test checks that a promoted child runs again after its parent's
-end and has lost no wake that came meanwhile.
+**In the kernel (task 3.2b2), the step and what follows it.**
+
+- **One table.** The cells of the promoted tops stay in the table of the
+  walk that promoted them, which is freed once that walk and the last of
+  those tops are done. The tree's record names, for each top, the cell
+  that ended (`Tree::promoted_from`): the pick and every wake find the
+  table by it. While any top is out, no pick goes by the domain in a
+  cell's own record (D3).
+- **The exposure check is in the step** (`handles_admit_promoted`), before
+  any cell runs or any other request is read. A top it refuses keeps its
+  place, still stopped, and its walk ends its cells. So no former relative
+  runs with a handle on a cell that left.
+- **One walk goes over the promoted tops**, one after another, however
+  many: it takes one turn among the open walks. For each cell it applies
+  the record, gives it its quotas, and copies what it shared in the domain
+  it left. Then it clears the top's mark and puts its cells back.
+- **No memory for a cell's copies:** it is asked again for as long as the
+  walk that ends the rest is open, since that frees memory. After that the
+  cell ends, with those below it.
+  That other walk does not wait for this one, so this always comes to an
+  end; the tops behind it wait until then.
+- **A cell's narrowed policy** is a small allocation from the kernel's
+  heap, which has frames of its own that cells' memory cannot take, so
+  the walk is never held there by cells that keep memory full. Only the
+  host tests make it fail, to show that nothing changed then.
+- **An audit line for each cell not kept**, with its reason: no part of
+  the cap or the weight, no room under the capped ancestor, the exposure
+  check, no memory to keep it, no memory for its copies.
+- **An end meanwhile.** Of a cell below a promoted top, or of the top: it
+  waits until that top's walk is done, then goes as any other. Of an
+  ancestor: it comes after the walks below it (D5).
+- **A cap's debt** (`hand_down`) goes to the promoted cells in the step,
+  with what was charged by then. A slice still running below the top at
+  that moment is not in it: at most one for each CPU.
+
+**How long promoted cells stand still:** from their parent's end until
+their own walk has passed them.
 
 **What stays charged meanwhile.** The frames of the cells the walk ends
 are free at once. Their budgets go back up one cell at a time, and to the
@@ -392,9 +435,8 @@ With a walk open, a picked cell's domain is looked up there first:
   (its top was marked before the host's own mark), no cell passes by its
   record: every pick looks up the tree. An earlier version did not say
   so, and such a cell would have run under its mark.
-  For task 3.2: the promotion and the new walk's entry in
-  `Shared::closing` are one step under the host's lock, or a pick between
-  them finds no walk in the new domain.
+  The table is told of the tops before the tree promotes them (D2), or a
+  pick between the two would find no walk in the new domain.
 - **The same domain:** the pick climbs from the cell, at most 16
   parents, and looks each up among the domain's tops. It does so under
   the sockets' lock, through the tree the host lends for the run
@@ -460,7 +502,8 @@ mark), with one rule on walks that meet:
   a dead node.
 - **It waits, sealed, for the walks open inside it to end (D5).** Only
   then does it count, so it never counts around another walk's cells.
-- **Counted, reserved, marked.** It counts the live cells of its subtree
+- **Counted, reserved, marked** (a kill or a suspend; an end marks first,
+  with a table of a bounded size, D2). It counts the live cells of its subtree
   with the cursor, in parts of up to 5 ms. Cursor steps are cheap, so
   that is about 30,000 nodes a part: 3 parts for 65,000 cells, 9 at the
   bound. Nothing opens inside a sealed walk while it counts (D5). It
@@ -943,6 +986,15 @@ suspend takes 254 to 312 µs on GitHub's Xeon 6975P-C, 6973P-C and
 8573C runners, and 123 to 140 µs on an EPYC 9V74 (run 51889348435),
 well within a part's 5 ms. Task 4.2 measures it again,
 and that is the limit we write down.
+
+**The shares of the CPUs** are computed from the whole tree, so they
+follow once a walk is over, not after each part, nor when an end only
+opens its walk. What waits meanwhile changes nobody's time: the cells a
+walk ends do not run, and those it promoted keep their part of the domain
+they left, as when memory is short. A change of the tree asked for
+meanwhile computes them for everybody, as always. The step that ends
+a walk also computes them: its cost grows with the tree, and it may pass
+a part's 5 ms. Task 3.2c ends that.
 
 **The rest of the loop's turn.** It reads requests, reaps, expires
 (which only opens walks now), flushes output and audits. None of these
