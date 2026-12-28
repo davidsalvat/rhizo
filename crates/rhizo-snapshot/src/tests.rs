@@ -106,7 +106,7 @@ fn round_trip<F: EntryFormat>() {
     );
     let mut snap = snap;
     assert!(!snap.plain_files());
-    snap.mark_plain_files();
+    snap.mark_files(true);
     assert!(snap.plain_files(), "the kernel's note");
     let mut snap =
         Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
