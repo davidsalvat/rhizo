@@ -1135,6 +1135,8 @@ fn a_loaded_file_opens_nothing() {
     let source = spawn(&mut host, "reach", &[b"asked", at.as_bytes()]);
     assert!(host.set_egress(source, policy(opening)));
     assert_eq!(next_letter(&mut host, source), b'C');
+    // Its copies ask again as their sleep is over, if it slept.
+    host.run(|h| h.asleep(source));
     let snapshot = host.suspend(source).expect("live");
     let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
     host.drop_snapshot(&snapshot);
