@@ -101,12 +101,16 @@ impl Host {
     pub(super) fn budgets_changed(&mut self) {
         let tree = self.tree.get();
         let mut rows = Vec::new();
+        let mut last = None;
         for n in tree.iter() {
             let id = n.id();
-            if let Some(owner) = tree.owner(id)
-                && let Some(b) = tree.own_net(owner)
-            {
-                rows.push((id, owner, budget(b)));
+            if let Some(owner) = tree.owner(id) {
+                if last.is_none_or(|(o, _)| o != owner) {
+                    last = tree.own_net(owner).map(|b| (owner, b));
+                }
+                if let Some((_, b)) = last {
+                    rows.push((id, owner, budget(b)));
+                }
             }
         }
         rows.sort_unstable_by_key(|&(n, ..)| n);

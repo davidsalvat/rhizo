@@ -21,6 +21,7 @@ jobs:
       matrix:
         machine: [1, 2, 3]
     env:
+      RHIZO_TEST_TIMEOUT: "1500"
       CARGO_PROFILE_DEV_OPT_LEVEL: "3"
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
       CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "false"

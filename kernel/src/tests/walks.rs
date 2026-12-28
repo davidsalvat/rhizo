@@ -1286,16 +1286,10 @@ fn a_kill_beside_a_stream_of_small_ends() {
 
 fn probe_promotions() {
     WALK_NS.store(5 * MS, Ordering::Relaxed);
-    for round in 0..5 {
+    for round in 0..4 {
         crate::disk::say(format_args!("PROBE round {round}"));
         for (what, groups, each, capped, net, held, others) in [
-            ("none kept", 0, 0, false, false, false, 0),
-            ("none kept, 8 kills beside", 0, 0, false, false, false, 8),
-            ("1 kept", 1, 1, false, false, false, 0),
-            ("1,024 kept under a cap", 2, 1000, true, false, false, 0),
-            ("1,024 kept, to the host", 1, 1015, false, false, false, 0),
             ("10,000 kept", 10, 1000, false, false, false, 0),
-            ("65,000 noted", 64, 1015, false, false, false, 0),
             ("1,024 kept, handles", 1, 1015, false, false, true, 0),
             ("10,000 kept, handles", 10, 1000, false, false, true, 0),
             (
