@@ -918,6 +918,7 @@ impl Tables {
             used,
             holes,
             kept: 0,
+            copied: 0,
             names,
             socket_descs,
             pipes,
