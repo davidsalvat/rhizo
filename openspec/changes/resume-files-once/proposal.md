@@ -4,8 +4,7 @@
 
 A snapshot holds a cell's files encoded. A resume decodes them into the
 cell's own blocks, and a lazy one keeps the snapshot for its pages, files
-included, until the last page came back: the file data is held twice. And a
-resume asks for the room of its pages, not of what else it decodes.
+included, until the last page came back: the file data is held twice.
 
 ## What Changes
 
@@ -25,7 +24,8 @@ resume asks for the room of its pages, not of what else it decodes.
   `kernel/src/heap.rs`, `kernel/src/control/snapshots.rs`, `rhizo-snapshot`,
   `rhizo-mm` (a large heap block given back in part).
 - A cell given no files, with no socket, handle or signal, makes a few tests
-  more. The others walk their encoded files once more, without allocating.
+  more. The others walk their encoded files once more as they are suspended,
+  without allocating.
 - While memory is full a resume may now be refused although the cell's limit
   holds what it counts: decoding needs both forms at once. Task 5.1 of
   `count-inherited-memory` is about that.
