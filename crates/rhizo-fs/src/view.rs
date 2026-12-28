@@ -1199,12 +1199,12 @@ impl Tables {
 
     /// Where the working directory is inside its live view, if it is in one
     /// (from the volume's root, `/` for the root).
-    pub(crate) fn view_cwd(&self) -> Option<Vec<u8>> {
+    pub(crate) fn view_cwd(&self) -> Option<Result<Vec<u8>>> {
         let views = self.views()?;
         let file = views.file(views.cwd?)?;
         Some(file.read(|t, fd| match t.desc(fd).map(|d| d.target) {
             Ok(Target::Inode(ino)) => t.path_of(ino),
-            _ => b"/".to_vec(),
+            _ => Ok(b"/".to_vec()),
         }))
     }
 
@@ -1332,13 +1332,15 @@ impl Tables {
         })
     }
 
-    /// The absolute path of directory `ino` (`/` for the root).
-    pub(crate) fn path_of(&self, ino: Ino) -> Vec<u8> {
+    /// The absolute path of directory `ino` (`/` for the root), written from
+    /// its end: `NameTooLong` if it takes [`PATH_MAX`] bytes or more, the
+    /// zero byte at its end counted.
+    pub(crate) fn path_of(&self, ino: Ino) -> Result<Vec<u8>> {
         if ino == dev::DEV {
-            return b"/dev".to_vec();
+            return Ok(b"/dev".to_vec());
         }
-        let mut parts = Vec::new();
-        let mut at = ino;
+        let mut path = vec![b'/'; PATH_MAX - 1];
+        let (mut start, mut at) = (path.len(), ino);
         while at != ROOT {
             let Node::Dir { parent, .. } = self.inode(at).node else {
                 break;
@@ -1346,25 +1348,18 @@ impl Tables {
             let Node::Dir { entries, .. } = &self.inode(parent).node else {
                 break;
             };
-            let name = entries
-                .iter()
-                .find(|&(_, &i)| i == at)
-                .map(|(n, _)| n.to_vec());
-            parts.push(name.unwrap_or_default());
+            let name = entries.iter().find(|&(_, &i)| i == at);
+            let name = name.map_or(&[][..], |(n, _)| n);
+            let to = start;
+            start = (to.checked_sub(name.len() + 1)).ok_or(Error::NameTooLong)?;
+            path[start + 1..to].copy_from_slice(name);
             if parent == at {
                 break;
             }
             at = parent;
         }
-        let mut path = Vec::new();
-        for part in parts.iter().rev() {
-            path.push(b'/');
-            path.extend_from_slice(part);
-        }
-        if path.is_empty() {
-            path.push(b'/');
-        }
-        path
+        path.drain(..start.min(PATH_MAX - 2));
+        Ok(path)
     }
 
     /// Takes the directory `path` and everything under it for a snapshot
@@ -1852,7 +1847,8 @@ impl Tables {
 
     /// The live mount points of files decoded from a snapshot (format
     /// version 13), in the order of [`live_mount`](Self::live_mount) when
-    /// it was taken: each path, whether it was writable and whether the
+    /// it was taken: each path (empty for one too long to give), whether it
+    /// was writable and whether the
     /// cell owned its volume. Until the kernel attaches a volume to one
     /// ([`attach`](Self::attach)) it is a plain directory, holding the
     /// volume's files as they were if the cell owned it, empty otherwise.
@@ -1860,7 +1856,7 @@ impl Tables {
         self.views().map_or(Vec::new(), |v| {
             v.detached
                 .iter()
-                .map(|&(ino, write, owner)| (self.path_of(ino), write, owner))
+                .map(|&(ino, write, owner)| (self.path_of(ino).unwrap_or_default(), write, owner))
                 .collect()
         })
     }

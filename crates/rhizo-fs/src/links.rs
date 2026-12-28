@@ -91,7 +91,7 @@ impl Tables {
                     let Node::Dir { parent, .. } = self.inode(at_mount).node else {
                         unreachable!("a mount point is a directory");
                     };
-                    Cow::Owned([&self.path_of(parent), &b"/"[..], &rest[at..]].concat())
+                    Cow::Owned([&self.path_of(parent)?, &b"/"[..], &rest[at..]].concat())
                 }
             };
         }
