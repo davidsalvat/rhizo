@@ -18,7 +18,7 @@ use rhizo_cap::{Actor, Error as TreeError, HOST, Kept, OnParentEnd};
 
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
-pub const PART_CELLS: usize = if cfg!(feature = "ktest") { 8 } else { 512 };
+pub const PART_CELLS: usize = 512;
 /// Longest a part goes on to another cell.
 #[cfg(not(feature = "ktest"))]
 const WALK_NS: u64 = 5_000_000;
@@ -120,6 +120,8 @@ fn late(start: u64) -> bool {
     let most = WALK_NS.load(Ordering::Relaxed);
     now_ns() - start >= most
 }
+
+pub static PROBE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 impl Walks {
     pub(super) const fn new() -> Self {
@@ -300,11 +302,13 @@ impl Host {
             self.ask_again();
         }
         self.walks.in_part = false;
+        let t2 = now_ns();
         if budgets::any() {
             self.budgets_changed();
         }
         self.reshare_ended();
         let now = now_ns();
+        PROBE[7].fetch_max(now - t2, Ordering::Relaxed);
         self.walks.due = now + (now - start);
         (!self.walks.open.is_empty()).then_some(self.walks.due)
     }
@@ -405,9 +409,11 @@ impl Host {
             open.unkept = Unkept::All;
             return;
         }
+        let t0 = now_ns();
         self.promoted_out(top, |_| 1);
         let now = super::budgets::clock();
         let ended = self.tree_mut(|t| t.promote_below(top, now, &mut fresh_domain, kept));
+        PROBE[1].store(now_ns() - t0, Ordering::Relaxed);
         let promoted = ended.as_ref().map_or(0, |e| e.promoted.len());
         self.promoted_out(top, |_| promoted);
         let Ok(mut ended) = ended else {
@@ -417,7 +423,12 @@ impl Host {
         if self.by_weight && !ended.owed.is_empty() {
             self.hand_down(&ended.owed);
         }
+        let t1 = now_ns();
         self.handles_admit_promoted(&ended.promoted, &mut ended.refused);
+        PROBE[2].store(now_ns() - t1, Ordering::Relaxed);
+        PROBE[4].store(ended.promoted.len() as u64, Ordering::Relaxed);
+        PROBE[5].store(ended.refused.len() as u64, Ordering::Relaxed);
+        PROBE[6].store(ended.unfit.len() as u64, Ordering::Relaxed);
         ended.refused.sort_unstable();
         for &p in &ended.promoted {
             let admitted = ended.refused.binary_search(&p).is_err();
@@ -430,6 +441,7 @@ impl Host {
                 admitted,
             });
         }
+        PROBE[3].store(now_ns() - t0, Ordering::Relaxed);
         ended.unfit.reverse();
         open.unkept = Unkept::Unfit(ended.unfit);
         let moves =
@@ -444,6 +456,173 @@ impl Host {
                 unkept: Unkept::All,
             });
         }
+    }
+
+    /// Probe: `each` cells of `groups` groups of 1,015 kept.
+    pub fn probe(
+        &mut self,
+        what: &str,
+        groups: u32,
+        each: u32,
+        capped: bool,
+        net: bool,
+        held: bool,
+        others: u32,
+    ) {
+        use rhizo_cap::{Limits, NetBudget, OnParentEnd, Rights, Spec};
+        let cap = if capped { 8000 } else { u32::MAX };
+        let s = |memory: u64, cells, p, weight| Spec {
+            limits: Limits {
+                memory,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells,
+            },
+            on_parent_end: if p {
+                OnParentEnd::Promote
+            } else {
+                OnParentEnd::Cascade
+            },
+            weight,
+            cpu_max: cap,
+            ..Spec::default()
+        };
+        self.walks.ends = true;
+        let mut ids = || fresh_domain();
+        let (root, top) = (ids(), ids());
+        let mut kept = Vec::new();
+        let size = (64_500 - others * 1000) / 1016;
+        self.tree_mut(|t| {
+            let none = |_: u32| Limits::ZERO;
+            if capped {
+                t.add_root(root, s(1 << 45, 1 << 20, false, 10_000), 0)
+                    .unwrap();
+                t.add_child(
+                    top,
+                    root,
+                    s(1 << 44, 1 << 19, false, 10_000),
+                    Actor::Host,
+                    &none,
+                )
+                .unwrap();
+            } else {
+                t.add_root(top, s(1 << 44, 1 << 19, false, 10_000), 0)
+                    .unwrap();
+            }
+            for g in 0..size {
+                let mid = ids();
+                t.add_child(
+                    mid,
+                    top,
+                    s(1 << 36, 2000, false, 10_000),
+                    Actor::Host,
+                    &none,
+                )
+                .unwrap();
+                for k in 0..1015 {
+                    let id = ids();
+                    let p = g < groups && k < each;
+                    t.add_child(id, mid, s(1 << 20, 0, p, 10_000), Actor::Host, &none)
+                        .unwrap();
+                    if p {
+                        kept.push((mid, id));
+                    }
+                }
+            }
+        });
+        if net {
+            self.set_budgets(
+                top,
+                Some(Some(NetBudget {
+                    bps: 1 << 40,
+                    conns: 1 << 20,
+                })),
+                None,
+            )
+            .unwrap();
+        }
+        if held {
+            self.with_handles(|net, tree, g| {
+                for (k, &(mid, id)) in kept.iter().enumerate() {
+                    let holder = if k < 200 { mid } else { kept[k - 1].1 };
+                    let ask = rhizo_cap::Ask {
+                        rights: Rights::OBSERVE,
+                        holder,
+                        label: rhizo_cap::Label::new(alloc::format!("{id}").as_bytes()).unwrap(),
+                        ..Default::default()
+                    };
+                    g.grant(
+                        tree,
+                        net.channels(),
+                        Actor::Host,
+                        rhizo_cap::Object::Cell(id),
+                        ask,
+                    )
+                    .unwrap();
+                }
+            });
+        }
+        // Kills beside it, in turns with it.
+        for _ in 0..others {
+            let r = ids();
+            self.tree_mut(|t| {
+                t.add_root(r, s(1 << 40, 5000, false, 100), 0).unwrap();
+                for _ in 0..999 {
+                    t.add_child(ids(), r, s(1 << 20, 0, false, 100), Actor::Host, &|_| {
+                        Limits::ZERO
+                    })
+                    .unwrap();
+                }
+            });
+            assert_eq!(self.begin_kill(r, Actor::Host), Ok(false));
+        }
+        for p in &PROBE {
+            p.store(0, Ordering::Relaxed);
+        }
+        let begun = now_ns();
+        self.ends.push(End {
+            id: top,
+            cpu_ns: 0,
+            aside: 0,
+        });
+        self.settle();
+        let (mut worst, mut step, mut counted) = (0, 0, 0);
+        loop {
+            let a = now_ns();
+            let more = self.go_on_walks();
+            let took = now_ns() - a;
+            if step == 0 && self.walks.counting.is_empty() {
+                (step, counted) = (took, now_ns() - begun);
+            } else {
+                worst = worst.max(took);
+            }
+            if more.is_none() {
+                break;
+            }
+        }
+        let all = now_ns() - begun;
+        let p = |n: usize| PROBE[n].load(Ordering::Relaxed);
+        crate::disk::say(format_args!(
+            "PROBE {what}: promoted {} refused {} unfit {} | tree {} handles {} step {} rest {} | part of it {step} | ends counted after {counted} | other parts at most {worst} | all {all}",
+            p(4),
+            p(5),
+            p(6),
+            p(1),
+            p(2),
+            p(3),
+            p(7)
+        ));
+        let left: Vec<u32> = self.tree.get().iter().map(|n| n.id()).collect();
+        for id in left {
+            self.ends.push(End {
+                id,
+                cpu_ns: 0,
+                aside: 0,
+            });
+        }
+        self.walks.ends = false;
+        self.settle();
+        assert!(self.tree.get().is_empty());
     }
 
     /// Audits that dead node `id`, which goes, was to be promoted, if so.

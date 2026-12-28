@@ -64,7 +64,7 @@ fn give_up() -> impl FnMut() -> bool {
     }
 }
 
-fn say(what: core::fmt::Arguments) {
+pub fn say(what: core::fmt::Arguments) {
     let _ = writeln!(ConsoleWriter(&mut BootConsole), "disk: {what}");
 }
 

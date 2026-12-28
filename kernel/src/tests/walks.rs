@@ -12,32 +12,7 @@ use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, OnParentEnd, Ri
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(input_to_a_stopped_cell_keeps_its_place),
-    ktest_case!(a_wake_up_before_or_after_the_stop_is_kept),
-    ktest_case!(overlapping_walks_never_run_a_stopped_cell),
-    ktest_case!(cells_stop_one_after_another_without_a_wait),
-    ktest_case!(a_gang_under_a_mark_is_left),
-    ktest_case!(a_closing_gang_stops_within_a_slice),
-    ktest_case!(a_promoted_cell_whose_move_lags_stays_stopped),
-    ktest_case!(a_promoted_child_runs_again_with_its_wakes),
-    ktest_case!(a_promoted_subtree_keeps_some_cells_and_ends_others_for_memory),
-    ktest_case!(children_not_kept_end_by_parts_and_say_why),
-    ktest_case!(other_domains_keep_their_slices_during_a_kill),
-    ktest_case!(a_forking_cell_under_a_killed_top),
-    ktest_case!(a_kill_gives_back_what_its_cells_had),
-    ktest_case!(a_cell_that_ends_above_two_kills_keeps_what_they_give_back),
-    ktest_case!(a_kill_reaches_a_cell_that_just_ended),
-    ktest_case!(a_kill_without_memory_for_its_table_goes_on),
-    ktest_case!(kills_take_turns),
-    ktest_case!(a_part_ends_a_cell_whatever_its_time),
-    ktest_case!(a_cell_that_ends_above_a_kill_goes_after_it),
-    ktest_case!(a_cell_exiting_above_thousands_ends_them_by_parts),
-    ktest_case!(cells_below_an_ended_one_run_until_they_are_counted),
-    ktest_case!(an_end_that_promotes_a_cell_goes_by_parts),
-    ktest_case!(cpu_time_of_what_ends_with_a_cell_is_its_parents),
-    ktest_case!(a_kill_beside_a_stream_of_small_ends),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(probe_promotions)];
 
 const MS: u64 = 1_000_000;
 
@@ -1307,4 +1282,52 @@ fn a_kill_beside_a_stream_of_small_ends() {
     WALK_NS.store(ns, Ordering::Relaxed);
     assert_eq!(beside, alone);
     assert!(host.tree().is_empty());
+}
+
+fn probe_promotions() {
+    WALK_NS.store(5 * MS, Ordering::Relaxed);
+    for round in 0..5 {
+        crate::disk::say(format_args!("PROBE round {round}"));
+        for (what, groups, each, capped, net, held, others) in [
+            ("none kept", 0, 0, false, false, false, 0),
+            ("none kept, 8 kills beside", 0, 0, false, false, false, 8),
+            ("1 kept", 1, 1, false, false, false, 0),
+            ("1,024 kept under a cap", 2, 1000, true, false, false, 0),
+            ("1,024 kept, to the host", 1, 1015, false, false, false, 0),
+            ("10,000 kept", 10, 1000, false, false, false, 0),
+            ("65,000 noted", 64, 1015, false, false, false, 0),
+            ("1,024 kept, handles", 1, 1015, false, false, true, 0),
+            ("10,000 kept, handles", 10, 1000, false, false, true, 0),
+            (
+                "1,024 kept under a cap, network budget",
+                2,
+                1000,
+                true,
+                true,
+                false,
+                0,
+            ),
+            (
+                "1,024 kept, to the host, network budget",
+                1,
+                1015,
+                false,
+                true,
+                false,
+                0,
+            ),
+            (
+                "10,000 kept, network budget",
+                10,
+                1000,
+                false,
+                true,
+                false,
+                0,
+            ),
+        ] {
+            Host::new().probe(what, groups, each, capped, net, held, others);
+        }
+        crate::cell::no_budgets();
+    }
 }

@@ -146,3 +146,8 @@ impl Host {
         }
     }
 }
+
+#[cfg(feature = "ktest")]
+pub fn no_budgets() {
+    ANY.store(false, Ordering::Relaxed);
+}
