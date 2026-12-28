@@ -566,7 +566,7 @@ fn benchmarks(console: &mut impl Console) {
     {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-save step_ns={} beside_ns={} sum_ns={} pages={} bytes={}",
+            "rhizo-save-steps step_ns={} beside_ns={} sum_ns={} pages={} bytes={}",
             held.step,
             held.beside,
             held.sum,

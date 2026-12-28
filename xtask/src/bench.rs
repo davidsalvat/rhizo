@@ -1771,7 +1771,7 @@ fn parse_cpython_line(output: &str) -> Option<(u64, u64)> {
 /// `[step_ns, beside_ns, sum_ns]` of the line on saves of a `bench-cell`
 /// kernel (absent when CPython was not built).
 fn parse_save_line(output: &str) -> Option<[u64; 3]> {
-    let field = |key| crate::profile::field(output, "rhizo-save", key);
+    let field = |key| crate::profile::field(output, "rhizo-save-steps", key);
     Some([field("step_ns")?, field("beside_ns")?, field("sum_ns")?])
 }
 
@@ -4849,10 +4849,13 @@ mod tests {
 
     #[test]
     fn save_line_is_parsed() {
-        let out = "rhizo-cpython cold_ns=1 warm_ns=2\n\
-                   rhizo-save step_ns=61000 beside_ns=70000 sum_ns=900000 pages=9 bytes=9\n";
+        let out = "rhizo-save diff_ns=1 diff_bytes=2 track_fault_ns=3\n\
+                   rhizo-save-steps step_ns=61000 beside_ns=70000 sum_ns=900000 pages=9 bytes=9\n";
         assert_eq!(parse_save_line(out), Some([61_000, 70_000, 900_000]));
-        assert_eq!(parse_save_line("rhizo-save step_ns=1 beside_ns=2"), None);
+        assert_eq!(
+            parse_save_line("rhizo-save-steps step_ns=1 beside_ns=2"),
+            None
+        );
     }
 
     #[test]
