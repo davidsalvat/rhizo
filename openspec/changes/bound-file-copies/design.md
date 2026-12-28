@@ -131,8 +131,8 @@ inherits is not counted for it today.
   not fit is asked of the kernel and counts for nobody, as before. `Fs`
   keeps a weak reference to each old one with its bytes. They are credited
   once nobody holds it: when the cell asks for more than its limit leaves
-  (for files, `mmap` or `brk`), or the list has doubled since it was last
-  looked through. Nothing is lent twice, a fork starts with none, and a
+  (for files, `mmap` or `brk`), or the list has grown since it was last
+  looked through (below). Nothing is lent twice, a fork starts with none, and a
   resumed cell too, as all it has is its own. An operation that then fails
   or copies nothing gives its bytes back at once.
 - **What a weak reference moves.** The other holder of a lent record, once
@@ -143,17 +143,29 @@ inherits is not counted for it today.
   place. Unasked it came out of the kernel's reserve, 512 KB for the 4,096
   records a copy can hold. A new record for a file emptied by `O_TRUNC` is
   asked for in the same way.
-- **At most 16,384 things are lent by a cell** (four times the files a cell
-  may hold), 64 bytes each in the list, which are counted. A cell at its limit
-  looks through all of them at each call that wants memory. A change that
-  would lend one more is refused with `ENOMEM`, changing and counting
-  nothing, even with memory free, until a holder lets go. One living copy
-  holds at most 4,096 files and directories, its tables and what it has open,
-  so it takes about four generations of copies that all live, with a cell
-  that changed everything it has after each fork. The list is the cell's
-  own: no other cell fills it. One entry for all the rest would not refuse,
-  but nothing says when the last holder of the rest lets go: copies, views
-  and restored cells share records without a common count (task 2.9).
+- **The list is as long as the limit pays for.** An entry takes 32 bytes and
+  counts 64, so the list is counted with the room it has to spare. What is
+  left of a limit that does not pay for an entry adds none. The list is the
+  cell's own: no other cell fills it.
+- **It grows in parts of 256.** All but the last are full. The first grows
+  as any list, and holds two pages at most beyond what is counted as it does;
+  each other is allocated whole, 8 KB, which the parts before it have counted
+  already. No step copies the list or asks for all of it, and
+  a part that empties goes back.
+- **A look takes 64 parts at most**, 16,384 entries, under a millisecond: the
+  first ones, which then go to the end, the entries still held filling up the
+  last part. So each look goes on where the last stopped, and after as many
+  looks as the list has 16,384s every entry was looked at. A cell at its
+  limit looks at each call that wants memory; another once its list grew by
+  half of what a look takes, or by half if it is shorter.
+- **Known limit.** A cell at its limit with more than 16,384 entries can be
+  refused although an old one was let go of, until its next calls reach it.
+  One living copy holds at most 4,096 files and directories, its tables and
+  what it has open, so it takes about four generations of copies that all
+  live, with a cell that changed everything it has after each fork.
+- Rejected: one entry for all past the first 16,384. To know when its last
+  holder lets go, each record would need a mark, which every change in place
+  has to clear, and nothing comes back before all of them.
 - This holds for the copy as for the source: a directory costs 1 KB however
   few names it has, and what its names do not pay for is lent.
 - A cell without a memory limit lends nothing: the kernel is asked, as

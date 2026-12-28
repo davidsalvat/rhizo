@@ -25,7 +25,7 @@ proposal gives; the pull request shows both results.
 - [x] 2.4 The slot of each block in a file's list counts for the cell (D2). Verify the host test `metered_count_matches_a_count_from_scratch`, which compares what a cell counts with its lists' capacity, and `cargo xtask bench --icount-only`
 
 - [x] 2.8 A file the host writes into a cell counts against the cell's memory (D3). Verify the host test `copies_are_asked_for`, which compares what a write adds with what it said, and in-kernel `what_the_host_writes_into_files_counts` on both architectures
-- [ ] 2.9 A cell that lends 16,384 things goes on instead of being refused (D2, lent): what is past them counts together until its last holder lets go. Before a cell may hold more files than 4,096 (`add-images`), as the bound and the time to look through the list grow with them. Verify a host test at the bound
+- [x] 2.9 A cell that lends 16,384 things goes on instead of being refused (D2, lent): its limit pays for the list, and one call looks through 16,384 at most. Before a cell may hold more files than 4,096 (`add-images`), as the bound and the time to look through the list grow with them. Verify the host tests `a_cell_lends_more_than_one_look_takes`, `what_is_let_go_of_is_found_in_as_many_looks`, `what_is_lent_is_what_a_full_look_finds`, `the_list_of_what_is_lent_is_paid_for` and `a_limit_full_of_what_is_lent_refuses_its_cell_alone`, and the time of one look on the host
 
 ## 3. Cheaper copies
 
