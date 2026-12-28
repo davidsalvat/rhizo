@@ -340,10 +340,12 @@ fn take_the_rest(aside: u64) -> u64 {
 /// A family moves into another domain in the room of one copy, which stays
 /// set aside from each cell to the next (spec `cell-hierarchy`, "A family that
 /// shares only within itself"): the other CPUs take every frame that is free
-/// meanwhile, and all of it is copied.
+/// meanwhile, and all of it is copied. Five moves in which they did take them:
+/// whether they run during a move is up to the machine below.
 pub(super) fn a_move_keeps_its_room_while_others_take_the_rest() {
     use rhizo_cap::{Actor, HOST};
-    for round in 0..5 {
+    let mut raced = 0;
+    while raced < 5 {
         let mut host = Host::new();
         let (parent, top, template, copies) = super::super::sharing::template_family(&mut host);
         let mut held = 0;
@@ -360,9 +362,9 @@ pub(super) fn a_move_keeps_its_room_while_others_take_the_rest() {
         let taken: u64 = (1..crate::smp::count()).map(crate::smp::join).sum();
         let now = memory::free_for_cells();
         give_back(held);
-        assert_eq!(moved, Ok(()), "round {round}, {taken} frames taken");
+        assert_eq!(moved, Ok(()), "after {raced}, {taken} frames taken");
         assert!(super::super::sharing::apart(&mut host, &copies), "copied");
-        assert!(taken > 256, "round {round}: only {taken} frames taken");
+        raced += u32::from(taken > 256);
         assert!(now.abs_diff(free) < 32, "{free} free for cells, then {now}");
         for id in [top, parent] {
             host.kill_tree(id, Actor::Host).expect("ended");
