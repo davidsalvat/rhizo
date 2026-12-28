@@ -74,7 +74,9 @@ in between. What holds between two batches:
   between. Identifiers are not used twice, so no other cell meets it.
 
 A copy takes its policy from the tree, never from its source's network. A new
-child's network gets its policy before the child first runs.
+child's network gets its policy before the child first runs: this order comes
+from reading the code, as 300 children that sent at once on 4 CPUs did not
+tell it from the other.
 
 ## D4. The CPU cap is in the node
 
