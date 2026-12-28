@@ -487,21 +487,12 @@ impl Meter {
         true
     }
 
-    /// Makes this meter, of a cell whose memory is `pt`, the first of a
+    /// Makes this meter, of a cell that alone holds `own`, the first of a
     /// family (design D2 of `count-inherited-memory`): what the cell shares
-    /// becomes the host's, and it counts the rest. A 2 MiB page counts one
-    /// frame more from now on, which a limit may leave no room for.
-    pub fn start_family<F: EntryFormat>(
-        &mut self,
-        pt: &PageTable<F>,
-        mem: &impl PhysicalMemory,
-        frames: &mut impl Frames,
-    ) {
-        let mut own = Own::default();
-        pt.for_each_held(mem, frames, &mut |f, phys, size, shared| {
-            own.see(f, phys, size, shared);
-        });
-        let Own { pages, large } = own;
+    /// is the host's, and it counts the rest. A 2 MiB page counts one frame
+    /// more from now on, which a limit may leave no room for.
+    pub fn start_family(&mut self, own: &Own) {
+        let &Own { pages, large } = own;
         self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
         let heap = self.heap.get().div_ceil(FRAME_SIZE);
         self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);

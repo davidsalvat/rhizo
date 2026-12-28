@@ -4,6 +4,7 @@
 use super::tests::serial;
 use super::*;
 use crate::space;
+use core::cell::RefCell;
 use proptest::prelude::*;
 use rhizo_hal::PhysicalMemory;
 use rhizo_hal::testing::RecordingTlb;
@@ -60,6 +61,8 @@ struct Ram {
     refs: BTreeMap<u64, u32>,
     wholes: BTreeMap<u64, u32>,
     recycled: Vec<u64>,
+    /// 2 MiB pages of which every part is free again.
+    recycled_large: Vec<u64>,
     next: u64,
     /// Frames a neighbour without a limit holds.
     neighbour: u64,
@@ -94,8 +97,10 @@ impl Ram {
         if self.no_large || self.free_frames() < LARGE_FRAMES {
             return None;
         }
-        self.next += FRAME_SIZE;
-        let page = (1 << 32) + self.next / FRAME_SIZE * LARGE_PAGE_SIZE;
+        let page = self.recycled_large.pop().unwrap_or_else(|| {
+            self.next += FRAME_SIZE;
+            (1 << 32) + self.next / FRAME_SIZE * LARGE_PAGE_SIZE
+        });
         self.refs.extend(Ram::parts(page).map(|p| (p, 1)));
         self.wholes.insert(page, 1);
         Some(page)
@@ -121,7 +126,13 @@ impl Ram {
         self.refs.remove(&phys);
         self.kept.remove(&phys);
         if phys < 1 << 32 {
-            self.recycled.push(phys); // not a part: those are not mapped again
+            self.recycled.push(phys);
+        } else {
+            // A part is not mapped again before its whole page is free.
+            let page = phys & !(LARGE_PAGE_SIZE - 1);
+            if Ram::parts(page).all(|p| !self.refs.contains_key(&p)) {
+                self.recycled_large.push(page);
+            }
         }
         1
     }
@@ -165,9 +176,10 @@ impl Frames for &mut Ram {
         self.kept.contains(&phys)
     }
     fn keep(&mut self, phys: u64, size: PageSize) {
+        let page = phys & !(LARGE_PAGE_SIZE - 1);
         match size {
-            PageSize::Small => self.kept.extend([phys]),
-            _ => self.kept.extend(Ram::parts(phys)),
+            PageSize::Small if !self.wholes.contains_key(&page) => self.kept.extend([phys]),
+            _ => self.kept.extend(Ram::parts(page)),
         }
     }
     fn share(&mut self, phys: u64, size: PageSize) {
@@ -452,7 +464,15 @@ impl<F: EntryFormat> Machine<F> {
                 if limited {
                     cell.meter.set_limit(most + room);
                 }
-                cell.meter.start_family(pt, &self.mem, &mut &mut self.ram);
+                let mut own = Own::default();
+                pt.for_each_held(
+                    &self.mem,
+                    &mut &mut self.ram,
+                    &mut |f, phys, size, shared| {
+                        own.see(f, phys, size, shared);
+                    },
+                );
+                cell.meter.start_family(&own);
                 if !limited {
                     cell.meter.set_limit(cell.meter.used() + room);
                 }
@@ -879,6 +899,11 @@ impl<F: EntryFormat> Machine<F> {
         for (root, (frames, limits)) in subtrees {
             assert!(frames.len() as u64 <= limits, "the subtree of {root}");
         }
+        for &page in self.ram.wholes.keys() {
+            let kept = |p| self.ram.kept.contains(&p);
+            let alike = Ram::parts(page).all(|p| kept(p) == kept(page));
+            assert!(alike, "a page held whole is kept as one");
+        }
         assert_eq!(RESERVE.frames() as i64, reserve, "the reserve");
         assert_eq!(self.ram.refs.len(), in_use.len(), "frames nobody maps");
         assert!(RESERVE.frames() <= self.ram.free_frames(), "promised twice");
@@ -992,6 +1017,170 @@ fn a_first_limit_counts_what_no_other_cell_shares() {
     m.check();
 }
 
+/// A cell that has a table alone again writes in it as it is, the host's
+/// since the other's first limit: the page it then maps there is its own,
+/// and its own first limit counts it. A walk that left out what is below the
+/// host's tables would not.
+#[test]
+fn a_first_limit_counts_a_page_below_a_table_of_the_hosts() {
+    let _serial = serial();
+    RESERVE.0.store(0, Ordering::Relaxed);
+    let mut m = Machine::<X86_64>::new();
+    for (c, op) in &[
+        (0, Op::Free),
+        (0, Op::Map(0)),
+        (0, Op::Fork(0)),
+        (1, Op::First(10)),
+        (1, Op::End),
+        (0, Op::Map(1)), // beside the first, in the same table
+        (0, Op::First(10)),
+    ] {
+        m.step(*c, op);
+        m.check();
+    }
+    assert_eq!(m.cells[0].meter.used(), 1 + 1, "the root and the page");
+    m.end(m.cells[0].id);
+    m.check();
+}
+
+/// The parts of a 2 MiB page are the cell's or the host's together from its
+/// first limit on: what is counted is what is given back.
+#[test]
+fn the_parts_of_a_large_page_count_alike() {
+    let _serial = serial();
+    let first = SMALL.len(); // the page's first part
+    for (change, ends) in [
+        (Op::Write(first), true),
+        (Op::Write(first), false),
+        (Op::UnmapPart(0, 1, 1), true),
+        (Op::UnmapPart(0, 1, 1), false),
+    ] {
+        RESERVE.0.store(0, Ordering::Relaxed);
+        let mut m = Machine::<X86_64>::new();
+        for (c, op) in [(0, Op::Free), (0, Op::MapLarge(0)), (0, Op::Fork(0))] {
+            m.step(c, &op);
+        }
+        let copy = m.cells[1].id;
+        m.step(0, &change);
+        m.step(0, &Op::Freeze);
+        if ends {
+            m.step(0, &Op::End);
+        }
+        let of = |m: &Machine<_>| m.cells.iter().position(|x| x.id == copy).unwrap();
+        for op in [
+            Op::First(20),
+            Op::UnmapPart(0, 0, 1),
+            Op::UnmapPart(0, 1, 1),
+            Op::UnmapLarge(0),
+        ] {
+            let c = of(&m);
+            m.step(c, &op);
+            m.check();
+        }
+        while let Some(cell) = m.cells.first() {
+            m.end(cell.id);
+            m.check();
+        }
+        assert_eq!(m.ram.recycled_large.len(), 1);
+        // The page's next holder counts all of it, and then what is left.
+        for op in [Op::Root(1200), Op::MapLarge(0), Op::UnmapPart(0, 1, 40)] {
+            m.step(0, &op);
+            m.check();
+        }
+    }
+}
+
+/// The machine's memory or frames, as a walk sees them that lets the other
+/// cells go on between two entries.
+struct Beside<'a, 'm, F: EntryFormat>(&'a RefCell<&'m mut Machine<F>>);
+
+impl<F: EntryFormat> PhysicalMemory for Beside<'_, '_, F> {
+    fn read_u64(&self, phys: u64) -> u64 {
+        self.0.borrow().mem.read_u64(phys)
+    }
+    fn write_u64(&mut self, _: u64, _: u64) {
+        unreachable!("a count writes nothing")
+    }
+}
+
+impl<F: EntryFormat> Frames for Beside<'_, '_, F> {
+    fn alloc(&mut self) -> Option<u64> {
+        unreachable!("a count takes nothing")
+    }
+    fn alloc_large(&mut self) -> Option<u64> {
+        unreachable!("a count takes nothing")
+    }
+    fn free(&mut self, _: u64, _: PageSize) {
+        unreachable!("a count gives nothing back")
+    }
+    fn share(&mut self, _: u64, _: PageSize) {
+        unreachable!("a count shares nothing")
+    }
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        let ram = &mut self.0.borrow_mut().ram;
+        ram.is_shared(phys, size)
+    }
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        let ram = &mut self.0.borrow_mut().ram;
+        ram.is_shared_run(phys, count)
+    }
+    fn is_kept(&self, phys: u64) -> bool {
+        self.0.borrow().ram.kept.contains(&phys)
+    }
+    fn keep(&mut self, phys: u64, size: PageSize) {
+        (&mut self.0.borrow_mut().ram).keep(phys, size);
+    }
+}
+
+impl<F: EntryFormat> Machine<F> {
+    /// The first limit of cell `c`, if it never had one, `room` above what it
+    /// counts, while the other cells take the steps of `others`, each after
+    /// the walk saw so many more of its entries.
+    fn first_beside(&mut self, c: usize, room: u64, others: &[(u32, usize, Op)]) {
+        let c = c % self.cells.len().max(1);
+        if self.cells.get(c).is_none_or(|x| x.role != Role::Free) {
+            return;
+        }
+        let mut cell = self.cells.remove(c);
+        let mut others = others.iter();
+        let mut next = others.next();
+        let (mut own, mut seen) = (Own::default(), 0);
+        let machine = RefCell::new(&mut *self);
+        let mut see = |f: &mut Beside<'_, '_, F>, phys, size, shared| {
+            own.see(f, phys, size, shared);
+            seen += 1;
+            while let Some((_, c, op)) = next.filter(|n| seen >= n.0) {
+                machine.borrow_mut().step(*c, op);
+                (next, seen) = (others.next(), 0);
+            }
+        };
+        match &cell.memory {
+            Memory::Mapped(pt) => {
+                pt.for_each_held(&Beside(&machine), &mut Beside(&machine), &mut see)
+            }
+            Memory::Parked(list) => {
+                list.for_each_held::<F, _>(&Beside(&machine), &mut Beside(&machine), &mut see)
+            }
+        }
+        // Refused for want of memory, it goes on without a limit.
+        if own.large + room <= self.unpromised() {
+            cell.meter.start_family(&own);
+            cell.meter.set_limit(cell.meter.used() + room);
+            self.ids += 1;
+            (cell.role, cell.family) = (Role::Member, self.ids);
+        }
+        // What it counts, no other cell maps.
+        let counted = self.mapped(&cell).0;
+        for other in self.cells.iter() {
+            assert!(
+                self.mapped(other).0.is_disjoint(&counted),
+                "counted, shared"
+            );
+        }
+        self.cells.insert(c.min(self.cells.len()), cell);
+    }
+}
+
 /// A page only the cell and a snapshot hold is copied while the snapshot
 /// goes (design D6): the frame the copy took from the pot comes back with
 /// the old page.
@@ -1045,5 +1234,37 @@ proptest! {
         no_split in proptest::bool::weighted(0.2),
     ) {
         run::<X86_64>(&ops, no_split);
+    }
+
+    /// Cells without a limit that copy, write and end while one of them is
+    /// counted for its first limit, in any place of the walk: each page it
+    /// maps is the host's or counted once, by it alone (design D2 of
+    /// `count-inherited-memory`).
+    #[test]
+    fn a_first_limit_beside_copies_that_go_on(
+        before in proptest::collection::vec((any::<usize>(), op()), 1..40),
+        others in proptest::collection::vec((1..12u32, any::<usize>(), op()), 1..12),
+        (c, room) in (any::<usize>(), 0..40u64),
+        after in proptest::collection::vec((any::<usize>(), op()), 0..20),
+    ) {
+        let _serial = serial();
+        RESERVE.0.store(0, Ordering::Relaxed);
+        let mut m = Machine::<X86_64>::new();
+        for (c, op) in [(0, Op::Free), (0, Op::Map(0)), (0, Op::MapLarge(0)), (0, Op::Fork(0))]
+            .iter()
+            .chain(&before)
+        {
+            m.step(*c, op);
+        }
+        m.first_beside(c, room, &others);
+        m.check();
+        for (c, op) in &after {
+            m.step(*c, op);
+            m.check();
+        }
+        while let Some(cell) = m.cells.first() {
+            m.end(cell.id);
+            m.check();
+        }
     }
 }

@@ -61,6 +61,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_while_parked),
+    ktest_case!(a_first_limit_while_copies_run),
+    ktest_case!(what_a_first_limit_counts_comes_back),
+    ktest_case!(parts_count_alike_after_a_template_goes),
     ktest_case!(files_a_copy_still_holds_are_not_set_aside),
     ktest_case!(files_copies_write_are_theirs),
     ktest_case!(files_of_a_suspended_copy_are_its_own),
@@ -1384,10 +1387,12 @@ fn waits_for_a_report() {
     }
 }
 
-/// What is set aside for cells is free, whatever they did so far.
+/// What is set aside for cells is free, whatever they did so far. Both are
+/// read at once: a cell on another CPU takes a frame of either with the other.
 fn aside_is_free() {
-    let (aside, free) = (memory::RESERVE.promised(), memory::free_bytes());
-    assert!(aside * FRAME_SIZE <= free, "{aside} frames of {free} bytes");
+    let both = memory::with_frames(|f| (memory::RESERVE.promised(), f.free_frames() as u64));
+    let (aside, free) = both.expect("frames");
+    assert!(aside <= free, "{aside} frames of {free}");
 }
 
 /// Runs `host` until cell `id` printed `line` last.
@@ -1968,6 +1973,130 @@ fn a_first_limit_while_parked() {
         let [live, parked] = counts;
         assert!(parked <= live && live - parked <= 4, "{parked} of {live}");
     }
+}
+
+/// Spec `isolation`, "First limit beside a copy", while its copies write and
+/// end on other CPUs, if there are any: whatever they do meanwhile, nothing is
+/// set aside that is not there, and the cell keeps its place, asleep or not.
+fn a_first_limit_while_copies_run() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+    until_said(&mut host, id, b"filled\n");
+    let copies = host.fork(id, 3).expect("copies");
+    for &copy in &copies {
+        assert!(host.write_file(copy, b"/go", b""));
+    }
+    // Set and lifted again and again: each limit is a first one.
+    let (limit, mut sets) = (32 * (1 << 20) / FRAME_SIZE, 0);
+    host.run_until(crate::cell::now_ns() + 20_000_000_000, |h| {
+        first_limit(h, id, if sets % 2 == 0 { limit } else { u64::MAX });
+        sets += 1;
+        if sets == 20 {
+            assert!(h.kill(copies[0]));
+        }
+        sets == 41
+    });
+    assert_eq!(sets, 41, "in time");
+    for &copy in &copies[1..] {
+        assert!(host.kill(copy));
+    }
+    aside_is_free();
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    for (file, said) in [(&b"/go"[..], &b"exhausted\n"[..]), (b"/back", b"gone\n")] {
+        assert!(host.write_file(id, file, b""));
+        until_said(&mut host, id, said);
+        aside_is_free();
+    }
+    takes(&mut host, promised, 32);
+}
+
+/// Spec `isolation`, "First limit beside a copy": what a cell counts from its
+/// first limit on is what it holds, also after it gave some of it back,
+/// whether it got the limit live or suspended, and once more after it was
+/// suspended, exported and loaded.
+fn what_a_first_limit_counts_comes_back() {
+    let limit = 32 * (1 << 20) / FRAME_SIZE;
+    let crc = crate::arch::mem::crc32c;
+    let ways = [(false, false), (true, false), (false, true), (true, true)];
+    let found = ways.map(|(suspended, loaded)| {
+        let mut host = Host::new();
+        let source = spawn(&mut host, "ballast", &[b"half", b"8", b"hold"]);
+        until_said(&mut host, source, b"filled\n");
+        let mut id = host.fork(source, 1).expect("a copy")[0];
+        assert!(host.wake(source));
+        until_said(&mut host, source, b"checked\n");
+        first_limit(&mut host, source, limit); // what it shares is the host's
+        assert!(host.freeze(source));
+        assert!(host.drop_template(source));
+        if suspended {
+            let snapshot = host.suspend(id).expect("suspended");
+            host.count_suspended(&snapshot);
+            first_limit(&mut host, id, limit);
+            id = (host.resume(snapshot, Resume::Lazy, true, false))
+                .unwrap_or_else(|_| panic!("not resumed"));
+        }
+        first_limit(&mut host, id, limit);
+        if loaded {
+            let bytes = (host.suspend(id).expect("suspended")).export(&memory::DirectMap, crc);
+            let s = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+            id = (host.resume(s, Resume::Eager, true, false))
+                .unwrap_or_else(|_| panic!("not loaded"));
+            first_limit(&mut host, id, limit);
+        }
+        aside_is_free();
+        assert!(host.wake(id));
+        until_said(&mut host, id, b"checked\n");
+        aside_is_free();
+        let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+        let counts = host.charged_frames(id).expect("live") - heap;
+        let held = host.held_frames(id).expect("live");
+        assert!(host.kill(id));
+        aside_is_free();
+        (counts, held)
+    });
+    let alike = found.iter().all(|(counts, held)| counts == held);
+    assert!(alike, "counted and held, {ways:?}: {found:?}");
+}
+
+/// Spec `isolation`, "First limit beside a copy": once a template and a copy
+/// of it are gone, a cell counts the same as before they were there.
+fn parts_count_alike_after_a_template_goes() {
+    let limit = 32 * (1 << 20) / FRAME_SIZE;
+    let halves = |host: &mut Host| {
+        let id = spawn(host, "ballast", &[b"half", b"8", b"hold"]);
+        until_said(host, id, b"filled\n");
+        id
+    };
+    let halve = |host: &mut Host, id| {
+        assert!(host.wake(id));
+        until_said(host, id, b"checked\n");
+    };
+    let mut host = Host::new();
+    let counts = |host: &mut Host| {
+        let id = halves(host);
+        halve(host, id);
+        // Once it had a copy, its first limit looks at what it holds.
+        let copy = host.fork(id, 1).expect("a copy")[0];
+        assert!(host.kill(copy));
+        first_limit(host, id, limit);
+        let count = host.charged_frames(id).expect("live");
+        assert!(host.kill(id));
+        aside_is_free();
+        count
+    };
+    let before = counts(&mut host);
+    let source = halves(&mut host);
+    let copy = host.fork(source, 1).expect("a copy")[0];
+    halve(&mut host, source);
+    assert!(host.freeze(source));
+    first_limit(&mut host, source, limit);
+    let limited = host.spawn_from_template(source, true, false).expect("made");
+    assert!(host.kill(limited));
+    assert!(host.drop_template(source));
+    assert!(host.kill(copy));
+    assert_eq!(counts(&mut host), before);
 }
 
 /// Spec `isolation`, "A file a copy still holds": beside a cell that took all

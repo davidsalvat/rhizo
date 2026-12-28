@@ -250,10 +250,12 @@ fn benchmarks(console: &mut impl Console) {
     let egress = egress_check();
     let opened = egress_opened();
     let budget = budget_check();
+    let [few, many] = [500, 4000].map(narrow_networks);
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget}"
+         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget} \
+         narrow_500_ns={few} narrow_4000_ns={many}"
     );
     // What a poll of the card pays for accelerator sessions open and idle.
     if let Some(look) = super::accel::look_ns() {
@@ -266,7 +268,7 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-snapshot suspend_ns={} resume_ns={} resume_eager_ns={} resume_touch_ns={} bytes={} \
-         export_ns={} import_ns={} suspend_p90_ns={}",
+         export_ns={} import_ns={} suspend_p90_ns={} suspend_after_export_ns={}",
         s[0],
         s[1],
         s[2],
@@ -274,7 +276,8 @@ fn benchmarks(console: &mut impl Console) {
         s[4],
         s[5],
         s[6],
-        s[7]
+        s[7],
+        s[8]
     );
     // The barrier between domains (design D9 of `contain-speculation`):
     // a switch without it, within one domain, and what it adds to one.

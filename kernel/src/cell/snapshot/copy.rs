@@ -34,9 +34,7 @@ impl Host {
                 memory::RESERVE.shift(frames.leave_files(blocks), 0);
             }
             if keeps && !frames.is_family() {
-                sharing(true, || {
-                    frames.start_family(&pt, &DirectMap, &mut KernelFrames)
-                });
+                frames.start_family(&count_held(cell.root, None, true));
             }
         }
         if keeps {
@@ -99,7 +97,7 @@ impl Host {
         drop(aside);
         let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
         // Copies have their source's egress policy (design D7).
-        self.enter_networks(ids.iter().copied());
+        self.enter_networks(&ids);
         for child in children {
             // Asleep as the cell was, unless a call of its ended meanwhile.
             let wake = wake.filter(|_| !child.cell.threads.is_runnable());
@@ -534,7 +532,7 @@ impl Host {
         let [child] = copies;
         let child_id = child.cell.id;
         self.resume_deadline(child_id);
-        self.enter_networks(core::iter::once(child_id));
+        self.enter_networks(&[child_id]);
         self.admit(|s| file(s, None, child));
         Some(child_id)
     }
@@ -567,10 +565,8 @@ impl Host {
     #[inline(never)]
     fn fork_meter(&mut self, live: &mut Live, own: Option<u64>) -> Option<Meter> {
         if !live.frames.is_family() {
-            let pt = PageTable::<Format>::from_root(live.cell.root);
-            sharing(live.shares, || {
-                live.frames.start_family(&pt, &DirectMap, &mut KernelFrames)
-            });
+            let own = count_held(live.cell.root, None, live.shares);
+            live.frames.start_family(&own);
         }
         if own.is_some_and(|limit| live.frames.used() * FRAME_SIZE > limit) {
             return None;

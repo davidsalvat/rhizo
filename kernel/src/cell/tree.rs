@@ -10,8 +10,6 @@ use super::shares::{Joins, To};
 use super::*;
 pub(in crate::cell) use admit::*;
 use alloc::string::String;
-#[cfg(feature = "ktest")]
-use rhizo_cap::walk::{Act, Kind as Walks, Walk};
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Standing, Tree};
 use rhizo_control::audit::Kind;
 
@@ -28,6 +26,23 @@ struct Count {
     ns: u64,
     /// Whether this pass found its count.
     found: bool,
+}
+
+/// Audits the end of `cell`, whose policy was `promote`, with its parent.
+pub(super) fn tell_unkept(cell: u32, why: &str) {
+    let detail = alloc::format!("not kept at its parent's end: {why}");
+    crate::audit::caused(Kind::Ended, cell, 0, detail.as_bytes());
+}
+
+/// Audits the promotion of `cell` at its parent's end, if it is to under
+/// its capped ancestor `to` and not to the host.
+pub(super) fn tell_kept(cell: u32, to: u32) {
+    if to != HOST {
+        let detail = alloc::format!(
+            "under cell {to}, whose CPU cap or set it stays in, at its parent's end"
+        );
+        crate::audit::caused(Kind::Moved, cell, 0, detail.as_bytes());
+    }
 }
 
 impl Host {
@@ -211,6 +226,7 @@ impl Host {
             return;
         }
         self.settling = true;
+        let mut left = false;
         while let Some(end) = self.ends.pop() {
             if self.walks.ends && self.ends_later(&end) {
                 continue;
@@ -241,11 +257,15 @@ impl Host {
                     _ => {}
                 }
             }
+            left = true;
             let Ok(ended) = ended else {
                 shut_channels(&[id]);
                 memory::RESERVE.release(aside);
                 continue;
             };
+            // Its own went at its end, on any CPU; a change of policy since
+            // then gave it one again.
+            forget_network(id);
             for &gone in &ended.gone {
                 forget_network(gone);
                 self.cell_left(gone, Ending::Killed);
@@ -291,8 +311,7 @@ impl Host {
                 self.tree_mut(|t| t.spend(parent, module, used));
             }
             for &(cell, why) in &ended.unfit {
-                let detail = alloc::format!("not kept at its parent's end: {why}");
-                crate::audit::caused(Kind::Ended, cell, 0, detail.as_bytes());
+                tell_unkept(cell, why);
             }
             // Their former ancestors are no longer their trusted base: a
             // subtree whose handles would now break an exposure ceiling
@@ -311,12 +330,7 @@ impl Host {
                 // Under an ancestor with a CPU cap or an exclusive set it
                 // stays in its domain (design D3 of `bound-promotion`).
                 let to = self.tree.get().get(root).map_or(HOST, |n| n.parent());
-                if to != HOST {
-                    let detail = alloc::format!(
-                        "under cell {to}, whose CPU cap or set it stays in, at its parent's end"
-                    );
-                    crate::audit::caused(Kind::Moved, root, 0, detail.as_bytes());
-                }
+                tell_kept(root, to);
                 let admitted = refused.binary_search(&root).is_err();
                 for cell in sub {
                     let more = self.sync(cell);
@@ -351,7 +365,9 @@ impl Host {
         }
         self.settling = false;
         self.release_held();
-        self.reshare_ended();
+        if left {
+            self.reshare_ended();
+        }
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
@@ -407,61 +423,6 @@ impl Host {
         }
     }
 
-    /// Cell `parent` ends as at the end of a walk over it (task 3.2 of
-    /// `tree-in-parts`): `top`, which it promotes, is left marked, stopped
-    /// and with its bookkeeping to do, the tree's too if `lagging`.
-    #[cfg(feature = "ktest")]
-    pub fn end_promoting(&mut self, parent: u32, top: u32, lagging: bool) {
-        let above = self.tree.get().get(parent).expect("live").parent();
-        self.tree_mut(|t| t.seal(parent)).expect("no walk there");
-        // Its end is settled once its node is gone: that gives back what is
-        // set aside for it.
-        self.settling = true;
-        assert!(self.kill(parent));
-        self.settling = false;
-        let end = |t: &mut Tree| t.end(parent, now_ns(), &mut fresh_domain);
-        self.tree_mut(end).expect("dead under its seal");
-        let mut ended = if lagging {
-            let tree = self.tree.get();
-            let mut kept = rhizo_cap::Kept::new();
-            let mut walk = Walk::new(tree, parent, Walks::Suspend).expect("there");
-            while let Some(Act::Suspend(id) | Act::Settle(id)) = walk.next(tree) {
-                kept.pass(tree, parent, id).expect("memory");
-            }
-            self.tree_mut(|t| t.promote_below(parent, now_ns(), &mut fresh_domain, &mut kept))
-                .expect("counted")
-        } else {
-            rhizo_cap::Ended::default()
-        };
-        let last = self.tree_mut(end).expect("it goes last");
-        ended.promoted.extend(last.promoted);
-        assert_eq!(ended.promoted, [top]);
-        let more = self.sync_up(above);
-        memory::RESERVE.add(more);
-        self.settle();
-        let room = self.count(top).expect("promoted");
-        self.mark(top, room).expect("stopped");
-    }
-
-    /// The walk over promoted top `top` does its bookkeeping, and its cells
-    /// go on.
-    #[cfg(feature = "ktest")]
-    pub fn end_promotion(&mut self, top: u32, lagging: bool) {
-        let cells = self.tree.get().subtree(top).expect("promoted");
-        for &cell in cells.iter().rev() {
-            if lagging && cell != top {
-                self.tree_mut(|t| t.apply_lag(cell)).expect("in order");
-            }
-            let more = self.sync(cell);
-            memory::RESERVE.add(more);
-            assert!(self.unshare(cell));
-        }
-        if lagging {
-            self.tree_mut(|t| t.end_lag(top)).expect("all applied");
-        }
-        self.let_go_on(top);
-    }
-
     /// Gives cell `id` (live or a template) what its node says: its number,
     /// domain, and as its quotas what it may use itself (its limits less its
     /// children's reservations). A suspended one gets them at its resume;
@@ -469,7 +430,7 @@ impl Host {
     /// returns to the [`RESERVE`](memory::RESERVE), in one step with what
     /// the other cells of the same change return.
     #[must_use]
-    fn sync(&mut self, id: u32) -> i64 {
+    pub(super) fn sync(&mut self, id: u32) -> i64 {
         self.sync_with(id, None)
     }
 
@@ -536,6 +497,9 @@ impl Host {
             };
         }
         let (bundling, n_root) = (self.bundling, n.is_root());
+        if own.memory / FRAME_SIZE < Quota::NONE.frames() && !n_root {
+            self.count_first(id); // a root's admission did
+        }
         self.with_live(id, |live| {
             if !bundling
                 && live.cell.domain != domain
@@ -552,9 +516,6 @@ impl Host {
             {
                 // Its first limit counts the pages not restored yet.
                 lazy.count_in(&live.frames);
-            }
-            if limited(q.frames()) && !n_root {
-                count_first(live); // a root's admission did
             }
             // A parked cell's tables are free: a limit sets them aside.
             let counted = park::counted_tables(live);
