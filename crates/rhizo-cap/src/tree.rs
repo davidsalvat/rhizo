@@ -10,8 +10,8 @@ mod budgets;
 mod families;
 mod lag;
 mod promote;
-use budgets::Extra;
-pub use budgets::{NetBudget, OnDeadline};
+use budgets::{Extra, Unseen};
+pub use budgets::{NetBudget, OnDeadline, Touched};
 pub use families::Asked;
 use families::Family;
 use lag::Lag;
@@ -733,6 +733,10 @@ pub struct Tree {
     /// that have one (design D1 and D3 of `add-budgets-v2`), so a node
     /// stays within a cache line and a tree without any pays one test.
     extras: Vec<Extra>,
+    /// How many of them have a network budget.
+    nets: u32,
+    /// What the sockets follow of them (module `budgets`).
+    unseen: Unseen,
     /// Roots without a memory limit: the cells of the kernel's table no
     /// reservation holds (design D4 of `add-cell-hierarchy`). Every other
     /// cell is a reserved root or below one, within what it reserved.
@@ -831,6 +835,8 @@ impl Tree {
             gone: 0,
             default: Arc::new(Policy::DEFAULT),
             extras: Vec::new(),
+            nets: 0,
+            unseen: Unseen::default(),
             unreserved: 0,
             room: u32::MAX,
             policed: Policed::default(),
@@ -1280,6 +1286,7 @@ impl Tree {
         node.pid = pid;
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
+        self.touch(id);
         self.unreserved += free;
         self.open(id, next_pid, 1, id);
         Ok(pid)
@@ -1550,6 +1557,7 @@ impl Tree {
         self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.link(id, parent);
+        self.touch(id);
         if module {
             self.start_spending(parent);
         }
@@ -2128,7 +2136,8 @@ impl Tree {
         {
             let n = self.node(top);
             let (old, charge, was) = (n.parent, n.limits.charge(), unreserved(n));
-            if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
+            let kept = to == HOST && old != HOST && matches!(by, Actor::Cell(_));
+            if kept {
                 self.release(old, HOST, charge);
                 self.net_promote(top, HOST, self.taken(top));
                 self.keep_deadline(top, HOST, now);
@@ -2140,7 +2149,13 @@ impl Tree {
             } else {
                 self.lend(top, HOST); // the host moved it: owed to nobody
             }
+            // What it kept, the owners above lost: nothing goes back.
+            let takes = match kept {
+                true => NetBudget::ZERO,
+                false => self.uncarve(top),
+            };
             self.unlink(top);
+            self.touch(top);
             let shift = i16::from(depth) - i16::from(self.node(top).depth);
             for &c in &sub {
                 let c = self.node_mut(c);
@@ -2148,6 +2163,7 @@ impl Tree {
             }
             if to != HOST {
                 self.link(top, to);
+                self.carve_for(top, takes);
             }
             let now = unreserved(self.node(top));
             self.unreserved = self.unreserved + u32::from(now) - u32::from(was);
@@ -2485,9 +2501,11 @@ impl Tree {
                 if let Some(weight) = given {
                     self.give_back(id, weight);
                 }
+                self.uncarve(id);
                 self.drop_extras(&[id]);
             }
             self.unlink(id);
+            self.touch(id);
             self.leave(domain);
             let i = self.index(id).expect("a cell of the tree");
             if self.nodes.len() - i > NEAR {
@@ -2660,6 +2678,7 @@ impl Tree {
                 self.lend(p, lender);
             }
             self.unlink(p);
+            self.touch(p);
             let depth = match to {
                 HOST => 1,
                 _ => self.node(to).depth + 1,
@@ -2687,8 +2706,10 @@ impl Tree {
         if root == id {
             self.give_back(id, left - weights.iter().sum::<u16>());
         }
+        self.uncarve(id);
         self.unlink(id);
         for k in 0..ended.gone.len() {
+            self.touch(ended.gone[k]);
             let domain = self.node(ended.gone[k]).domain;
             self.leave(domain);
         }
