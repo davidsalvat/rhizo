@@ -21,6 +21,8 @@ jobs:
       - run: |
           mkdir out
           cargo xtask --arch x86_64 build --release | tee o.txt; cp "$(grep -E '^/.*' o.txt | tail -1)" out/hlt
+          sed -i 's/^const LOOK_FAST_NS: u64 = 50_000;/const LOOK_FAST_NS: u64 = 2_000_000;/' kernel/src/control.rs; grep -c 'LOOK_FAST_NS: u64 = 2_000_000' kernel/src/control.rs
+          cargo xtask --arch x86_64 build --release | tee o.txt; cp "$(grep -E '^/.*' o.txt | tail -1)" out/int; ! cmp out/hlt out/int
           cp target/debug/xtask out/
       - uses: actions/upload-artifact@v4
         with:
@@ -50,8 +52,8 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
           sudo chmod 666 /dev/kvm; sudo modprobe vhost_vsock || true; chmod +x out/*
           { cat /proc/cpuinfo | grep -m1 'model name'; uname -r; grep . /sys/module/kvm/parameters/* /sys/module/kvm_*/parameters/* /sys/devices/system/cpu/cpuidle/* /sys/module/haltpoll/parameters/* 2>/dev/null; nproc; } > host.txt || true
-          run() { RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt out/xtask --arch x86_64 bench --workload control --vmm cloud-hypervisor --accel kvm > "$2" 2>&1 || true; }
-          curl -fsSL --retry 5 --retry-all-errors -o cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static && echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  cloud-hypervisor" | sha256sum -c && chmod +x cloud-hypervisor && sudo mv cloud-hypervisor /usr/local/bin/; sudo sysctl -w kernel.sched_schedstats=1; lscpu -e | tee -a host.txt; run 10 traced.txt; cp -r /tmp/traces . || true; head -c 600 traced.txt
+          run() { RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt,$PWD/out/int out/xtask --arch x86_64 bench --workload control --vmm $3 --accel kvm > "$2" 2>&1 || true; }
+          curl -fsSL --retry 5 --retry-all-errors -o cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static && echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  cloud-hypervisor" | sha256sum -c && chmod +x cloud-hypervisor && sudo mv cloud-hypervisor /usr/local/bin/; sudo sysctl -w kernel.sched_schedstats=1; lscpu -e | tee -a host.txt; run 12 traced.txt cloud-hypervisor; cp -r /tmp/traces . || true; run 4 others.txt microvm,q35; head -c 600 traced.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -59,5 +61,6 @@ jobs:
           path: |
             host.txt
             traced.txt
+            others.txt
             traces
           retention-days: 7

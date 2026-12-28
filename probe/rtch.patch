@@ -95,7 +95,7 @@ index 297da21..e7efeec 100644
 +    unsafe { core::arch::x86_64::_rdtsc() }
 +}
 diff --git a/xtask/src/control/timing.rs b/xtask/src/control/timing.rs
-index 6245aa6..dc4c20b 100644
+index 6245aa6..dad9909 100644
 --- a/xtask/src/control/timing.rs
 +++ b/xtask/src/control/timing.rs
 @@ -70,6 +70,9 @@ pub fn measure(
@@ -186,9 +186,9 @@ index 6245aa6..dc4c20b 100644
 +                    seen.push((forced() - f0, a.iter().zip(&b).map(|(a, b)| format!("{}:{}:{}:{}>{}", b[0] - a[0], b[1] - a[1], b[2] - a[2], a[3], b[3])).collect::<Vec<_>>().join(" ")));
 +                }
 +                sh("echo 0 > /sys/kernel/tracing/tracing_on");
-+                // About 0.4 ms or more on every machine; the first trips of a boot aside.
-+                if rows[5..].iter().any(|r| r.3 - r.0 > 1_000_000) {
-+                    sh(&format!("[ $(ls /tmp/traces 2>/dev/null | wc -l) -ge 10 ] || {{ mkdir -p /tmp/traces; gzip < /sys/kernel/tracing/trace > /tmp/traces/{boot}.gz; chmod -R a+rX /tmp/traces; }}"));
++                // Trips of about 0.8 ms or more.
++                if rows[5..].iter().filter(|r| r.3 - r.0 > 2_000_000).count() >= 5 {
++                    sh(&format!("[ $(ls /tmp/traces 2>/dev/null | wc -l) -ge 24 ] || {{ mkdir -p /tmp/traces; gzip < /sys/kernel/tracing/trace > /tmp/traces/{boot}.gz; chmod -R a+rX /tmp/traces; }}"));
 +                }
 +                println!("D1 {}", sh(&delays));
 +                println!("KVM1 {}", sh(&stats));
