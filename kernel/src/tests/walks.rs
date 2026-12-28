@@ -32,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_exiting_above_thousands_ends_them_by_parts),
     ktest_case!(cells_below_an_ended_one_run_until_they_are_counted),
     ktest_case!(an_end_that_promotes_a_cell_is_applied_whole),
+    ktest_case!(cpu_time_of_what_ends_with_a_cell_is_its_parents),
     ktest_case!(a_kill_beside_a_stream_of_small_ends),
 ];
 
@@ -902,15 +903,16 @@ fn cells_below_an_ended_one_run_until_they_are_counted() {
 }
 
 /// An end that promotes a cell, found last, is applied whole and leaves no
-/// seal: a cell that ended meanwhile takes its own child with it, and the
-/// promoted one, refused a child until then, gets one.
+/// seal: cells that ended meanwhile, below the promoted one too, take
+/// their own children with them, and the promoted one, refused a child
+/// until then, gets one.
 fn an_end_that_promotes_a_cell_is_applied_whole() {
     let mut host = looking_host();
     host.end_by_parts();
     let promoted = spawn(&mut host, "asker", &[b"child", b"goes-on"]);
     let top = spawn(&mut host, "idle", &[]);
     let quota = Quota {
-        memory: 48 << 20,
+        memory: 64 << 20,
         ..Quota::DEFAULT
     };
     assert!(host.set_limits(top, quota, 64));
@@ -922,7 +924,7 @@ fn an_end_that_promotes_a_cell_is_applied_whole() {
     };
     // The first child placed is the last one a walk comes to.
     let spec = Spec {
-        limits: limits(16, 16, 4),
+        limits: limits(24, 16, 4),
         on_parent_end: OnParentEnd::Promote,
         ..Spec::default()
     };
@@ -930,13 +932,17 @@ fn an_end_that_promotes_a_cell_is_applied_whole() {
         .expect("placed");
     host.grant_kernel(promoted, rhizo_control::cell::kernel::SPAWN)
         .expect("kernel endpoint");
-    let [ends, under] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
-    let spec = Spec {
-        limits: limits(4, 0, 1),
-        ..Spec::default()
-    };
-    host.adopt(ends, top, spec, Actor::Host).expect("placed");
-    place(&mut host, under, ends, 1);
+    // One cell with a child below the top, one below the promoted cell.
+    let [(ends, under), (inside, below)] = [top, promoted].map(|parent| {
+        let [id, child] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+        let spec = Spec {
+            limits: limits(4, 0, 1),
+            ..Spec::default()
+        };
+        host.adopt(id, parent, spec, Actor::Host).expect("placed");
+        place(&mut host, child, id, 1);
+        (id, child)
+    });
     let cells: Vec<u32> = (0..PART_CELLS)
         .map(|_| {
             let id = spawn(&mut host, "idle", &[]);
@@ -949,16 +955,18 @@ fn an_end_that_promotes_a_cell_is_applied_whole() {
     assert!(host.wake(promoted));
     let refused = |h: &mut Host| h.output(promoted) == Some(&b"refused 11\n"[..]);
     run_until(&mut host, "refused", |h| refused(h) && h.asleep(promoted));
-    assert!(host.kill(ends));
-    assert!(host.finished(ends).is_some());
-    assert!(host.finished(under).is_none(), "its end waits");
+    for (id, child) in [(ends, under), (inside, below)] {
+        assert!(host.kill(id));
+        assert!(host.finished(id).is_some());
+        assert!(host.finished(child).is_none(), "its end waits");
+    }
 
     assert_eq!(host.go_on_walks(), None, "whole, and no walk left");
     host.tree().check().expect("consistent");
     assert_eq!(host.tree().iter().count(), 1);
     assert!(host.tree().get(promoted).is_some_and(|n| n.is_root()));
     let records = host.take_finished();
-    for id in cells.into_iter().chain([top, ends, under]) {
+    for id in cells.into_iter().chain([top, ends, under, inside, below]) {
         let of = records.iter().filter(|f| f.id == id);
         assert_eq!(of.count(), 1, "{id} reported once");
     }
@@ -968,6 +976,63 @@ fn an_end_that_promotes_a_cell_is_applied_whole() {
     });
     assert!(host.kill(promoted));
     assert!(host.tree().is_empty());
+}
+
+/// The parent of a cell that ended pays the CPU time of all that ended with
+/// it, by parts or whole, of one that ended while it was counted too.
+fn cpu_time_of_what_ends_with_a_cell_is_its_parents() {
+    const S: u64 = 1_000 * MS;
+    for on_parent_end in [OnParentEnd::Cascade, OnParentEnd::Promote] {
+        let mut host = looking_host();
+        host.end_by_parts();
+        let root = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 48 << 20,
+            cpu_ns: 100 * S,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(root, quota, 64));
+        let own = host.tree().own(root).expect("a cell").cpu_ns;
+        let mut below = |parent, mib: u64, cpu_ns, cells, on_parent_end| {
+            let id = spawn(&mut host, "idle", &[]);
+            let limits = Limits {
+                memory: mib << 20,
+                cpu_ns,
+                sockets: 0,
+                cells,
+            };
+            let spec = Spec {
+                limits,
+                on_parent_end,
+                ..Spec::default()
+            };
+            host.adopt(id, parent, spec, Actor::Host).expect("placed");
+            id
+        };
+        let top = below(root, 40, 90 * S, 32, OnParentEnd::Cascade);
+        let kept = below(top, 1, S, 0, on_parent_end);
+        let cells: Vec<u32> = (0..2 * PART_CELLS)
+            .map(|_| below(top, 1, S, 0, OnParentEnd::Cascade))
+            .collect();
+        let all: Vec<u32> = cells.iter().copied().chain([kept, top]).collect();
+        run_until(&mut host, "they sleep", |h| {
+            all.iter().all(|&id| h.waits(id))
+        });
+        assert!(host.kill(top));
+        assert!(host.kill(cells[3]));
+        while part(&mut host) {}
+        let records = host.take_finished();
+        let used: u64 = (records.iter().filter(|f| all.contains(&f.id)))
+            .map(|f| f.cpu_ns)
+            .sum();
+        let gone = match on_parent_end {
+            OnParentEnd::Cascade => 0,
+            OnParentEnd::Promote => S, // its limit went with it
+        };
+        assert!(used != 0);
+        let left = host.tree().own(root).expect("a cell").cpu_ns;
+        assert_eq!(left, own - gone - used, "{on_parent_end:?}");
+    }
 }
 
 /// Design D5 of `tree-in-parts`, "Turns": cells that keep ending above a
