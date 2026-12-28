@@ -339,6 +339,46 @@ fn ports_of_connections_that_gave_way_are_not_drawn_again() {
     assert_eq!(ports.len(), 600);
 }
 
+/// The card ports of `n` connections to one server, each closed on both
+/// sides before the next opens, by the server first if it `hangs_up`.
+fn ports_in_turn(n: usize, hangs_up: bool) -> Vec<u16> {
+    let mut w = World::new();
+    w.peer.hangs_up = hangs_up;
+    let one = |_| {
+        let at = w.peer.tcp;
+        let s = w.connect(80);
+        let port = w.peer.sockets.get::<tcp::Socket>(at).remote_endpoint();
+        assert_eq!(w.net.send(s, b"question", None), Ok(8));
+        w.run(20);
+        w.net.release(s);
+        w.run(20);
+        assert!(!w.net.wire_busy(), "closed on both sides");
+        port.unwrap().port
+    };
+    (0..n).map(one).collect()
+}
+
+/// Spec `networking`, "Connections one after the other": the peer of one
+/// that closed keeps it a while, and may not answer another from its port.
+#[test]
+fn connections_in_turn_have_ports_of_their_own() {
+    for hangs_up in [false, true] {
+        let mut ports = ports_in_turn(600, hangs_up);
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 600, "the server closes first: {hangs_up}");
+    }
+}
+
+/// Spec `networking`, "More connections than ports are kept".
+#[test]
+fn more_connections_than_ports_are_kept_all_open() {
+    let ports = ports_in_turn(3000, false);
+    for (i, port) in ports.iter().enumerate() {
+        assert!(!ports[i.saturating_sub(1024)..i].contains(port), "{i}");
+    }
+}
+
 /// Spec `networking`, "Closing connections let the kernel rest": polled as
 /// often as an open one while data is on its way or another is in use, and
 /// seldom once all that is left is the peer's close, which still ends it.
