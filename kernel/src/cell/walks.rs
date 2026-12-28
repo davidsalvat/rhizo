@@ -1,5 +1,5 @@
-//! Kills of a subtree in parts (change `tree-in-parts`, design D2, D3, D5
-//! and D6): the host's loop asks for a part once a turn
+//! Kills of a subtree, and the cascade below a cell that ended, in parts
+//! (change `tree-in-parts`, design D2, D3, D5 and D6): the host's loop asks for a part once a turn
 //! ([`Host::go_on_walks`]) and runs cells in between.
 #![cfg_attr(
     not(feature = "ktest"),
@@ -12,7 +12,7 @@
 use super::*;
 use alloc::collections::BTreeMap;
 use rhizo_cap::walk::{Act, Kind, Walk};
-use rhizo_cap::{Actor, Error as TreeError};
+use rhizo_cap::{Actor, Error as TreeError, HOST, OnParentEnd};
 
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
@@ -38,8 +38,17 @@ pub(super) struct Walks {
     /// the CPU time each used and the frames still set aside for it, which
     /// its parent gets back then.
     dead: BTreeMap<u32, (u64, u64)>,
-    /// Ends of cells above an open walk, asked again once one ends.
-    above: Vec<End>,
+    /// Ends asked again once a walk ends or has counted: of cells above an
+    /// open one, or below a cell whose end counts.
+    waiting: Vec<End>,
+    /// Whether the end of a cell above more than a part's nodes opens a
+    /// walk ([`Host::end_by_parts`]).
+    pub(super) ends: bool,
+    /// The ends whose walks still count: their tops are not dead yet.
+    counting: Vec<End>,
+    /// The cell whose end is applied whole, though it is large ([`HOST`]:
+    /// none).
+    whole: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +78,10 @@ impl Walks {
             turn: 0,
             due: 0,
             dead: BTreeMap::new(),
-            above: Vec::new(),
+            waiting: Vec::new(),
+            ends: false,
+            counting: Vec::new(),
+            whole: HOST,
         }
     }
 
@@ -81,13 +93,13 @@ impl Walks {
 
     /// `end` is asked again once a walk below its cell ended.
     pub(super) fn wait_above(&mut self, end: End) {
-        self.above.push(end);
+        self.waiting.push(end);
     }
 
     /// The frames set aside for cell `id`, which ended and whose node waits
     /// for a walk over it or below it: they go with the node.
     pub(super) fn aside_of(&mut self, id: u32) -> Option<&mut u64> {
-        let above = self.above.iter_mut().find(|e| e.id == id);
+        let above = self.waiting.iter_mut().find(|e| e.id == id);
         above
             .map(|e| &mut e.aside)
             .or_else(|| self.dead.get_mut(&id).map(|d| &mut d.1))
@@ -98,7 +110,8 @@ impl Walks {
         self.open.clear();
         let dead = core::mem::take(&mut self.dead).into_iter();
         let dead = dead.map(|(id, (cpu_ns, aside))| End { id, cpu_ns, aside });
-        dead.chain(core::mem::take(&mut self.above))
+        dead.chain(core::mem::take(&mut self.waiting))
+            .chain(core::mem::take(&mut self.counting))
     }
 }
 
@@ -113,25 +126,83 @@ impl Host {
         if !self.controls(by, id) {
             return Err(self.refusal(id));
         }
-        let tree = self.tree.get();
-        let below = |w: &Open| tree.is_ancestor(id, w.walk.top());
-        if tree.closing_top(id).is_some() || self.walks.open.iter().any(below) {
+        if self.tree.get().closing_top(id).is_some() || self.walked_below(id) {
             return Err(TreeError::Closing);
         }
-        // Counts: it does not act on what it passes.
-        let walk = Walk::new(tree, id, Kind::Suspend).ok_or(TreeError::NotFound)?;
-        let mut peek = walk.clone();
-        if (0..PART_CELLS).any(|_| peek.next(tree).is_none()) || peek.next(tree).is_none() {
+        let Some(walk) = self.large(id) else {
             return self.kill_tree(id, by).map(|()| true);
-        }
+        };
         (self.walks.open.try_reserve(1)).map_err(|_| TreeError::NoMemory)?;
-        self.tree_mut(|t| t.seal(id))?;
+        self.open(walk)?;
+        Ok(false)
+    }
+
+    /// From now on what ends with a cell that ended does so by parts, if it
+    /// is more than one part: whoever asks for it calls
+    /// [`go_on_walks`](Self::go_on_walks) (for good with task 3.5 of
+    /// `tree-in-parts`).
+    pub fn end_by_parts(&mut self) {
+        self.walks.ends = true;
+    }
+
+    /// Whether `end` waits for a walk: its cell's own, opened here if the
+    /// cell is above more than a part's nodes, under no walk and above
+    /// none, or one still counting what ends with a cell above it. Without
+    /// memory for the walk's record it is applied whole.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ends_later(&mut self, end: &End) -> bool {
+        let End { id, cpu_ns, aside } = *end;
+        let end = End { id, cpu_ns, aside };
+        if let Some(top) = self.tree.get().closing_top(id) {
+            // Were its node dead, the end above could not be applied whole.
+            let waits = self.walks.counting.iter().any(|e| e.id == top);
+            if waits {
+                self.walks.waiting.push(end);
+            }
+            return waits;
+        }
+        if id == self.walks.whole || self.walked_below(id) {
+            return false;
+        }
+        let Some(walk) = self.large(id) else {
+            return false;
+        };
+        let room =
+            self.walks.open.try_reserve(1).is_ok() && self.walks.counting.try_reserve(1).is_ok();
+        if !room || self.open(walk).is_err() {
+            return false;
+        }
+        self.walks.counting.push(end);
+        true
+    }
+
+    /// Whether a walk is open below cell `id`.
+    fn walked_below(&self, id: u32) -> bool {
+        let tree = self.tree.get();
+        (self.walks.open.iter()).any(|w| tree.is_ancestor(id, w.walk.top()))
+    }
+
+    /// The walk that counts cell `id`'s subtree, not acting on what it
+    /// passes, if that has more nodes than a part ends.
+    fn large(&self, id: u32) -> Option<Walk> {
+        let tree = self.tree.get();
+        let walk = Walk::new(tree, id, Kind::Suspend)?;
+        let mut peek = walk.clone();
+        let large = (0..=PART_CELLS).all(|_| peek.next(tree).is_some());
+        large.then_some(walk)
+    }
+
+    /// Seals the top of `walk`, for whose record there is room, and opens
+    /// it.
+    fn open(&mut self, walk: Walk) -> Result<(), TreeError> {
+        self.tree_mut(|t| t.seal(walk.top()))?;
         self.walks.open.push(Open {
             walk,
             left: 0,
             stage: Stage::Counting,
         });
-        Ok(false)
+        Ok(())
     }
 
     /// Runs one part of the open walks, unless cells have not had as long
@@ -176,16 +247,37 @@ impl Host {
         let late = || now_ns() - start >= most;
         if open.stage == Stage::Counting {
             let tree = self.tree.get();
+            let end = self.walks.counting.iter().position(|e| e.id == top);
             for n in 1.. {
-                match open.walk.next(tree) {
-                    Some(act) => open.left += usize::from(matches!(act, Act::Suspend(_))),
+                let id = match open.walk.next(tree) {
+                    Some(Act::Suspend(id)) => {
+                        open.left += 1;
+                        id
+                    }
+                    Some(Act::Settle(id) | Act::End(id) | Act::Remove(id)) => id,
                     None => break,
+                };
+                let promoted =
+                    |id| tree.get(id).map(|n| n.on_parent_end()) == Some(OnParentEnd::Promote);
+                if let Some(at) = end
+                    && id != top
+                    && promoted(id)
+                {
+                    self.end_whole(at);
+                    return true;
                 }
                 if n % COUNTED == 0 && late() {
                     return false;
                 }
             }
-            open.walk = Walk::new(tree, top, Kind::Kill).expect("sealed: it stays");
+            if let Some(at) = end {
+                // Everything below ends with it, so the nodes can go one by
+                // one, as a kill's.
+                let end = self.walks.counting.swap_remove(at);
+                self.ends.push(end);
+                self.ask_again();
+            }
+            open.walk = Walk::new(self.tree.get(), top, Kind::Kill).expect("sealed: it stays");
             open.stage = self.stage(top, open.left);
         }
         while let Some(act) = open.walk.next(self.tree.get()) {
@@ -207,6 +299,19 @@ impl Host {
             }
         }
         true
+    }
+
+    /// The end `counting[at]` promotes a cell, so it is applied whole, as
+    /// with no walk (until task 3.2b of `tree-in-parts`), with those of
+    /// the cells below it that waited.
+    fn end_whole(&mut self, at: usize) {
+        let end = self.walks.counting.swap_remove(at);
+        self.tree_mut(|t| t.clear(end.id)).expect("its own seal");
+        self.walks.whole = end.id;
+        self.ends.append(&mut self.walks.waiting);
+        self.ends.push(end); // the first applied
+        self.settle();
+        self.walks.whole = HOST;
     }
 
     /// Marks sealed `top`, `left` live cells below it at most, if there is
@@ -234,7 +339,11 @@ impl Host {
     }
 
     /// Removes dead node `id`, nothing left below it: its parent gets back
-    /// what it kept of it.
+    /// what it kept of it. The rest of what [`settle`](Self::settle) does
+    /// for a descendant that goes, the cell's own end did: `release_sockets`
+    /// and `cell_left` for a live cell, already taken from the scheduler,
+    /// and for a template, out of its list; `end_suspended` for a suspended
+    /// one, network, handles, signals and place in `suspended`.
     fn remove_dead(&mut self, id: u32) {
         let (cpu_ns, aside) = self.walks.dead.remove(&id).unwrap_or_default();
         self.ends.push(End { id, cpu_ns, aside });
@@ -243,7 +352,7 @@ impl Host {
 
     /// Asks again for the ends that waited for a walk below their cells.
     pub(super) fn ask_again(&mut self) {
-        self.ends.append(&mut self.walks.above);
+        self.ends.append(&mut self.walks.waiting);
         self.settle();
     }
 }
