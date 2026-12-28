@@ -3,6 +3,7 @@
 use super::*;
 use proptest::prelude::*;
 use std::format;
+use std::string::String;
 use std::sync::Mutex;
 use std::vec::Vec;
 
@@ -103,7 +104,7 @@ fn a_path_follows_at_most_40_links() {
     fs.symlink(b"self", None, b"/self").unwrap();
     fs.symlink(b"/b", None, b"/a").unwrap();
     fs.symlink(b"/a/x", None, b"/b").unwrap();
-    for path in [&b"/self"[..], b"/self/x", b"/a", b"/b/"] {
+    for path in [&b"/self"[..], b"/self/x", b"/a", b"/b"] {
         assert_eq!(read(&mut fs, path), Err(Error::Loop), "{path:?}");
         assert_eq!(fs.stat(None, path), Err(Error::Loop));
         assert_eq!(fs.open(None, path, NEW, 1), Err(Error::Loop));
@@ -252,7 +253,7 @@ fn a_link_is_refused_without_memory_for_its_directory() {
 }
 
 /// Spec `files`, "A link in a view": of a snapshot and of a live one, for
-/// whoever gave it too.
+/// whoever gave it too once another cell can write there.
 #[test]
 fn a_link_does_not_lead_out_of_its_view() {
     let mut owner = Fs::new();
@@ -280,6 +281,10 @@ fn a_link_does_not_lead_out_of_its_view() {
         }
     }
     let out = Error::CrossDevice;
+    assert_eq!(read(&mut cells[0].0, b"/v/etc/up"), Err(out));
+    cells[0].0.unlink(None, b"/v/etc/up", false).unwrap();
+    let up = b"passwd";
+    cells[0].0.symlink(up, None, b"/v/etc/up").unwrap();
     for (fs, at) in &mut cells {
         fs.symlink(at, None, b"/in").unwrap();
         for at in [*at, b"/in"] {
@@ -303,6 +308,96 @@ fn a_link_does_not_lead_out_of_its_view() {
     }
 }
 
+/// Spec `files`, "Links of a directory shared to read": they lead where they
+/// did, for the cell that shares it and no other, until another can write
+/// there, by a view or as a copy of it, and then for good.
+#[test]
+fn a_shared_directorys_own_links_lead_out_until_another_writes() {
+    let shared = || {
+        let mut fs = Fs::new();
+        fs.put_file(b"/usr/bin/mawk", b"awk").unwrap();
+        fs.put_file(b"/usr/share/doc/f", b"in").unwrap();
+        fs.put_file(b"/share/f", b"up").unwrap();
+        for (target, at) in [
+            (&b"/etc/alternatives/awk"[..], &b"/usr/bin/awk"[..]),
+            (b"/usr/bin/mawk", b"/etc/alternatives/awk"),
+            (b"doc/../../../share", b"/usr/share/up"),
+            (b"/usr/share", b"/usr/share/doc/all"),
+            (b"/usr/loop", b"/usr/loop"),
+            (b"../new", b"/usr/new"),
+            (b".", b"/usr/share/here"),
+            (b"here/../../share", b"/usr/share/up2"),
+        ] {
+            if at.starts_with(b"/etc") {
+                fs.mkdir(None, b"/etc").unwrap();
+                fs.mkdir(None, b"/etc/alternatives").unwrap();
+            }
+            fs.symlink(target, None, at).unwrap();
+        }
+        let volume = fs
+            .share(b"/usr", |t| Box::new(Mutex::new(Tree::new(t))))
+            .unwrap();
+        (fs, volume)
+    };
+    let (mut fs, volume) = shared();
+    let mut reader = Fs::new();
+    reader.mount_live(b"/m", &volume, false).unwrap();
+    reader.symlink(b"/m", None, b"/link").unwrap();
+    let out = Err(Error::CrossDevice);
+    let leads = |fs: &mut Fs| {
+        assert_eq!(read(fs, b"/usr/bin/awk").unwrap(), b"awk");
+        assert_eq!(read(fs, b"/usr/share/up/f").unwrap(), b"up");
+        assert_eq!(read(fs, b"/usr/share/doc/all/doc/f").unwrap(), b"in");
+        assert_eq!(
+            read(fs, b"/usr/share/doc/all/up/../share/f").unwrap(),
+            b"up"
+        );
+        assert_eq!(read(fs, b"/usr/share/up2/f").unwrap(), b"up");
+        assert_eq!(read(fs, b"/usr/loop"), Err(Error::Loop));
+        // `..` of the path itself stays, as in any view.
+        assert_eq!(read(fs, b"/usr/../bin/mawk").unwrap(), b"awk");
+        // From a directory in it, and one opened there.
+        fs.chdir(b"/usr/bin").unwrap();
+        assert_eq!(read(fs, b"awk").unwrap(), b"awk");
+        assert_eq!(read(fs, b"../share/up/f").unwrap(), b"up");
+        let dir = fs.open(None, b"/usr/share", READ, 0).unwrap();
+        assert_eq!(fs.stat(Some(dir), b"up/f"), fs.stat(None, b"/share/f"));
+        fs.close(dir).unwrap();
+        fs.chdir(b"/usr/share/up").unwrap();
+        assert_eq!(fs.getcwd(), b"/share");
+        fs.chdir(b"/").unwrap();
+    };
+    leads(&mut fs);
+    let fd = fs.open(None, b"/usr/new", NEW, 1).unwrap();
+    fs.close(fd).unwrap();
+    assert_eq!(fs.stat(None, b"/new").unwrap().kind, Kind::File);
+    // The reader's do not, nor those of a snapshot.
+    assert_eq!(read(&mut reader, b"/m/bin/awk"), out);
+    assert_eq!(read(&mut reader, b"/m/share/up/f"), Err(Error::NotFound));
+
+    let stops = |fs: &mut Fs| {
+        assert_eq!(read(fs, b"/usr/bin/awk"), out);
+        assert_eq!(read(fs, b"/usr/share/up/f"), out);
+        assert_eq!(read(fs, b"/usr/share/doc/all/doc/f"), out);
+        assert_eq!(read(fs, b"/usr/bin/mawk").unwrap(), b"awk");
+    };
+    // The cell suspended and back: its volume is mounted again.
+    leads(&mut fs.clone());
+    let mut writer = Fs::new();
+    writer.mount_live(b"/m", &volume, true).unwrap();
+    stops(&mut fs);
+    writer.unmount_live(&volume).unwrap();
+    stops(&mut fs);
+    fs.keep_own(&volume, &mut None).unwrap();
+    stops(&mut fs);
+
+    let (mut fs, _volume) = shared();
+    let mut copy = fs.clone();
+    copy.is_a_copy();
+    stops(&mut fs);
+    stops(&mut copy);
+}
+
 /// Spec `files`, "Into the kernel's directory".
 #[test]
 fn only_a_cells_own_link_leads_to_the_kernels_directory() {
@@ -315,8 +410,10 @@ fn only_a_cells_own_link_leads_to_the_kernels_directory() {
     other.rhizo_put(Place::Kernel, Kept::Socket(4)).unwrap();
     let view = fs.snapshot(b"/v").unwrap();
     other.mount_snapshot(b"/m", &view).unwrap();
-    fs.share(b"/v", beside(|_| ())).unwrap();
+    let volume = fs.share(b"/v", beside(|_| ())).unwrap();
     assert_eq!(fs.rhizo_entry(None, b"/k"), Ok(Kept::Socket(3)));
+    assert_eq!(fs.rhizo_entry(None, b"/v/k"), Ok(Kept::Socket(3)));
+    Fs::new().mount_live(b"/m", &volume, true).unwrap();
     assert_eq!(
         fs.open(None, b"/k", READ, 0),
         fs.open(None, b"/run/rhizo/kernel", READ, 0)
@@ -408,5 +505,205 @@ proptest! {
                 prop_assert!(listed(&mut fs, dir).iter().all(|e| e.0 != b"new"));
             }
         }
+    }
+}
+
+/// A call made on a cell's files and on this host's.
+#[derive(Clone)]
+enum Call {
+    Link(Vec<u8>, Vec<u8>),
+    Create(Vec<u8>, bool),
+    Dir(Vec<u8>),
+    Remove(Vec<u8>, bool),
+    Rename(Vec<u8>, Vec<u8>),
+    Look(Vec<u8>),
+}
+
+impl core::fmt::Debug for Call {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let p = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
+        match self {
+            Call::Link(a, b) => write!(f, "symlink {} {}", p(a), p(b)),
+            Call::Create(a, only) => write!(f, "create {} exclusive={only}", p(a)),
+            Call::Dir(a) => write!(f, "mkdir {}", p(a)),
+            Call::Remove(a, dir) => write!(f, "unlink {} dir={dir}", p(a)),
+            Call::Rename(a, b) => write!(f, "rename {} {}", p(a), p(b)),
+            Call::Look(a) => write!(f, "stat {}", p(a)),
+        }
+    }
+}
+
+fn calls() -> impl Strategy<Value = Vec<Call>> {
+    // One `..` a path at most, so 40 links and a path climb fewer than the
+    // directories the test is under.
+    let part = || prop::sample::select(vec!["a", "b", "c", "d", "."]);
+    let parts = (
+        prop::collection::vec(part(), 0..3),
+        prop::bool::weighted(0.3),
+        prop::collection::vec(part(), 0..2),
+        prop::bool::weighted(0.15),
+    );
+    let path = parts.prop_map(|(mut before, up, after, slash)| {
+        before.extend(up.then_some(".."));
+        before.extend(after);
+        let mut path = before.join("/");
+        if path.is_empty() {
+            path.push('a');
+        }
+        path.push_str(if slash { "/" } else { "" });
+        path.into_bytes()
+    });
+    let name = prop::sample::select(vec![&b"a"[..], b"b", b"c", b"a/a", b"a/b", b"b/c"]);
+    let call = (0u8..8, path.clone(), path, name).prop_map(|(kind, a, b, name)| match kind {
+        0..=2 => Call::Link(a, name.to_vec()),
+        3 => Call::Create(a, b.len() % 2 == 0),
+        4 => Call::Dir(a),
+        5 => Call::Remove(a, b.len() % 2 == 0),
+        6 => Call::Rename(a, b),
+        _ => Call::Look(a),
+    });
+    // Not what has nothing to do with links: the error for removing or
+    // moving `.` and `..`, which is `EBUSY` in a cell.
+    let named = |p: &[u8]| !p.ends_with(b".") && !p.ends_with(b"./");
+    prop::collection::vec(
+        call.prop_filter("a name", move |c| match c {
+            Call::Remove(at, _) => named(at),
+            Call::Rename(from, to) => named(from) && named(to),
+            _ => true,
+        }),
+        1..24,
+    )
+}
+
+type Did = core::result::Result<(), i32>;
+
+/// Directories down a path that no `..` of [`calls`] climbs.
+const DEEP: usize = 48;
+
+fn on_cell(fs: &mut Fs, call: &Call) -> Did {
+    match call {
+        Call::Link(target, at) => fs.symlink(target, None, at),
+        Call::Create(at, exclusive) => fs
+            .open(
+                None,
+                at,
+                OpenFlags {
+                    exclusive: *exclusive,
+                    ..NEW
+                },
+                1,
+            )
+            .and_then(|fd| fs.close(fd)),
+        Call::Dir(at) => fs.mkdir(None, at),
+        Call::Remove(at, dir) => fs.unlink(None, at, *dir),
+        Call::Rename(from, to) => fs.rename(None, from, None, to),
+        Call::Look(at) => fs.stat(None, at).map(|_| ()),
+    }
+    .map_err(|e| e.errno() as i32)
+}
+
+#[cfg(target_os = "linux")]
+fn on_linux(root: &std::path::Path, call: &Call) -> Did {
+    use std::os::unix::ffi::OsStrExt;
+    let at = |p: &[u8]| {
+        let whole = [root.as_os_str().as_bytes(), b"/", p].concat();
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&whole))
+    };
+    let made = |exclusive| {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).create_new(exclusive);
+        o
+    };
+    match call {
+        Call::Link(target, name) => {
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), at(name))
+        }
+        Call::Create(p, exclusive) => made(*exclusive).open(at(p)).map(|_| ()),
+        Call::Dir(p) => std::fs::create_dir(at(p)),
+        Call::Remove(p, true) => std::fs::remove_dir(at(p)),
+        Call::Remove(p, false) => std::fs::remove_file(at(p)),
+        Call::Rename(from, to) => std::fs::rename(at(from), at(to)),
+        Call::Look(p) => std::fs::metadata(at(p)).map(|_| ()),
+    }
+    .map_err(|e| e.raw_os_error().unwrap())
+}
+
+/// Every name under `at`, a path from the working directory, and its kind.
+fn tree_of_cell(fs: &mut Fs, at: &str, out: &mut Vec<(String, Kind)>) {
+    for (name, kind) in listed(fs, at.as_bytes()) {
+        let path = format!("{at}/{}", String::from_utf8(name).unwrap());
+        out.push((path.clone(), kind));
+        if kind == Kind::Dir {
+            tree_of_cell(fs, &path, out);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tree_of_linux(root: &std::path::Path, at: &str, out: &mut Vec<(String, Kind)>) {
+    let mut found: Vec<_> = std::fs::read_dir(root.join(at))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    found.sort_by_key(|e| e.file_name());
+    for e in found {
+        let path = format!("{at}/{}", e.file_name().into_string().unwrap());
+        let kind = match e.file_type().unwrap() {
+            t if t.is_dir() => Kind::Dir,
+            t if t.is_symlink() => Kind::Link,
+            _ => Kind::File,
+        };
+        out.push((path.clone(), kind));
+        if kind == Kind::Dir {
+            tree_of_linux(root, &path, out);
+        }
+    }
+}
+
+/// Whether both did the same. Which of two faults is told first is not
+/// compared where there may be two: the names of a `rename`, and a file to
+/// make through a target that ends in `/` (`EISDIR`) and leads nowhere.
+fn same(call: &Call, cell: &Did, linux: &Did) -> bool {
+    cell == linux
+        || match call {
+            Call::Rename(..) => cell.is_err() && linux.is_err(),
+            Call::Create(..) => cell.is_err() && linux == &Err(21),
+            _ => false,
+        }
+}
+
+#[cfg(target_os = "linux")]
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(600))]
+
+    /// Each call on paths through links does what it does on this host's
+    /// Linux, and fails with the same number; they leave the same names.
+    #[test]
+    fn paths_through_links_lead_where_linux_leads(calls in calls()) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let top = std::env::temp_dir().join(format!("rhizo-links-{}-{n}", std::process::id()));
+        let root = top.join("deep/".repeat(DEEP));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut fs = Fs::new();
+        for i in 1..=DEEP {
+            fs.mkdir(None, &b"/deep".repeat(i)).unwrap();
+        }
+        fs.chdir(&b"/deep".repeat(DEEP)).unwrap();
+        let mut both = Vec::new();
+        for call in &calls {
+            both.push((call, on_cell(&mut fs, call), on_linux(&root, call)));
+            let (_, cell, linux) = both.last().unwrap();
+            if !same(call, cell, linux) {
+                break;
+            }
+        }
+        let mut trees = [Vec::new(), Vec::new()];
+        tree_of_cell(&mut fs, ".", &mut trees[0]);
+        tree_of_linux(&root, ".", &mut trees[1]);
+        std::fs::remove_dir_all(&top).unwrap();
+        let (call, cell, linux) = both.last().unwrap();
+        prop_assert!(same(call, cell, linux), "cell, Linux: {:?}", both);
+        prop_assert_eq!(&trees[0], &trees[1], "{:?}", both);
     }
 }

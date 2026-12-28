@@ -43,7 +43,7 @@
 
 use super::locks::Locks;
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The lock a [`Volume`]'s tree is behind, given by the kernel (a spinlock
 /// across CPUs) or by host tests: `with` runs `f` once on the tree, alone.
@@ -160,6 +160,10 @@ pub(crate) struct Shared {
     limit: AtomicU64,
     /// Whether it is on disk.
     stored: bool,
+    /// Whether a link was ever in it.
+    linked: AtomicBool,
+    /// Whether another cell ever could write there.
+    written: AtomicBool,
 }
 
 impl core::fmt::Debug for Volume {
@@ -289,7 +293,24 @@ impl Volume {
             tree: self.0.tree.copy()?,
             limit: AtomicU64::new(u64::MAX),
             stored: false,
+            linked: AtomicBool::new(self.linked()),
+            written: AtomicBool::new(self.written()),
         })))
+    }
+
+    /// Whether it may hold links: one was in it once.
+    pub(crate) fn linked(&self) -> bool {
+        self.0.linked.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_linked(&self) {
+        self.0.linked.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether another cell can write there or once could: any link in it
+    /// may be that cell's.
+    pub(crate) fn written(&self) -> bool {
+        self.0.written.load(Ordering::Relaxed)
     }
 
     /// Sets the bytes the volume may hold, data blocks and names (what the
@@ -329,6 +350,8 @@ impl Volume {
             tree: lock(t),
             limit: AtomicU64::new(u64::MAX),
             stored: true,
+            linked: AtomicBool::new(false),
+            written: AtomicBool::new(false),
         }))
     }
 
@@ -700,6 +723,12 @@ impl Views {
     pub(crate) fn file(&self, slot: u32) -> Option<&ViewFd> {
         self.open[slot as usize].as_ref()
     }
+
+    /// Whether a directory the cell shares may hold links.
+    pub(crate) fn shares_links(&self) -> bool {
+        let mut live = self.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        live.any(|l| l.owner && l.volume.linked())
+    }
 }
 
 /// Where a path leads.
@@ -787,6 +816,16 @@ impl Fs {
                 Some(volume) => drop((**self).keep_own(&volume).expect("in memory")),
                 None => self.unmount_at(at).expect("mounted"),
             }
+        }
+    }
+
+    /// These are the files of a copy of a cell: the directories that one
+    /// shares have another cell that writes them from now on.
+    pub fn is_a_copy(&self) {
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        let live = mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        for live in live.filter(|l| l.owner && !l.alone) {
+            live.volume.0.written.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1048,7 +1087,7 @@ impl Tables {
         let volume = self.live(m).volume.clone();
         let limit = &volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
-            let rest = &*t.plain(base, rest, !(flags.create && flags.exclusive))?;
+            let rest = &*t.plain(base, rest, flags.follow(rest))?;
             if !write {
                 t.makes_no_dir(base, rest, flags)?;
                 t.without_change(base, rest, flags)?;
@@ -1413,6 +1452,9 @@ impl Tables {
     }
 
     fn add_mount(&mut self, mount: Mount) -> u32 {
+        if let Some(live) = mount.live.as_ref().filter(|l| l.write && !l.owner) {
+            live.volume.0.written.store(true, Ordering::Relaxed);
+        }
         let views = self.views.get_or_insert_default();
         match views.mounts.iter().position(Option::is_none) {
             Some(i) => {
@@ -1431,6 +1473,7 @@ impl Tables {
     /// file blocks stay shared with its source. `NoSpace` if the cell has
     /// no room for its files and directories, or for its data.
     pub fn mount_snapshot(&mut self, at: &[u8], view: &Subtree) -> Result<()> {
+        let at = &*self.plain(None, at, true)?;
         let (dir, name, there) = self.mount_point(at)?;
         let free = self.inodes.iter().filter(|i| i.is_none()).count()
             + INODES_MAX.saturating_sub(self.inodes.len());
@@ -1629,6 +1672,8 @@ impl Tables {
             self.names -= names + inner_names;
         }
         let volume = Volume(Arc::new(Shared {
+            linked: AtomicBool::new(tree.targets > 0),
+            written: AtomicBool::new(false),
             tree: lock(tree),
             limit: AtomicU64::new(u64::MAX),
             stored: false,
@@ -1694,6 +1739,7 @@ impl Tables {
     /// Mounts live view `volume` at `at` (an empty directory, made if
     /// missing), read-only or read-write.
     pub fn mount_live(&mut self, at: &[u8], volume: &Volume, write: bool) -> Result<()> {
+        let at = &*self.plain(None, at, true)?;
         let ino = match self.mount_point(at)? {
             (_, _, Some(ino)) => ino,
             (dir, name, None) => {
@@ -1924,6 +1970,7 @@ impl Tables {
     /// (a snapshot view's files and directories go). `Invalid` if no view
     /// is mounted there, `Busy` for the volume of the owner's own files.
     pub fn unmount(&mut self, at: &[u8]) -> Result<()> {
+        let at = &*self.plain(None, at, true)?;
         let ino = self.lookup(None, at)?;
         self.unmount_at(ino)
     }

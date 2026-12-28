@@ -156,7 +156,7 @@ impl Tables {
         if (flags.create || flags.truncate) && !self.fds_free(1) {
             return Err(Error::TooManyFiles);
         }
-        let path = &*self.plain(dirfd, path, !(flags.create && flags.exclusive))?;
+        let path = &*self.plain(dirfd, path, flags.follow(path))?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.open_view(mount, base, rest, flags, access);
         }
