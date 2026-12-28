@@ -355,6 +355,12 @@ record applied to it twice.
 - **No memory for a cell's copies:** it is asked again for as long as the
   walk that ends the rest is open, since that frees memory. After that the
   cell ends, with those below it.
+  That other walk does not wait for this one, so this always comes to an
+  end; the tops behind it wait until then.
+- **A cell's narrowed policy** is a small allocation from the kernel's
+  heap, which has frames of its own that cells' memory cannot take, so
+  the walk is never held there by cells that keep memory full. Only the
+  host tests make it fail, to show that nothing changed then.
 - **An audit line for each cell not kept**, with its reason: no part of
   the cap or the weight, no room under the capped ancestor, the exposure
   check, no memory to keep it, no memory for its copies.

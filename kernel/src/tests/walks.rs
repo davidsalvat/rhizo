@@ -24,6 +24,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(promoted_cells_lose_nothing_while_they_stand_still),
     ktest_case!(a_promoted_cell_runs_again_after_an_end_above_or_inside),
     ktest_case!(a_promoted_cell_gets_what_its_place_gives),
+    ktest_case!(a_promoted_cell_gives_back_what_ended_channels_held),
     ktest_case!(a_promoted_cell_owes_its_part_of_a_cap),
     ktest_case!(a_promoted_subtree_keeps_some_cells_and_ends_others_for_memory),
     ktest_case!(children_not_kept_end_by_parts_and_say_why),
@@ -641,6 +642,7 @@ fn a_promoted_cell_runs_again_after_an_end_above_or_inside() {
             ids.into_iter().all(|id| id == runs || h.waits(id))
         });
         let ns = WALK_NS.swap(0, Ordering::Relaxed);
+        crate::audit::forget();
         assert!(host.kill(top));
         run_until(&mut host, "it stops", |h| h.cells_stopped() == (1, 1));
         if promoted_first {
@@ -649,7 +651,6 @@ fn a_promoted_cell_runs_again_after_an_end_above_or_inside() {
             });
         }
         let what = (inside, promoted_first);
-        crate::audit::forget();
         assert!(host.kill(if inside { first } else { root }), "{what:?}");
         all_walks_end(&mut host);
         WALK_NS.store(ns, Ordering::Relaxed);
@@ -660,7 +661,9 @@ fn a_promoted_cell_runs_again_after_an_end_above_or_inside() {
         kept.sort_unstable();
         let under = alloc::format!("under cell {root}, whose CPU cap");
         let told = told(under.as_bytes());
-        assert_eq!(told.iter().any(|t| t.0 == runs), inside, "{what:?}");
+        for (id, moved) in [(first, true), (runs, inside)] {
+            assert_eq!(told.iter().any(|t| t.0 == id), moved, "{id} of {what:?}");
+        }
         let mut want = match inside {
             true => alloc::vec![root, runs],
             false => alloc::vec![first, runs, other],
@@ -740,6 +743,80 @@ fn a_promoted_cell_gets_what_its_place_gives() {
         assert!(host.kill(id));
     }
     assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Channels of its ended module that ended since tell a cell nothing: what
+/// its module budget kept for them is free once its walk passed it.
+fn a_promoted_cell_gives_back_what_ended_channels_held() {
+    use super::modules::{MIN, ONE, entry};
+    use rhizo_cap::modules::{Approver, Budget, Policy};
+    let mut host = looking_host();
+    let host = &mut host;
+    let top = root_for_many(host);
+    let budget = Budget {
+        memory: 12 << 20,
+        ..ONE
+    };
+    let policy = Policy::new(budget, Approver::Host, &[entry(b"net", b"", None)]);
+    let policy = policy.expect("a policy");
+    host.set_modules(top, policy.clone()).expect("its policy");
+    let agent = spawn(host, "asker", &[b"twice", b"m"]);
+    let spec = Spec {
+        limits: Limits {
+            sockets: 16,
+            ..limits(24, 2)
+        },
+        modules: policy,
+        on_parent_end: OnParentEnd::Promote,
+        ..Spec::default()
+    };
+    host.adopt(agent, top, spec, Actor::Host).expect("placed");
+    host.grant_kernel(agent, rhizo_control::cell::kernel::MODULES)
+        .expect("kernel endpoint");
+    let leaves: &[&[u8]] = &[b"await", b"chan/carry", b"leaves", b"to", b"carry", b"10"];
+    let maker = handles_in(host, leaves);
+    assert!(host.freeze(maker));
+    let least = Limits {
+        memory: 8 << 20,
+        ..MIN
+    };
+    host.load_module(maker, b"net", b"1", &[1; 64], false, Egress::None, least)
+        .expect("a module");
+    let holder = handles_in(host, &[b"await", b"chan/carry", b"fills", b"carry", b"10"]);
+    run_until(host, "it adds one", |h| {
+        h.tree().children(agent).next().is_some() && h.waits(agent)
+    });
+    let module = host.tree().children(agent).next().expect("a module");
+    let kept = || memory::RESERVE.frames() - memory::RESERVE.promised();
+    let none = kept();
+    host.grant(Actor::Host, module, holder, Rights::MESSAGE, b"to")
+        .expect("a handle");
+    let carry = Rights::SEND | Rights::RECEIVE | Rights::CARRY;
+    host.grant_channel(module, holder, carry, b"carry")
+        .expect("a channel");
+    run_until(host, "it ends", |h| h.finished(module).is_some());
+    run_until(host, "they are filled", |h| {
+        h.output(holder) == Some(b"made 10\n")
+    });
+    assert!(kept() > none, "room for the channels");
+    assert!(host.kill(holder));
+    // An add refused for its module looks at them, and changes no quota.
+    assert!(host.unload_module(b"net", b"1").is_some());
+    assert!(host.wake(agent));
+    run_until(host, "it is refused", |h| {
+        h.output(agent)
+            .is_some_and(|o| o.ends_with(b"again 2\ndone\n"))
+    });
+    assert!(kept() > none, "nobody told it");
+    place_many(host, top);
+    assert!(host.kill(top));
+    all_walks_end(host);
+    assert!(is_root(host, agent));
+    assert_eq!(kept(), none, "the channels ended");
+    assert!(host.kill(agent));
+    assert_eq!(memory::RESERVE.frames(), 0, "all of it back");
+    host.drop_template(maker);
     assert!(host.tree().is_empty());
 }
 
