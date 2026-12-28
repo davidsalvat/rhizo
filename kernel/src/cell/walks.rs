@@ -1,6 +1,7 @@
-//! Kills of a subtree, and the cascade below a cell that ended, in parts
-//! (change `tree-in-parts`, design D2, D3, D5 and D6): the host's loop asks for a part once a turn
-//! ([`Host::go_on_walks`]) and runs cells in between.
+//! Kills of a subtree, and what a cell that ended takes with it or
+//! promotes, in parts (change `tree-in-parts`, design D2, D3, D5 and D6):
+//! the host's loop asks for a part once a turn ([`Host::go_on_walks`]) and
+//! runs cells in between.
 #![cfg_attr(
     not(feature = "ktest"),
     allow(
@@ -9,10 +10,11 @@
     )
 )]
 
+use super::tree::{fresh_domain, tell_kept, tell_unkept};
 use super::*;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_cap::walk::{Act, Kind, Walk};
-use rhizo_cap::{Actor, Error as TreeError, HOST, OnParentEnd};
+use rhizo_cap::{Actor, Error as TreeError, HOST, Kept, OnParentEnd};
 
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
@@ -46,29 +48,81 @@ pub(super) struct Walks {
     pub(super) ends: bool,
     /// The ends whose walks still count: their tops are not dead yet.
     counting: Vec<End>,
-    /// The cell whose end is applied whole, though it is large ([`HOST`]:
-    /// none).
-    whole: u32,
+    /// The cells ends promoted, in the order their walks go: one walk goes
+    /// over one after another.
+    promoted: VecDeque<Promoted>,
+    /// The promoted top whose cells end, not admitted ([`HOST`]: none).
+    ending: u32,
+    /// A part runs: how cells share the CPUs, computed from the whole tree,
+    /// follows once a walk is over, not each part. What a walk ends does
+    /// not run, and what it promoted keeps its part of what it left.
+    pub(super) in_part: bool,
+    /// The shares wait for that.
+    pub(super) unshared: bool,
 }
 
-#[derive(Debug, Clone)]
+/// A cell promoted at its parent's end, the top of a walk of its own.
+#[derive(Debug, Clone, Copy)]
+struct Promoted {
+    top: u32,
+    /// The cell that ended, in whose table its cells stop.
+    from: u32,
+    /// Its handles passed the exposure check.
+    admitted: bool,
+}
+
+#[derive(Debug)]
 struct Open {
     walk: Walk,
     /// The live cells left to end, at most; those counted so far while it
     /// counts.
     left: usize,
     stage: Stage,
+    unkept: Unkept,
+}
+
+/// Whom a walk over a cell that ended does not promote, though their policy
+/// says so.
+#[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "few are open, and a box could find no memory"
+)]
+enum Unkept {
+    /// Nobody, or not known yet: what the count noted.
+    Noted(Kept),
+    /// These, in the walk's order, the last first, and why.
+    Unfit(Vec<(u32, &'static str)>),
+    /// Any, for lack of memory.
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    /// Sealed: its cells run while it counts them.
+    /// Sealed: it counts its cells, which run meanwhile if a kill's, and
+    /// stand still if an end's.
     Counting,
     /// Its cells run until it reaches them, there being no memory for their
     /// table; tried again after this many ends.
     Unmarked(usize),
     /// Its cells stop.
     Marked,
+    /// Over a promoted top, its cells stopped: gives each its place in the
+    /// tree and its own copies of what it shared, or ends it.
+    Moving,
+    /// The same top, unmarked: its cells run again.
+    Returning,
+    /// The same top, not admitted, all its cells ended: removes them.
+    Removing,
+}
+
+/// Whether the part that began at `start` goes on to no other cell.
+fn late(start: u64) -> bool {
+    #[cfg(not(feature = "ktest"))]
+    let most = WALK_NS;
+    #[cfg(feature = "ktest")]
+    let most = WALK_NS.load(Ordering::Relaxed);
+    now_ns() - start >= most
 }
 
 impl Walks {
@@ -81,7 +135,10 @@ impl Walks {
             waiting: Vec::new(),
             ends: false,
             counting: Vec::new(),
-            whole: HOST,
+            promoted: VecDeque::new(),
+            ending: HOST,
+            in_part: false,
+            unshared: false,
         }
     }
 
@@ -108,6 +165,7 @@ impl Walks {
     /// The host goes: every end not applied to the tree.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = End> {
         self.open.clear();
+        self.promoted.clear();
         let dead = core::mem::take(&mut self.dead).into_iter();
         let dead = dead.map(|(id, (cpu_ns, aside))| End { id, cpu_ns, aside });
         dead.chain(core::mem::take(&mut self.waiting))
@@ -147,22 +205,25 @@ impl Host {
 
     /// Whether `end` waits for a walk: its cell's own, opened here if the
     /// cell is above more than a part's nodes, under no walk and above
-    /// none, or one still counting what ends with a cell above it. Without
-    /// memory for the walk's record it is applied whole.
+    /// none, or one above it that still counts, or that goes over a top
+    /// just promoted. Without memory for the walk's record it is applied
+    /// whole.
     #[cold]
     #[inline(never)]
     pub(super) fn ends_later(&mut self, end: &End) -> bool {
         let End { id, cpu_ns, aside } = *end;
         let end = End { id, cpu_ns, aside };
         if let Some(top) = self.tree.get().closing_top(id) {
-            // Were its node dead, the end above could not be applied whole.
-            let waits = self.walks.counting.iter().any(|e| e.id == top);
+            // Were its node dead, it could go with a promoted cell, whose
+            // walk ends nothing.
+            let waits = self.walks.counting.iter().any(|e| e.id == top)
+                || top != self.walks.ending && self.tree.get().promoted_from(top).is_some();
             if waits {
                 self.walks.waiting.push(end);
             }
             return waits;
         }
-        if id == self.walks.whole || self.walked_below(id) {
+        if self.walked_below(id) {
             return false;
         }
         let Some(walk) = self.large(id) else {
@@ -174,13 +235,20 @@ impl Host {
             return false;
         }
         self.walks.counting.push(end);
+        // Its cells stop now, before they are counted (design D2): under the
+        // seal their number cannot pass its limit, nor all that live.
+        // Without memory for so large a table they run until the count.
+        let limit = (self.tree.get().get(id)).map_or(0, |n| n.limits().cells as usize);
+        let _ = self.mark(id, self.live().min(limit.saturating_add(1)));
         true
     }
 
     /// Whether a walk is open below cell `id`.
     fn walked_below(&self, id: u32) -> bool {
         let tree = self.tree.get();
-        (self.walks.open.iter()).any(|w| tree.is_ancestor(id, w.walk.top()))
+        let open = self.walks.open.iter().map(|w| w.walk.top());
+        let mut tops = open.chain(self.walks.promoted.iter().map(|p| p.top));
+        tops.any(|top| tree.is_ancestor(id, top))
     }
 
     /// The walk that counts cell `id`'s subtree, not acting on what it
@@ -201,6 +269,7 @@ impl Host {
             walk,
             left: 0,
             stage: Stage::Counting,
+            unkept: Unkept::Noted(Kept::new()),
         });
         Ok(())
     }
@@ -217,19 +286,33 @@ impl Host {
         if start < self.walks.due {
             return Some(self.walks.due);
         }
-        let mut ended = 0;
+        self.walks.in_part = true;
+        let (mut ended, mut over) = (0, false);
         while !self.walks.open.is_empty() {
             let at = self.walks.turn % self.walks.open.len();
-            let mut open = self.walks.open[at].clone();
+            // What is asked meanwhile finds its top there.
+            let there = &mut self.walks.open[at];
+            let same = Open {
+                walk: there.walk.clone(),
+                left: there.left,
+                stage: there.stage,
+                unkept: Unkept::All,
+            };
+            let mut open = core::mem::replace(there, same);
             if !self.walk_on(&mut open, start, &mut ended) {
                 self.walks.open[at] = open;
                 self.walks.turn = at + 1;
                 break;
             }
             self.walks.open.remove(at);
+            over = true;
             self.walks.turn = at;
             self.free_stopped(open.walk.top());
             self.ask_again();
+        }
+        self.walks.in_part = false;
+        if over && core::mem::take(&mut self.walks.unshared) {
+            self.reshare_ended();
         }
         let now = now_ns();
         self.walks.due = now + (now - start);
@@ -239,46 +322,37 @@ impl Host {
     /// Goes on with walk `open` in the part that began at `start` and
     /// `ended` that many cells: `true` once the walk is done.
     fn walk_on(&mut self, open: &mut Open, start: u64, ended: &mut usize) -> bool {
-        let top = open.walk.top();
-        #[cfg(not(feature = "ktest"))]
-        let most = WALK_NS;
-        #[cfg(feature = "ktest")]
-        let most = WALK_NS.load(Ordering::Relaxed);
-        let late = || now_ns() - start >= most;
-        if open.stage == Stage::Counting {
-            let tree = self.tree.get();
-            let end = self.walks.counting.iter().position(|e| e.id == top);
-            for n in 1.. {
-                let id = match open.walk.next(tree) {
-                    Some(Act::Suspend(id)) => {
-                        open.left += 1;
-                        id
-                    }
-                    Some(Act::Settle(id) | Act::End(id) | Act::Remove(id)) => id,
-                    None => break,
-                };
-                let promoted =
-                    |id| tree.get(id).map(|n| n.on_parent_end()) == Some(OnParentEnd::Promote);
-                if let Some(at) = end
-                    && id != top
-                    && promoted(id)
-                {
-                    self.end_whole(at);
-                    return true;
+        match open.stage {
+            Stage::Moving | Stage::Returning | Stage::Removing => {
+                return self.go_over_promoted(open, start, ended);
+            }
+            Stage::Counting => {
+                if !self.count_more(open, start) {
+                    return false;
                 }
-                if n % COUNTED == 0 && late() {
+                let top = open.walk.top();
+                match self.walks.counting.iter().position(|e| e.id == top) {
+                    None => open.stage = self.stage(top, open.left),
+                    Some(at) => {
+                        let end = self.walks.counting.swap_remove(at);
+                        self.ends.push(end);
+                        self.settle(); // its node is dead
+                        let marked = self.tree.get().get(top).is_some_and(|n| n.is_closing());
+                        open.stage = match marked {
+                            true => Stage::Marked,
+                            false => self.stage(top, open.left),
+                        };
+                        self.promote_from(top, open);
+                        self.ask_again();
+                    }
+                }
+                // From here on: its first cell may just have been promoted.
+                open.walk = Walk::new(self.tree.get(), top, Kind::Kill).expect("sealed: it stays");
+                if late(start) {
                     return false;
                 }
             }
-            if let Some(at) = end {
-                // Everything below ends with it, so the nodes can go one by
-                // one, as a kill's.
-                let end = self.walks.counting.swap_remove(at);
-                self.ends.push(end);
-                self.ask_again();
-            }
-            open.walk = Walk::new(self.tree.get(), top, Kind::Kill).expect("sealed: it stays");
-            open.stage = self.stage(top, open.left);
+            Stage::Unmarked(_) | Stage::Marked => {}
         }
         while let Some(act) = open.walk.next(self.tree.get()) {
             match act {
@@ -287,31 +361,243 @@ impl Host {
                     open.left = open.left.saturating_sub(1);
                     continue; // its node is next
                 }
-                Act::Remove(id) | Act::Suspend(id) | Act::Settle(id) => self.remove_dead(id),
+                Act::Remove(id) | Act::Suspend(id) | Act::Settle(id) => {
+                    self.tell_if_unkept(open, id);
+                    self.remove_dead(id);
+                }
             }
             *ended += 1;
             match &mut open.stage {
                 // In one turn, however long, until its cells stop.
                 Stage::Unmarked(left) if *left > 1 => *left -= 1,
-                Stage::Unmarked(_) => open.stage = self.stage(top, open.left),
-                _ if *ended >= PART_CELLS || late() => return false,
+                Stage::Unmarked(_) => open.stage = self.stage(open.walk.top(), open.left),
+                _ if *ended >= PART_CELLS || late(start) => return false,
                 _ => {}
             }
         }
         true
     }
 
-    /// The end `counting[at]` promotes a cell, so it is applied whole, as
-    /// with no walk (until task 3.2b of `tree-in-parts`), with those of
-    /// the cells below it that waited.
-    fn end_whole(&mut self, at: usize) {
-        let end = self.walks.counting.swap_remove(at);
-        self.tree_mut(|t| t.clear(end.id)).expect("its own seal");
-        self.walks.whole = end.id;
-        self.ends.append(&mut self.walks.waiting);
-        self.ends.push(end); // the first applied
-        self.settle();
-        self.walks.whole = HOST;
+    /// Counts on, and notes whom an end would promote: `true` once every
+    /// node was seen.
+    fn count_more(&mut self, open: &mut Open, start: u64) -> bool {
+        let (tree, top) = (self.tree.get(), open.walk.top());
+        let ends = self.walks.counting.iter().any(|e| e.id == top);
+        for n in 1.. {
+            let Some(act) = open.walk.next(tree) else {
+                break;
+            };
+            open.left += usize::from(matches!(act, Act::Suspend(_)));
+            let (Act::Suspend(id) | Act::Settle(id) | Act::End(id) | Act::Remove(id)) = act;
+            if ends
+                && let Unkept::Noted(kept) = &mut open.unkept
+                && kept.pass(tree, top, id).is_err()
+            {
+                open.unkept = Unkept::All;
+            }
+            if n % COUNTED == 0 && late(start) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Promotes what the end of `top`, dead and marked, keeps, in one step
+    /// (design D2 of `tree-in-parts`): their cells stop in `top`'s table
+    /// until the walk over them comes. Without memory for all of it, and
+    /// for the table, it keeps none, and they end with the rest.
+    fn promote_from(&mut self, top: u32, open: &mut Open) {
+        let Unkept::Noted(kept) = &mut open.unkept else {
+            return;
+        };
+        if kept.is_empty() {
+            return;
+        }
+        let room = open.stage == Stage::Marked
+            && self.walks.promoted.try_reserve(kept.most()).is_ok()
+            && self.walks.open.try_reserve(1).is_ok();
+        if !room {
+            open.unkept = Unkept::All;
+            return;
+        }
+        self.promoted_out(top, |_| 1);
+        let now = super::budgets::clock();
+        let ended = self.tree_mut(|t| t.promote_below(top, now, &mut fresh_domain, kept));
+        let promoted = ended.as_ref().map_or(0, |e| e.promoted.len());
+        self.promoted_out(top, |_| promoted);
+        let Ok(mut ended) = ended else {
+            open.unkept = Unkept::All;
+            return;
+        };
+        if self.by_weight && !ended.owed.is_empty() {
+            self.hand_down(&ended.owed);
+        }
+        self.handles_admit_promoted(&ended.promoted, &mut ended.refused);
+        ended.refused.sort_unstable();
+        for &p in &ended.promoted {
+            let admitted = ended.refused.binary_search(&p).is_err();
+            if !admitted {
+                tell_unkept(p, "its handles do not pass the exposure check");
+            }
+            self.walks.promoted.push_back(Promoted {
+                top: p,
+                from: top,
+                admitted,
+            });
+        }
+        ended.unfit.reverse();
+        open.unkept = Unkept::Unfit(ended.unfit);
+        let moves =
+            |w: &Open| matches!(w.stage, Stage::Moving | Stage::Returning | Stage::Removing);
+        if !self.walks.open.iter().any(moves)
+            && let Some(first) = self.walks.promoted.front()
+        {
+            self.walks.open.push(Open {
+                walk: Walk::new(self.tree.get(), first.top, Kind::Suspend).expect("promoted"),
+                left: 0,
+                stage: Stage::Moving,
+                unkept: Unkept::All,
+            });
+        }
+    }
+
+    /// Audits that dead node `id`, which goes, was to be promoted, if so.
+    fn tell_if_unkept(&self, open: &mut Open, id: u32) {
+        match &mut open.unkept {
+            Unkept::Unfit(unfit) => {
+                if let Some((_, why)) = unfit.pop_if(|u| u.0 == id) {
+                    tell_unkept(id, why);
+                }
+            }
+            Unkept::All => {
+                let (tree, top) = (self.tree.get(), open.walk.top());
+                let up = |&id: &u32| tree.get(id).map(|n| n.parent());
+                let mut path = core::iter::successors(Some(id), up).take_while(|&id| id != top);
+                let promote =
+                    |id| tree.get(id).map(|n| n.on_parent_end()) == Some(OnParentEnd::Promote);
+                if path.next().is_some_and(promote) && !path.any(promote) {
+                    tell_unkept(id, "no memory to keep it");
+                }
+            }
+            Unkept::Noted(_) => {}
+        }
+    }
+
+    /// [`walk_on`](Self::walk_on) for the walk over the promoted tops, one
+    /// after another.
+    fn go_over_promoted(&mut self, open: &mut Open, start: u64, ended: &mut usize) -> bool {
+        while let Some(&p) = self.walks.promoted.front() {
+            let mut next = open.walk.clone();
+            while let Some(act) = next.next(self.tree.get()) {
+                let (Act::Suspend(id) | Act::Settle(id) | Act::End(id) | Act::Remove(id)) = act;
+                let done = match open.stage {
+                    Stage::Returning => {
+                        self.put_back(id);
+                        true
+                    }
+                    Stage::Removing => {
+                        self.remove_dead(id);
+                        true
+                    }
+                    _ if p.admitted => self.move_promoted(id, &p),
+                    _ => self.end_promoted(id, &p),
+                };
+                if !done {
+                    return false; // it is asked again
+                }
+                open.walk = next.clone();
+                *ended += 1;
+                if *ended >= PART_CELLS || late(start) {
+                    return false;
+                }
+            }
+            let (stage, kind) = match open.stage {
+                Stage::Moving if p.admitted => {
+                    self.tree_mut(|t| t.unmark(p.top)).expect("its own mark");
+                    (Stage::Returning, Kind::Suspend)
+                }
+                Stage::Moving => {
+                    self.tree_mut(|t| t.end_lag(p.top)).expect("all applied");
+                    self.ask_again();
+                    let live = |h: &Self| h.tree.get().get(p.top).is_some_and(|n| !n.is_dead());
+                    if live(self) {
+                        self.end_under_walk(p.top);
+                    }
+                    (Stage::Removing, Kind::Kill)
+                }
+                stage => {
+                    if stage == Stage::Returning {
+                        let done =
+                            self.tree_mut(|t| t.end_lag(p.top).and_then(|()| t.clear(p.top)));
+                        done.expect("all applied");
+                    }
+                    self.walks.ending = HOST;
+                    self.walks.promoted.pop_front();
+                    self.promoted_out(p.from, |w| w.promoted - 1);
+                    self.ask_again();
+                    (Stage::Moving, Kind::Suspend)
+                }
+            };
+            open.stage = stage;
+            let top = match stage {
+                Stage::Moving => self.walks.promoted.front().map(|p| p.top),
+                _ => Some(p.top),
+            };
+            let Some(top) = top else {
+                break;
+            };
+            open.walk = Walk::new(self.tree.get(), top, kind).expect("sealed: it stays");
+        }
+        true
+    }
+
+    /// Cell `id` of promoted `p`'s subtree, stopped, takes what its place in
+    /// the tree gives it, and private copies of what it shared in the
+    /// domain it left (design D21 of `add-cell-hierarchy`), or ends, with
+    /// those below it once they may run. `false` if it must be asked again:
+    /// without memory for its policy, or for its copies while what ends
+    /// with its former parent still frees some.
+    fn move_promoted(&mut self, id: u32, p: &Promoted) -> bool {
+        if id != p.top && self.tree_mut(|t| t.apply_lag(id)).is_err() {
+            return false;
+        }
+        let more = self.sync(id);
+        memory::RESERVE.add(more);
+        let to = self.tree.get().get(p.top).map_or(HOST, |n| n.parent());
+        if to == HOST && !self.unshare(id) {
+            if self.walks.open.iter().any(|w| w.walk.top() == p.from) {
+                return false;
+            }
+            tell_unkept(id, "no memory for its own copies");
+            self.end_node(id);
+            self.settle();
+        }
+        if id == p.top {
+            self.pause_if_stopped(id);
+            self.adds_moved(id);
+            tell_kept(id, to);
+        }
+        true
+    }
+
+    /// Ends cell `id` of the subtree of `p`, promoted but not admitted; its
+    /// top's node dies once its record is gone. `false` without memory for
+    /// its policy.
+    fn end_promoted(&mut self, id: u32, p: &Promoted) -> bool {
+        if self.walks.ending != p.top {
+            self.walks.ending = p.top;
+            self.ask_again();
+        }
+        if id == p.top {
+            self.end_node(id);
+            self.settle();
+            return true;
+        }
+        if self.tree_mut(|t| t.apply_lag(id)).is_err() {
+            return false;
+        }
+        self.end_under_walk(id);
+        true
     }
 
     /// Marks sealed `top`, `left` live cells below it at most, if there is
