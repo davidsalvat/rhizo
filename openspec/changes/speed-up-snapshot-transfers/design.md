@@ -263,7 +263,9 @@ The save (task 3.1) is D7.
 Today a save lays the whole file out in one new buffer, sums it, waits for
 its record to leave the VM and connects, all in one request. The buffer is
 as large as the cell. Where the host does not back that memory yet, backing it
-likely takes most of the time. From this change on there is no such buffer.
+takes most of the time: at 128 MiB a save connects after 363 to 387 ms the
+first time in a VM, and after 35 ms where an earlier save left its memory
+backed (Firecracker, EPYC 7763). From this change on there is no such buffer.
 
 **The file is read from the snapshot, twice.** A cursor gives the file's
 bytes from any place on: the head, the page records and the last sections,
