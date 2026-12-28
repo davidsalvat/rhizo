@@ -92,6 +92,9 @@ another, as many times as needed.
 A container shares one kernel among everyone; a microVM gives every agent a
 whole operating system. A cell is a third way: one kernel built for agents,
 with walls between cells and their life cycle built in.
+What should outlive a cell goes in a [volume](docs/overview.md#volumes): a
+directory on a disk of the VM that stays when its cells and the VM end, and
+that can grow while cells use it.
 
 <p align="center">
   <picture>
