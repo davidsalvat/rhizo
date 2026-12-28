@@ -339,7 +339,11 @@ impl Host {
     }
 
     /// Removes dead node `id`, nothing left below it: its parent gets back
-    /// what it kept of it.
+    /// what it kept of it. The rest of what [`settle`](Self::settle) does
+    /// for a descendant that goes, the cell's own end did: `release_sockets`
+    /// and `cell_left` for a live cell, already taken from the scheduler,
+    /// and for a template, out of its list; `end_suspended` for a suspended
+    /// one, network, handles, signals and place in `suspended`.
     fn remove_dead(&mut self, id: u32) {
         let (cpu_ns, aside) = self.walks.dead.remove(&id).unwrap_or_default();
         self.ends.push(End { id, cpu_ns, aside });
