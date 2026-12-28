@@ -1,4 +1,4 @@
-KERNELS_RUN=52307713007
-MINUTES=10
+KERNELS_RUN=52314043536
+MINUTES=12
 ALWAYS_FREE=1
-PLAN=bare@fc=b86bd61-c-r1,b86bd61-c-r2,b86bd61-c-r3,b86bd61-t-r1,b86bd61-t-r2,b86bd61-t-r3,b859459-c-r1,b859459-c-r2,b859459-c-r3,b859459-t-r1,b859459-t-r2,b859459-t-r3,c00719c-c-r1,c00719c-c-r2,c00719c-c-r3,c00719c-t-r1,c00719c-t-r2,c00719c-t-r3 bare=b86bd61-c-r1,b86bd61-c-r2,b86bd61-c-r3,b86bd61-t-r1,b86bd61-t-r2,b86bd61-t-r3,b859459-c-r1,b859459-c-r2,b859459-c-r3,b859459-t-r1,b859459-t-r2,b859459-t-r3,c00719c-c-r1,c00719c-c-r2,c00719c-c-r3,c00719c-t-r1,c00719c-t-r2,c00719c-t-r3 agent@fc=c00719c-c-r1,c00719c-c-r2,c00719c-c-r3,c00719c-t-r1,c00719c-t-r2,c00719c-t-r3
+PLAN=bare@fc=b86bd61-c-r1,b86bd61-c-r2,b86bd61-c-r3,b86bd61-x-r1,b86bd61-x-r2,b86bd61-x-r3,b86bd61-y-r1,b86bd61-y-r2,b86bd61-y-r3,b859459-c-r1,b859459-c-r2,b859459-c-r3,b859459-x-r1,b859459-x-r2,b859459-x-r3,b859459-y-r1,b859459-y-r2,b859459-y-r3,c00719c-c-r1,c00719c-c-r2,c00719c-c-r3,c00719c-x-r1,c00719c-x-r2,c00719c-x-r3,c00719c-y-r1,c00719c-y-r2,c00719c-y-r3 agent@fc=c00719c-c-r1,c00719c-c-r2,c00719c-c-r3,c00719c-x-r1,c00719c-x-r2,c00719c-x-r3,c00719c-y-r1,c00719c-y-r2,c00719c-y-r3
