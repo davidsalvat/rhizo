@@ -466,6 +466,7 @@ fn test_steps() -> Vec<&'static str> {
         "boot",
         "ktest",
         "ktest-smp",
+        "ktest-icount",
         "ktest-node",
         "ktest-packages",
         "control",
@@ -572,8 +573,11 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
     let no_smap = arch::current() == arch::Arch::X86_64
         && !args.vmm.requires_kvm()
         && args.wants("ktest-no-smap");
+    // Only QEMU counts instructions.
+    let icount = !args.vmm.requires_kvm() && args.wants("ktest-icount");
     let ktest_kernel = if args.wants("ktest")
         || args.wants("ktest-smp")
+        || icount
         || no_smap
         || q35
         || !self_checks.is_empty()
@@ -648,6 +652,27 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
             },
             reproduce(Vmm::QemuQ35, "ktest"),
         ));
+    }
+    if let (true, Some(kernel)) = (icount, &ktest_kernel) {
+        for cpus in [1, SMP_CPUS] {
+            jobs.push(Job::vm(
+                args.vmm,
+                format!("CPU time against a clock that counts instructions, CPUs: {cpus}"),
+                kernel.clone(),
+                RunOptions {
+                    cpus,
+                    accel: Accel::Icount,
+                    memory_mib: KTEST_MEMORY_MIB,
+                    selfcheck: Some("icount"),
+                    ..opts
+                },
+                Check::Ktest {
+                    cpus,
+                    egress: false,
+                },
+                args.reproduce("ktest-icount"),
+            ));
+        }
     }
     if let (true, Some(kernel)) = (no_smap, &ktest_kernel) {
         for cpus in [1, SMP_CPUS] {

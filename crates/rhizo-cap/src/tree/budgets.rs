@@ -36,7 +36,7 @@ impl NetBudget {
         conns: u32::MAX,
     };
 
-    fn add(self, b: Self) -> Self {
+    pub(super) fn add(self, b: Self) -> Self {
         Self {
             bps: self.bps.saturating_add(b.bps),
             conns: self.conns.saturating_add(b.conns),
@@ -118,6 +118,18 @@ pub(super) struct Extra {
 }
 
 impl Extra {
+    /// Cell `id`'s, empty.
+    fn none(id: u32) -> Self {
+        Self {
+            id,
+            net: None,
+            deadline: None,
+            lender: HOST,
+            spent: None,
+            rooms: 0,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.net.is_none()
             && self.deadline.is_none()
@@ -139,14 +151,7 @@ impl Tree {
         let at = self.extras.binary_search_by_key(&id, |e| e.id);
         let mut e = match at {
             Ok(i) => self.extras[i],
-            Err(_) => Extra {
-                id,
-                net: None,
-                deadline: None,
-                lender: HOST,
-                spent: None,
-                rooms: 0,
-            },
+            Err(_) => Extra::none(id),
         };
         f(&mut e);
         let keep = !e.is_empty();
@@ -279,6 +284,31 @@ impl Tree {
         }
     }
 
+    /// [`lend`](Self::lend) of the cells `ids`, each given an extra, empty
+    /// or not, with room for as many: one sort, not an insertion each. None
+    /// while there are none and nobody lends.
+    pub(super) fn lend_all(&mut self, ids: impl Iterator<Item = u32>, lender: u32) {
+        let known = self.extras.len();
+        if known == 0 && lender == HOST {
+            return;
+        }
+        for id in ids {
+            match self.extras[..known].binary_search_by_key(&id, |e| e.id) {
+                Ok(i) => self.extras[i].lender = lender,
+                Err(_) => self.extras.push(Extra {
+                    lender,
+                    ..Extra::none(id)
+                }),
+            }
+        }
+        self.extras.sort_unstable_by_key(|e| e.id);
+    }
+
+    /// Drops the extras [`lend_all`](Self::lend_all) made and nothing filled.
+    pub(super) fn drop_empty_extras(&mut self) {
+        self.extras.retain(|e| !e.is_empty());
+    }
+
     /// Root `id` ends: what it lent is owed to its own lender, returned.
     pub(super) fn owe_to_lender(&mut self, id: u32) -> u32 {
         let lender = self.lender(id);
@@ -343,7 +373,7 @@ impl Tree {
 
     /// What cell `id`'s subtree takes from the owner above it: its own
     /// budget, or what is carved below it.
-    fn taken(&self, id: u32) -> NetBudget {
+    pub(super) fn taken(&self, id: u32) -> NetBudget {
         self.net(id).unwrap_or_else(|| self.carved(id))
     }
 
@@ -371,6 +401,7 @@ impl Tree {
     /// `add-budgets-v2`); the kernel checks a scoped client's narrowing.
     pub fn set_net(&mut self, id: u32, net: Option<NetBudget>) -> Result<(), Error> {
         self.get(id).ok_or(Error::NotFound)?;
+        self.unsealed(id)?;
         let net = normal(net);
         let below = self.carved(id);
         // The subtree's share of the owner above, before and after.
@@ -404,15 +435,14 @@ impl Tree {
 
     /// Cell `id` leaves its ancestors below `to` for good, by promotion
     /// (design D1 of `add-budgets-v2`): if it had an owner there, it keeps
-    /// what its subtree took as a budget of its own, and every such owner
-    /// loses it, so a promotion creates nothing. Called while it is still linked, with room for one extra;
-    /// never fails.
-    pub(super) fn net_promote(&mut self, id: u32, to: u32) {
+    /// what its subtree `took` ([`taken`](Self::taken)) as a budget of its
+    /// own, and every such owner loses it, so a promotion creates nothing.
+    /// Called while it is still linked, with room for one extra; never fails.
+    pub(super) fn net_promote(&mut self, id: u32, to: u32, took: NetBudget) {
         let stays = self.owner(to);
         let Some(mut owner) = self.owner_above(id).filter(|&o| Some(o) != stays) else {
             return; // unlimited it was, or its owner stays the same
         };
-        let took = self.taken(id);
         loop {
             let above = self.owner_above(owner);
             self.change(owner, |e| e.net = e.net.map(|b| b.left(took)));

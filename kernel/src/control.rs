@@ -97,9 +97,9 @@ const FRAMES: usize = 64;
 /// Longest the kernel waits for its frames to leave (`link::finish`): its
 /// last ones before the power off, and a save's record before the save.
 const FINISH_NS: u64 = 1_000_000_000;
-/// As [`FINISH_NS`], for a save after one whose record did not leave: no
-/// cell runs on this CPU meanwhile, so while the host reads nothing it
-/// stops for the longer time once, however many saves wait.
+/// As [`FINISH_NS`], for a save after one whose record did not leave, while
+/// nothing left since: no cell runs on this CPU meanwhile, so while the host
+/// reads nothing it stops for the longer time once, however many saves wait.
 const STUCK_NS: u64 = 10_000_000;
 /// Most cells one fork makes.
 const MAX_FORK: u32 = 1024;
@@ -208,8 +208,9 @@ struct Server {
     /// The root of the scope around the request in progress, for the record
     /// of a save (design D1 of `record-saves-in-the-kernel`).
     scope: Option<u32>,
-    /// The last save was refused because its record did not leave.
-    stuck: bool,
+    /// The last save was refused because its record did not leave: the bytes
+    /// that had left the queue to the host by then (`vsock::left`).
+    stuck: Option<u64>,
     /// Connections to cells' published ports (module `publish`).
     inbound: cell::Inbound,
     /// What reading cells' bytes took and no cell was charged yet: those of
@@ -362,7 +363,7 @@ pub fn serve() {
         accels: Vec::new(),
         fetched: None,
         scope: None,
-        stuck: false,
+        stuck: None,
         inbound: cell::Inbound::new(),
         unpaid: 0,
         ahead: Ahead::default(),

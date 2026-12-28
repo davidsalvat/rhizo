@@ -459,15 +459,21 @@ fn adds() {
 /// unpaid": an agent adds a spinning module over and over, whichever way
 /// each ends. What each used is gone from the module budget and from the
 /// agent's limit, what the agent may use itself stays, and the add that no
-/// longer fits is refused (`EDQUOT`), also when each has the least CPU
-/// time there is and ends past its limit. An agent saved or resumed on the
-/// way has what is left.
+/// longer fits is refused (`EDQUOT`). An agent saved or resumed on the way
+/// has what is left.
 fn modules_spend_their_cpu_time() {
     let rounds = add_until_refused(2_000_000_000, 400_000_000, false);
     assert!(rounds >= 5, "{rounds} modules for two seconds of CPU time");
+    add_until_refused(2_000_000_000, 400_000_000, true);
+    assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// The same when each module has the least CPU time there is and ends past
+/// its limit. Under `-icount` only (step `ktest-icount`): the agent has 50 ms
+/// for itself, and what a host stops the VM for counts as its time.
+pub(super) fn the_shortest_modules_spend_their_cpu_time() {
     let rounds = add_until_refused(50_000_000, 1, false);
     assert!(rounds >= 1, "none fits");
-    add_until_refused(2_000_000_000, 400_000_000, true);
     assert_eq!(crate::cell::open_sockets(), 0);
 }
 
