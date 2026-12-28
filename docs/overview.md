@@ -114,6 +114,8 @@ start it again.
 - **Quotas.** The host can cap each cell's memory, CPU time, descriptors and
   sockets; a cell past its quota is refused or ended, not its neighbours, and
   its quotas travel with its snapshots and forks.
+- **Volumes.** Directories that outlive cells and the VM, in a file on the
+  host, which can grow while cells use them ([below](#volumes)).
 - **The cell tree** (change `add-cell-hierarchy`). Cells form
   a tree whose roots each start a domain, with identifiers per domain;
   the host places, re-parents, promotes, suspends and kills subtrees; CPUs
@@ -138,6 +140,53 @@ start it again.
 
 Out of scope for the proof of concept: real disks, hardware other than
 virtio/QEMU, SDKs.
+
+## Volumes
+
+A cell's own files end with it. A **volume** is a directory that stays: what a
+cell made durable in it with `fsync` is there after the cell, the VM or the
+host ends. All volumes of a VM are in one file of the host, its **store**.
+
+```console
+$ rhizo up --store data.img                     # made if missing, 16 GiB
+$ rhizo volume create work --size 1G --max-size 8G
+$ rhizo run <program> --volume work:/work:rw    # without :rw, to read only
+$ rhizo volume grow work --size 4G              # while the cell runs
+$ rhizo volume ls
+```
+
+**Growing.** `volume grow` gives a volume more room for file contents
+(`--size`), for files (`--files`), or both. Its cells keep running, and a write
+that found it full works when it is made again. A volume never gets smaller.
+Only the host can grow one, not a cell or a client of a scoped socket. A growth
+that is refused, for room or for memory, changes nothing.
+
+**The largest size** is fixed when the volume is made, as its place in the
+store is laid out for it. `--max-size` sets it; without it, it is four times
+`--size`, or less in a store with little room. `volume create`, `grow` and `ls`
+show it. A volume that is at its largest cannot go further: make a larger one
+and copy the files from a cell that has both.
+
+A volume in use takes memory of the VM for its size, used or not: about
+2.3 MiB for each GiB, 512 bytes for each file it may hold, and its cache. All
+volumes in use share at most a quarter of the memory the VM has for cells.
+
+**The store** can get longer too, for more or larger volumes: stop the VM and
+start it with a larger size, `rhizo up --store data.img --store-size 64G`. It
+never gets shorter, and what is in it stays.
+
+**When the host's disk is full.** The store is a sparse file: `ls -l` shows its
+full size, `du` what it really takes, which grows as volumes fill. So volumes
+can promise more than the host's disk has. `rhizo up`, `volume create` and
+`volume grow` warn when they do, and go on. If the disk does fill up:
+
+- The volume whose write found no space **fails**: every call on it returns
+  `EIO`, not `ENOSPC`, which is for a volume that is full itself. Volumes that
+  were writing at that moment may fail with it; the others go on.
+- What `fsync` had acknowledged is kept. What was written after that may be
+  lost.
+- Free space on the host first. The volume works again once no cell holds it
+  and it is given to a cell again, or after `rhizo down` and `rhizo up`.
 
 ## Thesis
 
