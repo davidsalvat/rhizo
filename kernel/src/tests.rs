@@ -45,6 +45,7 @@ mod isolation;
 mod jit;
 mod leaks;
 mod libc;
+mod loads;
 mod micropython;
 mod mm;
 mod modules;
@@ -85,6 +86,7 @@ const AREAS: &[&[TestCase]] = &[
     cells::ALL,
     images::ALL,
     snapshots::ALL,
+    loads::ALL,
     fork::ALL,
     stack::ALL,
     libc::ALL,

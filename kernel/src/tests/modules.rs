@@ -1943,15 +1943,11 @@ fn deltas() {
         delta.len(),
         full_file.len()
     );
+    assert_eq!(host.read_snapshot(&delta).err(), Some(FormatError::NoBase));
+    let base = host.read_snapshot(&base_file).expect("valid");
+    let base = host.load_template(base).expect("fits");
     assert_eq!(
-        host.read_snapshot(delta.clone()).err(),
-        Some(FormatError::NoBase)
-    );
-    let base = host
-        .load_template(host.read_snapshot(base_file).expect("valid"))
-        .expect("fits");
-    assert_eq!(
-        host.read_snapshot(delta.clone()).err(),
+        host.read_snapshot(&delta).err(),
         Some(FormatError::NoBase),
         "a template, not a module"
     );
@@ -1959,7 +1955,7 @@ fn deltas() {
         .expect("a module");
     let load = |h: &mut Host, bytes: Vec<u8>| {
         let free = free_or_in_heap();
-        let snapshot = h.read_snapshot(bytes).expect("valid");
+        let snapshot = h.read_snapshot(&bytes).expect("valid");
         let t = h.load_template(snapshot).expect("fits");
         (t, free - free_or_in_heap())
     };
