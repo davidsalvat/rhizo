@@ -292,13 +292,14 @@ impl Host {
         // Its old limit is whole already, in use or set aside for it, its
         // modules and its children; without one, only what it uses is, and
         // its queues are not until they fill.
-        let (used, queues, tables) = match self.held_by(id) {
+        let aside = self.held_by(id);
+        if aside.is_none() && new.memory != 0 {
+            self.count_first(id);
+        }
+        let (used, queues, tables) = match aside {
             Some(held) => held,
             None => self
                 .with_live(id, |live| {
-                    if new.memory != 0 {
-                        count_first(live);
-                    }
                     let tables = match live.frames.limit() < Quota::NONE.frames() {
                         true => 0,
                         false => park::tables(live),
