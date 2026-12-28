@@ -14,6 +14,6 @@ while time.time()<end:
     done=False
     import glob
     for f in glob.glob('kernel/src/tests/**/*.rs',recursive=True)+['kernel/src/arch/x86_64/tests.rs','kernel/src/tests.rs']:
-        s=open(f).read(); n=re.sub(r'ktest_case!\(\s*(\w+::)*'+name+r'\s*,?\s*\),?','',s)
+        s=open(f).read(); n=re.sub(r'ktest_case!\(\s*(\w+::)*'+name+r'\s*(,[^)]*)?\),?','',s)
         if n!=s: open(f,'w').write(n); done=True
     if not done: print('LATE cannot drop',names[-1]); break
