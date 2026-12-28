@@ -89,19 +89,30 @@ Alternatives:
 
 ## D2. Symbolic links are real
 
-`Node::Link(target)` in `rhizo-fs`. A path is walked as today. Only where a
-name turns out to be no directory (`step`) or is the last one of a call that
-follows links is it looked at whether it is a link, so a path without one
-pays at most the test of the last name's kind. `cell.fork_with_files_insns`
-and the file calls' counts must not rise; if they do, the phase stops there.
+`Node::Link(target)` in `rhizo-fs`. Before an operation, the links on its
+path are replaced by their targets, one after the other as the walk meets
+them (`Tables::plain`), under the same hold as the operation. `..` after a
+link goes up from where the link led: the walk goes from directory to
+directory, and no text is cleaned up. What follows sees a path without links,
+so every rule on paths (kept directories, mounts, views) is applied to the
+place reached. A cell without links pays one comparison: whether its links'
+targets take any bytes. One with links walks each path twice; if that shows
+in 1.5, or with an image's files, the two walks become one.
+`cell.fork_with_files_insns` and the file calls' counts must not rise; if they
+do, the phase stops there.
+
+**A bound on what is followed.** 40 links of 4,095 bytes each would make one
+path cost 160 KB of walking and of memory. At most 16 KiB of targets are
+followed for one path (`ENAMETOOLONG`). Linux has no such bound, and no
+ordinary path comes near it.
 
 **A link that changes while it is followed.** In a live view or a volume the
 writer can replace a link between two looks of a reader. A walk is done under
 one hold of the tree's lock, and each step decides on what that step has just
 read: there is no check first and use after. `O_NOFOLLOW` is decided in the
-same step that finds the last name, not by a look before. If a walk has to let
-the lock go (a volume waiting for its disk), it starts again from the
-beginning.
+same step that finds the last name, not by a look before. No walk lets the
+lock go half way: only a volume on disk waits, and its format holds no link,
+so making one there is refused (`EPERM`).
 
 **`/run/rhizo`.** A cell's own link may point into it, as any path of its own
 may: it gives the cell nothing it could not open by name. A link in a view
@@ -111,6 +122,30 @@ under `/run/rhizo` is refused: the kernel keeps that directory.
 A link in a view: an absolute one is `EXDEV`. Followed from the receiver's
 root, as Linux does with a bind mount, a cell with a writable view could
 make another open a file of its own choosing in the other's tree.
+
+**For the cell that shares the directory** the links in it lead where they did
+before, out of it too, as long as no other cell can write there: they are all
+its own. In the Python image `/usr/lib/ssl` has four into `/etc/ssl`, which
+its programs read. Once another cell can write there, by a view or as a copy
+of the cell that shares it, those that lead out fail with `EXDEV` for the
+owner too, whether the target exists or not: never with the error of a
+missing file.
+
+**The limit of that.** The volume knows that another cell could write there,
+not which links that cell made or moved. So the refusal holds for every link
+that leads out, the owner's own too, and stays when the view is revoked, as
+the links stay. Knowing it needs a list of the places where the owner had its
+links: a mark in each link is not enough, as another cell can rename a
+directory above one, or lead to it with a link of its own that stays inside.
+The list is not built, as it would serve few links that are only read: of
+those in `/usr`, 6 of 143 lead out in `debian:13-slim` and 10 of 172 in
+`python:3.13-slim`, all absolute, and 5 of each are programs.
+
+**Programs.** A program starts only from the cell's own files, and a library is
+mapped only from them, not from a directory the cell shares live, with links
+or without (main has it so). To give `/usr` to read and go on running it, a
+cell gives a snapshot of it: the directory stays the cell's own, its links too,
+also after a fork.
 
 Alternatives:
 
@@ -174,11 +209,12 @@ can give a wrong tree to a cell, never a written file on the host.
 | `.wh..wh..opq` | removes what earlier layers left in the directory; any other `.wh..wh.` name is refused |
 | A symbolic link | kept as it is, wherever it points: only the cell follows it, in its own tree. Empty or over 4,095 bytes is refused |
 | A hard link | to a file already in the tree, by a path under these same rules; to anything else refused |
-| Character and block devices, FIFOs | refused, naming the entry (question 5) |
+| Character and block devices, FIFOs elsewhere | refused, naming the entry (question 5) |
 | Owner, group, mode, times, extended attributes | dropped |
 | The size an entry states | read as many bytes and no more; ended early is refused |
 | Sparse files | refused |
 | Anything at or under `run/rhizo` | refused: the kernel keeps it |
+| Anything at or under `dev` | left out, before any other row: nearly every image brings an empty `/dev`, and the kernel shows its own only where the files have none. `rhizo` says so in one line |
 
 **Limits**, checked while reading, whatever a header says: 16,384 entries,
 256 MiB of blocks, 1 GiB decompressed per image, 128 layers, 4 MiB for a
@@ -278,14 +314,13 @@ published, by the rules that exist.
   288 MiB and the default VM has 256. `rhizo` knows the size before it sends:
   it refuses at once and names the `--memory` to start the VM with. Decoding
   while the file arrives would halve it; that is the transfer's design, not
-  this one.
-- **SQLite on a file**, as the kernel has no advisory locks
-  (`add-volumes` says so). Python programs meet this soon. It is a change of
-  its own, for all cells.
-- **What needs `/dev` or `/proc`.** An image has neither. The host adds
-  `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, as Docker does; a
-  regular file as `/dev/null` would keep what is written to it, so that one
-  waits for the kernel.
+  this one. `resume-files-once` came after these figures: phase 2 measures
+  them again.
+- **What needs `/proc`.** An image has none. The host adds
+  `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, as Docker does. `/dev`
+  and file locks came to the kernel after this was written (`add-device-files`,
+  `add-file-locks`): phase 2 runs again the commands that failed for them
+  (`perl -e`, `sqlite3` on a file).
 
 ## Order
 
@@ -313,9 +348,8 @@ without layers: a few lines after phase 2.
 3. A saved file first, the registry later. The file has every hostile layer of
    the other, and no network, credentials or pins.
 4. Phase 2 loads the image again for each command; phase 3 replaces that step.
-5. A device node refuses the image. A cell has no `/dev` now: if a common
-   image fails for it, that is a change of the kernel's files, not of this
-   one.
+5. A device node outside `dev` refuses the image. The kernel has its own
+   `/dev`, so what an image brings there is left out, and `rhizo` says so.
 6. An absolute link in a view is `EXDEV`. The cost: a view of `/usr` of an
    image has some links that do not open.
 7. The operator is asked once per digest; `--yes` for scripts. Without a
