@@ -1,6 +1,7 @@
 //! Sockets and pipes (spec `networking`).
 
 use super::*;
+use rhizo_cap::Actor;
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
@@ -16,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(loaded_copies_take_no_connection),
     ktest_case!(a_loaded_copy_takes_no_connection_through_the_card),
     ktest_case!(a_discarded_snapshot_closes_its_connections),
+    ktest_case!(a_suspended_cell_that_ends_gives_back_its_network),
     ktest_case!(loopback_connection_across_suspend_of_one_end),
     ktest_case!(a_connection_to_the_host_survives_suspend),
     ktest_case!(connections_of_a_template_reset_in_its_cells),
@@ -665,6 +667,30 @@ fn a_discarded_snapshot_closes_its_connections() {
     assert_eq!(crate::cell::open_sockets(), 3, "parked");
     crate::cell::close_parked(&snapshot);
     assert_eq!(crate::cell::open_sockets(), 0, "closed");
+}
+
+/// A suspended cell that is killed, or whose snapshot is dropped, leaves
+/// no policy of its network in the kernel; another suspended cell keeps its
+/// own.
+fn a_suspended_cell_that_ends_gives_back_its_network() {
+    let mut host = Host::new();
+    let before = crate::cell::network_policies();
+    let [stays, killed, dropped] = [(); 3].map(|()| {
+        let id = spawn(&mut host, "idle", &[]);
+        assert!(host.set_egress(id, rhizo_net::Egress::Full));
+        (id, host.suspend(id).expect("live"))
+    });
+    assert_eq!(crate::cell::network_policies(), before + 3, "kept");
+    host.kill_tree(killed.0, Actor::Host).expect("killed");
+    assert_eq!(crate::cell::network_policies(), before + 2, "a kill");
+    host.drop_snapshot(&dropped.1);
+    assert_eq!(crate::cell::network_policies(), before + 1, "a drop");
+    let id = host
+        .resume(stays.1, Resume::Lazy, true, true)
+        .expect("resume");
+    assert_eq!(crate::cell::network_policies(), before + 1, "it moved");
+    assert!(host.kill(id));
+    assert_eq!(crate::cell::network_policies(), before);
 }
 
 /// Runs `loopback` with `argv`, suspending it after every scheduling step
