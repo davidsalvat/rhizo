@@ -512,6 +512,13 @@ fn read_full() -> usize {
     loop {
         let read = pread(fd as usize, &mut back, blocks * BLOCK);
         if read != BLOCK as isize {
+            if read != 0 {
+                print(b"block");
+                field(b"number", blocks);
+                let what: &[u8] = if read < 0 { b"error" } else { b"read" };
+                field(what, read.unsigned_abs());
+                print(b"\n");
+            }
             check(read == 0, "the end of the file");
             close(fd as usize);
             return blocks;
