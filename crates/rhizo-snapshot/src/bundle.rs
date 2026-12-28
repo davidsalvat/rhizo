@@ -17,8 +17,8 @@
 //! in the bundle), and the messages queued on each end are in the section
 //! of exactly one member that holds it. Every value is little endian.
 
-use crate::pieces::{Limits, Pieces, Reading};
-use crate::{CHECKSUM, Crc32c, FormatError, Snapshot, u64_at};
+use crate::pieces::{Limits, Pieces, Reading, room};
+use crate::{CHECKSUM, Crc32c, FormatError, Snapshot, handles, u64_at};
 use alloc::vec::Vec;
 use core::ops::Range;
 use rhizo_cap::limits::CELLS_MAX;
@@ -115,7 +115,7 @@ pub fn decode(
     if at != end {
         return Err(bad(FormatError::Truncated));
     }
-    check_links(&members).map_err(bad)?;
+    check_links(&members, |_| true).map_err(bad)?;
     Ok(members)
 }
 
@@ -211,11 +211,14 @@ impl Reader {
         }
         for_machine(&head, limits.machine).map_err(bad)?;
         let count = count(&head, pieces.len() - CHECKSUM).map_err(bad)?;
+        // A place for each takes far more than a member of no bytes does.
+        let mut members = Vec::new();
+        room(&mut members, count, limits.may).map_err(bad)?;
         Ok(Self {
             count,
             at: HEADER,
             member: None,
-            members: Vec::with_capacity(count),
+            members,
             whole: false,
         })
     }
@@ -238,7 +241,7 @@ impl Reader {
                 if self.at != end {
                     return Err(BundleError::Bundle(FormatError::Truncated));
                 }
-                check_links(&self.members).map_err(BundleError::Bundle)?;
+                check_links(&self.members, limits.may).map_err(BundleError::Bundle)?;
                 self.whole = true;
                 return Ok(false);
             }
@@ -302,29 +305,36 @@ impl Reader {
 }
 
 /// The links of `members` hold: each one's other end is held by a member,
-/// and the messages queued on an end are in one member only.
-fn check_links(members: &[(Option<u32>, Snapshot)]) -> Result<(), FormatError> {
-    let handles: Vec<_> = members.iter().map(|m| m.1.handles()).collect();
-    let mut links: Vec<u32> = handles
-        .iter()
-        .flat_map(|h| h.handles.iter().filter_map(|x| x.link))
-        .collect();
-    links.sort_unstable();
-    links.dedup();
-    if links.iter().any(|l| links.binary_search(&(l ^ 1)).is_err()) {
-        return Err(FormatError::BadHandles);
-    }
-    // Per end, the member holding its messages (each member's section
-    // keeps them within a queue's bounds).
-    let mut queues: Vec<(u32, usize)> = Vec::new();
-    for (index, h) in handles.iter().enumerate() {
-        for (link, _) in &h.messages {
-            match queues.iter().find(|q| q.0 == *link) {
-                Some(q) if q.1 != index => return Err(FormatError::BadHandles),
-                Some(_) => {}
-                None => queues.push((*link, index)),
-            }
+/// and the messages queued on an end are in one member only. `may` is asked
+/// for what looking takes, the handles of one member at a time.
+fn check_links(
+    members: &[(Option<u32>, Snapshot)],
+    may: fn(u64) -> bool,
+) -> Result<(), FormatError> {
+    let sections = || members.iter().map(|m| m.1.handles_bytes());
+    // Each end, and per message its end and the member that holds it.
+    let (mut ends, mut queued) = (Vec::new(), Vec::new());
+    room(&mut ends, sections().map(handles::most_handles).sum(), may)?;
+    room(
+        &mut queued,
+        sections().map(handles::most_messages).sum(),
+        may,
+    )?;
+    for (index, section) in sections().enumerate() {
+        if !may(handles::decode_room(section)) {
+            return Err(FormatError::NoMemory);
         }
+        let held = members[index].1.handles();
+        ends.extend(held.handles.iter().filter_map(|h| h.link));
+        queued.extend(held.messages.iter().map(|m| (m.0, index as u32)));
     }
-    Ok(())
+    ends.sort_unstable();
+    ends.dedup();
+    queued.sort_unstable();
+    queued.dedup();
+    let lone = ends.iter().any(|l| ends.binary_search(&(l ^ 1)).is_err());
+    match lone || queued.windows(2).any(|q| q[0].0 == q[1].0) {
+        true => Err(FormatError::BadHandles),
+        false => Ok(()),
+    }
 }

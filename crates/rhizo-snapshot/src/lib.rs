@@ -1083,16 +1083,21 @@ impl Snapshot {
     }
 
     /// The part of [`decode_room`](Self::decode_room) that is of the
-    /// sections, of `bytes` as [`validated`](Self::validated) takes them.
+    /// sections, of `bytes` as [`validated`](Self::validated) takes them;
+    /// of damaged ones, what it takes before it finds the damage.
     fn sections_room(bytes: &[u8], gap: usize) -> u64 {
-        let sections = || {
-            let mut at = section_after(bytes, 0).ok()?.checked_sub(gap)?;
+        let mut room = 0;
+        let mut sections = || {
+            if bytes.len() < records_at(bytes) + pages_of(bytes) * RECORD {
+                return None;
+            }
             // A version-21 file has no signals section.
             let signals = bytes[8..12] == VERSION.to_le_bytes();
             let threads = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as u64;
             let ranges = u16::from_le_bytes([bytes[14], bytes[15]]) as u64;
             // A number and a place for each thread, and the ranges.
-            let mut room = 16 * threads + 2 * RANGE as u64 * ranges;
+            room = 16 * threads + 2 * RANGE as u64 * ranges;
+            let mut at = section_after(bytes, 0).ok()?.checked_sub(gap)?;
             let rooms: [fn(&[u8]) -> u64; 5] = [
                 Fs::decode_room,
                 rhizo_net::records_room,
@@ -1109,9 +1114,10 @@ impl Snapshot {
                 room += of(section);
                 at += 8 + section.len();
             }
-            Some(room)
+            Some(())
         };
-        sections().unwrap_or(0)
+        sections();
+        room
     }
 
     /// Bytes it holds: in the kernel heap, and in the frames it refers to

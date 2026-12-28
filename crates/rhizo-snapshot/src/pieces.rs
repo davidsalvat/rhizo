@@ -120,6 +120,8 @@ impl Pieces {
 std::thread_local! {
     /// How many bytes were read out of pieces.
     pub(crate) static READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// How many bytes of records and sections moved for pages split.
+    pub(crate) static MOVED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -265,7 +267,7 @@ impl Reading {
             None => file.len(),
         };
         let mut bytes = Vec::new();
-        room(&mut bytes, len, limits)?;
+        room(&mut bytes, len, limits.may)?;
         Ok(Stage::Together {
             bytes,
             at: file.start,
@@ -387,7 +389,8 @@ impl Reading {
     /// Moves `limits.most` bytes of the pages into frames, once
     /// [`together`](Self::together) is over; returns whether there are more.
     /// `NoMemory` once `frames` or `limits` give no more. A 2 MiB page goes
-    /// into 512 frames of 4 KiB when no run of frames is free, as
+    /// into 512 frames of 4 KiB when no run of frames is free, and with it
+    /// all that follow, as
     /// [`Snapshot::restore_page`] maps it.
     pub fn pages(
         &mut self,
@@ -425,7 +428,7 @@ impl Reading {
                         snapshot.bytes[at + REFERS] = 1;
                         snapshot.frames += 1;
                     }
-                    // One a step: it moves the records and sections after.
+                    // A step of its own: it moves the records and sections.
                     None if large => {
                         snapshot.split_large(at, limits)?;
                         break;
@@ -509,9 +512,13 @@ impl From<Snapshot> for Reading {
     }
 }
 
-/// Makes room in `bytes` for `more` bytes.
-fn room(bytes: &mut Vec<u8>, more: usize, limits: &Limits) -> Result<(), FormatError> {
-    match (limits.may)(more as u64) && bytes.try_reserve_exact(more).is_ok() {
+/// Makes room in `list` for `more`, once `may` says yes to their bytes.
+pub(crate) fn room<T>(
+    list: &mut Vec<T>,
+    more: usize,
+    may: fn(u64) -> bool,
+) -> Result<(), FormatError> {
+    match may((more * size_of::<T>()) as u64) && list.try_reserve_exact(more).is_ok() {
         true => Ok(()),
         false => Err(FormatError::NoMemory),
     }
@@ -532,36 +539,36 @@ impl Snapshot {
         first
     }
 
-    /// Makes the record of a 2 MiB page at `at` 512 records of 4 KiB pages.
+    /// Makes the record of each 2 MiB page from the one at `at` on 512
+    /// records of 4 KiB pages. All at once: the sections after them, which
+    /// hold the files, move once in a load.
     #[cold]
     fn split_large(&mut self, at: usize, limits: &Limits) -> Result<(), FormatError> {
-        let more = (ENTRIES - 1) * RECORD;
-        if self.bytes.capacity() - self.bytes.len() < more {
-            // Once for all that may follow, so that they move once.
-            let end = self.records + self.page_count() * RECORD;
-            let records = self.bytes[at..end].chunks_exact(RECORD);
-            let all = more * records.filter(|r| r[16] == 1).count();
-            room(&mut self.bytes, all, limits)?;
+        let end = self.records + self.page_count() * RECORD;
+        let records = self.bytes[at..end].chunks_exact(RECORD);
+        let pages = records.filter(|r| r[16] == 1).count() * (ENTRIES - 1);
+        let more = pages * RECORD;
+        let mut bytes = Vec::new();
+        room(&mut bytes, self.bytes.len() + more, limits.may)?;
+        bytes.extend_from_slice(&self.bytes[..at]);
+        for r in self.bytes[at..end].chunks_exact(RECORD) {
+            if r[16] != 1 {
+                bytes.extend_from_slice(r);
+                continue;
+            }
+            for from in (0..LARGE).step_by(FRAME_SIZE as usize) {
+                bytes.extend_from_slice(&(u64_at(r, 0) + from).to_le_bytes());
+                bytes.extend_from_slice(&(u64_at(r, 8) + from).to_le_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(&r[17..]);
+            }
         }
-        let mut page = [0; RECORD];
-        page.copy_from_slice(&self.bytes[at..at + RECORD]);
-        page[16] = 0;
-        let (virt, offset) = (u64_at(&page, 0), u64_at(&page, 8));
-        let end = self.bytes.len();
-        self.bytes.resize(end + more, 0);
-        self.bytes
-            .copy_within(at + RECORD..end, at + ENTRIES * RECORD);
-        for (i, r) in self.bytes[at..at + ENTRIES * RECORD]
-            .chunks_exact_mut(RECORD)
-            .enumerate()
-        {
-            let from = i as u64 * FRAME_SIZE;
-            page[..8].copy_from_slice(&(virt + from).to_le_bytes());
-            page[8..16].copy_from_slice(&(offset + from).to_le_bytes());
-            r.copy_from_slice(&page);
-        }
-        let pages = (self.page_count() + ENTRIES - 1) as u32;
-        self.bytes[16..20].copy_from_slice(&pages.to_le_bytes());
+        bytes.extend_from_slice(&self.bytes[end..]);
+        #[cfg(test)]
+        MOVED.set(MOVED.get() + bytes.len());
+        let pages = (self.page_count() + pages) as u32;
+        bytes[16..20].copy_from_slice(&pages.to_le_bytes());
+        self.bytes = bytes;
         self.files += more;
         self.signals += more;
         self.tree += more;

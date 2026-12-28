@@ -190,7 +190,7 @@ not backed yet take several times longer.
 | Records and sections are put together | 256 KiB |
 | Records and sections are checked | one step: grows with the pages' records and the files, not with the pages' contents |
 | Pages move into frames | 256 KiB |
-| A 2 MiB page with no free run of frames becomes 512 of 4 KiB | besides its 256 KiB, one such page: 511 records are put in, and the records and sections after them move |
+| No run of frames is free for a 2 MiB page: it and all that follow become 512 of 4 KiB each | one step a load, or a member of a bundle: its records and sections move once, as many bytes as when they were put together |
 | A load that ended gives its memory back | 64 pieces or 4,096 frames |
 | The load is asked again | as today, without decoding |
 

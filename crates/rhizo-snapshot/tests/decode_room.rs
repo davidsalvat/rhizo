@@ -343,9 +343,7 @@ fn fits_in_pieces(what: &str, bytes: &[u8], room: u64) -> Result<(), BundleError
             .map_err(BundleError::Bundle),
     };
     let (took, asked) = ((HELD.get().1 - start) as u64, ASKED.get());
-    // A bundle's list of members is not asked for: a place for each.
-    let list = 64 * size_of::<(Option<u32>, Snapshot)>() as u64;
-    assert!(took <= asked + list, "{what}: took {took}, asked {asked}");
+    assert!(took <= asked, "{what}: took {took}, asked {asked}");
     let most = 2 * bytes.len() as u64 + room;
     assert!(asked <= most, "{what}: asked {asked} of {most}");
     read
@@ -405,6 +403,71 @@ fn claims_past_the_file_take_nothing() {
         let read = fits_in_pieces("bundle", &forged, 2 * room);
         assert_eq!(read, Err(error), "{at} {claim:?}");
     }
+}
+
+/// As many members as a bundle can say it has, each of no bytes, and as many
+/// links as a member can have: the table of the members and what checking
+/// their links takes is asked for as the rest is, and refused without memory.
+#[test]
+fn tables_of_a_bundle_are_asked_for() {
+    let table = |n: usize| (n * size_of::<(Option<u32>, Snapshot)>()) as u64;
+    let empty = |i: usize| (i.checked_sub(1).map(|_| 0), Vec::new());
+    let members: Vec<_> = (0..1 << 16).map(empty).collect();
+    let many = bundle::encode(Machine::Aarch64, &members, crc32c);
+    let read = fits_in_pieces("empty members", &many, table(members.len()));
+    assert_eq!(read, Err(BundleError::Member(0, FormatError::Truncated)));
+    let limits = |may| Limits {
+        machine: Machine::Aarch64,
+        may,
+        crc: crc32c,
+        on: crc32c_on,
+        release: |_, _, _| {},
+        most: 1000,
+    };
+    let mut pieces = Pieces::with_room(many.len(), many.len()).unwrap();
+    pieces.push(&many);
+    let sum = crc32c(&many[..many.len() - 4]);
+    let full = Some(BundleError::Bundle(FormatError::NoMemory));
+    let open = |may| Reader::open(&pieces, sum, &limits(may)).err();
+    assert_eq!(open(|_| false), full);
+    assert_eq!(refusing(4096..usize::MAX, || open(|_| true)), full);
+
+    let mut files = Fs::new();
+    let ends = (0..CHANNELS_MAX).map(|i| Handle {
+        kind: HandleKind::Endpoint,
+        rights: Rights::RECEIVE,
+        label: Label::new(b"").unwrap(),
+        socket: Some(i),
+        link: Some(i),
+        park: None,
+    });
+    let sockets: Vec<_> = (0..CHANNELS_MAX)
+        .map(|i| {
+            files.socket_fd(i, false, false).unwrap();
+            Record {
+                family: Family::Unix,
+                ty: Type::SeqPacket,
+                state: Saved::Reset,
+                local: None,
+                opts: Options::default(),
+                parked: None,
+            }
+        })
+        .collect();
+    let handles = Handles {
+        handles: ends.collect(),
+        messages: (0..CHANNELS_MAX * QUEUE_MESSAGES_MAX)
+            .map(|i| (i / QUEUE_MESSAGES_MAX, Vec::new()))
+            .collect(),
+        ..Handles::default()
+    };
+    let (linked, mem) = snapshot(&files, &sockets, &handles);
+    let (alone, _) = snapshot(&Fs::new(), &[], &Handles::default());
+    let member = linked.export(&mem, crc32c);
+    let room = 2 * Snapshot::decode_room(&member) + 2 * member.len() as u64;
+    let members = [(None, alone.export(&mem, crc32c)), (Some(0), member)];
+    let file = bundle::encode(Machine::Aarch64, &members, crc32c);
+    assert_eq!(fits_in_pieces("links", &file, room), Ok(()));
 }
 
 /// Runs `f` while allocations of these `sizes` fail.

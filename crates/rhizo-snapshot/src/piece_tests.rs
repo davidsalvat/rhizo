@@ -3,7 +3,7 @@
 //! [`bundle::decode`].
 
 use super::base_tests::{DIGEST, RELEASED, cell, exported, files, release, sealed};
-use super::pieces::{Limits, Pieces, READ, Reading};
+use super::pieces::{Limits, MOVED, Pieces, READ, Reading};
 use super::*;
 use bundle::{BundleError, Reader};
 use proptest::prelude::*;
@@ -473,6 +473,57 @@ fn a_large_page_without_a_run_goes_in_small_ones() {
     assert!(memory(&read, &mem) == memory(&whole, &mem));
 }
 
+/// A load with many 2 MiB pages, none of which finds a run, moves its
+/// records and sections once at most, however large its files are.
+#[test]
+fn large_pages_without_runs_move_the_sections_once() {
+    let (mut mem, mut frames_there) = (FakePhysicalMemory::new(), CountingFrames::new(8192));
+    let c = cell::<Aarch64>(&mut mem, &mut frames_there, true, &[(0, 1)]);
+    let pt = PageTable::<Aarch64>::from_root(c.root);
+    let mut tlb = rhizo_hal::testing::RecordingTlb::default();
+    let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    let next = 0x4000_0020_0000;
+    rhizo_cell::space::map_anonymous(
+        &pt,
+        &mut mem,
+        &mut tlb,
+        &mut frames_there,
+        next,
+        7 * LARGE,
+        rw,
+    )
+    .unwrap();
+    let mut held = Fs::new();
+    held.write_file(b"/large", &vec![7; 3 << 20]).unwrap();
+    let file = exported::<Aarch64>(&c, &mut mem, &mut frames_there);
+    let mut taken = Snapshot::from_bytes(file, Machine::Aarch64, crc32c).unwrap();
+    assert!(taken.set_files(&held));
+    let file = patterned(taken.export(&mem, crc32c));
+    let whole = Snapshot::from_bytes(file.clone(), Machine::Aarch64, crc32c).unwrap();
+    let limits = Limits {
+        may: |bytes| bytes != LARGE,
+        ..LIMITS
+    };
+    let (mut mem, mut frames) = (Flat::new(), frames());
+    MOVED.set(0);
+    let mut run = Run::default();
+    let read = read(
+        as_sent(&file),
+        &limits,
+        None,
+        &mut mem,
+        &mut frames,
+        &mut run,
+    );
+    let read = read.unwrap().unwrap().remove(0).1;
+    assert_eq!(read.pages(), whole.pages() + 8 * 511);
+    let (moved, most) = (MOVED.get(), read.bytes.len());
+    assert!(moved <= most, "{moved} bytes moved of {most}");
+    assert!(memory(&read, &mem) == memory(&whole, &mem));
+    assert_eq!(read.files_bytes(), whole.files_bytes());
+    assert_eq!(read.tree(), whole.tree());
+}
+
 thread_local! {
     /// What was asked for, and after how many times the answer is no.
     static ASKED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
@@ -522,7 +573,9 @@ fn memory_may_run_out_anywhere() {
         let times = |n: u64| asked.iter().filter(|&&a| a == n).count();
         assert!(times(FRAME_SIZE) >= pages, "each frame");
         if no_large {
-            assert_eq!(times(511 * RECORD as u64), 1, "its other records");
+            let copied = file.len() - CHECKSUM - pages * FRAME_SIZE as usize;
+            let grown = copied + 511 * RECORD;
+            assert_eq!(times(grown as u64), 1, "with its other records");
         }
         if !file.starts_with(bundle::MAGIC) {
             assert!(asked.contains(&Snapshot::decode_room(file)), "{asked:?}");
