@@ -8,7 +8,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: a:a4fbe6b21442fd62eef53938d0b6a981b4ba4d7e b:c00c02c493613fac929e62370b63ed03221248ab aw:a4fbe6b21442fd62eef53938d0b6a981b4ba4d7e bw:c00c02c493613fac929e62370b63ed03221248ab
+  BUILDS: a:a4fbe6b21442fd62eef53938d0b6a981b4ba4d7e b:cf448e347401dc5ff9b201cbee5919040a5be7af aw:a4fbe6b21442fd62eef53938d0b6a981b4ba4d7e bw:cf448e347401dc5ff9b201cbee5919040a5be7af
 
 jobs:
   times:
