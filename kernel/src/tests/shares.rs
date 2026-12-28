@@ -581,10 +581,22 @@ fn timers_no_thread_runs_for_are_charged() {
 }
 
 /// Spec `scheduling`, "CPU time counted on request": two spinning roots, scheduled round robin,
-/// count the time one CPU gave them, within 5 %, the first slice from
+/// count the time one CPU gave them and no more, the first slice from
 /// `GAP_NS` before it at most; a copy of one starts at nothing, and one that
 /// ended has no count.
 fn a_count_is_the_time_cells_ran() {
+    counts_the_time(0);
+}
+
+/// The same, and the two count all but 5 % of the time that passes. Under
+/// `-icount` only (step `ktest-icount`): a host stops a VM between two slices
+/// as well.
+pub(super) fn two_cells_count_all_the_time() {
+    counts_the_time(95);
+}
+
+/// Two spinning cells run for a second and count at least `percent` of it.
+fn counts_the_time(percent: u64) {
     let mut host = Host::new();
     let cells = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
     let t0 = now_ns();
@@ -594,13 +606,12 @@ fn a_count_is_the_time_cells_ran() {
     while now_ns() - t0 < 1_000_000_000 {
         host.step();
     }
-    let counted: u64 = cells
-        .map(|id| host.count_cpu(id).expect("counted").ns)
-        .iter()
-        .sum();
+    let counted = cells.map(|id| host.count_cpu(id).expect("counted").ns);
+    assert!(counted.iter().all(|&ns| ns > 0), "both ran: {counted:?}");
+    let counted: u64 = counted.iter().sum();
     let passed = now_ns() - t0;
     assert!(
-        counted <= passed + rhizo_sched::GAP_NS && counted >= passed / 100 * 95,
+        counted <= passed + rhizo_sched::GAP_NS && counted >= passed / 100 * percent,
         "{counted} ns counted of {passed}"
     );
     let copy = host.fork(cells[0], 1).expect("a copy")[0];

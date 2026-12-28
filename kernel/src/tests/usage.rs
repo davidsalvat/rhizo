@@ -99,20 +99,49 @@ fn a_row_says_what_a_cell_holds() {
 }
 
 /// Spec `control-plane`, "What cells use": the CPU time of a cell goes on
-/// from what it was before a suspend, and does not grow meanwhile.
+/// from what it was before a suspend, and does not grow meanwhile. Every
+/// slice counts, for what it used of the cell's quota.
 fn a_suspended_cell_keeps_its_time() {
+    keeps_its_time(0);
+}
+
+/// The same, and a cell alone counts at least 95 % of the time that passes:
+/// little is lost between its slices. Under `-icount` only (step
+/// `ktest-icount`): a host stops a VM between two slices as well.
+pub(super) fn a_cell_alone_counts_all_the_time() {
+    keeps_its_time(95);
+}
+
+/// A spinning cell runs, is suspended, and runs again: it counts at least
+/// `percent` of each run.
+fn keeps_its_time(percent: u64) {
     const RUN: u64 = 300_000_000;
-    let run = |host: &mut Host| {
-        let t0 = now_ns();
+    // Steps for `RUN`; `asked` is about the cell.
+    let run = |host: &mut Host, asked: Asked| {
+        let counts = |host: &mut Host| {
+            let used = host.cpu_ns(asked.cell).expect("live");
+            let counted = ask(host, asked).cpu.map_or(0, |c| c.ns);
+            assert_eq!(counted, used, "counted, and used of its quota");
+            counted
+        };
+        let (t0, mut before) = (now_ns(), counts(host));
         while now_ns() - t0 < RUN {
             host.step();
+            let after = counts(host);
+            assert!(after > before, "a slice that does not count");
+            before = after;
         }
     };
     let mut host = Host::new();
     let id = spawn(&mut host, "spin", &[]);
+    let quota = Quota {
+        cpu_ns: 1 << 60,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(id, quota));
     let t0 = now_ns();
     assert_eq!(row(&mut host, id).cpu, None, "the first question");
-    run(&mut host);
+    run(&mut host, live(id));
     let snapshot = host.suspend(id).expect("suspend");
     let kept = host.left_counts();
     assert_eq!(kept.len(), 1);
@@ -128,7 +157,7 @@ fn a_suspended_cell_keeps_its_time() {
     let first = first.cpu.expect("counted").ns;
     let passed = now_ns() - t0;
     assert!(
-        first >= RUN / 100 * 95 && first <= passed,
+        first >= RUN / 100 * percent && first <= passed,
         "{first} ns counted of {passed}"
     );
     let idle = now_ns();
@@ -140,15 +169,15 @@ fn a_suspended_cell_keeps_its_time() {
         .resume(snapshot, Resume::Lazy, true, false)
         .expect("resume");
     assert!(host.count_on(new, &kept[0].1));
-    run(&mut host);
     let asked = Asked {
         before: Some(kept[0].1),
         ..live(new)
     };
+    run(&mut host, asked);
     let both = ask(&mut host, asked).cpu.expect("counted");
     let passed = now_ns() - t0;
     assert!(
-        both.ns >= first + RUN / 100 * 95 && both.ns <= passed,
+        both.ns >= first + RUN / 100 * percent && both.ns <= passed,
         "{} ns after {first}, of {passed}",
         both.ns
     );
