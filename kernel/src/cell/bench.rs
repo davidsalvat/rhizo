@@ -406,6 +406,11 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-signal raise_ns={raise} rtt_ns={rtt}"
     );
+    let copy = copy_rewrites_files();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-copy rewrites_files_ns={copy}"
+    );
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-proc exec_ns={}",

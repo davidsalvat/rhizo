@@ -375,6 +375,13 @@ impl Host {
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
     /// no trace (no [`Finished`]). What its limit set aside stays so.
     pub(in crate::cell) fn discard(live: &Live) {
+        // Its file blocks are all its source's.
+        let blocks = if live.frames.shares_files() {
+            live.fs.blocks()
+        } else {
+            0
+        };
+        live.frames.gave_up_files(blocks);
         free_tag(live.tag);
         release_sockets(&live.fs, live.cell.id, true);
         sharing(true, || {

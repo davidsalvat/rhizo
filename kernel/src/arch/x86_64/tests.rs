@@ -81,7 +81,9 @@ fn bus_locks_of_cells_are_trapped() {
 
 /// A cell that locks the bus every two milliseconds goes on at once after
 /// each, beside a cell that never stops too: it does not rest, however busy
-/// the host, nor lose its turn (design D3 of `trap-bus-locks`).
+/// the host, nor lose its turn (design D3 of `trap-bus-locks`). The cell
+/// times its locks where the CPU traps them. Elsewhere the kernel has no part
+/// in what they take: QEMU stops every vCPU for each.
 fn rare_bus_locks_cost_a_cell_little() {
     use crate::cell::{Ending, Host, RESTED, test_image};
     use core::sync::atomic::Ordering::Relaxed;
@@ -89,7 +91,9 @@ fn rare_bus_locks_cost_a_cell_little() {
     let mut host = Host::new();
     let spin = host.spawn(test_image("spin"), &[b"spin"], false, false);
     let spin = spin.expect("spawn");
-    let args: [&[u8]; 2] = [b"faults", b"few_bus_locks"];
+    let traps = super::cpu::debug_control() != 0;
+    let timed: &[u8] = if traps { b"timed" } else { b"untimed" };
+    let args = [b"faults", &b"few_bus_locks"[..], timed];
     let id = host.spawn(test_image("faults"), &args, true, true);
     let id = id.expect("spawn");
     host.run(|h| h.finished(id).is_some());

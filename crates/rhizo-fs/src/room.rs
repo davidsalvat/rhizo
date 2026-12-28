@@ -79,28 +79,23 @@ impl Tables {
 
     /// Frees inode `ino`, which nothing names or has open.
     pub(super) fn free_inode(&mut self, ino: Ino) {
-        self.drop_blocks(ino);
         if self.disk().is_some() {
             self.free_stored(ino);
         }
-        self.inodes[ino as usize] = None;
+        self.drop_record(ino);
     }
 
-    /// Counts the blocks of `ino`, whose record goes, as no longer held.
-    pub(super) fn drop_blocks(&mut self, ino: Ino) {
-        let record = self.record(ino);
+    /// Drops the record of `ino`, whose blocks are no longer held.
+    pub(super) fn drop_record(&mut self, ino: Ino) {
+        let Some(record) = self.inodes[ino as usize].take() else {
+            return;
+        };
         if let Node::File(f) = &record.node {
             let (held, holes) = f.held();
-            let kept = match Arc::strong_count(record) {
-                1 => (f.blocks.iter().flatten())
-                    .filter(|b| held_elsewhere(b))
-                    .count() as u64,
-                _ => held,
-            };
             self.used -= held;
             self.holes -= holes;
-            self.kept += kept;
         }
+        self.kept += leave_record(record);
     }
 
     /// Whether the record of inode `ino` stays once its name is gone: it is
@@ -149,6 +144,11 @@ impl Tables {
             + self.locks_charged()
     }
 
+    /// Blocks of file data, without its volumes', shared ones included.
+    pub fn blocks(&self) -> u64 {
+        self.used
+    }
+
     /// Descriptors open.
     pub fn descriptor_count(&self) -> usize {
         self.fds.iter().flatten().count()
@@ -165,6 +165,13 @@ impl Tables {
         }
     }
 
+    /// Blocks of file data copied so far for a write while others held the
+    /// old one, and still did once it was let go. Not those of volumes.
+    /// Only grows.
+    pub fn copied(&self) -> u64 {
+        self.copied
+    }
+
     /// Open socket descriptions: each holds a socket of the kernel, which
     /// the kernel counts against the cell's memory.
     pub fn socket_count(&self) -> u32 {
@@ -176,5 +183,17 @@ impl Tables {
     /// `meter-unmetered-memory`).
     pub fn pipe_count(&self) -> u32 {
         self.pipes
+    }
+}
+
+/// Blocks of the file of `record`, if it is one, that others hold too: more
+/// than they will if they let go meanwhile.
+pub(super) fn held_by_others(record: &Arc<Inode>) -> u64 {
+    match &record.node {
+        Node::File(f) if Arc::strong_count(record) > 1 => f.held().0,
+        Node::File(f) => (f.blocks.iter().flatten())
+            .filter(|b| held_elsewhere(b))
+            .count() as u64,
+        _ => 0,
     }
 }
