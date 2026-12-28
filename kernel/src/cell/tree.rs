@@ -10,6 +10,8 @@ use super::shares::{Joins, To};
 use super::*;
 pub(in crate::cell) use admit::*;
 use alloc::string::String;
+#[cfg(feature = "ktest")]
+use rhizo_cap::walk::{Act, Kind as Walks, Walk};
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Standing, Tree};
 use rhizo_control::audit::Kind;
 
@@ -417,15 +419,23 @@ impl Host {
         self.settling = true;
         assert!(self.kill(parent));
         self.settling = false;
-        let cells = self.tree.get().subtree(top).expect("live").len() as u32;
-        let mut end = |lagging| {
-            self.tree_mut(|t| match lagging {
-                true => t.end_lagging(parent, now_ns(), &mut fresh_domain, &[(top, cells)]),
-                false => t.end(parent, now_ns(), &mut fresh_domain),
-            })
+        let end = |t: &mut Tree| t.end(parent, now_ns(), &mut fresh_domain);
+        self.tree_mut(end).expect("dead under its seal");
+        let mut ended = if lagging {
+            let tree = self.tree.get();
+            let mut kept = rhizo_cap::Kept::new();
+            let mut walk = Walk::new(tree, parent, Walks::Suspend).expect("there");
+            while let Some(Act::Suspend(id) | Act::Settle(id)) = walk.next(tree) {
+                kept.pass(tree, parent, id).expect("memory");
+            }
+            self.tree_mut(|t| t.promote_below(parent, now_ns(), &mut fresh_domain, &mut kept))
+                .expect("counted")
+        } else {
+            rhizo_cap::Ended::default()
         };
-        end(false).expect("dead under its seal");
-        assert_eq!(end(lagging).expect("it goes last").promoted, [top]);
+        let last = self.tree_mut(end).expect("it goes last");
+        ended.promoted.extend(last.promoted);
+        assert_eq!(ended.promoted, [top]);
         let more = self.sync_up(above);
         memory::RESERVE.add(more);
         self.settle();

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{Actor, Ended, Error, Limits, Spec, Standing};
+use crate::limits::CHILDREN_MAX;
+use crate::{
+    Actor, Ended, Error, Kept, Limits, NetBudget, OnDeadline, OnParentEnd, Spec, Standing,
+};
 use crate::{FAIL_IN, FAILED};
 use proptest::prelude::*;
 
@@ -26,7 +29,8 @@ type Shape = (prop::sample::Index, bool, u16, Option<u32>);
 
 /// Root 1 holding the top and a sibling of it, and the subtree `shape`
 /// under the top, each cell carved a quarter of its parent's free budget
-/// (one that would get nothing is left out). Returns the cells under the
+/// (one that would get nothing is left out). The root has nothing left
+/// but what its two children hold. Returns the cells under the
 /// top, the top first.
 fn tree(shape: &[Shape], top_cap: Option<u32>) -> (Tree, Vec<u32>) {
     tree_under(shape, top_cap, 8000)
@@ -43,7 +47,7 @@ fn tree_under(shape: &[Shape], top_cap: Option<u32>, root_cap: u32) -> (Tree, Ve
         cells,
     };
     let root = Spec {
-        limits: limits(1 << 40, 4096),
+        limits: limits((1 << 38) + (1 << 30), 1024 + 2),
         cpu_max: root_cap,
         ..Spec::default()
     };
@@ -99,30 +103,103 @@ fn below(t: &Tree, top: u32) -> Vec<u32> {
     t.subtree(top).unwrap()
 }
 
-/// Runs a walk of `kind` from `top`, sealed and marked, acting as the
-/// kernel would on the tree alone, and before each act lets the cell the
-/// next `deaths` names (among those of the subtree that live and were not
-/// acted on) die. Returns the acts in order and the last removal's result.
-fn run(t: &mut Tree, kind: Kind, deaths: &[prop::sample::Index]) -> (Vec<Act>, Ended) {
+/// Network budgets and deadlines for cells of `cells`, those that fit.
+type Extras = Vec<(prop::sample::Index, Option<u64>, Option<u64>)>;
+
+fn extras() -> impl Strategy<Value = Extras> {
+    let of = |most| prop::option::weighted(0.6, 1u64..most);
+    proptest::collection::vec(
+        (any::<prop::sample::Index>(), of(1 << 20), of(1 << 20)),
+        0..12,
+    )
+}
+
+fn give(t: &mut Tree, cells: &[u32], extras: &Extras) {
+    for &(at, bps, deadline) in extras {
+        let id =
+            [1, TOP].iter().chain(cells).copied().collect::<Vec<_>>()[at.index(cells.len() + 2)];
+        if let Some(bps) = bps {
+            let conns = (bps % 1000) as u32;
+            let _ = t.set_net(id, Some(NetBudget { bps, conns }));
+        }
+        let on = OnDeadline::Kill;
+        t.set_deadline(id, deadline.map(|d| (d, on)), 0, true)
+            .unwrap();
+    }
+    t.check().unwrap();
+}
+
+/// What a walk does here: one of a kind, or those of a cell's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Does {
+    Kill,
+    Suspend,
+    End,
+}
+
+/// The cells of `TOP`'s subtree that live and are not `done`.
+fn alive(t: &Tree, done: &std::collections::BTreeSet<u32>) -> Vec<u32> {
+    let live = |c: &u32| !t.get(*c).unwrap().is_dead() && !done.contains(c);
+    below(t, TOP).into_iter().filter(live).collect()
+}
+
+/// Notes the subtree of `top` for its end, looking at one of `deaths`
+/// before each node.
+fn noted(t: &mut Tree, top: u32, mut dies: impl FnMut(&mut Tree)) -> Kept {
+    let mut kept = Kept::new();
+    let mut walk = Walk::new(t, top, Kind::Suspend).unwrap();
+    while let Some(Act::Suspend(c) | Act::Settle(c)) = walk.next(t) {
+        dies(t);
+        kept.pass(t, top, c).unwrap();
+    }
+    kept
+}
+
+/// Runs the walk that `does` that from `TOP`, sealed and marked, acting as
+/// the kernel would on the tree alone, and before each act lets the cell
+/// the next of `deaths` names (among those of the subtree that live and
+/// were not acted on) die; `part` looks at the tree after each act.
+/// Returns the acts in order, and of an end what one end says at once.
+fn run_seen(
+    t: &mut Tree,
+    does: Does,
+    deaths: &[prop::sample::Index],
+    mut part: impl FnMut(&Tree),
+) -> (Vec<Act>, Ended) {
     let mut f = fresh();
+    let mut deaths = deaths.iter();
     t.seal(TOP).unwrap();
-    t.mark(TOP).unwrap();
-    if kind == Kind::End {
+    let (mut acts, mut ended) = (Vec::new(), Ended::default());
+    let mut done = std::collections::BTreeSet::new();
+    if does == Does::End {
+        let mut kept = noted(t, TOP, |t| {
+            let alive = alive(t, &std::collections::BTreeSet::from([TOP]));
+            if let Some(d) = deaths.next()
+                && !alive.is_empty()
+            {
+                let c = alive[d.index(alive.len())];
+                assert_eq!(t.end(c, 0, &mut fresh()), Ok(Ended::default()), "{c} dies");
+            }
+        });
         assert_eq!(
             t.end(TOP, 0, &mut f),
             Ok(Ended::default()),
             "the cell that ended"
         );
+        ended = t.promote_below(TOP, 0, &mut f, &mut kept).unwrap();
+        assert_eq!(ended.gone, [], "the walk ends them");
+        t.check().unwrap();
+        part(t);
     }
+    t.mark(TOP).unwrap();
+    let kind = match does {
+        Does::Suspend => Kind::Suspend,
+        _ => Kind::Kill,
+    };
     let mut walk = Walk::new(t, TOP, kind).unwrap();
-    let (mut acts, mut last, mut deaths) = (Vec::new(), Ended::default(), deaths.iter());
-    let mut done = std::collections::BTreeSet::new();
     while let Some(act) = walk.next(t) {
         if let Some(d) = deaths.next() {
-            let alive: Vec<u32> = below(t, TOP)
-                .into_iter()
-                .filter(|&c| !t.get(c).unwrap().is_dead() && !done.contains(&c))
-                .collect();
+            let alive = alive(t, &done);
             if !alive.is_empty() {
                 let c = alive[d.index(alive.len())];
                 assert_eq!(t.end(c, 0, &mut f), Ok(Ended::default()), "{c} dies");
@@ -140,7 +217,11 @@ fn run(t: &mut Tree, kind: Kind, deaths: &[prop::sample::Index]) -> (Vec<Act>, E
             }
             Act::Remove(c) => {
                 assert!(t.get(c).unwrap().is_dead());
-                last = t.end(c, 0, &mut f).unwrap();
+                assert_eq!(t.children(c).count(), 0, "{c} has none left");
+                assert_eq!(t.end(c, 0, &mut f), Ok(Ended::default()));
+                if c != TOP {
+                    ended.gone.push(c);
+                }
             }
             Act::Suspend(c) | Act::Settle(c) => {
                 assert!(done.insert(c), "{c} acted on twice");
@@ -148,27 +229,103 @@ fn run(t: &mut Tree, kind: Kind, deaths: &[prop::sample::Index]) -> (Vec<Act>, E
         }
         acts.push(act);
         t.check().unwrap();
+        part(t);
     }
-    (acts, last)
+    ended.gone.sort_unstable_by(|a, b| b.cmp(a));
+    (acts, ended)
+}
+
+fn run(t: &mut Tree, does: Does, deaths: &[prop::sample::Index]) -> (Vec<Act>, Ended) {
+    run_seen(t, does, deaths, |_| {})
+}
+
+/// `ended` in one order, and without what a cell that ended owes one that
+/// was not kept: nobody takes that.
+fn told(mut ended: Ended) -> Ended {
+    ended.owed.retain(|o| ended.promoted.contains(&o.1));
+    ended.owed.sort_unstable();
+    ended.unfit.sort_unstable();
+    ended
+}
+
+/// The walk over promoted top `p`: applies its record to each cell below.
+fn apply(t: &mut Tree, p: u32) {
+    let cells = below(t, p);
+    if cells.len() > 1 {
+        let mut walk = Walk::new(t, p, Kind::Suspend).unwrap();
+        while let Some(Act::Suspend(c) | Act::Settle(c)) = walk.next(t) {
+            if c != p {
+                t.apply_lag(c).unwrap();
+            }
+        }
+        t.end_lag(p).unwrap();
+    }
+}
+
+/// Gives every cell promoted the number it has in `today`: a walk numbers
+/// them in its own order.
+fn number_as(t: &mut Tree, today: &Tree, promoted: &[u32]) {
+    for &p in promoted {
+        for c in below(today, p) {
+            t.renumber_as(c, today.pid(c).unwrap());
+        }
+    }
+}
+
+/// What the host or a cell above may still give, none of it more than
+/// `most`.
+fn offers_at_most(t: &Tree, today: &Tree) {
+    for id in [1, 3] {
+        let of = |t: &Tree| t.free_budget(id, Limits::ZERO).unwrap();
+        let (now, most) = (of(t), of(today));
+        assert!(now.memory <= most.memory, "{id}: {now:?} over {most:?}");
+        assert!(now.sockets <= most.sockets, "{id}: {now:?} over {most:?}");
+        assert!(now.cells <= most.cells, "{id}: {now:?} over {most:?}");
+        assert!(now.cpu_ns <= most.cpu_ns, "{id}: {now:?} over {most:?}");
+        if let (Some(now), Some(most)) = (t.own_net(id), today.own_net(id)) {
+            assert!(now.bps <= most.bps, "{id}: {now:?} over {most:?}");
+            assert!(now.conns <= most.conns, "{id}: {now:?} over {most:?}");
+        }
+    }
 }
 
 proptest! {
-    /// Design D2 of `tree-in-parts`, decided by the coordinator: an end
-    /// walk with nothing else between its parts leaves the tree one end
-    /// leaves today, and reports the same cells gone, promoted and
-    /// unfit; the promoted cells are the tops of the walks that go on
-    /// over them.
+    /// Design D2 of `tree-in-parts`, decided by the coordinator: an end by
+    /// parts with nothing else between them says what one end says, and
+    /// leaves the tree it leaves: budgets, weights, caps and whom they were
+    /// taken from, network budgets, deadlines, policies. After every part,
+    /// no cell above is offered more than one end would leave it. The
+    /// promoted cells are the tops of the walks that go on over them.
     #[test]
-    fn an_end_walk_ends_as_one_end(s in shape(), cap in prop::option::of(1u32..=8000)) {
-        let (mut t, _) = tree(&s, cap);
+    fn an_end_by_parts_ends_as_one_end(
+        s in shape(),
+        cap in prop::option::of(1u32..=8000),
+        host in any::<bool>(),
+        root in any::<bool>(),
+        extras in extras(),
+    ) {
+        let (mut t, cells) = tree_under(&s, cap, if host { u32::MAX } else { 8000 });
+        give(&mut t, &cells, &extras);
+        if root {
+            // Promoted itself at its own request, where nothing caps it.
+            let _ = t.reparent(TOP, HOST, Actor::Cell(1), &none, 0, &mut || 900);
+        }
         let mut today = t.clone();
         let want = today.end(TOP, 0, &mut fresh()).unwrap();
-        let (_, got) = run(&mut t, Kind::End, &[]);
-        prop_assert_eq!(&got, &want);
+        let (_, got) = run_seen(&mut t, Does::End, &[], |t| offers_at_most(t, &today));
+        for (_, to, _) in &got.owed {
+            prop_assert!(got.promoted.contains(to), "{} was not kept", to);
+        }
+        prop_assert_eq!(told(got.clone()), told(want));
+        let asked = |t: &Tree| t.asked_most().map(|a| (a.most, a.all));
+        prop_assert_eq!(asked(&t), asked(&today));
         for &p in &got.promoted {
             prop_assert!(t.get(p).unwrap().is_sealed(), "{} sealed", p);
+            prop_assert!(t.get(p).unwrap().is_closing(), "{} marked", p);
+            apply(&mut t, p);
             t.clear(p).unwrap();
         }
+        number_as(&mut t, &today, &got.promoted);
         prop_assert_eq!(t, today);
     }
 
@@ -179,12 +336,12 @@ proptest! {
     #[test]
     fn a_walk_comes_to_each_cell_once_children_first(
         s in shape(),
-        kind in prop_oneof![Just(Kind::Kill), Just(Kind::Suspend), Just(Kind::End)],
+        does in prop_oneof![Just(Does::Kill), Just(Does::Suspend), Just(Does::End)],
         deaths in proptest::collection::vec(any::<prop::sample::Index>(), 0..20),
     ) {
         let (mut t, cells) = tree(&s, None);
         let before = t.clone();
-        let (acts, last) = run(&mut t, kind, &deaths);
+        let (acts, last) = run(&mut t, does, &deaths);
         // Where each cell was acted on last.
         let mut at = std::collections::BTreeMap::new();
         for (i, act) in acts.iter().enumerate() {
@@ -197,9 +354,9 @@ proptest! {
             .flat_map(|&p| below(&t, p))
             .collect();
         for &c in &cells {
-            if kind == Kind::End && promoted.contains(&c) {
+            if promoted.contains(&c) {
                 prop_assert!(!at.contains_key(&c), "{} walked into", c);
-            } else if kind != Kind::End {
+            } else {
                 prop_assert!(at.contains_key(&c), "{} not acted on", c);
             }
             if let Some(&i) = at.get(&c) {
@@ -210,10 +367,10 @@ proptest! {
                 }
             }
         }
-        match kind {
-            Kind::Kill => prop_assert!(cells.iter().all(|&c| t.get(c).is_none())),
-            Kind::Suspend => prop_assert!(cells.iter().all(|&c| t.get(c).is_some())),
-            Kind::End => {
+        match does {
+            Does::Kill => prop_assert!(cells.iter().all(|&c| t.get(c).is_none())),
+            Does::Suspend => prop_assert!(cells.iter().all(|&c| t.get(c).is_some())),
+            Does::End => {
                 prop_assert!(t.get(TOP).is_none());
                 for &p in &last.promoted {
                     prop_assert!(t.get(p).unwrap().is_sealed());
@@ -228,6 +385,102 @@ proptest! {
         }
         t.check().unwrap();
     }
+}
+
+/// Under a capped ancestor with all but four of its places taken, an end
+/// by parts keeps the cells one end keeps, the place of the cell that ended
+/// among them, though its node is still there.
+#[test]
+fn an_end_by_parts_fills_the_same_places() {
+    let spec = |memory, cells, on_parent_end| Spec {
+        limits: Limits {
+            memory,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        },
+        on_parent_end,
+        cpu_max: 8000,
+        ..Spec::default()
+    };
+    let (c, p) = (OnParentEnd::Cascade, OnParentEnd::Promote);
+    let mut t = Tree::new();
+    t.add_root(1, spec(1 << 40, 4096, c), 0).unwrap();
+    t.add_child(TOP, 1, spec(1 << 30, 64, c), Actor::Host, &none)
+        .unwrap();
+    // Two levels, so that the walk's order is not that of the places.
+    for (id, parent, cells, policy) in [
+        (10, TOP, 8, c),
+        (11, 10, 0, p),
+        (12, 10, 0, p),
+        (13, 10, 0, p),
+        (14, TOP, 0, p),
+        (15, TOP, 0, p),
+        (16, TOP, 0, p),
+    ] {
+        t.add_child(
+            id,
+            parent,
+            spec((1 + 8 * u64::from(cells)) << 20, cells, policy),
+            Actor::Host,
+            &none,
+        )
+        .unwrap();
+    }
+    for id in 0..u32::from(CHILDREN_MAX) - 5 {
+        t.add_child(100 + id, 1, spec(1, 0, c), Actor::Host, &none)
+            .unwrap();
+    }
+    let mut today = t.clone();
+    let want = today.end(TOP, 0, &mut fresh()).unwrap();
+    assert_eq!((want.promoted.len(), want.unfit.len()), (5, 1));
+    let (_, got) = run(&mut t, Does::End, &[]);
+    assert_eq!(told(got.clone()), told(want));
+    for p in got.promoted {
+        t.clear(p).unwrap();
+    }
+    assert_eq!(t, today);
+}
+
+/// A root that ends gives its whole weight to the cells it promotes, by
+/// theirs, however their parts were rounded up.
+#[test]
+fn an_end_by_parts_gives_whole_weights() {
+    let mut t = Tree::new();
+    let spec = |memory, cells, weight| Spec {
+        limits: Limits {
+            memory,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        },
+        on_parent_end: OnParentEnd::Promote,
+        weight,
+        ..Spec::default()
+    };
+    t.add_root(TOP, spec(1 << 30, 8, 100), 0).unwrap();
+    for (id, weight) in [(10, 100), (11, 100), (12, 200)] {
+        t.add_child(id, TOP, spec(1 << 20, 0, weight), Actor::Host, &none)
+            .unwrap();
+    }
+    run(&mut t, Does::End, &[]);
+    let weights = [10, 11, 12].map(|c| t.get(c).unwrap().weight());
+    assert_eq!(weights, [25, 25, 50]);
+}
+
+/// What the notes of an end rely on does not change under its seal.
+#[test]
+fn a_seal_keeps_what_an_end_noted() {
+    let (mut t, cells) = tree(&[], None);
+    assert_eq!(cells, [TOP]);
+    let budget = Some(NetBudget { bps: 1, conns: 1 });
+    let promote = |t: &mut Tree| t.set_on_parent_end(TOP, OnParentEnd::Promote, Actor::Host);
+    t.seal(TOP).unwrap();
+    assert_eq!(promote(&mut t), Err(Error::Closing));
+    assert_eq!(t.set_net(TOP, budget), Err(Error::Closing));
+    t.clear(TOP).unwrap();
+    assert_eq!(promote(&mut t), Ok(()));
+    assert_eq!(t.set_net(TOP, budget), Ok(()));
 }
 
 /// Dead nodes in a promoted subtree (design D2 of `tree-in-parts`): one at
@@ -280,11 +533,13 @@ fn dead_nodes_go_with_a_promoted_subtree() {
         assert_eq!(t.end(id, 0, &mut f), Ok(Ended::default()));
     }
     let free: Vec<_> = [20, 30, 40].map(|p| t.free_budget(p, Limits::ZERO)).into();
+    let mut noted_kept = noted(&mut t, TOP, |_| {});
+    let ended = t.promote_below(TOP, 0, &mut f, &mut noted_kept).unwrap();
     // Nothing to end outside the promoted subtrees: the walk removes its
     // top at once.
-    let mut walk = Walk::new(&t, TOP, Kind::End).unwrap();
+    let mut walk = Walk::new(&t, TOP, Kind::Kill).unwrap();
     assert_eq!(walk.next(&t), Some(Act::Remove(TOP)));
-    let ended = t.end(TOP, 0, &mut f).unwrap();
+    assert_eq!(t.end(TOP, 0, &mut f), Ok(Ended::default()));
     assert_eq!(walk.next(&t), None);
     let mut kept = ended.promoted.clone();
     kept.sort_unstable();
@@ -299,22 +554,30 @@ fn dead_nodes_go_with_a_promoted_subtree() {
         assert!(t.get(d).unwrap().is_dead(), "{d} went with it, dead");
     }
     t.check().unwrap();
-    // The walks that go on over them end what is below each dead node,
-    // then remove it, which applies its children's policies.
+    // The walks that go on over them apply their records, then end what is
+    // below each dead node, whose children's policies apply, and remove it.
     let mut walk_from = |t: &mut Tree, top: u32| {
-        let mut walk = Walk::new(t, top, Kind::End).unwrap();
+        let mut kept = noted(t, top, |_| {});
+        let ended = t.promote_below(top, 0, &mut f, &mut kept);
+        assert_eq!(ended, Ok(Ended::default()), "{top} has none to promote");
+        let mut walk = Walk::new(t, top, Kind::Kill).unwrap();
         let mut gone = Vec::new();
         while let Some(act) = walk.next(t) {
-            match act {
-                Act::End(c) => assert_eq!(t.end(c, 0, &mut f), Ok(Ended::default())),
-                Act::Remove(c) => gone = t.end(c, 0, &mut f).unwrap().gone,
-                a => panic!("{a:?} in an end walk"),
+            let (Act::End(c) | Act::Remove(c)) = act else {
+                panic!("{act:?} in a kill walk");
+            };
+            assert_eq!(t.end(c, 0, &mut f), Ok(Ended::default()));
+            if act == Act::Remove(c) && c != top {
+                gone.push(c);
             }
             t.check().unwrap();
         }
         gone.sort_unstable();
         gone
     };
+    for p in [20, 30, 40] {
+        apply(&mut t, p);
+    }
     assert_eq!(walk_from(&mut t, 20), [21], "at the top");
     assert_eq!(walk_from(&mut t, 31), [32], "in the middle");
     assert_eq!(walk_from(&mut t, 41), [42, 43], "two in a line");
@@ -324,46 +587,6 @@ fn dead_nodes_go_with_a_promoted_subtree() {
     }
     assert_eq!(t.closing_top(30), None);
     t.check().unwrap();
-}
-
-/// The end walk of [`run`], its top removed by [`Tree::end_lagging`]
-/// (design D2 of `tree-in-parts`), each promoted child counted after the
-/// mark and before `deaths` as its parent's walk counts it. Returns the
-/// removal's result.
-fn run_lagging(t: &mut Tree, deaths: &[prop::sample::Index]) -> Ended {
-    let mut f = fresh();
-    t.seal(TOP).unwrap();
-    t.mark(TOP).unwrap();
-    let counts: Vec<(u32, u32)> = t
-        .iter()
-        .filter(|n| n.on_parent_end() == OnParentEnd::Promote)
-        .map(|n| (n.id(), below(t, n.id()).len() as u32))
-        .collect();
-    assert_eq!(t.end(TOP, 0, &mut f), Ok(Ended::default()));
-    let mut walk = Walk::new(t, TOP, Kind::End).unwrap();
-    let mut deaths = deaths.iter();
-    let mut last = None;
-    while let Some(act) = walk.next(t) {
-        if let Some(d) = deaths.next() {
-            let alive: Vec<u32> = below(t, TOP)
-                .into_iter()
-                .filter(|&c| !t.get(c).unwrap().is_dead())
-                .collect();
-            if let Some(&c) = alive.get(d.index(alive.len().max(1))) {
-                assert_eq!(t.end(c, 0, &mut f), Ok(Ended::default()), "{c} dies");
-                if act == Act::End(c) {
-                    continue;
-                }
-            }
-        }
-        match act {
-            Act::End(c) => assert_eq!(t.end(c, 0, &mut f), Ok(Ended::default())),
-            Act::Remove(c) => last = Some(t.end_lagging(c, 0, &mut f, &counts).unwrap()),
-            a => panic!("{a:?} in an end walk"),
-        }
-        t.check().unwrap();
-    }
-    last.expect("the top removed")
 }
 
 /// What `t`'s readers say of every cell is what `today`'s say, but for
@@ -410,7 +633,7 @@ fn reads_as(t: &Tree, today: &Tree, promoted: &[u32]) {
 
 proptest! {
     /// Design D2 of `tree-in-parts`, decided by the coordinator: the
-    /// removal of an end walk's top leaves each promoted subtree's depths,
+    /// promotions of an end by parts leave each promoted subtree's depths,
     /// domain, numbers and caps to the walk over it, and at every part of
     /// that walk the readers say what one end says at once; once it has
     /// passed, the tree is that end's, its numbers given in the walk's
@@ -424,8 +647,8 @@ proptest! {
         let (mut t, _) = tree_under(&s, cap, if host { u32::MAX } else { 8000 });
         let mut today = t.clone();
         let want = today.end(TOP, 0, &mut fresh()).unwrap();
-        let got = run_lagging(&mut t, &[]);
-        prop_assert_eq!(&got, &want);
+        let (_, got) = run(&mut t, Does::End, &[]);
+        prop_assert_eq!(told(got.clone()), told(want));
         reads_as(&t, &today, &got.promoted);
         for &p in &got.promoted {
             let mut walk = Walk::new(&t, p, Kind::Suspend).unwrap();
@@ -448,15 +671,12 @@ proptest! {
             ours.sort_unstable();
             theirs.sort_unstable();
             prop_assert_eq!(ours, theirs, "{}'s numbers", p);
-            for c in below(&today, p) {
-                t.renumber_as(c, today.pid(c).unwrap());
-            }
         }
+        number_as(&mut t, &today, &got.promoted);
         prop_assert_eq!(t, today);
     }
 
-    /// Cells that die between their parent's walk's count and its top's
-    /// removal, and while the walks over the promoted subtrees go on, keep
+    /// Cells that die while the end that promotes them counts, and while the walks over the promoted subtrees go on, keep
     /// their nodes: every node is numbered once, within the numbers
     /// reserved, no two cells of a domain share one, and the tree holds.
     #[test]
@@ -466,7 +686,7 @@ proptest! {
         later in proptest::collection::vec(any::<prop::sample::Index>(), 0..20),
     ) {
         let (mut t, _) = tree_under(&s, None, u32::MAX);
-        let got = run_lagging(&mut t, &deaths);
+        let (_, got) = run(&mut t, Does::End, &deaths);
         let mut later = later.iter();
         for &p in &got.promoted {
             let (first, sub) = (t.pid(p).unwrap(), below(&t, p));
@@ -541,11 +761,14 @@ fn a_lagging_top_waits_for_its_walk() {
     t.seal(TOP).unwrap();
     t.mark(TOP).unwrap();
     assert_eq!(t.end(TOP, 0, &mut f), Ok(Ended::default()));
+    let mut kept = noted(&mut t, TOP, |_| {});
+    let before = t.clone();
     assert_eq!(
-        t.end_lagging(TOP, 0, &mut f, &[(20, 5)]),
+        t.promote_below(TOP, 0, &mut f, &mut kept),
         Err(Error::Closing),
         "22's walk is open"
     );
+    assert_eq!(t, before);
     // 22's walk promotes 23 out, to the host: 20's count, taken after,
     // leaves it out.
     assert_eq!(t.end(22, 0, &mut f), Ok(Ended::default()));
@@ -553,11 +776,12 @@ fn a_lagging_top_waits_for_its_walk() {
     assert_eq!(ended.promoted, [23]);
     t.clear(23).unwrap();
     assert_eq!(
-        t.end_lagging(TOP, 0, &mut f, &[]),
+        t.promote_below(TOP, 0, &mut f, &mut Kept::new()),
         Err(Error::Invalid),
         "20 not counted"
     );
-    let ended = t.end_lagging(TOP, 0, &mut f, &[(20, 2)]).unwrap();
+    let mut kept = noted(&mut t, TOP, |_| {});
+    let ended = t.promote_below(TOP, 0, &mut f, &mut kept).unwrap();
     assert_eq!(ended.promoted, [20]);
     let domain = t.domain(20).unwrap();
     assert_ne!(domain, old_domain);
@@ -650,9 +874,18 @@ fn a_lagging_promotion_without_memory_changes_nothing() {
     t.mark(TOP).unwrap();
     FAIL_IN.with(|f| f.set(None));
     t.end(TOP, 0, &mut fresh()).unwrap();
-    let counts = [(20, 3), (30, 1)];
+    // The notes are made again after a failure, or used again.
+    let (mut kept, failed) = at_each_allocation(&mut t, |t| {
+        let mut kept = Kept::new();
+        let mut walk = Walk::new(t, TOP, Kind::Suspend).unwrap();
+        while let Some(Act::Suspend(c) | Act::Settle(c)) = walk.next(t) {
+            kept.pass(t, TOP, c)?;
+        }
+        Ok(kept)
+    });
+    assert!(failed > 0, "the notes");
     let (ended, failed) =
-        at_each_allocation(&mut t, |t| t.end_lagging(TOP, 0, &mut fresh(), &counts));
+        at_each_allocation(&mut t, |t| t.promote_below(TOP, 0, &mut fresh(), &mut kept));
     assert_eq!((ended.promoted.len(), failed > 0), (2, true));
     assert_eq!(t.apply_lag(21), Err(Error::Invalid), "22 still waits");
     let mut cap = |id| {

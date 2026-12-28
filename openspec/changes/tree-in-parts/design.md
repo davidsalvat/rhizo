@@ -103,7 +103,8 @@ if any, outermost first.
 - `reparent` with either end inside, or of a cell with a walk's top
   below it: its cells would change domain under the walk.
 - a resume inside (`rekey`): the walk counted the cells that are live.
-- `set_limits`, `set_egress` and a CPU set on a node inside.
+- `set_limits`, `set_egress`, `set_net`, `set_on_parent_end` and a CPU
+  set on a node inside: an end's count relies on them (D2).
 
 **Ends inside: dead nodes.** A cell of a closing subtree may end for
 another reason: it exits, it faults, or the host kills that one cell.
@@ -144,8 +145,9 @@ under the seal, in parts, and looks for a `promote` cell below its top:
 
 - **none**: the top's node dies under its seal, and the walk goes on as
   a kill's (3.1): marked, each cell ended and each node removed.
-- **one**: the seal is lifted and the end applied whole, as before this
-  change, until task 3.2b, whose walk is the one described below.
+- **one or more**: they are promoted first, in one step, and the rest
+  goes as a kill's (below, task 3.2b). Until the kernel does so, the seal
+  is lifted and the end applied whole, as before this change.
 
 **While it counts, the cells below still run**, though their parent has
 ended and was reported so; without the walk they stop in the same turn.
@@ -174,48 +176,105 @@ walk keeps only `cursor`, the next node to act on, and `top`.
   - else, `c`'s parent.
 - **Act** on `c`, by the kind of walk and by `c`:
 
-| `c` | kill | suspend | end |
-|---|---|---|---|
-| live cell | end it, remove its node | suspend it, keep its node | end it, keep its node dead |
-| dead node | remove it | apply its children's policies (below), then remove it | the top: remove it (below); any other: pass |
+| `c` | kill | suspend |
+|---|---|---|
+| live cell | end it, remove its node | suspend it, keep its node |
+| dead node | remove it | apply its children's policies (below), then remove it |
 
-An end walk does not go into a `promote` child, live or dead: its
-subtree is promoted whole.
+An end takes two: a suspend's cursor that acts on nothing and counts,
+then, once the promoted cells left, a kill's.
 
-**Promotion in an end walk (decided by the coordinator; task 3.2b).** Promotion
-is not split by child. A promoted cell's weight is its part of every
-sibling's along its path (`Tree::part`), and caps, room and `unfit` are
-decided for all the children promoted together: a walk that removed
-cascade siblings first would give other shares. So an end walk ends its
-cascade cells and keeps their nodes dead, with their charges and what
-they set aside (`End::aside`), and its last act removes its top: one
-`Tree::end` over the same nodes, which gives today's tree and today's
-`Ended` by construction. That step:
+**Promotion first (decided by the coordinator; corrected in task 3.2b).**
+Promotion is not split by child. A promoted cell's weight is its part of
+every sibling's along its path (`Tree::part`), and caps, room and `unfit`
+are decided for all the children promoted together: a walk that removed
+cascade siblings first would give other shares. An earlier version
+therefore ended the cascade cells first, kept their nodes dead, and
+removed them all with the top in one last `Tree::end`. That act cannot
+hold a part's 5 ms: on the host, with 65,024 dead cascading nodes, it took
+21 to 24 ms beside one promoted child, and 30 to 37 ms with 6,400 more
+that were refused. The shares need the siblings' nodes, not their end, so
+the order is now the other one: `Tree::promote_below` promotes out of the
+subtree while it is whole, and then the rest goes as a kill's. Promoted
+cells gain by it too: they no longer stand still while the cascade ends.
 
-- **does at once only what needs every node or can refuse**: who goes,
-  who is promoted, weights, caps and what is unfit, each promoted top
-  unlinked and linked, its domain opened, its charges taken, and the
-  numbers of its subtree reserved (a first pid and a count, so that no
-  `join` can fail later). Nothing that can refuse or widen comes later.
+*What the count notes* (`Kept`), as it passes each node in post-order:
+for each `promote` cell with none like it above it in the subtree, how
+many nodes its subtree has and what they took of a network budget above;
+for each cell that ends above such cells, how many there are, its cap and
+its children's weight. This needs the sealed subtree alone, so D1 also
+refuses a new `on_parent_end` and a new network budget there.
+
+*What the step does*, one act with nothing between its parts:
+
+- **It decides for all before it unlinks any**: caps, weights, room and
+  who is unfit. What lies outside the seal is read there, as it may have
+  changed since the count: the weight left to the root and whom it owes
+  it to, the parts down to the top, the capped ancestor and its room. A
+  dead child of that ancestor holds no place: the top's own, among them,
+  goes to a promoted cell, as with one `Tree::end`, so the ancestor can
+  have one child more than `CHILDREN_MAX` until the kill removes the top.
+- **It moves the budget with the cell.** What a promoted cell reserved
+  leaves the top, and every cell from it down to the promoted one, in the
+  same step as it leaves the cells above. So nobody is offered more, at
+  any part, than one `Tree::end` would leave them, and the top's removal
+  gives back only what is left.
+- **It leaves the unfit where they are**, with their reasons in a list in
+  the walk's order. The kill ends them, each with its audit line, in its
+  parts.
+- **It names who hands down a cap's debt** (`Ended::owed`) for the cells
+  it promoted alone, each with the number that share it, the unfit
+  included, as today. `hand_down` skipped the unfit because they were
+  gone; now they are still there, so they are not listed.
+- **It changes nothing without memory.** The end is not refused: the
+  cells that were to be promoted then end with the rest, with "no memory
+  to keep it" as their reason. The same if the count has no memory for
+  its notes. Waiting for memory instead would leave the cells below
+  running for as long as others hold it.
+- **It seals and marks each promoted top** itself, so none of its cells
+  runs between the step and its walk.
+
+*Its bound* grows with the cells noted and their siblings, not with their
+subtrees. On the host (`rhizo-cap`, release, a loaded machine, five
+rounds), beside 64 groups of 1,015 cells:
+
+| Noted | Promoted | The step |
+|---|---|---|
+| 6,400 | none: no weight left | 0.16 to 0.20 ms |
+| 64,960 | none: no weight left | 1.3 to 1.7 ms |
+| 2,000, under a capped ancestor | 1,024 (`CHILDREN_MAX`) | 0.43 to 0.48 ms |
+| the same, a network budget above | 1,024 | 1.5 to 1.6 ms |
+| 10,000, to the host | 10,000 (`WEIGHT_MAX`) | 5.2 to 6.1 ms |
+| the same, a network budget above | 10,000 | 9.9 to 10.2 ms |
+
+The last two pass a part's 5 ms: they need a root with the largest weight
+whose end leaves 10,000 cells a weight of 1 each. The count took 7 to
+10 ms in all, in parts.
+
+What the step does for each promoted cell:
+
+- **at once, what needs every node or can refuse**: its weight and cap,
+  its place under its new parent, its domain opened, its charges taken,
+  and the numbers of its subtree reserved (a first pid and a count, so
+  that no `join` can fail later). Nothing that can refuse or widen comes
+  later.
 - **leaves to the promoted subtree's own walk** what is fixed by then
   and per cell: the depth shift, the domain and the number of each cell,
   and the narrowing of each one's policy. A pending record on the
   promoted top holds them, so the step grows with the tops, not with
   their subtrees. `subtree` of the promoted child (18 ms of the 51) is
   not taken there either: the second walk goes over it. How many numbers
-  to reserve is what the parent's walk counted (D3): it hands the count
-  of each `promote` child's subtree to the step (`Tree::end_lagging`),
-  which refuses one without a count. Once the walk has marked, only it
-  removes nodes below its top, so its counts hold.
-- **seals and marks each promoted top**: the top of the walk that goes
-  on over its subtree, one cell per step, counted in the part like any
-  other cell. That walk applies the pending record to each cell, syncs
-  and unshares it, and ends a cell that cannot take its copies, with
-  those under it, as `unshare` failing does today; the same for a cell
-  found unfit there. Each dead node that moved with the subtree (a cell
-  that died there under the seal) keeps its charges until that walk
-  comes to it and ends what is below it. Then it puts the cells back
-  (D4) and clears the mark.
+  to reserve is what the count noted: under the seal only its walk removes
+  nodes, so it holds.
+- **makes it the top of a walk of its own**, which goes on over its
+  subtree, one cell per step, counted in the part like any other cell.
+  That walk applies the pending record to each cell, syncs and unshares
+  it, and ends a cell that cannot take its copies, with those under it,
+  as `unshare` failing does today; the same for a cell found unfit
+  there. Each dead node that moved with the subtree (a cell that died
+  there under the seal) keeps its charges until that walk comes to it
+  and ends what is below it. Then it puts the cells back (D4) and clears
+  the mark.
 
 **What lags, and its one reader.** Until its walk passes, the depth,
 domain, number and cap (all a promotion narrows of a policy) of a cell
@@ -234,9 +293,10 @@ test checks, at every part and for every cell, that the function's
 answer is what one `Tree::end` gives at once, and at the end the fields
 themselves, but for the numbers in a new domain (next).
 
-**The step, measured (task 1.4).** On the host (`rhizo-cap`, release, a
-2.1 GHz Xeon with other builds running, five rounds), one promoted child
-with 65,024 cells below it, no cap narrowed: one `Tree::end` takes 14.0
+**The bookkeeping left to the walk, measured (task 1.4, with the step of
+then).** On the host (`rhizo-cap`, release, a 2.1 GHz Xeon with other
+builds running, five rounds), one promoted child with 65,024 cells below
+it, no cap narrowed: one `Tree::end` takes 14.0
 to 16.6 ms, the step 0.34 to 0.50 ms. Its walk applies the record in 24
 to 25 ms in all, the longest 512 cells in 0.27 to 0.39 ms.
 The step asks whether another walk is open below its top with one pass
@@ -266,17 +326,14 @@ removed once the record is dropped: a child that one of them promoted
 before that, under a capped ancestor inside the subtree, would have the
 record applied to it twice.
 
-**How long promoted cells stand still.** They are stopped from their
-parent's walk's mark until their own walk passes them: the ends of the
-cascade below their parent first, then their turn. At 65,000 cells that
-is about 127 parts, about 0.33 s on CI (D5); they do not run meanwhile,
-so nothing is refused to them. An in-kernel test checks that a promoted
-child runs again after its parent's end and has lost no wake that came
-meanwhile.
+**How long promoted cells stand still.** They run while the end counts,
+and are stopped from the step until their own walk passes them. An
+in-kernel test checks that a promoted child runs again after its parent's
+end and has lost no wake that came meanwhile.
 
 **What stays charged meanwhile.** The frames of the cells the walk ends
-are free at once. Their budgets go back to the parent only when the top
-is removed: for up to that third of a second, a sibling of the top, or
+are free at once. Their budgets go back up one cell at a time, and to the
+parent only when the top is removed: until then a sibling of the top, or
 its parent, may be refused a budget, with the same `EAGAIN` or `EDQUOT`
 as for a full budget today.
 
@@ -290,8 +347,9 @@ children's policies apply then:
 
 - A `promote` child is promoted, still suspended. Its snapshot stays in
   the reply; it is now a root.
-- A `cascade` child's subtree is ended by an end walk opened on `d` (D5:
-  a walk inside a suspend). The suspend walk waits for it. The
+- A `cascade` child's subtree is ended by a kill walk opened on `d`,
+  once its `promote` cells left (D5: a walk inside a suspend). The
+  suspend walk waits for it. The
   snapshots of those cells are dropped from the reply, which lists them
   as ended.
 

@@ -43,7 +43,7 @@ pub use grants::{
     AccelBudget, AccelTerms, AccelUse, Ask, CHECK_WORK_MAX, Gone, Grant, Grants, Object, Rights,
 };
 pub use tree::{
-    Actor, Asked, Change, Ended, HOST, Label, Limits, Mode, NetBudget, Node, OnDeadline,
+    Actor, Asked, Change, Ended, HOST, Kept, Label, Limits, Mode, NetBudget, Node, OnDeadline,
     OnParentEnd, Spec, Standing, Tree, Waits,
 };
 
