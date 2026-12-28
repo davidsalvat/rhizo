@@ -1,0 +1,35 @@
+name: pairs-steal
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/steal]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: cp probe/steal.patch "$RUNNER_TEMP/" && git checkout --quiet 081cc9b && git apply "$RUNNER_TEMP/steal.patch"
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - run: |
+          grep -m1 "model name" /proc/cpuinfo
+          sudo chmod 666 /dev/kvm
+          export RHIZO_JOBS=1
+          for load in 0 8; do
+            for i in $(seq $load); do sh -c 'while :; do :; done' & done
+            for v in qemu-microvm qemu-q35 firecracker cloud-hypervisor; do
+              echo "STEAL == $v beside $load"
+              timeout 300 cargo xtask --arch x86_64 test --only boot --accel auto --vmm $v > out.txt 2>&1 || tail -5 out.txt
+              grep -a STEAL out.txt
+            done
+          done

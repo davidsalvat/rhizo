@@ -1,0 +1,50 @@
+diff --git a/kernel/src/arch/x86_64/timer.rs b/kernel/src/arch/x86_64/timer.rs
+index f6a7a6c..10a5852 100644
+--- a/kernel/src/arch/x86_64/timer.rs
++++ b/kernel/src/arch/x86_64/timer.rs
+@@ -239,3 +239,33 @@ fn pit_count() -> u64 {
+         high << 8 | low
+     }
+ }
++
++#[repr(align(64))]
++struct Steal(core::cell::UnsafeCell<[u64; 8]>);
++// SAFETY: a probe, run once on the boot CPU.
++unsafe impl Sync for Steal {}
++static STEAL: Steal = Steal(core::cell::UnsafeCell::new([0; 8]));
++/// Probe: whether steal time is offered, and what a read costs.
++pub fn steal_probe(out: &mut dyn core::fmt::Write) {
++    let sig = core::arch::x86_64::__cpuid(0x4000_0000);
++    let f = core::arch::x86_64::__cpuid(0x4000_0001);
++    let _ = writeln!(out, "STEAL sig {:x} features {:x} offered {}", sig.ebx, f.eax, f.eax >> 5 & 1);
++    if sig.ebx != 0x4b4d_564b || f.eax >> 5 & 1 == 0 { return; }
++    let virt = STEAL.0.get() as u64;
++    let phys = virt - 0xffff_ffff_8000_0000;
++    // SAFETY: the feature is there, the block is aligned RAM kept for good.
++    unsafe { super::cpu::wrmsr(0x4b56_4d03, phys | 1) };
++    // SAFETY: as above; the host writes it between two instructions of ours.
++    let read = || unsafe { ((virt as *const u64).read_volatile(), (virt as *const u32).add(2).read_volatile()) };
++    let tsc = || { core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); unsafe { core::arch::x86_64::_rdtsc() } };
++    for round in 0..3 {
++        let (a, mut sum) = (tsc(), 0);
++        for _ in 0..100_000 { sum += read().0; }
++        let b = tsc();
++        core::hint::black_box(sum);
++        let before = read().0;
++        let t = tsc();
++        while tsc() - t < 1_000_000_000 {}
++        let _ = writeln!(out, "STEAL round {round}: 100000 reads {} cycles, stolen {} ns of 1000000000 cycles, version {}", b - a, read().0 - before, read().1);
++    }
++}
+diff --git a/kernel/src/main.rs b/kernel/src/main.rs
+index ada4a89..9ed70a2 100644
+--- a/kernel/src/main.rs
++++ b/kernel/src/main.rs
+@@ -77,6 +77,7 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
+     #[cfg(feature = "cells")]
+     memory::leave_free(options.leave_free);
+ 
++    arch::timer::steal_probe(&mut rhizo_hal::ConsoleWriter(&mut BootConsole));
+     let ready = {
+         use rhizo_hal::CycleCounter;
+         arch::timer::Counter.cycles()
