@@ -444,8 +444,8 @@ fn make(t: &mut Tree, (what, a, b, n): (u8, usize, usize, u64), next: &mut u32) 
         }
         1 | 2 => t.add_child(id, pick(a), spec, Actor::Host, &unused),
         3 => {
-            // Now and then more than are noted one by one.
-            let many = if n == 0 { 270 } else { n as u32 };
+            // Now and then as many as are noted one by one (32), or about.
+            let many = if n == 0 { 30 + b as u32 % 6 } else { n as u32 };
             let ids: Vec<u32> = (id..id + many).collect();
             t.add_copies(pick(a), &ids, &unused, &mut |_, _, _| {})
         }
