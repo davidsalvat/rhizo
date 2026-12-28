@@ -1,4 +1,4 @@
-KERNELS_RUN=52271573473 52280715721 52290304203
-MINUTES=11
+KERNELS_RUN=52271573473 52280715721 52305979614
+MINUTES=48
 ALWAYS_FREE=1
-PLAN=bare@fc=9abdeba-s-r1,9abdeba-s-r2,9abdeba-s-r3,260d3c5-s-r1,260d3c5-s-r2,260d3c5-s-r3,b86bd61-s-r1,b86bd61-s-r2,b86bd61-s-r3,b859459-s-r1,b859459-s-r2,b859459-s-r3,2280713-s-r1,2280713-s-r2,2280713-s-r3,fbbb813-s-r1,fbbb813-s-r2,fbbb813-s-r3,2b4a431-s-r1,2b4a431-s-r2,2b4a431-s-r3,b11336d-s-r1,b11336d-s-r2,b11336d-s-r3
+PLAN=bare=d98294e-s-r1,d98294e-s-r2,d98294e-s-r3,8b5dd9a-s-r1,8b5dd9a-s-r2,8b5dd9a-s-r3,fbbb813-s-r1,fbbb813-s-r2,fbbb813-s-r3,92219da-s-r1,92219da-s-r2,92219da-s-r3,d35ff60-s-r1,d35ff60-s-r2,d35ff60-s-r3,050e3b5-s-r1,050e3b5-s-r2,050e3b5-s-r3,f273a25-s-r1,f273a25-s-r2,f273a25-s-r3,d580803-s-r1,d580803-s-r2,d580803-s-r3,5daa997-s-r1,5daa997-s-r2,5daa997-s-r3,687594c-s-r1,687594c-s-r2,687594c-s-r3,28a8f69-s-r1,28a8f69-s-r2,28a8f69-s-r3,12d0bfa-s-r1,12d0bfa-s-r2,12d0bfa-s-r3,0b5dcf4-s-r1,0b5dcf4-s-r2,0b5dcf4-s-r3,4c1cfb6-s-r1,4c1cfb6-s-r2,4c1cfb6-s-r3,d4c90eb-s-r1,d4c90eb-s-r2,d4c90eb-s-r3,5c49299-s-r1,5c49299-s-r2,5c49299-s-r3,e792a94-s-r1,e792a94-s-r2,e792a94-s-r3,9f09d1d-s-r1,9f09d1d-s-r2,9f09d1d-s-r3,2b4a431-s-r1,2b4a431-s-r2,2b4a431-s-r3,a668f71-s-r1,a668f71-s-r2,a668f71-s-r3,348c2a2-s-r1,348c2a2-s-r2,348c2a2-s-r3,6df0756-s-r1,6df0756-s-r2,6df0756-s-r3

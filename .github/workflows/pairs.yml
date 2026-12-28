@@ -13,13 +13,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        c: [8b5dd9a, 92219da, d35ff60, 050e3b5, f273a25, d580803, 5daa997, 687594c, 28a8f69, 12d0bfa, 0b5dcf4, 4c1cfb6, d4c90eb, 5c49299, e792a94, 9f09d1d, a668f71, 348c2a2, 6df0756]
-        v: [s]
+        c: [b86bd61, b859459, c00719c]
+        v: [c, t]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/sus.py "$RUNNER_TEMP/" && git checkout --quiet ${{ matrix.c }}
+      - run: cp probe/fresh.py "$RUNNER_TEMP/" && git checkout --quiet ${{ matrix.c }}
       - uses: ./.github/actions/setup
         with:
           sources: "true"
@@ -32,7 +32,7 @@ jobs:
             mkdir -p "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1"
             cp "$(grep -E '^/.*' out.txt | tail -1)" "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1/cell"
           }
-          python3 -I "$RUNNER_TEMP/sus.py"
+          python3 -I "$RUNNER_TEMP/fresh.py" ${{ matrix.v }}
           git diff kernel/src/cell
           for s in $(seq 1 3); do
             sed "s|^fn main() {|&\n    println!(\"cargo:rustc-link-arg-bins=--shuffle-sections=.text.*=$s\");|" "$RUNNER_TEMP/build.rs" > kernel/build.rs
