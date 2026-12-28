@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3]
+        machine: [1]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,9 +37,10 @@ jobs:
       - name: The builds in turn
         run: |
           mkdir -p out /tmp/probe
-          cp probe/files.rs probe/kernel.py probe/variant.py /tmp/probe/
+          cp probe/files.rs probe/kernel.py probe/count.py probe/variant.py /tmp/probe/
           order=($BUILDS)
-          for round in 1 2 3; do
+          order=("${order[@]:0:2}")
+          for round in 1 2; do
             for b in "${order[@]}"; do
               name="${b%%:*}-$round"
               git reset -q --hard
@@ -47,6 +48,7 @@ jobs:
               cp /tmp/probe/files.rs xtask/src/versus/files.rs
               case "${b%%:*}" in b8|b32|seen) python3 /tmp/probe/variant.py "${b%%:*}";; esac
               python3 /tmp/probe/kernel.py
+              python3 /tmp/probe/count.py
               cargo xtask --arch x86_64 compare --vmm firecracker --mib 128 --runs 1 --output "out/$name.json" > "out/$name.log" 2>&1 || { echo "$name failed: $?"; tail -5 "out/$name.log"; }
               grep -aE 'PROBE|^FAILED|[Ss]kipped' "out/$name.log" | cut -c1-300 | sed "s/^/$name /" || true
             done
@@ -59,49 +61,3 @@ jobs:
           name: probe-waits-${{ matrix.machine }}
           path: out/
 
-  small:
-    name: Round trips, machine ${{ matrix.machine }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup
-        with:
-          qemu: qemu-system-x86
-      - name: The machine
-        run: grep -m1 "model name" /proc/cpuinfo; nproc; ls -l /dev/kvm
-      - name: The builds in turn
-        run: |
-          mkdir -p out /tmp/probe
-          cp probe/variant.py /tmp/probe/
-          order=($BUILDS)
-          order=("${order[0]}" "${order[1]}" "${order[4]}")
-          for round in 1 2 3; do
-            for b in "${order[@]}"; do
-              name="${b%%:*}-$round"
-              git reset -q --hard
-              git checkout -q "${b#*:}" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
-              case "${b%%:*}" in seen) python3 /tmp/probe/variant.py seen;; esac
-              for what in "" "--workload control"; do
-                out="out/$name${what:+-control}"
-                cargo xtask --arch x86_64 bench --vmm firecracker $what --output "$out.json" > "$out.log" 2>&1 || { echo "$name $what failed: $?"; tail -5 "$out.log"; }
-                python3 - "$out.json" "$name" <<'P' || true
-          import json,sys
-          for m in json.load(open(sys.argv[1]))["metrics"]:
-              if m["name"].startswith(("net.","cell.tcp","control.","accel.")): print("PROBE",sys.argv[2],m["name"],m["median"],m["p90"])
-          P
-              done
-            done
-            order=("${order[@]:1}" "${order[0]}")
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: probe-small-${{ matrix.machine }}
-          path: out/
