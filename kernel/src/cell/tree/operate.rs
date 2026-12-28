@@ -9,7 +9,7 @@ const SPARE: u64 = 1 << 20;
 /// `plan`, a part of a change of the tree, with memory set aside for each
 /// of its steps in turn, or refused: another CPU never takes it in between.
 /// What this CPU holds already stays held.
-fn by_steps<R>(plan: impl FnOnce(rhizo_cap::Room) -> R) -> R {
+pub(in crate::cell) fn by_steps<R>(plan: impl FnOnce(rhizo_cap::Room) -> R) -> R {
     memory::beside(|| {
         let mut spare = SPARE;
         let planned = plan(&mut |bytes| {

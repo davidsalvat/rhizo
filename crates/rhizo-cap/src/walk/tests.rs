@@ -186,7 +186,9 @@ fn run_seen(
             Ok(Ended::default()),
             "the cell that ended"
         );
-        ended = t.promote_below(TOP, 0, &mut f, &mut kept).unwrap();
+        ended = t
+            .promote_below(TOP, 0, &mut f, &mut kept, &mut |_| true)
+            .unwrap();
         assert_eq!(ended.gone, [], "the walk ends them");
         t.check().unwrap();
         part(t);
@@ -537,7 +539,9 @@ fn dead_nodes_go_with_a_promoted_subtree() {
     }
     let free: Vec<_> = [20, 30, 40].map(|p| t.free_budget(p, Limits::ZERO)).into();
     let mut noted_kept = noted(&mut t, TOP, |_| {});
-    let ended = t.promote_below(TOP, 0, &mut f, &mut noted_kept).unwrap();
+    let ended = t
+        .promote_below(TOP, 0, &mut f, &mut noted_kept, &mut |_| true)
+        .unwrap();
     // Nothing to end outside the promoted subtrees: the walk removes its
     // top at once.
     let mut walk = Walk::new(&t, TOP, Kind::Kill).unwrap();
@@ -561,7 +565,7 @@ fn dead_nodes_go_with_a_promoted_subtree() {
     // below each dead node, whose children's policies apply, and remove it.
     let mut walk_from = |t: &mut Tree, top: u32| {
         let mut kept = noted(t, top, |_| {});
-        let ended = t.promote_below(top, 0, &mut f, &mut kept);
+        let ended = t.promote_below(top, 0, &mut f, &mut kept, &mut |_| true);
         assert_eq!(ended, Ok(Ended::default()), "{top} has none to promote");
         let mut walk = Walk::new(t, top, Kind::Kill).unwrap();
         let mut gone = Vec::new();
@@ -763,7 +767,7 @@ fn a_lagging_top_waits_for_its_walk() {
     let mut kept = noted(&mut t, TOP, |_| {});
     let before = t.clone();
     assert_eq!(
-        t.promote_below(TOP, 0, &mut f, &mut kept),
+        t.promote_below(TOP, 0, &mut f, &mut kept, &mut |_| true),
         Err(Error::Closing),
         "22's walk is open"
     );
@@ -775,12 +779,14 @@ fn a_lagging_top_waits_for_its_walk() {
     assert_eq!(ended.promoted, [23]);
     t.clear(23).unwrap();
     assert_eq!(
-        t.promote_below(TOP, 0, &mut f, &mut Kept::new()),
+        t.promote_below(TOP, 0, &mut f, &mut Kept::new(), &mut |_| true),
         Err(Error::Invalid),
         "20 not counted"
     );
     let mut kept = noted(&mut t, TOP, |_| {});
-    let ended = t.promote_below(TOP, 0, &mut f, &mut kept).unwrap();
+    let ended = t
+        .promote_below(TOP, 0, &mut f, &mut kept, &mut |_| true)
+        .unwrap();
     assert_eq!(ended.promoted, [20]);
     let domain = t.domain(20).unwrap();
     assert_ne!(domain, old_domain);
@@ -873,6 +879,7 @@ fn a_lagging_promotion_without_memory_changes_nothing() {
     t.mark(TOP).unwrap();
     FAIL_IN.with(|f| f.set(None));
     t.end(TOP, 0, &mut fresh()).unwrap();
+    let before = t.clone();
     // The notes are made again after a failure, or used again.
     let (mut kept, failed) = at_each_allocation(&mut t, |t| {
         let mut kept = Kept::new();
@@ -883,14 +890,24 @@ fn a_lagging_promotion_without_memory_changes_nothing() {
         Ok(kept)
     });
     assert!(failed > 0, "the notes");
-    let (ended, failed) =
-        at_each_allocation(&mut t, |t| t.promote_below(TOP, 0, &mut fresh(), &mut kept));
+    // The room for all it promotes is asked for before any is.
+    let mut asked = Vec::new();
+    let refused = t.promote_below(TOP, 0, &mut fresh(), &mut kept, &mut |bytes| {
+        asked.push(bytes);
+        false
+    });
+    assert_eq!(refused.map(|e| e.promoted), Err(Error::NoMemory));
+    assert_eq!(asked.len(), 1, "once for both");
+    assert_eq!(t, before, "nothing promoted");
+    let (ended, failed) = at_each_allocation(&mut t, |t| {
+        t.promote_below(TOP, 0, &mut fresh(), &mut kept, &mut |_| true)
+    });
     assert_eq!((ended.promoted.len(), failed > 0), (2, true));
     assert_eq!(t.apply_lag(21), Err(Error::Invalid), "22 still waits");
     let mut cap = |id| {
         assert_eq!(t.standing(t.get(id).unwrap()).cpu_max, 2000, "{id} waiting");
         let (_, failed) = at_each_allocation(&mut t, |t| t.apply_lag(id));
-        assert_eq!(failed, 1, "{id}'s policy");
+        assert_eq!(failed, 0, "{id}'s cap takes no memory");
         assert_eq!(t.get(id).unwrap().cpu_max(), 2000, "{id} applied");
         assert_eq!(t.apply_lag(id), Ok(None), "{id} once");
     };
