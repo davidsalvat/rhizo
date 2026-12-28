@@ -1,17 +1,19 @@
 diff --git a/kernel/src/cell/live.rs b/kernel/src/cell/live.rs
-index d14a8a5..f3fbfc4 100644
+index e199f82..97ace9b 100644
 --- a/kernel/src/cell/live.rs
 +++ b/kernel/src/cell/live.rs
-@@ -4,11 +4,35 @@
+@@ -4,11 +4,37 @@
  use super::*;
  
  /// A live cell and what the kernel keeps for it.
 +///
-+/// The order of the fields is kept as written: what a system call reads
-+/// (`demand`, `fs`, `frames`, `ready`, `deadlines`) follows the cell, and
-+/// what it seldom needs comes after. With `output` before them the median
-+/// call of the server workload took 13 to 18 % longer on a Xeon 6975P-C
-+/// (`server.syscall_p50_ns`).
++/// The order of the fields is kept as written, because the time of a system
++/// call depends on it: what nearly every call reads (`demand`, `fs`,
++/// `frames`, `ready` and `deadlines`) follows the cell, together, and what it
++/// seldom needs comes after. With `output` ahead of them the median call of
++/// the server workload (`server.syscall_p50_ns`) took 15 to 34 % longer on
++/// Xeon 6975P-C and 8573C. A new field goes after them unless every call
++/// reads it.
  #[derive(Debug)]
 +#[repr(C)]
  pub(super) struct Live {
@@ -40,7 +42,7 @@ index d14a8a5..f3fbfc4 100644
      /// CPUs whose TLB holds nothing stale for this cell (bit `n` for CPU
      /// `n`): none for a cell new to its tag, which drops the tag's old
      /// translations on its first entry on each CPU, and only the CPU that
-@@ -17,48 +41,31 @@ pub(super) struct Live {
+@@ -17,50 +43,42 @@ pub(super) struct Live {
      pub(super) clean: u32,
      /// CPUs it ran on (bit `n` for CPU `n`).
      pub(super) cpus: u32,
@@ -96,4 +98,15 @@ index d14a8a5..f3fbfc4 100644
 -    pub(super) short: Option<Short>,
  }
  
++// Those fields take five cache lines, which begin where the cell ends. One
++// that grows past them moves the others: time the server workload again on
++// several kinds of machine before changing the number.
++const _: () = {
++    use core::mem::offset_of;
++    assert!(offset_of!(Live, demand) % 64 == 0);
++    assert!(offset_of!(Live, output) - offset_of!(Live, demand) <= 5 * 64);
++};
++
  /// Why a cell that ended for want of memory got none, for the host (change
+ /// `finite-default-limits`, design D6).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
