@@ -182,16 +182,19 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// [`files_hold`] of the cell's files, how much of it is for queues, and
     /// without a memory limit what they gave back that others hold: it freed
     /// nothing, so it is not credited (design D3 of
-    /// `finite-default-limits`). The volumes the cell owns count too, and no
-    /// call takes one from it: only the host does, between calls.
+    /// `finite-default-limits`). Nor is it to a cell that shares counted
+    /// files, but for what [`settle`](Self::settle) finds set aside for it.
+    /// The volumes the cell owns count too, and no call takes one from it:
+    /// only the host does, between calls.
     pub(super) fn held(&self) -> Held {
         // Most cells have none: looked at before the limit.
         let kept = match self.fs.kept() {
             0 => 0,
-            _ if self.reserved() => 0,
+            _ if self.reserved() && !self.frames.shares_files() => 0,
             kept => kept,
         };
         Held {
+            kept,
             all: files_hold(self.fs) + kept,
             queues: queues_hold(self.fs),
         }
@@ -220,6 +223,42 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
             self.frames.copied(files::FILE_BLOCK / FRAME_SIZE);
         }
         given
+    }
+
+    /// Before the cell changes a file block that is `shared`, if it counts
+    /// file data others may count too: takes the frame set aside for its
+    /// copy, or counts one (design D7 of `count-inherited-memory`), until
+    /// [`end_copy`](Self::end_copy). `None` if nothing is to be copied, or
+    /// for another cell.
+    #[inline]
+    pub(super) fn start_copy(&mut self, shared: impl Fn(&rhizo_fs::Fs) -> bool) -> Option<Copying> {
+        if !self.frames.shares_files() || !shared(self.fs) {
+            return None;
+        }
+        self.services.make_room();
+        let copied = self.fs.copied();
+        let room = loop {
+            match self.frames.start_file_copy() {
+                Ok(()) => break Room::Pot,
+                Err(true) => core::hint::spin_loop(),
+                // Whoever took the last had let go of the block before.
+                Err(false) if !shared(self.fs) => return None,
+                Err(false) if self.store(files::FILE_BLOCK) => break Room::Counted,
+                Err(false) => break Room::None,
+            }
+        };
+        Some(Copying { room, copied })
+    }
+
+    /// The change `copy` was for is done, or failed.
+    pub(super) fn end_copy(&mut self, copy: Option<Copying>) {
+        let Some(copy) = copy else { return };
+        let made = self.fs.copied() != copy.copied;
+        match copy.room {
+            Room::Pot => self.frames.end_file_copy(made),
+            Room::Counted if !made => self.frames.credit(files::FILE_BLOCK),
+            _ => {}
+        }
     }
 
     /// Makes the tables of the cell's files its own, which a copy of the cell
@@ -318,6 +357,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// hold more, or less, stays counted.
     pub(super) fn settle(&mut self, most: u64, was: Held) {
         let is = self.held();
+        if is.kept > was.kept {
+            (self.frames).gave_up_files((is.kept - was.kept) / files::FILE_BLOCK);
+        }
         let (before, after) = (was.all, is.all);
         if after == before && most == 0 {
             return; // most calls: nothing to count
@@ -355,9 +397,36 @@ pub fn queues_hold(fs: &rhizo_fs::Fs) -> u64 {
     u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES + u64::from(fs.pipe_count()) * PIPE_BYTES
 }
 
+/// A copy of a file block about to be made ([`Context::start_copy`]).
+#[derive(Clone, Copy)]
+pub(super) struct Copying {
+    room: Room,
+    /// [`copied`](rhizo_fs::Fs::copied) before it.
+    copied: u64,
+}
+
+/// Where its frame comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// Set aside as the block was shared.
+    Pot,
+    /// Counted now against the cell's memory.
+    Counted,
+    /// Nowhere: the write fails.
+    None,
+}
+
+impl Copying {
+    pub(super) fn has_room(self) -> bool {
+        self.room != Room::None
+    }
+}
+
 /// What a cell's files hold ([`files_hold`]).
 #[derive(Clone, Copy)]
 pub(super) struct Held {
     pub(super) all: u64,
     pub(super) queues: u64,
+    /// Of `all`, what they gave back and others hold.
+    pub(super) kept: u64,
 }

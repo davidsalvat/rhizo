@@ -213,6 +213,10 @@ Several agents work at once; these rules keep merges cheap.
   count what happened, on the kind of machine that failed.
 - **A failure of another change's test holds nobody twice.** It gets an
   issue and an owner, and the job one re-run.
+- **A red timing run on main has an owner that day.** It is compared with
+  the last green run of the same class of machine. "It is the machine" needs
+  the same proof as "it is the code", and a baseline goes up only for a loss
+  whose commit is known.
 - **Reviewed weekly, looking outside too.** The coordinator measures the
   merges a day, the hours from the first push to the merge, the runs that
   failed and the files that collided; looks for what git, GitHub and other

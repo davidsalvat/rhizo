@@ -269,9 +269,9 @@ impl Host {
         if held.is_empty() {
             return true;
         }
-        if !cells_may_take(snapshot.post_room(held.len())) {
+        let Some(_aside) = hold(snapshot.post_room(held.len())) else {
             return false;
-        }
+        };
         let domain = snapshot.domain();
         let held: Vec<Notice> = held.iter().map(|&n| seen_in(domain, n)).collect();
         let Some(more) = snapshot.post_signals(&held) else {
@@ -324,15 +324,6 @@ pub(super) fn copied(live: &mut Live) {
         s.keep_for_copy();
         live.frames.bring(s.bytes());
     }
-}
-
-/// The signal state of `snapshot` for the cell restored from it at `now`,
-/// before anything changes. `None` without memory
-/// for it: there is no such cell.
-#[cold]
-#[inline(never)]
-pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<SignalState> {
-    cells_may_take(snapshot.signals_room()).then(|| snapshot.signal_state(now))
 }
 
 /// Gives `live`, just restored and in no scheduler, its signal state and

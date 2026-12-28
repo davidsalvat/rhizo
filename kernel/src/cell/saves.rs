@@ -39,10 +39,10 @@ impl Saved {
             return None;
         }
         // Twice: the file's head as well.
-        if !cells_may_take(2 * beside_files(snapshot)) {
+        let Some(_room) = hold(2 * beside_files(snapshot)) else {
             memory::RESERVE.release(aside);
             return None;
-        }
+        };
         Some(Self {
             file: file(snapshot),
             own: None,
@@ -53,7 +53,8 @@ impl Saved {
     /// A save of a template, whose snapshot is the save's. `None` if memory
     /// cannot hold it.
     pub fn of_template(snapshot: Snapshot) -> Option<Self> {
-        cells_may_take(beside_files(&snapshot)).then(|| Self {
+        let _room = hold(beside_files(&snapshot))?;
+        Some(Self {
             file: snapshot.outgoing(),
             own: Some(snapshot),
             aside: 0,
@@ -163,14 +164,15 @@ impl Host {
     /// files, until [`take_lent`](Self::take_lent). Gives `whole` back if
     /// both do not fit: the cell goes on, and the save ends.
     pub fn beside(&mut self, saved: &mut Saved, mut whole: Snapshot) -> Result<Snapshot, Snapshot> {
-        let fits = cells_may_take(beside_files(&whole));
-        match fits.then(|| whole.second(&mut KernelFrames, saved.aside)) {
-            Some(Some(own)) => {
+        let room = hold(beside_files(&whole));
+        let own = room.and_then(|_room| whole.second(&mut KernelFrames, saved.aside));
+        match own {
+            Some(own) => {
                 saved.aside = 0;
                 self.lent = Some(whole);
                 Ok(own)
             }
-            _ => Err(whole),
+            None => Err(whole),
         }
     }
 

@@ -23,6 +23,16 @@ impl Host {
         if keeps {
             let pt = PageTable::<Format>::from_root(cell.root);
             keeps = !(root && sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames)));
+            if !keeps {
+                // It keeps them, no longer counted. What a copy gives up
+                // meanwhile may be taken twice, as far as the pot has it.
+                let blocks = if frames.shares_files() {
+                    fs.blocks_shared()
+                } else {
+                    0
+                };
+                memory::RESERVE.shift(frames.leave_files(blocks), 0);
+            }
             if keeps && !frames.is_family() {
                 sharing(true, || {
                     frames.start_family(&pt, &DirectMap, &mut KernelFrames)
@@ -333,9 +343,7 @@ impl Host {
         PageTable::<Format>::from_root(cell.root)
             .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
         // The snapshot and its export each hold its pages and its files.
-        if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
-            return None;
-        }
+        let _aside = hold(2 * (bytes + fs.encoded_len() as u64))?;
         let family = (self.held_aside.iter())
             .find(|h| h.0 == id && h.1.is_family())
             .map(|h| &h.1);
@@ -424,12 +432,15 @@ impl Host {
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
         let (template, fs, _) = self.templates.swap_remove(index);
         self.forget_modules(template.id);
-        let meter = self.take_aside(template.id);
+        let mut meter = self.take_aside(template.id);
         self.end_template_memory(template.id, template.root, meter.as_ref());
         release_sockets(&fs, template.id, true);
-        drop(fs); // what it has open on volumes, while they are attached
+        // What it has open on volumes goes while they are attached.
+        let files = (meter.as_mut()).map_or(0, |m| sched::leave_files(m, fs));
         self.cell_left(template.id, Ending::Killed);
-        Some((template.cpu_ns, meter.map_or(0, |m| m.end())))
+        let aside = meter.map_or(0, |m| m.end());
+        memory::RESERVE.shift(files, 0);
+        Some((template.cpu_ns, aside))
     }
 
     /// Starts a new cell from template `id`: a fork of the frozen cell, with
@@ -538,8 +549,14 @@ impl Host {
 
     /// The meter of a copy of template `id`, if that is of a family.
     pub(in crate::cell) fn fork_aside(&mut self, id: u32) -> Option<Meter> {
-        let (meter, more) = self.aside_family(id)?.fork()?;
-        self.admitted -= more;
+        let blocks = (self.templates.iter())
+            .find(|(c, ..)| c.id == id)?
+            .1
+            .blocks();
+        let mut of = self.held_aside.iter_mut();
+        let of = of.find(|h| h.0 == id && h.1.is_family())?;
+        let (mut meter, more) = of.1.fork()?;
+        self.admitted -= more + of.1.fork_files(&mut meter, blocks);
         Some(meter)
     }
 
@@ -559,8 +576,8 @@ impl Host {
             return None;
         }
         // In what is set aside by now for its limit, or in its source's.
-        let (meter, more) = live.frames.fork()?;
-        self.admitted -= more;
+        let (mut meter, more) = live.frames.fork()?;
+        self.admitted -= more + live.frames.fork_files(&mut meter, live.fs.blocks());
         Some(meter)
     }
 }
@@ -605,10 +622,11 @@ impl Host {
     /// restored from it, just entered, one of `cell`'s domain (design D21
     /// of `add-cell-hierarchy`): it keeps referring only to public frames.
     /// `false`, with `cell` taken out of the tree again, if memory cannot
-    /// hold the contents of the others.
+    /// hold the contents of the others beside the snapshot, which is written
+    /// anew, and the `room` its restore holds already.
     #[cold]
     #[inline(never)]
-    pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell) -> bool {
+    pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell, room: u64) -> bool {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
@@ -623,13 +641,23 @@ impl Host {
         // Set aside for it: by its limit, or as it was admitted just now.
         let admitted = u64::try_from(self.admitted).unwrap_or(0);
         let held = self.aside(snapshot.origin()) + self.aside(cell.id);
-        let aside = (held + admitted) * FRAME_SIZE;
-        if !cells_may_take(copied.saturating_sub(aside)) {
+        let aside = ((held + admitted) * FRAME_SIZE).saturating_sub(room);
+        // Its pages come out of that; the rest of the snapshot, written anew,
+        // is asked for beside it.
+        let own = copied.min(aside);
+        let bytes = copied - own + snapshot.heap_bytes() as u64;
+        let done = copied == 0
+            || memory::beside(|| {
+                let held = hold_beside(bytes, own);
+                if held.is_some() {
+                    snapshot.move_to(cell.domain, &DirectMap, &mut keep);
+                }
+                held.is_some()
+            });
+        if !done {
             self.leave_restored(cell, snapshot.origin());
-            return false;
         }
-        snapshot.move_to(cell.domain, &DirectMap, &mut keep);
-        true
+        done
     }
 }
 

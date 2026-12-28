@@ -19,7 +19,7 @@
 // without a handler: the program ends by it), `bus_locks N` (N atomic
 // additions across two cache lines in each of two threads, with a system
 // call after each), `few_bus_locks` (it makes some two milliseconds apart,
-// which take no time) and `step_bus_lock N` (it steps N).
+// which with `timed` take no time) and `step_bus_lock N` (it steps N).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -290,7 +290,7 @@ static long now_us(void) {
 // for it. Twelve of the last sixteen take no time: the host may stop the
 // machine at any, and then it goes on, up to 256. If each lost its cell its
 // turn, they would never.
-static void few_bus_locks(void) {
+static void few_bus_locks(int timed) {
     unsigned slow = 0xffff;
     for (int i = 0; __builtin_popcount(slow & 0xffff) > 4; i++) {
         if (i == 256)
@@ -298,7 +298,7 @@ static void few_bus_locks(void) {
         long start = now_us();
         __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
         long done = now_us();
-        slow = slow << 1 | (done - start > 500);
+        slow = slow << 1 | (timed && done - start > 500);
         while (now_us() - done <= 2000) {
         }
     }
@@ -453,8 +453,8 @@ int main(int argc, char **argv) {
         bus_locks(atol(argv[2]));
         return 0;
     }
-    if (strcmp(part, "few_bus_locks") == 0) {
-        few_bus_locks();
+    if (strcmp(part, "few_bus_locks") == 0 && argc > 2) {
+        few_bus_locks(strcmp(argv[2], "timed") == 0);
         return 0;
     }
     if (strcmp(part, "step_bus_lock") == 0 && argc > 2) {

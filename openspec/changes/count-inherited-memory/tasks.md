@@ -23,10 +23,14 @@ reason the proposal gives; the pull request shows both results.
 
 ## 3. File data
 
-- [ ] 3.1 File blocks a copy holds go through the pot (D7). Verify the in-kernel `files_a_copy_still_holds_are_not_set_aside` and `a_cell_that_never_forks_is_never_refused` on both architectures
+- [x] 3.1 File blocks a copy holds go through a pot (D7). Verify the host tests `a_shared_block_is_set_aside_once_for_each_other_holder` (a property), `two_at_once_take_a_shared_block_once`, `a_block_two_give_up_at_once_is_kept_once` and `a_block_two_write_at_once_is_copied_once`, and the in-kernel `files_a_copy_still_holds_are_not_set_aside`, `files_copies_write_are_theirs`, `files_of_a_suspended_copy_are_its_own` and `a_cell_that_never_forks_is_never_refused` (done on x86_64; AArch64 is frozen, #867)
 
 ## 4. Cost
 
 - [ ] 4.1 `cargo xtask bench --icount-only` on both architectures before and after, with `cell.fork_insns`, `cell.cow_fault` and `cell.fork_touch` in the pull request, and throwaway counts, with a limit and without, of a frame given back, a fork, the end of a cell and `freeze`. No baseline is raised
 - [ ] 4.2 Count the tables of shared frames from the start of RAM, not from address 0. On AArch64 Firecracker RAM starts at 2 GiB, so 2 MiB of each VM's tables are never used and the host backs them from the first shared page. The price is a subtraction on the fork and fault paths: measure `cell.fork_insns`, `cell.cow_fault` and `cell.resume_insns` on both architectures, and decide by them
 - [ ] 4.3 The walk at a first limit (D2) in parts, so that other cells of the CPU run between them, or its time on a real machine for the largest cell without a limit a VM can hold in 4 KiB pages, showing that it is not needed. 5 ms at about 600 MiB is an estimate from instruction counts
+
+## 5. After this change
+
+- [ ] 5.1 A change of its own, with its own design: a suspended cell's snapshot keeps the file blocks themselves, encoded only when it is exported. Since `resume-files-once` a resume is refused when memory lacks the room to hold file data encoded and decoded at once, although the cell's limit covers that data once: the limit promised room that is not there when the cell comes back
