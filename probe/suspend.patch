@@ -1,0 +1,258 @@
+diff --git a/bench/README.md b/bench/README.md
+index ec46b03..1787858 100644
+--- a/bench/README.md
++++ b/bench/README.md
+@@ -33,7 +33,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
+ | `cell.pt_frames` | deterministic | Page-table frames of the `hello` cell's own half |
+ | `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags (ASID/PCID) |
+ | `cell.suspend_us/rhizo/<vmm>` | timing | Suspending the `ballast` cell (8 MiB written) into a snapshot, its frames moved into it (change `incremental-suspend`), median of 14 |
+-| `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
++| `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`). The snapshots exported for `cell.snapshot_export_us` are taken after them |
++| `breakdown.suspend.after_export_us/rhizo/<vmm>` | timing, not gated | The same suspend, right after the boot's first export: that one writes 8 MiB at the top of memory, which the host may not have backed yet, and the next suspend pays for it (design D5 of `report-what-stays-free`) |
+ | `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
+ | `cell.suspend_diff_bytes` | deterministic | That second snapshot's diff size: its heap bytes, which hold the pages it copied |
+ | `cell.save_diff_us/rhizo/<vmm>` | timing | A diff save of the comparison's agent with 8 MiB of state (task 4.1 of `diff-save`): saved with tracking, then resumed, sent one request, suspended and saved as a diff of the save before, the kernel's export alone (the file laid out, sealed and its pages marked clean, not sent), median of 7 |
+diff --git a/kernel/src/cell/bench.rs b/kernel/src/cell/bench.rs
+index 0605bf7..dde7ae6 100644
+--- a/kernel/src/cell/bench.rs
++++ b/kernel/src/cell/bench.rs
+@@ -266,7 +266,7 @@ fn benchmarks(console: &mut impl Console) {
+     let _ = writeln!(
+         rhizo_hal::ConsoleWriter(console),
+         "rhizo-snapshot suspend_ns={} resume_ns={} resume_eager_ns={} resume_touch_ns={} bytes={} \
+-         export_ns={} import_ns={} suspend_p90_ns={}",
++         export_ns={} import_ns={} suspend_p90_ns={} suspend_after_export_ns={}",
+         s[0],
+         s[1],
+         s[2],
+@@ -274,7 +274,8 @@ fn benchmarks(console: &mut impl Console) {
+         s[4],
+         s[5],
+         s[6],
+-        s[7]
++        s[7],
++        s[8]
+     );
+     // The barrier between domains (design D9 of `contain-speculation`):
+     // a switch without it, within one domain, and what it adds to one.
+diff --git a/kernel/src/cell/bench/cells.rs b/kernel/src/cell/bench/cells.rs
+index bb46eca..2ae9c22 100644
+--- a/kernel/src/cell/bench/cells.rs
++++ b/kernel/src/cell/bench/cells.rs
+@@ -466,38 +466,35 @@ fn wire_rtt(
+ /// heap and frames, change `incremental-suspend`); then the snapshot
+ /// exported to bytes with its checksum, and those bytes checked and decoded
+ /// (what saving and loading a snapshot file cost in the kernel, change
+-/// `fast-mem-primitives`); last, the 90th percentile of the 14 suspends,
+-/// the boot's first included (design D8 of `incremental-suspend`).
+-pub(super) fn suspend_resume() -> [u64; 8] {
++/// `fast-mem-primitives`); then the 90th percentile of the 14 suspends,
++/// the boot's first included (design D8 of `incremental-suspend`); last,
++/// the suspend after the boot's first export.
++///
++/// The exports come after the 14 suspends: the first writes 8 MiB of memory
++/// that the host may not have backed yet, and the suspend that follows it is
++/// slower for it.
++pub(super) fn suspend_resume() -> [u64; 9] {
+     const ROUNDS: usize = 7;
+     let image = test_image("ballast");
+     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
+     let mut samples: [Vec<u64>; 6] = Default::default();
+     let mut bytes = 0;
+     let mut host = Host::new();
++    let suspended = |host: &mut Host| {
++        let id = host
++            .spawn(image, &[b"ballast"], true, false)
++            .expect("spawn ballast");
++        while host.output(id) != Some(b"filled\n") {
++            host.step();
++        }
++        let t0 = bench_clock();
++        let snapshot = host.suspend(id).expect("live");
++        (snapshot, ns(t0, bench_clock()))
++    };
+     for _ in 0..ROUNDS {
+         for (eager, slot) in [(false, 1), (true, 2)] {
+-            let id = host
+-                .spawn(image, &[b"ballast"], true, false)
+-                .expect("spawn ballast");
+-            while host.output(id) != Some(b"filled\n") {
+-                host.step();
+-            }
+-            let t0 = bench_clock();
+-            let snapshot = host.suspend(id).expect("live");
+-            let t1 = bench_clock();
++            let (snapshot, took) = suspended(&mut host);
+             bytes = snapshot.held_bytes();
+-            if eager {
+-                let crc = crate::arch::mem::crc32c;
+-                let t0 = bench_clock();
+-                let exported = snapshot.export(&DirectMap, crc);
+-                let t1 = bench_clock();
+-                let decoded = Snapshot::from_bytes(exported, user::MACHINE, crc).expect("valid");
+-                let t2 = bench_clock();
+-                drop(decoded);
+-                samples[4].push(ns(t0, t1));
+-                samples[5].push(ns(t1, t2));
+-            }
+             let mode = if eager { Resume::Eager } else { Resume::Lazy };
+             let t2 = bench_clock();
+             let id = host.resume(snapshot, mode, true, false).expect("resume");
+@@ -505,14 +502,31 @@ pub(super) fn suspend_resume() -> [u64; 8] {
+             host.run(|h| h.finished(id).is_some());
+             let t4 = bench_clock();
+             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
+-            samples[0].push(ns(t0, t1));
++            samples[0].push(took);
+             samples[slot].push(ns(t2, t3));
+             if !eager {
+                 samples[3].push(ns(t2, t4));
+             }
+         }
+     }
+-    let mut out = [0u64; 8];
++    let mut after_export = 0;
++    for round in 0..ROUNDS {
++        let (snapshot, took) = suspended(&mut host);
++        if round == 1 {
++            after_export = took;
++        }
++        let crc = crate::arch::mem::crc32c;
++        let t0 = bench_clock();
++        let exported = snapshot.export(&DirectMap, crc);
++        let t1 = bench_clock();
++        let decoded = Snapshot::from_bytes(exported, user::MACHINE, crc).expect("valid");
++        let t2 = bench_clock();
++        drop(decoded);
++        samples[4].push(ns(t0, t1));
++        samples[5].push(ns(t1, t2));
++        host.drop_snapshot(&snapshot);
++    }
++    let mut out = [0u64; 9];
+     for (o, s) in out.iter_mut().zip(&mut samples) {
+         s.sort_unstable();
+         *o = s[s.len() / 2];
+@@ -522,6 +536,7 @@ pub(super) fn suspend_resume() -> [u64; 8] {
+     // Nearest rank, as the host summarizes samples.
+     let suspends = &samples[0];
+     out[7] = suspends[(suspends.len() * 9).div_ceil(10) - 1];
++    out[8] = after_export;
+     out
+ }
+ 
+diff --git a/openspec/changes/report-what-stays-free/design.md b/openspec/changes/report-what-stays-free/design.md
+index 4f74293..582133d 100644
+--- a/openspec/changes/report-what-stays-free/design.md
++++ b/openspec/changes/report-what-stays-free/design.md
+@@ -64,6 +64,23 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
+ - **Not done.** Taking the heap's single pages first in blocks partly in use (`alloc_high`) was measured too and left out: the runs alone reach the target.
+ - **Figures** (x86_64 microvm, TCG, four rounds of 1,000 forks killed and reported in one boot). Free memory after each round against before the first: 240,468 KiB before; 240,276, 240,220, 240,108 and 240,108 after. So at least 98 % of the 20 MiB each round's forks took came back. On main, from the second round on, 71 % was reported (14.0 of 19.5 MiB), with 5.5 MiB freed into blocks partly in use. The whole free blocks stay as they were (116 → 115), against 115 → 112 on main.
+ 
++## D5. What the heap's runs at the top cost a suspend
++
++The first large run lands on memory the host has not backed yet. In the
++benchmark that run was the export of the second suspend's snapshot (8 MiB):
++it wrote no new frame before D4 and 1,626 after it, and the suspend that
++followed took 3 to 9 us longer on Firecracker, on three classes. With no
++export in between, or with the run written beforehand, the difference is
++gone. No suspend writes a new frame itself.
++
++A user sees one slower suspend after the first large copy in a VM. The
++kernel stays as it is: runs from memory used before would go back into the
++blocks cells free, which D4 ended; a run kept ready would hold 8 MiB for
++one use; writing it on an idle CPU would make the host back memory nobody
++asked for. The benchmark times its suspends before its exports, so that
++they say what a suspend costs, and prints the one after the first export
++beside them, without a gate.
++
+ ## Alternatives
+ 
+ - **Report on the running path only past a fraction of free memory.** That needs a threshold to size per VM, and it still reports the gap between two rounds.
+diff --git a/openspec/changes/report-what-stays-free/specs/benchmarks/spec.md b/openspec/changes/report-what-stays-free/specs/benchmarks/spec.md
+index 4743ec5..67d9ec9 100644
+--- a/openspec/changes/report-what-stays-free/specs/benchmarks/spec.md
++++ b/openspec/changes/report-what-stays-free/specs/benchmarks/spec.md
+@@ -10,3 +10,13 @@ blocks reported and the blocks reported a second time.
+ #### Scenario: A VM that never goes quiet
+ - **WHEN** the metric is measured with KVM
+ - **THEN** it is printed per VMM with the two counts beside it
++
++### Requirement: Suspends timed before exports
++The suspends that `cargo xtask bench` times for `cell.suspend_us` and
++`cell.suspend_p90_us` SHALL all come before the boot's first export of a
++snapshot. The time of the suspend right after that export SHALL be printed
++too, without a gate.
++
++#### Scenario: The suspend after an export
++- **WHEN** `cargo xtask bench` runs with KVM
++- **THEN** `breakdown.suspend.after_export_us` is printed per VMM, and is not gated
+diff --git a/openspec/changes/report-what-stays-free/tasks.md b/openspec/changes/report-what-stays-free/tasks.md
+index 48f4f87..32fa462 100644
+--- a/openspec/changes/report-what-stays-free/tasks.md
++++ b/openspec/changes/report-what-stays-free/tasks.md
+@@ -15,3 +15,4 @@ Starts after #507 and task 3.2 of `park-idle-cells` (D3 needs its harness).
+ ## 3. What stays free
+ 
+ - [x] 3.1 The kernel heap's runs of several pages from the top of memory, within a bounded window (D4); verify a host property test against a plain search, the window's fallback, `density.returned_bytes` over four rounds on TCG, and the instruction counts of `fork`, `spawn_from_template`, `crowded_*` and `cow_fault` unchanged on both architectures
++- [ ] 3.2 The 14 suspends timed before the boot's first export, and the one after it as `breakdown.suspend.after_export_us` (D5); verify a bench run on main prints it per VMM, and that the baselines of `cell.suspend_us`, `cell.suspend_p90_us` and the resumes come from runs of this order
+diff --git a/xtask/src/bench.rs b/xtask/src/bench.rs
+index d9f210f..d26c2f2 100644
+--- a/xtask/src/bench.rs
++++ b/xtask/src/bench.rs
+@@ -885,6 +885,7 @@ fn measure_cells(
+         let (mut fork, mut fork_touch, mut template) = (Vec::new(), Vec::new(), Vec::new());
+         let (mut export, mut import) = (Vec::new(), Vec::new());
+         let (mut suspend_p90, mut suspend_diff) = (Vec::new(), Vec::new());
++        let mut after_export = Vec::new();
+         let mut save_diff = Vec::new();
+         let mut returned = Vec::new();
+         let mut busy_backed = Vec::new();
+@@ -1171,6 +1172,7 @@ fn measure_cells(
+                         export.push(snap.export_ns as f64 / 1000.0);
+                         import.push(snap.import_ns as f64 / 1000.0);
+                         suspend_p90.push(snap.suspend_p90_ns as f64 / 1000.0);
++                        after_export.push(snap.suspend_after_export_ns as f64 / 1000.0);
+                         snapshot_bytes = Some(snap.bytes);
+                     }
+                     pt_frames = Some(c.pt_frames);
+@@ -1282,6 +1284,7 @@ fn measure_cells(
+             ("sched.domain_share_pct", "%", &mut share_pct),
+             ("cell.suspend_us", "us", &mut suspend),
+             ("cell.suspend_p90_us", "us", &mut suspend_p90),
++            ("breakdown.suspend.after_export_us", "us", &mut after_export),
+             ("density.returned_bytes", "bytes", &mut returned),
+             ("density.busy_backed_bytes", "bytes", &mut busy_backed),
+             ("cell.suspend_diff_us", "us", &mut suspend_diff),
+@@ -2154,6 +2157,7 @@ struct SnapshotLine {
+     export_ns: u64,
+     import_ns: u64,
+     suspend_p90_ns: u64,
++    suspend_after_export_ns: u64,
+ }
+ 
+ fn parse_snapshot_line(output: &str) -> Option<SnapshotLine> {
+@@ -2173,6 +2177,7 @@ fn parse_snapshot_line(output: &str) -> Option<SnapshotLine> {
+         export_ns: field("export_ns")?,
+         import_ns: field("import_ns")?,
+         suspend_p90_ns: field("suspend_p90_ns")?,
++        suspend_after_export_ns: field("suspend_after_export_ns")?,
+     })
+ }
+ 
+@@ -5146,7 +5151,7 @@ mod tests {
+     #[test]
+     fn snapshot_line_is_parsed() {
+         let out = "rhizo-snapshot suspend_ns=1 resume_ns=2 resume_eager_ns=3 resume_touch_ns=4 \
+-                   bytes=5 export_ns=6 import_ns=7 suspend_p90_ns=8";
++                   bytes=5 export_ns=6 import_ns=7 suspend_p90_ns=8 suspend_after_export_ns=9";
+         assert_eq!(
+             parse_snapshot_line(out),
+             Some(SnapshotLine {
+@@ -5158,6 +5163,7 @@ mod tests {
+                 export_ns: 6,
+                 import_ns: 7,
+                 suspend_p90_ns: 8,
++                suspend_after_export_ns: 9,
+             })
+         );
+     }
