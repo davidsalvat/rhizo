@@ -266,7 +266,7 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-snapshot suspend_ns={} resume_ns={} resume_eager_ns={} resume_touch_ns={} bytes={} \
-         export_ns={} import_ns={} suspend_p90_ns={}",
+         export_ns={} import_ns={} suspend_p90_ns={} suspend_after_export_ns={}",
         s[0],
         s[1],
         s[2],
@@ -274,7 +274,8 @@ fn benchmarks(console: &mut impl Console) {
         s[4],
         s[5],
         s[6],
-        s[7]
+        s[7],
+        s[8]
     );
     // The barrier between domains (design D9 of `contain-speculation`):
     // a switch without it, within one domain, and what it adds to one.
