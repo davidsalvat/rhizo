@@ -1243,6 +1243,34 @@ fn budgets_hold(t: &Tree) {
     }
 }
 
+/// What the sockets follow of a tree, kept by its notes of what changed:
+/// each cell's parent and what is left of its network budget.
+#[derive(Default)]
+pub(crate) struct Followed(std::collections::BTreeMap<u32, (u32, Option<NetBudget>)>);
+
+impl Followed {
+    /// Follows the cells touched, and holds the result against the walk
+    /// over the whole tree they take the place of.
+    pub(crate) fn follow(&mut self, t: &mut Tree) {
+        let touched = t.take_touched();
+        let of = |n: &Node| (n.id(), (n.parent(), t.own_net(n.id())));
+        let whole = || t.iter().map(of).collect();
+        if !t.has_nets() {
+            self.0.clear();
+            return;
+        } else if touched.all {
+            self.0 = whole();
+        }
+        for id in touched.cells {
+            match t.get(id) {
+                Some(n) => self.0.insert(id, of(n).1),
+                None => self.0.remove(&id),
+            };
+        }
+        assert_eq!(self.0, whole(), "the notes and the whole tree differ");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 
@@ -1254,6 +1282,7 @@ proptest! {
         t.add_root(1, spec(timed(64 * MIB, 100_000, 32)), 0).unwrap();
         t.set_net(1, Some(NetBudget { bps: 256 << 10, conns: 32 })).unwrap();
         let mut next = 1;
+        let mut followed = Followed::default();
         for op in &ops {
             let before = t.clone();
             if apply(&mut t, op, &mut next).is_err() {
@@ -1261,6 +1290,7 @@ proptest! {
             }
             prop_assert_eq!(t.check(), Ok(()), "after {:?}", op);
             budgets_hold(&t);
+            followed.follow(&mut t);
             // A promotion moves budget, never creates it (design D1 of
             // `add-budgets-v2`).
             if matches!(op, Op::End(_) | Op::Reparent(_, _, Some(_))) {

@@ -322,9 +322,10 @@ pub(super) fn budget_check() -> u64 {
         bps: 1 << 30,
         conns: 16,
     };
-    let rows: Vec<(u32, u32, Budget)> = (NETWORK - 15..=NETWORK).map(|n| (n, n, budget)).collect();
     with_net(|net| {
-        net.set_budgets(&rows);
+        for n in NETWORK - 15..=NETWORK {
+            net.set_budget(n, Some(budget));
+        }
         let t0 = bench_clock();
         for _ in 0..CHARGES {
             let left = net.tokens(core::hint::black_box(NETWORK), Dir::Out);
@@ -332,7 +333,9 @@ pub(super) fn budget_check() -> u64 {
             net.charge(core::hint::black_box(NETWORK), Dir::Out, 64);
         }
         let ns = bench_ns(bench_clock() - t0).unwrap_or(0) / CHARGES;
-        net.set_budgets(&[]);
+        for n in NETWORK - 15..=NETWORK {
+            net.set_budget(n, None);
+        }
         ns
     })
 }
@@ -395,7 +398,7 @@ fn wire_rtt(
         let id = host.spawn(image, &argv, true, false).expect("spawn");
         host.set_egress(id, egress.clone());
         if let Some(b) = budget {
-            with_net(|net| net.set_budgets(&[(id, id, b)]));
+            with_net(|net| net.set_budget(id, Some(b)));
         }
         // A connection that never answers must not stop the benchmarks.
         let end = now_ns().saturating_add(10_000_000_000);
@@ -421,9 +424,9 @@ fn wire_rtt(
             }
         }
         samples.push(bench_ns(bench_clock() - t0).unwrap_or(0) / TRIPS);
-    }
-    if budget.is_some() {
-        with_net(|net| net.set_budgets(&[]));
+        if budget.is_some() {
+            with_net(|net| net.set_budget(id, None));
+        }
     }
     Ok(robust(&mut samples))
 }

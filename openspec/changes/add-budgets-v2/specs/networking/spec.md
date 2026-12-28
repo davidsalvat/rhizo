@@ -17,6 +17,10 @@ never be charged.
 - **WHEN** a cell with a budget of 1 KiB/s moves 1 MiB over its loopback network
 - **THEN** it is not slowed
 
+#### Scenario: A budget lowered above a cell that shares it
+- **WHEN** the host lowers the budget of a cell whose descendant shares it
+- **THEN** once the request is answered, the descendant's calls charge the new budget, with no more allowance than its depth
+
 ### Requirement: Waiting for the network budget
 A write or read through the card with no allowance left SHALL block, or
 fail with `EAGAIN` on a non-blocking socket; a stream whose peer closed

@@ -44,3 +44,7 @@ bug on main.
 
 - [x] 6.1 `net.budget_check_insns` and `net.tcp_rtt_budget_us`; `cargo xtask bench --icount-only` on both architectures before and after, no gated count beyond its threshold, `cell.snapshot_bytes` +24 (D8); figures in the pull request; the new metrics in `bench/baseline.json` after asking the coordinator
 - [x] 6.2 `docs/security.md`: row 25, the card's timing channel and the threat model (D10), after asking the coordinator; verify the `docs` job
+
+## 7. Changes of the tree
+
+- [x] 7.1 A change of the tree updates only the budgets it touches (D11): what is left of each budget kept in `Tree::extras`, `Tree::take_touched`, `Net::follow_budgets` in place of `Net::set_budgets`, in the hold of the sockets' lock that changes the tree, and `NEXT_DEADLINE` from the clocks set; verify `cargo test -p rhizo-cap -p rhizo-net` with `budgets_are_those_of_the_whole_tree` and `budgets_hold_under_any_operations` holding it against the whole tree, `cargo xtask test --only ktest`, and `cargo xtask bench --icount-only` with no gated count beyond its threshold (x86_64 only: AArch64 is frozen, #867)

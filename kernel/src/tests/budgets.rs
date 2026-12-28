@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(loopback_is_not_charged, 20),
     ktest_case!(connections_are_held_and_shared_by_children, 30),
     ktest_case!(a_carved_budget_must_fit),
+    ktest_case!(the_sockets_follow_every_change, 10),
     ktest_case!(the_deadline_counts_live_time, 20),
     ktest_case!(budgets_set_while_suspended_hold, 20),
     ktest_case!(the_action_reaches_the_subtree, 10),
@@ -212,6 +213,74 @@ fn a_carved_budget_must_fit() {
         .expect("it fits");
     assert_eq!(host.tree().owner(child), Some(child));
     host.kill_tree(parent, Actor::Host).expect("the host's");
+}
+
+/// Spec `networking`, "A budget lowered above a cell that shares it": after
+/// each change of the tree, with nothing run between, the sockets charge
+/// every cell's budget as the tree has it, and the next deadline is no
+/// later than the tree's.
+fn the_sockets_follow_every_change() {
+    let mut host = Host::new();
+    let follows = |host: &Host, what| {
+        for n in host.tree().iter() {
+            let owner = host.tree().owner(n.id());
+            let left = owner.and_then(|o| Some((o, host.tree().own_net(o)?)));
+            assert_eq!(crate::cell::charged(n.id()), left, "{what}: {}", n.id());
+        }
+        let next = host.tree().next_deadline().unwrap_or(u64::MAX);
+        assert!(crate::cell::next_deadline() <= next, "{what}: late");
+    };
+    let spec = |memory, cells| Spec {
+        limits: Limits {
+            memory,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        },
+        on_parent_end: OnParentEnd::Promote,
+        ..Spec::default()
+    };
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 64 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8), "limits");
+    let child = spawn(&mut host, "idle", &[]);
+    host.place(child, parent, spec(24 * MIB, 2), 0)
+        .expect("placed");
+    let below = spawn(&mut host, "idle", &[]);
+    host.place(below, child, spec(8 * MIB, 0), 0)
+        .expect("placed");
+    host.set_budgets(child, budget(MIB / 8, 1), None)
+        .expect("the first budget");
+    follows(&host, "the first budget");
+    host.set_budgets(parent, budget(MIB, 4), None)
+        .expect("one above");
+    follows(&host, "one above");
+    let soon = Some(Some((3_600_000 * MS, OnDeadline::Suspend)));
+    host.set_budgets(parent, budget(MIB / 4, 2), soon)
+        .expect("lowered");
+    follows(&host, "lowered above");
+    let copy = host.fork(child, 1).expect("fork")[0];
+    follows(&host, "a copy");
+    let snapshot = host.suspend(child).expect("live");
+    follows(&host, "suspended");
+    let child = host
+        .resume(snapshot, Resume::Lazy, true, true)
+        .expect("resume");
+    follows(&host, "resumed under another number");
+    assert_eq!(host.tree().owner(below), Some(child));
+    host.set_budgets(child, Some(None), None).expect("removed");
+    follows(&host, "removed between");
+    assert!(host.kill(copy));
+    assert_eq!(crate::cell::charged(copy), None);
+    follows(&host, "an end");
+    assert!(host.kill(parent));
+    assert_eq!(host.tree().get(child).map(|n| n.parent()), Some(HOST));
+    follows(&host, "a promotion");
+    host.kill_tree(child, Actor::Host).expect("the host's");
+    assert_eq!(crate::cell::charged(below), None);
 }
 
 /// Busy-waits until monotonic time `at`.

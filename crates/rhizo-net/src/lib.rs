@@ -740,7 +740,6 @@ impl Net {
     pub fn drop_network(&mut self, net: u32) {
         self.policies.retain(|(n, _)| *n != net);
         self.builders.retain(|&n| n != net);
-        self.drop_budget(net);
         self.wire_orphan(net);
     }
 
@@ -752,7 +751,6 @@ impl Net {
         if let Some((n, _)) = self.policies.iter_mut().find(|(n, _)| *n == old) {
             *n = new;
         }
-        self.rename_budget(old, new);
         if builder {
             // What only a builder reaches is no longer its to keep.
             self.enforce(Some(new));
@@ -2295,7 +2293,7 @@ impl Net {
     /// [`import`](Self::import) makes it if it parked none. The one way a
     /// parked socket changes hands (design D1 of `loaded-cells-own-nothing`):
     /// a connection `owner`'s policy does not allow comes back reset, and
-    /// its policy and budget follow with
+    /// its policy follows with
     /// [`rename_network`](Self::rename_network).
     pub fn adopt(
         &mut self,

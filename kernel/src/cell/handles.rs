@@ -364,11 +364,22 @@ impl Host {
     /// (module `budgets`).
     pub(super) fn tree_mut<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
         self.tree.get_mut().set_room(super::tree::table_room());
-        let r = self.tree_room(f);
         if budgets::any() {
-            self.budgets_changed();
+            return self.tree_followed(f);
         }
-        r
+        self.tree_room(f)
+    }
+
+    /// [`tree_mut`](Self::tree_mut) once a budget or a deadline was set.
+    #[cold]
+    #[inline(never)]
+    fn tree_followed<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
+        let tree = self.tree.get_mut();
+        with_net(|net| {
+            let r = f(tree);
+            budgets::follow(net, tree);
+            r
+        })
     }
 
     /// [`tree_mut`](Self::tree_mut) for what grows the tree's room and
