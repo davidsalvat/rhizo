@@ -14,7 +14,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: main:b11336dabd5e03c6134ac040d4c6e9a4df07466d saves:d9ba01ff36c3829a7e347d4c6d05e323e1e6635d both:3669adb58e113f0a24cc6efecf60d6c314979c57
+  BUILDS: main:de806a024ce3a5d65b253869d1a3a04d84304b26 saves:fff682b3293183da87556b59d4dae7a24cbab28f both:2bcf3ce7c6798517e7b418c7283158f314e45ad8
 
 jobs:
   agent:
