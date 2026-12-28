@@ -1982,3 +1982,4 @@ fn files_a_copy_still_holds_are_not_set_aside() {
     assert!(host.finished(copy).is_none(), "it holds them");
     takes(&mut host, promised, 32);
 }
+

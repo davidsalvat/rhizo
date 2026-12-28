@@ -91,12 +91,7 @@ impl Tables {
         let record = self.record(ino);
         if let Node::File(f) = &record.node {
             let (held, holes) = f.held();
-            let kept = match Arc::strong_count(record) {
-                1 => (f.blocks.iter().flatten())
-                    .filter(|b| held_elsewhere(b))
-                    .count() as u64,
-                _ => held,
-            };
+            let kept = held_by_others(record);
             self.used -= held;
             self.holes -= holes;
             self.kept += kept;
@@ -149,6 +144,11 @@ impl Tables {
             + self.locks_charged()
     }
 
+    /// Blocks of file data, without its volumes', shared ones included.
+    pub fn blocks(&self) -> u64 {
+        self.used
+    }
+
     /// Descriptors open.
     pub fn descriptor_count(&self) -> usize {
         self.fds.iter().flatten().count()
@@ -176,5 +176,16 @@ impl Tables {
     /// `meter-unmetered-memory`).
     pub fn pipe_count(&self) -> u32 {
         self.pipes
+    }
+}
+
+/// Blocks of the file of `record`, if it is one, that others hold too.
+pub(super) fn held_by_others(record: &Arc<Inode>) -> u64 {
+    match &record.node {
+        Node::File(f) if Arc::strong_count(record) > 1 => f.held().0,
+        Node::File(f) => (f.blocks.iter().flatten())
+            .filter(|b| held_elsewhere(b))
+            .count() as u64,
+        _ => 0,
     }
 }

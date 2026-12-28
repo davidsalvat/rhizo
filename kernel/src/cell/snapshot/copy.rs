@@ -23,6 +23,9 @@ impl Host {
         if keeps {
             let pt = PageTable::<Format>::from_root(cell.root);
             keeps = !(root && sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames)));
+            if !keeps {
+                memory::RESERVE.shift(sched::leave_files(&mut frames, &fs), 0);
+            }
             if keeps && !frames.is_family() {
                 sharing(true, || {
                     frames.start_family(&pt, &DirectMap, &mut KernelFrames)
@@ -424,12 +427,15 @@ impl Host {
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
         let (template, fs, _) = self.templates.swap_remove(index);
         self.forget_modules(template.id);
-        let meter = self.take_aside(template.id);
+        let mut meter = self.take_aside(template.id);
         self.end_template_memory(template.id, template.root, meter.as_ref());
         release_sockets(&fs, template.id, true);
+        let files = (meter.as_mut()).map_or(0, |m| sched::leave_files(m, &fs));
         drop(fs); // what it has open on volumes, while they are attached
         self.cell_left(template.id, Ending::Killed);
-        Some((template.cpu_ns, meter.map_or(0, |m| m.end())))
+        let aside = meter.map_or(0, |m| m.end());
+        memory::RESERVE.shift(files, 0);
+        Some((template.cpu_ns, aside))
     }
 
     /// Starts a new cell from template `id`: a fork of the frozen cell, with
@@ -538,8 +544,13 @@ impl Host {
 
     /// The meter of a copy of template `id`, if that is of a family.
     pub(in crate::cell) fn fork_aside(&mut self, id: u32) -> Option<Meter> {
-        let (meter, more) = self.aside_family(id)?.fork()?;
-        self.admitted -= more;
+        let blocks = (self.templates.iter())
+            .find(|(c, ..)| c.id == id)?
+            .1
+            .blocks();
+        let of = self.held_aside.iter_mut().find(|h| h.0 == id)?;
+        let (mut meter, more) = of.1.fork()?;
+        self.admitted -= more + of.1.fork_files(&mut meter, blocks);
         Some(meter)
     }
 
@@ -559,8 +570,8 @@ impl Host {
             return None;
         }
         // In what is set aside by now for its limit, or in its source's.
-        let (meter, more) = live.frames.fork()?;
-        self.admitted -= more;
+        let (mut meter, more) = live.frames.fork()?;
+        self.admitted -= more + live.frames.fork_files(&mut meter, live.fs.blocks());
         Some(meter)
     }
 }

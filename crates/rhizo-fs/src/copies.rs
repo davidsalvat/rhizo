@@ -293,6 +293,17 @@ impl Fs {
         }
     }
 
+    /// The [`blocks`](Tables::blocks) that others hold too. At once for a
+    /// copy that changed no file, else a look at each file it has.
+    pub fn blocks_shared(&self) -> u64 {
+        match Arc::strong_count(&self.tables) {
+            1 => (self.tables.inodes.iter().flatten())
+                .map(crate::room::held_by_others)
+                .sum(),
+            _ => self.tables.blocks(),
+        }
+    }
+
     /// What [`own`](Self::own) needs.
     pub fn own_copies(&self) -> Copies {
         let (bytes, names) = self.own_cost();

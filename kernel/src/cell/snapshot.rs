@@ -164,6 +164,9 @@ impl Host {
             snapshot.count_by(held);
             mapped = Some(rest);
         }
+        // The snapshot has file data of its own.
+        let files = sched::leave_files(&mut live.frames, &live.fs);
+        memory::RESERVE.shift(files, 0);
         let (used, limit) = (live.frames.used(), live.frames.limit());
         let queues = live.frames.queues();
         let heap =
