@@ -279,6 +279,7 @@ fn push(metrics: &mut Vec<Metric>, mib: u16, guest: &str, vmm: &str, samples: Sa
             median,
             p90,
             runs: values.len(),
+            boots: Vec::new(),
         });
     }
 }

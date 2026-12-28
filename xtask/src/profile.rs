@@ -376,6 +376,7 @@ impl Samples {
                     median,
                     p90,
                     runs: values.len(),
+                    boots: Vec::new(),
                 }
             })
             .collect()
