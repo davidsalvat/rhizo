@@ -147,6 +147,10 @@ impl Host {
     /// siblings (design D13): all, or none and `false`. They keep their
     /// threads' identifiers and take new numbers in their domain, never the
     /// source's (design D22).
+    // For `cell.fork_us`, which forks with cold caches: called apart, the
+    // copy of a template reads about six more cache lines of code. A new
+    // compiler or caller can undo it; `cell.fork_insns` hardly shows it.
+    #[inline(always)]
     pub(in crate::cell) fn enter_copies(&mut self, source: u32, copies: &mut [Box<Live>]) -> bool {
         // One copy, as most often, needs no list.
         let one = [copies.first().map_or(0, |c| c.cell.id)];
