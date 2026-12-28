@@ -759,6 +759,11 @@ impl Net {
         }
     }
 
+    /// How many networks have a policy other than `None`.
+    pub fn policies(&self) -> usize {
+        self.policies.len()
+    }
+
     /// Whether a network has a policy other than `None`.
     pub fn has_policies(&self) -> bool {
         !self.policies.is_empty()
