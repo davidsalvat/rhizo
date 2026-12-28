@@ -123,12 +123,45 @@ nodes out of it (D2).
 
 ## D2. The cursor (no queue)
 
-**The common case opens no walk.** When no walk is open, a cell that
-exits above a few descendants has them ended or promoted in `settle`
-itself, as the walk's first part, within the same bounds (512 cells,
-5 ms). A walk opens only for what is left after that. So what `run`,
-`ps` and a waiting parent see at once does not change, and
-`crowded_end` and `crowded_kill` stay level.
+**The common case opens no walk (corrected in task 3.2a).** A cell that
+exits above at most a part's nodes (512) has them ended or promoted in
+`settle` itself, by one `Tree::end`, as today. `settle` looks at no more
+than 513 nodes to know. So what `run`, `ps` and a waiting parent see at
+once does not change for them, and `crowded_end` and `crowded_kill` stay
+level. Above more, `settle` ends none itself and opens a walk: a first
+part done there would remove nodes before the walk knows whether a child
+is promoted, and so change that child's share (below).
+
+**A cascade goes as a kill (task 3.2a).** An end walk that keeps every
+node dead until its last act has all of them to remove in one
+`Tree::end`. Over 65,064 dead cascading nodes that one act took 42 to
+67 ms on the host (41.8, 44.8, 46.0, 46.4 and 66.7), against a part of 5.
+Removed one by one, children first, they took 28 to 37 ms in all, the
+longest 512 of them 0.62 to 0.66 ms in four rounds and 4.4 ms in a
+fifth, which is not explained. Keeping the nodes matters only to
+the shares of promoted children. So the walk of an end first counts,
+under the seal, in parts, and looks for a `promote` cell below its top:
+
+- **none**: the top's node dies under its seal, and the walk goes on as
+  a kill's (3.1): marked, each cell ended and each node removed.
+- **one**: the seal is lifted and the end applied whole, as before this
+  change, until task 3.2b, whose walk is the one described below.
+
+**While it counts, the cells below still run**, though their parent has
+ended and was reported so; without the walk they stop in the same turn.
+Visiting 65,000 nodes took 14 to 22 ms on the host, so three to five
+parts of 5 ms, with as long for cells between them: some 45 ms at most by
+that figure, not measured in the kernel, and longer by the turns of the
+other walks open. Meanwhile nothing is made, moved or copied below the
+top, nor moved out of it (D1). The top's node still looks alive, and its
+end holds the CPU time it used and what was set aside for it.
+
+**An end below a top that counts waits** as one above a walk does: were
+its node dead, the end above could not be applied whole. It is asked again
+as soon as the count is over, before the mark, or with the end applied
+whole. A cell refused a child meanwhile (`EAGAIN`) can ask again if it
+is promoted. If there is no memory for the walk's record, the end is
+applied whole.
 
 The tree has `parent`, `first_child` and `next_sibling`. A post-order
 walk keeps only `cursor`, the next node to act on, and `top`.
@@ -149,7 +182,7 @@ walk keeps only `cursor`, the next node to act on, and `top`.
 An end walk does not go into a `promote` child, live or dead: its
 subtree is promoted whole.
 
-**Promotion in an end walk (decided by the coordinator).** Promotion
+**Promotion in an end walk (decided by the coordinator; task 3.2b).** Promotion
 is not split by child. A promoted cell's weight is its part of every
 sibling's along its path (`Tree::part`), and caps, room and `unfit` are
 decided for all the children promoted together: a walk that removed
