@@ -315,7 +315,7 @@ fn limits_change_in_a_full_machine() {
 
 /// An entry for `module` at version prefix `version`, capped at `mib` MiB
 /// (`None`: no cap).
-fn entry(module: &[u8], version: &[u8], mib: Option<u64>) -> Entry {
+pub(super) fn entry(module: &[u8], version: &[u8], mib: Option<u64>) -> Entry {
     Entry {
         module: Label::new(module).expect("a label"),
         version: Label::new(version).expect("a label"),
@@ -806,7 +806,7 @@ fn no_request_is_lost_to_a_suspension() {
 }
 
 /// The least limits of the test modules: 4 MiB and two sockets.
-const MIN: Limits = Limits {
+pub(super) const MIN: Limits = Limits {
     memory: 4 * MIB,
     cpu_ns: 0,
     sockets: 2,
@@ -829,7 +829,7 @@ const TWO: Budget = Budget {
 };
 
 /// A module budget for one child of 4 MiB.
-const ONE: Budget = Budget {
+pub(super) const ONE: Budget = Budget {
     children: 1,
     memory: 4 * MIB,
     cpu_ns: u64::MAX,

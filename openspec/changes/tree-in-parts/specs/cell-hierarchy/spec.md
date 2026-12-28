@@ -19,6 +19,27 @@ a kill leaving no cell of the subtree in the tree.
 - **WHEN** a cell with 4,000 descendants exits, its children's policy being `cascade`, while a cell of another domain counts its time slices
 - **THEN** every descendant ends, and that cell keeps getting slices throughout
 
+### Requirement: Cells below one that ended
+The descendants of a cell that ended SHALL stop at its end, but for the
+time slice each is in, or, if there is no memory to hold them stopped,
+once they are counted. Those promoted SHALL run again, whatever ends
+meanwhile. What came for them while they stood still SHALL reach them,
+sleeps and deadlines SHALL count that time, and it SHALL NOT count as CPU
+time they used. A cell that was to be promoted and is not SHALL end, with
+an audit record that says why.
+
+#### Scenario: A promoted cell misses nothing
+- **WHEN** a cell with thousands of descendants exits, and a child of it that will be promoted is sent a signal, and another's sleep ends, before they run again
+- **THEN** once promoted the first ends its wait with that signal, the second's sleep is over, and neither used CPU time meanwhile
+
+#### Scenario: An ancestor killed meanwhile
+- **WHEN** the ancestor a promoted cell goes to is killed before that cell runs again
+- **THEN** the cell is promoted out of it too, and runs
+
+#### Scenario: Handles that would leave a ceiling
+- **WHEN** a cell with thousands of descendants exits, and a handle on a child to be promoted would then break an exposure ceiling
+- **THEN** that child ends with its subtree, without running again, and the audit log says why
+
 ### Requirement: A closing subtree keeps its shape
 No child, module or copy SHALL be made in a closing subtree, nothing
 SHALL move into it or out of it but by the kill, suspend or end that
