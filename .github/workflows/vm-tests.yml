@@ -16,11 +16,15 @@ jobs:
           - {step: usage, load: 40, run: ktest}
           - {step: usage, load: 40, run: ktest-smp}
           - {step: usage, load: 12, run: ktest}
+          - {step: usage, load: 40, run: ktest-icount}
+          - {step: ktest, load: 0}
+          - {step: ktest-smp, load: 0}
+          - {step: ktest-icount, load: 0}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 7e522c9d03bedc6379bf75e636084d4e8eeec0f1 && git apply "$RUNNER_TEMP/usage.patch" && git diff --stat
+      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 28843ace20d61440d32020514279668a497caec9 && git apply "$RUNNER_TEMP/usage.patch" && git diff --stat
       - if: matrix.step == 'usage'
         run: |
           python3 -I - <<'P'
@@ -39,4 +43,4 @@ jobs:
           cargo xtask --arch x86_64 test --only ktest --accel tcg | tail -2
           for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
           end=$(($(date +%s) + 1200))
-          while [ $(date +%s) -lt $end ]; do timeout 400 cargo xtask --arch x86_64 test --only ${{ matrix.run }} --accel tcg > out.txt 2>&1 && echo "RUN ok" || { echo "RUN fail"; grep -a -B12 -A14 "FAILED" out.txt | cut -c1-240 | sed 's/^/LOG /'; }; done
+          while [ $(date +%s) -lt $end ]; do timeout 400 cargo xtask --arch x86_64 test --only ${{ matrix.run }} ${{ matrix.run != 'ktest-icount' && '--accel tcg' || '' }} > out.txt 2>&1 && echo "RUN ok" || { echo "RUN fail"; grep -a -B12 -A14 "FAILED" out.txt | cut -c1-240 | sed 's/^/LOG /'; }; done

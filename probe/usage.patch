@@ -1,270 +1,125 @@
 diff --git a/kernel/src/tests.rs b/kernel/src/tests.rs
-index 867f9d4..fd415c9 100644
+index fd415c9..1fc40ff 100644
 --- a/kernel/src/tests.rs
 +++ b/kernel/src/tests.rs
-@@ -210,6 +210,16 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
-         "no-smap",
-         self_check!(leaks::a_cell_has_no_descriptor_table_without_smap),
-     ),
-+    // Not failures: tests that compare CPU time with the clock, for a clock
-+    // that counts instructions, as a host's load decides them on any other.
-+    (
-+        "icount",
-+        &[
-+            ktest_case!(usage::a_cell_alone_counts_all_the_time),
-+            ktest_case!(shares::two_cells_count_all_the_time),
-+            ktest_case!(modules::the_shortest_modules_spend_their_cpu_time),
-+        ],
-+    ),
- ];
- 
- /// The test cases this boot runs: the self-check `selfcheck=NAME` of the
-diff --git a/kernel/src/tests/modules.rs b/kernel/src/tests/modules.rs
-index b4d21ac..3c98749 100644
---- a/kernel/src/tests/modules.rs
-+++ b/kernel/src/tests/modules.rs
-@@ -459,15 +459,21 @@ fn adds() {
- /// unpaid": an agent adds a spinning module over and over, whichever way
- /// each ends. What each used is gone from the module budget and from the
- /// agent's limit, what the agent may use itself stays, and the add that no
--/// longer fits is refused (`EDQUOT`), also when each has the least CPU
--/// time there is and ends past its limit. An agent saved or resumed on the
--/// way has what is left.
-+/// longer fits is refused (`EDQUOT`). An agent saved or resumed on the way
-+/// has what is left.
- fn modules_spend_their_cpu_time() {
-     let rounds = add_until_refused(2_000_000_000, 400_000_000, false);
-     assert!(rounds >= 5, "{rounds} modules for two seconds of CPU time");
-+    add_until_refused(2_000_000_000, 400_000_000, true);
-+    assert_eq!(crate::cell::open_sockets(), 0);
-+}
-+
-+/// The same when each module has the least CPU time there is and ends past
-+/// its limit. Under `-icount` only (step `ktest-icount`): the agent has 50 ms
-+/// for itself, and what a host stops the VM for counts as its time.
-+pub(super) fn the_shortest_modules_spend_their_cpu_time() {
-     let rounds = add_until_refused(50_000_000, 1, false);
-     assert!(rounds >= 1, "none fits");
--    add_until_refused(2_000_000_000, 400_000_000, true);
-     assert_eq!(crate::cell::open_sockets(), 0);
- }
- 
-diff --git a/kernel/src/tests/shares.rs b/kernel/src/tests/shares.rs
-index a4f199d..424d9c8 100644
---- a/kernel/src/tests/shares.rs
-+++ b/kernel/src/tests/shares.rs
-@@ -581,10 +581,22 @@ fn timers_no_thread_runs_for_are_charged() {
- }
- 
- /// Spec `scheduling`, "CPU time counted on request": two spinning roots, scheduled round robin,
--/// count the time one CPU gave them, within 5 %, the first slice from
-+/// count the time one CPU gave them and no more, the first slice from
- /// `GAP_NS` before it at most; a copy of one starts at nothing, and one that
- /// ended has no count.
- fn a_count_is_the_time_cells_ran() {
-+    counts_the_time(0);
-+}
-+
-+/// The same, and the two count all but 5 % of the time that passes. Under
-+/// `-icount` only (step `ktest-icount`): a host stops a VM between two slices
-+/// as well.
-+pub(super) fn two_cells_count_all_the_time() {
-+    counts_the_time(95);
-+}
-+
-+/// Two spinning cells run for a second and count at least `percent` of it.
-+fn counts_the_time(percent: u64) {
-     let mut host = Host::new();
-     let cells = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
-     let t0 = now_ns();
-@@ -594,13 +606,12 @@ fn a_count_is_the_time_cells_ran() {
-     while now_ns() - t0 < 1_000_000_000 {
-         host.step();
-     }
--    let counted: u64 = cells
--        .map(|id| host.count_cpu(id).expect("counted").ns)
--        .iter()
--        .sum();
-+    let counted = cells.map(|id| host.count_cpu(id).expect("counted").ns);
-+    assert!(counted.iter().all(|&ns| ns > 0), "both ran: {counted:?}");
-+    let counted: u64 = counted.iter().sum();
-     let passed = now_ns() - t0;
-     assert!(
--        counted <= passed + rhizo_sched::GAP_NS && counted >= passed / 100 * 95,
-+        counted <= passed + rhizo_sched::GAP_NS && counted >= passed / 100 * percent,
-         "{counted} ns counted of {passed}"
-     );
-     let copy = host.fork(cells[0], 1).expect("a copy")[0];
+@@ -216,6 +216,8 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
+         "icount",
+         &[
+             ktest_case!(usage::a_cell_alone_counts_all_the_time),
++            ktest_case!(usage::five_parts_end_within_a_second),
++            ktest_case!(usage::one_part_passes_over_cells_that_ended),
+             ktest_case!(shares::two_cells_count_all_the_time),
+             ktest_case!(modules::the_shortest_modules_spend_their_cpu_time),
+         ],
 diff --git a/kernel/src/tests/usage.rs b/kernel/src/tests/usage.rs
-index ae9a195..96fe41c 100644
+index 96fe41c..497289c 100644
 --- a/kernel/src/tests/usage.rs
 +++ b/kernel/src/tests/usage.rs
-@@ -99,20 +99,49 @@ fn a_row_says_what_a_cell_holds() {
- }
- 
- /// Spec `control-plane`, "What cells use": the CPU time of a cell goes on
--/// from what it was before a suspend, and does not grow meanwhile.
-+/// from what it was before a suspend, and does not grow meanwhile. Every
-+/// slice counts, for what it used of the cell's quota.
- fn a_suspended_cell_keeps_its_time() {
-+    keeps_its_time(0);
+@@ -209,12 +209,23 @@ fn keeps_its_time(percent: u64) {
+ /// with its next row, whatever cells the other CPUs run, and the parts show
+ /// every cell once.
+ fn a_part_ends_with_its_time() {
++    parts_end_with_their_time(u64::MAX);
 +}
 +
-+/// The same, and a cell alone counts at least 95 % of the time that passes:
-+/// little is lost between its slices. Under `-icount` only (step
-+/// `ktest-icount`): a host stops a VM between two slices as well.
-+pub(super) fn a_cell_alone_counts_all_the_time() {
-+    keeps_its_time(95);
++/// The same, all five parts within a second. Under `-icount` only (step
++/// `ktest-icount`): a host stops a VM for longer.
++pub(super) fn five_parts_end_within_a_second() {
++    parts_end_with_their_time(now_ns() + 1_000_000_000);
 +}
 +
-+/// A spinning cell runs, is suspended, and runs again: it counts at least
-+/// `percent` of each run.
-+fn keeps_its_time(percent: u64) {
-     const RUN: u64 = 300_000_000;
--    let run = |host: &mut Host| {
--        let t0 = now_ns();
-+    // Steps for `RUN`; `asked` is about the cell.
-+    let run = |host: &mut Host, asked: Asked| {
-+        let counts = |host: &mut Host| {
-+            let used = host.cpu_ns(asked.cell).expect("live");
-+            let counted = ask(host, asked).cpu.map_or(0, |c| c.ns);
-+            assert_eq!(counted, used, "counted, and used of its quota");
-+            counted
-+        };
-+        let (t0, mut before) = (now_ns(), counts(host));
-         while now_ns() - t0 < RUN {
-             host.step();
-+            let after = counts(host);
-+            assert!(after > before, "a slice that does not count");
-+            before = after;
-         }
-     };
++/// Five parts whose time is over show five spinning cells, by time `at`.
++fn parts_end_with_their_time(at: u64) {
      let mut host = Host::new();
-     let id = spawn(&mut host, "spin", &[]);
-+    let quota = Quota {
-+        cpu_ns: 1 << 60,
-+        ..Quota::DEFAULT
-+    };
-+    assert!(host.set_quota(id, quota));
-     let t0 = now_ns();
-     assert_eq!(row(&mut host, id).cpu, None, "the first question");
--    run(&mut host);
-+    run(&mut host, live(id));
-     let snapshot = host.suspend(id).expect("suspend");
-     let kept = host.left_counts();
-     assert_eq!(kept.len(), 1);
-@@ -128,7 +157,7 @@ fn a_suspended_cell_keeps_its_time() {
-     let first = first.cpu.expect("counted").ns;
-     let passed = now_ns() - t0;
-     assert!(
--        first >= RUN / 100 * 95 && first <= passed,
-+        first >= RUN / 100 * percent && first <= passed,
-         "{first} ns counted of {passed}"
-     );
-     let idle = now_ns();
-@@ -140,15 +169,15 @@ fn a_suspended_cell_keeps_its_time() {
-         .resume(snapshot, Resume::Lazy, true, false)
-         .expect("resume");
-     assert!(host.count_on(new, &kept[0].1));
--    run(&mut host);
-     let asked = Asked {
-         before: Some(kept[0].1),
-         ..live(new)
-     };
-+    run(&mut host, asked);
-     let both = ask(&mut host, asked).cpu.expect("counted");
-     let passed = now_ns() - t0;
-     assert!(
--        both.ns >= first + RUN / 100 * 95 && both.ns <= passed,
-+        both.ns >= first + RUN / 100 * percent && both.ns <= passed,
-         "{} ns after {first}, of {passed}",
-         both.ns
-     );
+     let cells: Vec<Asked> = (0..5)
+         .map(|_| live(spawn(&mut host, "spin", &[])))
+         .collect();
+     let mut shown = Vec::new();
+-    host.run_until(now_ns() + 1_000_000_000, |h| {
++    host.run_until(at, |h| {
+         let first = shown.len() as u32 + 1;
+         let part = Usages::new(h, first).expect("memory").late();
+         let (rows, next) = read(h, part, first, &cells).expect("memory");
+@@ -232,14 +243,32 @@ fn a_part_ends_with_its_time() {
+ /// Only a cell that lives is counted: asked about once it ended, it has no
+ /// row, and leaves nothing in the counts.
+ fn a_cell_that_ended_is_not_counted() {
++    ended_is_not_counted(false);
++}
++
++/// The same, in one part. Under `-icount` only (step `ktest-icount`): a part
++/// ends with its time, and a host that stops the VM uses it up.
++pub(super) fn one_part_passes_over_cells_that_ended() {
++    ended_is_not_counted(true);
++}
++
++/// Asks about a cell that lives between two that do not, `whole`: in one
++/// part.
++fn ended_is_not_counted(whole: bool) {
+     let mut host = Host::new();
+     let [gone, id] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+     assert!(host.kill(gone));
+-    let part = Usages::new(&mut host, 1).expect("memory");
+     let cells = [live(gone), live(id), live(u32::MAX)];
+-    let (rows, next) = read(&mut host, part, 1, &cells).expect("memory");
+-    assert_eq!(rows.iter().map(|r| r.cell).collect::<Vec<_>>(), [2]);
+-    assert_eq!(next, None);
++    let (mut shown, mut first) = (Vec::new(), Some(1));
++    while let Some(from) = first {
++        let part = Usages::new(&mut host, from).expect("memory");
++        let (rows, next) = read(&mut host, part, from, &cells).expect("memory");
++        shown.extend(rows.iter().map(|r| r.cell));
++        assert!(next.is_none_or(|next| next > from), "a part gets further");
++        assert!(!whole || next.is_none(), "one part: {next:?}");
++        first = next;
++    }
++    assert_eq!(shown, [2]);
+     let counted = [gone, id, u32::MAX].map(|id| host.uncount(id));
+     assert_eq!(counted, [false, true, false]);
+     assert!(host.kill(id));
 diff --git a/xtask/src/lib.rs b/xtask/src/lib.rs
-index 9c4d09d..8bc97f2 100644
+index 8bc97f2..2302cb6 100644
 --- a/xtask/src/lib.rs
 +++ b/xtask/src/lib.rs
-@@ -466,6 +466,7 @@ fn test_steps() -> Vec<&'static str> {
-         "boot",
-         "ktest",
-         "ktest-smp",
-+        "ktest-icount",
-         "ktest-node",
-         "ktest-packages",
-         "control",
-@@ -572,8 +573,11 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
-     let no_smap = arch::current() == arch::Arch::X86_64
-         && !args.vmm.requires_kvm()
-         && args.wants("ktest-no-smap");
-+    // Only QEMU counts instructions.
-+    let icount = !args.vmm.requires_kvm() && args.wants("ktest-icount");
-     let ktest_kernel = if args.wants("ktest")
-         || args.wants("ktest-smp")
-+        || icount
-         || no_smap
-         || q35
-         || !self_checks.is_empty()
-@@ -649,6 +653,24 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
-             reproduce(Vmm::QemuQ35, "ktest"),
+@@ -654,22 +654,25 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
          ));
      }
-+    if let (true, Some(kernel)) = (icount, &ktest_kernel) {
-+        jobs.push(Job::vm(
-+            args.vmm,
-+            "CPU time against a clock that counts instructions".into(),
-+            kernel.clone(),
-+            RunOptions {
-+                accel: Accel::Icount,
-+                memory_mib: KTEST_MEMORY_MIB,
-+                selfcheck: Some("icount"),
-+                ..opts
-+            },
-+            Check::Ktest {
-+                cpus: 1,
-+                egress: false,
-+            },
-+            args.reproduce("ktest-icount"),
-+        ));
-+    }
+     if let (true, Some(kernel)) = (icount, &ktest_kernel) {
+-        jobs.push(Job::vm(
+-            args.vmm,
+-            "CPU time against a clock that counts instructions".into(),
+-            kernel.clone(),
+-            RunOptions {
+-                accel: Accel::Icount,
+-                memory_mib: KTEST_MEMORY_MIB,
+-                selfcheck: Some("icount"),
+-                ..opts
+-            },
+-            Check::Ktest {
+-                cpus: 1,
+-                egress: false,
+-            },
+-            args.reproduce("ktest-icount"),
+-        ));
++        for cpus in [1, SMP_CPUS] {
++            jobs.push(Job::vm(
++                args.vmm,
++                format!("CPU time against a clock that counts instructions, CPUs: {cpus}"),
++                kernel.clone(),
++                RunOptions {
++                    cpus,
++                    accel: Accel::Icount,
++                    memory_mib: KTEST_MEMORY_MIB,
++                    selfcheck: Some("icount"),
++                    ..opts
++                },
++                Check::Ktest {
++                    cpus,
++                    egress: false,
++                },
++                args.reproduce("ktest-icount"),
++            ));
++        }
+     }
      if let (true, Some(kernel)) = (no_smap, &ktest_kernel) {
          for cpus in [1, SMP_CPUS] {
-             jobs.push(Job::vm(
-diff --git a/xtask/src/parts.rs b/xtask/src/parts.rs
-index fa13758..cd27d52 100644
---- a/xtask/src/parts.rs
-+++ b/xtask/src/parts.rs
-@@ -21,6 +21,10 @@ const COSTS: &[(&str, u32)] = &[
-     ("ktest-node", 4),
- ];
- 
-+/// Runs in the last part whatever the deal says: the first one also lints, so
-+/// it ends last.
-+const IN_LAST: &str = "ktest-icount";
-+
- fn cost(step: &str) -> u32 {
-     COSTS
-         .iter()
-@@ -44,6 +48,9 @@ pub fn parse(value: &str) -> Result<(usize, usize), String> {
- 
- /// The part (1 to `n`) that runs `step`, among `steps`.
- pub fn part_of(step: &str, steps: &[&str], n: usize) -> usize {
-+    if step == IN_LAST {
-+        return n.max(1);
-+    }
-     let mut order: Vec<&str> = steps.to_vec();
-     // Most expensive first; ties keep the list's order.
-     order.sort_by_key(|s| std::cmp::Reverse(cost(s)));
-@@ -86,6 +93,13 @@ mod tests {
-         }
-     }
- 
-+    #[test]
-+    fn the_first_part_leaves_the_counted_clock_to_the_last() {
-+        for n in 1..=5 {
-+            assert_eq!(part_of(IN_LAST, STEPS, n), n);
-+        }
-+    }
-+
-     #[test]
-     fn two_parts_share_the_cost() {
-         // CI's parts leave out the first, the host tests.
