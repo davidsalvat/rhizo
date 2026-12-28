@@ -11,6 +11,7 @@ mod dataset;
 mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
+mod saves;
 mod views;
 mod volumes;
 mod workloads;
@@ -23,6 +24,7 @@ pub use dataset::dataset;
 use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
+use saves::*;
 use views::*;
 use volumes::*;
 use workloads::*;
@@ -561,6 +563,22 @@ fn benchmarks(console: &mut impl Console) {
         crate::balloon::reported(),
         crate::balloon::again()
     );
+    // How long the steps of a save hold their CPU (task 3.1b of
+    // `speed-up-snapshot-transfers`): in timed runs only, and after the
+    // figures above, which the interpreter's memory would move.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && let Some(held) = saves()
+    {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-save-steps step_ns={} beside_ns={} sum_ns={} pages={} bytes={}",
+            held.step,
+            held.beside,
+            held.sum,
+            held.pages,
+            held.bytes
+        );
+    }
     // Memory a busy VM keeps backed after a burst (design D3 of
     // `report-what-stays-free`), in the first pass only, last but one: the
     // host reads the VMM's memory at its two marks.

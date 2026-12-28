@@ -253,39 +253,59 @@ fn line_or(
     }
 }
 
-/// A whole save and load of an agent beside a cell that spins, and the
-/// longest that cell waited for the CPU meanwhile (task 2.2 of
+/// A whole save of an agent, then a load, each beside a cell that spins, and
+/// the longest that cell waited for the CPU meanwhile (task 2.2 of
 /// `speed-up-snapshot-transfers`): breakdown lines, not in the table.
 fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> Result {
     let micros = |t0: Instant| t0.elapsed().as_secs_f64() * 1e6;
-    let run = |vm: &mut Vm, argv: &[&[u8]], input| match done(
-        vm,
-        &Request::Run(Run {
-            image: argv[0].to_vec(),
-            argv: argv.iter().map(|a| a.to_vec()).collect(),
-            input,
-            ..Run::default()
-        }),
-    )? {
-        (Body::Cell(cell), _) => Ok(cell),
-        (other, _) => Err(format!("`run` replied {other:?}")),
-    };
     let size = mib.to_string();
     let agent = run(vm, &[b"agent_state", size.as_bytes()], true)?;
     done(vm, &Request::Output(agent))?;
     line(vm, agent, &mut Vec::new(), "agent-ready ")?;
     done(vm, &Request::Suspend(agent))?;
-    // Longer than both transfers at a sixth of the CPU: its output and end
-    // would be dropped while a reply is awaited.
-    let ms = (3_000 + 250 * u32::from(mib)).to_string();
-    let spinner = run(vm, &[b"spin", b"gap", ms.as_bytes()], false)?;
-    done(vm, &Request::Output(spinner))?;
+    let spinner = spin(vm, mib)?;
     let t0 = Instant::now();
     let (bytes, _, _) = save(vm, vmm, agent, None)?;
     add(samples, "file_save_busy_us", "us", micros(t0));
+    let longest = longest_wait(vm, spinner)?;
+    add(samples, "file_save_cell_wait_us", "us", longest);
+    let spinner = spin(vm, mib)?;
     let t0 = Instant::now();
     let (copy, _) = load(vm, vmm, bytes)?;
     add(samples, "file_load_busy_us", "us", micros(t0));
+    let longest = longest_wait(vm, spinner)?;
+    add(samples, "file_load_cell_wait_us", "us", longest);
+    forget(vm, agent)?;
+    forget(vm, copy)
+}
+
+/// Runs a cell of `argv`.
+fn run(vm: &mut Vm, argv: &[&[u8]], input: bool) -> Result<u32> {
+    let request = Request::Run(Run {
+        image: argv[0].to_vec(),
+        argv: argv.iter().map(|a| a.to_vec()).collect(),
+        input,
+        ..Run::default()
+    });
+    match done(vm, &request)? {
+        (Body::Cell(cell), _) => Ok(cell),
+        (other, _) => Err(format!("`run` replied {other:?}")),
+    }
+}
+
+/// Starts a cell that spins for longer than a transfer of `mib` MiB takes at
+/// a sixth of the CPU: its output and end would be dropped while a reply is
+/// awaited.
+fn spin(vm: &mut Vm, mib: u16) -> Result<u32> {
+    let ms = (3_000 + 150 * u32::from(mib)).to_string();
+    let spinner = run(vm, &[b"spin", b"gap", ms.as_bytes()], false)?;
+    done(vm, &Request::Output(spinner))?;
+    Ok(spinner)
+}
+
+/// Waits for the end of `spinner` and forgets it; the longest it waited for
+/// the CPU, in microseconds.
+fn longest_wait(vm: &mut Vm, spinner: u32) -> Result<f64> {
     let mut out = Vec::new();
     loop {
         match vm.next(STEP).map(|e| match e {
@@ -299,16 +319,12 @@ fn beside_a_spinner(vm: &mut Vm, vmm: Vmm, mib: u16, samples: &mut Samples) -> R
         }
     }
     let text = String::from_utf8_lossy(&out);
-    let longest = text
-        .split_whitespace()
-        .next()
-        .and_then(|w| w.parse::<f64>().ok());
+    let longest = text.split_whitespace().next();
+    let longest = longest.and_then(|w| w.parse::<f64>().ok());
     let longest = longest.ok_or_else(|| format!("the spinner printed {text:?}"))?;
-    add(samples, "file_save_load_cell_wait_us", "us", longest);
-    // The spinner ended: one kill forgets it.
+    // It ended: one kill forgets it.
     done(vm, &Request::Kill(spinner))?;
-    forget(vm, agent)?;
-    forget(vm, copy)
+    Ok(longest)
 }
 
 /// When the bytes of a save reached the host: the guest's connection

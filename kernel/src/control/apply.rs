@@ -288,7 +288,7 @@ impl Server {
                         self.reap_as(audit::record);
                     }
                     Place::Suspended(snapshot) => {
-                        self.end_suspended(target, &snapshot);
+                        self.end_suspended(target, snapshot);
                     }
                     Place::Template(template) => {
                         self.host.drop_template(template);
@@ -715,15 +715,6 @@ pub(super) fn rules_text(rules: &[rhizo_control::Rule]) -> String {
         );
     }
     text
-}
-
-/// Ends transfer `m` before its last byte, for `why`.
-pub(super) fn cut(m: Moving, why: String) {
-    if let Ok((_, cut)) = &m.then {
-        record_cut(cut, m.stream.sent());
-    }
-    m.stream.cut();
-    failed(m.id, 0, Error::Failed, why);
 }
 
 /// Records that a save was cut with at most `left` bytes sent.
