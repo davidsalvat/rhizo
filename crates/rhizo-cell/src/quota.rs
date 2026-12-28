@@ -838,9 +838,12 @@ impl Meter {
 
     /// Of `pages` frames that are to replace those counted, and are taken
     /// before these go, how many the limit has set aside already; `None` if
-    /// they do not fit it beside the other kernel memory.
-    pub fn room_for(&self, pages: u64) -> Option<u64> {
-        let all = pages + self.heap.get().div_ceil(FRAME_SIZE);
+    /// they do not fit it beside the other kernel memory. `tables` of them are
+    /// for 2 MiB pages that no 2 MiB of memory is found for: the limit need
+    /// not hold these, or a cell that filled it with such pages could never
+    /// have others.
+    pub fn room_for(&self, pages: u64, tables: u64) -> Option<u64> {
+        let all = pages - tables + self.heap.get().div_ceil(FRAME_SIZE);
         (all <= self.cap.get()).then(|| pages.min(self.held()))
     }
 

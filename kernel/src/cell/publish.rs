@@ -251,11 +251,11 @@ impl Host {
         public: &mut impl FnMut(u64) -> bool,
     ) -> Result<Option<(u64, bool)>, CapError> {
         if let Some((cell, ..)) = self.templates.iter().find(|(c, ..)| c.id == id) {
-            let (shared, need) = needs(cell.root, true, public);
+            let (shared, need, tables) = needs(cell.root, true, public);
             let Some(meter) = self.aside_family(id) else {
                 return Ok(shared.then_some((need, false)));
             };
-            let own = meter.room_for(need).ok_or(CapError::NoMemory)?;
+            let own = meter.room_for(need, tables).ok_or(CapError::NoMemory)?;
             return Ok(Some((need - own, limited(meter))));
         }
         let Some((mut live, wake)) = self.take_cell(id) else {
@@ -282,11 +282,11 @@ impl Host {
     ) -> bool {
         if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             let old = PageTable::<Format>::from_root(cell.root);
-            let (shared, need) = needs(cell.root, true, public);
+            let (shared, need, tables) = needs(cell.root, true, public);
             let copy = |used: &Meter| sharing(true, || full_copy(&old, used, public));
             let held = self.held_aside.iter_mut().map(|h| (h.0, &mut h.1));
             if let Some((_, meter)) = held.into_iter().find(|h| h.0 == id && h.1.is_family()) {
-                let Some(own) = meter.room_for(need) else {
+                let Some(own) = meter.room_for(need, tables) else {
                     return false;
                 };
                 return aside.up_to(need - own, fit)
@@ -342,8 +342,9 @@ fn fit(frames: u64) -> bool {
 }
 
 /// Whether another cell may reach what private copies of the pages at `root`
-/// would copy, and the most frames these take, under [`SHARING`] if `locked`.
-fn needs(root: u64, locked: bool, public: &mut impl FnMut(u64) -> bool) -> (bool, u64) {
+/// would copy, the most frames these take, and how many of them are tables that
+/// its 2 MiB pages may not need, under [`SHARING`] if `locked`.
+fn needs(root: u64, locked: bool, public: &mut impl FnMut(u64) -> bool) -> (bool, u64, u64) {
     let pt = PageTable::<Format>::from_root(root);
     sharing(locked, || pt.copy_needs(&DirectMap, &KernelFrames, public))
 }
@@ -360,11 +361,11 @@ fn live_needs(live: &mut Live, public: &mut impl FnMut(u64) -> bool) -> Option<O
         return None;
     }
     live.demand.lazy = None;
-    let (shared, need) = needs(live.cell.root, live.shares, public);
+    let (shared, need, tables) = needs(live.cell.root, live.shares, public);
     if !shared {
         return Some(None);
     }
-    Some(Some((need, live.frames.room_for(need)?)))
+    Some(Some((need, live.frames.room_for(need, tables)?)))
 }
 
 /// [`Host::unshare`] for `live`, out of the scheduler (taken, or not yet

@@ -1610,9 +1610,11 @@ fn full_copy_shares_only_kept_pages<F: EntryFormat>() {
     // A 2 MiB page, one allocation here, is its frames and a table.
     let large = pages.iter().filter(|p| p.2 == PageSize::Large).count();
     let took = (w.frames.live() - live + large * ENTRIES as usize) as u64;
-    assert!(large > 0 && needs == (true, took), "{needs:?}, took {took}");
+    let large = large as u64;
+    assert!(large > 0);
+    assert_eq!(needs, (true, took, large));
     let alone = copy.copy_needs(&w.mem, &w.frames, &mut skip);
-    assert_eq!(alone, (false, took), "nothing shared");
+    assert_eq!(alone, (false, took, large), "nothing shared");
     for ((virt, phys, size, flags), source) in pages.iter().zip(&source_leaves) {
         assert_eq!(
             (*virt, *size, *flags),

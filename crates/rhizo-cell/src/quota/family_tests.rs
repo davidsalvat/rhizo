@@ -873,17 +873,18 @@ impl<F: EntryFormat> Machine<F> {
             };
             let cached = s.cached;
             let needs = pt.copy_needs(&s.mem, &&mut Ram::clone(&s.ram), &mut |p| p == cached);
-            let (shared, need) = needs;
-            (shared && s.cells[c].role != Role::Hosted).then_some(need)
+            let (shared, need, tables) = needs;
+            (shared && s.cells[c].role != Role::Hosted).then_some((need, tables))
         };
         let mut leaving = Vec::new();
         let (mut most, mut total) = (0, 0);
         for c in 0..self.cells.len() {
             let meter = &self.cells[c].meter;
-            let Some(need) = (moves >> c & 1 == 1).then(|| needs(self, c)).flatten() else {
+            let Some((need, tables)) = (moves >> c & 1 == 1).then(|| needs(self, c)).flatten()
+            else {
                 continue;
             };
-            let Some(own) = meter.room_for(need) else {
+            let Some(own) = meter.room_for(need, tables) else {
                 continue; // refused: past its limit
             };
             if limited(meter) {
@@ -906,7 +907,7 @@ impl<F: EntryFormat> Machine<F> {
         }
         for c in leaving {
             self.ram.neighbour += self.unpromised();
-            let Some(need) = needs(self, c) else {
+            let Some((need, tables)) = needs(self, c) else {
                 continue; // those it shared with have their own by now
             };
             let (mem, ram, cached) = (&mut self.mem, RefCell::new(&mut self.ram), self.cached);
@@ -915,7 +916,10 @@ impl<F: EntryFormat> Machine<F> {
                 unreachable!("found mapped");
             };
             let old = PageTable::<F>::from_root(old.root());
-            let own = cell.meter.room_for(need).expect("its limit holds it");
+            let own = cell
+                .meter
+                .room_for(need, tables)
+                .expect("its limit holds it");
             assert!(aside.up_to(need - own, |_| false), "enough set aside");
             let mem = RefCell::new(mem);
             let copy = |used: &Meter| {
@@ -1290,6 +1294,59 @@ fn a_large_page_needs_room_for_its_table() {
         assert_eq!(cell.used(), count);
         assert_eq!(RESERVE.frames(), u64::from(fits), "its table's");
         assert!(RESERVE.frames() <= ram.free_frames(), "and it is there");
+    }
+}
+
+/// A cell that fills its limit with 2 MiB pages may leave its domain: its limit
+/// need not hold the tables these need only in 4 KiB pages, but memory must
+/// before anything is copied. If a copy takes them, it counts them past the
+/// limit, one for each 2 MiB page and none more at a further move, the cell gets
+/// nothing until it is below, and what is set aside for the next copy is there
+/// all the same.
+#[test]
+fn a_full_cell_may_have_its_own_large_pages() {
+    let _serial = serial();
+    const HAS: u64 = 3 + LARGE_FRAMES;
+    for took in [HAS, HAS + 1] {
+        RESERVE.0.store(0, Ordering::Relaxed);
+        let mut cell = Meter::new(HAS, HAS);
+        assert_eq!(cell.room_for(HAS + 1, 0), None, "past its limit");
+        assert_eq!(cell.room_for(HAS + 1, 1), Some(0), "but for the table");
+        let mut aside = CopyRoom::default();
+        let admit = |free| {
+            move |n| {
+                RESERVE.add(if n <= free { n as i64 } else { 0 });
+                n <= free
+            }
+        };
+        assert!(!aside.up_to(HAS + 1, admit(HAS)), "no room for the table");
+        assert_eq!((RESERVE.frames(), cell.used()), (0, HAS), "as it was");
+        assert!(aside.up_to(HAS + 1, admit(HAS + 1)));
+        let copy = |used: &Meter| {
+            used.set_used(took);
+            Some(())
+        };
+        assert!(aside.replace(&mut cell, (HAS + 1, 0), copy, |(), _| {}));
+        assert_eq!(cell.used(), took);
+        if took > HAS {
+            assert_eq!(cell.room_for(took, 0), None, "a further move adds none");
+            assert!(!cell.charge(1), "nothing more past its limit");
+            let mut ram = Ram::default();
+            let mut cells = Metered::<_> {
+                frames: &mut ram,
+                meter: &cell,
+            };
+            assert_eq!(cells.alloc(), None);
+            cell.set_used(HAS - 1);
+            assert!(cell.charge(1), "until it is below");
+            cell.credit(1);
+            cell.set_used(took);
+        }
+        // The old pages are free, and the copy's no longer.
+        let free = HAS + 1 + HAS - took;
+        assert_eq!(RESERVE.frames(), free, "set aside, and there");
+        drop(aside);
+        assert_eq!(RESERVE.frames(), 0);
     }
 }
 

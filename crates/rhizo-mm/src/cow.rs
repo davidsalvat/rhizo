@@ -526,22 +526,22 @@ impl<F: EntryFormat> PageTable<F> {
     }
 
     /// What [`copy_lower_half`](Self::copy_lower_half) with the same `keep`
-    /// takes: whether another hierarchy may reach what it copies, and the
-    /// most frames, a 2 MiB page with the table it needs in 4 KiB pages. Only
-    /// read.
+    /// takes: whether another hierarchy may reach what it copies, the most
+    /// frames, and how many of them are the tables that its 2 MiB pages need
+    /// only if they are copied into 4 KiB pages. Only read.
     pub fn copy_needs(
         &self,
         mem: &impl PhysicalMemory,
         frames: &impl Frames,
         keep: &mut impl FnMut(u64) -> bool,
-    ) -> (bool, u64) {
+    ) -> (bool, u64, u64) {
         /// `writable`: as in `copy_lower_half`.
         #[allow(clippy::too_many_arguments)]
         fn walk<F: EntryFormat>(
             mem: &impl PhysicalMemory,
             frames: &impl Frames,
             keep: &mut impl FnMut(u64) -> bool,
-            needs: &mut (bool, u64),
+            needs: &mut (bool, u64, u64),
             table: u64,
             level: u32,
             entries: u64,
@@ -564,14 +564,13 @@ impl<F: EntryFormat> PageTable<F> {
                 if own || !keep(next) {
                     let size = leaf_size(level);
                     needs.0 |= frames.is_shared(next, size);
-                    needs.1 += match size {
-                        PageSize::Small => 1,
-                        _ => size.bytes() / FRAME_SIZE + 1,
-                    };
+                    let table = u64::from(size != PageSize::Small);
+                    needs.1 += size.bytes() / FRAME_SIZE + table;
+                    needs.2 += table;
                 }
             }
         }
-        let mut needs = (false, 1);
+        let mut needs = (false, 1, 0);
         walk::<F>(
             mem,
             frames,

@@ -43,7 +43,9 @@ impl CopyRoom {
     ///
     /// With a limit, as many are set aside here afterwards as before, at no
     /// moment free in between: what the old pages counted is free then, or
-    /// out of the pot, and the limit held it.
+    /// out of the pot, and the limit held it. Fewer by what the copy counts
+    /// past the limit and the old pages did not: tables of 2 MiB pages that
+    /// were copied into 4 KiB pages.
     pub fn replace<T>(
         &mut self,
         meter: &mut Meter,
@@ -51,7 +53,7 @@ impl CopyRoom {
         copy: impl FnOnce(&Meter) -> Option<T>,
         replace: impl FnOnce(T, &mut Meter),
     ) -> bool {
-        let (limit, room) = (meter.limit(), self.0);
+        let (limit, was, room) = (meter.limit(), meter.used(), self.0);
         RESERVE.add(meter.move_limit(limit - own) + own as i64);
         self.0 += own;
         let Some((new, used)) = self.copy(need, copy) else {
@@ -64,8 +66,9 @@ impl CopyRoom {
         meter.set_pages(used);
         change += meter.move_limit(limit);
         if limit < Quota::NONE.frames() {
-            change += room as i64 - self.0 as i64;
-            self.0 = room;
+            let back = room.saturating_sub(meter.used().saturating_sub(limit.max(was)));
+            change += back as i64 - self.0 as i64;
+            self.0 = back;
         }
         RESERVE.add(change);
         true

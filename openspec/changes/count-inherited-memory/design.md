@@ -359,27 +359,32 @@ asked.** A subtree that goes to another domain takes private copies of what
 it shares, public objects excepted, in two passes:
 
 1. The first copies nothing. It adds up what each cell's copies take, page
-   tables included and a 2 MiB page as D2 counts it, and refuses the move if
-   one cell's limit does not hold its own. What a limit leaves is set aside
-   for its cell already; the rest is set aside at once, or the move is
-   refused. A cell with a limit gives its old pages back as it copies, and
-   what they counted stays set aside for the next: for all of them it takes
-   the largest of their copies, not the sum. So does a template that is a
-   member of its family. One whose pages are the host's (D3), or a cell
-   without a limit, gives back nothing that is known beforehand: those are
-   added up. The
-   larger of the two figures is set aside. Then the scheduler is asked for the room the move needs,
-   and what it gives is let go again: taking a cell out for its copy may use
-   it.
+   tables included and a 2 MiB page as D2 counts it. The cell's limit has to
+   hold them, but for the tables of its 2 MiB pages: a copy takes these only
+   where no 2 MiB are free together, and a cell that filled its limit with such
+   pages could never leave its domain otherwise. They are set aside with the
+   rest, before anything is copied. If a copy does take them, the cell counts
+   them past its limit: at most one frame for each 2 MiB page. It gets nothing
+   more until it is below its limit, nor may it move again: its pages are 4 KiB
+   pages then, whose tables the limit has to hold. What a limit leaves is set
+   aside for its cell already; the rest is set aside at once, or the move is
+   refused. A cell with a limit gives its old pages back as it copies, and what
+   they counted stays set aside for the next, less what this one counts past
+   its limit: for all of them it takes the largest of their copies, not the
+   sum. So does a template that is a member of its family. A template whose
+   pages are the host's (D3) and a cell without a limit give back nothing that
+   is known beforehand: those are added up. The larger of the two figures is
+   set aside. Then the scheduler is asked for the room the move needs, and what
+   it gives is let go again: taking a cell out for its copy may use it.
 2. The second takes each cell out, those with a limit first, looks again at
-   what it needs, and copies out of what is set aside. What the copies did not take goes back at the
-   end, whatever comes of the move. The scheduler is asked again, now for the
-   move itself.
+   what it needs, and copies out of what is set aside. What the copies did not
+   take goes back at the end, whatever comes of the move. The scheduler is
+   asked again, now for the move itself.
 
-A template of the host's that shared with cells of the subtree alone finds itself alone at
-its turn and copies nothing. When memory has room for the largest copy but not
-for the templates' too, the move therefore goes on, and a template that does
-share with others then refuses it.
+A template of the host's that shared with cells of the subtree alone finds
+itself alone at its turn and copies nothing. When memory has room for the
+largest copy but not for the templates' too, the move therefore goes on, and a
+template that does share with others then refuses it.
 
 A move that shares nothing makes the first pass only, which is the look it
 took before.
