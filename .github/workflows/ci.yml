@@ -284,7 +284,9 @@ jobs:
         if: always()
         run: |
           if [ -f bench-results-icount.json ]; then
-            echo "::notice title=bench-icount-medians::$(jq -r '.metrics[] | "\(.name)/\(.guest)/\(.vmm // "-")=\(.median)"' bench-results-icount.json | tr '\n' ' ')"
+            # In pieces: GitHub cuts an annotation at 4096 characters.
+            jq -r '.metrics[] | "\(.name)/\(.guest)/\(.vmm // "-")=\(.median)"' bench-results-icount.json | tr '\n' ' ' | fold -s -w 4000 |
+              awk '{ printf "::notice title=bench-icount-medians-%d::%s\n", NR, $0 }'
           fi
       - name: Report the failure as an annotation
         if: failure()
