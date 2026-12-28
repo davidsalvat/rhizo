@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(domains_share_by_weight, 45),
     ktest_case!(root_weights_share_a_cpu, 25),
     ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
+    ktest_case!(cells_that_come_and_go_get_no_more, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
@@ -213,6 +214,52 @@ pub(super) fn root_weights_share_a_cpu() {
         a + b
     );
     for id in [heavy, light] {
+        assert!(host.kill(id));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `scheduling`, "Cells that come and go" and "On several CPUs": one
+/// spinning cell for each CPU, beside a sibling of ten times their weight
+/// whose children, twice as many, each end once they ran and are followed by
+/// another. Those that stay get at least half of their part.
+fn cells_that_come_and_go_get_no_more() {
+    let mut host = Host::new();
+    let n = crate::smp::count() as u32;
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 3 * n + 1);
+    let spec = |cells, weight| Spec {
+        weight,
+        ..child(u64::from(cells) + 1, 1u64 << (40 + cells), cells, u32::MAX)
+    };
+    let stay: Vec<u32> = (0..n)
+        .map(|_| spinner_under(&mut host, root, spec(0, 100)))
+        .collect();
+    let maker = spawn(&mut host, "idle", &[]);
+    host.adopt(maker, root, spec(2 * n, 1000), Actor::Host)
+        .expect("placed");
+    // It has no work itself, but its weight counts beside its children's.
+    let new = |host: &mut Host| spinner_under(host, maker, spec(0, 1000 / n as u16));
+    let mut come: Vec<u32> = (0..2 * n).map(|_| new(&mut host)).collect();
+    let (t0, mut theirs, mut ends) = (now_ns(), 0, 0);
+    while now_ns() < t0 + 1_000_000_000 {
+        let ran = |h: &mut Host| come.iter().position(|&c| h.cpu_ns(c) > Some(0));
+        host.run_until(t0 + 2_000_000_000, |h| ran(h).is_some());
+        let Some(at) = ran(&mut host) else { continue };
+        theirs += host.cpu_ns(come[at]).expect("live");
+        ends += 1;
+        assert!(host.kill(come[at]));
+        come[at] = new(&mut host);
+    }
+    let used = cpu_of(&mut host, &stay);
+    assert!(ends > 10, "{ends} ends");
+    // Of 100 for each and 1000 for the maker, half of which it leaves.
+    let part = u64::from(n) * (used + theirs) / u64::from(n + 5);
+    assert!(
+        2 * used >= part,
+        "those that stay got {used} ns of {part}, the {ends} others {theirs} ns"
+    );
+    for id in come.into_iter().chain([maker]).chain(stay).chain([root]) {
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
