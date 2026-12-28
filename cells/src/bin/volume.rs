@@ -364,6 +364,8 @@ fn close(fd: usize) {
 /// refused: how many it has, and the error.
 fn fill_blocks(fd: usize, from: usize) -> (usize, isize) {
     let mut data = [0; BLOCK];
+    let page = data.as_ptr() as usize % BLOCK;
+    if page == 0 { print(b"ALIGNED\n"); }
     for i in from.. {
         fill(&mut data, i * BLOCK);
         let n = pwrite(fd, &data, i * BLOCK);
@@ -512,6 +514,13 @@ fn read_full() -> usize {
     loop {
         let read = pread(fd as usize, &mut back, blocks * BLOCK);
         if read != BLOCK as isize {
+            if read != 0 {
+                print(b"GOT");
+                field(b"read", read.unsigned_abs());
+                field(b"negative", (read < 0) as usize);
+                field(b"block", blocks);
+                print(b"\n");
+            }
             check(read == 0, "the end of the file");
             close(fd as usize);
             return blocks;

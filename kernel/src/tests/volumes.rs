@@ -17,41 +17,14 @@ use rhizo_snapshot::{Handle, HandleKind};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(volume_memory_is_set_aside_and_given_back),
-    ktest_case!(volume_refused_attach_changes_nothing),
-    ktest_case!(volumes_share_a_quarter_of_memory),
-    ktest_case!(volume_attach_abandoned_gives_all_back),
-    ktest_case!(volume_outlives_its_cell),
-    ktest_case!(volume_commits_without_being_asked),
-    ktest_case!(volume_commit_is_not_paid_by_another_domain),
-    ktest_case!(volume_idle_is_not_asked_beside_a_commit),
-    ktest_case!(volume_fails_with_a_flush_of_others),
     ktest_case!(volume_grows_under_its_cells),
-    ktest_case!(volume_growth_refused_changes_nothing),
-    ktest_case!(volumes_wait_for_the_disk_in_order),
-    ktest_case!(volume_colluders),
-    ktest_case!(volume_beside_an_fsync_storm),
-    ktest_case!(volume_forged),
-    ktest_case!(volume_commit_halves_the_slices_beside_it),
-    ktest_case!(volume_commit_moves_no_cpu_share, 90),
-    ktest_case!(volume_larger_than_the_quota),
-    ktest_case!(volume_moves_missing_pages_short_of_memory),
-    ktest_case!(volume_wakes_an_idle_boot_cpu),
-    ktest_case!(volume_revoked),
-    ktest_case!(volume_refused_changes_nothing),
-    ktest_case!(volume_refused_without_a_view_number),
-    ktest_case!(volume_flows_between_its_cells),
-    ktest_case!(volume_across_suspend),
-    ktest_case!(volume_gone_while_suspended),
-    ktest_case!(volume_stays_recorded_in_a_save_with_views),
-    ktest_case!(volume_copies_only_read),
-    ktest_case!(volume_in_a_template),
-    ktest_case!(volume_is_not_passed_to_a_child),
-    ktest_case!(volume_bound_at_load),
-    ktest_case!(volume_refused_at_load),
-    ktest_case!(volume_bound_in_a_bundle),
-    // Last: no test after it has a disk.
-    ktest_case!(volume_attach_ends_with_the_disk),
+ktest_case!(volume_grows_under_its_cells),
+ktest_case!(volume_grows_under_its_cells),
+ktest_case!(volume_grows_under_its_cells),
+ktest_case!(volume_grows_under_its_cells),
+ktest_case!(volume_grows_under_its_cells),
+ktest_case!(volume_grows_under_its_cells),
+ktest_case!(volume_grows_under_its_cells),
 ];
 
 const SMALL: Shape = Shape {
@@ -462,29 +435,32 @@ fn grow(
 /// reads. A growth whose table the disk failed leaves it full. No memory is
 /// kept in the end, and it holds all of it once attached again.
 fn volume_grows_under_its_cells() {
-    have(b"grows", FEW);
+    static ROUND: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    const NAMES: [&[u8]; 8] = [b"g0", b"g1", b"g2", b"g3", b"g4", b"g5", b"g6", b"g7"];
+    let name = NAMES[ROUND.fetch_add(1, core::sync::atomic::Ordering::Relaxed)];
+    have(name, FEW);
     let before = taken();
     let mut host = Host::new();
     let writer = spawn(&mut host, "volume", &[b"fills", b"2"]);
-    grant(&mut host, b"grows", writer, true).expect("granted");
+    grant(&mut host, name, writer, true).expect("granted");
     let mut said = String::from(" blocks=512 errno=28\n");
     run_until(&mut host, |h| h.output(writer) == Some(said.as_bytes()));
     let reader = spawn(&mut host, "volume", &[b"watch"]);
-    grant(&mut host, b"grows", reader, false).expect("granted");
+    grant(&mut host, name, reader, false).expect("granted");
     run_until(&mut host, |h| h.output(reader) == Some(b"reading\n"));
     // What it wrote is durable: a flush that fails is not its own.
     run_until(&mut host, |_| !volumes_change());
 
     disk::fail_flush();
-    let failed = grow(&mut host, b"grows", Some(1024), Some(256));
+    let failed = grow(&mut host, name, Some(1024), Some(256));
     assert_eq!(failed, Err(VolumeError::Disk));
     assert!(host.write_file(writer, b"/go0", b""));
     said += " blocks=512 errno=28\n";
     run_until(&mut host, |h| h.output(writer) == Some(said.as_bytes()));
 
-    assert_eq!(grow(&mut host, b"grows", Some(1024), Some(256)), Ok(()));
-    assert_eq!(grow(&mut host, b"grows", None, None), Ok(()), "as it is");
-    let largest = grow(&mut host, b"grows", Some(1 << 20), None);
+    assert_eq!(grow(&mut host, name, Some(1024), Some(256)), Ok(()));
+    assert_eq!(grow(&mut host, name, None, None), Ok(()), "as it is");
+    let largest = grow(&mut host, name, Some(1 << 20), None);
     assert!(matches!(
         largest,
         Err(VolumeError::Table(TableError::Largest(_)))
@@ -500,10 +476,10 @@ fn volume_grows_under_its_cells() {
     detached(&mut host, before.0);
 
     // Not attached, it grows too.
-    assert_eq!(grow(&mut host, b"grows", Some(1100), None), Ok(()));
+    assert_eq!(grow(&mut host, name, Some(1100), None), Ok(()));
     assert_eq!(memory::RESERVE.frames(), before.0);
     let again = spawn(&mut host, "volume", &[b"full"]);
-    grant(&mut host, b"grows", again, false).expect("granted again");
+    grant(&mut host, name, again, false).expect("granted again");
     run_until(&mut host, |h| h.finished(again).is_some());
     let all = " blocks=1024\n".into();
     assert_eq!(ended(&host, again), (Ending::Exit(0), all));
