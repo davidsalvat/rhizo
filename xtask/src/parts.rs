@@ -21,6 +21,10 @@ const COSTS: &[(&str, u32)] = &[
     ("ktest-node", 4),
 ];
 
+/// Runs in the last part whatever the deal says: the first one also lints, so
+/// it ends last.
+const IN_LAST: &str = "ktest-icount";
+
 fn cost(step: &str) -> u32 {
     COSTS
         .iter()
@@ -44,6 +48,9 @@ pub fn parse(value: &str) -> Result<(usize, usize), String> {
 
 /// The part (1 to `n`) that runs `step`, among `steps`.
 pub fn part_of(step: &str, steps: &[&str], n: usize) -> usize {
+    if step == IN_LAST {
+        return n.max(1);
+    }
     let mut order: Vec<&str> = steps.to_vec();
     // Most expensive first; ties keep the list's order.
     order.sort_by_key(|s| std::cmp::Reverse(cost(s)));
@@ -83,6 +90,13 @@ mod tests {
                 let part = part_of(step, STEPS, n);
                 assert!((1..=n).contains(&part), "{step} in part {part} of {n}");
             }
+        }
+    }
+
+    #[test]
+    fn the_first_part_leaves_the_counted_clock_to_the_last() {
+        for n in 1..=5 {
+            assert_eq!(part_of(IN_LAST, STEPS, n), n);
         }
     }
 
