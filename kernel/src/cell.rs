@@ -83,7 +83,6 @@ mod snapshot;
 mod sockets;
 mod stopped;
 mod transfer;
-#[cfg(any(feature = "ktest", feature = "control"))]
 pub use saves::Saved;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
