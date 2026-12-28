@@ -10,6 +10,9 @@ one("    benchmarks(console);\n    // Again in retired","    benchmarks(console)
 s=s.replace(agent,agent+STOP)
 if how=='first':
     a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+agent+STOP)
+if how=='only':
+    x=s.index("    let s = suspend_resume();"); y=s.index("    );\n",x)+len("    );\n"); snap=s[x:y]
+    a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+agent+snap+STOP)
 if how=='old':
     def cut(a,b,new=''):
         global s
