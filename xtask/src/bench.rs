@@ -885,6 +885,7 @@ fn measure_cells(
         let (mut fork, mut fork_touch, mut template) = (Vec::new(), Vec::new(), Vec::new());
         let (mut export, mut import) = (Vec::new(), Vec::new());
         let (mut suspend_p90, mut suspend_diff) = (Vec::new(), Vec::new());
+        let mut after_export = Vec::new();
         let mut save_diff = Vec::new();
         let mut returned = Vec::new();
         let mut busy_backed = Vec::new();
@@ -1171,6 +1172,7 @@ fn measure_cells(
                         export.push(snap.export_ns as f64 / 1000.0);
                         import.push(snap.import_ns as f64 / 1000.0);
                         suspend_p90.push(snap.suspend_p90_ns as f64 / 1000.0);
+                        after_export.push(snap.suspend_after_export_ns as f64 / 1000.0);
                         snapshot_bytes = Some(snap.bytes);
                     }
                     pt_frames = Some(c.pt_frames);
@@ -1282,6 +1284,7 @@ fn measure_cells(
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
+            ("breakdown.suspend.after_export_us", "us", &mut after_export),
             ("density.returned_bytes", "bytes", &mut returned),
             ("density.busy_backed_bytes", "bytes", &mut busy_backed),
             ("cell.suspend_diff_us", "us", &mut suspend_diff),
@@ -2154,6 +2157,7 @@ struct SnapshotLine {
     export_ns: u64,
     import_ns: u64,
     suspend_p90_ns: u64,
+    suspend_after_export_ns: u64,
 }
 
 fn parse_snapshot_line(output: &str) -> Option<SnapshotLine> {
@@ -2173,6 +2177,7 @@ fn parse_snapshot_line(output: &str) -> Option<SnapshotLine> {
         export_ns: field("export_ns")?,
         import_ns: field("import_ns")?,
         suspend_p90_ns: field("suspend_p90_ns")?,
+        suspend_after_export_ns: field("suspend_after_export_ns")?,
     })
 }
 
@@ -5146,7 +5151,7 @@ mod tests {
     #[test]
     fn snapshot_line_is_parsed() {
         let out = "rhizo-snapshot suspend_ns=1 resume_ns=2 resume_eager_ns=3 resume_touch_ns=4 \
-                   bytes=5 export_ns=6 import_ns=7 suspend_p90_ns=8";
+                   bytes=5 export_ns=6 import_ns=7 suspend_p90_ns=8 suspend_after_export_ns=9";
         assert_eq!(
             parse_snapshot_line(out),
             Some(SnapshotLine {
@@ -5158,6 +5163,7 @@ mod tests {
                 export_ns: 6,
                 import_ns: 7,
                 suspend_p90_ns: 8,
+                suspend_after_export_ns: 9,
             })
         );
     }

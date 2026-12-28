@@ -4,7 +4,7 @@ use super::*;
 
 /// A fresh domain identifier: from the cells' own counter, so never 0 and
 /// never one another domain had in this boot.
-pub(super) fn fresh_domain() -> u32 {
+pub(in crate::cell) fn fresh_domain() -> u32 {
     let next = |id: u32| id.checked_add(1);
     NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
@@ -292,13 +292,14 @@ impl Host {
         // Its old limit is whole already, in use or set aside for it, its
         // modules and its children; without one, only what it uses is, and
         // its queues are not until they fill.
-        let (used, queues, tables) = match self.held_by(id) {
+        let aside = self.held_by(id);
+        if aside.is_none() && new.memory != 0 {
+            self.count_first(id);
+        }
+        let (used, queues, tables) = match aside {
             Some(held) => held,
             None => self
                 .with_live(id, |live| {
-                    if new.memory != 0 {
-                        count_first(live);
-                    }
                     let tables = match live.frames.limit() < Quota::NONE.frames() {
                         true => 0,
                         false => park::tables(live),
