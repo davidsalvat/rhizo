@@ -34,7 +34,7 @@ jobs:
           }
           [ ${{ matrix.v }} = o ] || python3 -I "$RUNNER_TEMP/before.py"
           git diff kernel/src/cell
-          for s in 4 5 6 7 8 9; do
+          for s in $(seq 10 21); do
             sed "s|^fn main() {|&\n    println!(\"cargo:rustc-link-arg-bins=--shuffle-sections=.text.*=$s\");|" "$RUNNER_TEMP/build.rs" > kernel/build.rs
             build r$s
           done
