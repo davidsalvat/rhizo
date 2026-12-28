@@ -218,16 +218,17 @@ impl Tables {
 /// The page tables a cell restored from `snapshot` takes, its root included.
 pub(super) fn tables_of(snapshot: &Snapshot) -> u64 {
     let (mut tables, mut count) = (Tables::default(), 1);
+    let within = |i: usize, end: u64| i < snapshot.pages() && snapshot.page(i).virt < end;
     let (mut i, pages) = (0, snapshot.pages());
     while i < pages {
         let page = snapshot.page(i);
         count += tables.of(&page);
         i += 1;
         // The others of the same last table, in at most nine looks.
-        if page.size == PageSize::Small {
-            let end = (page.virt | (PageSize::Large.bytes() - 1)) + 1;
+        let end = (page.virt | (PageSize::Large.bytes() - 1)) + 1;
+        if page.size == PageSize::Small && within(i, end) {
             for step in [256, 128, 64, 32, 16, 8, 4, 2, 1] {
-                if i + step <= pages && snapshot.page(i + step - 1).virt < end {
+                if within(i + step - 1, end) {
                     i += step;
                 }
             }
@@ -239,6 +240,38 @@ pub(super) fn tables_of(snapshot: &Snapshot) -> u64 {
         1 + pages.sum::<u64>()
     });
     count
+}
+
+/// The frames that `snapshot` alone holds, which a memory limit counts.
+pub(super) fn own_pages(snapshot: &Snapshot) -> u64 {
+    let own = |p: &Page<'_>| match p.data {
+        Data::Frame(phys) => !is_kept(phys) && !KernelFrames.is_shared(phys, p.size),
+        Data::Bytes(_) => false,
+    };
+    let pages = (0..snapshot.pages()).map(|i| snapshot.page(i));
+    pages.filter(own).map(|p| counts(p.size, false)).sum()
+}
+
+/// Before the first limit of `live` (design D2 of
+/// `count-inherited-memory`): what it shares with other cells becomes the
+/// host's, and it counts the rest. One that never shared counts right.
+pub(super) fn count_first(live: &mut Live) {
+    if !live.shares || live.frames.is_family() || live.frames.limit() < Quota::NONE.frames() {
+        return;
+    }
+    let mut own = rhizo_cell::quota::Own::default();
+    let mut see = |f: &mut KernelFrames, phys, size, shared| own.see(f, phys, size, shared);
+    let tables = park::tables(live);
+    sharing(true, || match &live.parked {
+        Some(list) => list.for_each_held::<Format, _>(&DirectMap, &mut KernelFrames, &mut see),
+        None => PageTable::<Format>::from_root(live.cell.root).for_each_held(
+            &DirectMap,
+            &mut KernelFrames,
+            &mut see,
+        ),
+    });
+    own.pages += tables;
+    live.frames.count_own(&own);
 }
 
 impl Lazy {
@@ -415,8 +448,17 @@ impl Lazy {
             }
             let page = self.snapshot.page(i);
             let shared = match page.data {
-                Data::Frame(phys) if member => is_kept(phys),
-                Data::Frame(phys) => KernelFrames.is_shared(phys, page.size),
+                Data::Frame(phys) if is_kept(phys) => true,
+                Data::Frame(_) if member => false,
+                // Shared since before its first limit: the host's (design
+                // D2 of `count-inherited-memory`).
+                Data::Frame(phys) => {
+                    let shared = KernelFrames.is_shared(phys, page.size);
+                    if shared {
+                        KernelFrames.keep(phys, page.size);
+                    }
+                    shared
+                }
                 Data::Bytes(_) => false,
             };
             self.pending[i] &= !COUNTED;

@@ -2542,9 +2542,22 @@ fn round_trip<F: EntryFormat>(
     let list = pt.park(&mut w.mem, &mut w.frames).ok().expect("parked");
     assert_eq!(list.len(), entries.iter().filter(|e| !e.3).count());
     assert_eq!(w.frames.live(), live - own, "only the own tables freed");
+    let mut held = Vec::new();
+    list.for_each_held::<F, _>(&w.mem, &mut w.frames, &mut |_, p, s, sh| {
+        held.push((p, s, sh))
+    });
+    let tables = list.tables();
     let pt = list.unpark(&mut w.mem, &mut w.frames, kernel).unwrap();
     let kept = needed(&entries);
     assert_eq!(dump(&w.mem, &pt), kept);
+    let own = own_tables(&w.mem, &pt);
+    assert_eq!(tables, own.len() as u64, "the tables it builds");
+    let mut again = Vec::new();
+    pt.for_each_held(&w.mem, &mut w.frames, &mut |_, p, s, sh| {
+        again.push((p, s, sh))
+    });
+    again.retain(|(p, ..)| !own.contains(p));
+    assert_eq!(held, again, "the list holds what the tables lead to");
     assert_eq!(others(w, &pt), refs);
     let dropped = entries.len() - kept.len();
     assert_eq!(w.frames.live(), live - dropped, "empty own tables dropped");
