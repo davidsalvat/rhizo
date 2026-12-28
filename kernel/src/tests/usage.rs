@@ -209,12 +209,23 @@ fn keeps_its_time(percent: u64) {
 /// with its next row, whatever cells the other CPUs run, and the parts show
 /// every cell once.
 fn a_part_ends_with_its_time() {
+    parts_end_with_their_time(u64::MAX);
+}
+
+/// The same, all five parts within a second. Under `-icount` only (step
+/// `ktest-icount`): a host stops a VM for longer.
+pub(super) fn five_parts_end_within_a_second() {
+    parts_end_with_their_time(now_ns() + 1_000_000_000);
+}
+
+/// Five parts whose time is over show five spinning cells, by time `at`.
+fn parts_end_with_their_time(at: u64) {
     let mut host = Host::new();
     let cells: Vec<Asked> = (0..5)
         .map(|_| live(spawn(&mut host, "spin", &[])))
         .collect();
     let mut shown = Vec::new();
-    host.run_until(now_ns() + 1_000_000_000, |h| {
+    host.run_until(at, |h| {
         let first = shown.len() as u32 + 1;
         let part = Usages::new(h, first).expect("memory").late();
         let (rows, next) = read(h, part, first, &cells).expect("memory");
@@ -232,14 +243,32 @@ fn a_part_ends_with_its_time() {
 /// Only a cell that lives is counted: asked about once it ended, it has no
 /// row, and leaves nothing in the counts.
 fn a_cell_that_ended_is_not_counted() {
+    ended_is_not_counted(false);
+}
+
+/// The same, in one part. Under `-icount` only (step `ktest-icount`): a part
+/// ends with its time, and a host that stops the VM uses it up.
+pub(super) fn one_part_passes_over_cells_that_ended() {
+    ended_is_not_counted(true);
+}
+
+/// Asks about a cell that lives between two that do not, `whole`: in one
+/// part.
+fn ended_is_not_counted(whole: bool) {
     let mut host = Host::new();
     let [gone, id] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
     assert!(host.kill(gone));
-    let part = Usages::new(&mut host, 1).expect("memory");
     let cells = [live(gone), live(id), live(u32::MAX)];
-    let (rows, next) = read(&mut host, part, 1, &cells).expect("memory");
-    assert_eq!(rows.iter().map(|r| r.cell).collect::<Vec<_>>(), [2]);
-    assert_eq!(next, None);
+    let (mut shown, mut first) = (Vec::new(), Some(1));
+    while let Some(from) = first {
+        let part = Usages::new(&mut host, from).expect("memory");
+        let (rows, next) = read(&mut host, part, from, &cells).expect("memory");
+        shown.extend(rows.iter().map(|r| r.cell));
+        assert!(next.is_none_or(|next| next > from), "a part gets further");
+        assert!(!whole || next.is_none(), "one part: {next:?}");
+        first = next;
+    }
+    assert_eq!(shown, [2]);
     let counted = [gone, id, u32::MAX].map(|id| host.uncount(id));
     assert_eq!(counted, [false, true, false]);
     assert!(host.kill(id));
