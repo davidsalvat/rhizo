@@ -582,7 +582,7 @@ fn over(meter: &Meter, limit: u64) -> u64 {
 pub(super) fn own_tables(root: u64, meter: &Meter) -> bool {
     let pt = PageTable::<Format>::from_root(root);
     let own = || pt.unshare_tables(&mut DirectMap, &mut cell_frames(meter));
-    sharing(true, || meter.restoring(own)).is_ok()
+    sharing(true, || meter.restoring(0, own)).is_ok()
 }
 
 /// Copies of a live cell, made by [`Host::copies`].
