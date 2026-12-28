@@ -58,6 +58,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_reserved_root_resumes_beside_a_hog),
     ktest_case!(a_page_shared_as_it_comes_back_counts),
     ktest_case!(a_full_copy_of_a_template_resumes_beside_a_hog),
+    ktest_case!(a_first_limit_while_suspended),
+    ktest_case!(a_first_limit_while_running),
+    ktest_case!(a_first_limit_while_parked),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1827,5 +1830,129 @@ fn a_full_copy_of_a_template_resumes_beside_a_hog() {
         let back = resumed_beside_a_hog(&mut host, copy, mode);
         until_said(&mut host, back, b"gone\n");
         takes(&mut host, promised, 32);
+    }
+}
+
+/// Gives cell `id`, running or suspended, a limit of `frames`.
+fn first_limit(host: &mut Host, id: u32, frames: u64) {
+    let old = host.tree().get(id).expect("a cell").limits();
+    let limits = rhizo_cap::Limits {
+        memory: frames.saturating_mul(FRAME_SIZE),
+        ..old
+    };
+    host.set_tree_limits(id, limits, rhizo_cap::Actor::Host)
+        .expect("it fits");
+}
+
+/// Spec `isolation`, "First limit while suspended": a cell without a limit
+/// that gets one as it is suspended, at what it uses, alone or sharing its
+/// pages with a copy, is resumed beside a full machine with its memory.
+fn a_first_limit_while_suspended() {
+    // Without what the snapshot tells, more is set aside, not less.
+    for (mode, forked, told) in [
+        (Resume::Lazy, false, true),
+        (Resume::Eager, false, true),
+        (Resume::Lazy, true, true),
+        (Resume::Eager, true, true),
+        (Resume::Lazy, true, false),
+    ] {
+        let mut host = Host::new();
+        let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+        let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+        until_said(&mut host, id, b"filled\n");
+        // Suspended, it holds its pages and needs no memory to run.
+        let copy = forked.then(|| host.fork(id, 1).expect("a copy")[0]);
+        let _copy = copy.map(|c| host.suspend(c).expect("suspended"));
+        assert!(host.write_file(id, b"/go", b""));
+        until_said(&mut host, id, b"exhausted\n");
+        assert!(host.write_file(id, b"/back", b""));
+        let snapshot = host.suspend(id).expect("suspended");
+        let uses = host.charged_frames(id).expect("suspended");
+        let before = memory::RESERVE.promised();
+        if told {
+            host.count_suspended(&snapshot);
+        }
+        first_limit(&mut host, id, uses);
+        assert!(memory::RESERVE.promised() > before, "its page tables");
+        aside_is_free();
+        let hog = spawn(&mut host, "hog", &[b"hold"]);
+        until_said(&mut host, hog, b"exhausted\n");
+        let back = host
+            .resume(snapshot, mode, true, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        aside_is_free();
+        until_said(&mut host, back, b"gone\n");
+        aside_is_free();
+        takes(&mut host, promised, 32);
+    }
+}
+
+/// Spec `isolation`, "First limit beside a copy": a cell without a limit
+/// that shares its pages with a copy, and gets a limit, adds nothing to what
+/// is set aside as it gives back pages the copy still holds.
+fn a_first_limit_while_running() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+    until_said(&mut host, id, b"filled\n");
+    // Suspended, it holds its pages and needs no memory to run.
+    let copy = host.fork(id, 1).expect("a copy")[0];
+    let _copy = host.suspend(copy).expect("suspended");
+    first_limit(&mut host, id, 32 * (1 << 20) / FRAME_SIZE);
+    aside_is_free();
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    for (file, said) in [(&b"/go"[..], &b"exhausted\n"[..]), (b"/back", b"gone\n")] {
+        assert!(host.write_file(id, file, b""));
+        until_said(&mut host, id, said);
+        aside_is_free();
+    }
+    takes(&mut host, promised, 32);
+}
+
+/// Spec `isolation`, "First limit while parked": a parked cell counts what
+/// a live one does at its first limit, alone or beside a copy, also while a
+/// notice waits for it, and wakes beside a full machine.
+fn a_first_limit_while_parked() {
+    use rhizo_cell::signals::SIGRTMIN;
+    let free = |taken: Vec<u64>| memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    for forked in [false, true] {
+        let mut counts = [0; 2];
+        for (parked, count) in [false, true].into_iter().zip(&mut counts) {
+            let mut host = Host::new();
+            let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+            until_said(&mut host, id, b"filled\n");
+            let copy = forked.then(|| host.fork(id, 1).expect("a copy")[0]);
+            let _copy = copy.map(|c| host.suspend(c).expect("suspended"));
+            if parked {
+                super::density::park_when_waiting(&mut host, id);
+                let taken = take_all();
+                assert!(Host::file_signal(id, SIGRTMIN));
+                host.post_notices();
+                assert!(host.is_parked(id), "the notice waits");
+                free(taken);
+            }
+            // Set, lifted and set again: it counts the same.
+            let limit = 32 * (1 << 20) / FRAME_SIZE;
+            for frames in [limit, u64::MAX, limit] {
+                first_limit(&mut host, id, frames);
+                aside_is_free();
+            }
+            *count = host.counted_frames(id).expect("live");
+            if !parked {
+                continue;
+            }
+            assert!(host.is_parked(id), "looked at as it is");
+            let taken = take_all();
+            host.run_until(crate::cell::now_ns() + 10_000_000_000, |h| {
+                h.finished(id).is_some()
+            });
+            let ending = host.finished(id).map(|f| f.ending);
+            free(taken);
+            assert_eq!(ending, Some(Ending::Signal(SIGRTMIN.into())), "woken");
+        }
+        // Tables that lead to nothing are not built again.
+        let [live, parked] = counts;
+        assert!(parked <= live && live - parked <= 4, "{parked} of {live}");
     }
 }

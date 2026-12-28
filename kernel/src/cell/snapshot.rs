@@ -10,6 +10,24 @@ pub use restore::*;
 use rhizo_snapshot::UNKNOWN_GENERATION;
 
 impl Host {
+    /// Before the host gives the suspended cell of `snapshot` its first
+    /// memory limit: what that counts (design D2 of
+    /// `count-inherited-memory`), so that no more is set aside than the cell
+    /// may take. Without this call its whole limit is.
+    pub fn count_suspended(&mut self, snapshot: &Snapshot) {
+        let id = snapshot.origin();
+        if self.held_aside.iter().any(|h| h.0 == id) {
+            return;
+        }
+        if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+            let own = match snapshot.meter().is_some() {
+                true => s.frames,
+                false => own_pages(snapshot) + s.heap.div_ceil(FRAME_SIZE),
+            };
+            s.first = (own, tables_of(snapshot));
+        }
+    }
+
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
@@ -148,14 +166,22 @@ impl Host {
         }
         let (used, limit) = (live.frames.used(), live.frames.limit());
         let queues = live.frames.queues();
+        let heap =
+            (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes() + live.fs.lent());
+        // At most this many tables; of its pages, only a family tells.
+        let most = 1 + 3 * snapshot.pages() as u64;
+        let first = match mapped.is_some() {
+            true => (used, most.min(used)),
+            false => (heap.div_ceil(FRAME_SIZE), most),
+        };
         self.suspended.push(Suspended {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
+            first,
             // Its tables are counted as they come back, and what it copied
             // while others held the old ones is all its own then.
-            heap: (live.frames.heap())
-                .saturating_sub(parked + live.fs.own_bytes() + live.fs.lent()),
+            heap,
             queues,
             sockets: live.fs.sockets_held(),
             resized: false,
