@@ -254,8 +254,8 @@ impl Default for Spec {
 }
 
 /// A cell's policies: egress (design D7), exposure ceiling (D8), label,
-/// CPU weight and cap (D23), exclusive CPU set (D17) and module policy
-/// (design D3 of `add-cell-modules`). Shared by the
+/// CPU weight (D23; its cap is in its node), exclusive CPU set (D17) and
+/// module policy (design D3 of `add-cell-modules`). Shared by the
 /// cells that have the same ones (a cell's copies, every cell with the
 /// defaults) and replaced, never changed, so a socket can keep the policy
 /// it was made under.
@@ -265,7 +265,6 @@ pub struct Policy {
     pub ceiling: Egress,
     pub label: Label,
     pub weight: u16,
-    pub cpu_max: u32,
     pub cpus: u64,
     pub modules: modules::Policy,
 }
@@ -277,7 +276,6 @@ impl Policy {
         ceiling: Egress::None,
         label: Label(None),
         weight: WEIGHT_DEFAULT,
-        cpu_max: u32::MAX,
         cpus: 0,
         modules: modules::Policy::EMPTY,
     };
@@ -294,9 +292,14 @@ pub struct Node {
     next_sibling: u32,
     domain: u32,
     pid: u32,
+    /// The CPU cap of its subtree (design D23), here so that lowering it
+    /// takes no memory (design D4 of `share-narrowed-policies`).
+    cpu_max: u32,
     children: u16,
-    depth: u8,
-    on_parent_end: OnParentEnd,
+    /// Its depth, or [`GONE`], and [`PROMOTES`]: read and written through
+    /// [`level`](Self::level), [`on_parent_end`](Self::on_parent_end) and
+    /// their setters only.
+    place: u8,
     /// [`MODULE`], [`MODULED`], and the bits of the walks over a subtree
     /// ([`SEALED`], [`CLOSING`], [`PENDING`], [`DEAD`]).
     flags: u8,
@@ -363,7 +366,24 @@ impl Node {
         Mode::Reserved
     }
     pub fn on_parent_end(&self) -> OnParentEnd {
-        self.on_parent_end
+        match self.place & PROMOTES {
+            0 => OnParentEnd::Cascade,
+            _ => OnParentEnd::Promote,
+        }
+    }
+    fn set_on_parent_end(&mut self, policy: OnParentEnd) {
+        self.place = place(self.level(), policy);
+    }
+    /// Its depth as stored, which a promotion may still have to lower
+    /// ([`Tree::standing`]).
+    fn level(&self) -> u8 {
+        self.place & !PROMOTES
+    }
+    fn set_level(&mut self, depth: u8) {
+        self.place = place(depth, self.on_parent_end());
+    }
+    fn is_gone(&self) -> bool {
+        self.place == GONE // [`Tree::bury`] leaves no other bit
     }
     pub fn egress(&self) -> &Egress {
         &self.policy.egress
@@ -380,7 +400,7 @@ impl Node {
     /// The CPU cap of a root, which waits for no promotion's record; `None`
     /// for a child, whose cap its tree reads ([`Tree::standing`]).
     pub fn root_cap(&self) -> Option<u32> {
-        self.is_root().then(|| self.policy.cpu_max)
+        self.is_root().then_some(self.cpu_max)
     }
     pub fn cpus(&self) -> u64 {
         self.policy.cpus
@@ -431,7 +451,7 @@ impl Node {
 #[cfg(test)]
 impl Node {
     pub(crate) fn depth(&self) -> u8 {
-        self.depth
+        self.level()
     }
     pub(crate) fn domain(&self) -> u32 {
         self.domain
@@ -440,7 +460,7 @@ impl Node {
         self.pid
     }
     pub(crate) fn cpu_max(&self) -> u32 {
-        self.policy.cpu_max
+        self.cpu_max
     }
     pub(crate) fn policy(&self) -> &Arc<Policy> {
         &self.policy
@@ -485,8 +505,8 @@ pub struct Change {
     /// The CPU time each of `sub` used, spent before it moves (design D7 of
     /// `spend-module-cpu-time`); empty if none used any.
     used: Vec<u64>,
-    /// The subtree's policies after the change, in its order (empty: as
-    /// they are).
+    /// The subtree's policies after the change, in its order: of all its
+    /// cells, of its top alone, or of none if they stay as they are.
     policies: Vec<Arc<Policy>>,
     /// `sub` sorted, each with its place there, while `policies` is not
     /// empty: the new policies looked up by cell.
@@ -505,6 +525,9 @@ struct Move {
     now: u64,
     /// The top's depth there.
     depth: u8,
+    /// The cap there: every cell of the subtree gets the smaller of its own
+    /// and this.
+    cap: u32,
     /// The domain it joins, if it leaves its own.
     domain: Option<u32>,
     /// Promoted at a cell's request: its root, and the policies of both
@@ -538,13 +561,25 @@ impl Change {
     }
 }
 
-/// `sub` sorted with each one's place in it, if `policies` change.
+/// Whether `p` is within `egress` and `ceiling` already, for a cell below
+/// one with these.
+fn stays(p: &Policy, egress: &Egress, ceiling: &Egress) -> bool {
+    p.egress.stays_below(egress) && p.ceiling.stays_below(ceiling) && p.cpus == 0
+}
+
+/// The cells of `sub` whose `policies` change, sorted, with each one's
+/// place in it.
 fn places(sub: &[u32], policies: &[Arc<Policy>], hold: Room) -> Result<Vec<(u32, u32)>, Error> {
     let mut places = Vec::new();
     if !policies.is_empty() {
-        ask(hold, sub.len() * size_of::<(u32, u32)>())?;
-        reserve(&mut places, sub.len())?;
-        places.extend(sub.iter().enumerate().map(|(k, &c)| (c, k as u32)));
+        ask(hold, policies.len() * size_of::<(u32, u32)>())?;
+        reserve(&mut places, policies.len())?;
+        places.extend(
+            sub[..policies.len()]
+                .iter()
+                .enumerate()
+                .map(|(k, &c)| (c, k as u32)),
+        );
         places.sort_unstable();
     }
     Ok(places)
@@ -791,15 +826,27 @@ impl Policed {
 /// Whether `n` is a root without a memory limit, which no reservation
 /// holds (counted in [`Tree::unreserved`]).
 fn unreserved(n: &Node) -> bool {
-    n.parent == HOST && n.depth != GONE && n.limits.memory == u64::MAX
+    n.parent == HOST && !n.is_gone() && n.limits.memory == u64::MAX
 }
 
 /// The depth of a gone node, which no cell has.
-const GONE: u8 = u8::MAX;
+const GONE: u8 = PROMOTES - 1;
+/// The bit of [`Node::place`] of a cell promoted when its parent ends.
+const PROMOTES: u8 = 1 << 7;
 /// Nodes moved at once rather than leaving a gone node: as cheap (1 KiB)
 /// and the tree stays without gaps where few cells follow.
 const NEAR: usize = 16;
 const _: () = assert!(DEPTH_MAX < GONE);
+
+/// [`Node::place`] of a cell at `depth`, which is within its bound, with
+/// `policy`.
+fn place(depth: u8, policy: OnParentEnd) -> u8 {
+    assert!(depth <= DEPTH_MAX, "a depth past its bound");
+    match policy {
+        OnParentEnd::Cascade => depth,
+        OnParentEnd::Promote => depth | PROMOTES,
+    }
+}
 
 /// Trees are equal when they hold the same cells, wherever their gone
 /// nodes are and whatever their cells asked for.
@@ -898,7 +945,7 @@ impl Tree {
 
     fn index(&self, id: u32) -> Option<usize> {
         let i = self.nodes.binary_search_by_key(&id, |n| n.id).ok()?;
-        (self.nodes[i].depth != GONE).then_some(i)
+        (!self.nodes[i].is_gone()).then_some(i)
     }
 
     /// Leaves a gone node in place of the cell at `i`, which keeps its
@@ -911,9 +958,9 @@ impl Tree {
             next_sibling: HOST,
             domain: 0,
             pid: 0,
+            cpu_max: u32::MAX,
             children: 0,
-            depth: GONE,
-            on_parent_end: OnParentEnd::Cascade,
+            place: GONE,
             flags: 0,
             limits: Limits::ZERO,
             policy: self.default.clone(),
@@ -926,7 +973,7 @@ impl Tree {
     /// its share of one pass over the tree.
     fn tidy(&mut self) {
         if self.gone > self.len() {
-            self.nodes.retain(|n| n.depth != GONE);
+            self.nodes.retain(|n| !n.is_gone());
             self.gone = 0;
         }
     }
@@ -936,10 +983,10 @@ impl Tree {
     /// kernel, whose identifiers are fresh) first drops the gone nodes.
     fn find(&mut self, id: u32) -> Result<usize, usize> {
         let at = self.nodes.binary_search_by_key(&id, |n| n.id);
-        if !at.is_ok_and(|i| self.nodes[i].depth == GONE) {
+        if !at.is_ok_and(|i| self.nodes[i].is_gone()) {
             return at;
         }
-        self.nodes.retain(|n| n.depth != GONE);
+        self.nodes.retain(|n| !n.is_gone());
         self.gone = 0;
         self.nodes.binary_search_by_key(&id, |n| n.id)
     }
@@ -976,14 +1023,14 @@ impl Tree {
 
     /// Every node, by identifier.
     pub fn iter(&self) -> impl Iterator<Item = &Node> {
-        self.nodes.iter().filter(|n| n.depth != GONE)
+        self.nodes.iter().filter(|n| !n.is_gone())
     }
 
     /// The module children numbered above `id`, in the order of their
     /// numbers; of the subtree of cell `top` only, if given.
     pub fn modules_after(&self, id: u32, top: Option<u32>) -> impl Iterator<Item = u32> + '_ {
         let first = self.nodes.partition_point(|n| n.id <= id);
-        let after = self.nodes[first..].iter().filter(|n| n.depth != GONE);
+        let after = self.nodes[first..].iter().filter(|n| !n.is_gone());
         after
             .filter(move |n| n.is_module() && top.is_none_or(|t| self.is_ancestor(t, n.id)))
             .map(|n| n.id)
@@ -1068,7 +1115,7 @@ impl Tree {
         let p = &n.policy;
         Some(Spec {
             limits: n.limits,
-            on_parent_end: n.on_parent_end,
+            on_parent_end: n.on_parent_end(),
             egress: p.egress.clone(),
             ceiling: Some(p.ceiling.clone()),
             label: p.label.clone(),
@@ -1545,7 +1592,7 @@ impl Tree {
         let ceiling = spec.ceiling.as_ref().unwrap_or(&spec.egress);
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
-            || spec.cpu_max > p.policy.cpu_max
+            || spec.cpu_max > p.cpu_max
             || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
             return Err(Error::Denied);
@@ -1557,7 +1604,7 @@ impl Tree {
         if !spec.modules.is_empty() && !spec.modules.within(p.modules()) {
             return Err(Error::Denied);
         }
-        if p.depth >= DEPTH_MAX {
+        if p.level() >= DEPTH_MAX {
             return Err(Error::TooDeep);
         }
         let domain = p.domain;
@@ -1647,14 +1694,13 @@ impl Tree {
             ceiling,
             label: spec.label,
             weight: spec.weight,
-            cpu_max: spec.cpu_max,
             cpus: spec.cpus,
             modules,
         };
         let depth = if parent == HOST {
             1
         } else {
-            self.node(parent).depth + 1
+            self.node(parent).level() + 1
         };
         Ok(Node {
             id,
@@ -1663,9 +1709,9 @@ impl Tree {
             next_sibling: HOST,
             domain,
             pid: 0,
+            cpu_max: spec.cpu_max,
             children: 0,
-            depth,
-            on_parent_end: spec.on_parent_end,
+            place: place(depth, spec.on_parent_end),
             flags: if policy.modules.is_empty() {
                 0
             } else {
@@ -1685,49 +1731,84 @@ impl Tree {
         Ok(Arc::new(policy))
     }
 
-    /// `node`'s policies with egress `egress`, ceiling `ceiling` and cap
-    /// `cap`, under a parent, so without an exclusive CPU set (a root's
-    /// alone, design D17: a cell moved into another domain runs on its
-    /// CPUs): the same record when they do not change.
+    /// Policies `p` with egress `egress` and ceiling `ceiling`, under a
+    /// parent, so without an exclusive CPU set (a root's alone, design D17:
+    /// a cell moved into another domain runs on its CPUs): the same record
+    /// when they do not change.
     fn narrowed(
         &self,
-        node: &Node,
+        p: &Arc<Policy>,
         egress: Egress,
         ceiling: Egress,
-        cap: u32,
     ) -> Result<Arc<Policy>, Error> {
-        let p = &node.policy;
-        if p.egress == egress && p.ceiling == ceiling && p.cpu_max == cap && p.cpus == 0 {
+        if p.egress == egress && p.ceiling == ceiling && p.cpus == 0 {
             return Ok(p.clone());
         }
         self.shared(Policy {
             egress,
             ceiling,
-            cpu_max: cap,
             cpus: 0,
             ..Policy::clone(p)
         })
     }
 
-    /// `node`'s policies below a cell with `egress`, `ceiling` and `cap`:
-    /// their intersection, made within what `hold` gives.
+    /// Policies `p` below a cell with `egress` and `ceiling`: as they are if
+    /// within these, or else their intersection, made within what `hold`
+    /// gives.
     fn narrowed_by(
         &self,
-        node: &Node,
+        p: &Arc<Policy>,
         egress: &Egress,
         ceiling: &Egress,
-        cap: u32,
         hold: Room,
     ) -> Result<Arc<Policy>, Error> {
-        let p = &node.policy;
-        let closed = p.egress == Egress::None && p.ceiling == Egress::None;
-        if closed && p.cpu_max <= cap && p.cpus == 0 {
+        if stays(p, egress, ceiling) {
             return Ok(p.clone());
         }
         ask(hold, NARROWED)?;
         let egress = p.egress.intersect(egress)?;
         let ceiling = p.ceiling.intersect(ceiling)?;
-        self.narrowed(node, egress, ceiling, p.cpu_max.min(cap))
+        self.narrowed(p, egress, ceiling)
+    }
+
+    /// The policies of `cells`, in their order, below a cell with `egress`
+    /// and `ceiling`: made once for the cells that share one, which
+    /// share the new one (design D2 of `share-narrowed-policies`). None if
+    /// all stay as they are. Room for one more is left.
+    fn narrowed_all(
+        &self,
+        cells: &[u32],
+        egress: &Egress,
+        ceiling: &Egress,
+        hold: Room,
+    ) -> Result<Vec<Arc<Policy>>, Error> {
+        let stay = |&c: &u32| stays(&self.node(c).policy, egress, ceiling);
+        let cells = if cells.iter().all(stay) { &[] } else { cells };
+        let mut out = Vec::new();
+        ask(hold, (cells.len() + 1) * size_of::<Arc<Policy>>())?;
+        reserve(&mut out, cells.len() + 1)?;
+        if cells.len() < 2 {
+            for &c in cells {
+                out.push(self.narrowed_by(&self.node(c).policy, egress, ceiling, hold)?);
+            }
+            return Ok(out);
+        }
+        // The cells by the policy they have: those that share one together.
+        let mut by_policy = Vec::new();
+        ask(hold, cells.len() * size_of::<(*const Policy, usize)>())?;
+        reserve(&mut by_policy, cells.len())?;
+        for (k, &c) in cells.iter().enumerate() {
+            let policy = &self.node(c).policy;
+            by_policy.push((Arc::as_ptr(policy), k));
+            out.push(policy.clone());
+        }
+        by_policy.sort_unstable();
+        for same in by_policy.chunk_by(|a, b| a.0 == b.0) {
+            let policy = &self.node(cells[same[0].1]).policy;
+            let policy = self.narrowed_by(policy, egress, ceiling, hold)?;
+            same.iter().for_each(|&(_, k)| out[k] = policy.clone());
+        }
+        Ok(out)
     }
 
     /// Where `id` goes in the nodes, with room for it.
@@ -2055,7 +2136,7 @@ impl Tree {
         let depth = if to == HOST {
             1
         } else {
-            self.node(to).depth + 1
+            self.node(to).level() + 1
         };
         if depth + self.height(&sub) > DEPTH_MAX {
             return Err(Error::TooDeep);
@@ -2083,6 +2164,7 @@ impl Tree {
         }
         let charge = n.limits.left(cpu(self.leaves(&sub, usage))).charge();
         // Egress, ceiling and caps of the subtree under its new parent.
+        let cap = self.get(to).map_or(u32::MAX, |p| p.cpu_max);
         let mut narrowed = Vec::new();
         if to != HOST {
             let room = self.free(to, usage(to));
@@ -2097,17 +2179,12 @@ impl Tree {
                 return Err(Error::Budget);
             }
             // Below a module child, every cell cascades.
-            let promotes = |&c: &u32| self.node(c).on_parent_end == OnParentEnd::Promote;
+            let promotes = |&c: &u32| self.node(c).on_parent_end() == OnParentEnd::Promote;
             if self.in_module(to) && sub.iter().any(promotes) {
                 return Err(Error::Denied);
             }
             let top = p.policy.clone();
-            ask(hold, sub.len() * size_of::<Arc<Policy>>())?;
-            reserve(&mut narrowed, sub.len())?;
-            for &c in &sub {
-                let c = self.node(c);
-                narrowed.push(self.narrowed_by(c, &top.egress, &top.ceiling, top.cpu_max, hold)?);
-            }
+            narrowed = self.narrowed_all(&sub, &top.egress, &top.ceiling, hold)?;
         }
         let domain = if to == HOST {
             Some(fresh())
@@ -2132,6 +2209,7 @@ impl Tree {
                 by,
                 now,
                 depth,
+                cap,
                 domain,
                 split,
             }),
@@ -2160,6 +2238,17 @@ impl Tree {
         Ok(())
     }
 
+    /// The cells `change` gives another egress policy, in ascending order:
+    /// taken from it before it is made, their networks follow it.
+    pub fn repoliced(&self, change: &mut Change) -> Vec<u32> {
+        let mut cells = core::mem::take(&mut change.places);
+        cells.retain(|&(c, k)| {
+            let (old, new) = (&self.node(c).policy, &change.policies[k as usize]);
+            !Arc::ptr_eq(old, new) && old.egress != new.egress
+        });
+        cells.into_iter().map(|(c, _)| c).collect()
+    }
+
     /// Makes `change`, planned on this tree as it is: nothing fails and
     /// nothing is allocated. Returns the cells whose ancestors or policies
     /// changed ([`Change::cells`]).
@@ -2179,6 +2268,7 @@ impl Tree {
             by,
             now,
             depth,
+            cap,
             domain,
             split,
         }) = moved
@@ -2205,10 +2295,11 @@ impl Tree {
             };
             self.unlink(top);
             self.touch(top);
-            let shift = i16::from(depth) - i16::from(self.node(top).depth);
+            let shift = i16::from(depth) - i16::from(self.node(top).level());
             for &c in &sub {
                 let c = self.node_mut(c);
-                c.depth = (i16::from(c.depth) + shift) as u8;
+                c.set_level((i16::from(c.level()) + shift) as u8);
+                c.cpu_max = c.cpu_max.min(cap);
             }
             if to != HOST {
                 self.link(top, to);
@@ -2439,11 +2530,11 @@ impl Tree {
     ) -> Result<(Vec<u32>, Vec<(u32, u32, u32)>), Error> {
         let (mut caps, mut owed) = (Vec::new(), Vec::new());
         reserve(&mut caps, kept.len())?;
-        caps.extend(kept.iter().map(|&p| self.node(p).policy.cpu_max));
+        caps.extend(kept.iter().map(|&p| self.node(p).cpu_max));
         // The capped cells that end and how many are kept below each.
         let mut capped = Vec::new();
         for &g in gone {
-            if self.node(g).policy.cpu_max != u32::MAX {
+            if self.node(g).cpu_max != u32::MAX {
                 reserve(&mut capped, 1)?;
                 capped.push((g, 0u32));
             }
@@ -2467,7 +2558,7 @@ impl Tree {
             let mut at = self.node(p).parent;
             while at != end {
                 if let Some(i) = find(&capped, at) {
-                    *cap = (*cap).min(self.node(at).policy.cpu_max / capped[i].1);
+                    *cap = (*cap).min(self.node(at).cpu_max / capped[i].1);
                     reserve(&mut owed, 1)?;
                     owed.push((at, p, capped[i].1));
                 }
@@ -2573,7 +2664,7 @@ impl Tree {
         while i < ended.gone.len() {
             let at = ended.gone[i];
             for c in self.children(at) {
-                let list = match self.node(c).on_parent_end {
+                let list = match self.node(c).on_parent_end() {
                     OnParentEnd::Cascade => &mut ended.gone,
                     OnParentEnd::Promote => &mut ended.promoted,
                 };
@@ -2673,19 +2764,10 @@ impl Tree {
         caps.truncate(fit);
         weights.truncate(fit);
         let mut narrowed = Vec::new();
-        for ((sub, &cap), &weight) in subs.iter().zip(&caps).zip(&weights) {
-            for &c in sub {
-                let p = &self.node(c).policy;
-                let weight = if c == sub[0] { weight } else { p.weight };
-                if p.cpu_max > cap || p.weight != weight {
-                    reserve(&mut narrowed, 1)?;
-                    let policy = Policy {
-                        cpu_max: cap.min(p.cpu_max),
-                        weight,
-                        ..Policy::clone(p)
-                    };
-                    narrowed.push((c, self.shared(policy)?));
-                }
+        for (&p, &weight) in ended.promoted.iter().zip(&weights) {
+            if self.node(p).weight() != weight {
+                reserve(&mut narrowed, 1)?;
+                narrowed.push((p, self.weighing(p, weight)?));
             }
         }
         self.extras_room(ended.promoted.len())?;
@@ -2730,12 +2812,14 @@ impl Tree {
             self.touch(p);
             let depth = match to {
                 HOST => 1,
-                _ => self.node(to).depth + 1,
+                _ => self.node(to).level() + 1,
             };
-            let shift = self.node(p).depth - depth;
+            let shift = self.node(p).level() - depth;
             let sub = &subs[k][..];
             for &c in sub {
-                self.node_mut(c).depth -= shift;
+                let c = self.node_mut(c);
+                c.set_level(c.level() - shift);
+                c.cpu_max = c.cpu_max.min(caps[k]);
             }
             match to {
                 HOST => {
@@ -2882,15 +2966,9 @@ impl Tree {
         ask(hold, NARROWED)?;
         let ceiling = ceiling.unopened()?;
         let sub = self.subtree(id)?;
-        let mut narrowed = Vec::new();
-        ask(hold, sub.len() * size_of::<Arc<Policy>>())?;
-        reserve(&mut narrowed, sub.len())?;
-        for &c in &sub[1..] {
-            let c = self.node(c);
-            narrowed.push(self.narrowed_by(c, &egress, &ceiling, u32::MAX, hold)?);
-        }
+        let mut narrowed = self.narrowed_all(&sub[1..], &egress, &ceiling, hold)?;
         ask(hold, NARROWED)?;
-        narrowed.push(self.narrowed(n, egress, ceiling, n.policy.cpu_max)?);
+        narrowed.push(self.narrowed(&n.policy, egress, ceiling)?);
         narrowed.rotate_right(1); // in the subtree's order, its top first
         let places = places(&sub, &narrowed, hold)?;
         Ok(Change {
@@ -2943,7 +3021,7 @@ impl Tree {
         if policy == OnParentEnd::Promote && self.in_module(id) {
             return Err(Error::Denied);
         }
-        self.node_mut(id).on_parent_end = policy;
+        self.node_mut(id).set_on_parent_end(policy);
         Ok(())
     }
 
@@ -3002,7 +3080,7 @@ impl Tree {
                 return Err("identifiers out of order");
             }
         }
-        if self.nodes.iter().filter(|n| n.depth == GONE).count() != self.gone {
+        if self.nodes.iter().filter(|n| n.is_gone()).count() != self.gone {
             return Err("gone nodes miscounted");
         }
         // As read: a cell whose promotion lags (design D2 of
@@ -3068,7 +3146,7 @@ impl Tree {
             if n.moduled() == n.modules().is_empty() {
                 return Err("a module policy flagged wrongly");
             }
-            if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
+            if n.on_parent_end() == OnParentEnd::Promote && self.in_module(n.id) {
                 return Err("a cell that may leave a module budget");
             }
             let budgeted = n.modules().budget() != modules::Budget::ZERO;

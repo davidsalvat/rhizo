@@ -3,7 +3,7 @@
 //! number and cap of every cell below a promoted top, applied one cell at
 //! a time and read meanwhile through [`Tree::standing`] alone.
 
-use super::{DONE, HOST, LAG, Node, Policy, Tree};
+use super::{DONE, HOST, LAG, Node, Tree};
 use crate::Error;
 
 /// The bookkeeping a promoted subtree waits for, kept beside its top.
@@ -53,16 +53,16 @@ impl Tree {
     pub fn standing(&self, n: &Node) -> Standing {
         match self.waits_for(n) {
             None => Standing {
-                depth: n.depth,
+                depth: n.level(),
                 domain: n.domain,
                 pid: Some(n.pid),
-                cpu_max: n.policy.cpu_max,
+                cpu_max: n.cpu_max,
             },
             Some(l) => Standing {
-                depth: n.depth - l.shift,
+                depth: n.level() - l.shift,
                 domain: l.joins.map_or(n.domain, |(domain, _)| domain),
                 pid: l.joins.is_none().then_some(n.pid),
-                cpu_max: n.policy.cpu_max.min(l.cap),
+                cpu_max: n.cpu_max.min(l.cap),
             },
         }
     }
@@ -106,9 +106,7 @@ impl Tree {
     /// `tree-in-parts`): its depth, domain, number and cap. Returns its
     /// number before and after if it got one, for the signals that name
     /// it; nothing for a cell that waits for no record. Nothing changes on
-    /// an error: `NoMemory` (the walk tries again, the stricter cap being
-    /// read meanwhile), or `Invalid` for a cell with one below it that
-    /// still waits.
+    /// an error: `Invalid` for a cell with one below it that still waits.
     pub fn apply_lag(&mut self, id: u32) -> Result<Option<(u32, u32)>, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         let Some(&l) = self.waits_for(n) else {
@@ -117,15 +115,6 @@ impl Tree {
         if l.left == 0 || !self.applied_below(id) {
             return Err(Error::Invalid);
         }
-        let p = &n.policy;
-        let policy = match p.cpu_max > l.cap {
-            true => Some(self.shared(Policy {
-                cpu_max: l.cap,
-                ..Policy::clone(p)
-            })?),
-            false => None,
-        };
-        // Nothing fails from here.
         let at = self.lag_at(l.top).expect("the record just read");
         let record = &mut self.lags[at];
         record.left -= 1;
@@ -133,10 +122,8 @@ impl Tree {
             *next += 1;
         }
         let n = self.node_mut(id);
-        n.depth -= l.shift;
-        if let Some(policy) = policy {
-            n.policy = policy;
-        }
+        n.set_level(n.level() - l.shift);
+        n.cpu_max = n.cpu_max.min(l.cap);
         let renumbered = l.joins.map(|(domain, pid)| {
             n.domain = domain;
             (core::mem::replace(&mut n.pid, pid), pid)

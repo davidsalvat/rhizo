@@ -191,7 +191,8 @@ pub trait DeviceRegisters {
     fn barrier(&mut self);
 }
 
-/// A network card: sends and receives Ethernet frames.
+/// A network card: sends and receives Ethernet frames. Whoever does either
+/// calls [`flush`](NetLink::flush) after.
 pub trait NetLink {
     /// The card's MAC address.
     fn mac(&self) -> [u8; 6];
@@ -200,6 +201,9 @@ pub trait NetLink {
     fn send(&mut self, frame: &[u8]) -> bool;
     /// Hands the next received frame to `take`; `false` if none is waiting.
     fn recv(&mut self, take: &mut dyn FnMut(&[u8])) -> bool;
+    /// Tells the card of every frame queued and every buffer given back that
+    /// it was not told of yet: until then they may wait.
+    fn flush(&mut self);
 }
 
 /// A link to an accelerator broker (change `add-accelerators`): request
@@ -227,6 +231,8 @@ pub mod testing {
     pub struct QueueLink {
         pub mac: [u8; 6],
         pub sent: VecDeque<Vec<u8>>,
+        /// Frames of `sent`, or taken from `inbox`, since the last flush.
+        pub untold: usize,
         pub inbox: VecDeque<Vec<u8>>,
     }
 
@@ -235,17 +241,22 @@ pub mod testing {
             self.mac
         }
         fn send(&mut self, frame: &[u8]) -> bool {
+            self.untold += 1;
             self.sent.push_back(frame.to_vec());
             true
         }
         fn recv(&mut self, take: &mut dyn FnMut(&[u8])) -> bool {
             match self.inbox.pop_front() {
                 Some(frame) => {
+                    self.untold += 1;
                     take(&frame);
                     true
                 }
                 None => false,
             }
+        }
+        fn flush(&mut self) {
+            self.untold = 0;
         }
     }
 

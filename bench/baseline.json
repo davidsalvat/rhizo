@@ -702,6 +702,8 @@
       "module.full_file_bytes/rhizo/qemu-q35": 169566706.0,
       "net.budget_check_insns/rhizo/qemu-microvm-icount": 227.0,
       "net.egress_check_insns/rhizo/qemu-microvm-icount": 366.0,
+      "net.narrow_4000_insns/rhizo/qemu-microvm-icount": 860073.0,
+      "net.narrow_500_insns/rhizo/qemu-microvm-icount": 91073.0,
       "volume.attach_ms/rhizo/cloud-hypervisor": 27.5055,
       "volume.attach_ms/rhizo/firecracker": 27.9024,
       "volume.attach_ms/rhizo/qemu-microvm": 27.1636,
