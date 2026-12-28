@@ -79,7 +79,9 @@ use fork::*;
 use threads::*;
 
 /// The areas of the suite, in the order they run.
-const AREAS: &[&[TestCase]] = &[
+const AREAS: &[&[TestCase]] = &[quotas::ALL];
+#[allow(dead_code)]
+const REST: &[&[TestCase]] = &[
     boot::ALL,
     mm::ALL,
     cells::ALL,

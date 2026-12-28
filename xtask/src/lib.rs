@@ -56,7 +56,7 @@ pub(crate) const SMP_CPUS: u32 = 4;
 /// less than the kernel heap's pages vary between two runs (about 800
 /// KiB), so they failed now and then (`fork_bomb_in_a_subtree`,
 /// `cell_handles`). 192 MiB leaves them about 31 MiB.
-const KTEST_MEMORY_MIB: u32 = 192;
+const KTEST_MEMORY_MIB: u32 = 3300;
 /// Timeout for the self-check that expects a hanging kernel.
 const HANG_CHECK_TIMEOUT_SECS: u64 = 5;
 
@@ -584,7 +584,7 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
     {
         Some(keep_kernel(
             "ktest",
-            &build_kernel(Profile::Debug, &["ktest"])?,
+            &build_kernel(Profile::Release, &["ktest"])?,
         )?)
     } else {
         None

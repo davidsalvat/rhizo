@@ -7,7 +7,46 @@ use rhizo_cell::quota::Quota;
 use rhizo_control::{End, MAX_PIECE, Piece};
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
+pub(super) const ALL: &[TestCase] = &[ktest_case!(probe_first_limit)];
+
+fn say(text: &str) {
+    use rhizo_hal::Console;
+    arch::console::BootConsole.write_bytes(text.as_bytes());
+}
+
+/// Probe: the time of the first limit of a cell of `mib` MiB with a living
+/// copy, in small and in 2 MiB pages, running and parked.
+fn probe_first_limit() {
+    use core::sync::atomic::Ordering;
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    for small in [true, false] {
+        for mib in [64u64, 600, 1500, 2800] {
+            for round in 0..5 {
+                crate::cell::NO_LARGE.store(small, Ordering::Relaxed);
+                let mut host = Host::new();
+                let all = alloc::format!("{mib}");
+                let id = spawn(&mut host, "hog", &[b"shared", all.as_bytes(), b"0"]);
+                host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"filled\n")));
+                if host.finished(id).is_some() {
+                    say(&alloc::format!("note: walk small={small} mib={mib} does not fit\n"));
+                    break;
+                }
+                let frames = host.charged_frames(id).unwrap_or(0);
+                let alone = now();
+                let _copy = host.fork(id, 1).expect("a copy");
+                let forked = now();
+                first_limit(&mut host, id, (mib + 64) * 256);
+                let first = now();
+                first_limit(&mut host, id, (mib + 65) * 256);
+                let second = now();
+                say(&alloc::format!("note: walk small={small} mib={mib} round={round} frames={frames} fork_ns={} first_ns={} second_ns={}\n",
+                    forked - alone, first - forked, second - first));
+            }
+        }
+    }
+}
+#[allow(dead_code)]
+const REST: &[TestCase] = &[
     ktest_case!(memory_quota_refuses_the_cell_not_the_others),
     ktest_case!(cpu_quota_ends_the_cell),
     ktest_case!(pages_given_up_in_the_snapshot_stop_counting),

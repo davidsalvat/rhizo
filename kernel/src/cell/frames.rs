@@ -277,6 +277,7 @@ impl Frames for KernelFrames {
         match size {
             PageSize::Small => page_unlimited(holds),
             // As `alloc_large`.
+            _ if NO_LARGE.load(core::sync::atomic::Ordering::Relaxed) => None,
             _ => large_unlimited(holds),
         }
     }
@@ -284,6 +285,9 @@ impl Frames for KernelFrames {
     /// Without dropping images: whoever asks for 2 MiB falls back to
     /// 4 KiB pages, which may.
     fn alloc_large(&mut self) -> Option<u64> {
+        if NO_LARGE.load(core::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         ImageFrames::default().alloc_large()
     }
 
@@ -586,3 +590,6 @@ pub fn shared_runs_agree() {
     KernelFrames.free_run(page, LARGE_FRAMES as u64);
     KernelFrames.free(page, PageSize::Large);
 }
+
+/// Probe only: cells get no 2 MiB pages.
+pub static NO_LARGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

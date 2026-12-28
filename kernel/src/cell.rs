@@ -120,7 +120,7 @@ pub use fault::{groups_stop_at_the_low_mark, meter_balances_through_splits};
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]
-pub use frames::KernelFrames;
+pub use frames::{KernelFrames, NO_LARGE};
 use frames::*;
 #[cfg(feature = "ktest")]
 pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
