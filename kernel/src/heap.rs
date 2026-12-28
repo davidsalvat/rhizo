@@ -190,6 +190,29 @@ unsafe impl GlobalAlloc for KernelAllocator {
         // SAFETY: forwarded from the caller's `GlobalAlloc::dealloc` contract.
         self.heap.with(|heap| unsafe { heap.dealloc(ptr, layout) })
     }
+
+    /// In place where it only gives pages back (design D3 of
+    /// `resume-files-once`).
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let shorter = size < layout.size()
+            // SAFETY: forwarded from the caller's `GlobalAlloc::realloc`
+            // contract.
+            && self.heap.with(|heap| unsafe { heap.shrink(ptr, layout, size) });
+        if shorter {
+            return ptr;
+        }
+        // SAFETY: the caller guarantees that `size` is a layout's, not zero.
+        let new = unsafe { self.alloc(Layout::from_size_align_unchecked(size, layout.align())) };
+        if !new.is_null() {
+            // SAFETY: both blocks hold that many bytes, and are apart; the old
+            // one is the caller's to give back.
+            unsafe {
+                ptr.copy_to_nonoverlapping(new, size.min(layout.size()));
+                self.dealloc(ptr, layout);
+            }
+        }
+        new
+    }
 }
 
 #[global_allocator]

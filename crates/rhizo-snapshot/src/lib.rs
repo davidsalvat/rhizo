@@ -133,6 +133,18 @@ pub use base::{
 pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 
+/// The sockets, handles and signals sections with nothing in them: their
+/// lengths, and the counts of the first two.
+const NO_SECTIONS: usize = (8 + 4) + (8 + 8) + 8;
+
+/// Files whose size decoded nobody noted, or that take as many pages or
+/// more, next to which counting them again is nothing.
+const UNNOTED: u16 = u16::MAX;
+
+/// Fewer bytes are kept until the last page is restored: giving them back
+/// takes longer than it is worth.
+const WORTH_FORGETTING: usize = 16 * FRAME_SIZE as usize;
+
 /// The first bytes of a snapshot file.
 pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// The copy generation of a cell loaded from a version-10 file, which does
@@ -156,6 +168,14 @@ const THREAD: usize = THREAD_WORDS * 8;
 /// Most bytes one call moves, as on Linux.
 const DONE_MAX: u64 = 0x7fff_f000;
 const RECORD: usize = 24;
+/// What a socket with a handle takes at most while it is captured, listed and
+/// written: its record with the longest path and its handle with the longest
+/// label, in lists that grow, then in the snapshot
+/// ([`Snapshot::capture_room`]).
+const HELD_ROOM: usize = 2048;
+/// Threads restored without asking: their table (under 60 KiB) fits in what
+/// the kernel keeps free for itself.
+pub const FEW_THREADS: usize = 64;
 /// Bytes of a write-or-execute range: start and end.
 const RANGE: usize = 16;
 /// The first reserved byte of a record, its kind: 1 if it refers to a
@@ -376,10 +396,11 @@ pub struct Snapshot {
     /// Where the tree section starts (its length), found once: every
     /// resume reads it.
     tree: usize,
-    /// Its files are the tree every cell given none starts with, as the
-    /// kernel says ([`mark_plain_files`](Self::mark_plain_files)); not
-    /// encoded.
-    plain_files: bool,
+    /// The pages its files take decoded, noted as it was taken: 0 for the
+    /// tree every cell given none starts with, which is shared, and
+    /// [`UNNOTED`] if nobody noted them ([`mark_files`](Self::mark_files));
+    /// not encoded.
+    file_pages: u16,
     /// Restoring it gives back the frames it alone holds
     /// ([`give_back`](Self::give_back)); not encoded.
     gives: bool,
@@ -799,7 +820,7 @@ impl Snapshot {
             files: data_end,
             signals,
             tree: tail,
-            plain_files: false,
+            file_pages: UNNOTED,
             gives: false,
             tracked: cell.tracked,
             program: files.named_program(),
@@ -1114,6 +1135,54 @@ impl Snapshot {
         }
     }
 
+    /// The bytes restoring its cell takes in memory at most, besides its
+    /// pages: all its sections decoded, sockets and handles twice, as they are for
+    /// more than one step. 0 for a cell with no files of its own, socket,
+    /// handle or signal state, and [`FEW_THREADS`] at most. Allocates nothing.
+    #[inline]
+    pub fn restore_room(&self) -> u64 {
+        // Read first, and alone for most cells: 0 is no files of its own.
+        let bare = self.file_pages == 0 && self.tree - self.sockets_at() == NO_SECTIONS;
+        match bare && self.thread_count() <= FEW_THREADS {
+            true => 0,
+            false => self.sections_taken(),
+        }
+    }
+
+    #[inline(never)]
+    fn sections_taken(&self) -> u64 {
+        let threads = self.thread_count();
+        let files = match self.file_pages {
+            UNNOTED => Fs::decode_room(self.files_bytes()),
+            pages => u64::from(pages) * FRAME_SIZE,
+        };
+        // Copied once as they are checked.
+        let threads = 2 * threads * size_of::<Thread>();
+        let tree = tree::decode_room(&self.bytes[self.tree_at() + 8..]);
+        files + 2 * self.handles_room() + self.signals_room() + threads as u64 + tree
+    }
+
+    /// The bytes [`handles`](Self::handles) takes in memory at most, with
+    /// [`sockets`](Self::sockets), which it reads.
+    pub fn handles_room(&self) -> u64 {
+        rhizo_net::records_room(self.sockets_bytes()) + handles::decode_room(self.handles_bytes())
+    }
+
+    /// The bytes [`capture`](Self::capture) of `cell` takes in memory at
+    /// most, besides the pages it copies and what model sessions take, with
+    /// the lists the caller makes of its sockets and handles: `pages`
+    /// records, `files` with their sockets, and `handles` handles besides
+    /// those.
+    pub fn capture_room(cell: &Cell, pages: usize, files: &Fs, handles: usize) -> u64 {
+        // A record, and what is noted of the page, in a list that grows.
+        let pages = pages * (RECORD + 3);
+        let fixed = HEADER + STATE + 2 * tree::ROOM + cell.threads.len() * THREAD;
+        let held = (files.sockets_held() as usize + handles) * HELD_ROOM;
+        // Written into a list that grows, then into the snapshot.
+        let signals = cell.signals.as_ref().map_or(0, |s| 4 * s.bytes());
+        (pages + fixed + held + files.encoded_len()) as u64 + signals
+    }
+
     /// The part of [`decode_room`](Self::decode_room) that is of the
     /// sections, of `bytes` as [`validated`](Self::validated) takes them;
     /// of damaged ones, what it takes before it finds the damage.
@@ -1254,7 +1323,7 @@ impl Snapshot {
             files: 0,
             signals: 0,
             tree: 0,
-            plain_files: false,
+            file_pages: UNNOTED,
             gives: false,
             tracked: false,
             program: None,
@@ -1676,17 +1745,22 @@ impl Snapshot {
         self.files
     }
 
-    /// The kernel notes that the files captured are the tree every cell
-    /// given none starts with, unchanged: a resume shares that tree
-    /// without reading [`files_bytes`](Self::files_bytes). Lost with the
+    /// The kernel notes whether the files captured are the tree every cell
+    /// given none starts with, unchanged, `plain`: a resume shares that tree
+    /// without reading [`files_bytes`](Self::files_bytes); of others, what
+    /// they take decoded ([`restore_room`](Self::restore_room)). Lost with the
     /// bytes: a snapshot read from bytes compares them.
-    pub fn mark_plain_files(&mut self) {
-        self.plain_files = true;
+    pub fn mark_files(&mut self, plain: bool) {
+        let pages = match plain {
+            true => 0,
+            false => Fs::decode_room(self.files_bytes()).div_ceil(FRAME_SIZE),
+        };
+        self.file_pages = u16::try_from(pages).unwrap_or(UNNOTED);
     }
 
-    /// Whether [`mark_plain_files`](Self::mark_plain_files) was called.
+    /// Whether [`mark_files`](Self::mark_files) said `plain`.
     pub fn plain_files(&self) -> bool {
-        self.plain_files
+        self.file_pages == 0
     }
 
     /// The encoded file system (after the page data and its length).
@@ -1854,7 +1928,9 @@ impl Snapshot {
             let written = (b.len() - at - 8) as u64;
             b[at..at + 8].copy_from_slice(&written.to_le_bytes());
         });
-        self.plain_files &= !done;
+        if done {
+            self.file_pages = UNNOTED;
+        }
         done
     }
 
@@ -1998,6 +2074,28 @@ impl Snapshot {
     /// [`files`](Self::files), if known.
     pub fn program(&self) -> Option<rhizo_fs::Ino> {
         self.program
+    }
+
+    /// Its cell has all but its pages by now: gives back its files, sockets,
+    /// handles and signals, which read as none from then on, if that is
+    /// worth its cost (design D3 of `resume-files-once`). The tree section
+    /// stays: pages still to restore ask it what is wiped.
+    pub fn forget_sections(&mut self) {
+        const NONE: usize = 8 + NO_SECTIONS;
+        let (files, tree) = (self.files, self.tree);
+        if tree - files < WORTH_FORGETTING {
+            return;
+        }
+        self.bytes.copy_within(tree.., files + NONE);
+        self.bytes[files..files + NONE].fill(0);
+        self.bytes[files + 8] = 4;
+        self.bytes[files + 20] = 8;
+        self.bytes
+            .truncate(self.bytes.len() - (tree - files - NONE));
+        (self.signals, self.tree) = (files + NONE - 8, files + NONE);
+        // At least a page, so that a block of whole pages stays one, which
+        // the kernel's heap shortens in place.
+        self.bytes.shrink_to(FRAME_SIZE as usize);
     }
 
     /// Number of pages.
