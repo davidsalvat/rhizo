@@ -366,6 +366,22 @@ Alternatives:
 - **One cache for all volumes.** Better hit rates, but one domain could
   push out another's blocks and see it as time.
 
+As built, an attach goes in bounded parts:
+
+- **A part ends after so many blocks of files** (`TOUCHED_MAX`), not only
+  after a request's worth of log: a change to a large file is applied over
+  several. The next request then reads the same place of the log again, so
+  going on takes no more state than how far it was.
+- **While the log is read, a map is in pieces**, each up to its last block
+  written, so holes cost next to nothing. Each map is put in one piece at
+  the end, within the memory set aside for maps while they grow.
+- **Blocks held over from earlier commits are at most the volume's**, which
+  is checked. Only the tree that begins a log names them, each once; no
+  change is taken while it is read, and a volume never shrinks.
+- **The last commit wrote at most the cache's blocks**, which is checked
+  before they are read: all of them were in the cache as it began, and the
+  cache's size never changes. So its check stays short.
+
 ## D6. Waiting for the disk
 
 `Wait` gains two forms, both plain data:
@@ -858,8 +874,12 @@ gives an error or lost data, never a wild access, a panic or a wait.
 
 - **Names in memory** limit a volume to files in the hundreds of
   thousands. The B-tree of D2 is the way out if a workload needs more.
-- **A flush per half cache** limits writing in order on slow disks;
-  `--cache` raises it and `volume.write_mib_s` shows it.
+- **A flush per half cache** limits writing in order on slow disks, as
+  `volume.write_mib_s` shows. A larger `--cache` may raise it or not: with
+  KVM, 96 MiB against 8 MiB wrote 1.4 to 1.5 times as fast on one class of
+  machine, the same on another and 0.65 times on a third
+  (`volume.write_cached_mib_s`, `volume.write_small_cache_mib_s`; one or
+  two runs each).
 - **Damage by the host's disk** to the last commit drops it, with a report
   that cannot tell it from a power loss (D4). Damage to older file data is
   not detected at all: keeping data at rest whole is the host's job.
