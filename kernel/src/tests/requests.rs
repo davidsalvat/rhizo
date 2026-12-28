@@ -99,17 +99,35 @@ fn short_requests_add_up() {
     for _ in 0..5 {
         answer(&host, &mut turn, (ASKS_NS / REQUEST_NS / 2) as usize);
         // A pause until the next look.
-        let mut looks = 0;
+        let before = turn.clone();
+        let (mut looks, mut pause) = (0, Vec::new());
         host.look_every(Some(50_000));
+        let from = now_ns();
         host.run_paced(&mut Pace::new(), &mut turn, |_, _, _| {
             looks += 1;
+            pause.push(now_ns() - from);
             looks == 2
         });
-        answer(&host, &mut turn, 1000);
+        let paused = turn.clone();
+        let asked = answer(&host, &mut turn, 1000);
+        // As `run` does, and what it saw: if the run is short, whether the
+        // cells were owed less or none was ready tells whose fault it is.
+        let owed = turn.clone();
+        let mut looks = Vec::new();
+        host.look_every(Some(50_000));
         let from = now_ns();
-        run(&mut host, &mut turn, |_| false);
+        host.run_paced(&mut Pace::new(), &mut turn, |h, _, turn| {
+            let (ready, due) = (h.any_ready(), turn.is_due());
+            looks.push((now_ns() - from, ready, due));
+            due || !ready
+        });
         let ran = now_ns() - from;
-        assert!(ran >= SLICE_NS, "cells ran {ran} ns");
+        assert!(
+            ran >= SLICE_NS,
+            "cells ran {ran} ns; looks (at, a cell ready, slice paid) {looks:?}; \
+             pause looked at {pause:?}; {before:?}, after the pause {paused:?}, \
+             after {asked} requests {owed:?}, at the end {turn:?}"
+        );
     }
     assert!(cells.iter().all(|&id| host.kill(id)));
 }

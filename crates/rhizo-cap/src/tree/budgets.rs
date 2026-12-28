@@ -81,9 +81,9 @@ impl Own {
     }
 }
 
-/// Most cells noted one by one: following more costs as much as following
-/// the whole tree, in one pass over it.
-const TOUCHED_MAX: usize = 256;
+/// Most cells noted one by one. Each may move the entries of a sorted table:
+/// one pass over the whole tree costs less than doing that more often.
+const TOUCHED_MAX: usize = 32;
 
 /// The cells whose parent or network budget changed.
 #[derive(Debug, Clone, Default)]
