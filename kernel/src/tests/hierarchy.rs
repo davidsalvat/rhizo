@@ -1207,7 +1207,8 @@ fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) 
     let used = |c: &(u32, bool, u64)| match away {
         Some((id, used)) if id == c.0 => used,
         // One that ended, which the host has not looked at, uses nothing.
-        _ => host.charged_frames(c.0).unwrap_or(0),
+        // Nor is what a snapshot still holds of it unused.
+        _ => host.charged_frames(c.0).unwrap_or(0) + host.frames_to_come(c.0),
     };
     let used: u64 = cells.iter().map(used).sum();
     let twice = counted_twice(host, cells.iter().map(|c| c.0));
@@ -1480,6 +1481,8 @@ fn a_suspended_cell_keeps_what_it_holds() {
         .resume(snapshot, Resume::Lazy, true, false)
         .unwrap_or_else(|_| panic!("not resumed"));
     let left = 24 * MIB / FRAME_SIZE - host.charged_frames(back).expect("live");
+    // The snapshot still holds most of what it uses.
+    let left = left - host.frames_to_come(back);
     let others = before - (32 * MIB / FRAME_SIZE - used);
     assert_eq!(memory::RESERVE.frames(), others + left, "once, resumed");
     assert!(host.kill(back));

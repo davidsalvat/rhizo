@@ -304,7 +304,14 @@ CPUs.
   today a shared one does not.
 - **Pages still in the snapshot** count from the resume on (change
   `count-restored-cells`): `Lazy::finish` no longer lifts the limit while it
-  restores the rest.
+  restores the rest. Those whose frames the snapshot holds are there
+  already, so they are left out of what the limit sets aside
+  (`Meter::expect`): the cell takes each over with its count, and nothing
+  more is set aside or free by it. One that the cell unmaps before it is back
+  is let go of at once (`Snapshot::give_up`), as its room is the cell's again.
+- **A shared page goes from the snapshot to the cell** with the snapshot's
+  reference and count, copy-on-write. One more reference would count it twice
+  until the last page is back.
 - **`unshare_live`** (a move into another domain) makes private copies with
   the pot's frames and the cell's own limit, and leaves the pot.
 

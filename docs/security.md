@@ -33,7 +33,10 @@ children (phase 4 of the same change: finding S31, section
 [Cells creating cells](#cells-creating-cells-add-cell-hierarchy-phase-4)),
 then by a review of modules, their signing and the builder (change
 `add-cell-modules`: no new finding, section
-[Modules, signing and the builder](#modules-signing-and-the-builder-add-cell-modules)).
+[Modules, signing and the builder](#modules-signing-and-the-builder-add-cell-modules)),
+then by a review of volumes on the host's disk (changes `add-volumes` and
+`grow-volumes`, section
+[Volumes](#volumes-the-store-the-disk-and-its-host-add-volumes-grow-volumes)).
 
 The scope we would hand an external auditor (trust boundaries, components
 ranked by risk with their size, open questions and an effort estimate) is
@@ -79,7 +82,8 @@ the interpreter it names come from those files).
 `suspend`, `resume`, `kill`, `write_file`): it chooses which executables
 run and which snapshots to resume. Executables and snapshot bytes are
 still validated. The hardware, firmware and VMM (QEMU, Firecracker, Cloud
-Hypervisor) are trusted, and so is the network card they emulate: the
+Hypervisor) are trusted, and so are the network card and the disk they
+emulate (not what the disk holds, [Volumes](#volumes-the-store-the-disk-and-its-host-add-volumes-grow-volumes)): the
 virtio drivers are reviewed for robustness only (a broken device must not
 crash the kernel), not against a malicious device. The frames the card
 delivers are not trusted: they come from the network (third attacker,
@@ -964,7 +968,8 @@ own egress policies.
 ### The covert-channel inventory
 
 Every kernel resource more than one cell can touch (design D12 of
-`add-cell-hierarchy`, 42 items), with what phase 1 did about it.
+`add-cell-hierarchy`, 42 items, and the disk since), with what was done
+about it.
 "Within a domain" items are accepted: the domain is the unit the host
 isolates, and two agents that must not collude belong in two domains.
 
@@ -1003,8 +1008,9 @@ isolates, and two agents that must not collude belong in two domains.
 | 40 | Snapshots on disk | Host mediated | — | Loaded snapshots carry no authority (D13) | `forged_snapshot_authority` |
 | 41 | Accelerators | — | — | Not built (`add-accelerators`) | — |
 | 42 | CPU weights and caps (D23) | — | A domain's share depends on others' load | Like 15: accepted; caps bound what a domain takes | `domains_share_by_weight`, `cpu_cap_holds` |
+| 43 | Disk (`add-volumes`): its requests and its speed | No channel: region, cache, blocks, files and memory are each volume's own. One volume granted to cells of two domains is a channel the host made | How long a read or an `fsync` takes depends on the others' | **Accepted** (timing). Requests that the disk has no room for are served one of each volume in turn, and a volume has at most 8 of the 16 | `volume_colluders`, `volumes_wait_for_the_disk_in_order` |
 
-**What remains is timing.** Items 14 to 17, 25, 28 and 42 cannot be closed
+**What remains is timing.** Items 14 to 17, 25, 28, 42 and 43 cannot be closed
 on shared hardware. One of them is measured end to end by `cargo xtask
 bench` (`covert.cpu_bps`, reported and never gated): a sender cell in one
 domain spins through a period of 40 ms (four time slices) for a 1 and
@@ -1674,6 +1680,67 @@ In the `control` step (`xtask/src/control.rs`), on both architectures:
   (`FAIL rhizo-demo: hash mismatch`).
 - `rhizo module build --twice` gives equal trees and leaves no builder.
 - `module load` refuses a file without its signature.
+
+## Volumes: the store, the disk and its host (`add-volumes`, `grow-volumes`)
+
+A VM started with `--store` has a disk: one file of the host with all its
+volumes. The kernel divides it; cells reach a volume only through file calls
+on a grant the host made (`Volume`, `VolumeCreate`, `VolumeGrow` and
+`VolumeRemove` are refused to a client scoped to a subtree).
+
+### Threat model
+
+| Surface | Attacker's control | What stops it |
+|---|---|---|
+| **The store's file** | Every byte, with the checksums made right again: a CRC tells damage from data, not friend from foe | Every number read is checked before it is used: regions inside the disk and apart, blocks inside the volume's data and in one file each, names valid and used once, no node outside the tree. A volume that breaks its format is refused whole, with the reason, and nothing is written; the others stay usable. A log no kernel writes is refused too. An attach goes in bounded parts, and the memory for the volume's size is set aside before it is read, or the attach is refused |
+| **File calls on a volume** | Any call, by a cell the host granted it to | Files, blocks and memory are the volume's own and fixed when it is made or grown. A write past the size is `ENOSPC` and never takes from another volume. A volume has at most 8 of the disk's 16 requests, and those the disk had no room for are served in turn |
+| **What was there before** | Reading a new file, a hole, a new volume | A block never written reads as zeros without asking the disk; a new volume has a new random identity, which every block of its log is checked against; the end of a block that a file was cut in is cleared |
+| **The disk's answers** | A device that fails, is slow, or says what makes no sense | Data goes through buffers of the driver's own. An answer to nothing in flight, or none in 30 s, loses the device for good: every volume fails with `EIO`, and cells without one run on. A read that says it moved less than was asked fails its volume |
+
+The VMM is trusted, as for the network card: the last row is robustness, not a
+boundary.
+
+### What is not protected
+
+- **A host that drops blocks and reports no error.** `fsync` returns once the
+  device said that a flush succeeded. If the host says so and loses the data
+  all the same (a disk that lies, a file system mounted without barriers), an
+  acknowledged commit can be gone after a power loss, and the kernel cannot
+  see it. It sees more than nothing: a damaged last commit is dropped and
+  reported, a damaged earlier one refuses the volume, and once a flush reported
+  an error the volumes in doubt fail and the last commit is written again
+  before the next.
+- **Data at rest.** Records of the log and the blocks of the last commit are
+  checked at each attach. Older blocks of files are not: their checksums are
+  not looked at when they are read, so later damage by the host's disk is read
+  as it is. Keep the store on storage that checks its data if that matters.
+- **What stays in the host's file.** Nothing is encrypted and nothing is
+  erased. The bytes of a removed file or volume, and of a file's older
+  versions, stay in the store until something else is written over them. No
+  cell can read them, but whoever can read the file on the host can, and so
+  can whoever gets a copy of it. `rhizo up` makes the file readable by its
+  owner only (mode 0600); it does not change the mode of one that exists.
+  Delete the store, and trust the disk below to forget, when the data must go.
+- **Who else writes the store.** `rhizo up` locks the file, and the VMM keeps
+  the lock until it ends, so two VMs never share one. The lock is advisory:
+  another program of the same user can still write to the file under a running
+  VM. What that does is as for a hostile store, but found block by block.
+- **Time.** All volumes use one disk (item 43 of the
+  [inventory](#the-covert-channel-inventory)).
+
+### Tests
+
+- `volume_forged`, `forged_tables_are_refused`, `forged_trees_are_refused`,
+  `forged_blocks_never_panic`, `any_changes_stay_within_the_volume`,
+  `a_volume_attaches_in_bounded_parts`: the store.
+- `volume_colluders`, `volume_beside_an_fsync_storm`,
+  `volumes_wait_for_the_disk_in_order`: cells against each other.
+- `volumes_get_holes_and_never_what_was_there`,
+  `a_file_cut_and_grown_again_reads_zeros_between`: what was there before.
+- `a_power_cut_leaves_one_commit_whole`,
+  `a_failed_flush_loses_nothing_acknowledged`,
+  `volume_attach_ends_with_the_disk`, `volume_fails_with_a_flush_of_others`:
+  a disk that fails.
 
 ## Known limitations and open findings
 

@@ -4,7 +4,8 @@
 use super::handles::{go, handles_in, output, until_printed};
 use super::smp::watched_progress;
 use super::*;
-use crate::cell::now_ns;
+use crate::cell::{PART_CELLS, REFUSED_TABLES, WALK_NS, now_ns};
+use crate::memory;
 use crate::prof::{self, Count};
 use core::sync::atomic::Ordering;
 use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Rights, Spec};
@@ -19,6 +20,15 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_gang_under_a_mark_is_left),
     ktest_case!(a_closing_gang_stops_within_a_slice),
     ktest_case!(a_promoted_cell_whose_move_lags_stays_stopped),
+    ktest_case!(other_domains_keep_their_slices_during_a_kill),
+    ktest_case!(a_forking_cell_under_a_killed_top),
+    ktest_case!(a_kill_gives_back_what_its_cells_had),
+    ktest_case!(a_cell_that_ends_above_two_kills_keeps_what_they_give_back),
+    ktest_case!(a_kill_reaches_a_cell_that_just_ended),
+    ktest_case!(a_kill_without_memory_for_its_table_goes_on),
+    ktest_case!(kills_take_turns),
+    ktest_case!(a_part_ends_a_cell_whatever_its_time),
+    ktest_case!(a_cell_that_ends_above_a_kill_goes_after_it),
 ];
 
 const MS: u64 = 1_000_000;
@@ -405,5 +415,397 @@ fn promoted_cell_stays_stopped(lagging: bool) {
     for id in [below, top, root] {
         assert!(host.kill(id));
     }
+    assert!(host.tree().is_empty());
+}
+
+/// A family of `cells` sleeping cells below a sleeping one: all of them,
+/// the top first.
+fn family(host: &mut Host, cells: usize) -> Vec<u32> {
+    let below: Vec<u32> = (0..cells).map(|_| spawn(host, "idle", &[])).collect();
+    let top = spawn(host, "idle", &[]);
+    let quota = Quota {
+        memory: (8 + cells as u64) << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 64));
+    for &id in &below {
+        place(host, id, top, 1);
+    }
+    let all: Vec<u32> = [top].into_iter().chain(below).collect();
+    run_until(host, "they sleep", |h| all.iter().all(|&id| h.waits(id)));
+    all
+}
+
+/// A root of 56 MiB, and [`family`] below it in 44 of them, once nothing
+/// else than the root's own was carved (`carve` is told the root).
+fn family_below(
+    host: &mut Host,
+    cells: usize,
+    carve: impl FnOnce(&mut Host, u32),
+) -> (u32, Vec<u32>) {
+    let [root, top] = [(); 2].map(|()| spawn(host, "idle", &[]));
+    let quota = Quota {
+        memory: 56 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 128));
+    let below: Vec<u32> = (0..cells).map(|_| spawn(host, "idle", &[])).collect();
+    let all: Vec<u32> = [top].into_iter().chain(below).collect();
+    run_until(host, "they sleep", |h| {
+        all.iter().chain([&root]).all(|&id| h.waits(id))
+    });
+    carve(host, root);
+    let limits = Limits {
+        memory: 44 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 0,
+        cells: 64,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.adopt(top, root, spec, Actor::Host).expect("placed");
+    for &id in &all[1..] {
+        place(host, id, top, 1);
+    }
+    (root, all)
+}
+
+/// How many of `cells` still have a node in the tree.
+fn left(host: &Host, cells: &[u32]) -> usize {
+    let tree = host.tree();
+    cells.iter().filter(|&&id| tree.get(id).is_some()).count()
+}
+
+/// The next part of the open walks at once: no cell runs meanwhile.
+fn part(host: &mut Host) -> bool {
+    loop {
+        let before = host.tree().iter().count();
+        let due = host.go_on_walks();
+        if host.tree().iter().count() != before {
+            return true;
+        }
+        if due.is_none() {
+            return false;
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "Other domains keep their time": the kill goes by
+/// parts, each of a bounded number of cells, none before cells had as long
+/// as the last one took, and a cell of another domain goes on meanwhile.
+fn other_domains_keep_their_slices_during_a_kill() {
+    let mut host = looking_host();
+    let (other, seen) = watched_progress(&mut host);
+    let cells = family(&mut host, 5 * PART_CELLS);
+    let ran = || seen.word(0).load(Ordering::Relaxed);
+    assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    assert_eq!(left(&host, &cells), cells.len(), "nothing ended yet");
+    let (mut parts, mut before) = (0, cells.len());
+    let mut last = ran();
+    run_until(&mut host, "the kill ends", |h| {
+        // Every part waits here for the other cell to have run.
+        if ran() == last {
+            return false;
+        }
+        let due = h.go_on_walks();
+        let now = left(h, &cells);
+        assert!(before - now <= PART_CELLS, "a part of {}", before - now);
+        if now != before {
+            (parts, last) = (parts + 1, ran());
+        }
+        before = now;
+        if let Some(due) = due {
+            if now_ns() < due {
+                h.go_on_walks();
+                // Unless its time has come since.
+                assert!(now_ns() >= due || left(h, &cells) == now, "too soon");
+                before = left(h, &cells);
+            }
+            h.ask_by(due);
+        }
+        due.is_none()
+    });
+    assert_eq!(left(&host, &cells), 0);
+    assert!(parts >= 5, "{parts} parts");
+    for id in cells {
+        assert!(host.finished(id).is_some(), "{id} is reported ended");
+    }
+    assert!(host.kill(other));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "A cell forking in a loop under a killed top":
+/// nothing is made below the top once the kill began, and the kill ends
+/// with none of the subtree left.
+fn a_forking_cell_under_a_killed_top() {
+    let mut host = looking_host();
+    let asker = spawn(&mut host, "asker", &[b"child"]);
+    let cells: Vec<u32> = (0..2 * PART_CELLS)
+        .map(|_| spawn(&mut host, "idle", &[]))
+        .collect();
+    let top = parent(&mut host, &cells, 1);
+    let limits = Limits {
+        memory: 16 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 16, // its kernel endpoint, and its child's 8
+        cells: 4,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.adopt(asker, top, spec, Actor::Host).expect("placed");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    run_until(&mut host, "it sleeps", |h| h.asleep(asker));
+    assert!(host.wake(asker));
+    // The child it is given exits.
+    let mut made = false;
+    run_until(&mut host, "it made a child", |h| {
+        made |= (h.take_finished().iter()).any(|f| f.ending == Ending::Exit(0));
+        made
+    });
+    run_until(&mut host, "it sleeps again", |h| h.asleep(asker));
+    let nodes = host.tree().iter().count();
+    assert_eq!(host.begin_kill(top, Actor::Host), Ok(false));
+    // Sealed, its cells still run: it asks again, is refused and exits.
+    assert!(host.wake(asker));
+    run_until(&mut host, "it is refused", |h| h.finished(asker).is_some());
+    assert_eq!(host.finished(asker).unwrap().ending, Ending::Exit(1));
+    assert_eq!(host.tree().iter().count(), nodes, "dead nodes stay");
+    run_until(&mut host, "the kill ends", |h| h.go_on_walks().is_none());
+    assert!(host.tree().is_empty());
+}
+
+/// A kill leaves its top's parent all it had carved for the subtree, and
+/// what was set aside for its cells, those that ended by themselves
+/// meanwhile and those suspended included.
+fn a_kill_gives_back_what_its_cells_had() {
+    let mut host = looking_host();
+    let mut had = None;
+    let (root, cells) = family_below(&mut host, 3 * PART_CELLS, |h, root| {
+        had = Some((h.tree().own(root), memory::RESERVE.frames()));
+    });
+    let (own, aside) = had.expect("before it was carved");
+    assert_ne!(host.tree().own(root), own);
+    let snapshot = host.suspend(cells[1]).expect("suspended");
+    assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    for id in [cells[0], cells[9], cells[20]] {
+        assert!(host.kill(id));
+    }
+    assert_eq!(left(&host, &cells), cells.len(), "dead nodes stay");
+    // Nothing of the subtree runs from here on: each cell that ends leaves
+    // all it was given set aside, until its top's parent gets it.
+    let ns = WALK_NS.swap(u64::MAX, Ordering::Relaxed);
+    let mut held = memory::RESERVE.frames();
+    while part(&mut host) {
+        host.tree().check().expect("consistent");
+        let now = memory::RESERVE.frames();
+        assert!(now >= held, "{} frames given away", held - now);
+        held = now;
+        if left(&host, &cells) == 1 {
+            assert_eq!(now, aside, "what the top keeps for its parent");
+        }
+    }
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert_eq!(left(&host, &cells), 0);
+    assert_eq!(host.tree().own(root), own, "its budget");
+    assert_eq!(memory::RESERVE.frames(), aside, "what was set aside");
+    drop(snapshot);
+    assert!(host.kill(root));
+}
+
+/// A cell ends above two kills: until both are over, what the first one
+/// gives back stays set aside for the cell's own parent, which lives.
+fn a_cell_that_ends_above_two_kills_keeps_what_they_give_back() {
+    let mut host = looking_host();
+    let [parent, ends] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    let quota = Quota {
+        memory: 72 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 128));
+    let tops: [Vec<u32>; 2] = [2, 4].map(|parts| {
+        let cells = 0..=parts * PART_CELLS;
+        cells.map(|_| spawn(&mut host, "idle", &[])).collect()
+    });
+    let all: Vec<u32> = tops.iter().flatten().copied().chain([ends]).collect();
+    run_until(&mut host, "they sleep", |h| {
+        all.iter().chain([&parent]).all(|&id| h.waits(id))
+    });
+    let (own, aside) = (host.tree().own(parent), memory::RESERVE.frames());
+    let mut below = |id, parent, mib: u64, cells| {
+        let limits = Limits {
+            memory: mib << 20,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        };
+        let spec = Spec {
+            limits,
+            ..Spec::default()
+        };
+        host.adopt(id, parent, spec, Actor::Host).expect("placed");
+    };
+    below(ends, parent, 64, 100);
+    for cells in &tops {
+        below(cells[0], ends, cells.len() as u64 + 4, 40);
+        for &id in &cells[1..] {
+            below(id, cells[0], 1, 0);
+        }
+    }
+    for cells in &tops {
+        assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    }
+    assert!(host.kill(ends));
+    let ns = WALK_NS.swap(u64::MAX, Ordering::Relaxed);
+    let mut held = memory::RESERVE.frames();
+    let mut one_over = false;
+    while part(&mut host) {
+        host.tree().check().expect("consistent");
+        let now = memory::RESERVE.frames();
+        assert!(now >= held, "{} frames given away", held - now);
+        held = now;
+        one_over |= left(&host, &[tops[0][0], tops[1][0]]) == 1;
+    }
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert!(one_over, "parts between the ends of the two");
+    assert_eq!(left(&host, &all), 0);
+    assert_eq!(host.tree().own(parent), own, "its budget");
+    assert_eq!(memory::RESERVE.frames(), aside, "what was set aside");
+    assert!(host.kill(parent));
+}
+
+/// A walk comes to a cell that ended on another CPU, which the host was not
+/// told of yet: it is reported ended by itself, once.
+fn a_kill_reaches_a_cell_that_just_ended() {
+    if crate::smp::count() == 1 {
+        return; // nothing ends there behind the host
+    }
+    let mut host = looking_host();
+    let cells = family(&mut host, 2 * PART_CELLS);
+    let ends = spawn(&mut host, "sleeper", &[b"3600000"]);
+    run_until(&mut host, "it sleeps", |h| h.asleep(ends));
+    let room = Limits {
+        memory: 1 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 0,
+        cells: 0,
+    };
+    let spec = Spec {
+        limits: room,
+        ..Spec::default()
+    };
+    host.adopt(ends, cells[0], spec, Actor::Host)
+        .expect("placed");
+    assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    run_until(&mut host, "the kill is over", |h| {
+        if !h.others_idle() {
+            return false; // the first look comes before the others start
+        }
+        assert!(h.wake(ends)); // an idle one takes it
+        while !h.ends_unseen() {
+            core::hint::spin_loop();
+        }
+        while part(h) {}
+        true
+    });
+    let records = host.take_finished();
+    let of = |id| records.iter().filter(move |f| f.id == id);
+    assert_eq!(of(ends).count(), 1);
+    assert_ne!(of(ends).next().unwrap().ending, Ending::Killed);
+    assert!(cells.iter().all(|&id| of(id).count() == 1));
+    assert!(host.tree().is_empty());
+}
+
+/// Without memory for its table a kill is not refused: its cells run until
+/// it reaches them, in one turn of the host, which goes by parts again
+/// once the table is there.
+fn a_kill_without_memory_for_its_table_goes_on() {
+    let mut host = looking_host();
+    let cells = family(&mut host, 5 * PART_CELLS);
+    let all = cells.len();
+    assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    REFUSED_TABLES.store(3, Ordering::Relaxed);
+    assert!(part(&mut host));
+    assert_eq!(REFUSED_TABLES.load(Ordering::Relaxed), 0);
+    let ended = all - left(&host, &cells);
+    assert!((3 * PART_CELLS..=3 * PART_CELLS + 1).contains(&ended));
+    assert_eq!(host.cells_stopped().1, 1, "marked now");
+    while part(&mut host) {}
+    assert_eq!(host.cells_stopped(), (0, 0));
+    assert!(host.tree().is_empty());
+}
+
+/// Two kills take turns, one part each, and the part in which one ends
+/// goes on with the other (design D5 of `tree-in-parts`). A small one ends
+/// at once.
+fn kills_take_turns() {
+    let mut host = looking_host();
+    let [a, b] = [3 * PART_CELLS - 4, 4 * PART_CELLS].map(|n| family(&mut host, n - 1));
+    let small = family(&mut host, 2);
+    assert_eq!(host.begin_kill(a[0], Actor::Host), Ok(false));
+    assert_eq!(host.begin_kill(b[0], Actor::Host), Ok(false));
+    assert_eq!(host.begin_kill(small[0], Actor::Host), Ok(true));
+    assert_eq!(left(&host, &small), 0);
+    for (id, why) in [(a[0], "at its top"), (a[1], "below it")] {
+        let again = host.begin_kill(id, Actor::Host);
+        assert_eq!(again, Err(TreeError::Closing), "{why}");
+    }
+    let ns = WALK_NS.swap(u64::MAX, Ordering::Relaxed);
+    let mut seen = Vec::new();
+    while part(&mut host) {
+        seen.push((left(&host, &a), left(&host, &b)));
+    }
+    let p = PART_CELLS;
+    assert_eq!(
+        seen,
+        [
+            (2 * p - 4, 4 * p),
+            (2 * p - 4, 3 * p),
+            (p - 4, 3 * p),
+            (p - 4, 2 * p),
+            (0, 2 * p - 4),
+            (0, p - 4),
+            (0, 0),
+        ]
+    );
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert!(host.tree().is_empty());
+}
+
+/// A part goes on to no other cell once its time is over, and ends one
+/// however little it has.
+fn a_part_ends_a_cell_whatever_its_time() {
+    let mut host = looking_host();
+    let cells = family(&mut host, 2 * PART_CELLS);
+    assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    let ns = WALK_NS.swap(0, Ordering::Relaxed);
+    for gone in 1..=cells.len() {
+        assert!(part(&mut host));
+        assert_eq!(left(&host, &cells), cells.len() - gone);
+    }
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert!(host.tree().is_empty());
+    // Its last part did not look further.
+    assert!(!part(&mut host));
+}
+
+/// A cell that ends above an open kill is reported ended at once and
+/// leaves the tree once the kill is done, with its policy applied then.
+fn a_cell_that_ends_above_a_kill_goes_after_it() {
+    let mut host = looking_host();
+    let (root, cells) = family_below(&mut host, 2 * PART_CELLS, |_, _| {});
+    let beside = spawn(&mut host, "idle", &[]);
+    place(&mut host, beside, root, 4);
+    assert_eq!(host.begin_kill(cells[0], Actor::Host), Ok(false));
+    assert!(host.kill(root));
+    assert!(host.finished(root).is_some(), "reported at once");
+    assert!(host.finished(beside).is_none(), "its policy waits");
+    assert!(host.tree().get(root).is_some());
+    while part(&mut host) {}
+    assert!(host.finished(beside).is_some(), "it cascades");
     assert!(host.tree().is_empty());
 }

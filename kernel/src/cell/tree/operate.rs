@@ -519,7 +519,7 @@ impl Host {
     }
 
     /// Why `by` was refused an operation on cell `id`.
-    pub(super) fn refusal(&self, id: u32) -> TreeError {
+    pub(in crate::cell) fn refusal(&self, id: u32) -> TreeError {
         match self.tree.get().get(id) {
             Some(_) => TreeError::Denied,
             None => TreeError::NotFound,

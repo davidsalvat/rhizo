@@ -1,9 +1,12 @@
 //! Volumes on a simulated disk that answers in any order and loses power
 //! at any request, keeping any sectors of the writes not flushed.
 
-use super::attach::{Attach, Last, TableError};
+use super::attach::{Attach, Last, TOUCHED_MAX, TableError};
 use super::commit::COMMIT_MS;
-use super::format::{CACHE_MIN, Checksum, Entry, FILES_MAX, Refused, Shape, TABLE, Table, header};
+use super::format::{
+    CACHE_MIN, Change, Checksum, Entry, FILES_MAX, Log, Refused, Shape, TABLE, Table, Writer,
+    header,
+};
 use super::*;
 use crate::{Error, Fs, Lock, OpenFlags, Tables, Volume};
 use proptest::prelude::*;
@@ -1003,6 +1006,126 @@ fn damage_before_the_last_commit_refuses_the_volume() {
     let mut d = good;
     d.kept.insert(entry.start, *header(0, &[2; 16], CRC));
     assert!(attach(&d, &entry).is_err());
+}
+
+/// Reads volume `entry` whole: the most that one call went through and all
+/// of them together, in blocks, and the calls.
+fn work(disk: &Disk, entry: &Entry) -> (u64, u64, usize) {
+    let mut a = Attach::new(entry.clone(), None, CRC);
+    let (mut most, mut calls) = (0, 0);
+    while let Some((at, _)) = a.next() {
+        let before = a.touched();
+        a.done(|i, b| *b = disk.read(at + i as u64)).unwrap();
+        most = most.max(a.touched() - before);
+        calls += 1;
+    }
+    (most, a.touched(), calls)
+}
+
+/// An attach goes through a large volume in bounded parts, and all of them
+/// together grow with the volume.
+#[test]
+fn a_volume_attaches_in_bounded_parts() {
+    const LARGE: u32 = 1 << 20;
+    let shape = Shape {
+        blocks: LARGE,
+        files: 4,
+        ..SMALL
+    };
+    let mut disk = Disk::default();
+    let first = Table::first([7; 16]);
+    disk.run(&first.write(CRC), usize::MAX);
+    let (table, ops) = first
+        .create(b"data", [1; 16], (shape, shape), 1 << 21, CRC)
+        .unwrap();
+    disk.run(&ops, usize::MAX);
+    let entry = &table.volumes[0];
+
+    // A file as large as the volume.
+    let mut log = entry.start + entry.room.log_at(1);
+    let mut w = Writer::new(Log::new(CRC, &entry.id, 1), 1, 0);
+    let mut out = |b: &Block| {
+        disk.kept.insert(log, *b);
+        log += 1;
+    };
+    let (dir, ino, first, at) = (0, 1, 0, 0);
+    let size = u64::from(LARGE) * BLOCK as u64;
+    let made = Change::Make {
+        ino,
+        dir: false,
+        made: 1,
+    };
+    let count = LARGE;
+    let held = Change::Held {
+        ino,
+        first,
+        at,
+        count,
+    };
+    let name = b"f";
+    for c in [
+        made,
+        Change::Name { dir, ino, name },
+        Change::Size { ino, size },
+        held,
+    ] {
+        w.push(c, &mut out);
+    }
+    w.finish(&mut out);
+    let (most, all, calls) = work(&disk, entry);
+    assert!(most <= TOUCHED_MAX + 4096, "{most} blocks in one call");
+    assert!(all <= 3 * u64::from(LARGE), "{all} blocks");
+    assert!(calls > 4);
+    let volume = attach(&disk, entry).unwrap().0;
+    assert_eq!(volume.used(), Some((LARGE, 2)));
+}
+
+/// A commit's blocks were all in the cache as it began: a log with a larger
+/// one was written by no kernel.
+#[test]
+fn a_commit_larger_than_the_cache_is_refused() {
+    let shape = Shape {
+        blocks: 2 * CACHE_MIN,
+        ..SMALL
+    };
+    let (disk, entry) = made(shape);
+    let of = |blocks: u32| {
+        let mut disk = disk.clone();
+        let mut log = entry.start + entry.room.log_at(1);
+        let mut out = |b: &Block| {
+            disk.kept.insert(log, *b);
+            log += 1;
+        };
+        let (dir, ino, name, made) = (0, 1, b"f", 1);
+        let size = u64::from(blocks) * BLOCK as u64;
+        let sums = crc(&[0; BLOCK]).to_le_bytes().repeat(blocks as usize);
+        let mut w = Writer::new(Log::new(CRC, &entry.id, 1), 1, 0);
+        w.push(
+            Change::Make {
+                ino,
+                dir: false,
+                made,
+            },
+            &mut out,
+        );
+        w.push(Change::Name { dir, ino, name }, &mut out);
+        w.push(Change::Size { ino, size }, &mut out);
+        let (first, at, sums) = (0, 0, &sums[..]);
+        w.push(
+            Change::Written {
+                ino,
+                first,
+                at,
+                sums,
+            },
+            &mut out,
+        );
+        w.finish(&mut out);
+        attach(&disk, &entry).map(|(v, _)| v.used())
+    };
+    assert_eq!(of(CACHE_MIN), Ok(Some((CACHE_MIN, 2))));
+    let refused = Refused::Corrupt("a commit larger than the cache");
+    assert_eq!(of(CACHE_MIN + 1), Err(refused));
 }
 
 #[test]
