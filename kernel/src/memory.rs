@@ -495,15 +495,16 @@ pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
 #[cfg(feature = "cells")]
 pub static BROKEN: AtomicU64 = AtomicU64::new(0);
 
-/// Sets `bytes` aside in [`RESERVE`] for one step of a request, by the rule
-/// of [`spare`] with four parts. This CPU takes them for its heap or calls
-/// [`release_aside`].
+/// Sets `bytes` aside in [`RESERVE`] for one step of a request: of what
+/// cells may take or, with `spare`, by the rule of [`spare`] with four
+/// parts. This CPU takes them for its heap or calls [`release_aside`].
 #[cfg(feature = "cells")]
-pub fn set_aside_spare(bytes: u64) -> bool {
+pub fn set_aside_step(bytes: u64, spare: bool) -> bool {
     let count = bytes.div_ceil(FRAME_SIZE);
     with_frames(|f| {
         let spared = SPARED.load(Ordering::Relaxed) / FRAME_SIZE;
-        let kept = (reserve_frames(f) / 4) as u64 + RESERVE.frames() + spared;
+        let parts = if spare { 4 } else { 1 };
+        let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames() + spared;
         let fits = f.free_frames() as u64 >= kept + count;
         if fits {
             RESERVE.hold(count);

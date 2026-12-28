@@ -241,6 +241,12 @@ impl Egress {
         }
     }
 
+    /// Whether this policy below one with `above` stays as it is: within it,
+    /// and with no mark `above` does not give.
+    pub(crate) fn stays_below(&self, above: &Egress) -> bool {
+        self.within(above) && self.list().iter().all(|r| !r.opens || above.has_opening(r))
+    }
+
     /// The destinations both policies allow, as a policy within both. A
     /// pairwise meet of two long lists that comes to more than
     /// [`RULES_MAX`](crate::limits::RULES_MAX) rules keeps the first ones,

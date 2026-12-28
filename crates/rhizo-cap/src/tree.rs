@@ -485,8 +485,8 @@ pub struct Change {
     /// The CPU time each of `sub` used, spent before it moves (design D7 of
     /// `spend-module-cpu-time`); empty if none used any.
     used: Vec<u64>,
-    /// The subtree's policies after the change, in its order (empty: as
-    /// they are).
+    /// The subtree's policies after the change, in its order: of all its
+    /// cells, of its top alone, or of none if they stay as they are.
     policies: Vec<Arc<Policy>>,
     /// `sub` sorted, each with its place there, while `policies` is not
     /// empty: the new policies looked up by cell.
@@ -538,13 +538,26 @@ impl Change {
     }
 }
 
-/// `sub` sorted with each one's place in it, if `policies` change.
+/// Whether `p` is within `egress`, `ceiling` and `cap` already, for a cell
+/// below one with these.
+fn stays(p: &Policy, egress: &Egress, ceiling: &Egress, cap: u32) -> bool {
+    let within = p.egress.stays_below(egress) && p.ceiling.stays_below(ceiling);
+    within && p.cpu_max <= cap && p.cpus == 0
+}
+
+/// The cells of `sub` whose `policies` change, sorted, with each one's
+/// place in it.
 fn places(sub: &[u32], policies: &[Arc<Policy>], hold: Room) -> Result<Vec<(u32, u32)>, Error> {
     let mut places = Vec::new();
     if !policies.is_empty() {
-        ask(hold, sub.len() * size_of::<(u32, u32)>())?;
-        reserve(&mut places, sub.len())?;
-        places.extend(sub.iter().enumerate().map(|(k, &c)| (c, k as u32)));
+        ask(hold, policies.len() * size_of::<(u32, u32)>())?;
+        reserve(&mut places, policies.len())?;
+        places.extend(
+            sub[..policies.len()]
+                .iter()
+                .enumerate()
+                .map(|(k, &c)| (c, k as u32)),
+        );
         places.sort_unstable();
     }
     Ok(places)
@@ -1710,7 +1723,8 @@ impl Tree {
     }
 
     /// `node`'s policies below a cell with `egress`, `ceiling` and `cap`:
-    /// their intersection, made within what `hold` gives.
+    /// those it has if they are within these, or else their intersection,
+    /// made within what `hold` gives.
     fn narrowed_by(
         &self,
         node: &Node,
@@ -1720,14 +1734,54 @@ impl Tree {
         hold: Room,
     ) -> Result<Arc<Policy>, Error> {
         let p = &node.policy;
-        let closed = p.egress == Egress::None && p.ceiling == Egress::None;
-        if closed && p.cpu_max <= cap && p.cpus == 0 {
+        if stays(p, egress, ceiling, cap) {
             return Ok(p.clone());
         }
         ask(hold, NARROWED)?;
         let egress = p.egress.intersect(egress)?;
         let ceiling = p.ceiling.intersect(ceiling)?;
         self.narrowed(node, egress, ceiling, p.cpu_max.min(cap))
+    }
+
+    /// The policies of `cells`, in their order, below a cell with `egress`,
+    /// `ceiling` and `cap`: made once for the cells that share one, which
+    /// share the new one (design D2 of `share-narrowed-policies`). None if
+    /// all stay as they are. Room for one more is left.
+    fn narrowed_all(
+        &self,
+        cells: &[u32],
+        egress: &Egress,
+        ceiling: &Egress,
+        cap: u32,
+        hold: Room,
+    ) -> Result<Vec<Arc<Policy>>, Error> {
+        let stay = |&c: &u32| stays(&self.node(c).policy, egress, ceiling, cap);
+        let cells = if cells.iter().all(stay) { &[] } else { cells };
+        let mut out = Vec::new();
+        ask(hold, (cells.len() + 1) * size_of::<Arc<Policy>>())?;
+        reserve(&mut out, cells.len() + 1)?;
+        if cells.len() < 2 {
+            for &c in cells {
+                out.push(self.narrowed_by(self.node(c), egress, ceiling, cap, hold)?);
+            }
+            return Ok(out);
+        }
+        // The cells by the policy they have: those that share one together.
+        let mut by_policy = Vec::new();
+        ask(hold, cells.len() * size_of::<(*const Policy, usize)>())?;
+        reserve(&mut by_policy, cells.len())?;
+        for (k, &c) in cells.iter().enumerate() {
+            let policy = &self.node(c).policy;
+            by_policy.push((Arc::as_ptr(policy), k));
+            out.push(policy.clone());
+        }
+        by_policy.sort_unstable();
+        for same in by_policy.chunk_by(|a, b| a.0 == b.0) {
+            let node = self.node(cells[same[0].1]);
+            let policy = self.narrowed_by(node, egress, ceiling, cap, hold)?;
+            same.iter().for_each(|&(_, k)| out[k] = policy.clone());
+        }
+        Ok(out)
     }
 
     /// Where `id` goes in the nodes, with room for it.
@@ -2102,12 +2156,7 @@ impl Tree {
                 return Err(Error::Denied);
             }
             let top = p.policy.clone();
-            ask(hold, sub.len() * size_of::<Arc<Policy>>())?;
-            reserve(&mut narrowed, sub.len())?;
-            for &c in &sub {
-                let c = self.node(c);
-                narrowed.push(self.narrowed_by(c, &top.egress, &top.ceiling, top.cpu_max, hold)?);
-            }
+            narrowed = self.narrowed_all(&sub, &top.egress, &top.ceiling, top.cpu_max, hold)?;
         }
         let domain = if to == HOST {
             Some(fresh())
@@ -2882,13 +2931,7 @@ impl Tree {
         ask(hold, NARROWED)?;
         let ceiling = ceiling.unopened()?;
         let sub = self.subtree(id)?;
-        let mut narrowed = Vec::new();
-        ask(hold, sub.len() * size_of::<Arc<Policy>>())?;
-        reserve(&mut narrowed, sub.len())?;
-        for &c in &sub[1..] {
-            let c = self.node(c);
-            narrowed.push(self.narrowed_by(c, &egress, &ceiling, u32::MAX, hold)?);
-        }
+        let mut narrowed = self.narrowed_all(&sub[1..], &egress, &ceiling, u32::MAX, hold)?;
         ask(hold, NARROWED)?;
         narrowed.push(self.narrowed(n, egress, ceiling, n.policy.cpu_max)?);
         narrowed.rotate_right(1); // in the subtree's order, its top first
