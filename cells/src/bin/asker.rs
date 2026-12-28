@@ -173,7 +173,8 @@
 //!   host has taken the first (`after 0 M`), and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
-//!   each time it is woken.
+//!   each time it is woken. Refused, it fails, or with `goes-on` prints
+//!   `refused E` and goes on.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -1751,7 +1752,12 @@ fn child_each_wake() -> i32 {
         if n <= 0 {
             return 0;
         }
-        check(errno_of(&buf) == 0, "a child");
+        let e = errno_of(&buf);
+        if e != 0 && rhizo_cells::arg(2) == Some(b"goes-on") {
+            line(b"refused", e);
+            continue;
+        }
+        check(e == 0, "a child");
         round += 1;
     }
 }
