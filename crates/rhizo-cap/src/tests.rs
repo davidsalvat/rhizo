@@ -1271,6 +1271,29 @@ impl Followed {
     }
 }
 
+/// Up to 32 cells are noted one by one; one more, and the whole tree is
+/// followed, once.
+#[test]
+fn many_changes_are_followed_whole() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(timed(64 * MIB, 100_000, 100)), 0)
+        .unwrap();
+    t.set_net(1, Some(NetBudget { bps: 1, conns: 1 })).unwrap();
+    assert!(t.take_touched().all, "the first budget");
+    let mut next = 1;
+    for (many, all) in [(32, false), (33, true), (1, false)] {
+        let ids: Vec<u32> = (next + 1..=next + many).collect();
+        next += many;
+        for &id in &ids {
+            t.add_child(id, 1, spec(Limits::ZERO), Actor::Host, &|_| Limits::ZERO)
+                .unwrap();
+        }
+        let touched = t.take_touched();
+        assert_eq!(touched.all, all, "{many} cells");
+        assert_eq!(touched.cells, if all { vec![] } else { ids });
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 
