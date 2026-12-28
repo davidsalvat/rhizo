@@ -11,6 +11,8 @@ use crate::Error;
 pub(super) struct Lag {
     /// The promoted top, sealed and marked.
     pub(super) top: u32,
+    /// The cell that ended, which promoted it.
+    pub(super) from: u32,
     /// How many levels its cells moved up (at least one).
     pub(super) shift: u8,
     /// Its new domain and the next number to give there (one for each cell
@@ -192,6 +194,13 @@ impl Tree {
         let n = self.node_mut(p);
         (n.domain, n.pid) = (domain, first);
         first + 1
+    }
+
+    /// The cell whose end promoted `top` ([`promote_below`](Self::promote_below)),
+    /// until the walk over `top` ended its record; `None` for any other
+    /// cell.
+    pub fn promoted_from(&self, top: u32) -> Option<u32> {
+        self.lag_at(top).map(|at| self.lags[at].from)
     }
 
     fn lag_at(&self, top: u32) -> Option<usize> {
