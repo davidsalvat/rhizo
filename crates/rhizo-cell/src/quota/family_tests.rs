@@ -61,6 +61,8 @@ struct Ram {
     refs: BTreeMap<u64, u32>,
     wholes: BTreeMap<u64, u32>,
     recycled: Vec<u64>,
+    /// 2 MiB pages of which every part is free again.
+    recycled_large: Vec<u64>,
     next: u64,
     /// Frames a neighbour without a limit holds.
     neighbour: u64,
@@ -95,8 +97,10 @@ impl Ram {
         if self.no_large || self.free_frames() < LARGE_FRAMES {
             return None;
         }
-        self.next += FRAME_SIZE;
-        let page = (1 << 32) + self.next / FRAME_SIZE * LARGE_PAGE_SIZE;
+        let page = self.recycled_large.pop().unwrap_or_else(|| {
+            self.next += FRAME_SIZE;
+            (1 << 32) + self.next / FRAME_SIZE * LARGE_PAGE_SIZE
+        });
         self.refs.extend(Ram::parts(page).map(|p| (p, 1)));
         self.wholes.insert(page, 1);
         Some(page)
@@ -122,7 +126,13 @@ impl Ram {
         self.refs.remove(&phys);
         self.kept.remove(&phys);
         if phys < 1 << 32 {
-            self.recycled.push(phys); // not a part: those are not mapped again
+            self.recycled.push(phys);
+        } else {
+            // A part is not mapped again before its whole page is free.
+            let page = phys & !(LARGE_PAGE_SIZE - 1);
+            if Ram::parts(page).all(|p| !self.refs.contains_key(&p)) {
+                self.recycled_large.push(page);
+            }
         }
         1
     }
@@ -166,9 +176,10 @@ impl Frames for &mut Ram {
         self.kept.contains(&phys)
     }
     fn keep(&mut self, phys: u64, size: PageSize) {
+        let page = phys & !(LARGE_PAGE_SIZE - 1);
         match size {
-            PageSize::Small => self.kept.extend([phys]),
-            _ => self.kept.extend(Ram::parts(phys)),
+            PageSize::Small if !self.wholes.contains_key(&page) => self.kept.extend([phys]),
+            _ => self.kept.extend(Ram::parts(page)),
         }
     }
     fn share(&mut self, phys: u64, size: PageSize) {
@@ -888,6 +899,11 @@ impl<F: EntryFormat> Machine<F> {
         for (root, (frames, limits)) in subtrees {
             assert!(frames.len() as u64 <= limits, "the subtree of {root}");
         }
+        for &page in self.ram.wholes.keys() {
+            let kept = |p| self.ram.kept.contains(&p);
+            let alike = Ram::parts(page).all(|p| kept(p) == kept(page));
+            assert!(alike, "a page held whole is kept as one");
+        }
         assert_eq!(RESERVE.frames() as i64, reserve, "the reserve");
         assert_eq!(self.ram.refs.len(), in_use.len(), "frames nobody maps");
         assert!(RESERVE.frames() <= self.ram.free_frames(), "promised twice");
@@ -1025,6 +1041,53 @@ fn a_first_limit_counts_a_page_below_a_table_of_the_hosts() {
     assert_eq!(m.cells[0].meter.used(), 1 + 1, "the root and the page");
     m.end(m.cells[0].id);
     m.check();
+}
+
+/// The parts of a 2 MiB page are the cell's or the host's together from its
+/// first limit on: what is counted is what is given back.
+#[test]
+fn the_parts_of_a_large_page_count_alike() {
+    let _serial = serial();
+    let first = SMALL.len(); // the page's first part
+    for (change, ends) in [
+        (Op::Write(first), true),
+        (Op::Write(first), false),
+        (Op::UnmapPart(0, 1, 1), true),
+        (Op::UnmapPart(0, 1, 1), false),
+    ] {
+        RESERVE.0.store(0, Ordering::Relaxed);
+        let mut m = Machine::<X86_64>::new();
+        for (c, op) in [(0, Op::Free), (0, Op::MapLarge(0)), (0, Op::Fork(0))] {
+            m.step(c, &op);
+        }
+        let copy = m.cells[1].id;
+        m.step(0, &change);
+        m.step(0, &Op::Freeze);
+        if ends {
+            m.step(0, &Op::End);
+        }
+        let of = |m: &Machine<_>| m.cells.iter().position(|x| x.id == copy).unwrap();
+        for op in [
+            Op::First(20),
+            Op::UnmapPart(0, 0, 1),
+            Op::UnmapPart(0, 1, 1),
+            Op::UnmapLarge(0),
+        ] {
+            let c = of(&m);
+            m.step(c, &op);
+            m.check();
+        }
+        while let Some(cell) = m.cells.first() {
+            m.end(cell.id);
+            m.check();
+        }
+        assert_eq!(m.ram.recycled_large.len(), 1);
+        // The page's next holder counts all of it, and then what is left.
+        for op in [Op::Root(1200), Op::MapLarge(0), Op::UnmapPart(0, 1, 40)] {
+            m.step(0, &op);
+            m.check();
+        }
+    }
 }
 
 /// The machine's memory or frames, as a walk sees them that lets the other
