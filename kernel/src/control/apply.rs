@@ -412,12 +412,11 @@ impl Server {
                         ),
                     ));
                 }
-                let Some(bytes) = self.fetch(size, template, host, &placement, &bind)? else {
+                if !self.fetch(size, template, host, &placement, &bind)? {
                     return Ok(Body::Bytes(0)); // replied to at the end
-                };
-                match bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
+                }
+                match matches!(self.arrived, Some((cell::Loaded::Bundle(_), ..))) {
                     true => self.load_tree(
-                        &bytes,
                         template
                             || !placement.is_root()
                             || !bind.is_empty()
@@ -426,7 +425,7 @@ impl Server {
                     ),
                     false => {
                         let binds = (bind, bind_accel, bind_volume);
-                        self.load(bytes, template, placement, binds)
+                        self.load(template, placement, binds)
                     }
                 }
             }
@@ -717,13 +716,20 @@ pub(super) fn rules_text(rules: &[rhizo_control::Rule]) -> String {
     text
 }
 
-/// Ends transfer `m` before its last byte, for `why`.
-pub(super) fn cut(m: Moving, why: String) {
-    if let Ok((_, cut)) = &m.then {
+/// Ends transfer `m` before its last byte, for `why`; returns what is left
+/// to move of a load, whose reply nobody waits for: what it held goes back.
+pub(super) fn cut(mut m: Moving, why: &str) -> Option<Moving> {
+    if let Then::Saved(_, cut) = &m.then {
         record_cut(cut, m.stream.sent());
+        m.stream.cut();
+        if let Some(id) = m.id {
+            failed(id, 0, Error::Failed, String::from(why));
+        }
+        return None;
     }
-    m.stream.cut();
-    failed(m.id, 0, Error::Failed, why);
+    m.stream.end();
+    (m.id, m.then) = (None, Then::Refused(refuse(Error::Failed)));
+    Some(m)
 }
 
 /// Records that a save was cut with at most `left` bytes sent.

@@ -304,6 +304,19 @@ impl Reader {
     }
 }
 
+/// Members that were read, to be [let go](Reader::let_go) of.
+impl From<Vec<(Option<u32>, Snapshot)>> for Reader {
+    fn from(members: Vec<(Option<u32>, Snapshot)>) -> Self {
+        Self {
+            count: members.len(),
+            at: 0,
+            member: None,
+            members,
+            whole: true,
+        }
+    }
+}
+
 /// The links of `members` hold: each one's other end is held by a member,
 /// and the messages queued on an end are in one member only. `may` is asked
 /// for what looking takes, the handles of one member at a time.

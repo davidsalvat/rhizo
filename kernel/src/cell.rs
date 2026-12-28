@@ -62,6 +62,7 @@ mod image;
 #[cfg(any(feature = "ktest", feature = "control"))]
 mod inbound;
 mod live;
+mod load;
 mod modules;
 mod ops;
 #[cfg(any(feature = "ktest", feature = "control"))]
@@ -131,6 +132,7 @@ pub use inbound::{Inbound, Refusal};
 #[cfg(feature = "control")]
 pub use live::Short;
 use live::*;
+pub use load::{Load, Loaded, Members};
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use pace::{frame_waits, read_frames};
 pub use pages::*;
@@ -200,6 +202,12 @@ pub enum Transfer {
     Short,
     /// Fewer than [`TRANSFER_STEP`] bytes moved in [`TRANSFER_STALL_NS`].
     Stalled,
+    /// The bytes that came are no snapshot, or do not fit.
+    File(rhizo_snapshot::FormatError),
+    /// They are no bundle, or do not fit.
+    Bundle(rhizo_snapshot::bundle::BundleError),
+    /// It was [ended](Stream::end).
+    Cut,
 }
 
 /// How a cell ended.
