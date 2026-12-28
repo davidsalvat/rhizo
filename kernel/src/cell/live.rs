@@ -4,11 +4,37 @@
 use super::*;
 
 /// A live cell and what the kernel keeps for it.
+///
+/// The order of the fields is kept as written, because the time of a system
+/// call depends on it: what nearly every call reads (`demand`, `fs`,
+/// `frames`, `ready` and `deadlines`) follows the cell, together, and what it
+/// seldom needs comes after. With `output` ahead of them the median call of
+/// the server workload (`server.syscall_p50_ns`) took 15 to 34 % longer on
+/// Xeon 6975P-C and 8573C. A new field goes after them unless every call
+/// reads it.
 #[derive(Debug)]
+#[repr(C)]
 pub(super) struct Live {
     pub(super) cell: Cell,
-    /// Address-space tag (ASID/PCID), 0 if none was free.
-    pub(super) tag: u16,
+    /// Pages it gets on demand: still to restore, and of its
+    /// write-or-execute ranges.
+    pub(super) demand: OnDemand,
+    /// Its files and open descriptors (spec `files`).
+    pub(super) fs: Fs,
+    /// Frames counted against its memory quota.
+    pub(super) frames: Meter,
+    /// Since when it can run, for the workloads' latencies ([`prof`]).
+    pub(super) ready: Ready,
+    /// Deadlines of its threads' calls waiting on descriptors, kept for
+    /// when they make them again (design D3 of `add-sockets-and-poll`).
+    pub(super) deadlines: Vec<(u32, u64)>,
+    pub(super) output: Option<Captured>,
+    /// Its tables while it is parked, and then `cell.root` is 0 (change
+    /// `park-idle-cells`, module [`park`]).
+    pub(super) parked: Option<rhizo_mm::cow::Parked>,
+    pub(super) abi: Abi,
+    /// It ends for want of memory.
+    pub(super) short: Option<Short>,
     /// CPUs whose TLB holds nothing stale for this cell (bit `n` for CPU
     /// `n`): none for a cell new to its tag, which drops the tag's old
     /// translations on its first entry on each CPU, and only the CPU that
@@ -17,49 +43,41 @@ pub(super) struct Live {
     pub(super) clean: u32,
     /// CPUs it ran on (bit `n` for CPU `n`).
     pub(super) cpus: u32,
-    /// Its memory may be shared with another cell, copy-on-write: it was
-    /// forked, or is a fork.
-    pub(super) shares: bool,
-    pub(super) abi: Abi,
-    pub(super) output: Option<Captured>,
-    pub(super) echo: bool,
-    /// Its generator: none until it first asks for random bytes, never in a
-    /// snapshot, and never shared with a fork (design D2 of
-    /// `add-crypto-random`).
-    pub(super) random: Option<Generator>,
-    /// Pages it gets on demand: still to restore, and of its
-    /// write-or-execute ranges.
-    pub(super) demand: OnDemand,
-    /// Frames counted against its memory quota.
-    pub(super) frames: Meter,
-    /// Its files and open descriptors (spec `files`).
-    pub(super) fs: Fs,
-    /// Deadlines of its threads' calls waiting on descriptors, kept for
-    /// when they make them again (design D3 of `add-sockets-and-poll`).
-    pub(super) deadlines: Vec<(u32, u64)>,
-    /// A socket it waited on changed since its last system call, for the
-    /// workloads' count of wake-ups that found nothing ([`prof`]).
-    pub(super) io_woken: bool,
-    /// [`Host::wake`] came while no thread waited with a deadline: the next
-    /// wait with one ends at once.
-    pub(super) host_wake: bool,
-    /// Since when it can run, for the workloads' latencies ([`prof`]).
-    pub(super) ready: Ready,
     /// The thread chosen last while it ran on several CPUs: turns go on
     /// from there the next time (design D5 of `add-parallel-threads`).
     pub(super) last: u32,
     /// Most CPUs that ran its threads at the same time (design D5 of
     /// `add-parallel-threads`).
     pub(super) peak: u32,
+    /// Address-space tag (ASID/PCID), 0 if none was free.
+    pub(super) tag: u16,
+    /// Its memory may be shared with another cell, copy-on-write: it was
+    /// forked, or is a fork.
+    pub(super) shares: bool,
+    pub(super) echo: bool,
+    /// Its generator: none until it first asks for random bytes, never in a
+    /// snapshot, and never shared with a fork (design D2 of
+    /// `add-crypto-random`).
+    pub(super) random: Option<Generator>,
+    /// A socket it waited on changed since its last system call, for the
+    /// workloads' count of wake-ups that found nothing ([`prof`]).
+    pub(super) io_woken: bool,
+    /// [`Host::wake`] came while no thread waited with a deadline: the next
+    /// wait with one ends at once.
+    pub(super) host_wake: bool,
     /// The host waits for it to pause ([`Host::run_to_pause`]): a call
     /// that blocks ends its slice, even when a thread could go on at once.
     pub(super) hold: bool,
-    /// Its tables while it is parked, and then `cell.root` is 0 (change
-    /// `park-idle-cells`, module [`park`]).
-    pub(super) parked: Option<rhizo_mm::cow::Parked>,
-    /// It ends for want of memory.
-    pub(super) short: Option<Short>,
 }
+
+// Those fields take five cache lines, which begin where the cell ends. One
+// that grows past them moves the others: time the server workload again on
+// several kinds of machine before changing the number.
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(Live, demand) % 64 == 0);
+    assert!(offset_of!(Live, output) - offset_of!(Live, demand) <= 5 * 64);
+};
 
 /// Why a cell that ended for want of memory got none, for the host (change
 /// `finite-default-limits`, design D6).
@@ -487,6 +505,16 @@ impl Lazy {
                 self.pending[i] = DONE;
                 self.left -= 1;
             }
+        }
+    }
+
+    /// Lets go of the frames of the pages inside `addr..addr + len`, all
+    /// [discarded](Self::discard).
+    #[cold]
+    pub(super) fn give_up(&mut self, addr: u64, len: u64) {
+        let first = self.snapshot.first_from(addr);
+        for i in first..self.snapshot.first_from(addr + len) {
+            self.snapshot.give_up(i);
         }
     }
 
