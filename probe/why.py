@@ -16,9 +16,9 @@ look='''if phys.is_some() && count > 1 && ON.load(Relaxed) {
                         // SAFETY: a frame just taken, nobody else's.
                         unsafe { at.write_volatile(0) };
                         let d = crate::arch::timer::Counter.cycles() - t0;
-                        if crate::arch::timer::cycles_to_ns(d).unwrap_or(0) > 2_000 {
+                        WAIT.fetch_add(d, Relaxed);
+                        if crate::arch::timer::cycles_to_ns(d).unwrap_or(0) > 400 {
                             SLOW.fetch_add(1, Relaxed);
-                            WAIT.fetch_add(d, Relaxed);
                         }
                     }
                 }''' if 'look' in how else ''
@@ -89,3 +89,43 @@ if 'touch' in how:
         held.into_iter().for_each(|at| memory::with_frames(|f| f.free(at)).unwrap());
     }
     match agent_figures() {''',1); open(p,'w').write(s)
+
+if 'pack' in how:
+    # A run first looks in blocks partly in use.
+    p=t+'/crates/rhizo-mm/src/frames.rs'; s=open(p).read()
+    i=s.index('        let mut run = 0; // free frames counted down from `end`'); j=s.index('        self.alloc_contiguous(count)\n    }\n',i)
+    body=s[i:j]
+    loop='        for w in (0..=self.top).rev().take(HIGH_WORDS) {\n'; assert body.count(loop)==1
+    body=body.replace(loop,'''        let low = (self.top + 1).saturating_sub(HIGH_WORDS);
+        let mut next = self.top + 1;
+        while next > low {
+            next -= 1;
+            let w = next;
+            if partly
+                && w % BLOCK_WORDS == BLOCK_WORDS - 1
+                && self.bitmap[w + 1 - BLOCK_WORDS..=w].iter().all(|&x| x == u64::MAX)
+            {
+                run = 0;
+                next = w + 1 - BLOCK_WORDS;
+                continue;
+            }
+''')
+    body=body.replace('''                self.update_range(start, start + count, false);
+                self.free -= count;
+                return Some(start as u64 * FRAME_SIZE);
+''','                return Some(start);\n')
+    s=s[:i]+'''        let part = match count <= BLOCK_FRAMES {
+            true => self.find_high(count, true),
+            false => None,
+        };
+        if let Some(start) = part.or_else(|| self.find_high(count, false)) {
+            self.update_range(start, start + count, false);
+            self.free -= count;
+            return Some(start as u64 * FRAME_SIZE);
+        }
+        self.alloc_contiguous(count)
+    }
+
+    fn find_high(&self, count: usize, partly: bool) -> Option<usize> {
+'''+body+'        None\n    }\n'+s[j+len('        self.alloc_contiguous(count)\n    }\n'):]
+    open(p,'w').write(s)
