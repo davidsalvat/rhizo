@@ -12,14 +12,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [ktest, ktest-smp]
+        include:
+          - {step: ktest, load: 0}
+          - {step: ktest-smp, load: 0}
+          - {step: ktest-icount, load: 0}
+          - {step: usage, load: 40}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 8492276e58cdeb608d1ac31563a9a6732f09ff71 && git apply "$RUNNER_TEMP/usage.patch" && git diff --stat
+      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 7e522c9d03bedc6379bf75e636084d4e8eeec0f1 && git apply "$RUNNER_TEMP/usage.patch" && git diff --stat
+      - if: matrix.step == 'usage'
+        run: |
+          python3 -I - <<'P'
+          p='kernel/src/tests.rs'; s=open(p).read()
+          i=s.index('    libc::ALL,'); st=s.rindex('= &[',0,i)+4; e=s.index('\n];',i)
+          open(p,'w').write(s[:st]+'\n    usage::ALL,'+s[e:])
+          P
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
-      - run: cargo xtask --arch x86_64 test --only ${{ matrix.step }}
+      - if: matrix.step != 'usage'
+        run: cargo xtask --arch x86_64 test --only ${{ matrix.step }}
+      - if: matrix.step == 'usage'
+        run: |
+          cargo xtask --arch x86_64 test --only ktest --accel tcg | tail -2
+          for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
+          for i in $(seq 30); do for s in ktest ktest-smp ktest-icount; do a=tcg; [ $s = ktest-icount ] && a=auto; timeout 300 cargo xtask --arch x86_64 test --only $s --accel $a > out.txt 2>&1 && echo "RUN $s ok" || { echo "RUN $s fail"; grep -a "  actual" out.txt; }; done; done
