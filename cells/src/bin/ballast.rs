@@ -10,7 +10,8 @@
 //! prints `wrote`; waits until `/run/rhizo/cell/check` is there, reads
 //! back every page, the first one written, and prints `checked`. With
 //! `half` it writes the first page of every 2 MiB and unmaps the second
-//! half of each, then prints `checked`, yields, and exits. With `beat` as
+//! half of each, then prints `checked`, yields (with `hold`, sleeps an hour
+//! again, so that the host finds what it kept), and exits. With `beat` as
 //! argument 1 it maps, writes and unmaps a page every 200 ms, for ever;
 //! with `churn`, argument 2 MiB (default 8) every 50 ms, for ever (design
 //! D3 of `report-what-stays-free`). With `more` as argument 3, once it
@@ -78,10 +79,11 @@ fn main() -> i32 {
         unsafe { words.add(page * 512).write_volatile(page as u64 + 1) };
     }
     print(b"filled\n");
-    match arg(3) {
+    let pause = || match arg(3) {
         Some(b"hold") => sleep_ns(3_600_000_000_000),
         _ => yield_now(),
-    }
+    };
+    pause();
     let mode = arg(1).unwrap_or(b"all");
     if mode == b"await" {
         until_there(b"/run/rhizo/cell/go\0");
@@ -105,7 +107,7 @@ fn main() -> i32 {
             check(syscall(nr::MUNMAP, half) == 0, "munmap");
         }
         print(b"checked\n");
-        yield_now();
+        pause();
         return 0;
     }
     let pages = match mode {

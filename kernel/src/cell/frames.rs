@@ -143,12 +143,8 @@ impl Refs {
             None => {}
         }
         let last = count_down(self.parts(phys));
-        if kept {
-            // The pieces others still map stay kept.
-            for (word, last) in self.kept[first / 64..].iter_mut().zip(last) {
-                *word &= !last;
-            }
-        }
+        // The pieces others still map stay kept.
+        self.unkeep(first, last);
         (last, kept)
     }
 
@@ -185,6 +181,15 @@ impl Refs {
             .is_some_and(|w| w >> (index % 64) & 1 == 1)
     }
 
+    /// Whether some of the `count` frames from `first` are kept and others
+    /// not: most often no word of theirs has a bit.
+    fn is_kept_in_part(&self, first: usize, count: usize) -> bool {
+        let words = first / 64..self.kept.len().min((first + count).div_ceil(64));
+        let marks = self.kept.get(words).unwrap_or_default();
+        marks.iter().any(|&w| w != 0)
+            && (first..first + count).any(|i| self.is_kept(i) != self.is_kept(first))
+    }
+
     fn set_kept(&mut self, index: usize, kept: bool) {
         let (word, bit) = (index / 64, 1u64 << (index % 64));
         if kept {
@@ -197,15 +202,25 @@ impl Refs {
         }
     }
 
-    /// [`set_kept`](Self::set_kept) of the frames of a 2 MiB page.
+    /// Takes the marks of those frames of the 2 MiB page from `first` that
+    /// `last` has a bit for: whoever takes them next finds none, however
+    /// they were marked.
+    fn unkeep(&mut self, first: usize, last: Bits) {
+        let marks = self.kept.get_mut(first / 64..).unwrap_or_default();
+        for (word, last) in marks.iter_mut().zip(last) {
+            *word &= !last;
+        }
+    }
+
+    /// Marks the frames of a 2 MiB page.
     #[cold]
     #[inline(never)]
-    fn set_kept_large(&mut self, first: usize, kept: bool) {
+    fn set_kept_large(&mut self, first: usize) {
         let words = first / 64..(first + LARGE_FRAMES) / 64;
         if self.kept.len() < words.end {
             self.kept.resize(words.end, 0);
         }
-        self.kept[words].fill(if kept { u64::MAX } else { 0 });
+        self.kept[words].fill(u64::MAX);
     }
 }
 
@@ -355,15 +370,18 @@ impl Frames for KernelFrames {
     /// With a count of references, so that only frames that have one are
     /// looked up when freed.
     fn keep(&mut self, phys: u64, size: PageSize) {
-        let (index, count) = (phys / FRAME_SIZE, size.bytes() / FRAME_SIZE);
-        let (index, count) = (index as usize, count as usize);
         SHARED.with(|s| {
+            // The parts of a page some cell holds whole are kept together.
+            let size = s.wholes(phys).map_or(size, |_| PageSize::Large);
+            let phys = phys & !(size.bytes() - 1);
+            let (index, count) = (phys / FRAME_SIZE, size.bytes() / FRAME_SIZE);
+            let (index, count) = (index as usize, count as usize);
             if s.extra.len() < index + count {
                 s.extra.resize(index + count, 0);
             }
             match size {
                 PageSize::Small => s.set_kept(index, true),
-                _ => s.set_kept_large(index, true),
+                _ => s.set_kept_large(index),
             }
         });
     }
@@ -397,6 +415,7 @@ impl Frames for KernelFrames {
                     .iter()
                     .take(count as usize)
                     .any(|&n| n > 0)
+                || s.is_kept_in_part(first, count as usize)
         })
     }
 
@@ -435,6 +454,13 @@ impl Frames for KernelFrames {
     }
 }
 
+/// Whether none of the `count` frames from `phys`, which nobody holds, is
+/// kept, as whoever takes them next counts on.
+fn is_unkept(phys: u64, count: usize) -> bool {
+    let first = (phys / FRAME_SIZE) as usize;
+    SHARED.with(|s| (first..first + count).all(|i| !s.is_kept(i)))
+}
+
 /// Drops one reference to the frame at `phys`, and frees the frame with
 /// the last; tells `back`, before anyone else can take them, how many
 /// frames it freed, or `None` if whoever gave it back is not credited for
@@ -461,11 +487,10 @@ fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
         // A frame that had references: the mark goes with it.
         Some(_) => {
             let kept = s.is_kept(index);
-            if kept {
-                match size {
-                    PageSize::Small => s.set_kept(index, false),
-                    _ => s.set_kept_large(index, false),
-                }
+            match size {
+                PageSize::Small if !kept => {}
+                PageSize::Small => s.set_kept(index, false),
+                _ => s.unkeep(index, [u64::MAX; LARGE_FRAMES / 64]),
             }
             (false, !kept)
         }
@@ -475,6 +500,7 @@ fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
     if shared {
         return back(credit.then_some(0));
     }
+    debug_assert!(is_unkept(phys, frames), "{phys:#x} goes back kept");
     memory::with_frames(|f| {
         f.free_contiguous(phys, frames);
         back(credit.then_some(frames as u64));
@@ -486,6 +512,13 @@ fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
 #[cold]
 #[inline(never)]
 fn free_parts(phys: u64, last: Bits, back: impl FnOnce(u64)) {
+    debug_assert!(
+        SHARED.with(|s| {
+            let mark = |i: usize| s.is_kept((phys / FRAME_SIZE) as usize + i);
+            (0..LARGE_FRAMES).all(|i| last[i / 64] >> (i % 64) & 1 == 0 || !mark(i))
+        }),
+        "a part of {phys:#x} goes back kept"
+    );
     memory::with_frames(|f| {
         let mut freed = 0;
         for (i, mut word) in last.into_iter().enumerate() {
@@ -592,6 +625,14 @@ pub fn shared_runs_agree() {
         KernelFrames.free(page + shared * FRAME_SIZE, PageSize::Small);
     }
     assert!(!agree(page, 0, 512), "alone again");
+    KernelFrames.keep(page + 7 * FRAME_SIZE, PageSize::Small);
+    assert!(f.is_shared_run(page, 512), "one of them kept");
+    assert!(
+        !agree(page, 0, 7) && !agree(page, 7, 1),
+        "beside it, and it"
+    );
+    KernelFrames.keep(page, PageSize::Large);
+    assert!(!agree(page, 0, 512), "all kept");
     KernelFrames.free_run(page, LARGE_FRAMES as u64);
     // Another holder keeps it whole.
     let page = KernelFrames.alloc_large().expect("a 2 MiB page");

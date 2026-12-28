@@ -72,8 +72,9 @@ pub trait Frames {
     /// page's, in one 2 MiB page) has more than one reference, as
     /// [`is_shared`](Self::is_shared) of each would say, or the 2 MiB page
     /// holding them is held as a whole by anyone: one query in place of
-    /// `count` (design D1 of `smaller-diffs`). No default: a wrapper must
-    /// ask what it wraps.
+    /// `count` (design D1 of `smaller-diffs`). Also if some of them are
+    /// [kept](Self::keep) for nobody and others not, which cannot be one
+    /// page. No default: a wrapper must ask what it wraps.
     fn is_shared_run(&self, phys: u64, count: u64) -> bool;
     /// Turns the caller's reference to the shared 2 MiB page at `phys` into
     /// one to each of its 4 KiB frames. From then on each frame goes back
@@ -124,7 +125,8 @@ pub trait Frames {
     }
     /// Keeps the page or table at `phys` for nobody until it is freed: from
     /// now on its references count for no cell (design D3 of
-    /// `count-inherited-memory`).
+    /// `count-inherited-memory`). A part of a 2 MiB page that another holds
+    /// whole keeps all of it, so that a whole page is kept or not as one.
     fn keep(&mut self, phys: u64, size: PageSize) {
         let _ = (phys, size);
     }
