@@ -62,6 +62,7 @@ impl Peer {
             a.push(IpCidr::new(IpAddress::v4(a0, a1, a2, a3), 24))
                 .unwrap();
         });
+        drop(phy);
         let mut sockets = SocketSet::new(Vec::new());
         let mut udp = udp::Socket::new(
             udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]),
@@ -199,6 +200,7 @@ impl World {
         for _ in 0..ms {
             self.now += MS;
             self.net.poll_wire(&mut self.link, self.now);
+            assert_eq!(self.link.untold, 0, "a poll ends by telling the card");
             self.peer.link.inbox.extend(self.link.sent.drain(..));
             self.peer.step(self.now);
             self.link.inbox.extend(self.peer.link.sent.drain(..));
@@ -1089,6 +1091,7 @@ impl rhizo_hal::NetLink for Flood {
         take(&[0xff; 60]);
         true
     }
+    fn flush(&mut self) {}
 }
 
 #[test]
