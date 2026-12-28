@@ -395,6 +395,7 @@ impl Host {
         }
         for copy in copies.iter_mut() {
             copy.fs.only_read_volumes();
+            copy.fs.is_a_copy();
             // The disk may have answered since the source was frozen, or the
             // copy have no volume. One restored looks once it has them.
             if !copy.fs.has_detached() {

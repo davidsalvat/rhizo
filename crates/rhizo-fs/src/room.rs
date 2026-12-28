@@ -95,6 +95,7 @@ impl Tables {
             self.used -= held;
             self.holes -= holes;
         }
+        self.targets -= links::target_of(&record.node);
         self.kept += leave_record(record);
     }
 
@@ -122,7 +123,7 @@ impl Tables {
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, their files' block lists, its names, its `epoll`
+    /// ones included, their files' block lists, its names, its links' targets, its `epoll`
     /// interests, and its places in the directories it reads. A fork starts
     /// with its parent's. The volumes of its live views it owns count too
     /// (design D11), and views of others' files do not.
@@ -139,6 +140,7 @@ impl Tables {
         self.used * BLOCK as u64
             + (self.used + self.holes) * SLOT_COST
             + self.names
+            + self.targets
             + self.interests * INTEREST_COST
             + self.place_bytes
             + self.locks_charged()

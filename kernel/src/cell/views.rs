@@ -645,6 +645,7 @@ impl Host {
         let dropped = self.with_handles(|net, _, grants| {
             Self::views_back(net, grants, &volumes, of, &records, &mut live.fs)
         });
+        live.fs.is_a_copy();
         if !dropped.is_empty() {
             self.views_gone(&dropped);
         }

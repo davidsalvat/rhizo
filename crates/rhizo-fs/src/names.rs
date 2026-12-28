@@ -156,6 +156,7 @@ impl Tables {
         if (flags.create || flags.truncate) && !self.fds_free(1) {
             return Err(Error::TooManyFiles);
         }
+        let path = &*self.plain(dirfd, path, flags.follow(path))?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.open_view(mount, base, rest, flags, access);
         }
@@ -203,6 +204,7 @@ impl Tables {
             Node::Kept(Kept::Generation) if flags.write || flags.truncate => {
                 return Err(Error::ReadOnly);
             }
+            Node::Link(_) => return Err(Error::Loop),
             Node::Socket(_) | Node::Kept(_) => return Err(Error::NoDevice),
             _ => {}
         }
@@ -287,6 +289,7 @@ impl Tables {
                 Node::Stored(f) => f.size,
                 Node::Dir { .. } => BLOCK as u64,
                 Node::Socket(_) | Node::Device(_) => 0,
+                Node::Link(target) => target.len() as u64,
                 Node::Kept(k) => k.size(),
             },
         }
@@ -321,6 +324,7 @@ impl Tables {
 
     /// `newfstatat` / `stat` by path.
     pub fn stat(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Stat> {
+        let path = &*self.plain(dirfd, path, true)?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.stat_view(mount, base, rest);
         }
@@ -329,6 +333,12 @@ impl Tables {
 
     /// `mkdirat`.
     pub fn mkdir(&mut self, dirfd: Option<Fd>, path: &[u8]) -> Result<()> {
+        self.mkdir_plain(dirfd, &self.plain(dirfd, path, false)?)
+    }
+
+    /// [`mkdir`](Self::mkdir) of a path whose links are followed, or that
+    /// is to fail at one.
+    pub(super) fn mkdir_plain(&mut self, dirfd: Option<Fd>, path: &[u8]) -> Result<()> {
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.mkdir_view(mount, base, rest);
         }
@@ -357,6 +367,22 @@ impl Tables {
 
     /// `unlinkat`: a file (`rmdir` false) or an empty directory (true).
     pub fn unlink(&mut self, dirfd: Option<Fd>, path: &[u8], rmdir: bool) -> Result<()> {
+        match self.has_links() {
+            true => self.unlink_linked(dirfd, path, rmdir),
+            false => self.unlink_plain(dirfd, path, rmdir),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unlink_linked(&mut self, dirfd: Option<Fd>, path: &[u8], rmdir: bool) -> Result<()> {
+        let path = self.follow(dirfd, path, false)?;
+        self.unlink_plain(dirfd, &path, rmdir)
+    }
+
+    /// Its count is gated: a call without links pays for one look.
+    #[inline(always)]
+    fn unlink_plain(&mut self, dirfd: Option<Fd>, path: &[u8], rmdir: bool) -> Result<()> {
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.unlink_view(mount, base, rest, rmdir);
         }
@@ -434,6 +460,8 @@ impl Tables {
         new: &[u8],
         replace: bool,
     ) -> Result<()> {
+        let old = &*self.plain(olddir, old, false)?;
+        let new = &*self.plain(newdir, new, false)?;
         let from = self.route(olddir, old)?;
         let to = self.route(newdir, new)?;
         if matches!(from, Route::View { .. }) || matches!(to, Route::View { .. }) {
@@ -563,6 +591,7 @@ impl Tables {
     }
 
     pub(super) fn chdir_at(&mut self, dirfd: Option<Fd>, path: &[u8]) -> Result<()> {
+        let path = &*self.plain(dirfd, path, true)?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.chdir_view(mount, base, rest);
         }
