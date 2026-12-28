@@ -118,27 +118,20 @@ impl Host {
         mut from: Option<(&mut saves::Saved, Option<&Snapshot>)>,
         until_ns: u64,
     ) -> Option<Result<(), Transfer>> {
-        let end = loop {
-            let now = now_ns();
+        let end = rhizo_sched::steps(until_ns, now_ns, |now| {
             if let Some(e) = stream.ended {
-                if !stream.let_go() {
-                    break Err(e);
-                }
-            } else {
-                match self.turn(stream, &mut from, now) {
-                    Ok(true) => break Ok(()),
-                    Ok(false) => {}
-                    Err(e) => {
-                        stream.release();
-                        stream.ended = Some(e);
-                        continue;
-                    }
+                return (!stream.let_go()).then_some(Err(e));
+            }
+            match self.turn(stream, &mut from, now) {
+                Ok(true) => Some(Ok(())),
+                Ok(false) => None,
+                Err(e) => {
+                    stream.release();
+                    stream.ended = Some(e);
+                    None
                 }
             }
-            if now >= until_ns {
-                return None;
-            }
-        };
+        })?;
         stream.release();
         Some(end)
     }
