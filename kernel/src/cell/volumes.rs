@@ -1194,6 +1194,12 @@ pub fn volume_attached(name: &[u8]) -> bool {
     })
 }
 
+/// Frames set aside for all volumes.
+#[cfg(feature = "bench-cell")]
+pub(super) fn frames_aside() -> u64 {
+    STORE.with(|s| s.attached.iter().map(|a| a.frames).sum())
+}
+
 /// Whether live view `v` is of a volume.
 #[cfg(feature = "control")]
 pub fn is_volume(v: u32) -> bool {

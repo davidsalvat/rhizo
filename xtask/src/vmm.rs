@@ -314,6 +314,8 @@ pub enum Bench {
     /// `bench=compare mib=N`, with `agent=python` if `python` (change
     /// `add-vm-comparison`).
     Compare { mib: u16, python: bool },
+    /// `bench=dataset`, with a disk.
+    Dataset,
 }
 
 impl Bench {
@@ -329,6 +331,7 @@ impl Bench {
                     .unwrap_or_default();
                 format!(" bench=laptop secs={idle_secs}{llm}")
             }
+            Bench::Dataset => " bench=dataset".into(),
             Bench::Server { cells, secs } => format!(" bench=server cells={cells} secs={secs}"),
             Bench::Compare { mib, python } => format!(
                 " bench=compare mib={mib}{}",
@@ -932,7 +935,11 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
     // As the balloon device, for in-kernel tests and cell benchmarks; and for
     // those counted in instructions, which have no network.
     let wanted = opts.network || opts.accel == Accel::Icount;
-    let disk = (wanted && opts.bench.is_none() && matches!(guest, Guest::Rhizo(_)))
+    let wanted = match opts.bench {
+        Some(bench) => bench == Bench::Dataset,
+        None => wanted,
+    };
+    let disk = (wanted && matches!(guest, Guest::Rhizo(_)))
         .then(|| Disk::create(&scratch))
         .transpose()?;
     let disk = disk.as_ref().map(|d| d.0.as_path());

@@ -7,7 +7,7 @@ use super::*;
 use crate::cell::now_ns;
 use crate::prof::{self, Count};
 use core::sync::atomic::Ordering;
-use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Rights, Spec};
+use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
@@ -17,6 +17,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(overlapping_walks_never_run_a_stopped_cell),
     ktest_case!(cells_stop_one_after_another_without_a_wait),
     ktest_case!(a_gang_under_a_mark_is_left),
+    ktest_case!(a_closing_gang_stops_within_a_slice),
+    ktest_case!(a_promoted_cell_whose_move_lags_stays_stopped),
 ];
 
 const MS: u64 = 1_000_000;
@@ -298,4 +300,110 @@ fn a_gang_under_a_mark_is_left() {
         h.cpu_ns(gang).expect("live") > used + 20 * MS
     });
     assert!(host.kill(gang));
+}
+
+/// The CPUs that run a cell as it comes under a mark leave it at once, not
+/// at the end of their slices: here those would never end.
+fn a_closing_gang_stops_within_a_slice() {
+    use crate::cost::TICKS;
+    let mut host = looking_host();
+    // The boot CPU, which asks, runs none of them.
+    let others = crate::smp::count() as u32 - 1;
+    for (name, args, cpus) in [
+        ("threads", &[&b"gang"[..], b"0"][..], 2),
+        ("spin", &[][..], 1),
+    ] {
+        let cpus = others.min(cpus);
+        let mut id = spawn(&mut host, name, args);
+        // Alone, the boot CPU could take it again after each look, which
+        // wakes no other CPU: with one more to run, it wakes one, and the
+        // walk is over the one of the two that runs there.
+        let mut beside = (cpus == 1).then(|| spawn(&mut host, "spin", &[]));
+        let (mut marked, mut left) = (false, false);
+        host.run_until(now_ns() + 10_000 * MS, |h| {
+            if let Some(beside) = &mut beside
+                && h.cpus_on(*beside) != 0
+            {
+                core::mem::swap(&mut id, beside);
+            }
+            if !marked && h.cpus_on(id) >= cpus {
+                if let Some(beside) = beside.take() {
+                    assert!(h.kill(beside));
+                }
+                // The CPU whose slice just ended takes it again.
+                while cpus != 0 && h.cpus_on(id) == 0 {
+                    core::hint::spin_loop();
+                }
+                TICKS.store(u32::MAX, Ordering::Relaxed);
+                h.stop_tree(id).expect("stopped");
+                marked = true;
+            }
+            left = marked && h.cells_stopped().0 == 1;
+            left
+        });
+        assert!(marked, "{name} never ran on {cpus} other CPUs");
+        assert!(left, "every CPU leaves {name}");
+        TICKS.store(2, Ordering::Relaxed);
+        host.let_go_on(id);
+        assert_eq!(host.cells_stopped(), (0, 0));
+        assert!(host.kill(id));
+    }
+}
+
+/// A subtree promoted out of its domain by a walk's end stays stopped while
+/// its cells still have the domain they left in their own records, and goes
+/// on in the new one (design D2 and D3 of `tree-in-parts`).
+fn a_promoted_cell_whose_move_lags_stays_stopped() {
+    // Once with the tree's bookkeeping done at the promotion, once left.
+    for lagging in [false, true] {
+        promoted_cell_stays_stopped(lagging);
+    }
+}
+
+fn promoted_cell_stays_stopped(lagging: bool) {
+    let mut host = looking_host();
+    let limits = |mib: u64, cells| Limits {
+        memory: mib << 20,
+        cpu_ns: u64::MAX,
+        sockets: 0,
+        cells,
+    };
+    let [root, parent, top] = [(); 3].map(|()| spawn(&mut host, "idle", &[]));
+    let (below, seen) = watched_progress(&mut host);
+    let quota = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 8));
+    for (id, under, limits, on_parent_end) in [
+        (parent, root, limits(24, 4), OnParentEnd::Cascade),
+        (top, parent, limits(16, 2), OnParentEnd::Promote),
+        (below, top, limits(4, 0), OnParentEnd::Cascade),
+    ] {
+        let spec = Spec {
+            limits,
+            on_parent_end,
+            ..Spec::default()
+        };
+        host.adopt(id, under, spec, Actor::Host).expect("placed");
+    }
+    run_until(&mut host, "the others sleep", |h| {
+        [root, parent, top].into_iter().all(|id| h.waits(id))
+    });
+    let old = host.tree().domain(below);
+    host.end_promoting(parent, top, lagging);
+    assert_ne!(host.tree().domain(below), old, "moved in the tree");
+    let ran = || seen.word(0).load(Ordering::Relaxed);
+    let before = ran();
+    assert!(host.finished(below).is_none(), "promoted with its top");
+    run_until(&mut host, "it stops", |h| h.cells_stopped() == (1, 1));
+    run_for(&mut host, 5);
+    assert_eq!(ran(), before, "it ran under a mark");
+    host.end_promotion(top, lagging);
+    assert_eq!(host.cells_stopped(), (0, 0));
+    run_until(&mut host, "it goes on", |_| ran() > before);
+    for id in [below, top, root] {
+        assert!(host.kill(id));
+    }
+    assert!(host.tree().is_empty());
 }
