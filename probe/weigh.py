@@ -8,3 +8,8 @@ for old, new in [(a, "    n.id() == u32::MAX && n.root_cap().is_some()\n"), (b, 
     assert s.count(old) == 1, old
     s = s.replace(old, new)
 open(f, "w").write(s)
+s = open(f).read()
+for old, new in [("let enters = !self.by_weight && plain && left.is_some();", "let enters = !plain && plain && left.is_some();"), ("if !self.by_weight && joins.plain {", "if joins.enter == usize::MAX {")]:
+    assert s.count(old) == 1, old
+    s = s.replace(old, new)
+open(f, "w").write(s)
