@@ -1387,10 +1387,12 @@ fn waits_for_a_report() {
     }
 }
 
-/// What is set aside for cells is free, whatever they did so far.
+/// What is set aside for cells is free, whatever they did so far. Both are
+/// read at once: a cell on another CPU takes a frame of either with the other.
 fn aside_is_free() {
-    let (aside, free) = (memory::RESERVE.promised(), memory::free_bytes());
-    assert!(aside * FRAME_SIZE <= free, "{aside} frames of {free} bytes");
+    let both = memory::with_frames(|f| (memory::RESERVE.promised(), f.free_frames() as u64));
+    let (aside, free) = both.expect("frames");
+    assert!(aside <= free, "{aside} frames of {free}");
 }
 
 /// Runs `host` until cell `id` printed `line` last.
