@@ -34,6 +34,11 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-cpython", "warm_ns", "workload.cpython_warm"),
     ("rhizo-files", "write_read_ns", "cell.file_write_read"),
     ("rhizo-files", "fork_ns", "cell.fork_with_files"),
+    (
+        "rhizo-copy",
+        "rewrites_files_ns",
+        "cell.copy_rewrites_files",
+    ),
     ("rhizo-net", "pipe_rtt_ns", "cell.pipe_rtt"),
     ("rhizo-net", "loopback_rtt_ns", "cell.loopback_rtt"),
     ("rhizo-net", "tcp_resume_ns", "cell.tcp_resume"),
@@ -808,6 +813,12 @@ mod tests {
         assert_eq!(find(&c, "cell.view_read_insns"), Some(2.0));
         assert_eq!(find(&c, "cell.view_end_insns"), Some(4.0));
         assert_eq!(find(&c, "cell.own_read_insns"), Some(1.0));
+    }
+
+    #[test]
+    fn a_copy_that_rewrites_files_is_counted() {
+        let c = counted("rhizo-copy rewrites_files_ns=7\n", "insns");
+        assert_eq!(find(&c, "cell.copy_rewrites_files_insns"), Some(7.0));
     }
 
     #[test]

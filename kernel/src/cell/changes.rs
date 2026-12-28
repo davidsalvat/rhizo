@@ -77,7 +77,7 @@ pub(super) fn change_with<R>(
             true => take(live, need, &aside).ok_or(Error::NoMemory)?,
             false => 0,
         };
-        let before = holds(live);
+        let (before, gave) = (holds(live), kept(live));
         if copies.is_some() {
             live.fs.grant();
             live.fs.lend(lent);
@@ -92,6 +92,7 @@ pub(super) fn change_with<R>(
         }
         if more.is_some() {
             let after = holds(live);
+            (live.frames).gave_up_files((kept(live) - gave) / FRAME_SIZE);
             live.frames.credit(counted + before.saturating_sub(after));
             live.frames.bring(after.saturating_sub(before));
         }
@@ -114,8 +115,14 @@ fn limited(live: &Live) -> bool {
 /// what they gave back that others hold, which freed nothing (as a call of
 /// the cell counts it, design D3 of `finite-default-limits`).
 fn holds(live: &Live) -> u64 {
-    let kept = if limited(live) { 0 } else { live.fs.kept() };
-    rhizo_abi::files_hold(&live.fs) + kept
+    rhizo_abi::files_hold(&live.fs) + kept(live)
+}
+
+fn kept(live: &Live) -> u64 {
+    match limited(live) && !live.frames.shares_files() {
+        true => 0,
+        false => live.fs.kept(),
+    }
 }
 
 /// [`change_with`] for a cell no other CPU knows yet, or taken out of the

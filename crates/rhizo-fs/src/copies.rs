@@ -293,6 +293,28 @@ impl Fs {
         }
     }
 
+    /// Lets go of the files; how many of their [`blocks`](Tables::blocks)
+    /// others still hold. One look for a copy that changed no file, else one
+    /// at each block of the files it changed.
+    pub fn leave(self) -> u64 {
+        let all = self.tables.blocks();
+        match Arc::into_inner(self.tables) {
+            None => all,
+            Some(t) => t.inodes.into_iter().flatten().map(leave_record).sum(),
+        }
+    }
+
+    /// The [`blocks`](Tables::blocks) that others hold too, for one that
+    /// keeps its files: those others give up at once may be among them.
+    pub fn blocks_shared(&self) -> u64 {
+        match Arc::strong_count(&self.tables) {
+            1 => (self.tables.inodes.iter().flatten())
+                .map(crate::room::held_by_others)
+                .sum(),
+            _ => self.tables.blocks(),
+        }
+    }
+
     /// What [`own`](Self::own) needs.
     pub fn own_copies(&self) -> Copies {
         let (bytes, names) = self.own_cost();

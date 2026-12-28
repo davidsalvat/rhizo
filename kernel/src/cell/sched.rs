@@ -805,7 +805,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
         signals::forget_kept(live.cell.id);
         // Its queues go first: their part of the limit is then free to be
         // set aside for its parent (`Meter::end`).
-        drop(live.fs);
+        let files = leave_files(&mut live.frames, live.fs);
         let Captured {
             bytes: output,
             lost,
@@ -823,12 +823,23 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
+        memory::RESERVE.shift(files, 0);
         free_tag(live.tag);
         finished
     };
     crate::heap::trim_if_due();
     crate::balloon::report_if_due();
     ended
+}
+
+/// Drops the files `fs` of the cell of `meter`; the frames that were set
+/// aside for its blocks others still hold ([`Meter::leave_files`]).
+#[inline(always)]
+pub(super) fn leave_files(meter: &mut Meter, fs: Fs) -> u64 {
+    match meter.shares_files() {
+        true => meter.leave_files(fs.leave()),
+        false => 0,
+    }
 }
 
 /// Frees the memory of a cell with a limit, which ends: what it gives back
