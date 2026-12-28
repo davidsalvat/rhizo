@@ -270,6 +270,10 @@ fn a_transfer_leaves_cells_their_slices() {
         return;
     }
     let mut host = Host::new();
+    // One that nothing answers is over in its first step, with no time left.
+    let load = Load::new(1).expect("room");
+    let mut stream = Stream::fetching([0; 4], 0, 1, load).expect("a socket");
+    assert!(host.part(&mut stream, 0).is_some_and(|end| end.is_err()));
     let cells = spinners(&mut host);
     let (mut turn, mut turns, mut running) = (Turn::new(), 0, false);
     let start = now_ns();

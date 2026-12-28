@@ -128,7 +128,8 @@ impl Host {
                 Err(e) => {
                     stream.release();
                     stream.ended = Some(e);
-                    None
+                    // One that holds little is over with this step.
+                    (!stream.let_go()).then_some(Err(e))
                 }
             }
         })?;
