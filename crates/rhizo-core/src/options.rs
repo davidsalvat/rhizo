@@ -71,6 +71,9 @@ pub enum Workload {
     /// The agent of the comparison with Firecracker snapshots (change
     /// `add-vm-comparison`).
     Compare,
+    /// Copies of a template that holds a large volume (change
+    /// `add-volumes`).
+    Dataset,
 }
 
 /// Parsed boot options.
@@ -227,6 +230,7 @@ impl BootOptions {
                 b"bench=laptop" => options.bench = Some(Workload::Laptop),
                 b"bench=server" => options.bench = Some(Workload::Server),
                 b"bench=compare" => options.bench = Some(Workload::Compare),
+                b"bench=dataset" => options.bench = Some(Workload::Dataset),
                 b"leave-free" => options.leave_free = true,
                 _ => {
                     if let Some(v) = word.strip_prefix(b"ip=") {
@@ -460,6 +464,8 @@ mod tests {
             BootOptions::parse(b"bench=laptop").bench,
             Some(Workload::Laptop)
         );
+        let dataset = BootOptions::parse(b"bench=dataset");
+        assert_eq!(dataset.bench, Some(Workload::Dataset));
         let compare = BootOptions::parse(b"bench=compare mib=128");
         assert_eq!(
             (compare.bench, compare.mib),
