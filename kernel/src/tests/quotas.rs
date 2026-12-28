@@ -61,6 +61,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_while_parked),
+    ktest_case!(files_a_copy_still_holds_are_not_set_aside),
+    ktest_case!(files_copies_write_are_theirs),
+    ktest_case!(files_of_a_suspended_copy_are_its_own),
+    ktest_case!(a_cell_that_never_forks_is_never_refused),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1955,4 +1959,104 @@ fn a_first_limit_while_parked() {
         let [live, parked] = counts;
         assert!(parked <= live && live - parked <= 4, "{parked} of {live}");
     }
+}
+
+/// Spec `isolation`, "A file a copy still holds": beside a cell that took all
+/// it could, a cell with a limit empties the files its copy still holds, and
+/// nothing is set aside twice for it.
+fn files_a_copy_still_holds_are_not_set_aside() {
+    const NAMES: [&[u8]; 4] = [b"/a", b"/b", b"/c", b"/d"];
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let source = limited(&mut host, &[b"wait", b"hold"], 32);
+    let data = alloc::vec![7; 4 << 20];
+    for name in NAMES {
+        assert!(host.write_file(source, name, &data));
+    }
+    drop(data);
+    // Live: suspended, it would have file data of its own.
+    let copy = host.fork(source, 1).expect("a copy")[0];
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    for name in NAMES {
+        assert!(host.write_file(source, name, b""));
+        aside_is_free();
+    }
+    assert!(host.finished(copy).is_none(), "it holds them");
+    takes(&mut host, promised, 32);
+}
+
+/// Spec `isolation`, "Files written after a fork": beside a cell that took all
+/// it could, a cell with a limit and its copy each write the file they share
+/// again, or trade it for a new one, within their limits.
+fn files_copies_write_are_theirs() {
+    let before = memory_balance();
+    for (what, took) in [
+        (&b"writes"[..], &b"took 4\nexhausted\n"[..]),
+        (b"blocks", b""),
+    ] {
+        let mut host = Host::new();
+        let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+        let source = limited(&mut host, &[b"trades", what, b"4"], 8);
+        until_said(&mut host, source, b"filled\n");
+        let copy = host.fork(source, 1).expect("a copy")[0];
+        let hog = spawn(&mut host, "hog", &[b"hold"]);
+        until_said(&mut host, hog, b"exhausted\n");
+        for id in [source, copy] {
+            assert!(host.write_file(id, b"/go", b""));
+        }
+        for id in [source, copy] {
+            until_said(&mut host, id, b"exhausted\n");
+            let said = host.output(id).expect("live");
+            assert!(said.ends_with(took), "{what:?}: {said:?}");
+        }
+        takes(&mut host, promised, 32);
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `isolation`, "A cell that never forks": what it gives back is there
+/// at once, however often it takes it, beside a cell that took all it could.
+fn a_cell_that_never_forks_is_never_refused() {
+    let mut host = Host::new();
+    let id = limited(&mut host, &[b"cycles", b"12", b"8"], 16);
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    assert!(host.write_file(id, b"/go", b""));
+    until_said(&mut host, id, b"cycled\n");
+}
+
+/// Spec `isolation`, "A copy with files is suspended": beside a cell that took
+/// all it could, one of two copies is suspended and the files all three share
+/// go; then it is resumed, and copied again. Nothing is set aside twice, or
+/// stays so.
+fn files_of_a_suspended_copy_are_its_own() {
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let source = limited(&mut host, &[b"wait", b"hold"], 32);
+    assert!(host.write_file(source, b"/a", &alloc::vec![7; 8 << 20]));
+    let copies = host.fork(source, 2).expect("copies");
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    let snapshot = host.suspend(copies[0]).expect("suspended");
+    aside_is_free();
+    for id in [source, copies[1]] {
+        assert!(host.write_file(id, b"/a", b""));
+        aside_is_free();
+    }
+    for id in [source, copies[1], hog] {
+        assert!(host.kill(id));
+        aside_is_free();
+    }
+    let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+    let id = resumed.unwrap_or_else(|_| panic!("not resumed"));
+    let next = host.fork(id, 1).expect("a copy of the copy")[0];
+    for id in [id, next] {
+        assert!(host.write_file(id, b"/a", b""));
+        aside_is_free();
+    }
+    for id in [next, id] {
+        assert!(host.kill(id));
+    }
+    assert_eq!(memory::RESERVE.frames(), before, "nothing stays set aside");
 }

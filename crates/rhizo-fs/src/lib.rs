@@ -195,6 +195,42 @@ fn held_elsewhere(block: &Shared) -> bool {
     Arc::strong_count(block) > 1
 }
 
+/// Lets go of `block`; whether others still hold it. Of those that let go
+/// at once on several CPUs, just one frees it, so [`held_elsewhere`] before
+/// does not tell.
+fn leave(block: Shared) -> bool {
+    Arc::into_inner(block).is_none()
+}
+
+/// Lets go of the blocks of `record`, if it is a file; how many of them
+/// others still hold.
+fn leave_record(record: Arc<Inode>) -> u64 {
+    let held = match &record.node {
+        Node::File(f) => f.held().0,
+        _ => 0,
+    };
+    match Arc::into_inner(record).map(|i| i.node) {
+        None => held,
+        Some(Node::File(f)) => (f.blocks.into_iter().flatten())
+            .map(|b| u64::from(leave(b)))
+            .sum(),
+        Some(_) => 0,
+    }
+}
+
+/// `block` to change, a copy of it if others hold it; `copied` counts one
+/// more if they still do then.
+#[inline]
+fn to_change<'a>(block: &'a mut Shared, copied: &mut u64) -> &'a mut Block {
+    if held_elsewhere(block) {
+        let copy = Arc::new(Box::clone(block));
+        let old = core::mem::replace(block, copy);
+        *copied += u64::from(leave(old));
+    }
+    let block: &mut Box<Block> = Arc::make_mut(block);
+    block
+}
+
 /// One page of a regular file as it is now, for mapping it into a cell
 /// (`mmap`, the loader): the file's block, held. While it is held, or its
 /// [`name`](Page::name), the block cannot change in place (a write to the
@@ -344,15 +380,16 @@ impl File {
     fn cut(&mut self, len: usize) -> (u64, u64, u64) {
         let (mut blocks, mut holes, mut kept) = (0, 0, 0);
         while let Some(last) = self.blocks.last() {
-            match last {
-                Some(_) if self.blocks.len() <= len => break,
+            if last.is_some() && self.blocks.len() <= len {
+                break;
+            }
+            match self.blocks.pop().flatten() {
                 Some(b) => {
                     blocks += 1;
-                    kept += u64::from(held_elsewhere(b));
+                    kept += u64::from(leave(b));
                 }
                 None => holes += 1,
             }
-            self.blocks.pop();
         }
         if self.blocks.capacity() > 2 * self.blocks.len() + 8 {
             self.blocks.shrink_to_fit();
@@ -529,6 +566,8 @@ pub struct Tables {
     holes: u64,
     /// File blocks dropped so far that other files held ([`Tables::kept`]).
     kept: u64,
+    /// File blocks copied so far that others held on to ([`Tables::copied`]).
+    copied: u64,
     /// Bytes the directory entries take: [`NAME_COST`] and the name each.
     names: u64,
     /// Open socket descriptions.
@@ -619,6 +658,7 @@ impl Tables {
             used: 0,
             holes: 0,
             kept: 0,
+            copied: 0,
             places: Vec::new(),
             place_bytes: 0,
             locks: Vec::new(),
