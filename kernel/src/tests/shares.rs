@@ -487,7 +487,9 @@ fn short_slices_are_charged_whole() {
     host.run(|h| h.output(storm) == Some(b"storming\n"));
     let counts = |host: &mut Host| {
         let charged = host.charged_ns(root).expect("shared by weight");
-        (cpu_of(host, &[storm]), charged)
+        // The root's too, all in one domain: its last slice before it sleeps
+        // may come after "storming".
+        (cpu_of(host, &[storm, root]), charged)
     };
     let before = counts(&mut host);
     host.run_until(now_ns() + 500_000_000, |_| false);
