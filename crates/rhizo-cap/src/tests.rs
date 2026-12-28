@@ -1294,6 +1294,131 @@ fn many_changes_are_followed_whole() {
     }
 }
 
+/// A subtree narrowed or moved asks for the room of each step before it
+/// takes any, and refused at any of them it has changed nothing. Cells
+/// whose policies stay ask for none.
+#[test]
+fn policies_narrowed_without_room_change_nothing() {
+    let list = |net: [u8; 4], prefix| {
+        let ports = (1..=8).map(|p| Rule::new(Proto::Tcp, net, prefix, p, p).unwrap());
+        Egress::rules(&ports.collect::<Vec<_>>()).unwrap()
+    };
+    let (wide, narrow) = (list([10, 0, 0, 0], 8), list([10, 1, 0, 0], 16));
+    let mut t = Tree::new();
+    let root = Spec {
+        egress: wide.clone(),
+        ..spec(limits(64 * MIB, 64))
+    };
+    t.add_root(1, root, 0).unwrap();
+    let none = |_: u32| Limits::ZERO;
+    for (id, parent, mib, cells, egress) in [
+        (2, 1, 8, 8, &wide),
+        (3, 1, 16, 16, &narrow),
+        (4, 2, 1, 0, &wide),
+        (5, 2, 1, 0, &Egress::None),
+        (6, 2, 1, 0, &wide),
+    ] {
+        let s = Spec {
+            egress: egress.clone(),
+            ..spec(limits(mib * MIB, cells))
+        };
+        t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+    }
+    let before = t.clone();
+    type Plan<'a> = &'a dyn Fn(&mut Tree, Room) -> Result<Change, Error>;
+    let narrowed: Plan =
+        &|t, hold| t.plan_egress(2, narrow.clone(), narrow.clone(), Actor::Cell(1), hold);
+    let moved: Plan = &|t, hold| t.plan_reparent(2, 3, Actor::Cell(1), &none, 0, &mut || 999, hold);
+    for plan in [narrowed, moved] {
+        let mut asked = 0;
+        for k in 0.. {
+            let mut t = before.clone();
+            asked = 0;
+            let change = plan(&mut t, &mut |bytes| {
+                assert!(bytes > 0);
+                asked += 1;
+                asked <= k
+            });
+            assert_eq!(t, before, "planned, not made");
+            match change {
+                Err(e) => assert_eq!((e, asked), (Error::NoMemory, k + 1)),
+                Ok(change) => {
+                    t.make(change);
+                    for id in [2, 4, 6] {
+                        assert_eq!(t.get(id).unwrap().egress(), &narrow);
+                    }
+                    assert_eq!(t.get(5).unwrap().egress(), &Egress::None);
+                    t.check().unwrap();
+                    break;
+                }
+            }
+        }
+        assert!(asked > 3, "a step for each cell that changes: {asked}");
+    }
+}
+
+/// Copies share their policies, and the narrowed ones: a hundred take no
+/// more steps that make one than one does, narrowed or moved, with a cell
+/// of other policies among them.
+#[test]
+fn cells_that_share_a_policy_share_the_narrowed_one() {
+    let net = |net, prefix| {
+        let rule = Rule::new(Proto::Tcp, net, prefix, 1, 9).unwrap();
+        Egress::rules(&[rule]).unwrap()
+    };
+    let (wide, narrow) = (net([10, 0, 0, 0], 8), net([10, 1, 0, 0], 16));
+    let other = net([10, 1, 2, 0], 24);
+    let none = |_: u32| Limits::ZERO;
+    let steps = |copies: u32| {
+        let mut t = Tree::new();
+        let with = |mib, cells, egress: &Egress| Spec {
+            egress: egress.clone(),
+            ..spec(limits(mib * MIB, cells))
+        };
+        t.add_root(1, with(1024, 512, &wide), 0).unwrap();
+        for (id, parent, mib, cells, egress) in [
+            (2, 1, 256, 200, &wide),
+            (3, 1, 512, 256, &narrow),
+            (4, 2, 1, 0, &wide),
+            (5, 2, 1, 0, &other),
+        ] {
+            let s = with(mib, cells, egress);
+            t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+        }
+        let ids: Vec<u32> = (10..10 + copies).collect();
+        t.add_copies(4, &ids, &none, &mut |_, _, _| {}).unwrap();
+        let mut asked = [0; 3];
+        let mut narrowed = t.clone();
+        let e = narrow.clone();
+        let change = narrowed.plan_egress(2, e.clone(), e, Actor::Cell(1), &mut |_| {
+            asked[0] += 1;
+            true
+        });
+        narrowed.make(change.unwrap());
+        // Nothing below has more left to lose: no list of the cells.
+        let e = narrow.clone();
+        let again = narrowed.plan_egress(2, e.clone(), e, Actor::Cell(1), &mut |bytes| {
+            asked[2] += bytes;
+            true
+        });
+        narrowed.make(again.unwrap());
+        let change = t.plan_reparent(2, 3, Actor::Cell(1), &none, 0, &mut || 999, &mut |_| {
+            asked[1] += 1;
+            true
+        });
+        t.make(change.unwrap());
+        for t in [narrowed, t] {
+            for &id in ids.iter().chain(&[2, 4]) {
+                assert_eq!(t.get(id).unwrap().egress(), &narrow);
+            }
+            assert_eq!(t.get(5).unwrap().egress(), &other);
+            t.check().unwrap();
+        }
+        asked
+    };
+    assert_eq!(steps(100), steps(1));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 
@@ -1318,6 +1443,36 @@ proptest! {
             // `add-budgets-v2`).
             if matches!(op, Op::End(_) | Op::Reparent(_, _, Some(_))) {
                 prop_assert!(card(&t) <= card(&before), "{:?} created card budget", op);
+            }
+        }
+    }
+
+    /// Each cell of a subtree gets what it would have if it were narrowed
+    /// alone, whoever shares its policies.
+    #[test]
+    fn narrowed_together_as_one_by_one(ops in prop::collection::vec(arb_op(), 1..60)) {
+        let mut t = Tree::new();
+        t.add_root(1, spec(timed(64 * MIB, 100_000, 32)), 0).unwrap();
+        let mut next = 1;
+        for op in &ops {
+            let before = t.clone();
+            if apply(&mut t, op, &mut next).is_err() || !matches!(op, Op::SetEgress(..) | Op::Reparent(_, Some(_), _)) {
+                continue;
+            }
+            for n in t.iter() {
+                let (old, p) = (before.get(n.id()).unwrap(), n.parent());
+                if p == HOST || (old.egress(), old.ceiling()) == (n.egress(), n.ceiling()) {
+                    continue;
+                }
+                // The one asked for, or what its own parent's allow it.
+                let above = t.get(p).unwrap();
+                let alone = match old.egress().stays_below(above.egress()) {
+                    true => old.egress().clone(),
+                    false => old.egress().intersect(above.egress()).unwrap(),
+                };
+                let asked = matches!(op, Op::SetEgress(_, _, e) if n.egress().within(e));
+                prop_assert!(asked || *n.egress() == alone, "{:?} for {:?}", n, op);
+                prop_assert_eq!((n.label(), n.cpu_max(), n.weight()), (old.label(), old.cpu_max().min(above.cpu_max()), old.weight()));
             }
         }
     }

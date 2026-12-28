@@ -748,7 +748,9 @@ pub mod testing {
 
         fn is_shared_run(&self, phys: u64, count: u64) -> bool {
             self.wholes.contains_key(&(phys & !(LARGE_PAGE_SIZE - 1)))
-                || (0..count).any(|i| self.is_shared(phys + i * FRAME_SIZE, PageSize::Small))
+                || (0..count).map(|i| phys + i * FRAME_SIZE).any(|p| {
+                    self.is_shared(p, PageSize::Small) || self.is_kept(p) != self.is_kept(phys)
+                })
         }
 
         fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {

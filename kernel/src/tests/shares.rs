@@ -487,7 +487,9 @@ fn short_slices_are_charged_whole() {
     host.run(|h| h.output(storm) == Some(b"storming\n"));
     let counts = |host: &mut Host| {
         let charged = host.charged_ns(root).expect("shared by weight");
-        (cpu_of(host, &[storm]), charged)
+        // The root's too, all in one domain: its last slice before it sleeps
+        // may come after "storming".
+        (cpu_of(host, &[storm, root]), charged)
     };
     let before = counts(&mut host);
     host.run_until(now_ns() + 500_000_000, |_| false);
@@ -1554,6 +1556,8 @@ fn shares_without_memory_are_refused() {
     requests_refused_for_memory_count_what_they_took();
     part("loud");
     loud_cells_leave_room_for_a_move();
+    part("crowd");
+    a_request_over_a_crowd_is_refused_whole();
     part("limit");
     a_limit_holds_after_a_move();
     part("end");
@@ -1672,6 +1676,7 @@ fn a_cell_with_nothing_left_is_refused() {
         "only the reserve is left"
     );
     let (ids, counted) = (crate::cell::next_id(), asked(&host));
+    while crate::audit::take().is_some() {}
     assert!(host.wake(asker));
     let refused = "\nfull\nreparent 12\npromote 12\nasked\n";
     host.run(|h| said(h, asker, "\nasked\n") && h.asleep(asker));
@@ -1681,6 +1686,14 @@ fn a_cell_with_nothing_left_is_refused() {
     let took = u64::from(crate::cell::next_id() - ids);
     assert_eq!(asked(&host) - counted, took, "what the refused ones took");
     assert_eq!(after, before, "a refused move changes nothing");
+    let told: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.kind == crate::audit::Kind::Tree && r.cell == asker)
+        .map(|r| r.detail)
+        .collect();
+    assert_eq!(
+        told,
+        [&b"reparent refused: ENOMEM"[..], b"promote refused: ENOMEM"]
+    );
     assert!(host.wake(asker));
     let done = "\nasked\nreparent 0\npromote 0\nasked\n";
     host.run(|h| said(h, asker, "\nasked\nreparent") && h.asleep(asker));
@@ -1819,6 +1832,9 @@ fn loud_cells_leave_room_for_a_move() {
         memory::spared(FRAME_SIZE);
         half.push(Vec::<u8>::with_capacity(FRAME_SIZE as usize));
     }
+    let closed = rhizo_cap::Egress::None;
+    host.set_policy(moved, closed.clone(), closed, Actor::Cell(owner))
+        .expect("a parent cuts its child's network");
     for to in [to, HOST] {
         host.reparent(moved, to, Actor::Cell(owner))
             .expect("with memory of its limit left");
@@ -1831,6 +1847,61 @@ fn loud_cells_leave_room_for_a_move() {
         host.kill_tree(cell, Actor::Host).expect("ended");
     }
     host.crowd(0);
+}
+
+/// On a full machine a parent cuts the network of a child, but a request
+/// over a crowd of cells, each with policies of its own, is refused whole.
+/// From the leaves up, a cell at a time, the whole crowd is cut.
+fn a_request_over_a_crowd_is_refused_whole() {
+    use rhizo_cap::{Egress, Proto, Rule};
+    let port = |p| {
+        let rule = Rule::new(Proto::Tcp, [10, 0, 0, 0], 8, p, p).expect("a rule");
+        Egress::rules(&[rule]).expect("a list")
+    };
+    let all = Rule::new(Proto::Tcp, [10, 0, 0, 0], 8, 1, 999).expect("a rule");
+    let all = Egress::rules(&[all]).expect("a list");
+    let mut host = Host::new();
+    let top = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 80 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 80));
+    host.set_policy(top, all.clone(), all, Actor::Host)
+        .expect("its policy");
+    let below: Vec<u32> = (1..=64)
+        .map(|p| {
+            let id = spawn(&mut host, "idle", &[]);
+            let spec = Spec {
+                egress: port(p),
+                ..child(1, 1 << 50, 0, u32::MAX)
+            };
+            host.adopt(id, top, spec, Actor::Host).expect("placed");
+            id
+        })
+        .collect();
+    let full = Full::new(true);
+    let before = host.tree().clone();
+    let free = memory::free_bytes();
+    let crowd = host.set_policy(top, Egress::None, Egress::None, Actor::Host);
+    let (took, same) = (free - memory::free_bytes(), *host.tree() == before);
+    // A cell at a time, the leaves first, it goes through.
+    let leaves = below
+        .iter()
+        .map(|&id| host.set_policy(id, Egress::None, Egress::None, Actor::Cell(top)))
+        .filter(|cut| cut.is_ok())
+        .count();
+    let cut = host.set_policy(top, Egress::None, Egress::None, Actor::Host);
+    full.free();
+    assert_eq!((crowd, same), (Err(TreeError::NoMemory), true));
+    assert!(took <= MIB, "{took} bytes");
+    assert_eq!((leaves, cut), (below.len(), Ok(())), "from the leaves up");
+    assert!(
+        below
+            .iter()
+            .all(|&id| *host.tree().get(id).expect("there").egress() == Egress::None)
+    );
+    host.kill_tree(top, Actor::Host).expect("ended");
 }
 
 /// Two parents end on another CPU while the host moves one of them: the
