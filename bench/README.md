@@ -289,6 +289,10 @@ twice as slow there. On Cloud Hypervisor, `volume.read_us` and
 default is the slow one. `volume.grow_*` and `volume.dataset_*` have too few
 runs on one class for a baseline yet, as have `volume.write_cached_mib_s`
 and `volume.write_small_cache_mib_s`.
+`volume.load_us` rose slowly over the six runs its defaults come from,
+52087707124 to 52210029097: 77.1, 76.9, 78.4, 80.0, 80.1 and 81.5 us,
+geometric means over the VMMs. The rise has no known cause, so the defaults
+are the medians of all six and not the last figures.
 `density.oom_heap_kept_bytes` has no baseline for the same reason (0 on
 every VMM, where the spec allows up to 2 MiB; the in-kernel test
 `memory_full_of_cells_is_refused_cleanly` checks that bound).
