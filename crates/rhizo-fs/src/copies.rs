@@ -45,10 +45,11 @@ pub(crate) enum Held {
 /// one of them is counted as part of the cell's files.
 #[derive(Debug, Default)]
 struct Lent {
-    /// The old ones, while others hold them, in parts of [`PART`](Self::PART),
-    /// of which only the last may have room: no step copies all of them, and
-    /// a look goes on where the last one stopped, at the first part.
-    parts: VecDeque<Vec<Old>>,
+    /// The old ones, while others hold them, in parts: these of
+    /// [`PART`](Self::PART), and the last. No step copies all of them, and a
+    /// look goes on where the last one stopped, at the first part.
+    full: VecDeque<Vec<Old>>,
+    last: Vec<Old>,
     /// The bytes counted for all of them.
     bytes: u64,
     /// How many are certain: the rest is what the operation that has room
@@ -81,34 +82,36 @@ impl Lent {
     }
 
     fn len(&self) -> usize {
-        let last = self.parts.back().map_or(0, Vec::len);
-        self.parts.len().saturating_sub(1) * Self::PART + last
+        self.full.len() * Self::PART + self.last.len()
+    }
+
+    fn part(&mut self, i: usize) -> &mut Vec<Old> {
+        self.full.get_mut(i).unwrap_or(&mut self.last)
     }
 
     fn push(&mut self, old: Old) {
         self.bytes += old.2;
-        match self.parts.back_mut() {
-            Some(last) if last.len() < Self::PART => last.push(old),
-            last => {
-                let whole = if last.is_some() { Self::PART } else { 0 };
-                let mut part = Vec::with_capacity(whole);
-                part.push(old);
-                self.parts.push_back(part);
-            }
+        if self.last.len() == Self::PART {
+            let next = Vec::with_capacity(Self::PART);
+            self.full
+                .push_back(core::mem::replace(&mut self.last, next));
         }
+        self.last.push(old);
     }
 
     /// Removes the one at `at`, whose place the last takes; its bytes.
     fn remove(&mut self, at: usize) -> u64 {
         let end = self.len() - 1;
-        let Some(mut old) = self.parts.back_mut().and_then(Vec::pop) else {
+        let Some(mut old) = self.last.pop() else {
             return 0;
         };
-        if self.parts.back().is_some_and(Vec::is_empty) {
-            self.parts.pop_back();
-        }
         if at < end {
-            core::mem::swap(&mut old, &mut self.parts[at / Self::PART][at % Self::PART]);
+            core::mem::swap(&mut old, &mut self.part(at / Self::PART)[at % Self::PART]);
+        }
+        if self.last.is_empty()
+            && let Some(part) = self.full.pop_back()
+        {
+            self.last = part;
         }
         self.bytes -= old.2;
         old.2
@@ -118,21 +121,22 @@ impl Lent {
     /// nobody holds any more; their bytes.
     fn look(&mut self) -> u64 {
         let before = self.bytes;
-        for _ in 0..self.parts.len().min(Self::LOOK / Self::PART) {
-            let Some(mut part) = self.parts.pop_front() else {
+        let mut held = |(_, old, bytes): &Old| {
+            let held = old.strong_count() > 0;
+            self.bytes -= if held { 0 } else { *bytes };
+            held
+        };
+        for _ in 0..(self.full.len() + 1).min(Self::LOOK / Self::PART) {
+            let Some(mut part) = self.full.pop_front() else {
+                self.last.retain(&mut held);
                 break;
             };
-            part.retain(|(_, old, bytes)| {
-                let held = old.strong_count() > 0;
-                self.bytes -= if held { 0 } else { *bytes };
-                held
-            });
-            if let Some(last) = self.parts.back_mut() {
-                let moved = part.len().min(Self::PART - last.len());
-                last.extend(part.drain(part.len() - moved..));
-            }
+            part.retain(&mut held);
+            let moved = part.len().min(Self::PART - self.last.len());
+            self.last.extend(part.drain(part.len() - moved..));
             if !part.is_empty() {
-                self.parts.push_back(part);
+                self.full
+                    .push_back(core::mem::replace(&mut self.last, part));
             }
         }
         before - self.bytes
@@ -453,7 +457,7 @@ impl Fs {
         let mut back = 0;
         let mut at = lent.sure;
         while at < lent.len() {
-            let (held, old, _) = &lent.parts[at / Lent::PART][at % Lent::PART];
+            let (held, old, _) = &lent.part(at / Lent::PART)[at % Lent::PART];
             let now = self.tables.weak(*held);
             let copied = now.is_none_or(|now| now.as_ptr().cast::<()>() != old.as_ptr().cast());
             if copied && old.strong_count() > 0 {
@@ -919,18 +923,18 @@ mod tests {
                     // The last ones, as an operation gives them back.
                     _ => for _ in 0..n.min(lent.len()) {
                         let at = lent.len() - 1 - seed % n.min(lent.len());
-                        let gone = lent.parts[at / Lent::PART][at % Lent::PART].1.as_ptr();
+                        let gone = lent.part(at / Lent::PART)[at % Lent::PART].1.as_ptr();
                         let bytes = lent.remove(at);
                         if let Some(i) = held.iter().position(|h| Arc::as_ptr(&h.0).cast::<()>() == gone.cast()) {
                             prop_assert_eq!(held.swap_remove(i).1, bytes);
                         }
                     },
                 }
-                let all = lent.parts.iter().flatten().map(|o| o.2).sum::<u64>();
+                let all = lent.full.iter().flatten().chain(&lent.last).map(|o| o.2).sum::<u64>();
                 prop_assert_eq!(lent.bytes, all);
                 let full = |p: &Vec<Old>| p.len() == Lent::PART;
-                prop_assert!(lent.parts.iter().rev().skip(1).all(full));
-                prop_assert!(lent.parts.iter().all(|p| !p.is_empty()));
+                prop_assert!(lent.full.iter().all(full));
+                prop_assert!(!lent.last.is_empty() || lent.full.is_empty());
                 prop_assert!(lent.bytes >= held.iter().map(|h| h.1).sum());
             }
             for _ in 0..lent.len().div_ceil(Lent::LOOK) {
