@@ -98,11 +98,6 @@ impl Host {
         // Only a cell just made is placed, never a promoted one, whose
         // weight its end here would give back to its lender.
         debug_assert_eq!(self.tree.get().lender(id), HOST);
-        // Into another domain (a root's is new), it first takes private
-        // copies of what it shares, or stays (design D21).
-        if self.tree.get().domain(parent) != Some(domain) {
-            self.unshare_subtree(id)?;
-        }
         if parent == HOST {
             let (l, was) = (&mut spec.limits, saved.limits);
             l.memory = if l.memory == u64::MAX {
@@ -122,15 +117,30 @@ impl Host {
             };
         }
         let plain = parent == HOST && crate::cell::shares::plain_root(&spec);
-        let used = self.usage(parent);
         let capped = usize::from(spec.cpu_max != u32::MAX);
-        let ready = self.ready(0, plain, move |h| Joins {
-            enter: 0,
-            to: h.joining(parent, 1),
-            capped,
-            plain,
-            own: h.left(parent, used),
-        })?;
+        let ready = move |h: &mut Self, used| {
+            h.ready(0, plain, move |h| Joins {
+                enter: 0,
+                to: h.joining(parent, 1),
+                capped,
+                plain,
+                own: h.left(parent, used),
+            })
+        };
+        // Into another domain (a root's is new), it first takes private
+        // copies of what it shares, or stays (design D21).
+        if self.tree.get().domain(parent) != Some(domain) {
+            let limits = spec.limits;
+            self.unshare_subtree(id, Actor::Host, |h| {
+                let used = h.usage(parent);
+                ready(h, used)?;
+                let fits = parent != HOST || h.admits_root(id, limits);
+                h.put_aside(0);
+                fits.then_some(()).ok_or(TreeError::Budget)
+            })?;
+        }
+        let used = self.usage(parent);
+        let ready = ready(self, used)?;
         if parent == HOST && !self.admits_root(id, spec.limits) {
             return Err(TreeError::Budget);
         }
@@ -384,12 +394,8 @@ impl Host {
         // Leaving its domain, its subtree first takes private copies of
         // what it shares there, or the move is refused (design D21).
         let room = self.handles_room_to_move();
-        let ready = match leaves {
-            true => room.and_then(|()| self.unshare_subtree(id)),
-            false => room,
-        }
-        .and_then(|()| {
-            self.ready(0, plain, move |h| {
+        let ready = move |h: &mut Self| {
+            h.ready(0, plain, move |h| {
                 let holds = h.usage(whose);
                 let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
                 Joins {
@@ -400,8 +406,12 @@ impl Host {
                     own: h.left(whose, holds),
                 }
             })
-        });
-        let ready = match ready {
+        };
+        let copied = match leaves {
+            true => room.and_then(|()| self.unshare_subtree(id, asked, |h| ready(h).map(drop))),
+            false => room,
+        };
+        let ready = match copied.and_then(|()| ready(self)) {
             Ok(ready) => ready,
             Err(e) => {
                 self.put_aside(0);

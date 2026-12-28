@@ -3,10 +3,12 @@
 //! domain.
 
 use super::*;
-use crate::cell::{Refused, kept_pages, test_image};
-use rhizo_cap::{Actor, HOST, Limits, Spec};
+use crate::cell::{COPIED, COPIES_LEFT, Refused, kept_pages, test_image};
+use core::sync::atomic::Ordering;
+use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Spec};
 use rhizo_cell::MMAP_BASE;
 use rhizo_cell::quota::Quota;
+use rhizo_snapshot::Snapshot;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -17,6 +19,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
+    ktest_case!(a_move_refused_copies_nothing),
+    ktest_case!(a_move_asked_again_copies_the_rest),
+    ktest_case!(who_asks_for_a_move_pays_for_it),
+    ktest_case!(a_family_moves_with_room_for_one_copy),
+    ktest_case!(a_template_without_room_refuses_after_the_others_copied),
     ktest_case!(a_moved_snapshot_unshares),
     ktest_case!(a_moved_snapshot_keeps_its_own_frames),
     ktest_case!(a_moved_snapshot_refused_keeps_its_reservation),
@@ -381,6 +388,326 @@ fn files_count_after_a_promotion() {
         (full..full + 64).contains(&now),
         "{full} frames, then {now}"
     );
+}
+
+/// A parent with a cell under it that has two children sharing 2 MiB, which
+/// a third, suspended, holds too: (parent, the cell, the two, the snapshot).
+fn sharing_subtree(host: &mut Host) -> (u32, u32, [u32; 2], Snapshot) {
+    let parent = spawn(host, "idle", &[]);
+    let quota = |mib| Quota {
+        memory: mib * MIB,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota(24), 8));
+    let spec = |mib, cells| Spec {
+        limits: Limits {
+            memory: mib * MIB,
+            cpu_ns: 1 << 40,
+            sockets: 4 * (cells + 1),
+            cells,
+        },
+        ..Spec::default()
+    };
+    let top = spawn(host, "idle", &[]);
+    host.adopt(top, parent, spec(16, 3), Actor::Host)
+        .expect("placed");
+    let source = spawn(host, "scoped", &[b"write", b"2"]);
+    let child = Spec {
+        limits: Limits {
+            cpu_ns: 1 << 36,
+            ..spec(4, 0).limits
+        },
+        ..Spec::default()
+    };
+    host.adopt(source, top, child, Actor::Host).expect("placed");
+    until_asleep_with(host, source, b"ready\n");
+    let copies = host.fork(source, 2).expect("fork");
+    let third = host.suspend(copies[1]).expect("suspended");
+    let pair = [source, copies[0]];
+    let frames = pair.map(|id| host.frame_of(id, MMAP_BASE));
+    assert_eq!(frames[0], frames[1], "shared copy-on-write");
+    (parent, top, pair, third)
+}
+
+/// Limits `id` to `frames` frames more than it counts, or fewer.
+fn leave(host: &mut Host, id: u32, frames: i64) {
+    let used = host.charged_frames(id).expect("live");
+    let quota = Quota {
+        memory: used.saturating_add_signed(frames) * FRAME_SIZE,
+        cpu_ns: 1 << 36,
+        sockets: 4,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, quota, 0));
+}
+
+/// Spec `cell-hierarchy`, "Refused before it copies": a subtree one of whose
+/// cells cannot hold its copies, and one while less is free than a copy takes.
+fn a_move_refused_copies_nothing() {
+    let mut host = Host::new();
+    let (parent, top, pair, third) = sharing_subtree(&mut host);
+    let page = |h: &mut Host| pair.map(|id| h.frame_of(id, MMAP_BASE));
+    let shared = page(&mut host);
+    let copied = COPIED.load(Ordering::Relaxed);
+    let refused = |h: &mut Host, why| {
+        let aside = memory::RESERVE.frames();
+        let moved = h.reparent(top, HOST, Actor::Cell(parent));
+        assert_eq!(moved, Err(TreeError::NoMemory), "{why}");
+        assert_eq!(COPIED.load(Ordering::Relaxed), copied, "{why}");
+        assert_eq!(page(h), shared, "{why}");
+        assert_eq!(memory::RESERVE.frames(), aside, "{why}");
+    };
+    leave(&mut host, pair[1], -64);
+    refused(&mut host, "the second's limit");
+    for id in pair {
+        leave(&mut host, id, 16);
+    }
+    let mut held = Vec::new();
+    while memory::free_for_cells() > MIB / FRAME_SIZE {
+        held.push(memory::alloc_for_cell(1).expect("free"));
+    }
+    refused(&mut host, "memory for neither");
+    for frame in held {
+        memory::with_frames(|f| f.free_contiguous(frame, 1));
+    }
+    let moved = host.reparent(top, HOST, Actor::Cell(parent));
+    assert_eq!(moved, Ok(()), "with memory");
+    let own = page(&mut host);
+    assert!(own[0] != own[1] && COPIED.load(Ordering::Relaxed) > copied);
+    drop(third);
+    for id in [top, parent] {
+        host.kill_tree(id, Actor::Host).expect("ended");
+    }
+}
+
+/// A parent, and a cell under it with a template and 8 copies of it, which
+/// share 2 MiB among them: (parent, the cell, the template, the copies).
+pub(super) fn template_family(host: &mut Host) -> (u32, u32, u32, Vec<u32>) {
+    let parent = spawn(host, "idle", &[]);
+    let quota = Quota {
+        memory: 44 * MIB,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 14));
+    let spec = |mib, cpu_ns, cells| Spec {
+        limits: Limits {
+            memory: mib * MIB,
+            cpu_ns,
+            sockets: 4 * (cells + 1),
+            cells,
+        },
+        ..Spec::default()
+    };
+    let top = spawn(host, "idle", &[]);
+    host.adopt(top, parent, spec(40, 1 << 40, 12), Actor::Host)
+        .expect("placed");
+    let template = spawn(host, "scoped", &[b"write", b"2"]);
+    host.adopt(template, top, spec(3, 1 << 36, 0), Actor::Host)
+        .expect("placed");
+    until_asleep_with(host, template, b"ready\n");
+    assert!(host.freeze(template));
+    let copy = |_| host.spawn_from_template(template, false, false);
+    let copies: Vec<u32> = (0..8).map(copy).map(|c| c.expect("a copy")).collect();
+    assert_eq!(host.tree().subtree(top).expect("there").len(), 10);
+    (parent, top, template, copies)
+}
+
+/// Whether each of `cells` has the page at [`MMAP_BASE`] to itself.
+pub(super) fn apart(host: &mut Host, cells: &[u32]) -> bool {
+    let mut pages: Vec<_> = (cells.iter())
+        .map(|&id| host.frame_of(id, MMAP_BASE))
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    pages.len() == cells.len()
+}
+
+/// Spec `cell-hierarchy`, "A family that shares only within itself": a cell
+/// gives its old pages back as it copies, so with room for one copy all of
+/// them move, whether promoted or into another parent; with less, none copies.
+fn a_family_moves_with_room_for_one_copy() {
+    for promoted in [true, false] {
+        let mut host = Host::new();
+        let (parent, top, template, copies) = template_family(&mut host);
+        let other = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 44 * MIB,
+            cpu_ns: u64::MAX - 1,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(other, quota, 14));
+        let ask = |h: &mut Host| match promoted {
+            true => h.reparent(top, HOST, Actor::Cell(parent)),
+            false => h.reparent(top, other, Actor::Host),
+        };
+        let (aside, copied) = (memory::RESERVE.frames(), COPIED.load(Ordering::Relaxed));
+        let mut held = Vec::new();
+        while memory::free_for_cells() > MIB / FRAME_SIZE {
+            held.push(memory::alloc_for_cell(1).expect("free"));
+        }
+        assert_eq!(ask(&mut host), Err(TreeError::NoMemory), "1 MiB free");
+        assert_eq!(COPIED.load(Ordering::Relaxed), copied, "before it copies");
+        assert_eq!(memory::RESERVE.frames(), aside, "nothing set aside");
+        while memory::free_for_cells() < 2 * MIB / FRAME_SIZE {
+            let frame = held.pop().expect("held");
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+        assert_eq!(ask(&mut host), Ok(()), "2 MiB free");
+        assert!(apart(&mut host, &copies), "private copies");
+        for frame in held {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+        for id in [top, parent, other] {
+            host.kill_tree(id, Actor::Host).expect("ended");
+        }
+        host.drop_template(template);
+    }
+}
+
+/// Spec `cell-hierarchy`, "Asked again after a copy": what a refused move
+/// copied is its cell's, which counts it, nothing stays set aside for the
+/// rest, and the same move asked again copies the rest only.
+fn a_move_asked_again_copies_the_rest() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let (parent, top, pair, third) = sharing_subtree(&mut host);
+    let ask = |h: &mut Host| {
+        let was = COPIED.load(Ordering::Relaxed);
+        let moved = h.reparent(top, HOST, Actor::Cell(parent));
+        (moved, COPIED.load(Ordering::Relaxed) - was)
+    };
+    let counted = pair.map(|id| host.charged_frames(id).expect("live"));
+    let free = memory::free_for_cells();
+    COPIES_LEFT.store(1, Ordering::Relaxed);
+    let (moved, one) = ask(&mut host);
+    assert_eq!(moved, Err(TreeError::NoMemory));
+    assert!(one >= 2 * MIB / FRAME_SIZE, "one copied: {one}");
+    // It alone holds now what it counted, and set aside, beside the other.
+    let now = memory::free_for_cells();
+    assert!(now.abs_diff(free) < 32, "{free} free for cells, then {now}");
+    for (id, was) in pair.into_iter().zip(counted) {
+        let now = host.charged_frames(id).expect("live");
+        assert!(now.abs_diff(was) < 32, "cell {id}: {was}, then {now}");
+    }
+    let (moved, none) = ask(&mut host);
+    assert_eq!((moved, none), (Err(TreeError::NoMemory), 0));
+    COPIES_LEFT.store(u64::MAX, Ordering::Relaxed);
+    let (moved, rest) = ask(&mut host);
+    assert_eq!((moved, rest), (Ok(()), one), "the other's only");
+    drop(third);
+    for id in [top, parent] {
+        host.kill_tree(id, Actor::Host).expect("ended");
+    }
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Spec `cell-hierarchy`, "Asked again after a copy": a template whose pages
+/// are the host's, and which still shares them with a cell that stays, refuses
+/// the move at its turn. Asked again, a cell copies once more at most (short of
+/// memory, the kernel dropped the executables it kept loaded, whose pages the
+/// cells then share as any other), then nothing, each time at the cost of who
+/// asks, until memory holds the template's copies.
+fn a_template_without_room_refuses_after_the_others_copied() {
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 24 * MIB,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8));
+    let spec = |mib, cells: u32| Spec {
+        limits: Limits {
+            memory: mib * MIB,
+            cpu_ns: 1 << (36 + 4 * cells.min(1)),
+            sockets: 4 * (cells + 1),
+            cells,
+        },
+        ..Spec::default()
+    };
+    let top = spawn(&mut host, "idle", &[]);
+    host.adopt(top, parent, spec(16, 3), Actor::Host)
+        .expect("placed");
+    let template = spawn(&mut host, "scoped", &[b"write", b"2"]);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.freeze(template));
+    host.adopt(template, top, spec(4, 0), Actor::Host)
+        .expect("placed");
+    let mut copy = || host.spawn_from_template(template, false, false);
+    let copies = [copy().expect("a copy"), copy().expect("a copy")];
+    assert_eq!(host.reparent(copies[1], parent, Actor::Host), Ok(()));
+    assert!(!apart(&mut host, &copies), "shared copy-on-write");
+
+    let mut held = Vec::new();
+    while memory::free_for_cells() > MIB / FRAME_SIZE {
+        held.push(memory::alloc_for_cell(1).expect("free"));
+    }
+    let ask = |h: &mut Host| {
+        let copied = COPIED.load(Ordering::Relaxed);
+        let ns = h.cpu_ns(parent).expect("live");
+        let moved = h.reparent(top, HOST, Actor::Cell(parent));
+        let ns = h.cpu_ns(parent).expect("live") - ns;
+        assert!(ns > 0, "at the cost of who asks");
+        (moved, COPIED.load(Ordering::Relaxed) - copied)
+    };
+    let (moved, copied) = ask(&mut host);
+    assert_eq!(moved, Err(TreeError::NoMemory));
+    assert!(copied >= 2 * MIB / FRAME_SIZE, "{copied} copied");
+    assert!(apart(&mut host, &copies), "its own");
+    let (moved, again) = ask(&mut host);
+    assert_eq!(moved, Err(TreeError::NoMemory));
+    assert!(again < copied + 32, "once each at most: {again}");
+    let (aside, free) = (memory::RESERVE.frames(), memory::free_for_cells());
+    for _ in 0..10 {
+        assert_eq!(ask(&mut host), (Err(TreeError::NoMemory), 0), "again");
+    }
+    let now = (memory::RESERVE.frames(), memory::free_for_cells());
+    assert_eq!(now, (aside, free), "nothing taken by asking");
+    for frame in held {
+        memory::with_frames(|f| f.free_contiguous(frame, 1));
+    }
+    let (moved, rest) = ask(&mut host);
+    assert_eq!(moved, Ok(()), "with memory");
+    assert!(rest.abs_diff(copied) < 32, "the template's alone: {rest}");
+    for id in [top, parent] {
+        host.kill_tree(id, Actor::Host).expect("ended");
+    }
+    host.drop_template(template);
+}
+
+/// Spec `cell-hierarchy`, "Refused, and charged": a cell that asks for a move
+/// uses CPU time by it, also when it is refused; the host's costs nobody any.
+fn who_asks_for_a_move_pays_for_it() {
+    let mut host = Host::new();
+    let (parent, top, pair, third) = sharing_subtree(&mut host);
+    let cells = [parent, top, pair[0], pair[1]];
+    let spent = |h: &mut Host| cells.map(|id| h.cpu_ns(id).expect("live"));
+    let paid = |h: &mut Host, by| {
+        let was = spent(h);
+        let moved = h.reparent(top, HOST, by);
+        let now = spent(h);
+        // A cell that leaves its parent has paid there what it used.
+        let none = was[1..].iter().zip(&now[1..]).all(|(was, now)| now <= was);
+        assert!(none, "only who asks: {was:?}, then {now:?}");
+        (moved, now[0] - was[0])
+    };
+    leave(&mut host, pair[1], -64);
+    let (moved, ns) = paid(&mut host, Actor::Host);
+    assert_eq!((moved, ns), (Err(TreeError::NoMemory), 0));
+    let (moved, ns) = paid(&mut host, Actor::Cell(parent));
+    assert_eq!(moved, Err(TreeError::NoMemory));
+    assert!(ns > 0, "refused for nothing");
+    leave(&mut host, pair[1], 64);
+    let (moved, ns) = paid(&mut host, Actor::Cell(parent));
+    assert_eq!(moved, Ok(()));
+    assert!(ns > 0, "copied for nothing");
+    drop(third);
+    for id in [top, parent] {
+        host.kill_tree(id, Actor::Host).expect("ended");
+    }
 }
 
 /// Spec `snapshots`, "Suspended cell moved by the host": a suspended fork
