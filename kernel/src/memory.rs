@@ -502,6 +502,17 @@ pub fn release_aside() {
     RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
 }
 
+/// Runs `op`, which sets memory aside of its own and lets go of it, beside
+/// what this CPU holds: that stays set aside, and is the CPU's again after.
+#[cfg(feature = "cells")]
+pub fn beside<R>(op: impl FnOnce() -> R) -> R {
+    let held = ASIDE[cpu::index()].swap(0, Ordering::Relaxed);
+    let done = op();
+    let left = ASIDE[cpu::index()].swap(held, Ordering::Relaxed);
+    debug_assert_eq!(left, 0, "let go of");
+    done
+}
+
 /// What each CPU held in [`ASIDE`] when a queue asked for its own
 /// ([`set_aside_within`]).
 #[cfg(feature = "cells")]

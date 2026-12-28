@@ -277,6 +277,7 @@ fn a_cell_at_its_bounds_is_read() {
     spec.modules = Policy::new(budget, Approver::Host, &entries).unwrap();
     snapshot.set_tree(&spec);
     let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
+    restores("a full cell", &read);
     assert_eq!(read.handles(), handles);
     assert_eq!(Some(read.signal_state(0).signals), state);
     // The same sockets, none of them parked for a cell made from bytes.
@@ -575,4 +576,148 @@ fn signals_restored_take_the_room_said() {
     let took = (HELD.get().1 - start) as u64;
     assert!(took <= taken.signals_room(), "{took} bytes");
     assert_eq!(Some(back.signals), cell.signals);
+}
+
+/// The most bytes this thread held during `op`, beyond what it held before,
+/// and what `op` returned.
+fn most<R>(op: impl FnOnce() -> R) -> (u64, R) {
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    let done = op();
+    ((HELD.get().1 - start) as u64, done)
+}
+
+/// Decodes all that a restore of `snapshot` does, handles and sockets a
+/// second time, and checks that it takes no more than
+/// [`Snapshot::restore_room`] says.
+#[track_caller]
+fn restores(what: &str, snapshot: &Snapshot) {
+    let (walk, room) = most(|| snapshot.restore_room(snapshot.files_room()));
+    assert_eq!(walk, 0, "the walk allocates nothing");
+    let (took, _) = most(|| {
+        let once = (snapshot.handles(), snapshot.sockets());
+        let state = snapshot.signal_state(0);
+        (snapshot.cell(9, 0, 0), snapshot.files(), once, state).0.id
+            + snapshot.handles().sessions.len() as u32
+    });
+    assert!(took <= room, "{what}: took {took}, {room} said");
+}
+
+/// Files of `mib` MiB in all, in files of 1 MiB, and `names` empty ones.
+fn files_of(mib: usize, names: usize) -> Fs {
+    let mut files = Fs::new();
+    for i in 0..mib {
+        let data = vec![i as u8; 1 << 20];
+        files
+            .write_file(format!("/f{i}").as_bytes(), &data)
+            .unwrap();
+    }
+    for i in 0..names {
+        files.write_file(format!("/n{i}").as_bytes(), b"").unwrap();
+    }
+    files
+}
+
+/// A restore takes no more memory than was asked for (change
+/// `resume-files-once`), whatever its cell holds most of.
+#[test]
+fn restoring_takes_what_was_said() {
+    for (mib, names) in [(0, 0), (0, 2000), (8, 0), (3, 500)] {
+        let (snapshot, _mem) = snapshot(&files_of(mib, names), &[], &Handles::default());
+        restores(&format!("{mib} MiB, {names} names"), &snapshot);
+        assert!(
+            snapshot.restore_room(snapshot.files_room())
+                < ((mib as u64) << 20) * 5 / 4 + (names as u64 + 32) * 2048
+        );
+    }
+    let (mut plain, _mem) = snapshot(&Fs::new(), &[], &Handles::default());
+    plain.mark_plain_files();
+    assert_eq!(
+        plain.restore_room(plain.files_room()),
+        0,
+        "nothing of its own"
+    );
+}
+
+/// A capture takes no more than was asked for: its records, files, sockets,
+/// handles and signals, and the lists of them.
+#[test]
+fn capturing_takes_what_was_said() {
+    let mut files = files_of(4, 100);
+    files.set_limits(FD_MAX, FD_MAX);
+    let mut n = 0;
+    while files.socket_fd(n, false, false).is_ok() {
+        n += 1;
+    }
+    let path = vec![b'p'; 108];
+    let record = || Record {
+        family: Family::Unix,
+        ty: Type::Stream,
+        state: Saved::Reset,
+        local: Some(rhizo_net::Addr::Unix {
+            name: 1,
+            path: path.clone(),
+        }),
+        opts: Options::default(),
+        parked: Some(Park { boot: 5, key: 6 }),
+    };
+    let handle = |i: u32, socket: Option<u32>| Handle {
+        kind: match socket {
+            Some(_) => HandleKind::Endpoint,
+            None => HandleKind::Cell,
+        },
+        rights: Rights::MESSAGE,
+        label: Label::new(format!("{i:064}").as_bytes()).unwrap(),
+        socket,
+        link: None,
+        park: socket.is_none().then_some((1, 1)),
+    };
+    let mut signals = Signals::boxed();
+    for tid in 1..500 {
+        signals.thread_mut(tid).mask = 1;
+    }
+    while signals.post(SIGRTMIN, 0, Info::default()).is_ok() {}
+    for (files, sockets, handles, signals) in [
+        (Fs::new(), 0, 0, None),
+        (files.clone(), n, HANDLES_MAX as usize, None),
+        (files, n, 0, Some(signals)),
+    ] {
+        let mut cell = Cell::new(3, 0, 0x40_0000, 0x7fff_0000, 0x61_0000);
+        cell.signals = signals.clone();
+        let room = Snapshot::capture_room(&cell, 1, &files, handles);
+        let (took, _) = most(|| {
+            let (mut records, mut held) = (Vec::new(), Vec::new());
+            (0..sockets).for_each(|_| records.push(record()));
+            (0..handles).for_each(|i| held.push(handle(i as u32, None)));
+            (0..sockets.min(CHANNELS_MAX)).for_each(|i| held.push(handle(i, Some(i))));
+            let handles = Handles {
+                handles: held,
+                ..Handles::default()
+            };
+            snapshot_of(&files, &records, &handles, signals)
+        });
+        // Its page, and the fake memory it is in.
+        let room = room + 64 * 4096;
+        assert!(took <= room, "took {took}, {room} said");
+    }
+}
+
+/// The pages of a snapshot come back as they were once the rest of it is
+/// forgotten, whose memory is free then.
+#[test]
+fn pages_come_back_without_the_sections() {
+    let (mut snapshot, _mem) = snapshot(&files_of(4, 0), &[], &Handles::default());
+    let pages = |s: &Snapshot| -> Vec<_> {
+        let of = |p: rhizo_snapshot::Page<'_>| (p.virt, p.flags, format!("{:?}", p.data));
+        (0..s.pages()).map(|i| of(s.page(i))).collect()
+    };
+    let was = pages(&snapshot);
+    let held = HELD.get().0;
+    snapshot.forget_sections();
+    let freed = held - HELD.get().0;
+    assert!(freed >= 4 << 20, "{freed} bytes");
+    assert_eq!(pages(&snapshot), was);
+    assert_eq!(snapshot.find(0x60_0010), Some(0));
+    snapshot.forget_sections(); // once more changes nothing
+    assert_eq!(pages(&snapshot), was);
 }

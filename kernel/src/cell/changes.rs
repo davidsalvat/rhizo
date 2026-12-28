@@ -128,7 +128,7 @@ fn kept(live: &Live) -> u64 {
 /// [`change_with`] for a cell no other CPU knows yet, or taken out of the
 /// scheduler: kept images are dropped if that is what it takes.
 pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>) -> Result<R> {
-    change_with(live, image::set_aside, |_| None, op)
+    memory::beside(|| change_with(live, image::set_aside, |_| None, op))
 }
 
 /// Sets memory aside for what `n` copies of `fs` take of their own as they
@@ -146,12 +146,58 @@ pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside>
     }
 }
 
-fn hold(bytes: u64) -> Option<Aside> {
+/// Sets `bytes` aside for what the kernel is about to make, until what this
+/// returns is dropped; `None` without the memory.
+pub(crate) fn hold(bytes: u64) -> Option<Aside> {
     image::set_aside(bytes, 0, 0).then_some(Aside(true))
 }
 
+/// What a cell with a memory limit is suspended or restored with beyond what
+/// the limit leaves it, out of the kernel's reserve: at its limit it still
+/// is, beside a cell that took all it could (design D1 of
+/// `resume-files-once`).
+const SPARE: u64 = 64 << 10;
+
+/// [`hold`] for a cell for which a memory limit has `left` bytes set aside,
+/// `None` without one.
+pub(super) fn hold_own(bytes: u64, left: Option<u64>) -> Option<Aside> {
+    let own = left.map_or(0, |left| bytes.min(left + SPARE));
+    match bytes {
+        0 => Some(Aside::NONE),
+        _ => image::set_aside(bytes - own, own, 0).then_some(Aside(true)),
+    }
+}
+
+/// `snapshot` as bytes that stand alone; `None` without the memory for them.
+#[cfg_attr(
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+)]
+pub(crate) fn exported(snapshot: &Snapshot) -> Option<Vec<u8>> {
+    let _aside = hold(export_room(snapshot))?;
+    Some(snapshot.export(&DirectMap, crate::arch::mem::crc32c))
+}
+
+/// What writing `snapshot` as a file takes: the file, and a note of each page.
+pub(crate) fn export_room(snapshot: &Snapshot) -> u64 {
+    snapshot.held_bytes() + snapshot.pages() as u64 + 4
+}
+
+/// The handles `snapshot` records; `None` without the memory for them.
+#[cfg_attr(
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+)]
+pub(crate) fn recorded_handles(snapshot: &Snapshot) -> Option<rhizo_snapshot::Handles> {
+    if !snapshot.has_handles() {
+        return Some(rhizo_snapshot::Handles::default());
+    }
+    let _aside = hold(snapshot.handles_room())?;
+    Some(snapshot.handles())
+}
+
 /// Memory this CPU holds for copies, if any ([`memory::set_aside`]).
-pub(super) struct Aside(bool);
+pub(crate) struct Aside(bool);
 
 impl Aside {
     /// None held.

@@ -343,9 +343,7 @@ impl Host {
         PageTable::<Format>::from_root(cell.root)
             .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
         // The snapshot and its export each hold its pages and its files.
-        if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
-            return None;
-        }
+        let _aside = hold(2 * (bytes + fs.encoded_len() as u64))?;
         let family = (self.held_aside.iter())
             .find(|h| h.0 == id && h.1.is_family())
             .map(|h| &h.1);
@@ -624,10 +622,18 @@ impl Host {
     /// restored from it, just entered, one of `cell`'s domain (design D21
     /// of `add-cell-hierarchy`): it keeps referring only to public frames.
     /// `false`, with `cell` taken out of the tree again, if memory cannot
-    /// hold the contents of the others.
+    /// hold the contents of the others beside the snapshot, which is written
+    /// anew, and the `room` its restore holds already. A cell suspended here
+    /// with a memory limit is `limited`.
     #[cold]
     #[inline(never)]
-    pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell) -> bool {
+    pub(super) fn moved(
+        &mut self,
+        snapshot: &mut Snapshot,
+        cell: &Cell,
+        room: u64,
+        limited: bool,
+    ) -> bool {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
@@ -640,13 +646,26 @@ impl Host {
         // Set aside for it: by its limit, or as it was admitted just now.
         let admitted = u64::try_from(self.admitted).unwrap_or(0);
         let held = self.aside(snapshot.origin()) + self.aside(cell.id);
-        let aside = (held + admitted) * FRAME_SIZE;
-        if !cells_may_take(copied.saturating_sub(aside)) {
+        let aside = ((held + admitted) * FRAME_SIZE).saturating_sub(room);
+        let bytes = match copied {
+            0 => 0, // nothing is written
+            _ => copied + snapshot.heap_bytes() as u64,
+        };
+        let own = match limited || aside > 0 {
+            true => Some(aside),
+            false => None,
+        };
+        let done = memory::beside(|| {
+            let held = hold_own(bytes, own);
+            if held.is_some() {
+                snapshot.move_to(cell.domain, &DirectMap, &mut keep);
+            }
+            held.is_some()
+        });
+        if !done {
             self.leave_restored(cell, snapshot.origin());
-            return false;
         }
-        snapshot.move_to(cell.domain, &DirectMap, &mut keep);
-        true
+        done
     }
 }
 

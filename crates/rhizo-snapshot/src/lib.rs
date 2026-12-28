@@ -156,6 +156,14 @@ const THREAD: usize = THREAD_WORDS * 8;
 /// Most bytes one call moves, as on Linux.
 const DONE_MAX: u64 = 0x7fff_f000;
 const RECORD: usize = 24;
+/// What a socket with a handle takes at most while it is captured, listed and
+/// written: its record with the longest path and its handle with the longest
+/// label, in lists that grow, then in the snapshot
+/// ([`Snapshot::capture_room`]).
+const HELD_ROOM: usize = 2048;
+/// Threads restored without asking: their table (under 60 KiB) fits in what
+/// the kernel keeps free for itself.
+pub const FEW_THREADS: usize = 64;
 /// Bytes of a write-or-execute range: start and end.
 const RANGE: usize = 16;
 /// The first reserved byte of a record, its kind: 1 if it refers to a
@@ -1114,6 +1122,53 @@ impl Snapshot {
         }
     }
 
+    /// The bytes its files take decoded at most, 0 for
+    /// [`plain_files`](Self::plain_files). Allocates nothing.
+    pub fn files_room(&self) -> u64 {
+        match self.plain_files {
+            true => 0,
+            false => Fs::decode_room(self.files_bytes()),
+        }
+    }
+
+    /// The bytes restoring its cell takes in memory at most, besides its
+    /// pages, with files that take `files` ([`files_room`](Self::files_room)):
+    /// all its sections decoded, sockets and handles twice, as they are for
+    /// more than one step. 0 for a cell with no files of its own, socket,
+    /// handle or signal state, and [`FEW_THREADS`] at most. Allocates nothing.
+    pub fn restore_room(&self, files: u64) -> u64 {
+        let threads = self.thread_count();
+        let bare = files == 0 && !self.has_sockets() && !self.has_handles();
+        if bare && !self.has_signals() && threads <= FEW_THREADS {
+            return 0;
+        }
+        // Copied once as they are checked.
+        let threads = 2 * threads * size_of::<Thread>();
+        let tree = tree::decode_room(&self.bytes[self.tree_at() + 8..]);
+        files + 2 * self.handles_room() + self.signals_room() + threads as u64 + tree
+    }
+
+    /// The bytes [`handles`](Self::handles) takes in memory at most, with
+    /// [`sockets`](Self::sockets), which it reads.
+    pub fn handles_room(&self) -> u64 {
+        rhizo_net::records_room(self.sockets_bytes()) + handles::decode_room(self.handles_bytes())
+    }
+
+    /// The bytes [`capture`](Self::capture) of `cell` takes in memory at
+    /// most, besides the pages it copies and what model sessions take, with
+    /// the lists the caller makes of its sockets and handles: `pages`
+    /// records, `files` with their sockets, and `handles` handles besides
+    /// those.
+    pub fn capture_room(cell: &Cell, pages: usize, files: &Fs, handles: usize) -> u64 {
+        // A record, and what is noted of the page, in a list that grows.
+        let pages = pages * (RECORD + 3);
+        let fixed = HEADER + STATE + 2 * tree::ROOM + cell.threads.len() * THREAD;
+        let held = (files.sockets_held() as usize + handles) * HELD_ROOM;
+        // Written into a list that grows, then into the snapshot.
+        let signals = cell.signals.as_ref().map_or(0, |s| 4 * s.bytes());
+        (pages + fixed + held + files.encoded_len()) as u64 + signals
+    }
+
     /// The part of [`decode_room`](Self::decode_room) that is of the
     /// sections, of `bytes` as [`validated`](Self::validated) takes them;
     /// of damaged ones, what it takes before it finds the damage.
@@ -1998,6 +2053,19 @@ impl Snapshot {
     /// [`files`](Self::files), if known.
     pub fn program(&self) -> Option<rhizo_fs::Ino> {
         self.program
+    }
+
+    /// Its cell has all but its pages by now: gives back what follows them,
+    /// which nothing may ask for any more, only the pages and their count
+    /// (design D3 of `resume-files-once`).
+    pub fn forget_sections(&mut self) {
+        // At least a page, so that a block of whole pages stays one, which
+        // the kernel's heap shortens in place.
+        let keep = self.files.max(FRAME_SIZE as usize);
+        if self.bytes.len() > keep {
+            self.bytes.truncate(keep);
+            self.bytes.shrink_to_fit();
+        }
     }
 
     /// Number of pages.

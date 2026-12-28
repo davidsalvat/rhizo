@@ -52,27 +52,47 @@ impl Host {
             let end = virt + size.bytes();
             !flags.is_writable() || wiped.iter().any(|&(s, e)| virt < e && s < end)
         };
-        let mut bytes = 0;
+        let (mut bytes, mut pages) = (0, 0);
         // A tracked cell's clean pages are writable as it sees them: their
         // frames pass to the snapshot too (change `diff-save`).
         PageTable::<Format>::from_root(live.cell.root).for_each_lower_leaf_marked(
             &DirectMap,
             live.cell.tracked,
             &mut |virt, _, size, flags| {
+                pages += 1;
                 if copied(virt, size, flags) {
                     bytes += size.bytes();
                 }
             },
         );
+        let mut pending = 0;
         if let Some(lazy) = &live.demand.lazy {
-            bytes += 2 * lazy.pending_bytes();
+            pending = lazy.pending_bytes();
+            pages += lazy.left;
         }
-        // Its files are copied into the snapshot too, encoded: as many
-        // bytes as the pages that hold them, or more.
-        bytes += live.fs.encoded_len() as u64;
+        // Its files, sockets, handles and the rest are written into the
+        // snapshot too, encoded: files as many bytes as the pages that hold
+        // them, or more.
+        let handles = match any_handles() {
+            true => self.with_handles(|_, _, grants| grants.held_by(id).count()),
+            false => 0,
+        };
+        bytes += pending + Snapshot::capture_room(&live.cell, pages, &live.fs, handles);
+        if live.fs.has_sockets() {
+            bytes += live.fs.rhizo_cost(); // files of its own, to number them
+        }
+        if accel::any_session() && handles > 0 {
+            bytes += accel::sessions_room(id);
+        }
         // What its memory limit leaves is its own (design D4 of
-        // `add-cell-hierarchy`): its snapshot stays charged to it.
-        if !may_take(&live.frames, bytes) {
+        // `add-cell-hierarchy`): its snapshot stays charged to it. All set
+        // aside at once, until it is written (design D1 of
+        // `resume-files-once`); the frames of pending pages beside it.
+        let left = live.frames.limit().saturating_sub(live.frames.used());
+        let left = (live.frames.limit() < Quota::NONE.frames()).then_some(left * FRAME_SIZE);
+        let aside = hold_own(bytes, left);
+        if aside.is_none() || pending > 0 && !may_take(&live.frames, pending) {
+            drop(aside);
             self.requeue(live, wake);
             return None;
         }
@@ -104,7 +124,8 @@ impl Host {
         // Its model sessions, their KV mapped for the capture (design D10
         // of `add-accelerators`); its tables are freed with it below.
         if accel::any_session() && !handles.handles.is_empty() {
-            handles.sessions = self.save_sessions(id, &live);
+            // It waits for the network, whose work asks for its own.
+            handles.sessions = memory::beside(|| self.save_sessions(id, &live));
             // A session's socket is its record's alone (its endpoint comes
             // back from its park all the same).
             if !handles.sessions.is_empty() {
@@ -142,6 +163,7 @@ impl Host {
                 true,
             )
         });
+        drop(aside);
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);

@@ -109,6 +109,8 @@ pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
 use changes::*;
+#[cfg(feature = "control")]
+pub(crate) use changes::{export_room, exported, hold, recorded_handles};
 use cpu::seen;
 use fault::*;
 #[cfg(feature = "ktest")]
