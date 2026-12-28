@@ -216,8 +216,12 @@ The tables of a template are the host's too. A copy pays for a table of its
 own when it changes what is below it, an unmap included: at its limit it is
 refused with `ENOMEM`. A suspended copy gets all its tables anew, so to
 resume it may need up to one frame for each table that was the host's, which
-a copy at its limit does not have. Task 2.3 settles how such a resume is
-admitted.
+a copy at its limit does not have. So what is set aside for a cell with a
+limit, suspended or resumed, is never less than the frames its pages still
+to come take anew (`Meter::held`), its tables among them, also past the
+limit. The suspend makes those tables, or is refused and the cell runs on;
+the resume takes them again. The cell then counts more than its limit and
+takes nothing more, as after a limit lowered below what it holds.
 
 So a limit bounds what a copy of a root's template writes, and a module
 copy does not pay for the module: a 32 MiB child of a larger module is not
