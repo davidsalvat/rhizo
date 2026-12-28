@@ -4,6 +4,63 @@ What was measured and tried about how changes reach main. The rules are in
 [AGENTS.md](../AGENTS.md), "Working with many PRs"; this file says why, so
 that nothing is tried twice or forgotten. It is reviewed weekly, newest first.
 
+## 2026-12-28
+
+One day after the first entry (21 hours), so these are first signs, not a
+trend.
+
+| | Before (10 or 24 to 27 December) | Since |
+|---|---|---|
+| Merges a day | 23 | 47 in 21 hours |
+| Joined runs green | 14 of 48 | 33 of 47 |
+| A green joined run | 25 minutes (median), up to 83 | 9 minutes, up to 18 |
+| Merges of branches with conflicts | 128 of 396 | 10 of 65 |
+
+From opening the pull request to its merge: 18 minutes (median), 1.9 hours for
+one in ten. That is no measure of the work, as many were opened when finished.
+
+**Joined runs that failed: 11**, two of which passed on their re-run.
+
+- Three were not the change's: tests that raced the kernel (#959, #960), one
+  that counted what happens in 500 ms, and one of the control kernel (#946).
+- Two were lints, which this machine can run.
+- The other six came from the changes, from how they met, or were not traced.
+
+**Main's timing runs: 17 of 34 failed, and most were right.** This entry first
+said that they were mostly the machine's. Read against the runs of 20 and 21
+December, on the same class of machine:
+
+- Four were a real break: the benchmarks' kernel panicked from #890 to #903.
+- Six are of one class of machine, on which `cell.suspend_p90_us`,
+  `workload.agent_fork_us` and `cell.spawn_us` moved as a whole. Those are
+  losses, small ones added up over days. #971 mends part of the second.
+- Six failed on `control.roundtrip_us` or `cell.switch_untagged_ns` alone. The
+  second is a wait the VMM imposes. The first began on 26 December, with the
+  same runner image and VMM: a commit is being looked for.
+- So a red run on main gets an owner the day it comes, as a failed test does,
+  and "it is the machine" needs the same proof as "it is the code".
+
+**The rules.**
+
+| Rule | Followed? |
+|---|---|
+| Four at most in a group | 36 of 40 groups, 22 of them with one change. The largest had eight |
+| The joined tree is tried here first | Not always: both lints got through. One is not in `cargo xtask check`, which now runs it (`bench-cell`) |
+| Changes that need each other are a stack | Not used: each lane went on top of its own branch, and opened the next pull request after the merge |
+| Conflicts go through Mergiraf first | Not used since: it is not installed on the machine of these days, and there were ten |
+| One lane, one agent | Yes. What still collides is within a lane: `kernel/src/tests/walks.rs` and a change's `tasks.md` (3 each) |
+
+A slip of the shared machine: a lane's script was written over by another's, so
+one run tested the wrong tree. A script now has its lane in its name, and
+prints the tree and commit it tests.
+
+| Looked at | Result | Decision |
+|---|---|---|
+| [Git 2.54](https://github.blog/open-source/git/highlights-from-git-2-54/) to [2.56](https://about.gitlab.com/blog/whats-new-in-git-2-56-0/): `git history`, `git replay --linearize` | They rewrite history, which the rules forbid on shared branches | Discarded |
+| Git 2.56: `git branch --delete-merged` | Goes by what main contains. Merges here are squashed, so it finds none | Discarded |
+| Stacked pull requests, [out of preview since October](https://flaviocopes.com/github-stacked-prs/) | Every layer runs the checks | Kept for two to four changes that need each other |
+| [Weave](https://github.com/ataraxy-labs/weave) | Not tried: the environment of the agents refused to install it | Dropped: with 10 conflicts in 65 merges it has little to save |
+
 ## 2026-12-27
 
 **Where the time went**, over the last 500 CI runs (24 to 27 December):

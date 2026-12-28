@@ -183,6 +183,35 @@ pub(super) fn files() -> (u64, u64) {
     (robust(&mut write_read), robust(&mut fork))
 }
 
+/// `cell.copy_rewrites_files`, as a robust figure (see [`robust`]): a copy of
+/// a cell, both with a memory limit, made, writing again the 4 MiB file it
+/// shares with its source, and ended (design D7 of
+/// `count-inherited-memory`).
+pub(super) fn copy_rewrites_files() -> u64 {
+    const RUNS: usize = 3 * ROUNDS;
+    let mut host = Host::new();
+    let source = host
+        .spawn(test_image("hog"), &[b"hog", b"rewrites", b"4"], true, false)
+        .expect("spawn");
+    let quota = Quota {
+        memory: 8 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(source, quota, 1), "room for its limit");
+    host.run(|h| h.output(source) == Some(b"filled\n") && h.asleep(source));
+    let mut samples = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        host.finished.clear();
+        let t0 = bench_clock();
+        let copy = host.fork(source, 1).expect("fork")[0];
+        assert!(host.wake(copy));
+        host.run(|h| !h.finished.is_empty());
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        assert_eq!(host.finished[0].ending, Ending::Exit(0), "it wrote all");
+    }
+    robust(&mut samples)
+}
+
 /// Robust figures (see [`robust`]) of the time per round trip: `piper`
 /// writing one byte into a pipe and reading it back, and the two threads
 /// of a `loopback pair` cell exchanging a 64-byte message over TCP on

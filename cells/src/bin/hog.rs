@@ -51,6 +51,13 @@
 //! waits for, it takes memory until refused, prints `took N`, in MiB, and
 //! `exhausted`, and keeps it.
 //!
+//! With `cycles ALL ROUNDS`, once it has the file `/go`, it writes a file of
+//! ALL MiB, empties it, and makes, fills and closes 16 pipes; it does so
+//! ROUNDS times, prints `cycled` and waits. A refused call ends it.
+//!
+//! With `rewrites ALL`, it writes a file of ALL MiB, prints `filled` and
+//! sleeps; woken, it writes the file again and exits.
+//!
 //! With `trades WHAT ALL`, it takes ALL MiB and prints `filled`; once it has
 //! the file `/go`, takes memory until refused, gives back as much of the ALL
 //! and starts again, until it is given none or has none to give back; prints
@@ -328,6 +335,32 @@ fn trades(what: &[u8], all: usize) -> usize {
     took
 }
 
+/// Takes and gives back `all` MiB of a file and 16 pipes, `rounds` times (see
+/// `cycles` above).
+fn cycles(all: usize, rounds: usize) {
+    let fd = one_byte_file();
+    for _ in 0..rounds {
+        for at in (0..all << 20).step_by(CHUNK.len()) {
+            let n = [fd, CHUNK.as_ptr() as usize, CHUNK.len(), at, 0, 0];
+            check(syscall(nr::PWRITE64, n) == CHUNK.len() as isize, "write");
+        }
+        check(
+            syscall(nr::FTRUNCATE, [fd, 0, 0, 0, 0, 0]) == 0,
+            "ftruncate",
+        );
+        for _ in 0..16 {
+            let mut fds = [0i32; 2];
+            let out = fds.as_mut_ptr() as usize;
+            check(syscall(nr::PIPE2, [out, 0, 0, 0, 0, 0]) == 0, "pipe2");
+            let n = [fds[1] as usize, CHUNK.as_ptr() as usize, 65536, 0, 0, 0];
+            check(syscall(nr::WRITE, n) == 65536, "a full pipe");
+            for end in fds {
+                syscall(nr::CLOSE, [end as usize, 0, 0, 0, 0, 0]);
+            }
+        }
+    }
+}
+
 /// Prints `what N` and `exhausted`, and keeps everything until ended.
 fn hold(what: &[u8], n: usize) -> i32 {
     say(what, n);
@@ -596,6 +629,26 @@ fn main() -> i32 {
         }
         wait_for(c"/end");
         return hold(b"took", take(usize::MAX));
+    }
+    if arg(1) == Some(b"rewrites") {
+        let fd = one_byte_file();
+        for pass in 0..2 {
+            for at in (0..arg(2).map_or(0, number) << 20).step_by(CHUNK.len()) {
+                let n = [fd, CHUNK.as_ptr() as usize, CHUNK.len(), at, 0, 0];
+                check(syscall(nr::PWRITE64, n) == CHUNK.len() as isize, "write");
+            }
+            if pass == 0 {
+                print(b"filled\n");
+                sleep_ns(3_600_000_000_000);
+            }
+        }
+        return 0;
+    }
+    if arg(1) == Some(b"cycles") {
+        wait_for(c"/go");
+        cycles(arg(2).map_or(0, number), arg(3).map_or(0, number));
+        print(b"cycled\n");
+        sleep_ns(3_600_000_000_000);
     }
     if arg(1) == Some(b"trades") {
         let took = trades(arg(2).unwrap_or(b""), arg(3).map_or(0, number));
