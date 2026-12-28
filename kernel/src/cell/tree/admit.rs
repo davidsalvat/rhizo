@@ -4,7 +4,7 @@ use super::*;
 
 /// A fresh domain identifier: from the cells' own counter, so never 0 and
 /// never one another domain had in this boot.
-pub(super) fn fresh_domain() -> u32 {
+pub(in crate::cell) fn fresh_domain() -> u32 {
     let next = |id: u32| id.checked_add(1);
     NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
