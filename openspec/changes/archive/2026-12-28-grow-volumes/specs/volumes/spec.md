@@ -4,12 +4,30 @@
 A volume SHALL hold at most its size in file data, holes before a file's
 last written block included, and at most its number of files and
 directories; past either, a write or a new name SHALL fail with `ENOSPC`.
-Both SHALL change only when the host grows the volume. Overwriting data a
-file holds SHALL NOT fail for lack of space.
+Both SHALL change only when the host grows the volume. `ftruncate` to more
+than the volume's size SHALL fail with `EFBIG`. Overwriting data a file
+holds SHALL NOT fail for lack of space.
 
 #### Scenario: Full volume
 - **WHEN** a cell fills a volume, writes one block more, and then overwrites a file and calls `fsync`
 - **THEN** the extra write fails with `ENOSPC` and the overwrite is kept
+
+### Requirement: Volume memory set aside
+The kernel SHALL set aside a volume's memory (its cache, maps and names),
+which only a growth changes, when it is first granted, refuse the
+grant if it does not fit, and take it back once no grant on the volume is
+left. All volumes together SHALL take at most a quarter of the memory
+cells share. A refused grant SHALL change neither memory, nor the disk,
+nor the cell, and one refused for memory SHALL say how much the volume
+needs and how much is left.
+
+#### Scenario: Memory back
+- **WHEN** a volume is granted, filled, read and revoked from its only holder
+- **THEN** free memory is as before the grant
+
+#### Scenario: Too much for the machine
+- **WHEN** volumes are granted one after another until the next would take them past a quarter of the memory cells share
+- **THEN** that grant is refused, free memory and the store are as before it, and the volumes granted earlier work on
 
 ## ADDED Requirements
 
