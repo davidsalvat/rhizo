@@ -84,6 +84,14 @@ the cell alone holds. A cell that never shared pages is not walked, nor is a
 copy of a template whose pages are the host's, so a module's start does not
 pay for this.
 
+The count goes on beside other cells: no CPU runs the counted one, so what it
+alone holds stays its own, and what its copies do meanwhile only takes their
+references away. The walk does not skip what is below a table marked as the
+host's: a cell that has such a table alone again writes in it as it is, and
+its new pages there are its own. Walking beside the template a cell was
+copied from, and skipping the tables both have at the same address, would
+hold; it is not built.
+
 A parked cell is not unparked for this: its list has the same pages, sizes
 and references. The tables its unpark builds follow from the addresses in the
 list. They are free meanwhile, so whenever a parked cell has a limit they are
@@ -102,7 +110,7 @@ shares.
 *Cost.* 98 instructions for each 4 KiB page (x86_64, `-icount`): 202,734 for
 8 MiB, so about 3.2 million for 128 MiB. The same 8 MiB with 2 MiB pages takes
 28,686, and each more 2 MiB page about 150, so about 40,000 for 128 MiB. The
-walk runs whole, in one request of the host (4.3 looks at larger cells). At one instruction a cycle and
+walk is still one stretch of one CPU (4.3 looks at larger cells). At one instruction a cycle and
 3 GHz that is about 1 ms for 128 MiB in 4 KiB pages, and 5 ms for 600 MiB: an
 estimate, not measured on a real machine. It happens once in the life of a
 cell, and only to one that was forked without a limit before.

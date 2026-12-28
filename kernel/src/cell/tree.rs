@@ -536,6 +536,9 @@ impl Host {
             };
         }
         let (bundling, n_root) = (self.bundling, n.is_root());
+        if own.memory / FRAME_SIZE < Quota::NONE.frames() && !n_root {
+            self.count_first(id); // a root's admission did
+        }
         self.with_live(id, |live| {
             if !bundling
                 && live.cell.domain != domain
@@ -552,9 +555,6 @@ impl Host {
             {
                 // Its first limit counts the pages not restored yet.
                 lazy.count_in(&live.frames);
-            }
-            if limited(q.frames()) && !n_root {
-                count_first(live); // a root's admission did
             }
             // A parked cell's tables are free: a limit sets them aside.
             let counted = park::counted_tables(live);

@@ -252,26 +252,58 @@ pub(super) fn own_pages(snapshot: &Snapshot) -> u64 {
     pages.filter(own).map(|p| counts(p.size, false)).sum()
 }
 
-/// Before the first limit of `live` (design D2 of
-/// `count-inherited-memory`): what it shares with other cells becomes the
-/// host's, and it counts the rest. One that never shared counts right.
-pub(super) fn count_first(live: &mut Live) {
-    if !live.shares || live.frames.is_family() || live.frames.limit() < Quota::NONE.frames() {
-        return;
-    }
-    let mut own = rhizo_cell::quota::Own::default();
-    let mut see = |f: &mut KernelFrames, phys, size, shared| own.see(f, phys, size, shared);
-    let tables = park::tables(live);
-    sharing(true, || match &live.parked {
+/// Pages and tables looked at before others may take [`SHARING`].
+const COUNTED_AT_ONCE: u32 = 512;
+
+/// What a cell alone holds of its memory, at `root` or in `parked`; what it
+/// shares with others becomes the host's (design D2 of
+/// `count-inherited-memory`). No CPU runs the cell, so what it holds stays.
+/// Its copies may write and end between two parts: that takes references
+/// away and never adds one of theirs to what the cell alone holds.
+pub(super) fn count_held(root: u64, parked: Option<&rhizo_mm::cow::Parked>, shares: bool) -> Own {
+    let (mut own, mut seen) = (Own::default(), 0);
+    let mut held = shares.then(|| SHARING.lock());
+    let mut see = |f: &mut KernelFrames, phys, size, shared| {
+        own.see(f, phys, size, shared);
+        seen += 1;
+        if seen == COUNTED_AT_ONCE && held.take().is_some() {
+            // Long enough for a CPU that waits to see it free.
+            (0..16).for_each(|_| core::hint::spin_loop());
+            (held, seen) = (Some(SHARING.lock()), 0);
+        }
+    };
+    match parked {
         Some(list) => list.for_each_held::<Format, _>(&DirectMap, &mut KernelFrames, &mut see),
-        None => PageTable::<Format>::from_root(live.cell.root).for_each_held(
+        None => PageTable::<Format>::from_root(root).for_each_held(
             &DirectMap,
             &mut KernelFrames,
             &mut see,
         ),
-    });
-    own.pages += tables;
-    live.frames.count_own(&own);
+    }
+    own
+}
+
+impl Host {
+    /// Before the first limit of live cell `id` (design D2 of
+    /// `count-inherited-memory`): what it shares with other cells becomes the
+    /// host's, and it counts the rest. One that never shared counts right.
+    /// It is out of the scheduler meanwhile, whose lock is free for the other
+    /// CPUs, and goes back as it was, parked if it was.
+    pub(super) fn count_first(&mut self, id: u32) {
+        let first = |live: &mut Live| {
+            live.shares && !live.frames.is_family() && live.frames.limit() >= Quota::NONE.frames()
+        };
+        if self.with_live(id, first) != Some(true) {
+            return;
+        }
+        let Some((live, wake)) = self.take_to_end(id) else {
+            return; // it ended meanwhile
+        };
+        let mut own = count_held(live.cell.root, live.parked.as_ref(), true);
+        own.pages += park::tables(&live);
+        live.frames.count_own(&own);
+        self.requeue(live, wake);
+    }
 }
 
 impl Lazy {
