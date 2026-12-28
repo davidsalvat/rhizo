@@ -227,7 +227,7 @@ impl Tables {
                         links: *links,
                         node: Node::File(File::default()),
                     });
-                    self.drop_blocks(ino);
+                    self.drop_record(ino);
                     self.inodes[ino as usize] = Some(empty);
                 }
                 Node::Stored(_) => self.empty_stored(ino),

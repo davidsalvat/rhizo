@@ -182,16 +182,19 @@ impl Tables {
         }
         let slot = index::get_mut(&mut file.blocks, b).expect("resized to hold it");
         let block = slot.get_or_insert_with(|| Arc::new(Box::new([0; BLOCK])));
-        if !fill(&mut Arc::make_mut(block)[off..off + n]) {
+        let mut copied = 0;
+        if !fill(&mut to_change(block, &mut copied)[off..off + n]) {
             if new {
                 // Nothing was written: no block, and no block list past the end.
                 file.blocks[b] = None;
                 file.cut(slots);
             }
+            self.copied += copied;
             return Ok(None);
         }
         file.size = file.size.max(end);
         file.public = false;
+        self.copied += copied;
         if new {
             self.used += 1;
             // The block fills a hole, or ends the list after new ones.
@@ -308,6 +311,7 @@ impl Tables {
         };
         let blocks = (size as usize).div_ceil(BLOCK);
         let (dropped, holes, kept) = file.cut(blocks);
+        let mut copied = 0;
         // Bytes past the new end of its last block must read as zero later.
         let keep = size as usize % BLOCK;
         if keep != 0
@@ -315,13 +319,14 @@ impl Tables {
             && let Some(last) = &mut file.blocks[blocks - 1]
             && last[keep..].iter().any(|&b| b != 0)
         {
-            Arc::make_mut(last)[keep..].fill(0);
+            to_change(last, &mut copied)[keep..].fill(0);
         }
         file.size = size;
         file.public = false;
         self.used -= dropped;
         self.holes -= holes;
         self.kept += kept;
+        self.copied += copied;
         Ok(())
     }
 
