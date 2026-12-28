@@ -96,26 +96,49 @@ index 867f9d4..95fa944 100644
  
  /// The regular suite: the tests of every area, area after area. In the
 diff --git a/kernel/src/tests/usage.rs b/kernel/src/tests/usage.rs
-index ae9a195..aec45e7 100644
+index ae9a195..ca58912 100644
 --- a/kernel/src/tests/usage.rs
 +++ b/kernel/src/tests/usage.rs
-@@ -108,6 +108,21 @@ fn a_suspended_cell_keeps_its_time() {
+@@ -108,6 +108,44 @@ fn a_suspended_cell_keeps_its_time() {
              host.step();
          }
      };
 +    let gaps = || crate::cell::GAPS.each_ref().map(|g| g.swap(0, core::sync::atomic::Ordering::Relaxed));
-+    for round in 0..300 {
++    let show = |round: u32, what: &str, window: u64, charged: u64, g: [u64; 5]| {
++        if charged < RUN / 100 * 95 || round % 25 == 0 {
++            use core::fmt::Write;
++            let _ = write!(
++                rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
++                "GAPS {round} {what} window={window} charged={charged} lost={} gaps={} longest={} slices={}\n",
++                g[0], g[1], g[2], g[3]
++            );
++        }
++    };
++    for round in 0..150 {
 +        let mut host = Host::new();
 +        let id = spawn(&mut host, "spin", &[]);
-+        assert_eq!(row(&mut host, id).cpu, None);
-+        host.step();
 +        gaps();
-+        let (c0, t0) = (row(&mut host, id).cpu.expect("counted").ns, now_ns());
++        let t0 = now_ns();
++        assert_eq!(row(&mut host, id).cpu, None);
 +        run(&mut host);
-+        let (c1, t1) = (row(&mut host, id).cpu.expect("counted").ns, now_ns());
++        let t1 = now_ns();
 +        let g = gaps();
-+        if c1 - c0 < RUN / 100 * 95 || round % 25 == 0 { use core::fmt::Write; let _ = write!(rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole), "GAPS {round} window={} charged={} lost={} gaps={} longest={} slices={} slept={}\n", t1 - t0, c1 - c0, g[0], g[1], g[2], g[3], g[4]); }
-+        assert!(host.kill(id));
++        let snapshot = host.suspend(id).expect("suspend");
++        let kept = host.left_counts()[0].1;
++        let suspended = Asked { suspended: Some(snapshot.held_bytes()), before: Some(kept), ..live(id) };
++        let first = ask(&mut host, suspended).cpu.expect("counted").ns;
++        show(round, "first", t1 - t0, first, g);
++        let new = host.resume(snapshot, Resume::Lazy, true, false).expect("resume");
++        assert!(host.count_on(new, &kept));
++        gaps();
++        let t0 = now_ns();
++        run(&mut host);
++        let t1 = now_ns();
++        let g = gaps();
++        let asked = Asked { before: Some(kept), ..live(new) };
++        let both = ask(&mut host, asked).cpu.expect("counted").ns;
++        show(round, "resumed", t1 - t0, both - first, g);
++        assert!(host.kill(new));
 +    }
 +    assert!(gaps()[0] == u64::MAX, "show the console");
      let mut host = Host::new();
