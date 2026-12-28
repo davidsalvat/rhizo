@@ -43,7 +43,7 @@ const LINGER: Duration = Duration::from_secs(60);
 /// How long the reset of a connection may wait for its peer's hardware
 /// address, which the card may have to ask for again.
 const RESET_WAIT: Duration = Duration::from_secs(2);
-/// Card ports of connections that gave way, kept from new ones: the last so
+/// Card ports of connections that ended, kept from new ones: the last so
 /// many.
 const LEFT_PORTS: usize = 1024;
 /// Longest time the card goes unpolled while cells use it and nothing else
@@ -112,10 +112,11 @@ pub(crate) struct Wire {
     /// Connections closed by the cells, oldest first, dropped from
     /// `smoltcp` once done.
     closing: Vec<Closing>,
-    /// The ports of the last connections that gave way, in a ring, 0 where
-    /// there is none, and where the next goes. Their peers were not told and
-    /// may have them open still: one would take a new connection from the
-    /// same port for the old one, and leave it without an answer.
+    /// The ports of the last connections that ended, in a ring, 0 where
+    /// there is none, and where the next goes. Their peers may keep them
+    /// still, for a while once closed, or open if they were not told: one
+    /// would take a new connection from the same port for the old one, and
+    /// leave it without the answer it waits for.
     left: (Vec<u16>, usize),
     /// [`TIMEOUT`], or shorter in tests.
     timeout: Duration,
@@ -126,9 +127,18 @@ pub(crate) struct Wire {
     opens_by: Option<Instant>,
 }
 
+/// Keeps `port` from new connections, in place of the oldest kept.
+fn leave(left: &mut (Vec<u16>, usize), port: u16) {
+    left.0[left.1] = port;
+    left.1 = (left.1 + 1) % LEFT_PORTS;
+}
+
 /// A connection the cells are done with.
 struct Closing {
     handle: SocketHandle,
+    /// Its card port, 0 if its peer had reset it: `smoltcp` forgets it as
+    /// the connection ends.
+    port: u16,
     /// When it is aborted (a peer that never closes its side).
     give_up: Option<Instant>,
     /// The network it was of, and the domain that opened it.
@@ -140,9 +150,10 @@ struct Closing {
 }
 
 impl Closing {
-    fn new(handle: SocketHandle, net: u32, domain: u32) -> Self {
+    fn new(handle: SocketHandle, port: u16, net: u32, domain: u32) -> Self {
         Self {
             handle,
+            port,
             give_up: None,
             net,
             domain,
@@ -332,12 +343,8 @@ impl Wire {
                     return true;
                 }
                 *go -= 1;
-                if let Socket::Tcp(s) = sockets.remove(c.handle)
-                    && let Some(e) = s.local_endpoint()
-                {
-                    left.0[left.1] = e.port;
-                    left.1 = (left.1 + 1) % LEFT_PORTS;
-                }
+                sockets.remove(c.handle);
+                leave(left, c.port);
                 false
             });
         }
@@ -640,7 +647,10 @@ impl Net {
         }
         let wire = self.wire.as_mut()?;
         let Wire {
-            sockets, closing, ..
+            sockets,
+            closing,
+            left,
+            ..
         } = wire;
         closing.retain_mut(|c| {
             let give_up = c.give_up.get_or_insert(now + LINGER);
@@ -662,6 +672,7 @@ impl Net {
             };
             if done {
                 sockets.remove(c.handle);
+                leave(left, c.port);
             }
             !done
         });
@@ -700,11 +711,7 @@ impl Net {
             self.card_draws += 1;
             let port = EPHEMERAL.start() + (draw % span) as u16;
             let closing = self.wire.as_ref().is_some_and(|w| {
-                let closing = w.closing.iter().any(|c| {
-                    let s = w.sockets.get::<tcp::Socket>(c.handle);
-                    s.local_endpoint().is_some_and(|e| e.port == port)
-                });
-                closing || w.left.0.contains(&port)
+                w.closing.iter().any(|c| c.port == port) || w.left.0.contains(&port)
             });
             if !closing && self.sockets.iter().flatten().all(|s| s.card != port) {
                 return Ok(port);
@@ -896,8 +903,10 @@ impl Net {
     /// `smoltcp`'s closing ones.
     pub(crate) fn wire_abort(&mut self, handle: SocketHandle, net: u32, domain: u32) {
         if let Some(wire) = self.wire.as_mut() {
-            wire.tcp(handle).abort();
-            wire.closing.push(Closing::new(handle, net, domain));
+            let s = wire.tcp(handle);
+            let port = s.local_endpoint().map_or(0, |e| e.port);
+            s.abort();
+            wire.closing.push(Closing::new(handle, port, net, domain));
             wire.note_closing();
         }
     }
@@ -963,9 +972,10 @@ impl Net {
     pub(crate) fn wire_close(&mut self, handle: SocketHandle, net: u32, domain: u32) {
         if let Some(wire) = self.wire.as_mut() {
             let s = wire.tcp(handle);
+            let port = s.local_endpoint().map_or(0, |e| e.port);
             s.set_timeout(None);
             s.close();
-            wire.closing.push(Closing::new(handle, net, domain));
+            wire.closing.push(Closing::new(handle, port, net, domain));
             wire.note_closing();
         }
     }
