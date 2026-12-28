@@ -269,8 +269,9 @@ impl Frames for CopyFrames<'_> {
             if freed.is_none() {
                 meter.set_used(meter.used() + 1);
             }
-            // The copy of a page the kernel keeps counts there instead.
-            let less = freed.unwrap_or(1);
+            // The copy of a page nobody counts is one more copied all the
+            // same: what a cell without a limit may still copy goes by it.
+            let less = freed.unwrap_or(0);
             meter.set_copied(meter.copied().saturating_sub(less));
         });
     }
@@ -293,7 +294,7 @@ impl Frames for CopyFrames<'_> {
         KernelFrames.release_run(phys, count, |counted, freed| {
             let kept = count - counted;
             meter.set_used(meter.used() + kept);
-            meter.set_copied(meter.copied().saturating_sub(kept + freed));
+            meter.set_copied(meter.copied().saturating_sub(freed));
         });
     }
 
