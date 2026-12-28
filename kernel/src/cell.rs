@@ -71,6 +71,7 @@ mod park;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 mod pause;
 mod publish;
+mod saves;
 mod sched;
 mod services;
 mod shares;
@@ -82,6 +83,8 @@ mod snapshot;
 mod sockets;
 mod stopped;
 mod transfer;
+#[cfg(any(feature = "ktest", feature = "control"))]
+pub use saves::Saved;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
 mod tree;
@@ -200,6 +203,9 @@ pub enum Transfer {
     Short,
     /// Fewer than [`TRANSFER_STEP`] bytes moved in [`TRANSFER_STALL_NS`].
     Stalled,
+    /// The file is not the one its checksum was taken of: its end did not
+    /// leave.
+    Changed,
 }
 
 /// How a cell ended.

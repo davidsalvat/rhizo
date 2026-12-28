@@ -236,6 +236,21 @@ pub(super) fn keep(phys: u64) {
     KernelFrames.keep(phys, PageSize::Small);
 }
 
+/// Whether the page at `phys` has more than `others` references beside the
+/// caller's, or one of its frames has any.
+pub(super) fn has_more(phys: u64, size: PageSize, others: u32) -> bool {
+    SHARED.with(|s| match (others, s.wholes(phys)) {
+        (0, _) => s.is_shared(phys, size),
+        (_, Some(&mut n)) if size != PageSize::Small => {
+            n > others + 1 || s.parts(phys).iter().any(|&e| e > 0)
+        }
+        _ => {
+            let extra = s.extra.get((phys / FRAME_SIZE) as usize);
+            extra.is_some_and(|&e| e > others)
+        }
+    })
+}
+
 /// Whether no cell is charged for frame `phys` (see [`Refs::kept`]).
 pub(super) fn is_kept(phys: u64) -> bool {
     SHARED.with(|s| s.is_kept((phys / FRAME_SIZE) as usize))

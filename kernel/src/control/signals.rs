@@ -62,7 +62,7 @@ impl Server {
                     let place = core::mem::replace(&mut entry.place, Place::Ended(State::Killed));
                     entry.signal = Some(SIGKILL);
                     if let Place::Suspended(snapshot) = place {
-                        self.end_suspended(id, &snapshot);
+                        self.end_suspended(id, snapshot);
                     }
                     Posted::Live
                 }

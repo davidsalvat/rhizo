@@ -211,7 +211,8 @@ impl Snapshot {
     /// before it is made.
     pub fn second_takes(&self, frames: &impl Frames) -> u64 {
         let (pages, large) = self.counted(frames);
-        pages + large
+        // A family's pot has the tables of its 2 MiB pages already.
+        pages + if self.meter.is_none() { large } else { 0 }
     }
 
     /// Another snapshot of the same cell, for it to resume from while a save
