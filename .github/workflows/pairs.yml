@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        c: [e17b0ee]
+        c: [e63c508]
         v: [o, p]
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +34,7 @@ jobs:
           }
           [ ${{ matrix.v }} = o ] || python3 -I "$RUNNER_TEMP/before.py"
           git diff kernel/src/cell
-          for s in $(seq 10 21); do
+          for s in $(seq 1 12); do
             sed "s|^fn main() {|&\n    println!(\"cargo:rustc-link-arg-bins=--shuffle-sections=.text.*=$s\");|" "$RUNNER_TEMP/build.rs" > kernel/build.rs
             build r$s
           done
