@@ -61,6 +61,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_while_parked),
+    ktest_case!(files_a_copy_still_holds_are_not_set_aside),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1955,4 +1956,29 @@ fn a_first_limit_while_parked() {
         let [live, parked] = counts;
         assert!(parked <= live && live - parked <= 4, "{parked} of {live}");
     }
+}
+
+/// Spec `isolation`, "A file a copy still holds": beside a cell that took all
+/// it could, a cell with a limit empties the files its copy still holds, and
+/// nothing is set aside twice for it.
+fn files_a_copy_still_holds_are_not_set_aside() {
+    const NAMES: [&[u8]; 4] = [b"/a", b"/b", b"/c", b"/d"];
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let source = limited(&mut host, &[b"wait", b"hold"], 32);
+    let data = alloc::vec![7; 4 << 20];
+    for name in NAMES {
+        assert!(host.write_file(source, name, &data));
+    }
+    drop(data);
+    // Live: suspended, it would have file data of its own.
+    let copy = host.fork(source, 1).expect("a copy")[0];
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    for name in NAMES {
+        assert!(host.write_file(source, name, b""));
+        aside_is_free();
+    }
+    assert!(host.finished(copy).is_none(), "it holds them");
+    takes(&mut host, promised, 32);
 }
