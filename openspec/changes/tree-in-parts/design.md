@@ -290,7 +290,17 @@ same).
 
 With a walk open, a picked cell's domain is looked up there first:
 
-- **Another domain:** a binary search, and the cell runs.
+- **Another domain:** a binary search, and the cell runs. The domain
+  looked up is the one in the cell's own record, which costs no lock.
+  That record lags: a promoted subtree is in its new domain in the tree
+  at once (D2), while its cells' records name the domain they left until
+  the walk applies each. So while a walk is open over a promoted top
+  (its top was marked before the host's own mark), no cell passes by its
+  record: every pick looks up the tree. An earlier version did not say
+  so, and such a cell would have run under its mark.
+  For task 3.2: the promotion and the new walk's entry in
+  `Shared::closing` are one step under the host's lock, or a pick between
+  them finds no walk in the new domain.
 - **The same domain:** the pick climbs from the cell, at most 16
   parents, and looks each up among the domain's tops. It does so under
   the sockets' lock, through the tree the host lends for the run
@@ -302,7 +312,8 @@ With a walk open, a picked cell's domain is looked up there first:
 
 CPUs do not join a gang (threads of one cell on several CPUs) of a
 closing subtree either, and its deadlines wake no idle CPU: the CPUs in
-it leave at their slices' ends, and the last one gives the cell back.
+it leave as they are told to (below), and the last one gives the cell
+back.
 
 A cell of the same domain outside the subtree pays that lookup at each
 pick while the walk is open: up to 16 binary searches, about 1 k to
@@ -640,9 +651,10 @@ measured by the same host benchmark.
 
 **Cells running when the walk begins.** The walk's first part looks at
 what each CPU runs: at most `MAX_CPUS` cells, gangs included. Each CPU
-running a cell of the subtree gets a wake-up, as `Host::take` sends
-today. The CPU gives the cell back at its next interrupt, at the latest
-at the end of its slice (10 ms). A gang stops when its last CPU leaves
+running a cell of the subtree is told to leave it (a word per CPU, read
+only at an interrupt) and gets a wake-up, as `Host::take` sends today.
+The CPU gives the cell back at that interrupt, at the latest at the end
+of its slice (10 ms). A gang stops when its last CPU leaves
 it, within that bound. So a cell of the subtree runs at most one time
 slice after the walk begins.
 

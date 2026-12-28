@@ -3,35 +3,54 @@
 use super::*;
 
 impl Host {
-    /// Puts `live`, which never runs again, among the templates. What a
-    /// child's memory limit leaves stays set aside, for its parent gets the
-    /// limit back once the template goes; a root's pages are the host's and
-    /// its limit nobody's (design D3 of `count-inherited-memory`), unless a
-    /// fork of it still counts them: it stays a member of its family.
+    /// Puts `live`, which never runs again, among the templates (design D3
+    /// of `count-inherited-memory`). A root's pages are the host's and its
+    /// limit nobody's, unless a fork of it still counts them; without a
+    /// limit they become so with its first copy that has one
+    /// ([`give_pages`](Self::give_pages)). Any other cell with a limit stays
+    /// a member of its family, with its limit set aside: its parent gets it
+    /// back once the template goes, when copies may still hold its pages.
     pub(super) fn keep_template(&mut self, live: Live) {
         let Live {
             cell,
             fs,
             demand,
-            frames,
+            mut frames,
             ..
         } = live;
-        let keeps = match self.is_root(cell.id) {
-            true => {
-                let pt = PageTable::<Format>::from_root(cell.root);
-                frames.is_family()
-                    && !sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames))
-            }
-            false => frames.is_family() || frames.limit() < Quota::NONE.frames(),
-        };
+        let root = self.is_root(cell.id);
+        let mut keeps = frames.is_family() || frames.limit() < Quota::NONE.frames();
         if keeps {
-            if self.is_root(cell.id) {
+            let pt = PageTable::<Format>::from_root(cell.root);
+            keeps = !(root && sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames)));
+            if keeps && !frames.is_family() {
+                sharing(true, || {
+                    frames.start_family(&pt, &DirectMap, &mut KernelFrames)
+                });
+            }
+        }
+        if keeps {
+            if root {
                 let none = Quota::NONE.frames();
                 memory::RESERVE.add(frames.move_limit(none) + frames.move_budget(0, 0));
             }
             self.held_aside.push((cell.id, frames));
         }
         self.templates.push((cell, fs, demand.wx));
+    }
+
+    /// Makes the pages of template `id`, whose tables are at `root`, the
+    /// host's before it gets a copy with a memory limit, which would count
+    /// none of what it copies or gives back of them otherwise (design D3 of
+    /// `count-inherited-memory`). Once: the root, which is the template's
+    /// alone, has the mark after that. Other copies may run meanwhile, for
+    /// nothing they map changes.
+    pub(in crate::cell) fn give_pages(&self, id: u32, root: u64) {
+        if !is_kept(root) && self.aside_family(id).is_none() {
+            let pt = PageTable::<Format>::from_root(root);
+            let meter = Meter::new(0, u64::MAX);
+            sharing(true, || meter.freeze(&pt, &DirectMap, &mut KernelFrames));
+        }
     }
 
     /// Forks live cell `id` into `n` children that share its memory
@@ -451,6 +470,9 @@ impl Host {
             return None;
         }
         let handles = any_handles() && self.holds_handles(id);
+        if limited {
+            self.give_pages(id, self.templates[index].0.root);
+        }
         let aside = hold_for_copies(&self.templates[index].1, handles, 1);
         let copy = (aside.is_some())
             .then(|| self.copy_template(id, index, true, out))

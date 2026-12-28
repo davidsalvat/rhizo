@@ -70,6 +70,10 @@ pub fn run(console: &mut impl Console, workload: Workload) {
             #[cfg(feature = "bench-cell")]
             crate::cell::compare_with_vms(console);
         }
+        Workload::Dataset => {
+            #[cfg(feature = "bench-cell")]
+            crate::cell::dataset(console);
+        }
         Workload::Server => {
             server(console);
             let o = fill_memory();

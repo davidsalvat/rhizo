@@ -209,7 +209,7 @@ mod on {
     #[cfg(feature = "sampling")]
     pub const TIMER_PERIOD_NS: u64 = 100_000;
     /// Timer interrupts in a time slice (the first may predate the slice).
-    static TICKS: AtomicU32 = AtomicU32::new(2);
+    pub static TICKS: AtomicU32 = AtomicU32::new(2);
     static SAMPLES: [SpinLock<Option<Samples>>; MAX_CPUS] =
         [const { SpinLock::new(None) }; MAX_CPUS];
 
