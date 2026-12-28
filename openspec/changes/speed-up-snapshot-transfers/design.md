@@ -190,6 +190,7 @@ not backed yet take several times longer.
 | Records and sections are put together | 256 KiB |
 | Records and sections are checked | one step: grows with the pages' records and the files, not with the pages' contents |
 | Pages move into frames | 256 KiB |
+| A 2 MiB page with no free run of frames becomes 512 of 4 KiB | besides its 256 KiB, one such page: 511 records are put in, and the records and sections after them move |
 | A load that ended gives its memory back | 64 pieces or 4,096 frames |
 | The load is asked again | as today, without decoding |
 

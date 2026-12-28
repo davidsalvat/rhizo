@@ -123,6 +123,7 @@ use rhizo_net::Record;
 mod base;
 pub mod bundle;
 mod handles;
+pub mod pieces;
 mod signals;
 mod tree;
 pub use base::{
@@ -407,13 +408,8 @@ impl Drop for Snapshot {
         // From the records' bytes: one refused while its base pages load
         // may still hold base page records, which have no data.
         for i in 0..self.page_count() {
-            let r = &self.bytes[self.records + i * RECORD..][..RECORD];
-            if r[REFERS] == 1 {
-                let size = match r[16] {
-                    1 => PageSize::Large,
-                    _ => PageSize::Small,
-                };
-                (self.release)(u64_at(r, 8), size, self.meter.as_deref());
+            if let Some((phys, size)) = self.refers_to(i) {
+                (self.release)(phys, size, self.meter.as_deref());
             }
         }
     }
@@ -1079,8 +1075,18 @@ impl Snapshot {
             return 0;
         }
         let bytes = &file[..file.len() - CHECKSUM];
+        match u32::from_le_bytes([file[8], file[9], file[10], file[11]]) {
+            VERSION => Self::sections_room(bytes, 0),
+            PREVIOUS => Self::sections_room(bytes, 0).max(file.len() as u64),
+            _ => 0,
+        }
+    }
+
+    /// The part of [`decode_room`](Self::decode_room) that is of the
+    /// sections, of `bytes` as [`validated`](Self::validated) takes them.
+    fn sections_room(bytes: &[u8], gap: usize) -> u64 {
         let sections = || {
-            let mut at = section_after(bytes, 0).ok()?;
+            let mut at = section_after(bytes, 0).ok()?.checked_sub(gap)?;
             // A version-21 file has no signals section.
             let signals = bytes[8..12] == VERSION.to_le_bytes();
             let threads = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as u64;
@@ -1105,17 +1111,24 @@ impl Snapshot {
             }
             Some(room)
         };
-        match u32::from_le_bytes([file[8], file[9], file[10], file[11]]) {
-            VERSION => sections().unwrap_or(0),
-            PREVIOUS => sections().unwrap_or(0).max(file.len() as u64),
-            _ => 0,
-        }
+        sections().unwrap_or(0)
     }
 
     /// Bytes it holds: in the kernel heap, and in the frames it refers to
     /// (change `incremental-suspend`).
     pub fn held_bytes(&self) -> u64 {
         self.bytes.len() as u64 + self.shared_bytes()
+    }
+
+    /// The frame page `index`'s record refers to, if any, and its size.
+    #[inline(always)]
+    fn refers_to(&self, index: usize) -> Option<(u64, PageSize)> {
+        let r = &self.bytes[self.records + index * RECORD..][..RECORD];
+        let size = match r[16] {
+            1 => PageSize::Large,
+            _ => PageSize::Small,
+        };
+        (r[REFERS] == 1).then(|| (u64_at(r, 8), size))
     }
 
     /// Bytes of the frames it refers to (not those it gave back).
@@ -1143,7 +1156,20 @@ impl Snapshot {
     /// maps that page otherwise, holds a copy of its contents. What it
     /// restores is the full file the delta was made of.
     pub fn from_bytes_on<B: Base>(
+        bytes: Vec<u8>,
+        machine: Machine,
+        crc: Crc32c,
+        base: impl FnOnce(&[u8; 64]) -> Option<B>,
+        release: Release,
+    ) -> Result<Self, FormatError> {
+        Self::from_summed(bytes, None, machine, crc, base, release)
+    }
+
+    /// [`from_bytes_on`](Self::from_bytes_on) for bytes whose checksum, that
+    /// of all but the last four, may be known: `sum`.
+    fn from_summed<B: Base>(
         mut bytes: Vec<u8>,
+        mut sum: Option<u32>,
         machine: Machine,
         crc: Crc32c,
         base: impl FnOnce(&[u8; 64]) -> Option<B>,
@@ -1152,33 +1178,33 @@ impl Snapshot {
         if bytes.len() < HEADER + STATE + CHECKSUM {
             return Err(FormatError::Truncated);
         }
-        if &bytes[..8] != MAGIC {
-            return Err(FormatError::BadMagic);
-        }
-        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version == PREVIOUS {
+        if previous(&bytes)? {
             bytes = upgrade(bytes, crc)?;
-        } else if version != VERSION {
-            // Older versions only through `rhizo snapshot upgrade`.
-            return Err(FormatError::Version(version));
+            sum = None;
         }
-        let found = u16::from_le_bytes([bytes[12], bytes[13]]);
-        if found != machine as u16 {
-            return Err(FormatError::Machine {
-                expected: machine as u16,
-                found,
-            });
-        }
+        on_machine(&bytes, machine)?;
         let end = bytes.len() - CHECKSUM;
-        let mut sum = [0; CHECKSUM];
-        sum.copy_from_slice(&bytes[end..]);
-        if crc(&bytes[..end]) != u32::from_le_bytes(sum) {
+        let sum = sum.unwrap_or_else(|| crc(&bytes[..end]));
+        if bytes[end..] != sum.to_le_bytes() {
             return Err(FormatError::Checksum);
         }
         bytes.truncate(end);
         if bytes.len() < HEADER + STATE {
             return Err(FormatError::Truncated);
         }
+        Self::validated(bytes, 0, machine, base, release)
+    }
+
+    /// Validates `bytes`, a file of this version for `machine` without its
+    /// checksum, which was right, and without the first `gap` bytes of its
+    /// pages: 0, or all of them ([`pieces`]).
+    fn validated<B: Base>(
+        bytes: Vec<u8>,
+        gap: usize,
+        machine: Machine,
+        base: impl FnOnce(&[u8; 64]) -> Option<B>,
+        release: Release,
+    ) -> Result<Self, FormatError> {
         let mut snapshot = Self {
             bytes,
             frames: 0,
@@ -1262,7 +1288,7 @@ impl Snapshot {
                 }
             }
         }
-        let files_at = data_start as u64 + expected_offset;
+        let files_at = data_start as u64 + expected_offset - gap as u64;
         let len = snapshot.bytes.len() as u64;
         if len < files_at + 8 {
             return Err(FormatError::Truncated);
@@ -2418,20 +2444,53 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Whether a file starting with `head` is of the previous version; refused
+/// if of none this kernel reads.
+fn previous(head: &[u8]) -> Result<bool, FormatError> {
+    if &head[..8] != MAGIC {
+        return Err(FormatError::BadMagic);
+    }
+    match u32::from_le_bytes([head[8], head[9], head[10], head[11]]) {
+        VERSION => Ok(false),
+        PREVIOUS => Ok(true),
+        // Older versions only through `rhizo snapshot upgrade`.
+        version => Err(FormatError::Version(version)),
+    }
+}
+
+/// Refuses a file of this version starting with `head` that is not for
+/// `machine`.
+fn on_machine(head: &[u8], machine: Machine) -> Result<(), FormatError> {
+    match u16::from_le_bytes([head[12], head[13]]) {
+        found if found == machine as u16 => Ok(()),
+        found => Err(FormatError::Machine {
+            expected: machine as u16,
+            found,
+        }),
+    }
+}
+
+/// Where the page records of a file starting with `head` start.
+fn records_at(head: &[u8]) -> usize {
+    let threads = u32::from_le_bytes([head[20], head[21], head[22], head[23]]) as usize;
+    let ranges = u16::from_le_bytes([head[14], head[15]]) as usize;
+    // Counts are 32-bit: these products cannot overflow a 64-bit usize.
+    HEADER + STATE + threads * THREAD + ranges * RANGE
+}
+
+/// How many page records a file starting with `head` has.
+fn pages_of(head: &[u8]) -> usize {
+    u32::from_le_bytes([head[16], head[17], head[18], head[19]]) as usize
+}
+
 /// Where the section after the first `skip` sections (files, sockets,
 /// handles, and from version 22 signals: each a length and its bytes)
-/// starts in `bytes`, a snapshot without its checksum. Every count and length that places it is
-/// checked: `Truncated` if they point past the bytes, `BadPage` for a
+/// starts in `bytes`, a snapshot without its checksum. Every count and length
+/// that places it is checked: `Truncated` if they point past the bytes, `BadPage` for a
 /// record of no size. A base page record (version 16) holds no data.
 fn section_after(bytes: &[u8], skip: usize) -> Result<usize, FormatError> {
     let short = FormatError::Truncated;
-    let count = |at: usize| {
-        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
-    };
-    let (pages, threads) = (count(16), count(20));
-    let ranges = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
-    // Counts are 32-bit: these products cannot overflow a 64-bit usize.
-    let records = HEADER + STATE + threads * THREAD + ranges * RANGE;
+    let (pages, records) = (pages_of(bytes), records_at(bytes));
     let data_start = records + pages * RECORD;
     if bytes.len() < data_start {
         return Err(short);
@@ -2572,6 +2631,11 @@ pub type Crc32c = fn(&[u8]) -> u32;
 /// eight bytes at a time ("slicing by 8"): the portable form, and the
 /// reference the kernel's accelerated one is tested against.
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_on(0, bytes)
+}
+
+/// The CRC-32C of `bytes` after others whose own is `sum`.
+pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
     const TABLES: [[u32; 256]; 8] = {
         let mut t = [[0u32; 256]; 8];
         let mut i = 0;
@@ -2603,7 +2667,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     };
     let byte = |c: u32, b: u8| TABLES[0][((c ^ b as u32) & 0xff) as usize] ^ c >> 8;
     let mut words = bytes.chunks_exact(8);
-    let mut c = !0u32;
+    let mut c = !sum;
     for w in &mut words {
         let mut word = [0; 8];
         word.copy_from_slice(w);
@@ -2631,6 +2695,8 @@ mod handle_tests;
 mod join_tests;
 #[cfg(test)]
 mod module_tests;
+#[cfg(test)]
+mod piece_tests;
 #[cfg(test)]
 mod signal_tests;
 #[cfg(test)]
