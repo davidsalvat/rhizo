@@ -73,7 +73,8 @@ impl Outgoing {
     }
 
     /// Gives `take` the next `most` bytes at most, until it takes less than
-    /// it is given; returns how many it took. Only once [`sum`](Self::sum)
+    /// it is given (nothing, where the file has an empty part); returns how
+    /// many it took. Only once [`sum`](Self::sum)
     /// gave the checksum, before which nothing goes. The checksum goes last,
     /// and only if what went before it still has it.
     pub fn send(
@@ -115,7 +116,7 @@ impl Outgoing {
         while n < most {
             let mut buffer = [0; 512];
             let left = most - n;
-            let from = |b: &'_ [u8], off: usize| b.len().min(off + left);
+            let from = |b: &'_ [u8], off: usize| b.len().min(off.saturating_add(left));
             let (given, next) = match self.part {
                 Part::Head => {
                     let end = from(&self.head, self.off);
