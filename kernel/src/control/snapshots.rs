@@ -375,10 +375,15 @@ impl Server {
         );
         let _ = self.audit(); // makes room for it
         let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
-        let wait = if self.stuck { STUCK_NS } else { FINISH_NS };
+        // Once some of the queue left, the host reads again.
+        let wait = match self.stuck == Some(crate::vsock::left()) {
+            true => STUCK_NS,
+            false => FINISH_NS,
+        };
         let sent = self.audit() || (link::finish(self.vsock, wait) && self.audit());
-        self.stuck = !(sent && link::finish(self.vsock, wait));
-        if !kept || self.stuck {
+        let sent = sent && link::finish(self.vsock, wait);
+        self.stuck = (!sent).then(crate::vsock::left);
+        if !kept || !sent {
             return Err((
                 Error::Failed,
                 String::from("the audit log is full: no save goes unrecorded"),

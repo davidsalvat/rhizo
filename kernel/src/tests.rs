@@ -210,6 +210,18 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
         "no-smap",
         self_check!(leaks::a_cell_has_no_descriptor_table_without_smap),
     ),
+    // Not failures: tests that compare CPU time with the clock, for a clock
+    // that counts instructions, as a host's load decides them on any other.
+    (
+        "icount",
+        &[
+            ktest_case!(usage::a_cell_alone_counts_all_the_time),
+            ktest_case!(usage::five_parts_end_within_a_second),
+            ktest_case!(usage::one_part_passes_over_cells_that_ended),
+            ktest_case!(shares::two_cells_count_all_the_time),
+            ktest_case!(modules::the_shortest_modules_spend_their_cpu_time),
+        ],
+    ),
 ];
 
 /// The test cases this boot runs: the self-check `selfcheck=NAME` of the
