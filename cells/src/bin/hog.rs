@@ -42,6 +42,8 @@
 //! With `shares ALL SOME`, it takes ALL MiB and prints `filled`; once it has
 //! the file `/go`, writes the first SOME of them again, prints `wrote SOME`
 //! and `exhausted`, and keeps them (copies of it write what they share).
+//! `shared` does the same, and once it has the file `/back`, reads the ALL,
+//! prints `read`, unmaps them and prints `gone`.
 //!
 //! With `inherits ALL ROUNDS`, it takes ALL MiB, prints `filled` and, once it
 //! has the file `/0`, unmaps them and prints `dropped`; it does so ROUNDS
@@ -547,7 +549,7 @@ fn main() -> i32 {
             return 0;
         }
     }
-    if arg(1) == Some(b"shares") {
+    if matches!(arg(1), Some(b"shares" | b"shared")) {
         let mib = |n| arg(n).map_or(0, number) << 20;
         let p = syscall(nr::MMAP, [0, mib(2), 3, 0x22, usize::MAX, 0]);
         check(p > 0, "mmap");
@@ -555,6 +557,22 @@ fn main() -> i32 {
         print(b"filled\n");
         wait_for(c"/go");
         touch(p as usize, mib(3));
+        if arg(1) == Some(b"shared") {
+            print(b"wrote\nexhausted\n");
+            wait_for(c"/back");
+            for at in (p as usize..p as usize + mib(2)).step_by(4096) {
+                // SAFETY: inside the mapping, which `touch` wrote.
+                check(
+                    unsafe { (at as *const usize).read_volatile() } == at,
+                    "read",
+                );
+            }
+            print(b"read\n");
+            let r = syscall(nr::MUNMAP, [p as usize, mib(2), 0, 0, 0, 0]);
+            check(r == 0, "munmap");
+            print(b"gone\n");
+            sleep_ns(3_600_000_000_000);
+        }
         return hold(b"wrote", mib(3) >> 20);
     }
     if arg(1) == Some(b"inherits") {

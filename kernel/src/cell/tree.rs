@@ -530,11 +530,11 @@ impl Host {
             let q = live.cell.quota;
             let limited = |frames: u64| frames < Quota::NONE.frames();
             if let Some(lazy) = &mut live.demand.lazy
-                && limited(q.frames()) != limited(live.frames.limit())
+                && limited(q.frames())
+                && !limited(live.frames.limit())
             {
                 // Its first limit counts the pages not restored yet.
-                let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
-                live.frames.expect(ahead);
+                lazy.count_in(&live.frames);
             }
             let mut more =
                 live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);

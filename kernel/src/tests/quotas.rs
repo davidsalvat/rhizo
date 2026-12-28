@@ -52,6 +52,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_child_too_small_is_refused),
     ktest_case!(a_fork_at_its_limit_splits_without_a_free_block),
     ktest_case!(a_family_writes_its_pages_beside_a_hog),
+    ktest_case!(a_limited_copy_counts_what_it_writes),
+    ktest_case!(running_copies_leave_memory_free_beside_a_limited_one),
+    ktest_case!(a_childs_template_gives_its_limit_back),
+    ktest_case!(a_reserved_root_resumes_beside_a_hog),
+    ktest_case!(a_page_shared_as_it_comes_back_counts),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1577,4 +1582,219 @@ fn a_family_writes_its_pages_beside_a_hog() {
         until_said(&mut host, id, b"exhausted\n");
     }
     takes(&mut host, promised, 32);
+}
+
+/// A root of 16 MiB that asks for a copy of 8 MiB of template `t`: the copy.
+fn asks_for_a_copy(host: &mut Host, t: u32) -> u32 {
+    let asker = spawn(host, "asker", &[b"kinds"]);
+    let quota = Quota {
+        memory: 16 << 20,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, quota, 8));
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    // Only a published one's pages go to other domains.
+    assert_eq!(host.publish(t, false), Ok(()));
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(rhizo_cap::Actor::Host, asker, t, control, b"tpl")
+        .expect("a control handle on the template");
+    host.run(|h| {
+        let out = h.output(asker).unwrap_or(b"");
+        let said = out.windows(9).position(|w| w == b"template ");
+        said.is_some_and(|at| out[at..].contains(&b'\n'))
+    });
+    let said = host
+        .output(asker)
+        .map(|o| alloc::string::String::from_utf8_lossy(o).into_owned());
+    let made = host.tree().children(asker).max();
+    let made = made.unwrap_or_else(|| panic!("no copy: {said:?}"));
+    assert!(host.output(made).is_some_and(|o| o == b""), "a copy of it");
+    made
+}
+
+/// Spec `isolation`, "A copy of a template larger than its limit": of a
+/// template that had a limit and of one that had none. What the copy gives
+/// back of the template's gives it nothing.
+fn a_limited_copy_counts_what_it_writes() {
+    for limit in [Some(32 << 20), None] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+        until_said(&mut host, id, b"filled\n");
+        let quota = |memory| Quota {
+            memory,
+            ..Quota::NONE
+        };
+        assert!(limit.is_none_or(|limit| host.set_quota(id, quota(limit))));
+        assert!(host.freeze(id));
+        let copy = match limit {
+            Some(_) => {
+                let copy = host.spawn_from_template(id, true, false).expect("a copy");
+                assert!(host.set_quota(copy, quota(8 << 20)));
+                copy
+            }
+            None => asks_for_a_copy(&mut host, id),
+        };
+        assert!(host.write_file(copy, b"/go", b""));
+        until_said(&mut host, copy, b"exhausted\n");
+        let counts = host.charged_frames(copy).expect("live") * FRAME_SIZE;
+        assert!((4 << 20..8 << 20).contains(&counts), "{counts} bytes");
+        assert!(host.write_file(copy, b"/back", b""));
+        until_said(&mut host, copy, b"gone\n");
+        let left = host.charged_frames(copy).expect("live") * FRAME_SIZE;
+        // Its tables may stay; what it wrote is gone, and no more than that.
+        let gone = counts - left;
+        assert!(gone.abs_diff(4 << 20) <= SLACK, "{gone} of {counts} bytes");
+    }
+}
+
+/// Spec `cell-hierarchy`, "Copies write what they share", when a cell gets a
+/// copy with a limit of the same template while they run: its pages are the
+/// host's from then on, and the running copies still leave memory free.
+fn running_copies_leave_memory_free_beside_a_limited_one() {
+    copies_run_beside_a_limited_one(); // what the kernel keeps from then on
+    let before = memory_balance();
+    copies_run_beside_a_limited_one();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`running_copies_leave_memory_free_beside_a_limited_one`].
+fn copies_run_beside_a_limited_one() {
+    let mut host = Host::new();
+    let free = (free_for_cells() >> 20) - 16;
+    let [all, some, new] = [490, 225, 100].map(|of| even_mib(free, of));
+    let args: [&[u8]; 3] = [b"shares", all.as_bytes(), some.as_bytes()];
+    let source = spawn(&mut host, "hog", &args);
+    until_said(&mut host, source, b"filled\n");
+    assert!(host.freeze(source));
+    let copies = [(); 2].map(|()| host.spawn_from_template(source, true, true).expect("made"));
+    let limited = asks_for_a_copy(&mut host, source);
+    let _rule = LeaveFree::on();
+    for (n, id) in copies.into_iter().enumerate() {
+        assert!(host.write_file(id, b"/go", b""));
+        host.run(|h| {
+            h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"exhausted\n"))
+        });
+        let ended = host.finished(id).is_some();
+        let left = free_for_cells() >> 20;
+        assert_eq!(ended, n == 1, "copy {n} of {free} MiB, {left} left");
+    }
+    let new = spawn(&mut host, "ballast", &[b"all", new.as_bytes()]);
+    host.run(|h| h.finished(new).is_some());
+    assert_eq!(ended(&host, new).0, Ending::Exit(0));
+    let counts = host.charged_frames(limited).expect("live") * FRAME_SIZE;
+    assert!(counts < 1 << 20, "the limited one wrote nothing: {counts}");
+}
+
+/// Spec `isolation`, "The template of a child is dropped": its parent gets
+/// the limit back, and no more is set aside than is free while a copy still
+/// holds the template's pages. A child of 14 MiB, for the copy is one more
+/// beside it.
+fn a_childs_template_gives_its_limit_back() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 4));
+    let kid = spawn(&mut host, "hog", &[b"shared", b"12", b"4"]);
+    until_said(&mut host, kid, b"filled\n");
+    let spec = rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory: 14 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ..Default::default()
+    };
+    let placed = host.adopt(kid, root, spec, rhizo_cap::Actor::Host);
+    placed.expect("placed");
+    let before = memory::RESERVE.frames();
+    assert!(host.freeze(kid));
+    assert_eq!(memory::RESERVE.frames(), before, "still the child's");
+    let copy = host.spawn_from_template(kid, true, false).expect("a copy");
+    refused_hog(&mut host, &[b"hold"]);
+    assert!(host.drop_template(kid));
+    aside_is_free();
+    assert!(host.write_file(copy, b"/go", b""));
+    until_said(&mut host, copy, b"exhausted\n");
+    takes(&mut host, promised, 32);
+}
+
+/// Suspends cell `id`, has another cell take all the memory it can, and
+/// resumes it.
+fn resumed_beside_a_hog(host: &mut Host, id: u32, mode: Resume) -> u32 {
+    let snapshot = host.suspend(id).expect("suspended");
+    aside_is_free();
+    refused_hog(host, &[b"hold"]);
+    let back = host.resume(snapshot, mode, true, false);
+    let back = back.unwrap_or_else(|_| panic!("refused what is set aside for it"));
+    aside_is_free();
+    back
+}
+
+/// Spec `isolation`, "Resumed beside a full machine", of a root alone and of
+/// one that a fork shares its pages with.
+fn a_reserved_root_resumes_beside_a_hog() {
+    for mode in [Resume::Lazy, Resume::Eager] {
+        for forked in [false, true] {
+            let mut host = Host::new();
+            let none = memory::RESERVE.frames();
+            let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+            let root = limited(&mut host, &[b"shares", b"24", b"24"], 32);
+            until_said(&mut host, root, b"filled\n");
+            let copy = forked.then(|| host.fork(root, 1).expect("a copy")[0]);
+            let broken = memory::BROKEN.load(Ordering::Relaxed);
+            let back = resumed_beside_a_hog(&mut host, root, mode);
+            if !forked {
+                // Of both limits, beside the program's own pages.
+                let aside = (memory::RESERVE.frames() - none) * FRAME_SIZE;
+                assert!(aside <= (32 + 8) << 20, "{aside} bytes set aside");
+            }
+            for id in [Some(back), copy].into_iter().flatten() {
+                assert!(host.write_file(id, b"/go", b""));
+                until_said(&mut host, id, b"exhausted\n");
+            }
+            takes(&mut host, promised, 32);
+            assert_eq!(memory::BROKEN.load(Ordering::Relaxed), broken);
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "The other holder ends": what a resumed root shares
+/// with its fork counts from the resume on, whether the fork ends before or
+/// after the root touches it.
+fn a_page_shared_as_it_comes_back_counts() {
+    for touched in [true, false] {
+        let mut host = Host::new();
+        let root = limited(&mut host, &[b"shares", b"24", b"24"], 32);
+        until_said(&mut host, root, b"filled\n");
+        let held = host.charged_frames(root).expect("live");
+        let copy = host.fork(root, 1).expect("a copy")[0];
+        let snapshot = host.suspend(root).expect("suspended");
+        let back = host.resume(snapshot, Resume::Lazy, true, false);
+        let back = back.unwrap_or_else(|_| panic!("resumed"));
+        let counts = |host: &mut Host, when: &str| {
+            let now = host.counted_frames(back).expect("live");
+            // A 2 MiB page counts its page table too in a family.
+            assert!(now.abs_diff(held) <= 24, "{when}: {now} frames of {held}");
+        };
+        counts(&mut host, "resumed");
+        for end in [!touched, touched] {
+            if end {
+                assert!(host.kill(copy));
+                counts(&mut host, "the copy ended");
+            } else {
+                assert!(host.write_file(back, b"/go", b""));
+                until_said(&mut host, back, b"exhausted\n");
+                counts(&mut host, "touched");
+            }
+        }
+        aside_is_free();
+    }
 }

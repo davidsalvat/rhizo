@@ -182,9 +182,25 @@ these pages back credits nobody, and a copy of one is counted
 starts with count 1. When the template goes, its frames are free for
 anybody.
 
+**A template without a limit** is marked once, at its first copy that has
+one, not at `freeze`: most templates never have such a copy, and the copies
+without a limit would pay for the marks (measured with every template marked:
+`workload.warm_insns` +5.7 %, `cell.cow_fault_insns` +2.0 %). That copy pays
+for the walk, 40,012 instructions for a template of 50 MiB in 2 MiB pages and
+43,777 for one of 100 MiB (x86_64, `-icount`); each later one pays for a look
+at the mark of the template's root (22 instructions).
+
+Copies without a limit may run already then. Nothing they map changes. What
+they copy of the template from then on counts for them, as a copy of a cached
+page does, and still counts as copied (`Meter::copied`), so the rule that has
+them leave memory free (`finite-default-limits`) holds as before.
+
+A copy that gets its first limit from the host after it was made is not of
+this case: the walk at a cell's first limit (D2) marks what it shares.
+
 **Any other cell**: a child with a limit, or a cell with a living fork that
-counts its pages. The template stays a member of its family, as a suspended
-cell does: it keeps its count, its limit, what is set aside and its place in
+counts its pages. The template stays a member of its family (`freeze` starts
+one if the cell had none), as a suspended cell does: it keeps its count, its limit, what is set aside and its place in
 the pot. `RESERVE` does not change. Its copies count its pages, as forks do.
 Only a root's limit goes, with what it left set aside: nobody gets it back,
 and the template never runs again.
@@ -207,9 +223,9 @@ So a limit bounds what a copy of a root's template writes, and a module
 copy does not pay for the module: a 32 MiB child of a larger module is not
 refused.
 
-Cost: a walk and one bit per page at `freeze`, a cold operation, and for a
-cell with or without a limit one addition per copied page, which #367
-already does for cached pages. `cell.cow_fault` copies a template's page, so
+Cost: a walk and one bit per page, once per template, and for a copy of a
+marked one one addition per copied page, which #367 already does for cached
+pages. `cell.cow_fault` copies a template's page, so
 it is the count to watch (task 4.1).
 
 ## D4. A cell that asks for a copy of itself
@@ -288,7 +304,14 @@ CPUs.
   today a shared one does not.
 - **Pages still in the snapshot** count from the resume on (change
   `count-restored-cells`): `Lazy::finish` no longer lifts the limit while it
-  restores the rest.
+  restores the rest. Those whose frames the snapshot holds are there
+  already, so they are left out of what the limit sets aside
+  (`Meter::expect`): the cell takes each over with its count, and nothing
+  more is set aside or free by it. One that the cell unmaps before it is back
+  is let go of at once (`Snapshot::give_up`), as its room is the cell's again.
+- **A shared page goes from the snapshot to the cell** with the snapshot's
+  reference and count, copy-on-write. One more reference would count it twice
+  until the last page is back.
 - **`unshare_live`** (a move into another domain) makes private copies with
   the pot's frames and the cell's own limit, and leaves the pot.
 
