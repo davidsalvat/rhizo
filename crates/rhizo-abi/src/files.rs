@@ -106,7 +106,8 @@ pub(crate) fn path<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     }
 }
 
-/// Bytes from `addr` to the end of its page, at most `left`.
+/// Bytes from `addr` to the end of its page, or from a place in a file to the
+/// end of its block, at most `left`.
 fn piece(addr: u64, left: u64) -> usize {
     (FRAME_SIZE - addr % FRAME_SIZE).min(left) as usize
 }
@@ -314,8 +315,10 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
     if cx.fs.is_shared() && !cx.own_tables() {
         return short(done, Error::NoSpace); // as without memory for a block
     }
-    // One copy per piece, cell memory to file block (see `read`).
+    // One copy per block of the file, so that others see it whole (spec
+    // `files`): from two pages of the cell, unless the second is missing.
     let (mut stops, mut faults, mut look) = (None, 0, done + LOOK);
+    let mut whole = true;
     while done < len {
         if done >= look {
             if cx.services.wanted(cell) {
@@ -325,7 +328,11 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
             look = done + LOOK;
         }
         let at = addr.wrapping_add(done);
-        let n = piece(at, len - done);
+        let page = piece(at, len - done);
+        let n = match whole {
+            true => piece(start.wrapping_add(done), len - done),
+            false => page,
+        };
         // A piece takes at most one new block and the holes before it,
         // counted against the cell's memory (design D4 of
         // `add-cell-hierarchy`).
@@ -336,7 +343,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         let room = match (most, copies) {
             _ if let Some(copy) = copy => copy.has_room(),
             (0, true) if !cx.reserved() => cx.copy_block(),
-            (0, _) => cx.has_counted(n as u64),
+            (0, _) => cx.has_counted(page as u64),
             _ => cx.store(most),
         };
         if !room {
@@ -345,21 +352,30 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
             }
             break;
         }
+        let mut missing = at;
         let wrote = cx.copying(|cx| {
             let (pt, mem) = (&cx.pt, &mut *cx.mem);
             cx.fs.write_with(fd, start.wrapping_add(done), n, |dst| {
-                memory::copy_from(pt, mem, at, dst).is_ok()
+                let copied = memory::copy_whole(pt, mem, at, dst);
+                copied.map_err(|fault| missing = fault.0).is_ok()
             })
         });
         cx.end_copy(copy);
         cx.settle(most, before);
         match wrote {
-            Ok(Some(n)) => (done, faults) = (done + n as u64, 0),
-            Ok(None)
+            Ok(Some(n)) => (done, faults, whole) = (done + n as u64, 0, true),
+            Ok(None) => {
                 if faults < FAULTS_MAX
-                    && cx.pager.page_in(&cx.pt, cx.mem, at, false) == Paged::Done =>
-            {
-                faults += 1;
+                    && cx.pager.page_in(&cx.pt, cx.mem, missing, false) == Paged::Done
+                {
+                    faults += 1;
+                } else if n > page {
+                    whole = false;
+                } else if done == 0 {
+                    return -EFAULT;
+                } else {
+                    break;
+                }
                 // Another cell may have appended to the file meanwhile.
                 if done == 0
                     && let Ok(at) = cx.fs.write_position(fd, offset)
@@ -371,8 +387,6 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
                 stops = Some(VOLUME);
                 break;
             }
-            Ok(None) if done == 0 => return -EFAULT,
-            Ok(None) => break,
             Err(Error::NoMemory) if done == 0 => return -ENOSPC,
             Err(e) if done == 0 => return err(e),
             Err(_) => break,
