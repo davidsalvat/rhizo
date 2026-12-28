@@ -658,7 +658,14 @@ one shows it. A metric is on this list (`LOWEST_OF_BOOTS` in
 
 `--check` prints what every boot read and how many are over the limit. When
 most of them are, in two finished runs in a row of a class, the
-timing-gate issue gets a comment, though the gate passed.
+timing-gate issue gets a comment, though the gate passed. On an unknown
+runner class the lowest boots are compared as every timing there: over the
+VMMs together with 3 times the slowest known class, and one VMM alone with
+6 times; the number of boots over is counted at 3 times.
+
+`cell.switch_fp_ns` has the same two levels on Cloud Hypervisor, but no
+baseline, so nothing gates it and it is not on the list. It gets both once
+five runs on one class exist.
 
 ## Where the gates run (change `faster-ci`)
 

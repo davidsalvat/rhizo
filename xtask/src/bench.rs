@@ -2988,14 +2988,26 @@ pub fn missing(baseline: &Value, env: &str, results: &Results) -> Vec<String> {
 
 /// For each metric gated on its lowest boot, what every boot read and how
 /// many are over the limit: a loss that only some boots show stays visible.
+/// On an unknown runner class the limit is the one of its VMMs together
+/// ([`unknown_class_regressions`]).
 fn boots_lines(baseline: &Value, env: &str, results: &Results) -> Vec<String> {
-    let stored = stored_values(baseline, env, results);
+    let unknown = matches!(
+        Comparison::of(baseline, env, results),
+        Comparison::Unknown(_)
+    );
+    let stored = match unknown {
+        true => slowest_known(baseline, env),
+        false => stored_values(baseline, env, results),
+    };
     let mut out = Vec::new();
     for m in results.metrics.iter().filter(|m| !m.boots.is_empty()) {
         let Some(base) = stored.get(&m.key()).and_then(Value::as_f64) else {
             continue;
         };
-        let limit = base * (1.0 + threshold_pct(baseline, env, m) / 100.0);
+        let limit = match unknown {
+            true => base * UNKNOWN_CLASS_FACTOR,
+            false => base * (1.0 + threshold_pct(baseline, env, m) / 100.0),
+        };
         let over = m.boots.iter().filter(|&&v| v > limit).count();
         let read: Vec<String> = m.boots.iter().map(|v| format!("{v:.1}")).collect();
         out.push(format!(
@@ -4260,6 +4272,15 @@ mod tests {
         assert_eq!(
             boots_lines(&baseline, "ci", &chat_run([310.0, 305.0, 1700.0])).len(),
             1
+        );
+        // On an unknown class, its limit: three times the slowest known.
+        let mut classes = baseline.clone();
+        classes["classes"] = json!({"ci": {"z": {key: 200.0}}});
+        let mut unknown = chat_run([1690.0, 310.0, 1700.0]);
+        unknown.runner = Some(runner("Y"));
+        assert_eq!(
+            boots_lines(&classes, "ci", &unknown)[0],
+            format!("boots of {key}: 1690.0, 310.0, 1700.0 us (2 of 3 over 900.0)")
         );
         // A loss of 1 ms is in every boot.
         assert!(red(&chat_run([1310.0, 1305.0, 2700.0])));
