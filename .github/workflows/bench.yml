@@ -38,9 +38,9 @@ jobs:
         run: |
           mkdir -p out
           for round in 1 2 3 4 5 6 7 8; do
-            for b in main:e17b0ee86a21d2487784cb1f37cc4c546240080a walks:5dfc02793c858b48791db3d96da3f438c6e579c5; do
+            for b in main:5981fdc8371197d6317b99c2ff56aa89f4947145 walks:e7678ba40bf8393c96e226c61491bd5b0450ea08; do
               label=${b%%:*}; ref=${b#*:}
-              git checkout -q "$ref" -- crates kernel xtask cells
+              git checkout -q "$ref" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
               echo "::group::round $round build $label ($ref)"
               cargo xtask --arch x86_64 bench --cells-only --vmm qemu-microvm --accel kvm --output "out/$label-$round.json" > "out/$label-$round.log" 2>&1 || echo "build $label round $round failed: $?"
               echo "::endgroup::"
