@@ -272,7 +272,11 @@ which it holds, then each page from its frame, then the file section. The
 first pass takes the checksum, in steps. The record that names it is written
 and leaves. Only then the save connects, and the second pass sends, each page
 from its frame into the socket. Both passes read the same bytes, because
-nothing below changes them.
+nothing below changes them. The second one checks it: it takes the checksum
+again as the bytes go, and compares before the last four leave. If they
+differ, the save fails and says so, and the host never has a whole file.
+Without that, only a load would find it, perhaps once the cell is gone. What
+it costs over 128 MiB is measured with the kernel's saves.
 
 **One moment of the cell.** At its start the save takes a copy of the head,
 the records and the small sections, with the marks and identifiers of a
@@ -319,7 +323,9 @@ The metrics are `file_save_load_cell_wait_us` at 128 MiB, for all steps
 beside a cell that computes, and the longest step of a save of the CPython
 cell, for the first row: thousands of files, pages of 4 KiB. Both under
 5 ms. `file_save_until_connect_us` now holds the whole first pass, which runs
-in steps. It is reported, and must not be above what it was.
+in steps. It, the whole save and `file_save_busy_us` must be no worse than
+main's in paired rounds, also against the first save of a VM, whose buffer
+the host has to back.
 
 **Not in the first step of this task,** each one hold until its own pull
 request: a subtree's file, whose members are laid out one after the other,

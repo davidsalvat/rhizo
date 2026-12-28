@@ -12,7 +12,11 @@
 
 ## 3. What is still one hold (design D5)
 
-- [ ] 3.1 The export at the start of a save in parts too, or a bound on it. Verify: `file_save_until_connect_us` at 128 MiB under 5 ms
+- [ ] 3.1 A save sends the cell's own pages, in steps (design D7). The check was `file_save_until_connect_us` at 128 MiB under 5 ms; that time now holds a whole pass over the pages, for the checksum that is recorded before any byte leaves. It runs in steps, so what is checked is the longest one
+  - [x] 3.1a The file read out of its snapshot, in `rhizo-snapshot`. Verify with host tests: in steps of any size the bytes are those of the file made whole, tracked saves and diffs too; a byte changed after the checksum was taken keeps the last four from leaving
+  - [ ] 3.1b The kernel's saves of a cell or a template use it. Verify under KVM: `file_save_load_cell_wait_us` at 128 MiB and the longest step of a save of the CPython cell under 5 ms; `file_save_until_connect_us`, the whole save and `file_save_busy_us` no worse than main's in paired rounds, first saves included
+  - [ ] 3.1c The save of a subtree
+  - [ ] 3.1d The save with views
 - [ ] 3.2 A load's file read in parts (design D6)
   - [x] 3.2a The reader in `rhizo-snapshot`: pieces, one decoder, bundles. Verify with host tests, the first seen failing before: a file and a bundle cut at any place read the same as whole, and forged ones are refused the same; no step copies more than 256 KiB; let go after any step, every frame comes back
   - [ ] 3.2b The kernel's loads use it. Verify with in-kernel tests of each scenario of the five requirements on loads (from "Loads read in parts" to "Limit of a loaded cell"), and the `control` step
