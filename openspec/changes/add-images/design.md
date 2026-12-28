@@ -125,27 +125,27 @@ make another open a file of its own choosing in the other's tree.
 
 **For the cell that shares the directory** the links in it lead where they did
 before, out of it too, as long as no other cell can write there: they are all
-its own, and an image is full of absolute ones (`/usr/bin/awk` to
-`/etc/alternatives/awk`). Once another cell can write there, by a view or as a
-copy of the cell that shares it, those that lead out fail with `EXDEV` for the
-owner too.
+its own. In the Python image `/usr/lib/ssl` has four into `/etc/ssl`, which
+its programs read. Once another cell can write there, by a view or as a copy
+of the cell that shares it, those that lead out fail with `EXDEV` for the
+owner too, whether the target exists or not: never with the error of a
+missing file.
 
 **The limit of that.** The volume knows that another cell could write there,
 not which links that cell made or moved. So the refusal holds for every link
 that leads out, the owner's own too, and stays when the view is revoked, as
-the links stay. Knowing it per link needs a mark in each, kept through
-renames of the directories above it.
+the links stay. Knowing it needs a list of the places where the owner had its
+links: a mark in each link is not enough, as another cell can rename a
+directory above one, or lead to it with a link of its own that stays inside.
+The list is not built, as it would serve few links that are only read: of
+those in `/usr`, 6 of 143 lead out in `debian:13-slim` and 10 of 172 in
+`python:3.13-slim`, all absolute, and 5 of each are programs.
 
-An agent with a Debian image that shares `/usr` to read and is then forked
-meets it: `/usr/bin/awk` leads to `/etc/alternatives/awk`, so from then on
-`awk` does not start in the agent nor in the fork. Neither do `which`, `pager`,
-`nawk` and `rmt`, and in the Python image the four links of `/usr/lib/ssl`
-into `/etc/ssl` fail too. The error is `EXDEV` each time, whether the target
-exists or not: never that of a missing file. These are all the links that
-lead out of `/usr` and matter to a program: `debian:13-slim` has 6 of 143,
-`python:3.13-slim` 10 of 172, all absolute (the sixth and the tenth are of a
-time zone). `/bin` and `/lib` are links into `/usr`. Task 3.3 mends this before
-images come from a registry.
+**Programs.** A program starts only from the cell's own files, and a library is
+mapped only from them, not from a directory the cell shares live, with links
+or without (main has it so). To give `/usr` to read and go on running it, a
+cell gives a snapshot of it: the directory stays the cell's own, its links too,
+also after a fork.
 
 Alternatives:
 

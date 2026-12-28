@@ -30,8 +30,12 @@ once that cell no longer can, one that leads out SHALL fail with `EXDEV`.
 - **THEN** it fails with `EXDEV`, whether the receiver has that file or not
 
 #### Scenario: Links of a directory shared to read
-- **WHEN** a cell with a link `/usr/bin/awk` to `/etc/alternatives/awk` shares `/usr` with another that only reads it, and later with one that writes there
-- **THEN** its own `awk` opens as before while no other cell can write there, and fails with `EXDEV` from then on
+- **WHEN** a cell with a link `/usr/lib/ssl/openssl.cnf` to `/etc/ssl/openssl.cnf` shares `/usr` with another that only reads it, and later with one that writes there
+- **THEN** it opens the file through the link as before while no other cell can write there, and fails with `EXDEV` from then on
+
+#### Scenario: Programs of a shared directory
+- **WHEN** a cell starts a program of its `/usr/bin`, by its name or through a link there, after it gave another cell a snapshot view of `/usr`, and again after it shared `/usr` as a live view
+- **THEN** the program starts in the first case, in a copy of the cell too, and is refused in the second
 
 #### Scenario: A link replaced while it is followed
 - **WHEN** one cell replaces a name in a shared view with a link out of it, over and over, while another opens paths through that name

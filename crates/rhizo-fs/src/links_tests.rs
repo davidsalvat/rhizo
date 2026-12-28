@@ -398,6 +398,37 @@ fn a_shared_directorys_own_links_lead_out_until_another_writes() {
     stops(&mut copy);
 }
 
+/// Spec `files`, "Programs of a shared directory": none starts from one the
+/// cell shares live, by its name or by a link; with a snapshot given in its
+/// place they go on starting, in the cell and in its copy.
+#[test]
+fn a_program_starts_from_a_directory_given_as_a_snapshot_only() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/usr/bin/mawk", b"awk").unwrap();
+    fs.put_file(b"/opt/tool", b"tool").unwrap();
+    fs.mkdir(None, b"/etc").unwrap();
+    fs.symlink(b"/usr/bin/mawk", None, b"/etc/awk").unwrap();
+    fs.symlink(b"/etc/awk", None, b"/usr/bin/awk").unwrap();
+    fs.symlink(b"/opt/tool", None, b"/usr/bin/tool").unwrap();
+    let names = [&b"/usr/bin/mawk"[..], b"/usr/bin/awk", b"/usr/bin/tool"];
+    let mut other = Fs::new();
+    let view = fs.snapshot(b"/usr").unwrap();
+    other.mount_snapshot(b"/m", &view).unwrap();
+    let copy = fs.clone();
+    copy.is_a_copy();
+    for (fs, name) in [&fs, &copy].into_iter().flat_map(|f| names.map(|n| (f, n))) {
+        assert!(fs.held_file(None, name).is_ok());
+    }
+    let volume = fs.share(b"/usr", beside(|_| ())).unwrap();
+    let starts = |fs: &Fs| names.map(|n| fs.held_file(None, n).err());
+    let no = Some(Error::NoDevice);
+    // The last leads out, to a file of the cell's own.
+    assert_eq!(starts(&fs), [no, no, None]);
+    Fs::new().mount_live(b"/m", &volume, true).unwrap();
+    let out = Some(Error::CrossDevice);
+    assert_eq!(starts(&fs), [no, out, out]);
+}
+
 /// Spec `files`, "Into the kernel's directory".
 #[test]
 fn only_a_cells_own_link_leads_to_the_kernels_directory() {
