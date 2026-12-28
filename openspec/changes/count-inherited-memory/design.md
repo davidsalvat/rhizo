@@ -84,10 +84,14 @@ the cell alone holds. A cell that never shared pages is not walked, nor is a
 copy of a template whose pages are the host's, so a module's start does not
 pay for this.
 
-A suspended cell is not walked then, as the host may not have its snapshot at
-hand. Its suspend records what a first limit would count, which is the
-snapshot's own frames, and the page tables its resume takes. The limit
-sets both aside; the resume marks what the snapshot still shares.
+A suspended cell has no tables to walk. The control kernel, which holds its
+snapshot, has the host read it just before the limit: the frames it alone
+holds are counted, and the page tables its resume takes are set aside, also
+past the limit. A caller that does not show the snapshot has the whole limit
+set aside: more than needed, never less. The suspend itself counts nothing
+for this (counted there, it cost 1.3 % of `cell.suspend_insns` and 12 % of
+`volume.suspend_copies_insns`). The resume marks what the snapshot still
+shares.
 
 *Cost.* 98 instructions for each 4 KiB page (x86_64, `-icount`): 202,734 for
 8 MiB, so about 3.2 million for 128 MiB. The same 8 MiB with 2 MiB pages takes

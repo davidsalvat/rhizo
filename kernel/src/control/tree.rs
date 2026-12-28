@@ -582,6 +582,10 @@ impl Server {
     ) -> Outcome {
         let cell = self.node_of(target)?;
         let old = self.host.tree().get(cell).map(|n| n.limits());
+        let at = self.index(target)?;
+        if let Place::Suspended(snapshot) = &self.cells[at].place {
+            self.host.count_suspended(snapshot);
+        }
         self.host
             .set_tree_limits(cell, limits_of(limits), Actor::Host)
             .map_err(|e| match e {

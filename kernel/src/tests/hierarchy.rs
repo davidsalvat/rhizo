@@ -1196,23 +1196,26 @@ pub(super) fn counted_twice(host: &mut Host, cells: impl Iterator<Item = u32>) -
 }
 
 /// Checks that what is set aside for limits is [`left`], to the frame.
-fn aside_is_what_is_left(host: &mut Host, step: &str) {
-    let left = left(host);
+fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) {
+    let left = left(host, away);
     assert_eq!(memory::RESERVE.promised(), left, "{step}");
 }
 
 /// The frames of the limits of the roots less what their cells use, and
 /// what the families of forks of those that are live count more than once.
-pub(super) fn left(host: &mut Host) -> u64 {
+/// `away`: a suspended cell and what it used.
+pub(super) fn left(host: &mut Host, away: Option<(u32, u64)>) -> u64 {
     let cells: Vec<(u32, bool, u64)> = (host.tree().iter())
         .filter(|n| n.limits().memory != u64::MAX)
         .map(|n| (n.id(), n.is_root(), n.limits().memory / FRAME_SIZE))
         .collect();
     let limits: u64 = cells.iter().filter(|c| c.1).map(|c| c.2).sum();
-    // One that ended, which the host has not looked at, uses nothing. Nor is
-    // what a snapshot still holds of it unused.
-    let used =
-        |c: &(u32, bool, u64)| host.charged_frames(c.0).unwrap_or(0) + host.frames_to_come(c.0);
+    let used = |c: &(u32, bool, u64)| match away {
+        Some((id, used)) if id == c.0 => used,
+        // One that ended, which the host has not looked at, uses nothing.
+        // Nor is what a snapshot still holds of it unused.
+        _ => host.charged_frames(c.0).unwrap_or(0) + host.frames_to_come(c.0),
+    };
     let used: u64 = cells.iter().map(used).sum();
     let twice = counted_twice(host, cells.iter().map(|c| c.0));
     limits - used + twice
@@ -1230,19 +1233,19 @@ fn what_is_set_aside_is_what_a_family_leaves() {
     assert_eq!(memory::RESERVE.promised(), 0, "nothing else has a limit");
     let [root, kid, grand] = [(); 3].map(|()| idle(&mut host));
     assert!(host.set_limits(root, quota(64), 8));
-    aside_is_what_is_left(&mut host, "limited");
+    aside_is_what_is_left(&mut host, None, "limited");
     let mut spec = child(32, 4);
     spec.limits.sockets = 64;
     host.place(kid, root, spec, 0).expect("placed");
-    aside_is_what_is_left(&mut host, "placed");
+    aside_is_what_is_left(&mut host, None, "placed");
     let spec = Spec {
         on_parent_end: OnParentEnd::Promote,
         ..child(8, 0)
     };
     host.adopt(grand, kid, spec, Actor::Host).expect("adopted");
-    aside_is_what_is_left(&mut host, "adopted");
+    aside_is_what_is_left(&mut host, None, "adopted");
     host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
-    aside_is_what_is_left(&mut host, "run");
+    aside_is_what_is_left(&mut host, None, "run");
     let with = |host: &mut Host, id: u32, mib: u64| {
         let old = host.tree().get(id).expect("a cell").limits();
         let memory = mib * MIB;
@@ -1250,41 +1253,38 @@ fn what_is_set_aside_is_what_a_family_leaves() {
             .expect("they fit");
     };
     with(&mut host, kid, 40);
-    aside_is_what_is_left(&mut host, "raised");
+    aside_is_what_is_left(&mut host, None, "raised");
     with(&mut host, kid, 24);
-    aside_is_what_is_left(&mut host, "lowered");
+    aside_is_what_is_left(&mut host, None, "lowered");
     for (to, step) in [(root, "moved up"), (kid, "moved down")] {
         host.reparent(grand, to, Actor::Host).expect("moved");
-        aside_is_what_is_left(&mut host, step);
+        aside_is_what_is_left(&mut host, None, step);
     }
     let used = host.charged_frames(grand).expect("live");
     let snapshot = host.suspend(grand).expect("suspended");
-    // All it used but its page tables, which are free meanwhile.
-    let holds = host.charged_frames(grand).expect("suspended");
-    assert!((used - 16..used).contains(&holds), "{holds} of {used}");
-    aside_is_what_is_left(&mut host, "suspended");
+    aside_is_what_is_left(&mut host, Some((grand, used)), "suspended");
     with(&mut host, grand, 6);
-    aside_is_what_is_left(&mut host, "lowered, suspended");
+    aside_is_what_is_left(&mut host, Some((grand, used)), "lowered, suspended");
     let grand = host
         .resume(snapshot, Resume::Lazy, true, false)
         .unwrap_or_else(|_| panic!("not resumed"));
-    aside_is_what_is_left(&mut host, "resumed");
+    aside_is_what_is_left(&mut host, None, "resumed");
     let copy = host.fork(grand, 1).expect("a copy")[0];
-    aside_is_what_is_left(&mut host, "copied");
+    aside_is_what_is_left(&mut host, None, "copied");
     // All it maps but its root table counts in both.
     let (_, twice) = host.pot(grand).expect("a family");
     let counts = host.charged_frames(grand).expect("live");
     assert_eq!(twice as u64 + 1, counts);
     host.reparent(copy, HOST, Actor::Host).expect("promoted");
     assert_eq!(host.pot(grand).expect("a family").1, 0, "nothing shared");
-    aside_is_what_is_left(&mut host, "the copy promoted");
+    aside_is_what_is_left(&mut host, None, "the copy promoted");
     assert!(host.kill(copy));
-    aside_is_what_is_left(&mut host, "the copy ended");
+    aside_is_what_is_left(&mut host, None, "the copy ended");
     assert!(host.kill(kid));
     assert!(host.tree().get(grand).is_some_and(|n| n.is_root()));
-    aside_is_what_is_left(&mut host, "promoted");
+    aside_is_what_is_left(&mut host, None, "promoted");
     assert!(host.kill(grand));
-    aside_is_what_is_left(&mut host, "ended");
+    aside_is_what_is_left(&mut host, None, "ended");
 
     let template = idle(&mut host);
     assert!(host.freeze(template));
@@ -1301,7 +1301,7 @@ fn what_is_set_aside_is_what_a_family_leaves() {
     host.run(|h| {
         // With more CPUs a cell may take a page between two looks at it.
         if crate::smp::count() == 1 {
-            aside_is_what_is_left(h, "made from inside");
+            aside_is_what_is_left(h, None, "made from inside");
         }
         let out = h.output(asker).unwrap_or(b"");
         copied |= out.windows(11).any(|w| w == b"template 0 ");
@@ -1313,7 +1313,7 @@ fn what_is_set_aside_is_what_a_family_leaves() {
         .map(|n| n.id())
         .find(|&id| id != root && id != template);
     assert!(host.kill(root));
-    aside_is_what_is_left(&mut host, "their root ended");
+    aside_is_what_is_left(&mut host, None, "their root ended");
     assert!(host.kill(promoted.expect("a root of its own")));
     assert!(host.drop_template(template));
     assert_eq!(memory::RESERVE.promised(), 0, "all of it back");
@@ -1380,27 +1380,25 @@ fn channels_count_for_the_parent_of_their_maker() {
         let_make(host, maker, holder);
         holders.push(holder);
         assert_eq!(host.charged_frames(parent), Some(with(10 * n)));
-        aside_is_what_is_left(host, "its maker ended");
+        aside_is_what_is_left(host, None, "its maker ended");
     }
     // The queues take what they count.
     go(host, holders[0]);
     until_printed(host, holders[0], "made 10\nfull 0\n");
-    aside_is_what_is_left(host, "full");
+    aside_is_what_is_left(host, None, "full");
     // One ends while the parent is suspended.
     let last = place(host).expect("it fits");
     let snapshot = host.suspend(parent).expect("suspended");
     let holder = ends_holder(host);
     let_make(host, last, holder);
     holders.push(holder);
-    let holds = host.charged_frames(parent).expect("suspended");
-    assert!((with(30) - 16..with(30)).contains(&holds), "{holds}");
-    aside_is_what_is_left(host, "suspended");
+    aside_is_what_is_left(host, Some((parent, with(30))), "suspended");
     let parent = host
         .resume(snapshot, Resume::Eager, true, false)
         .unwrap_or_else(|_| panic!("not resumed"));
     let charged = host.charged_frames(parent).expect("live");
     assert!((with(30)..with(31)).contains(&charged), "{charged}");
-    aside_is_what_is_left(host, "resumed");
+    aside_is_what_is_left(host, None, "resumed");
     let more = maker(host);
     let placed = host.place(more, parent, child(8, 0), 0);
     assert_eq!(placed, Err(TreeError::Budget), "beside those of three");
@@ -1412,7 +1410,7 @@ fn channels_count_for_the_parent_of_their_maker() {
     until_printed(host, parent, "b\n");
     let charged = host.charged_heap(parent).expect("live");
     assert!(charged < heap + 2 * rhizo_cap::ROOM, "all but its own two");
-    aside_is_what_is_left(host, "their room is back");
+    aside_is_what_is_left(host, None, "their room is back");
     host.place(more, parent, child(8, 0), 0)
         .expect("it fits again");
     for id in [parent, inbox] {

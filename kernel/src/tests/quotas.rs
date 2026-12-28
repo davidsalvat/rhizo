@@ -1847,11 +1847,13 @@ fn first_limit(host: &mut Host, id: u32, frames: u64) {
 /// that gets one as it is suspended, at what it uses, alone or sharing its
 /// pages with a copy, is resumed beside a full machine with its memory.
 fn a_first_limit_while_suspended() {
-    for (mode, forked) in [
-        (Resume::Lazy, false),
-        (Resume::Eager, false),
-        (Resume::Lazy, true),
-        (Resume::Eager, true),
+    // Without what the snapshot tells, more is set aside, not less.
+    for (mode, forked, told) in [
+        (Resume::Lazy, false, true),
+        (Resume::Eager, false, true),
+        (Resume::Lazy, true, true),
+        (Resume::Eager, true, true),
+        (Resume::Lazy, true, false),
     ] {
         let mut host = Host::new();
         let promised = limited(&mut host, &[b"wait", b"hold"], 32);
@@ -1866,6 +1868,9 @@ fn a_first_limit_while_suspended() {
         let snapshot = host.suspend(id).expect("suspended");
         let uses = host.charged_frames(id).expect("suspended");
         let before = memory::RESERVE.promised();
+        if told {
+            host.count_suspended(&snapshot);
+        }
         first_limit(&mut host, id, uses);
         assert!(memory::RESERVE.promised() > before, "its page tables");
         aside_is_free();
@@ -1903,5 +1908,3 @@ fn a_first_limit_while_running() {
     }
     takes(&mut host, promised, 32);
 }
-
-

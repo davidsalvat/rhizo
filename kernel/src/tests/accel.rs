@@ -1431,19 +1431,19 @@ fn kv_frames_shared_are_set_aside() {
             .unwrap_or_else(|_| panic!("resume"))
     };
     let c = lazily(&mut host, c);
-    let left = hierarchy::left(&mut host);
+    let left = hierarchy::left(&mut host, None);
     assert_eq!(promised(), left + kv, "two hold them");
     drop_all(&mut host, [a]);
-    assert_eq!(promised(), hierarchy::left(&mut host), "one");
+    assert_eq!(promised(), hierarchy::left(&mut host, None), "one");
     drop_all(&mut host, [b]);
-    assert_eq!(promised(), hierarchy::left(&mut host), "none");
+    assert_eq!(promised(), hierarchy::left(&mut host, None), "none");
     assert_eq!(Host::kv_kept_frames(), kept, "freed with the last");
 
     let [snapshot] = suspend_all(&mut host, [alone]);
     assert_eq!(Host::kv_kept_frames() - kept, kv_frames(&snapshot).len());
     let alone = lazily(&mut host, snapshot);
     assert_eq!(Host::kv_kept_frames(), kept, "let go of at the resume");
-    assert_eq!(promised(), hierarchy::left(&mut host), "resumed");
+    assert_eq!(promised(), hierarchy::left(&mut host, None), "resumed");
     assert!(host.kill(c) && host.kill(alone));
     assert_eq!(promised(), 0, "all of it back");
 }

@@ -487,7 +487,7 @@ impl Host {
             Some((0, 0, n.is_root()))
         } else if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
-            Some((s.own, s.queues, false))
+            Some((s.first.0, s.queues, false))
         } else {
             None
         };
@@ -500,7 +500,7 @@ impl Host {
                     meter.bring_queues(0, queues);
                     if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
                         s.frames = used;
-                        meter.expect(s.tables, 0);
+                        meter.expect(s.first.1, 0);
                     }
                     let more = meter.move_limit(limit) + meter.move_budget(budget, held);
                     self.held_aside.push((id, meter));
