@@ -9,12 +9,14 @@ use core::num::NonZeroU32;
 mod budgets;
 mod families;
 mod lag;
+mod promote;
 use budgets::Extra;
 pub use budgets::{NetBudget, OnDeadline};
 pub use families::Asked;
 use families::Family;
 use lag::Lag;
 pub use lag::Standing;
+pub use promote::Kept;
 
 /// The parent of a root: the host, which is not a cell.
 pub const HOST: u32 = 0;
@@ -2128,7 +2130,7 @@ impl Tree {
             let (old, charge, was) = (n.parent, n.limits.charge(), unreserved(n));
             if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
                 self.release(old, HOST, charge);
-                self.net_promote(top, HOST);
+                self.net_promote(top, HOST, self.taken(top));
                 self.keep_deadline(top, HOST, now);
             }
             if let Some((root, policy, rest)) = split {
@@ -2430,45 +2432,15 @@ impl Tree {
     /// while a walk's top is below it: that walk ends first (D5).
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
         match self.tops {
-            0 => self.remove::<false>(id, now, fresh, None),
-            _ => self.end_in_walk(id, now, fresh, None),
-        }
-    }
-
-    /// [`end`](Self::end) of a dead node by its walk, that leaves to the
-    /// walk over each promoted subtree what it can (design D2 of
-    /// `tree-in-parts`): the depth, domain, number and cap of every cell
-    /// below a promoted top wait in a record on that top, applied by
-    /// [`apply_lag`](Self::apply_lag) as that walk passes and read
-    /// meanwhile through [`standing`](Self::standing). `counts` holds, by
-    /// identifier, how many nodes the subtree of each `promote` child has,
-    /// itself included, as this walk counted them; `Invalid` if one is
-    /// missing. Until the record is gone, the promoted top is not ended,
-    /// moved or cleared, nor a dead node below it removed
-    /// ([`Error::Closing`]).
-    pub fn end_lagging(
-        &mut self,
-        id: u32,
-        now: u64,
-        fresh: Fresh,
-        counts: &[(u32, u32)],
-    ) -> Result<Ended, Error> {
-        match self.get(id).ok_or(Error::NotFound)?.is_dead() {
-            true => self.end_in_walk(id, now, fresh, Some(counts)),
-            false => Err(Error::Invalid),
+            0 => self.remove::<false>(id, now, fresh),
+            _ => self.end_in_walk(id, now, fresh),
         }
     }
 
     /// [`end`](Self::end) while a walk is open.
     #[cold]
     #[inline(never)]
-    fn end_in_walk(
-        &mut self,
-        id: u32,
-        now: u64,
-        fresh: Fresh,
-        lag: Option<&[(u32, u32)]>,
-    ) -> Result<Ended, Error> {
+    fn end_in_walk(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
         let i = self.index(id).ok_or(Error::NotFound)?;
         let n = &self.nodes[i];
         let top = n.is_sealed();
@@ -2485,7 +2457,7 @@ impl Tree {
             // Its promotion's walk is not done (D2).
             return Err(Error::Closing);
         }
-        let ended = self.remove::<true>(id, now, fresh, lag)?;
+        let ended = self.remove::<true>(id, now, fresh)?;
         if top {
             self.tops -= 1; // a dead top, which its walk removes
         }
@@ -2500,7 +2472,6 @@ impl Tree {
         id: u32,
         now: u64,
         fresh: Fresh,
-        lag: Option<&[(u32, u32)]>,
     ) -> Result<Ended, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
@@ -2544,44 +2515,21 @@ impl Tree {
             }
             i += 1;
         }
-        // Each promoted subtree, listed, or with `lag` only counted (D2 of
-        // `tree-in-parts`).
-        let (mut subs, mut counts) = (Vec::new(), Vec::new());
+        // Each promoted subtree.
+        let mut subs = Vec::new();
         reserve(&mut subs, ended.promoted.len())?;
-        reserve(&mut counts, ended.promoted.len())?;
         for &p in &ended.promoted {
-            let Some(noted) = lag else {
-                subs.push(self.subtree(p)?);
-                continue;
-            };
-            let at = noted.binary_search_by_key(&p, |c| c.0);
-            let count = noted[at.map_err(|_| Error::Invalid)?].1;
-            #[cfg(test)]
-            assert_eq!(count as usize, self.subtree(p)?.len(), "{p} miscounted");
-            counts.push(count);
+            subs.push(self.subtree(p)?);
         }
         // A walk open below waits for its own end (design D5 of
         // `tree-in-parts`): only it removes or moves its top. Dead nodes
-        // below are this walk's own (D2): an end walk's, which removes
-        // them with its top, and those of cells that died in a subtree it
-        // promotes, which go with it, still dead.
-        // Subtrees not listed are looked at from the tops.
+        // below are of cells that died under a walk above (D1); in a
+        // subtree promoted here they go with it, still dead.
         let mut below = ended.gone[1..].iter().chain(subs.iter().flatten());
-        let open = match lag {
-            Some(_) => self.tops > 1 && self.walks_below(id),
-            None => WALK && below.any(|&c| self.node(c).flags & TOP != 0),
-        };
-        if open {
+        if WALK && below.any(|&c| self.node(c).flags & TOP != 0) {
             return Err(Error::Closing);
         }
         let walked = WALK && self.node(id).is_dead();
-        match lag {
-            Some(_) => {
-                reserve(&mut self.lags, ended.promoted.len())?;
-                subs.resize_with(ended.promoted.len(), Vec::new);
-            }
-            None => counts.extend(subs.iter().map(|s| s.len() as u32)),
-        }
         // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
         let to = self.cpu_holder(parent).unwrap_or(HOST);
@@ -2639,16 +2587,12 @@ impl Tree {
                 _ => {
                     ended.promoted.swap(fit, k);
                     subs.swap(fit, k);
-                    counts.swap(fit, k);
                     caps.swap(fit, k);
                     weights.swap(fit, k);
                     (fit, room) = (fit + 1, room - 1);
                     continue;
                 }
             };
-            if lag.is_some() {
-                subs[k] = self.subtree(ended.promoted[k])?;
-            }
             reserve(&mut ended.unfit, 1)?;
             reserve(&mut ended.gone, subs[k].len())?;
             ended.unfit.push((ended.promoted[k], why));
@@ -2659,18 +2603,10 @@ impl Tree {
             reserve(&mut ended.refused, fit)?;
         }
         subs.truncate(fit);
-        counts.truncate(fit);
         caps.truncate(fit);
         weights.truncate(fit);
         let mut narrowed = Vec::new();
-        for (((sub, &cap), &weight), &p) in
-            subs.iter().zip(&caps).zip(&weights).zip(&ended.promoted)
-        {
-            // With `lag`, the top alone: the record narrows the others.
-            let sub = match lag {
-                Some(_) => core::slice::from_ref(&p),
-                None => &sub[..],
-            };
+        for ((sub, &cap), &weight) in subs.iter().zip(&caps).zip(&weights) {
             for &c in sub {
                 let p = &self.node(c).policy;
                 let weight = if c == sub[0] { weight } else { p.weight };
@@ -2718,7 +2654,7 @@ impl Tree {
         for (k, &p) in ended.promoted.iter().enumerate() {
             let charge = self.node(p).limits.charge();
             self.release(parent, to, charge);
-            self.net_promote(p, to);
+            self.net_promote(p, to, self.taken(p));
             self.keep_deadline(p, to, now);
             if to == HOST {
                 self.lend(p, lender);
@@ -2729,23 +2665,13 @@ impl Tree {
                 _ => self.node(to).depth + 1,
             };
             let shift = self.node(p).depth - depth;
-            let sub = match lag {
-                Some(_) => core::slice::from_ref(&p),
-                None => &subs[k][..],
-            };
+            let sub = &subs[k][..];
             for &c in sub {
                 self.node_mut(c).depth -= shift;
             }
-            let mut joins = None;
             match to {
                 HOST => {
-                    match lag {
-                        Some(_) => {
-                            let next = self.move_counted(p, counts[k], domains[k]);
-                            joins = Some((domains[k], next));
-                        }
-                        None => self.renumber(sub, domains[k], true),
-                    }
+                    self.renumber(sub, domains[k], true);
                     self.family_born(domains[k]);
                 }
                 _ => self.link(p, to),
@@ -2757,20 +2683,6 @@ impl Tree {
                 self.node_mut(p).set(SEALED | CLOSING, true);
                 self.tops += 1;
             }
-            if lag.is_some() && counts[k] > 1 {
-                self.node_mut(p).set(LAG, true);
-                self.lags.push(Lag {
-                    top: p,
-                    shift,
-                    joins,
-                    cap: caps[k],
-                    left: counts[k] - 1,
-                });
-            }
-        }
-        if lag.is_some() {
-            // Once for all: a cell can leave tens of thousands promoted.
-            self.lags.sort_unstable_by_key(|l| l.top);
         }
         if root == id {
             self.give_back(id, left - weights.iter().sum::<u16>());
@@ -2952,6 +2864,7 @@ impl Tree {
                 Error::Denied
             });
         }
+        self.unsealed(id)?;
         if policy == OnParentEnd::Promote && self.in_module(id) {
             return Err(Error::Denied);
         }
@@ -3041,7 +2954,8 @@ impl Tree {
                 return Err("a number twice in a domain");
             }
             let count = self.children(n.id).count();
-            if count != usize::from(n.children) || count > usize::from(CHILDREN_MAX) {
+            let living = self.living_children(n.id);
+            if count != usize::from(n.children) || living > usize::from(CHILDREN_MAX) {
                 return Err("children miscounted");
             }
             let budget = self.budget_of(n);
