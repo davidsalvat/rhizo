@@ -117,15 +117,13 @@ impl Host {
         mut from: Option<(&mut saves::Saved, Option<&Snapshot>)>,
         until_ns: u64,
     ) -> Option<Result<(), Transfer>> {
-        let end = loop {
-            let now = now_ns();
+        let end = rhizo_sched::steps(until_ns, now_ns, |now| {
             match self.turn(stream, &mut from, now) {
-                Ok(true) => break Ok(()),
-                Ok(false) if now >= until_ns => return None,
-                Ok(false) => {}
-                Err(e) => break Err(e),
+                Ok(true) => Some(Ok(())),
+                Ok(false) => None,
+                Err(e) => Some(Err(e)),
             }
-        };
+        })?;
         with_net(|net| net.release(stream.socket));
         Some(end)
     }

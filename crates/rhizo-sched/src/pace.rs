@@ -44,6 +44,26 @@ impl Pace {
 /// design D2).
 pub const ASKS_NS: u64 = 2_000_000;
 
+/// Takes steps, one at least, until `step` returns an end or one is over at
+/// `until_ns`; `step` is given the time it starts at. The clock is read
+/// after each: the one that passed `until_ns` is the last, however long.
+pub fn steps<T>(
+    until_ns: u64,
+    mut clock: impl FnMut() -> u64,
+    mut step: impl FnMut(u64) -> Option<T>,
+) -> Option<T> {
+    let mut now = clock();
+    loop {
+        if let Some(end) = step(now) {
+            return Some(end);
+        }
+        now = clock();
+        if now >= until_ns {
+            return None;
+        }
+    }
+}
+
 /// Requests and transfer parts against the cells' slices (design D2 and
 /// D3 of `requests-leave-the-cpu`, task 2.2 of
 /// `speed-up-snapshot-transfers`): [`ASKS_NS`] of them, then cells are
@@ -129,6 +149,26 @@ mod tests {
         assert!(!turn.is_due());
         turn.ran(1);
         assert_eq!(turn.left_ns(), ASKS_NS);
+    }
+
+    /// No step starts at `until_ns` or later but the first, and none that may
+    /// start is left out.
+    #[test]
+    fn no_step_starts_once_the_time_is_over() {
+        for (until, starts) in [(100, &[0, 40, 80][..]), (80, &[0, 40]), (0, &[0])] {
+            let (time, mut started) = (core::cell::Cell::new(0), std::vec::Vec::new());
+            let end = steps(
+                until,
+                || time.get(),
+                |now| {
+                    started.push(now);
+                    time.set(now + 40);
+                    None::<()>
+                },
+            );
+            assert_eq!((end, &started[..]), (None, starts), "until {until}");
+        }
+        assert_eq!(steps(0, || 7, Some), Some(7));
     }
 
     proptest! {
