@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
       - uses: actions/checkout@v4
@@ -52,14 +52,14 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
           sudo chmod 666 /dev/kvm; sudo modprobe vhost_vsock || true; chmod +x out/*
           { cat /proc/cpuinfo | grep -m1 'model name'; uname -r; grep . /sys/module/kvm/parameters/* /sys/module/kvm_*/parameters/* /sys/devices/system/cpu/cpuidle/* /sys/module/haltpoll/parameters/* 2>/dev/null; nproc; } > host.txt || true
-          run() { RT_TRACE=1 RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt out/xtask --arch x86_64 bench --workload control --vmm microvm,q35 --accel kvm > "$2" 2>&1 || true; }
-          grep -q AMD /proc/cpuinfo || exit 0
-          run 5 traced.txt; grep SLOW traced.txt | sort | uniq -c | sort -rn | head; ls -la trace-* || true
+          run() { RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt out/xtask --arch x86_64 bench --workload control --vmm microvm,q35 --accel kvm > "$2" 2>&1 || true; }
+          grep -qE '7763|9V74' /proc/cpuinfo || exit 0
+          sudo sysctl -w kernel.sched_schedstats=1; run 3 traced.txt; head -c 1500 traced.txt
           gh run download 52202052255 -R "$GITHUB_REPOSITORY" -p 'k-*' -D all
           for v in o p; do d=$(find all -type d -name "k-e63c508-$v-r1"); mkdir -p "kernels/e63c508-$v-r1"; mv "$d/cell" "kernels/e63c508-$v-r1/"; done
           curl -fsSL --retry 5 --retry-all-errors -o ch https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static
           echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  ch" | sha256sum -c; chmod +x ch
-          BACKING=1 MINUTES=8 PLAN="agent@ch=e63c508-o-r1 agent=e63c508-o-r1 small-agent@ch=e63c508-o-r1" python3 probe/run.py
+          MINUTES=2 PLAN="agent@ch=e63c508-o-r1" python3 probe/run.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -67,6 +67,5 @@ jobs:
           path: |
             host.txt
             traced.txt
-            trace-*
             samples.jsonl
           retention-days: 7

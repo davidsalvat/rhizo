@@ -109,19 +109,27 @@ def boot(kind, kernel, vmm="qemu"):
         args = "console=e9 exit=ch-acpi leave-free bench=server cells=10000 secs=3"
         cmd = ["./ch", "--cpus", "boot=1", "--memory", "size=1024M", "--console", "off",
                "--kernel", kernel, "--cmdline", args, "--serial", "off", "--debug-console", "tty"]
+    pin = os.environ.get("PINNED") == "1"
+    os.sched_setaffinity(0, {0, 1, 2} if pin else {0, 1, 2, 3})
     p = subprocess.Popen(cmd,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     timer = threading.Timer(120, p.kill)
     timer.start()
-    lines, backing = [], {}
+    lines, backing, before = [], {}, None
+    vcpu = None
     for raw in p.stdout:
         lines.append(raw.decode("utf-8", "replace").strip())
-        if os.environ.get("BACKING") and "switch_untagged_ns=" in lines[-1]:
-            t = subprocess.run(["sudo", "sh", "-c", f"cat /proc/{p.pid}/smaps_rollup; cd /sys/kernel/debug/kvm/{p.pid}-* && grep . pages_*"], capture_output=True, text=True).stdout
-            for l in t.splitlines():
-                w = l.replace(":", " ").split()
-                if len(w) > 1 and w[1].isdigit():
-                    backing["back." + w[0]] = int(w[1])
+        if vcpu is None:
+            for t in os.listdir(f"/proc/{p.pid}/task"):
+                if open(f"/proc/{p.pid}/task/{t}/comm").read().strip() == "vcpu0":
+                    vcpu = int(t); os.sched_setaffinity(vcpu, {3} if pin else {0, 1, 2, 3})
+        if vcpu:
+            ran, waited, _ = map(int, open(f"/proc/{p.pid}/task/{vcpu}/schedstat").read().split())
+            st = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+            w = "u" if "switch_untagged_ns=" in lines[-1] else "f" if "switch_fp_ns=" in lines[-1] else None
+            if w and before:
+                backing |= {f"{w}.ran_us": (ran - before[0]) // 1000, f"{w}.waited_us": (waited - before[1]) // 1000, f"{w}.steal": st[7] - before[2]}
+            before = (ran, waited, st[7])
         if lines[-1].startswith(last):
             break
     p.kill(); p.wait(); timer.cancel()
@@ -148,6 +156,7 @@ while time.time() < end:
     for name, commit in todo:
         if time.time() > end + 60:
             break
+        os.environ["PINNED"] = str(r % 2)
         small, kind = name.startswith("small-"), name.removeprefix("small-")
         if small:
             thp("never")
@@ -156,6 +165,6 @@ while time.time() < end:
         v = boot(kind, names["numpy" if kind == "numpy" else "cell", commit], vmm or "qemu")
         if small:
             thp(HOST_THP)
-        out.write(json.dumps({"round": r, "kind": name, "commit": commit, "s": round(time.time() - t, 1), "v": v}) + "\n")
+        out.write(json.dumps({"round": r, "kind": name, "commit": commit, "pin": r % 2, "s": round(time.time() - t, 1), "v": v}) + "\n")
     r += 1
     print("round", r, flush=True)
