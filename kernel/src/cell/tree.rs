@@ -210,6 +210,9 @@ impl Host {
         }
         self.settling = true;
         while let Some(end) = self.ends.pop() {
+            if self.walks.ends && self.ends_later(&end) {
+                continue;
+            }
             let (id, mut used, mut aside) = (end.id, end.cpu_ns, end.aside);
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
