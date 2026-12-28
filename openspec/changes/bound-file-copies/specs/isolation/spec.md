@@ -85,15 +85,30 @@ for more than its limit leaves. File data is not covered.
 - **WHEN** a source with a memory limit changed a directory, its copy without a limit is the only holder of the old one, and no memory is left for cells
 - **THEN** the copy's change of that directory fails with `ENOMEM` and takes nothing of the kernel's reserve
 
-### Requirement: Old ones a cell counts for are bounded
-A cell with a memory limit SHALL count for at most 16,384 old ones at a time.
-A change that would add one more SHALL fail with `ENOMEM`, with nothing
-changed or counted, until another cell lets go of one. This SHALL NOT keep
-any other cell from its own changes.
+### Requirement: The list of old ones is paid by its limit
+A cell with a memory limit SHALL count, for each old one it counts for, its
+place in the list of them, so that its limit bounds the list. What its limit
+has no room for SHALL NOT be listed; it is asked of the kernel, and without
+that memory the change SHALL fail with nothing changed, listed or counted.
+This SHALL NOT keep any other cell from its own changes.
 
-#### Scenario: Too many old ones
-- **WHEN** a cell counts for 16,384 old ones and changes one more thing a copy holds
-- **THEN** the change fails with `ENOMEM`, a copy of the cell can still make its own changes, and once one old one is let go of the cell's change succeeds
+#### Scenario: More old ones than one look
+- **WHEN** a cell with room in its limit counts for 16,384 old ones and changes one more thing a copy holds
+- **THEN** the change succeeds and counts
+
+#### Scenario: A limit full of old ones
+- **WHEN** old ones fill a cell's limit, no memory is left for cells and it changes one more thing a copy holds
+- **THEN** the change fails with `ENOMEM` and nothing is changed, listed or counted, a copy of the cell with room can still make its own changes, and once old ones as large are let go of the cell's change succeeds
+
+### Requirement: A look at old ones is bounded
+One call SHALL look through at most 16,384 old ones, starting where the last
+look stopped. What other cells let go of before a look SHALL count no more
+after as many looks, that one included, as the list has parts of 16,384. Until
+then a call that wants memory may be refused.
+
+#### Scenario: Only the last are let go of
+- **WHEN** a cell counts for three times 16,384 old ones and the other cells let go of those a look would reach last
+- **THEN** three looks later none of them counts, and all the others do
 
 ### Requirement: Block lists count
 What a cell's memory counts for a file SHALL cover the list of its blocks,

@@ -526,38 +526,91 @@ fn shared_file_data_counts_when_copied_and_not_when_dropped() {
     }
 }
 
-/// A cell with a memory limit that copied as many things others hold as it
-/// may count for is refused the next, however much its limit leaves, with
-/// nothing changed or counted. Another cell is not, and neither is this one
-/// once a copy is gone.
+/// A cell with room in its limit counts for more things that others hold than
+/// one look takes, and what the others let go of counts no more.
 #[test]
-fn a_full_list_of_what_is_lent_refuses_its_cell_alone() {
+fn a_cell_lends_more_than_one_look_takes() {
+    const LOOK: usize = 16384;
     let mut w = world(Arch::Aarch64);
     w.frames.metered = Some((0, 1 << 30));
     w.frames.kernel = 0;
     let mut copies = alloc::vec::Vec::new();
-    let refused = loop {
+    // The first counts its tables whole, and lends nothing.
+    for i in 0..LOOK + 3 {
         copies.push(w.fs.clone());
         let before = (w.frames.kernel, w.fs.lent());
-        match w.call(25, &[FILE, 2, 0]).0 {
-            0 => {}
-            e => break (e, before),
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "{i}");
+        let (kernel, lent) = (w.frames.kernel, w.fs.lent());
+        assert!(i == 0 || lent > before.1 && kernel - before.0 == lent - before.1);
+    }
+    let start = w.frames.kernel - w.fs.lent();
+    drop(copies);
+    w.frames.metered = Some((1 << 30, 1 << 30)); // short: it looks
+    w.services.room = Some(0);
+    for _ in 0..2 {
+        assert_eq!(w.call(222, &[0, 4096, 3, 0x22, u64::MAX, 0]).0, -ENOMEM);
+    }
+    assert_eq!((w.frames.kernel, w.fs.lent()), (start, 0), "all back");
+}
+
+/// A cell whose limit is full of what it counts for others is refused the
+/// next copy while the kernel has no memory, with nothing changed, listed or
+/// counted. Another cell is not, and neither is this one once copies are gone.
+/// What the kernel has memory for is copied all the same, and counts only as
+/// far as the limit has room.
+#[test]
+fn a_limit_full_of_what_is_lent_refuses_its_cell_alone() {
+    const LIMIT: u64 = 64;
+    let mut w = world(Arch::Aarch64);
+    w.frames.kernel = 0;
+    let change = |w: &mut World, limit: u64| {
+        w.frames.metered = Some((w.frames.kernel.div_ceil(FRAME_SIZE), limit));
+        w.frames.kernel_limit = limit * FRAME_SIZE;
+        w.call(25, &[FILE, 2, 0]).0
+    };
+    w.services.room = Some(0);
+    let mut copies = alloc::vec::Vec::new();
+    let before = loop {
+        copies.push(w.fs.clone());
+        let before = (w.frames.kernel, w.fs.lent());
+        match change(&mut w, LIMIT) {
+            0 => assert!(copies.len() < 10_000, "no end"),
+            e => {
+                assert_eq!(e, -ENOMEM);
+                break before;
+            }
         }
         // The first counts its tables whole, and lends nothing.
-        assert!(copies.len() <= 4 * rhizo_fs::INODES_MAX + 1, "no end");
         if copies.len() > 1 {
             let (kernel, lent) = (w.frames.kernel, w.fs.lent());
             assert_eq!(kernel - before.0, lent - before.1, "counted");
         }
     };
-    let (e, before) = refused;
-    assert_eq!(e, -12, "ENOMEM");
+    assert!(
+        before.1 > LIMIT * FRAME_SIZE / 2,
+        "full of them: {before:?}"
+    );
     assert_eq!((w.frames.kernel, w.fs.lent()), before, "nothing counted");
-    let lender = core::mem::replace(&mut w.fs, copies.pop().unwrap());
-    assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "its copy");
-    w.fs = lender;
-    drop(copies.pop());
-    assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "one is gone");
+    let last = copies.pop().expect("one was refused");
+    assert!(w.fs.shares_with(&last), "nothing changed");
+    let lender = core::mem::replace(&mut w.fs, last);
+    assert_eq!(change(&mut w, 2 * LIMIT), 0, "its copy");
+    w.frames.kernel = before.0;
+    let copy = core::mem::replace(&mut w.fs, lender);
+    copies.drain(1..32); // a few frames of them
+    copies.push(w.fs.clone());
+    // The limit here is told what this call credits only at the next.
+    assert_eq!(change(&mut w, LIMIT), -ENOMEM);
+    assert!(w.frames.kernel < before.0, "credited");
+    assert_eq!(change(&mut w, LIMIT), 0, "some are gone");
+
+    w.services.room = None;
+    for _ in 0..100 {
+        copies.push(w.fs.clone());
+        assert_eq!(change(&mut w, LIMIT), 0, "the kernel has memory");
+    }
+    assert!(w.fs.lent() <= LIMIT * FRAME_SIZE);
+    drop((copies, copy));
 }
 
 /// The other side: a cell without a limit whose files others hold in part

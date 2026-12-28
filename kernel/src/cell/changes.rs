@@ -22,9 +22,6 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Op
     {
         live.frames.credit(live.fs.lent_back());
     }
-    if limited(live) && !live.fs.may_lend(&c) {
-        return None;
-    }
     let bytes = c.bytes;
     let (counted, own, holds) = match limited(live) {
         true => {
