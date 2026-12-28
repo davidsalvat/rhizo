@@ -92,6 +92,8 @@ jobs:
         run: python3 .github/scripts/check-links.py
       - name: Path classifier
         run: .github/scripts/classify-test.sh
+      - name: Range of a red timing
+        run: python3 .github/scripts/red-range-test.py
       - name: Image checks (light and dark)
         if: needs.changes.outputs.images == 'true'
         run: |

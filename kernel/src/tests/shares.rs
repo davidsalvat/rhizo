@@ -487,7 +487,9 @@ fn short_slices_are_charged_whole() {
     host.run(|h| h.output(storm) == Some(b"storming\n"));
     let counts = |host: &mut Host| {
         let charged = host.charged_ns(root).expect("shared by weight");
-        (cpu_of(host, &[storm]), charged)
+        // The root's too, all in one domain: its last slice before it sleeps
+        // may come after "storming".
+        (cpu_of(host, &[storm, root]), charged)
     };
     let before = counts(&mut host);
     host.run_until(now_ns() + 500_000_000, |_| false);
@@ -1633,6 +1635,7 @@ fn a_cell_with_nothing_left_is_refused() {
         "only the reserve is left"
     );
     let (ids, counted) = (crate::cell::next_id(), asked(&host));
+    while crate::audit::take().is_some() {}
     assert!(host.wake(asker));
     let refused = "\nfull\nreparent 12\npromote 12\nasked\n";
     host.run(|h| said(h, asker, "\nasked\n") && h.asleep(asker));
@@ -1642,6 +1645,14 @@ fn a_cell_with_nothing_left_is_refused() {
     let took = u64::from(crate::cell::next_id() - ids);
     assert_eq!(asked(&host) - counted, took, "what the refused ones took");
     assert_eq!(after, before, "a refused move changes nothing");
+    let told: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.kind == crate::audit::Kind::Tree && r.cell == asker)
+        .map(|r| r.detail)
+        .collect();
+    assert_eq!(
+        told,
+        [&b"reparent refused: ENOMEM"[..], b"promote refused: ENOMEM"]
+    );
     assert!(host.wake(asker));
     let done = "\nasked\nreparent 0\npromote 0\nasked\n";
     host.run(|h| said(h, asker, "\nasked\nreparent") && h.asleep(asker));
@@ -1780,6 +1791,9 @@ fn loud_cells_leave_room_for_a_move() {
         memory::spared(FRAME_SIZE);
         half.push(Vec::<u8>::with_capacity(FRAME_SIZE as usize));
     }
+    let closed = rhizo_cap::Egress::None;
+    host.set_policy(moved, closed.clone(), closed, Actor::Cell(owner))
+        .expect("a parent cuts its child's network");
     for to in [to, HOST] {
         host.reparent(moved, to, Actor::Cell(owner))
             .expect("with memory of its limit left");

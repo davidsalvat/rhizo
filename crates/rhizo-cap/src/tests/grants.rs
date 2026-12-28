@@ -1552,8 +1552,8 @@ proptest! {
                 let before = w.tree.clone();
                 let mut t = w.tree.clone();
                 let planned = match narrow {
-                    false => t.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999),
-                    true => t.plan_egress(id, Egress::None, ceiling.clone(), Actor::Host),
+                    false => t.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999, &mut |_| true),
+                    true => t.plan_egress(id, Egress::None, ceiling.clone(), Actor::Host, &mut |_| true),
                 };
                 prop_assert_eq!(&t, &before, "planning changes nothing");
                 let mut made = before.clone();
@@ -1682,7 +1682,7 @@ fn a_move_brings_its_ends() {
     g.grant(&t, &ch, Actor::Cell(1), Object::Endpoint(e1), ask(all, 2))
         .unwrap();
     let change = t
-        .plan_reparent(5, 4, Actor::Host, &none, 0, &mut || 999)
+        .plan_reparent(5, 4, Actor::Host, &none, 0, &mut || 999, &mut |_| true)
         .unwrap();
     let after = After::new(&t, &change);
     assert_eq!(
@@ -1861,7 +1861,7 @@ proptest! {
                 }
                 Shift::Reparent(c, to) => {
                     let (id, to) = (cell(*c), cells.get(to % (cells.len() + 1)).copied().unwrap_or(HOST));
-                    if let Ok(change) = w.tree.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999) {
+                    if let Ok(change) = w.tree.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999, &mut |_| true) {
                         let checked = w.grants.admits_change(&w.tree, &change);
                         let after = After::new(&w.tree, &change);
                         prop_assert_eq!(checked, oracle::admits(&w.grants, after, change.cells()), "move of {} to {}", id, to);
@@ -1875,7 +1875,7 @@ proptest! {
                 Shift::Narrow(c, wide) => {
                     let id = cell(*c);
                     let ceiling = if *wide { w.tree.get(id).unwrap().ceiling().clone() } else { Egress::None };
-                    if let Ok(change) = w.tree.plan_egress(id, Egress::None, ceiling, Actor::Host) {
+                    if let Ok(change) = w.tree.plan_egress(id, Egress::None, ceiling, Actor::Host, &mut |_| true) {
                         let checked = w.grants.admits_change(&w.tree, &change);
                         let after = After::new(&w.tree, &change);
                         prop_assert_eq!(checked, oracle::admits(&w.grants, after, change.cells()), "narrowing of {}", id);
@@ -2196,7 +2196,7 @@ fn an_offender_no_longer_above_as_the_oracle() {
 
     // Moved beside its manager's parent: the manager is no longer above.
     let change = t
-        .plan_reparent(3, 1, Actor::Host, &none, 0, &mut || 999)
+        .plan_reparent(3, 1, Actor::Host, &none, 0, &mut || 999, &mut |_| true)
         .unwrap();
     let after = After::new(&t, &change);
     assert_eq!(
