@@ -637,7 +637,10 @@ runs on main is at least 1.5 times the default baseline and 1.4 times the
 median of the `intel-xeon-6975p-c` runs (`cell.run_us`, the agent turns,
 `laptop.resume_turn_us`). Each value is that median over the class's
 runs, as the default stores a median; the threshold is the default's.
-Everything else on that class gates against the default.
+`cell.suspend_us` is there too, lower than the default: the class runs it
+faster since the suspends come before the exports (design D5 of
+`report-what-stays-free`). Everything else on that class gates against
+the default.
 
 ## Where the gates run (change `faster-ci`)
 

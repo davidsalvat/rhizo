@@ -81,6 +81,11 @@ asked for. The benchmark times its suspends before its exports, so that
 they say what a suspend costs, and prints the one after the first export
 beside them, without a gate.
 
+An eager resume used to follow an export too, and reads 35 to 47 % less
+now on four classes: what is measured changed, no resume got faster.
+On `intel-xeon-6975p-c` the 90th percentile of the suspends stays about
+20 % above 21 December: this order does not explain that.
+
 ## Alternatives
 
 - **Report on the running path only past a fraction of free memory.** That needs a threshold to size per VM, and it still reports the gap between two rounds.
