@@ -327,6 +327,32 @@ impl Meter {
         mem: &impl PhysicalMemory,
         frames: &mut impl Frames,
     ) {
+        let (pages, large) = Self::own(pt, mem, frames);
+        self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
+        let heap = self.heap.get().div_ceil(FRAME_SIZE);
+        self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);
+    }
+
+    /// Before the first limit of a cell of no family, whose memory is `pt`
+    /// (design D2 of `count-inherited-memory`): what it shares becomes the
+    /// host's, and it counts what it alone holds, as if it had never forked.
+    pub fn count_own<F: EntryFormat>(
+        &self,
+        pt: &PageTable<F>,
+        mem: &impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) {
+        let (pages, large) = Self::own(pt, mem, frames);
+        self.set_pages(pages + large * (LARGE_COUNT - 1));
+    }
+
+    /// Makes the pages and page tables of `pt` that another cell shares the
+    /// host's. Returns how many of the rest there are, of 4 KiB and of 2 MiB.
+    fn own<F: EntryFormat>(
+        pt: &PageTable<F>,
+        mem: &impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> (u64, u64) {
         let (mut pages, mut large) = (0, 0);
         pt.for_each_held(mem, frames, &mut |frames, phys, size, shared| {
             if frames.is_kept(phys) {
@@ -338,9 +364,7 @@ impl Meter {
                 _ => large += 1,
             }
         });
-        self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
-        let heap = self.heap.get().div_ceil(FRAME_SIZE);
-        self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);
+        (pages, large)
     }
 
     /// Ends the meter of a cell whose memory went back through it: its whole
@@ -1061,8 +1085,11 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn adopt(&mut self, phys: u64, size: PageSize) -> bool {
         let count = match size {
-            _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
+            _ if !self.meter.is_family() && self.meter.limit() >= Quota::NONE.frames() => {
+                size.bytes() / FRAME_SIZE
+            }
             _ if self.frames.is_kept(phys) => return true,
+            _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
             _ => count(size),
         };
         let used = self.meter.used() + count;

@@ -159,7 +159,6 @@ pub(super) fn unpark(live: &mut Live) -> Unparked {
 /// [`unpark`] for a look at `live`'s memory under the scheduler's lock,
 /// where kept notices cannot be posted: `false`, leaving it parked, if
 /// any wait for it, or if its tables do not fit.
-#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub(super) fn unpark_to_look(live: &mut Live) -> bool {
     !(live.parked.is_some() && signals::has_kept(live.cell.id)) && unpark(live) == Unparked::Back
 }

@@ -487,7 +487,7 @@ impl Host {
             Some((0, 0, n.is_root()))
         } else if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
             s.resized = true;
-            Some((s.frames, s.queues, false))
+            Some((s.own, s.queues, false))
         } else {
             None
         };
@@ -498,6 +498,10 @@ impl Host {
                 None if limit < Quota::NONE.frames() && !root_template => {
                     let meter = Meter::new(used, u64::MAX);
                     meter.bring_queues(0, queues);
+                    if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+                        s.frames = used;
+                        meter.expect(s.tables, 0);
+                    }
                     let more = meter.move_limit(limit) + meter.move_budget(budget, held);
                     self.held_aside.push((id, meter));
                     more
@@ -518,7 +522,7 @@ impl Host {
                 _ => moved,
             };
         }
-        let bundling = self.bundling;
+        let (bundling, n_root) = (self.bundling, n.is_root());
         self.with_live(id, |live| {
             if !bundling
                 && live.cell.domain != domain
@@ -535,6 +539,9 @@ impl Host {
             {
                 // Its first limit counts the pages not restored yet.
                 lazy.count_in(&live.frames);
+            }
+            if limited(q.frames()) && !n_root {
+                count_first(live); // a root's admission did
             }
             let mut more =
                 live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);

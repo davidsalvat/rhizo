@@ -28,7 +28,7 @@ holder goes. A resumed cell SHALL let go of its KV pages at the resume.
 The pages of a restored cell that are still in its snapshot SHALL count
 from the resume on, and from the moment a cell without a memory limit gets
 one. Those others share SHALL count then if its family of forks counts them,
-else once nobody shares them. Bringing one back SHALL NOT be refused for the
+else once the cell writes them. Bringing one back SHALL NOT be refused for the
 limit; unmapping one SHALL take it off the count. A page touched when the
 machine has no frame for it SHALL end the cell.
 

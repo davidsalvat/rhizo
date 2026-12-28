@@ -265,7 +265,8 @@ impl Host {
     pub(super) fn recount(&mut self, at: usize, heap: u64) {
         let s = &mut self.suspended[at];
         let id = s.id;
-        s.frames = s.frames - s.heap.div_ceil(FRAME_SIZE) + heap.div_ceil(FRAME_SIZE);
+        let (was, is) = (s.heap.div_ceil(FRAME_SIZE), heap.div_ceil(FRAME_SIZE));
+        (s.frames, s.own) = (s.frames - was + is, s.own - was + is);
         s.heap = heap;
         if let Some((_, aside)) = self.held_aside.iter().find(|h| h.0 == id) {
             aside.set_used(s.frames);

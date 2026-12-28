@@ -57,6 +57,10 @@ pub(super) struct Suspended {
     pub(super) cpu_ns: u64,
     /// The frames counted for it.
     pub(super) frames: u64,
+    /// Those of them a first limit counts: not the ones it shares.
+    pub(super) own: u64,
+    /// The page tables it is resumed with.
+    pub(super) tables: u64,
     /// The bytes of kernel memory counted for it, their frames in `frames`.
     pub(super) heap: u64,
     /// How many of them are for queues (`Meter::queue`).

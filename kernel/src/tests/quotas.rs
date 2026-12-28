@@ -58,6 +58,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_reserved_root_resumes_beside_a_hog),
     ktest_case!(a_page_shared_as_it_comes_back_counts),
     ktest_case!(a_full_copy_of_a_template_resumes_beside_a_hog),
+    ktest_case!(a_first_limit_while_suspended),
+    ktest_case!(a_first_limit_while_running),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1829,3 +1831,77 @@ fn a_full_copy_of_a_template_resumes_beside_a_hog() {
         takes(&mut host, promised, 32);
     }
 }
+
+/// Gives cell `id`, running or suspended, a limit of `frames`.
+fn first_limit(host: &mut Host, id: u32, frames: u64) {
+    let old = host.tree().get(id).expect("a cell").limits();
+    let limits = rhizo_cap::Limits {
+        memory: frames * FRAME_SIZE,
+        ..old
+    };
+    host.set_tree_limits(id, limits, rhizo_cap::Actor::Host)
+        .expect("it fits");
+}
+
+/// Spec `isolation`, "First limit while suspended": a cell without a limit
+/// that gets one as it is suspended, at what it uses, alone or sharing its
+/// pages with a copy, is resumed beside a full machine with its memory.
+fn a_first_limit_while_suspended() {
+    for (mode, forked) in [
+        (Resume::Lazy, false),
+        (Resume::Eager, false),
+        (Resume::Lazy, true),
+        (Resume::Eager, true),
+    ] {
+        let mut host = Host::new();
+        let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+        let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+        until_said(&mut host, id, b"filled\n");
+        // Suspended, it holds its pages and needs no memory to run.
+        let copy = forked.then(|| host.fork(id, 1).expect("a copy")[0]);
+        let _copy = copy.map(|c| host.suspend(c).expect("suspended"));
+        assert!(host.write_file(id, b"/go", b""));
+        until_said(&mut host, id, b"exhausted\n");
+        assert!(host.write_file(id, b"/back", b""));
+        let snapshot = host.suspend(id).expect("suspended");
+        let uses = host.charged_frames(id).expect("suspended");
+        let before = memory::RESERVE.promised();
+        first_limit(&mut host, id, uses);
+        assert!(memory::RESERVE.promised() > before, "its page tables");
+        aside_is_free();
+        let hog = spawn(&mut host, "hog", &[b"hold"]);
+        until_said(&mut host, hog, b"exhausted\n");
+        let back = host
+            .resume(snapshot, mode, true, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        aside_is_free();
+        until_said(&mut host, back, b"gone\n");
+        aside_is_free();
+        takes(&mut host, promised, 32);
+    }
+}
+
+/// Spec `isolation`, "First limit beside a copy": a cell without a limit
+/// that shares its pages with a copy, and gets a limit, adds nothing to what
+/// is set aside as it gives back pages the copy still holds.
+fn a_first_limit_while_running() {
+    let mut host = Host::new();
+    let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+    let id = spawn(&mut host, "hog", &[b"shared", b"24", b"4"]);
+    until_said(&mut host, id, b"filled\n");
+    // Suspended, it holds its pages and needs no memory to run.
+    let copy = host.fork(id, 1).expect("a copy")[0];
+    let _copy = host.suspend(copy).expect("suspended");
+    first_limit(&mut host, id, 32 * (1 << 20) / FRAME_SIZE);
+    aside_is_free();
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    for (file, said) in [(&b"/go"[..], &b"exhausted\n"[..]), (b"/back", b"gone\n")] {
+        assert!(host.write_file(id, file, b""));
+        until_said(&mut host, id, said);
+        aside_is_free();
+    }
+    takes(&mut host, promised, 32);
+}
+
+

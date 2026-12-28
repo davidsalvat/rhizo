@@ -67,18 +67,35 @@ holder follows the rule:
 | Template, published modules | their pages are the host's, or the template is a member (D3) |
 | Snapshot of a template that is a member | takes copies of the pages; it already asks for room for them |
 | Page cache | its pages count for nobody |
-| Cell without a limit | no member; pages it shares are the host's before another holder counts them (below) |
+| Cell without a limit | no member; pages it shares are the host's before it or another holder counts them (below) |
 | Member whose limit is removed | stays a member (below) |
 | KV index | drops its reference with the last cell's, under its lock, so it never holds a page alone. A block it finds counts for one cell more: `+1` to `RESERVE`, `-1` when a cell that is not the last gives it back. A resumed cell gives its KV back once its sessions have read it |
 | File blocks | a pot of their own (D7) |
 
 **A cell's first limit.** Cells without a limit share pages nobody counts.
 When one gets a limit, a walk marks each page and table it shares as the
-host's (D3), and counts the rest. What a shared table leads to is shared too,
-whatever its own count of references says. Only the table each 2 MiB page
-may need goes into the pot. The host decides this, and as today what the cell had from
-a fork does not count for it. A copy of a template whose pages are the
-host's has nothing to walk, so a module's start does not pay for this.
+host's (D3), and counts the rest, as for a cell that never forked. What a
+shared table leads to is shared too, whatever its own count of references
+says. The cell starts no family and nothing goes into a pot: its first copy
+after that does so, as any other. The host decides this, and as today what
+the cell had from a fork does not count for it. The walk comes before a
+root is admitted, so what is asked for is what the limit leaves beside what
+the cell alone holds. A cell that never shared pages is not walked, nor is a
+copy of a template whose pages are the host's, so a module's start does not
+pay for this.
+
+A suspended cell is not walked then, as the host may not have its snapshot at
+hand. Its suspend records what a first limit would count, which is the
+snapshot's own frames, and the page tables its resume takes. The limit
+sets both aside; the resume marks what the snapshot still shares.
+
+*Cost.* 98 instructions for each 4 KiB page (x86_64, `-icount`): 202,734 for
+8 MiB, so about 3.2 million for 128 MiB. The same 8 MiB with 2 MiB pages takes
+28,686, and each more 2 MiB page about 150, so about 40,000 for 128 MiB. The
+walk runs whole, in one request of the host. At one instruction a cycle and
+3 GHz that is about 1 ms for 128 MiB in 4 KiB pages, and 5 ms for 600 MiB: an
+estimate, not measured on a real machine. It happens once in the life of a
+cell, and only to one that was forked without a limit before.
 
 **A limit changed, removed, set again.** A family is left only by ending or
 by private copies (D6), never by a change of limit. A member whose limit is

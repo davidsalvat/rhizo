@@ -60,6 +60,20 @@ cell counts SHALL be refused with `ENOMEM`, and SHALL make nothing.
 - **WHEN** a cell limited to 64 MiB holding 24 MiB asks for a copy of itself limited to 4 MiB
 - **THEN** it is refused with `ENOMEM`, no cell is made and its budget is unchanged
 
+### Requirement: A first limit counts what the cell alone holds
+A cell that gets its first memory limit from the host SHALL count the pages
+it alone holds, and those it shares with other cells only as it writes them.
+A suspended one SHALL have what its limit leaves set aside, and the page
+tables it is resumed with.
+
+#### Scenario: First limit beside a copy
+- **WHEN** a cell without a limit is forked, gets a limit of 32 MiB, and unmaps 24 MiB its copy still holds, next to a cell without a limit that took memory until refused
+- **THEN** a reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: First limit while suspended
+- **WHEN** a suspended cell without a limit, alone or sharing its pages with a copy, gets a limit of what it uses, and is resumed next to a cell without a limit that took memory until refused
+- **THEN** it runs on with its memory, and a reserved root of 32 MiB still takes all of its 32 MiB
+
 ### Requirement: Writes to shared pages are set aside for
 A write by a cell with a memory limit to a page it shares since a fork
 SHALL succeed whatever memory other cells took, and SHALL NOT take memory

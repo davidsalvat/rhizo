@@ -146,12 +146,22 @@ impl Host {
             snapshot.count_by(held);
             mapped = Some(rest);
         }
-        let (used, limit) = (live.frames.used(), live.frames.limit());
+        let (mut used, limit) = (live.frames.used(), live.frames.limit());
         let queues = live.frames.queues();
+        // Its tables go as it ends, and are counted as they come back.
+        let tables = tables_of(&snapshot);
+        if mapped.is_none() {
+            used = used.saturating_sub(tables);
+            live.frames.set_used(used);
+        }
+        let shares = live.shares && mapped.is_none();
+        let held = live.frames.heap().div_ceil(FRAME_SIZE);
         self.suspended.push(Suspended {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
+            own: used,
+            tables,
             // Its tables are counted as they come back, and what it copied
             // while others held the old ones is all its own then.
             heap: (live.frames.heap())
@@ -164,13 +174,17 @@ impl Host {
         if limit < Quota::NONE.frames() {
             let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
             // Its tables' frames too, also past the limit.
-            meter.expect(tables_of(&snapshot), 0);
+            meter.expect(tables, 0);
             self.held_aside.push((id, meter));
         }
         if let Some(mapped) = mapped {
             live.frames = mapped;
         }
         self.end(live, Ending::Suspended);
+        // Only now are the frames the snapshot alone holds nobody else's.
+        if shares && let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+            s.own = held + own_pages(&snapshot);
+        }
         Some(snapshot)
     }
 }
