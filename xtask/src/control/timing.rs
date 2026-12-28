@@ -77,7 +77,21 @@ pub fn measure(
         }
         report::text(&format!("control plane on {}", vmm.id()));
         match measure_on(vmm, &kernel, accel) {
-            Ok(m) => metrics.extend(m),
+            Ok((m, turns)) => {
+                metrics.extend(m);
+                // A boot sits on one of two levels (design D1 of
+                // `gate-lowest-boot`), so one boot says little.
+                let boots: Option<Result<Vec<_>>> = turns.map(|first| {
+                    std::iter::once(Ok(first))
+                        .chain((1..CHAT_BOOTS).map(|_| chat_boot(vmm, &kernel, accel)))
+                        .collect()
+                });
+                match boots {
+                    Some(Ok(boots)) => metrics.push(chat_turn_metric(vmm, boots)),
+                    Some(Err(e)) => skipped.push((format!("chat.turn_us/{}", vmm.id()), e)),
+                    None => {}
+                }
+            }
             Err(e) => skipped.push((format!("control/{}", vmm.id()), e)),
         }
         // Its VM needs the network card the one before had.
@@ -92,6 +106,7 @@ pub fn measure(
                     median,
                     p90,
                     runs: waits.len(),
+                    boots: Vec::new(),
                 });
             }
             Err(e) => skipped.push((format!("control scope/{}", vmm.id()), e)),
@@ -100,7 +115,38 @@ pub fn measure(
     Ok(())
 }
 
-pub(super) fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
+/// Boots `chat.turn_us` is taken from.
+const CHAT_BOOTS: usize = 3;
+
+/// The turns of a CPython agent in a VM of its own.
+fn chat_boot(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<f64>> {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
+    let [turns, ..] = chat_turns(&mut vm, vmm, false)?;
+    vm.shutdown();
+    Ok(turns)
+}
+
+/// `chat.turn_us` from the turns of each boot.
+fn chat_turn_metric(vmm: Vmm, mut boots: Vec<Vec<f64>>) -> Metric {
+    let medians = boots.iter_mut().map(|turns| summarize(turns).0).collect();
+    let mut turns = boots.concat();
+    let (median, p90) = summarize(&mut turns);
+    Metric {
+        name: "chat.turn_us".into(),
+        guest: "rhizo".into(),
+        vmm: Some(vmm.id().into()),
+        unit: "us".into(),
+        median,
+        p90,
+        runs: turns.len(),
+        boots: medians,
+    }
+}
+
+/// The figures of one boot, and the chat agent's turns when CPython is
+/// built.
+fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<(Vec<Metric>, Option<Vec<f64>>)> {
     let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
     let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
     report::text(&format!("  frames over the {}", vm.channel));
@@ -162,9 +208,10 @@ pub(super) fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Me
         samples.extend(ports::speeds(&mut vm)?);
     }
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
+    let mut turns = None;
     if cpython {
         let [turn, channel, agent] = chat_turns(&mut vm, vmm, false)?;
-        samples.push(("chat.turn_us", turn));
+        turns = Some(turn);
         samples.push(("breakdown.chat.channel_us", channel));
         samples.push(("breakdown.chat.agent_us", agent));
         python_module(&mut vm)?;
@@ -182,6 +229,7 @@ pub(super) fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Me
             median,
             p90,
             runs,
+            boots: Vec::new(),
         }
     };
     let mut metrics: Vec<Metric> = samples
@@ -205,7 +253,7 @@ pub(super) fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Me
     } else {
         vm.shutdown();
     }
-    Ok(metrics)
+    Ok((metrics, turns))
 }
 
 /// Seconds a cell computes beside a busy published port.

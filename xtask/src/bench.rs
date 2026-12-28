@@ -235,9 +235,29 @@ pub struct Metric {
     pub median: f64,
     pub p90: f64,
     pub runs: usize,
+    /// What each boot read, in the order of the boots, for the metrics of
+    /// [`LOWEST_OF_BOOTS`]; empty for the others.
+    pub boots: Vec<f64>,
 }
 
+/// Timings with two levels whose cause is known and is not the kernel's: a
+/// boot is on one or the other, so the median of the boots falls on either
+/// or between them. Their baselines hold the lowest boot's value and the
+/// gate compares it with the run's. A metric that is only noisy does not
+/// belong here (bench/README.md, "Figures with two levels").
+const LOWEST_OF_BOOTS: [&str; 2] = ["cell.switch_untagged_ns", "chat.turn_us"];
+
 impl Metric {
+    /// The value the gate compares: the median, or the lowest boot's for a
+    /// metric of [`LOWEST_OF_BOOTS`].
+    pub fn gated(&self) -> f64 {
+        self.boots
+            .iter()
+            .copied()
+            .reduce(f64::min)
+            .unwrap_or(self.median)
+    }
+
     /// Key used in the baseline: `name`, or `name/guest/vmm`.
     pub fn key(&self) -> String {
         match &self.vmm {
@@ -250,6 +270,7 @@ impl Metric {
         json!({
             "name": self.name, "guest": self.guest, "vmm": self.vmm, "unit": self.unit,
             "median": self.median, "p90": self.p90, "runs": self.runs,
+            "boots": self.boots,
         })
     }
 
@@ -267,6 +288,12 @@ impl Metric {
             median: f("median")?,
             p90: f("p90")?,
             runs: v["runs"].as_u64().unwrap_or(1) as usize,
+            boots: v["boots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_f64)
+                .collect(),
         })
     }
 }
@@ -1409,6 +1436,11 @@ fn measure_cells(
                 skipped.push((format!("workload.agent_*/{}", vmm.id()), why.clone()));
             }
             if !values.is_empty() {
+                let boots = if LOWEST_OF_BOOTS.contains(&name) {
+                    values.clone()
+                } else {
+                    Vec::new()
+                };
                 let (median, p90) = summarize(values);
                 metrics.push(Metric {
                     name: name.into(),
@@ -1418,6 +1450,7 @@ fn measure_cells(
                     median,
                     p90,
                     runs: values.len(),
+                    boots,
                 });
             }
         }
@@ -1474,6 +1507,7 @@ fn measure_cells(
                     median: value,
                     p90: value,
                     runs: 1,
+                    boots: Vec::new(),
                 });
             }
         }
@@ -1695,6 +1729,7 @@ fn measure_runtime(
                     median,
                     p90,
                     runs: values.len(),
+                    boots: Vec::new(),
                 });
             }
         }
@@ -2217,6 +2252,7 @@ pub(crate) fn deterministic(name: &str, unit: &str, value: f64) -> Metric {
         median: value,
         p90: value,
         runs: 1,
+        boots: Vec::new(),
     }
 }
 
@@ -2240,6 +2276,7 @@ impl Samples {
                     median,
                     p90,
                     runs: values.len(),
+                    boots: Vec::new(),
                 });
             }
         };
@@ -2638,7 +2675,7 @@ fn timing_values(results: &Results) -> Map<String, Value> {
         .metrics
         .iter()
         .filter(|m| m.guest == "rhizo" && is_timing_key(&m.key()))
-        .map(|m| (m.key(), json!(m.median)))
+        .map(|m| (m.key(), json!(m.gated())))
         .collect()
 }
 
@@ -2904,7 +2941,7 @@ pub fn regressions(baseline: &Value, env: &str, results: &Results) -> Vec<Regres
         let r = Regression {
             key: m.key(),
             baseline: base,
-            current: m.median,
+            current: m.gated(),
             allowed_pct: threshold_pct(baseline, env, m),
             higher_is_better: HIGHER_IS_BETTER.contains(&m.name.as_str()),
         };
@@ -2949,6 +2986,44 @@ pub fn missing(baseline: &Value, env: &str, results: &Results) -> Vec<String> {
         .collect()
 }
 
+/// For each metric gated on its lowest boot, what every boot read and how
+/// many are over the limit: a loss that only some boots show stays visible.
+/// On an unknown runner class the limit is the one of its VMMs together
+/// ([`unknown_class_regressions`]).
+fn boots_lines(baseline: &Value, env: &str, results: &Results) -> Vec<String> {
+    let unknown = matches!(
+        Comparison::of(baseline, env, results),
+        Comparison::Unknown(_)
+    );
+    let stored = match unknown {
+        true => slowest_known(baseline, env),
+        false => stored_values(baseline, env, results),
+    };
+    let mut out = Vec::new();
+    for m in results.metrics.iter().filter(|m| !m.boots.is_empty()) {
+        let Some(base) = stored.get(&m.key()).and_then(Value::as_f64) else {
+            continue;
+        };
+        let limit = match unknown {
+            true => base * UNKNOWN_CLASS_FACTOR,
+            false => base * (1.0 + threshold_pct(baseline, env, m) / 100.0),
+        };
+        let over = m.boots.iter().filter(|&&v| v > limit).count();
+        let read: Vec<String> = m.boots.iter().map(|v| format!("{v:.1}")).collect();
+        out.push(format!(
+            "boots of {}: {} {} ({over} of {} over {limit:.1})",
+            m.key(),
+            read.join(", "),
+            m.unit,
+            m.boots.len()
+        ));
+        if 2 * over > m.boots.len() {
+            out.push(format!("most boots over the limit: {}", m.key()));
+        }
+    }
+    out
+}
+
 fn check_baseline(env: &str, results: &Results) -> Result {
     let baseline = load_baseline()?;
     if baseline["environments"][env]
@@ -2983,6 +3058,9 @@ fn check_baseline(env: &str, results: &Results) -> Result {
         .any(|m| m.guest == "rhizo" && is_timing_key(&m.key()));
     if timed {
         report::text(&comparison.note());
+        for line in boots_lines(&baseline, env, results) {
+            report::text(&line);
+        }
     }
     let against = match &comparison {
         Comparison::Class(class) => format!("environment `{env}`, runner class `{class}`"),
@@ -3121,7 +3199,7 @@ fn update_baseline(env: &str, class: Option<&str>, results: &Results) -> Result 
         .entry(env)
         .or_insert_with(|| json!({}));
     for m in results.metrics.iter().filter(|m| m.guest == "rhizo") {
-        stored[m.key()] = json!(m.median);
+        stored[m.key()] = json!(m.gated());
     }
     let text = serde_json::to_string_pretty(&baseline).expect("serializable");
     fs::write(baseline_path(), text + "\n").map_err(|e| format!("cannot write baseline: {e}"))?;
@@ -3155,7 +3233,7 @@ fn add_class(baseline: &mut Value, env: &str, class: &str, results: &Results) ->
         .metrics
         .iter()
         .filter(|m| m.guest == "rhizo" && is_timing_key(&m.key()) && default.contains_key(&m.key()))
-        .map(|m| (m.key(), json!(m.median)))
+        .map(|m| (m.key(), json!(m.gated())))
         .collect();
     if own.is_empty() {
         return Err(format!("these results hold none of the timings of `{env}`"));
@@ -3764,6 +3842,7 @@ mod tests {
             median,
             p90: median,
             runs: 5,
+            boots: Vec::new(),
         }
     }
 
@@ -3805,6 +3884,7 @@ mod tests {
             median: 1.0,
             p90: 1.0,
             runs: 1,
+            boots: Vec::new(),
         };
         let results = Results {
             environment: "ci".into(),
@@ -4160,6 +4240,55 @@ mod tests {
         ]);
         r.runner = class_model.map(runner);
         r
+    }
+
+    /// A run of `chat.turn_us`, whose three boots read `boots`.
+    fn chat_run(boots: [f64; 3]) -> Results {
+        let mut m = metric("chat.turn_us", "rhizo", Some("cloud-hypervisor"), 0.0);
+        m.median = summarize(&mut boots.clone()).0;
+        m.unit = "us".into();
+        m.boots = boots.to_vec();
+        results(vec![m])
+    }
+
+    #[test]
+    fn a_figure_with_two_levels_is_gated_on_its_lowest_boot() {
+        let key = "chat.turn_us/rhizo/cloud-hypervisor";
+        let baseline = json!({
+            "thresholds_pct": {"timing": {"ci": 100}},
+            "environments": {"ci": {key: 300.0}}
+        });
+        let red = |r: &Results| !regressions(&baseline, "ci", r).is_empty();
+        // Two boots on the upper level do not fail the gate, but are told.
+        let slow = chat_run([1690.0, 310.0, 1700.0]);
+        assert!(!red(&slow));
+        assert_eq!(
+            boots_lines(&baseline, "ci", &slow),
+            [
+                format!("boots of {key}: 1690.0, 310.0, 1700.0 us (2 of 3 over 600.0)"),
+                format!("most boots over the limit: {key}"),
+            ]
+        );
+        assert_eq!(
+            boots_lines(&baseline, "ci", &chat_run([310.0, 305.0, 1700.0])).len(),
+            1
+        );
+        // On an unknown class, its limit: three times the slowest known.
+        let mut classes = baseline.clone();
+        classes["classes"] = json!({"ci": {"z": {key: 200.0}}});
+        let mut unknown = chat_run([1690.0, 310.0, 1700.0]);
+        unknown.runner = Some(runner("Y"));
+        assert_eq!(
+            boots_lines(&classes, "ci", &unknown)[0],
+            format!("boots of {key}: 1690.0, 310.0, 1700.0 us (2 of 3 over 900.0)")
+        );
+        // A loss of 1 ms is in every boot.
+        assert!(red(&chat_run([1310.0, 1305.0, 2700.0])));
+        // The boots survive the results file, where the gate reads them.
+        let read = Results::from_json(&slow.to_json()).unwrap();
+        assert_eq!(read.metrics[0].gated(), 310.0);
+        // Without boots (another metric, or older results): the median.
+        assert_eq!(metric("cell.run_us", "rhizo", None, 7.0).gated(), 7.0);
     }
 
     #[test]
