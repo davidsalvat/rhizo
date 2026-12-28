@@ -239,6 +239,47 @@ fn index(virt: u64, level: u32) -> u64 {
     (virt >> (12 + 9 * level)) & (ENTRIES - 1)
 }
 
+/// Calls `f` with what `entry`, of a table of `level`, leads to: its page, or
+/// its table and all below it ([`PageTable::for_each_held`]). `shared`: what
+/// leads to the entry is.
+#[inline(always)]
+fn held<F: EntryFormat, A: Frames>(
+    mem: &impl PhysicalMemory,
+    frames: &mut A,
+    f: &mut impl FnMut(&mut A, u64, PageSize, bool),
+    entry: u64,
+    level: u32,
+    shared: bool,
+) {
+    if !F::is_valid(entry) {
+        return;
+    }
+    let leaf = F::is_leaf(entry, level);
+    let size = match leaf {
+        true => leaf_size(level),
+        false => PageSize::Small,
+    };
+    let next = F::address(entry) & !(size.bytes() - 1);
+    let shared = shared || frames.is_shared(next, size);
+    f(frames, next, size, shared);
+    if !leaf {
+        held_below::<F, A>(mem, frames, f, (next, level - 1, ENTRIES), shared);
+    }
+}
+
+/// [`held`] of the first `entries` entries of `table`.
+fn held_below<F: EntryFormat, A: Frames>(
+    mem: &impl PhysicalMemory,
+    frames: &mut A,
+    f: &mut impl FnMut(&mut A, u64, PageSize, bool),
+    (table, level, entries): (u64, u32, u64),
+    shared: bool,
+) {
+    for i in 0..entries {
+        held::<F, A>(mem, frames, f, mem.read_u64(table + i * 8), level, shared);
+    }
+}
+
 impl<F: EntryFormat> PageTable<F> {
     /// Forks the user half: a new hierarchy whose root shares every lower
     /// table of this one (and copies the upper half's entries, as x86_64
@@ -504,33 +545,8 @@ impl<F: EntryFormat> PageTable<F> {
         frames: &mut A,
         f: &mut impl FnMut(&mut A, u64, PageSize, bool),
     ) {
-        fn walk<F: EntryFormat, A: Frames>(
-            mem: &impl PhysicalMemory,
-            frames: &mut A,
-            f: &mut impl FnMut(&mut A, u64, PageSize, bool),
-            (table, level, entries): (u64, u32, u64),
-            shared: bool,
-        ) {
-            for i in 0..entries {
-                let entry = mem.read_u64(table + i * 8);
-                if !F::is_valid(entry) {
-                    continue;
-                }
-                let leaf = F::is_leaf(entry, level);
-                let size = match leaf {
-                    true => leaf_size(level),
-                    false => PageSize::Small,
-                };
-                let next = F::address(entry) & !(size.bytes() - 1);
-                let shared = shared || frames.is_shared(next, size);
-                f(frames, next, size, shared);
-                if !leaf {
-                    walk::<F, A>(mem, frames, f, (next, level - 1, ENTRIES), shared);
-                }
-            }
-        }
         f(frames, self.root(), PageSize::Small, false);
-        walk::<F, A>(mem, frames, f, (self.root(), 3, ENTRIES / 2), false);
+        held_below::<F, A>(mem, frames, f, (self.root(), 3, ENTRIES / 2), false);
     }
 
     /// Bytes of the user half's pages that another hierarchy maps too, as

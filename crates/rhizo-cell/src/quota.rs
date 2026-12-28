@@ -172,6 +172,29 @@ fn held(used: u64, limit: u64) -> u64 {
     }
 }
 
+/// What a cell alone holds of the pages and page tables it maps, of 4 KiB and
+/// of 2 MiB.
+#[derive(Debug, Default)]
+pub struct Own {
+    pub pages: u64,
+    pub large: u64,
+}
+
+impl Own {
+    /// Counts one of them ([`PageTable::for_each_held`]), or makes it the
+    /// host's if another cell shares it.
+    pub fn see(&mut self, frames: &mut impl Frames, phys: u64, size: PageSize, shared: bool) {
+        if frames.is_kept(phys) {
+            return;
+        }
+        match size {
+            _ if shared => frames.keep(phys, size),
+            PageSize::Small => self.pages += 1,
+            _ => self.large += 1,
+        }
+    }
+}
+
 impl Meter {
     /// A meter with `used` frames counted and a limit of `limit` frames.
     pub fn new(used: u64, limit: u64) -> Self {
@@ -327,20 +350,26 @@ impl Meter {
         mem: &impl PhysicalMemory,
         frames: &mut impl Frames,
     ) {
-        let (mut pages, mut large) = (0, 0);
-        pt.for_each_held(mem, frames, &mut |frames, phys, size, shared| {
-            if frames.is_kept(phys) {
-                return;
-            }
-            match size {
-                _ if shared => frames.keep(phys, size),
-                PageSize::Small => pages += 1,
-                _ => large += 1,
-            }
+        let mut own = Own::default();
+        pt.for_each_held(mem, frames, &mut |f, phys, size, shared| {
+            own.see(f, phys, size, shared);
         });
+        let Own { pages, large } = own;
         self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
         let heap = self.heap.get().div_ceil(FRAME_SIZE);
         self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);
+    }
+
+    /// Before the first limit of a cell of no family (design D2 of
+    /// `count-inherited-memory`): it counts `own`, as if it had never forked.
+    pub fn count_own(&self, own: &Own) {
+        self.set_pages(own.pages + own.large * (LARGE_COUNT - 1));
+    }
+
+    /// The host parked the cell, which has a limit, and freed `tables` page
+    /// tables it is to take again: they are [expected](Self::expect).
+    pub fn expect_tables(&self, tables: u64) {
+        self.expect(self.ahead.get() + tables, self.there.get());
     }
 
     /// Ends the meter of a cell whose memory went back through it: its whole
@@ -1062,8 +1091,11 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn adopt(&mut self, phys: u64, size: PageSize) -> bool {
         let count = match size {
-            _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
+            _ if !self.meter.is_family() && self.meter.limit() >= Quota::NONE.frames() => {
+                size.bytes() / FRAME_SIZE
+            }
             _ if self.frames.is_kept(phys) => return true,
+            _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
             _ => count(size),
         };
         let used = self.meter.used() + count;
