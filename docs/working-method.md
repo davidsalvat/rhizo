@@ -26,14 +26,19 @@ one in ten. That is no measure of the work, as many were opened when finished.
 - Two were lints, which this machine can run.
 - The other six came from the changes, from how they met, or were not traced.
 
-**Main's timing runs say little: 17 of 34 failed.**
+**Main's timing runs: 17 of 34 failed, and most were right.** This entry first
+said that they were mostly the machine's. Read against the runs of 20 and 21
+December, on the same class of machine:
 
-- Six failed on `control.roundtrip_us` or `cell.switch_untagged_ns` alone, and
-  six on `cell.spawn_us`, `workload.agent_fork_us` and their like. The first two
-  are known to have two levels, with the same kernel, by the machine they get.
-- Four failed on `accel.token_rtt_us` and `cell.crowded_end_us`, together.
-- A gate that is red half the time hides a real loss. It is the first thing to
-  mend: how such a figure is taken, not how wide its gate is.
+- Four were a real break: the benchmarks' kernel panicked from #890 to #903.
+- Six are of one class of machine, on which `cell.suspend_p90_us`,
+  `workload.agent_fork_us` and `cell.spawn_us` moved as a whole. Those are
+  losses, small ones added up over days. #971 mends part of the second.
+- Six failed on `control.roundtrip_us` or `cell.switch_untagged_ns` alone. The
+  second is a wait the VMM imposes. The first began on 26 December, with the
+  same runner image and VMM: a commit is being looked for.
+- So a red run on main gets an owner the day it comes, as a failed test does,
+  and "it is the machine" needs the same proof as "it is the code".
 
 **The rules.**
 
