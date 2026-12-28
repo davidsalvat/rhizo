@@ -1,15 +1,26 @@
-diff --git a/kernel/src/cell/tree/admit.rs b/kernel/src/cell/tree/admit.rs
-index 86e26c2..24744c0 100644
---- a/kernel/src/cell/tree/admit.rs
-+++ b/kernel/src/cell/tree/admit.rs
-@@ -147,6 +147,10 @@ impl Host {
-     /// siblings (design D13): all, or none and `false`. They keep their
-     /// threads' identifiers and take new numbers in their domain, never the
-     /// source's (design D22).
-+    // For `cell.fork_us`, which forks with cold caches: called apart, the
-+    // copy of a template reads about six more cache lines of code. A new
-+    // compiler or caller can undo it; `cell.fork_insns` hardly shows it.
-+    #[inline(always)]
-     pub(in crate::cell) fn enter_copies(&mut self, source: u32, copies: &mut [Box<Live>]) -> bool {
-         // One copy, as most often, needs no list.
-         let one = [copies.first().map_or(0, |c| c.cell.id)];
+diff --git a/kernel/src/arch/x86_64/cpu.rs b/kernel/src/arch/x86_64/cpu.rs
+index 2af19cf..0937bbc 100644
+--- a/kernel/src/arch/x86_64/cpu.rs
++++ b/kernel/src/arch/x86_64/cpu.rs
+@@ -619,7 +619,12 @@ pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
+         // TF traps after each instruction, not each branch.
+         asm!("mov dr7, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
+         asm!("mov dr6, {}", in(reg) DR6, options(nomem, nostack, preserves_flags));
+-        wrmsr(DEBUGCTL, debug_control());
++        // Only if it differs: on some hosts the write alone, even of the value
++        // it has, slows the VM's first exchanges with the host (the metric
++        // `control.roundtrip_us` shows it).
++        if rdmsr(DEBUGCTL) != debug_control() {
++            wrmsr(DEBUGCTL, debug_control());
++        }
+     }
+ }
+ 
+@@ -677,7 +682,6 @@ const KERNEL_GS_BASE: u32 = 0xC000_0102;
+ 
+ /// # Safety
+ /// `msr` must exist on this CPU.
+-#[cfg(feature = "cells")]
+ pub(super) unsafe fn rdmsr(msr: u32) -> u64 {
+     let (low, high): (u32, u32);
+     // SAFETY: guaranteed by the caller.
