@@ -642,8 +642,6 @@ pub(crate) struct Views {
     /// The working directory when it is in a live view (an index of
     /// `open`); [`Tables::cwd`] is then the view's mount point.
     pub(crate) cwd: Option<u32>,
-    /// Whether the cell shares, or shared, a directory of its own.
-    shares: bool,
     /// Live mount points decoded from a snapshot (format version 13), in
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
@@ -687,7 +685,6 @@ impl Clone for Views {
             open: self.open.iter().map(|f| f.as_ref().map(open)).collect(),
             mounts,
             cwd: self.cwd,
-            shares: self.shares,
             detached: self.detached.clone(),
             reopen: self.reopen.clone(),
             disk: self.disk.clone(),
@@ -730,7 +727,7 @@ impl Views {
     /// Whether a directory the cell shares may hold links.
     pub(crate) fn shares_links(&self) -> bool {
         let mut live = self.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
-        self.shares && live.any(|l| l.owner && l.volume.linked())
+        live.any(|l| l.owner && l.volume.linked())
     }
 }
 
@@ -1459,7 +1456,7 @@ impl Tables {
             live.volume.0.written.store(true, Ordering::Relaxed);
         }
         let views = self.views.get_or_insert_default();
-        views.shares |= mount.live.as_ref().is_some_and(|l| l.owner);
+        self.shares |= mount.live.as_ref().is_some_and(|l| l.owner);
         match views.mounts.iter().position(Option::is_none) {
             Some(i) => {
                 views.mounts[i] = Some(mount);

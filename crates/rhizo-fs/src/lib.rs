@@ -581,6 +581,8 @@ pub struct Tables {
     names: u64,
     /// Bytes the targets of its links take: 0 without links.
     targets: u64,
+    /// Whether the cell shares, or shared, a directory of its own.
+    shares: bool,
     /// Open socket descriptions.
     socket_descs: u32,
     /// Pipes, each counted at its capacity against the cell's memory.
@@ -675,6 +677,7 @@ impl Tables {
             locks: Vec::new(),
             names: 0,
             targets: 0,
+            shares: false,
             socket_descs: 0,
             pipes: 0,
             interests: 0,

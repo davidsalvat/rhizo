@@ -54,7 +54,7 @@ impl Tables {
     /// Whether a path may lead through a link that is the cell's.
     #[inline]
     pub(super) fn has_links(&self) -> bool {
-        self.targets != 0 || self.views().is_some_and(|v| v.shares_links())
+        self.targets != 0 || self.shares && self.views().is_some_and(|v| v.shares_links())
     }
 
     #[inline(never)]

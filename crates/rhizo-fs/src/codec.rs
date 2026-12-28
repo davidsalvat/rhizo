@@ -941,6 +941,7 @@ impl Tables {
             locks: Vec::new(),
             changes: 0,
             targets: 0,
+            shares: false,
             owed: 0,
             own_bytes: 0,
             room: u64::MAX,
