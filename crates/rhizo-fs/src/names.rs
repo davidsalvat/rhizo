@@ -367,7 +367,15 @@ impl Tables {
 
     /// `unlinkat`: a file (`rmdir` false) or an empty directory (true).
     pub fn unlink(&mut self, dirfd: Option<Fd>, path: &[u8], rmdir: bool) -> Result<()> {
-        let path = &*self.plain(dirfd, path, false)?;
+        // Its count is gated, and `plain` alone is 1 % of it.
+        if self.has_links() {
+            let path = self.follow(dirfd, path, false)?;
+            return self.unlink_plain(dirfd, &path, rmdir);
+        }
+        self.unlink_plain(dirfd, path, rmdir)
+    }
+
+    fn unlink_plain(&mut self, dirfd: Option<Fd>, path: &[u8], rmdir: bool) -> Result<()> {
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.unlink_view(mount, base, rest, rmdir);
         }

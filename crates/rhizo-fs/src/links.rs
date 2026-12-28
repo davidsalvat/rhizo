@@ -45,14 +45,25 @@ impl Tables {
         path: &'p [u8],
         last: bool,
     ) -> Result<Cow<'p, [u8]>> {
-        if self.targets == 0 && self.views().is_none_or(|v| !v.shares_links()) {
-            return Ok(Cow::Borrowed(path));
+        match self.has_links() {
+            true => self.follow(dirfd, path, last),
+            false => Ok(Cow::Borrowed(path)),
         }
-        self.follow(dirfd, path, last)
+    }
+
+    /// Whether a path may lead through a link that is the cell's.
+    #[inline]
+    pub(super) fn has_links(&self) -> bool {
+        self.targets != 0 || self.views().is_some_and(|v| v.shares_links())
     }
 
     #[inline(never)]
-    fn follow<'p>(&self, dirfd: Option<Fd>, path: &'p [u8], last: bool) -> Result<Cow<'p, [u8]>> {
+    pub(super) fn follow<'p>(
+        &self,
+        dirfd: Option<Fd>,
+        path: &'p [u8],
+        last: bool,
+    ) -> Result<Cow<'p, [u8]>> {
         let mut done = Followed::default();
         let mut path = Cow::Borrowed(path);
         loop {
