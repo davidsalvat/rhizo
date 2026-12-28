@@ -8,6 +8,7 @@ mod cells;
 mod children;
 mod compare;
 mod dataset;
+mod loads;
 mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
@@ -20,6 +21,7 @@ use cells::*;
 use children::*;
 pub use compare::compare_with_vms;
 pub use dataset::dataset;
+use loads::*;
 use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
@@ -556,6 +558,21 @@ fn benchmarks(console: &mut impl Console) {
         crate::balloon::reported(),
         crate::balloon::again()
     );
+    // How long the parts and the ends of a load hold their CPU (task 3.2c
+    // of `speed-up-snapshot-transfers`): in timed runs only, and after the
+    // figures above, which the interpreter's memory would move.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && let Some(held) = loads()
+    {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-load part_ns={} template_ns={} subtree_ns={} bytes={}",
+            held.part,
+            held.template,
+            held.subtree,
+            held.bytes
+        );
+    }
     // Memory a busy VM keeps backed after a burst (design D3 of
     // `report-what-stays-free`), in the first pass only, last but one: the
     // host reads the VMM's memory at its two marks.

@@ -907,6 +907,7 @@ fn measure_cells(
         let (mut agent_suspend_resume, mut agent_fork) = (Vec::new(), Vec::new());
         let mut agent_skipped = None;
         let (mut dyn_run, mut dyn_template) = (Vec::new(), Vec::new());
+        let mut load_holds: [Vec<f64>; 3] = Default::default();
         let (mut thread_create, mut futex_wake) = (Vec::new(), Vec::new());
         let (mut raise, mut signal_rtt, mut alarm_late) = (Vec::new(), Vec::new(), Vec::new());
         let mut exec = Vec::new();
@@ -967,6 +968,11 @@ fn measure_cells(
                     if let Some((c, w)) = parse_cpython_line(&out.output) {
                         cpy_cold.push(c as f64 / 1000.0);
                         cpy_warm.push(w as f64 / 1000.0);
+                    }
+                    if let Some(held) = parse_load_line(&out.output) {
+                        for (values, ns) in load_holds.iter_mut().zip(held) {
+                            values.push(ns as f64 / 1000.0);
+                        }
                     }
                     match parse_agent_line(&out.output) {
                         Some(Ok([turn, model, suspend_resume, fork])) => {
@@ -1245,6 +1251,7 @@ fn measure_cells(
         ] = &mut crowded;
         let [view_grant, view_read, own_read, view_end] = &mut viewed;
         let mut absent = Vec::new();
+        let [load_part, load_template, load_subtree] = &mut load_holds;
         let [
             volume_write,
             volume_scan,
@@ -1333,6 +1340,9 @@ fn measure_cells(
             ("workload.python_warm_us", "us", &mut py_warm),
             ("workload.cpython_cold_us", "us", &mut cpy_cold),
             ("workload.cpython_warm_us", "us", &mut cpy_warm),
+            ("workload.cpython_load_part_us", "us", load_part),
+            ("workload.cpython_load_template_us", "us", load_template),
+            ("workload.cpython_load_subtree_us", "us", load_subtree),
             ("workload.agent_cpython_turn_us", "us", &mut agent_turn),
             ("workload.agent_cpython_model_us", "us", &mut agent_model),
             (
@@ -1756,6 +1766,17 @@ fn parse_cpython_line(output: &str) -> Option<(u64, u64)> {
             .ok()
     };
     Some((field("cold_ns")?, field("warm_ns")?))
+}
+
+/// `[part_ns, template_ns, subtree_ns]` of the line on loads of a
+/// `bench-cell` kernel (absent when CPython was not built).
+fn parse_load_line(output: &str) -> Option<[u64; 3]> {
+    let field = |key| crate::profile::field(output, "rhizo-load", key);
+    Some([
+        field("part_ns")?,
+        field("template_ns")?,
+        field("subtree_ns")?,
+    ])
 }
 
 /// `[turn_ns, model_ns, suspend_resume_ns, fork_ns]` of the CPython agent's line of
@@ -4828,6 +4849,14 @@ mod tests {
             "rhizo-python cold_ns=1 warm_ns=2\nrhizo-cpython cold_ns=30000000 warm_ns=900000\n";
         assert_eq!(parse_cpython_line(out), Some((30_000_000, 900_000)));
         assert_eq!(parse_cpython_line("rhizo-python cold_ns=1 warm_ns=2"), None);
+    }
+
+    #[test]
+    fn load_line_is_parsed() {
+        let out = "rhizo-cpython cold_ns=1 warm_ns=2\n\
+                   rhizo-load part_ns=6100000 template_ns=700000 subtree_ns=800000 bytes=9\n";
+        assert_eq!(parse_load_line(out), Some([6_100_000, 700_000, 800_000]));
+        assert_eq!(parse_load_line("rhizo-load part_ns=1 template_ns=2"), None);
     }
 
     #[test]

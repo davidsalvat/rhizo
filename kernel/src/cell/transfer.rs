@@ -237,7 +237,7 @@ impl Stream {
     }
 
     /// A load whose `bytes` came already; `None` if they do not fit.
-    #[cfg(feature = "ktest")]
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
     pub fn holding(bytes: &[u8]) -> Option<Self> {
         let mut load = Load::new(bytes.len() as u64)?;
         load.push(bytes);

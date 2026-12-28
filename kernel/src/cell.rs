@@ -83,7 +83,7 @@ mod snapshot;
 mod sockets;
 mod stopped;
 mod transfer;
-#[cfg(any(feature = "ktest", feature = "control"))]
+#[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use transfer::Stream;
 mod tree;
 #[cfg(any(feature = "ktest", feature = "control"))]
@@ -132,7 +132,7 @@ pub use inbound::{Inbound, Refusal};
 #[cfg(feature = "control")]
 pub use live::Short;
 use live::*;
-#[cfg(any(feature = "ktest", feature = "control"))]
+#[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use load::Loaded;
 pub use load::{Load, Members};
 #[cfg(any(feature = "ktest", feature = "control"))]
