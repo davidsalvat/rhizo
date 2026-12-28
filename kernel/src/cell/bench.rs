@@ -39,7 +39,7 @@ pub fn bench(console: &mut impl Console) {
     #[cfg(feature = "profile")]
     return profiled(console);
     if crate::smp::count() == 1 {
-        for _ in 0..1 {
+        for _ in 0..3 {
             for (what, real, fill, capped, net, others) in [
                 ("A", 1024, 0, false, false, 0),
                 ("B", 1024, 0, false, false, 8),
