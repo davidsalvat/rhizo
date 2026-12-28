@@ -35,7 +35,16 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         let opts = run_options(accel, cpus, MEMORY_MIB);
         let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
         let on = |e: String| format!("{cpus} CPUs: {e}");
+        // Once for what a first one leaves loaded.
         save_in_parts(vm, vmm).map_err(on)?;
+        let before = settled(vm).map_err(on)?;
+        save_in_parts(vm, vmm).map_err(on)?;
+        let after = settled(vm).map_err(on)?;
+        if after != before {
+            return Err(on(format!(
+                "{after} bytes free after the saves, {before} before"
+            )));
+        }
         queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
         if cpus > 1 {
@@ -166,7 +175,6 @@ fn gone(vm: &mut Vm, cell: u32) -> Result {
 /// killed: the file is the one saved at once, and loads. Until it is sent,
 /// `stats` counts the pages it is read from, which are free then.
 fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
-    let before = settled(vm)?;
     let cell = ballast(vm, 0)?;
     done(vm, &Request::Suspend(cell))?;
     let (at_once, _) = super::save(vm, vmm, cell)?;
@@ -247,14 +255,7 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     }
     let (loaded, _) = super::load(vm, vmm, bytes, false)?;
     done(vm, &Request::Resume(loaded))?;
-    gone(vm, loaded)?;
-    let after = settled(vm)?;
-    if after != before {
-        return Err(format!(
-            "{after} bytes free after the saves, {before} before"
-        ));
-    }
-    Ok(())
+    gone(vm, loaded)
 }
 
 /// How the host ends a load it was asked for.
